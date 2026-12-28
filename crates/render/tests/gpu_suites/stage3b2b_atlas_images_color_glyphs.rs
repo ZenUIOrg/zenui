@@ -222,6 +222,14 @@ fn stage3b2b_native_images_zero_vello_fit_modes_rounded_opacity_pixelated_and_pl
     assert_eq!(px_at(&rgba, 400, 225, 30), [255, 255, 255, 255]);
     assert_eq!(px_at(&rgba, 400, 250, 20), [255, 0, 0, 255]);
 
+    // 5. object-cover（40×80 容器裁切 80×80 居中画布）：容器内四象限准确落位，左右外侧严格裁剪为纯白。
+    assert_eq!(px_at(&rgba, 400, 308, 45), [255, 255, 255, 255]);
+    assert_eq!(px_at(&rgba, 400, 352, 45), [255, 255, 255, 255]);
+    assert_eq!(px_at(&rgba, 400, 320, 25), [255, 0, 0, 255]);
+    assert_eq!(px_at(&rgba, 400, 340, 25), [0, 255, 0, 255]);
+    assert_eq!(px_at(&rgba, 400, 320, 75), [0, 0, 255, 255]);
+    assert_eq!(px_at(&rgba, 400, 340, 75), [255, 255, 0, 255]);
+
     // 6. 占位图内部非纯白（绘制 `palette.control`）
     assert_ne!(px_at(&rgba, 400, 35, 110), [255, 255, 255, 255]);
 
@@ -725,9 +733,16 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
     );
     let avg_cyan_y = cyan_ys.iter().sum::<u32>() as f32 / cyan_ys.len() as f32;
     let avg_magenta_y = magenta_ys.iter().sum::<u32>() as f32 / magenta_ys.len() as f32;
+    let max_magenta_y = magenta_ys.iter().copied().max().unwrap_or(0);
     assert!(
         avg_cyan_y < avg_magenta_y,
         "sbix Origin::BottomLeft must place top cyan half ({avg_cyan_y}) above bottom magenta half ({avg_magenta_y})"
+    );
+    // `sbix` `Origin::BottomLeft` 将位图底边对齐基线（`padding-top: 24px` + 48px 字号基线约 72px，
+    // 若误用 `Origin::TopLeft` 则底边会下移至 ~120px）。
+    assert!(
+        max_magenta_y <= 82,
+        "sbix Origin::BottomLeft must anchor bottom above baseline, got max_magenta_y={max_magenta_y}"
     );
 
     // 3. 纯 Rust 合成 `COLRv1`（`LinearGradient` × `CompositeMode::Multiply` × `0xFFFF` 前景色）端到端验证！
@@ -828,6 +843,40 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         "FontEmbolden (weight 800) must increase dark ink coverage significantly over weight 400 (bold={bold_ink}, regular={reg_ink})"
     );
 
+    // 5. HiDPI（`scale = 2.0`）`FontEmbolden` 原生 SDF 与 Vello/glifo 严格等价回归：
+    //    `font-size: 96px; font-weight: 800` 逻辑扩张 `1.92px` -> 物理 `3.84px`（若错误地在缩放后夹紧到 `2.0px` 将严重偏细）。
+    let render_hidpi_bold = |force_vello: bool| {
+        let mut cache =
+            SceneCache::with_text_assets(fixture_assets("Tuffy", TUFFY)).expect("register tuffy");
+        let env = white_env();
+        let extra = if force_vello {
+            "; text-shadow: 0px 0px 0px rgba(0, 0, 0, 0.01)"
+        } else {
+            ""
+        };
+        let css = format!(
+            "width: 140px; height: 140px; padding: 12px; background-color: #ffffff; font-size: 96px; font-weight: 800; color: #000000{extra}"
+        );
+        let snap = css_text_snapshot("H", &css);
+        let vp = Viewport::new(140.0, 140.0, 2.0).expect("vp 2x");
+        let sc = Scene::build_cached(&snap, vp, &env, &InteractionPaths::default(), &mut cache)
+            .expect("sc 2x");
+        render_full(&ctx, &sc, 280, 280)
+    };
+    let (sdf_2x_px, _, sdf_2x_r) = render_hidpi_bold(false);
+    let (vello_2x_px, _, vello_2x_r) = render_hidpi_bold(true);
+    assert!(
+        !sdf_2x_r.vello_initialized() && vello_2x_r.vello_initialized(),
+        "must compare pure SDF vs Vello fallback at 2x HiDPI"
+    );
+    let sdf_2x_ink = dark_ink(&sdf_2x_px);
+    let vello_2x_ink = dark_ink(&vello_2x_px);
+    let rel_diff = (sdf_2x_ink as f32 - vello_2x_ink as f32).abs() / (vello_2x_ink.max(1) as f32);
+    assert!(
+        rel_diff < 0.08,
+        "2x HiDPI FontEmbolden SDF ink ({sdf_2x_ink}) must match Vello/glifo ({vello_2x_ink}), rel_diff={rel_diff:.3}"
+    );
+
     drop((
         colr_r,
         cbdt_r,
@@ -838,6 +887,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         v1_yellow_r,
         reg_r,
         bold_r,
+        sdf_2x_r,
+        vello_2x_r,
     ));
     assert_eq!(
         ctx.backend_device().live_resource_counts(),
@@ -1111,6 +1162,164 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
         assert!(
             mirrored,
             "RGB vs BGR surfaces must mirror horizontal subpixel fringes on black text"
+        );
+    }
+
+    // 4. 满 4 页 `MaskR8` 下 `ScenePatchManifest` 局部增量规划（旋转/缩放图标补丁触发图集分配）回归：
+    //    确认增量快路径预钉活跃页并在发生 LRU 驱逐时回退全量重规划，重叠静态文字像素零损坏。
+    {
+        let mut cache =
+            SceneCache::with_text_assets(fixture_assets("Tuffy", TUFFY)).expect("register tuffy");
+        let env = white_env();
+        let mut renderer = GpuRenderer::new(
+            &ctx,
+            RenderTargetConfig::from_gpu_format(TextureFormat::Bgra8Unorm, 768, 512).expect("cfg"),
+        );
+        let mut paint = PaintCache::new();
+        let mut persistent = PersistentTarget::new();
+        let filler = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+        // 先用大字号撑满全部 4 页 MaskR8。
+        for frame_i in 0..20_u32 {
+            let sz = 80 + frame_i * 4;
+            let css = format!(
+                "width: 768px; height: 512px; background-color: #ffffff; font-size: {sz}px; color: #000000; overflow: hidden"
+            );
+            let snap = css_text_snapshot(filler, &css);
+            let vp = Viewport::new(768.0, 512.0, 1.0).expect("vp");
+            let sc = Scene::build_cached(&snap, vp, &env, &InteractionPaths::default(), &mut cache)
+                .expect("sc");
+            let mut enc = ctx.device().create_command_encoder(&Default::default());
+            let stats = renderer
+                .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut enc)
+                .expect("warm fill");
+            ctx.backend_device()
+                .finish_and_submit_encoder(enc)
+                .expect("submit warm");
+            persistent.commit_submitted(u64::from(frame_i) + 1, !stats.partial_encode());
+            paint.commit();
+        }
+        assert_eq!(renderer.atlas_page_counts().0, 4);
+
+        // 挂载静态文字 + 连续缩放动画图标（`@keyframes` 驱动真实 Tier-1C `ScenePatchManifest` 局部帧），
+        // 连续放大 96px 图标迫使满 4 页 `MaskR8` 池在增量补丁阶段触发真实 LRU 驱逐，验证重叠静态文字零损坏。
+        use zenui_style::cascade::{CapabilityMatrix, CompiledSheet, Compose, ComposeInput};
+        let css = "@keyframes grow { from { transform: scale(1); } to { transform: scale(2.4); } }\n\
+             [data-k=\"root\"] { position: relative; width: 768px; height: 512px; background-color: #ffffff; }\n\
+             [data-k=\"txt\"] { position: absolute; left: 24px; top: 24px; font-size: 40px; color: #000000; }\n\
+             [data-k=\"ico\"] { position: absolute; left: 24px; top: 24px; width: 96px; height: 96px; color: #ff0000; animation: grow 1s linear infinite; }\n";
+        let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("parse css");
+        let sref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern css"));
+        let mut compose = ComposeInput::new();
+        compose.push_scope(sref);
+        let styles = Compose::run(compose).expect("compose");
+        let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
+        let attr =
+            |k: &'static str, v: &str| SnapshotAttr::new(k, SnapshotValue::Text(v.to_owned()));
+        let text_el = SnapshotElement::new(
+            nid(2),
+            "view",
+            vec![attr("data-k", "txt")],
+            None,
+            SnapshotSemantics::default(),
+            vec![SnapshotNode::Text(SnapshotText::new(
+                nid(3).presentation_key(),
+                "STAY".to_owned(),
+            ))],
+        )
+        .with_style_set(styles);
+        let icon_el = SnapshotElement::new(
+            nid(4),
+            "icon",
+            vec![attr("name", "check"), attr("data-k", "ico")],
+            None,
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )
+        .with_style_set(styles);
+        let root = SnapshotElement::new(
+            nid(1),
+            "view",
+            vec![attr("data-k", "root")],
+            None,
+            SnapshotSemantics::default(),
+            vec![
+                SnapshotNode::Element(text_el),
+                SnapshotNode::Element(icon_el),
+            ],
+        )
+        .with_style_set(styles);
+        let anim_snap = PresentationSnapshot::new(
+            vec![SnapshotNode::Element(root)],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            1,
+        );
+        let vp = Viewport::new(768.0, 512.0, 1.0).expect("vp");
+
+        // 建立基线帧（Frame 0 + Frame 1 触发动画变换层），随后连续推进触发 Tier-1C `ScenePatchManifest`。
+        for step in 0..2_u64 {
+            if step > 0 {
+                cache.advance(std::time::Duration::from_millis(50));
+            }
+            let sc = Scene::build_cached(
+                &anim_snap,
+                vp,
+                &env,
+                &InteractionPaths::default(),
+                &mut cache,
+            )
+            .expect("sc base");
+            let mut enc = ctx.device().create_command_encoder(&Default::default());
+            let st = renderer
+                .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut enc)
+                .expect("render base");
+            ctx.backend_device()
+                .finish_and_submit_encoder(enc)
+                .expect("submit base");
+            persistent.commit_submitted(100 + step, !st.partial_encode());
+            paint.commit();
+        }
+
+        let mut saw_partial = false;
+        for step in 0..8_u64 {
+            cache.advance(std::time::Duration::from_millis(90));
+            let sc_k = Scene::build_cached(
+                &anim_snap,
+                vp,
+                &env,
+                &InteractionPaths::default(),
+                &mut cache,
+            )
+            .expect("sc_k");
+            let mut enc_k = ctx.device().create_command_encoder(&Default::default());
+            let st_k = renderer
+                .render_prepared_persistent(&sc_k, &mut paint, &mut persistent, &mut enc_k)
+                .expect("render patched");
+            if st_k.partial_encode() {
+                saw_partial = true;
+            }
+            ctx.backend_device()
+                .finish_and_submit_encoder(enc_k)
+                .expect("submit patched");
+            persistent.commit_submitted(110 + step, !st_k.partial_encode());
+            paint.commit();
+            let frame_px = read_persistent_rgba(&ctx, &persistent, 768, 512);
+            let black_text_px = frame_px
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] < 30 && p[1] < 30 && p[2] < 30)
+                .count();
+            assert!(
+                black_text_px > 250,
+                "patched icon frame {step} must never corrupt cached static text glyphs (black_text_px={black_text_px})"
+            );
+        }
+        assert!(
+            saw_partial,
+            "animated icon scale sequence must exercise persistent partial encoding"
         );
     }
 

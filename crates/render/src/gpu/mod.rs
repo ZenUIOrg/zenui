@@ -357,6 +357,26 @@ impl GpuRenderer {
     /// - 当 `preplanned` 已由调用方规划时直接复用，避免重复遍历展示列表；
     /// - 纯 SDF 帧（`!plan.any_vello_work`）跳过 `vello_gpu` 惰性初始化与编码；
     /// - 混合 SDF 帧下不透明背景/边框已由 SDF 管线绘制，Vello 传入 `depth_view: None` 跳过深度缓冲开销。
+    fn resolve_lcd_is_bgr(
+        &mut self,
+        gpu_fmt: GpuTextureFormat,
+        opacity_class: TargetOpacityClass,
+        opaque_bg: bool,
+    ) -> Option<bool> {
+        if !opaque_bg {
+            return None;
+        }
+        let is_bgr = sdf_image::subpixel_lcd_is_bgr(
+            opacity_class,
+            self.backend.capabilities().dual_source_blending,
+            self.config.subpixel_layout(),
+        )?;
+        let sdf = self
+            .sdf_pipelines
+            .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
+        sdf.probe_lcd_text_pipeline().then_some(is_bgr)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_hybrid_target<R: WgpuVelloBridge>(
         &mut self,
@@ -380,15 +400,8 @@ impl GpuRenderer {
     ) -> Result<u64, RenderError> {
         let empty_backdrops = HashMap::new();
         let gpu_fmt = self.config.gpu_format();
-        let lcd_is_bgr = (palette.background[3] == 255)
-            .then(|| {
-                sdf_image::subpixel_lcd_is_bgr(
-                    opacity_class,
-                    self.backend.capabilities().dual_source_blending,
-                    self.config.subpixel_layout(),
-                )
-            })
-            .flatten();
+        let lcd_is_bgr =
+            self.resolve_lcd_is_bgr(gpu_fmt, opacity_class, palette.background[3] == 255);
         let hybrid = match preplanned {
             Some(existing) => existing,
             None => {
@@ -961,6 +974,7 @@ impl GpuRenderer {
             gpu_fmt,
             scale,
             palette,
+            self.config.subpixel_layout(),
         );
         let persistent_tex_size = persistent.alloc_size();
         let effective_damage = persistent.effective_damage(stats.damage(), scene.viewport());
@@ -1044,15 +1058,11 @@ impl GpuRenderer {
 
             // 先执行混合规划再决定是否分配 `scratch_texture`：纯 SDF 局部帧直接在 `persistent`
             // 纹理上执行硬件裁剪清屏 + SDF 重放，零暂存纹理、零拷贝、零 Vello 唤醒。
-            let partial_lcd_is_bgr = (palette.background[3] == 255 && resolved_filters.is_empty())
-                .then(|| {
-                    sdf_image::subpixel_lcd_is_bgr(
-                        TargetOpacityClass::OpaqueScanout,
-                        self.backend.capabilities().dual_source_blending,
-                        self.config.subpixel_layout(),
-                    )
-                })
-                .flatten();
+            let partial_lcd_is_bgr = self.resolve_lcd_is_bgr(
+                gpu_fmt,
+                TargetOpacityClass::OpaqueScanout,
+                palette.background[3] == 255 && resolved_filters.is_empty(),
+            );
             self.sdf_atlas.begin_frame();
             let hybrid = sdf_planner::plan_hybrid_frame(
                 frame,
@@ -1123,7 +1133,7 @@ impl GpuRenderer {
                     &image_bgs,
                     layer_bg,
                 );
-                stats.set_glyph_fallbacks(h.pure_sdf_glyph_fallbacks);
+                stats.set_glyph_fallbacks(glyph_fallbacks + h.pure_sdf_glyph_fallbacks);
                 stats.set_ops_encoded(h.pure_sdf_ops_count, true);
                 return Ok(stats);
             }

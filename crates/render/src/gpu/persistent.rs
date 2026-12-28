@@ -14,8 +14,8 @@ use wgpu::{
     TextureView, TextureViewDescriptor,
 };
 use zenui_gpu::{
-    RenderDevice, TextureDescriptor as GpuTextureDescriptor, TextureFormat as GpuTextureFormat,
-    TextureId, TextureUsages as GpuTextureUsages,
+    RenderDevice, SubpixelLayout, TextureDescriptor as GpuTextureDescriptor,
+    TextureFormat as GpuTextureFormat, TextureId, TextureUsages as GpuTextureUsages,
     TextureViewDescriptor as GpuTextureViewDescriptor, TextureViewId,
 };
 
@@ -138,6 +138,7 @@ pub struct PersistentTarget {
     format: Option<GpuTextureFormat>,
     scale_bits: u32,
     palette: Option<RenderPalette>,
+    subpixel_layout: SubpixelLayout,
     device_epoch: u64,
     generation: u64,
     valid: bool,
@@ -165,6 +166,7 @@ impl PersistentTarget {
             format: None,
             scale_bits: 0,
             palette: None,
+            subpixel_layout: SubpixelLayout::Unknown,
             device_epoch: 0,
             generation: 0,
             valid: false,
@@ -399,6 +401,7 @@ impl PersistentTarget {
         format: GpuTextureFormat,
         scale: f32,
         palette: RenderPalette,
+        subpixel_layout: SubpixelLayout,
     ) -> TextureViewId {
         let max_dim = device.capabilities().max_texture_dimension_2d;
         let need_grow = width > self.alloc_width || height > self.alloc_height;
@@ -436,16 +439,19 @@ impl PersistentTarget {
             self.device_epoch = device_epoch;
             self.scale_bits = scale.to_bits();
             self.palette = Some(palette);
+            self.subpixel_layout = subpixel_layout;
             self.invalidate();
         } else if self.width != width
             || self.height != height
             || self.scale_bits != scale.to_bits()
             || self.palette != Some(palette)
+            || self.subpixel_layout != subpixel_layout
         {
             self.width = width;
             self.height = height;
             self.scale_bits = scale.to_bits();
             self.palette = Some(palette);
+            self.subpixel_layout = subpixel_layout;
             self.invalidate();
         }
         self.primary

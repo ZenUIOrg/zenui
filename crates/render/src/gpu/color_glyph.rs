@@ -49,10 +49,8 @@ pub(super) enum BitmapGlyphOutcome {
     Decoded(RasterizedColorTile),
     /// 命中 PNG 位图但物理字号超过 `BITMAP_ATLAS_MAX_PPEM`，须发射确定性豆腐块并计入 `glyph_fallbacks`。
     OversizedNeedsTofu,
-    /// 原始 BGRA / 掩码位图或损坏 PNG：按契约先尝试单色轮廓，无可见轮廓时发射豆腐块。
+    /// 原始 BGRA / 掩码位图、损坏 PNG 或异常字体度量：按契约先尝试单色轮廓，无可见轮廓时发射豆腐块。
     UnsupportedOrCorrupt,
-    /// 有效 PNG 解码后超过单瓦片物理尺寸上限（`> 256px`），交给上层按需缩放或回退。
-    TileTooLarge,
 }
 
 /// 尝试将 `CBDT`/`CBLC`/`sbix` 位图字形解码为带 1px 透明保护环的预乘 RGBA8 瓦片。
@@ -93,11 +91,11 @@ pub(super) fn try_decode_bitmap_glyph(
         };
 
     let Ok(head) = font_ref.head() else {
-        return BitmapGlyphOutcome::TileTooLarge;
+        return BitmapGlyphOutcome::UnsupportedOrCorrupt;
     };
     let upem = f32::from(head.units_per_em());
     if !(upem.is_finite() && upem > 0.0) {
-        return BitmapGlyphOutcome::TileTooLarge;
+        return BitmapGlyphOutcome::UnsupportedOrCorrupt;
     }
 
     let is_apple_color_emoji = strikes.format() == Some(BitmapFormat::Sbix)

@@ -404,6 +404,11 @@ pub(super) fn try_plan_partial_incremental(
     scratch.incremental_tmp_images.clear();
     scratch.incremental_tmp_prims.clear();
 
+    // 在重建补丁图标分配图集瓦片前，先预钉本帧全部缓存精灵所引用的图集页并快照图集代数，
+    // 防止同帧 LRU 驱逐仍被缓存精灵引用的活跃页导致 UV 失效。
+    pin_cached_sprites_for_included_items(plan, scratch, atlas);
+    let atlas_gen_before = atlas.generation();
+
     for patch in &manifest.patched_items {
         let idx = patch.item_idx;
         if frame.is_omitted(idx) {
@@ -599,6 +604,11 @@ pub(super) fn try_plan_partial_incremental(
             }
             _ => return None,
         }
+    }
+
+    // 若补丁图标光栅化仍触发了跨页 LRU 驱逐（图集代数递增），立即回退冷全量规划重光栅化，绝不提交过期 UV。
+    if atlas.generation() != atlas_gen_before {
+        return None;
     }
 
     // 2. 仅当存在包围盒变化的补丁项时，校验邻域、全部不透明度组与多补丁两两配对无任何阶段翻转。
@@ -1145,6 +1155,59 @@ fn shift_rect4(r: &mut [f32; 4], dx: f32, dy: f32) {
     r[1] += dy;
     r[2] += dx;
     r[3] += dy;
+}
+
+fn pin_payload_sprites(
+    payload: &SdfPayload,
+    fg_prims_arena: &[ForegroundPrim],
+    sprites_arena: &[SpriteInstance],
+    atlas: &mut SdfMaskAtlas,
+) {
+    if let SdfPayload::Element { fg_prims, .. } = payload {
+        for &prim in &fg_prims_arena[fg_prims.clone()] {
+            if let ForegroundPrim::Sprite(si) = prim {
+                let sp = sprites_arena[si];
+                atlas.pin_page(sp.page_kind, sp.page);
+            }
+        }
+    }
+}
+
+fn pin_cached_sprites_for_included_items(
+    plan: &PartialEncodePlan,
+    scratch: &SdfPlannerScratch,
+    atlas: &mut SdfMaskAtlas,
+) {
+    for &item_idx in &plan.included_items {
+        let Some(&op_idx) = scratch.item_to_op.get(item_idx as usize) else {
+            continue;
+        };
+        if op_idx == u32::MAX {
+            continue;
+        }
+        match &scratch.ops[op_idx as usize] {
+            PlannedOpKind::PureSdf { payload, .. }
+            | PlannedOpKind::SplitSdfAndVello { payload, .. } => {
+                pin_payload_sprites(
+                    payload,
+                    &scratch.fg_prims_arena,
+                    &scratch.sprites_arena,
+                    atlas,
+                );
+            }
+            PlannedOpKind::PureSdfOpacityGroup { children, .. } => {
+                for child in &scratch.opacity_children_arena[children.clone()] {
+                    pin_payload_sprites(
+                        &child.payload,
+                        &scratch.fg_prims_arena,
+                        &scratch.sprites_arena,
+                        atlas,
+                    );
+                }
+            }
+            PlannedOpKind::VelloOnly { .. } => {}
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

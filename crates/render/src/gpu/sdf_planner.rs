@@ -262,6 +262,7 @@ pub(super) fn plan_hybrid_frame(
     {
         if let Some(m) = scratch.cached_meta.as_mut() {
             m.scene_id = frame.scene_id;
+            m.atlas_generation = atlas.generation();
         }
         return Some(fast);
     }

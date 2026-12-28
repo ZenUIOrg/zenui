@@ -226,13 +226,49 @@ impl WgpuDevice {
                 message: String::from("external texture dimensions must be non-zero"),
             });
         }
+        if let Some(crop) = desc.source_crop {
+            let x_ok = crop
+                .x
+                .checked_add(crop.width)
+                .is_some_and(|end| crop.width > 0 && end <= desc.width);
+            let y_ok = crop
+                .y
+                .checked_add(crop.height)
+                .is_some_and(|end| crop.height > 0 && end <= desc.height);
+            if !(x_ok && y_ok) {
+                return Err(GpuError::ExternalSurfaceInvalid {
+                    message: String::from("external texture source_crop is empty or out of bounds"),
+                });
+            }
+        }
         let raw = self.alloc_raw_id();
         let handle =
             ExternalTextureHandle::new(raw, 1, self.inner.epoch).expect("non-zero external id");
         self.with_tables_write(|t| {
-            if !t.texture_views.contains_key(&view.raw()) {
+            let Some(raw_view) = t.texture_views.get(&view.raw()) else {
                 return Err(GpuError::InvalidDescriptor {
                     message: format!("unknown texture view id {}", view.raw()),
+                });
+            };
+            let tex = raw_view.texture();
+            if tex.dimension() != wgpu::TextureDimension::D2 {
+                return Err(GpuError::ExternalSurfaceInvalid {
+                    message: String::from("external texture must be 2D"),
+                });
+            }
+            if !tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+                return Err(GpuError::ExternalSurfaceInvalid {
+                    message: String::from("external texture missing TEXTURE_BINDING usage"),
+                });
+            }
+            if tex.width() != desc.width
+                || tex.height() != desc.height
+                || tex.format() != to_wgpu_format(desc.format)
+            {
+                return Err(GpuError::ExternalSurfaceInvalid {
+                    message: String::from(
+                        "external texture descriptor dimensions or format do not match backing texture",
+                    ),
                 });
             }
             t.external_textures.insert(raw, (handle, desc, Some(view)));

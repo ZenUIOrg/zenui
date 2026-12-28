@@ -73,7 +73,10 @@ pub(in super::super) fn try_rasterize_colr_glyph(
             f64::from(cb.y_max),
         ))
     } else {
-        extract_colr_bounds(font_ref, &color_glyph, location)
+        match extract_colr_bounds(font_ref, &color_glyph, location) {
+            Ok(bbox) => bbox,
+            Err(()) => return ColrRasterOutcome::TooLargeOrFailed,
+        }
     };
 
     let Some(font_bbox) = font_bbox else {
@@ -118,8 +121,11 @@ pub(in super::super) fn try_rasterize_colr_glyph(
         strip_gen,
         strip_storage,
     );
-    let _ = color_glyph.paint(location, &mut painter);
+    let paint_res = color_glyph.paint(location, &mut painter);
     painter.finish_unbalanced_stacks();
+    if paint_res.is_err() {
+        return ColrRasterOutcome::TooLargeOrFailed;
+    }
 
     let pixels = painter.into_rgba_premul();
     let padded_rgba = pack_padded_rgba8(&pixels, w, h);
@@ -194,7 +200,7 @@ fn extract_colr_bounds<'a>(
     font_ref: &'a FontRef<'a>,
     color_glyph: &ColorGlyph<'a>,
     location: LocationRef<'a>,
-) -> Option<Rect> {
+) -> Result<Option<Rect>, ()> {
     let mut ext = ColrBoundsExtractor {
         outlines: font_ref.outline_glyphs(),
         location,
@@ -205,8 +211,8 @@ fn extract_colr_bounds<'a>(
         bbox: None,
         pen: SimpleOutlinePen::default(),
     };
-    let _ = color_glyph.paint(location, &mut ext);
-    ext.bbox
+    color_glyph.paint(location, &mut ext).map_err(|_| ())?;
+    Ok(ext.bbox)
 }
 
 impl ColrBoundsExtractor<'_> {
@@ -397,10 +403,20 @@ impl<'a, 'b> ZenColrPainter<'a, 'b> {
         let Ok(cpal) = self.font_ref.cpal() else {
             return [0.0, 0.0, 0.0, a_scale];
         };
+        if palette_index >= cpal.num_palette_entries() {
+            return [0.0, 0.0, 0.0, a_scale];
+        }
         let Some(Ok(records)) = cpal.color_records_array() else {
             return [0.0, 0.0, 0.0, a_scale];
         };
-        let Some(rec) = records.get(usize::from(palette_index)) else {
+        let base = cpal
+            .color_record_indices()
+            .first()
+            .map_or(0, |idx| usize::from(idx.get()));
+        let Some(rec) = base
+            .checked_add(usize::from(palette_index))
+            .and_then(|idx| records.get(idx))
+        else {
             return [0.0, 0.0, 0.0, a_scale];
         };
         [
@@ -684,13 +700,15 @@ impl ColorPainter for ZenColrPainter<'_, '_> {
                 let inv = xf.inverse();
                 let mask = self.clips.last().cloned();
                 let span = end_angle - start_angle;
-                if !span.is_finite() {
+                if !(start_angle.is_finite() && end_angle.is_finite() && span.is_finite()) {
                     return;
                 }
                 let zero_span = span.abs() < 1e-6;
                 if zero_span && !matches!(extend, Extend::Pad) {
                     return;
                 }
+                let a0 = start_angle.rem_euclid(360.0);
+                let direct_pad = matches!(extend, Extend::Pad) && a0 + span <= 360.0;
                 for py in 0..h {
                     for px in 0..w {
                         let idx = py * w + px;
@@ -701,22 +719,12 @@ impl ColorPainter for ZenColrPainter<'_, '_> {
                         };
                         let pt = inv * Point::new(px as f64 + 0.5, py as f64 + 0.5);
                         // `skrifa` 将 Sweep 角度归一为 Y 向下顺时针度数；字体坐标 Y 向上，故取 `c0.y - pt.y` 对齐。
-                        let mut deg = (f64::from(c0.y) - pt.y)
+                        let deg = ((f64::from(c0.y) - pt.y)
                             .atan2(pt.x - f64::from(c0.x))
-                            .to_degrees() as f32;
-                        if deg < 0.0 {
-                            deg += 360.0;
-                        }
-                        let pm = if zero_span {
-                            if deg < start_angle {
-                                stops[0].1
-                            } else {
-                                stops[stops.len() - 1].1
-                            }
-                        } else {
-                            let t = (deg - start_angle) / span;
-                            eval_stops_premul(&stops, apply_extend(t, extend))
-                        };
+                            .to_degrees() as f32)
+                            .rem_euclid(360.0);
+                        let pm =
+                            eval_sweep_color(deg, a0, span, zero_span, direct_pad, extend, &stops);
                         self.blend_pixel_src_over(idx, pm, cov);
                     }
                 }
@@ -989,4 +997,188 @@ fn set_sat(mut c: [f32; 3], s: f32) -> [f32; 3] {
     }
     c[i_min] = 0.0;
     c
+}
+
+/// 统一求值 COLRv1 Sweep 渐变色标（支持 `start_angle`/`end_angle` 跨 `0°/360°` 接缝及越界区间）。
+#[inline]
+fn eval_sweep_color(
+    deg: f32,
+    a0: f32,
+    span: f32,
+    zero_span: bool,
+    direct_pad: bool,
+    extend: Extend,
+    stops: &[(f32, [f32; 4])],
+) -> [f32; 4] {
+    if zero_span {
+        return if deg < a0 {
+            stops[0].1
+        } else {
+            stops[stops.len() - 1].1
+        };
+    }
+    let t = if direct_pad {
+        (deg - a0) / span
+    } else {
+        (deg - a0).rem_euclid(360.0) / span
+    };
+    eval_stops_premul(stops, apply_extend(t, extend))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_gradient_handles_out_of_range_and_seam_crossing_angles() {
+        let stops = vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])];
+
+        // 1. `startAngle = -1.5, endAngle = -1.0` -> skrifa 归一到 `[360, 450]`（`span = 90`）。
+        let a0 = 360.0_f32.rem_euclid(360.0);
+        let c30 = eval_sweep_color(
+            30.0,
+            a0,
+            90.0,
+            false,
+            a0 + 90.0 <= 360.0,
+            Extend::Pad,
+            &stops,
+        );
+        assert!((c30[0] - (2.0 / 3.0)).abs() < 1e-4 && (c30[2] - (1.0 / 3.0)).abs() < 1e-4);
+
+        // 2. 跨 0°/360° 接缝 `[300, 420]`（`span = 120`）：`deg = 30°` 位于 `rel = 90°` -> `t = 0.75`。
+        let a0 = 300.0_f32.rem_euclid(360.0);
+        let c30 = eval_sweep_color(
+            30.0,
+            a0,
+            120.0,
+            false,
+            a0 + 120.0 <= 360.0,
+            Extend::Pad,
+            &stops,
+        );
+        assert!((c30[0] - 0.25).abs() < 1e-4 && (c30[2] - 0.75).abs() < 1e-4);
+        // `Repeat` 模式下 `deg = 180°` -> `rel = 240°` -> `t = 2.0 -> 0.0`（首色标红）。
+        let c180 = eval_sweep_color(180.0, a0, 120.0, false, false, Extend::Repeat, &stops);
+        assert!((c180[0] - 1.0).abs() < 1e-4 && c180[2].abs() < 1e-4);
+
+        // 3. 零跨度 Pad：`start_angle = 450°` 归一为 `90°`，`deg = 30°` 取首色，`deg = 120°` 取尾色。
+        let a0 = 450.0_f32.rem_euclid(360.0);
+        assert_eq!(
+            eval_sweep_color(30.0, a0, 0.0, true, true, Extend::Pad, &stops),
+            stops[0].1
+        );
+        assert_eq!(
+            eval_sweep_color(120.0, a0, 0.0, true, true, Extend::Pad, &stops),
+            stops[1].1
+        );
+    }
+
+    #[test]
+    fn malformed_cyclic_colrv1_paint_graph_returns_failed_not_empty_or_rendered() {
+        // 构造最小合法 SFNT，其中 COLRv1 PaintColrGlyph 指向自身形成环，触发 `PaintError::PaintCycleDetected`。
+        fn push_be16(v: &mut Vec<u8>, x: u16) {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        fn push_be32(v: &mut Vec<u8>, x: u32) {
+            v.extend_from_slice(&x.to_be_bytes());
+        }
+        fn push_be24(v: &mut Vec<u8>, x: u32) {
+            let b = x.to_be_bytes();
+            v.extend_from_slice(&b[1..4]);
+        }
+
+        let mut head = vec![0_u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5_u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000_u16.to_be_bytes()); // upem = 1000
+        let maxp = {
+            let mut m = Vec::new();
+            push_be32(&mut m, 0x0000_5000);
+            push_be16(&mut m, 2); // numGlyphs = 2
+            m
+        };
+        let cpal = {
+            let mut c = Vec::new();
+            push_be16(&mut c, 0);
+            push_be16(&mut c, 1);
+            push_be16(&mut c, 1);
+            push_be16(&mut c, 1);
+            push_be32(&mut c, 14);
+            push_be16(&mut c, 0);
+            c.extend_from_slice(&[0, 0, 255, 255]);
+            c
+        };
+        // COLR v1: BaseGlyphList 在偏移 34，单条 glyph 1 -> PaintColrGlyph(glyphID = 1) 自环！
+        let colr = {
+            let mut c = Vec::new();
+            push_be16(&mut c, 1); // version = 1
+            push_be16(&mut c, 0); // numBaseGlyphRecords
+            push_be32(&mut c, 0); // baseGlyphRecordsOffset
+            push_be32(&mut c, 0); // layerRecordsOffset
+            push_be16(&mut c, 0); // numLayerRecords
+            push_be32(&mut c, 34); // baseGlyphListOffset
+            push_be32(&mut c, 0); // layerListOffset
+            push_be32(&mut c, 0); // clipListOffset
+            push_be32(&mut c, 0); // varIndexMapOffset
+            push_be32(&mut c, 0); // itemVariationStoreOffset
+            debug_assert_eq!(c.len(), 34);
+            // BaseGlyphList: count = 1, record { glyphID = 1, paintOffset = 10 }
+            push_be32(&mut c, 1);
+            push_be16(&mut c, 1);
+            push_be32(&mut c, 10);
+            // PaintColrGlyph (format = 11) -> glyphID = 1（自环）
+            c.push(11);
+            push_be16(&mut c, 1);
+            // 附加冗余字节确保格式表长度充裕
+            push_be24(&mut c, 0);
+            c
+        };
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"COLR", colr),
+            (*b"CPAL", cpal),
+            (*b"head", head),
+            (*b"maxp", maxp),
+        ];
+        tables.sort_by_key(|(t, _)| *t);
+        let n = tables.len() as u16;
+        let mut sfnt = Vec::new();
+        push_be32(&mut sfnt, 0x0001_0000);
+        push_be16(&mut sfnt, n);
+        push_be16(&mut sfnt, 64);
+        push_be16(&mut sfnt, 2);
+        push_be16(&mut sfnt, 0);
+        let mut off = 12 + usize::from(n) * 16;
+        for (tag, data) in &tables {
+            sfnt.extend_from_slice(tag);
+            push_be32(&mut sfnt, 0);
+            push_be32(&mut sfnt, off as u32);
+            push_be32(&mut sfnt, data.len() as u32);
+            off += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            sfnt.extend_from_slice(data);
+            while !sfnt.len().is_multiple_of(4) {
+                sfnt.push(0);
+            }
+        }
+        let font_ref = FontRef::from_index(&sfnt, 0).expect("synthetic cyclic colr font");
+        let mut strip_gen = StripGenerator::new(64, 64, vello_common::fearless_simd::Level::new());
+        let mut strip_storage = StripStorage::default();
+        let out = try_rasterize_colr_glyph(
+            &font_ref,
+            1,
+            48.0,
+            0.0,
+            &[],
+            [0, 0, 0, 255],
+            &mut strip_gen,
+            &mut strip_storage,
+        );
+        assert!(
+            matches!(out, ColrRasterOutcome::TooLargeOrFailed),
+            "cyclic COLRv1 paint error must return TooLargeOrFailed instead of Empty/Rendered"
+        );
+    }
 }

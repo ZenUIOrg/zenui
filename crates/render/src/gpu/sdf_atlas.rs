@@ -144,6 +144,8 @@ pub(super) enum ColorGlyphSlot {
         rect: AtlasRect,
         dest_rel_bounds: [f32; 4],
         use_linear: bool,
+        /// `true` 表示来自 `CBDT`/`CBLC`/`sbix` 位图（尚未在瓦片内烘焙 `skew_tan`，发射时经精灵基底施加）。
+        is_bitmap: bool,
     },
     /// 不支持原始位图但存在可见单色轮廓时的 `MaskR8` 轮廓回退（不计入 `glyph_fallbacks`）。
     Mono(AtlasRect),
@@ -151,19 +153,27 @@ pub(super) enum ColorGlyphSlot {
     NeedsTofu,
 }
 
-impl ColorGlyphSlot {
+/// 彩色字形表解析缓存项（仅记录 `COLR`/`Bitmap` 层结果；轮廓回退实时委托 `glyph_cache`，避免 4× 亚像素重复缓存）。
+#[derive(Clone, Copy, Debug)]
+enum ColorGlyphCacheEntry {
+    Empty,
+    Color {
+        rect: AtlasRect,
+        dest_rel_bounds: [f32; 4],
+        use_linear: bool,
+        is_bitmap: bool,
+    },
+    NeedsTofu,
+    FallbackToMono {
+        had_unsupported_bitmap: bool,
+    },
+}
+
+impl ColorGlyphCacheEntry {
     #[inline]
     fn color_page(self) -> Option<u16> {
         match self {
             Self::Color { rect, .. } => Some(rect.page),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn mask_page(self) -> Option<u16> {
-        match self {
-            Self::Mono(rect) => Some(rect.page),
             _ => None,
         }
     }
@@ -223,7 +233,7 @@ struct GlyphAtlasKey {
     smoothing: GlyphSmoothingMode,
     subpixel_x: u8,
     skew_tan_bits: u32,
-    embolden: bool,
+    embolden_amt_bits: u32,
     coords: SmallCoords,
 }
 
@@ -233,10 +243,7 @@ struct ColorGlyphAtlasKey {
     font_index: u32,
     glyph_id: u32,
     size_bits: u32,
-    smoothing: GlyphSmoothingMode,
-    subpixel_x: u8,
     skew_tan_bits: u32,
-    embolden: bool,
     context_rgba: [u8; 4],
     coords: SmallCoords,
 }
@@ -357,7 +364,7 @@ pub(super) struct SdfMaskAtlas {
     generation: u64,
     glyph_cache: HashMap<GlyphAtlasKey, AtlasSlot>,
     lcd_glyph_cache: HashMap<GlyphAtlasKey, AtlasSlot>,
-    color_glyph_cache: HashMap<ColorGlyphAtlasKey, ColorGlyphSlot>,
+    color_glyph_cache: HashMap<ColorGlyphAtlasKey, ColorGlyphCacheEntry>,
     tofu_cache: HashMap<TofuAtlasKey, AtlasRect>,
     icon_cache: HashMap<IconAtlasKey, AtlasSlot>,
     hint_cache: Vec<(HintCacheKey, HintingInstance)>,
@@ -508,8 +515,6 @@ impl SdfMaskAtlas {
                 self.glyph_cache.retain(|_, s| s.page() != Some(page));
                 self.icon_cache.retain(|_, s| s.page() != Some(page));
                 self.tofu_cache.retain(|_, r| r.page != page);
-                self.color_glyph_cache
-                    .retain(|_, s| s.mask_page() != Some(page));
             }
             AtlasPageKind::LcdRgba8 => {
                 self.lcd_glyph_cache.retain(|_, s| s.page() != Some(page));
@@ -536,7 +541,7 @@ impl SdfMaskAtlas {
         smoothing: GlyphSmoothingMode,
         subpixel_x: u8,
         skew_tan: f32,
-        embolden: bool,
+        embolden_amt_phys: f32,
         normalized_coords: &[i16],
     ) -> Result<AtlasSlot, MonoGlyphMiss> {
         if !(phys_size.is_finite() && phys_size > 0.0 && phys_size <= 256.0) {
@@ -548,6 +553,11 @@ impl SdfMaskAtlas {
         } else {
             skew_tan
         };
+        let norm_embolden = if embolden_amt_phys.is_finite() && embolden_amt_phys > 0.0 {
+            embolden_amt_phys
+        } else {
+            0.0
+        };
         let coords = SmallCoords::from_bits_slice(normalized_coords);
         let key = GlyphAtlasKey {
             font_id: font.data.id(),
@@ -557,7 +567,7 @@ impl SdfMaskAtlas {
             smoothing,
             subpixel_x: subpixel_x.min(3),
             skew_tan_bits: norm_skew.to_bits(),
-            embolden,
+            embolden_amt_bits: norm_embolden.to_bits(),
             coords: coords.clone(),
         };
         if let Some(&slot) = self.glyph_cache.get(&key) {
@@ -573,7 +583,7 @@ impl SdfMaskAtlas {
             norm_size,
             smoothing,
             norm_skew,
-            embolden,
+            norm_embolden,
             normalized_coords,
             coords,
         )? {
@@ -639,7 +649,7 @@ impl SdfMaskAtlas {
         smoothing: GlyphSmoothingMode,
         subpixel_x: u8,
         skew_tan: f32,
-        embolden: bool,
+        embolden_amt_phys: f32,
         normalized_coords: &[i16],
     ) -> Result<AtlasSlot, MonoGlyphMiss> {
         if !(phys_size.is_finite() && phys_size > 0.0 && phys_size <= 256.0) {
@@ -651,6 +661,11 @@ impl SdfMaskAtlas {
         } else {
             skew_tan
         };
+        let norm_embolden = if embolden_amt_phys.is_finite() && embolden_amt_phys > 0.0 {
+            embolden_amt_phys
+        } else {
+            0.0
+        };
         let coords = SmallCoords::from_bits_slice(normalized_coords);
         let key = GlyphAtlasKey {
             font_id: font.data.id(),
@@ -660,7 +675,7 @@ impl SdfMaskAtlas {
             smoothing,
             subpixel_x: subpixel_x.min(3),
             skew_tan_bits: norm_skew.to_bits(),
-            embolden,
+            embolden_amt_bits: norm_embolden.to_bits(),
             coords: coords.clone(),
         };
         if let Some(&slot) = self.lcd_glyph_cache.get(&key) {
@@ -676,7 +691,7 @@ impl SdfMaskAtlas {
             norm_size,
             smoothing,
             norm_skew,
-            embolden,
+            norm_embolden,
             normalized_coords,
             coords,
         )? {
@@ -753,7 +768,7 @@ impl SdfMaskAtlas {
         smoothing: GlyphSmoothingMode,
         subpixel_x: u8,
         skew_tan: f32,
-        embolden: bool,
+        embolden_amt_phys: f32,
         context_rgba: [u8; 4],
         normalized_coords: &[i16],
     ) -> Option<ColorGlyphSlot> {
@@ -771,24 +786,42 @@ impl SdfMaskAtlas {
             font_index: font.index,
             glyph_id,
             size_bits: phys_size.to_bits(),
-            smoothing,
-            subpixel_x: subpixel_x.min(3),
             skew_tan_bits: norm_skew.to_bits(),
-            embolden,
             context_rgba,
             coords,
         };
-        if let Some(&slot) = self.color_glyph_cache.get(&key) {
-            match slot {
-                ColorGlyphSlot::Color { rect, .. } => {
+        if let Some(&entry) = self.color_glyph_cache.get(&key) {
+            return match entry {
+                ColorGlyphCacheEntry::Color {
+                    rect,
+                    dest_rel_bounds,
+                    use_linear,
+                    is_bitmap,
+                } => {
                     self.color_pool.pin_page(rect.page, self.frame_seq);
+                    Some(ColorGlyphSlot::Color {
+                        rect,
+                        dest_rel_bounds,
+                        use_linear,
+                        is_bitmap,
+                    })
                 }
-                ColorGlyphSlot::Mono(rect) => {
-                    self.mask_pool.pin_page(rect.page, self.frame_seq);
-                }
-                ColorGlyphSlot::Empty | ColorGlyphSlot::NeedsTofu => {}
-            }
-            return Some(slot);
+                ColorGlyphCacheEntry::Empty => Some(ColorGlyphSlot::Empty),
+                ColorGlyphCacheEntry::NeedsTofu => Some(ColorGlyphSlot::NeedsTofu),
+                ColorGlyphCacheEntry::FallbackToMono {
+                    had_unsupported_bitmap,
+                } => self.resolve_color_mono_fallback(
+                    font,
+                    glyph_id,
+                    phys_size,
+                    smoothing,
+                    subpixel_x,
+                    norm_skew,
+                    embolden_amt_phys,
+                    normalized_coords,
+                    had_unsupported_bitmap,
+                ),
+            };
         }
 
         let font_ref = FontRef::from_index(font.data.data(), font.index).ok()?;
@@ -843,16 +876,25 @@ impl SdfMaskAtlas {
                     bearing_x: 0,
                     bearing_y: 0,
                 };
-                let slot = ColorGlyphSlot::Color {
+                self.color_glyph_cache.insert(
+                    key,
+                    ColorGlyphCacheEntry::Color {
+                        rect,
+                        dest_rel_bounds: tile.dest_rel_bounds,
+                        use_linear: tile.use_linear,
+                        is_bitmap: false,
+                    },
+                );
+                return Some(ColorGlyphSlot::Color {
                     rect,
                     dest_rel_bounds: tile.dest_rel_bounds,
                     use_linear: tile.use_linear,
-                };
-                self.color_glyph_cache.insert(key, slot);
-                return Some(slot);
+                    is_bitmap: false,
+                });
             }
             ColrRasterOutcome::Empty => {
-                self.color_glyph_cache.insert(key, ColorGlyphSlot::Empty);
+                self.color_glyph_cache
+                    .insert(key, ColorGlyphCacheEntry::Empty);
                 return Some(ColorGlyphSlot::Empty);
             }
             ColrRasterOutcome::TooLargeOrFailed => return None,
@@ -887,27 +929,66 @@ impl SdfMaskAtlas {
                     bearing_x: 0,
                     bearing_y: 0,
                 };
-                let slot = ColorGlyphSlot::Color {
+                self.color_glyph_cache.insert(
+                    key,
+                    ColorGlyphCacheEntry::Color {
+                        rect,
+                        dest_rel_bounds: tile.dest_rel_bounds,
+                        use_linear: tile.use_linear,
+                        is_bitmap: true,
+                    },
+                );
+                return Some(ColorGlyphSlot::Color {
                     rect,
                     dest_rel_bounds: tile.dest_rel_bounds,
                     use_linear: tile.use_linear,
-                };
-                self.color_glyph_cache.insert(key, slot);
-                return Some(slot);
+                    is_bitmap: true,
+                });
             }
             BitmapGlyphOutcome::OversizedNeedsTofu => {
                 self.color_glyph_cache
-                    .insert(key, ColorGlyphSlot::NeedsTofu);
+                    .insert(key, ColorGlyphCacheEntry::NeedsTofu);
                 return Some(ColorGlyphSlot::NeedsTofu);
             }
             BitmapGlyphOutcome::UnsupportedOrCorrupt => {
                 had_unsupported_bitmap = true;
             }
-            BitmapGlyphOutcome::TileTooLarge => return None,
             BitmapGlyphOutcome::None => {}
         }
 
-        // 3. 回退单色轮廓（如含轮廓的普通字符与不支持原始位图但有轮廓的回退字形）。
+        // 3. 缓存“退回单色轮廓”决策并委托 `glyph_cache` 按精确亚像素与 `FontEmbolden` 求值。
+        self.color_glyph_cache.insert(
+            key,
+            ColorGlyphCacheEntry::FallbackToMono {
+                had_unsupported_bitmap,
+            },
+        );
+        self.resolve_color_mono_fallback(
+            font,
+            glyph_id,
+            phys_size,
+            smoothing,
+            subpixel_x,
+            norm_skew,
+            embolden_amt_phys,
+            normalized_coords,
+            had_unsupported_bitmap,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_color_mono_fallback(
+        &mut self,
+        font: &parley::FontData,
+        glyph_id: u32,
+        phys_size: f32,
+        smoothing: GlyphSmoothingMode,
+        subpixel_x: u8,
+        norm_skew: f32,
+        embolden_amt_phys: f32,
+        normalized_coords: &[i16],
+        had_unsupported_bitmap: bool,
+    ) -> Option<ColorGlyphSlot> {
         match self.get_or_rasterize_glyph(
             font,
             glyph_id,
@@ -915,29 +996,16 @@ impl SdfMaskAtlas {
             smoothing,
             subpixel_x,
             norm_skew,
-            embolden,
+            embolden_amt_phys,
             normalized_coords,
         ) {
-            Ok(AtlasSlot::Occupied(rect)) => {
-                let slot = ColorGlyphSlot::Mono(rect);
-                self.color_glyph_cache.insert(key, slot);
-                Some(slot)
-            }
-            Ok(AtlasSlot::Empty) => {
-                // 不支持的原始位图若轮廓为空（无可见笔画），按契约必须绘制确定性豆腐块而非静默留白。
-                let slot = if had_unsupported_bitmap {
-                    ColorGlyphSlot::NeedsTofu
-                } else {
-                    ColorGlyphSlot::Empty
-                };
-                self.color_glyph_cache.insert(key, slot);
-                Some(slot)
-            }
-            Err(MonoGlyphMiss::NoOutline) => {
-                self.color_glyph_cache
-                    .insert(key, ColorGlyphSlot::NeedsTofu);
-                Some(ColorGlyphSlot::NeedsTofu)
-            }
+            Ok(AtlasSlot::Occupied(rect)) => Some(ColorGlyphSlot::Mono(rect)),
+            Ok(AtlasSlot::Empty) => Some(if had_unsupported_bitmap {
+                ColorGlyphSlot::NeedsTofu
+            } else {
+                ColorGlyphSlot::Empty
+            }),
+            Err(MonoGlyphMiss::NoOutline) => Some(ColorGlyphSlot::NeedsTofu),
             Err(MonoGlyphMiss::OversizedOrFull) => None,
         }
     }
@@ -952,7 +1020,7 @@ impl SdfMaskAtlas {
         if w == 0 || h == 0 || w > MAX_TILE_DIM || h > MAX_TILE_DIM {
             return None;
         }
-        let sw = stroke_w.clamp(1.0, 4.0);
+        let sw = stroke_w.clamp(0.5, 4.0);
         let key = TofuAtlasKey {
             w,
             h,
@@ -996,7 +1064,7 @@ impl SdfMaskAtlas {
         norm_size: f32,
         smoothing: GlyphSmoothingMode,
         norm_skew: f32,
-        embolden: bool,
+        embolden_amt_phys: f32,
         normalized_coords: &[i16],
         coords: SmallCoords,
     ) -> Result<OutlinePrep, MonoGlyphMiss> {
@@ -1024,47 +1092,51 @@ impl SdfMaskAtlas {
 
         let mut unhinted_scale = 1.0_f64;
         self.outline_scratch.path.truncate(0);
-        let draw_ok = match smoothing {
-            GlyphSmoothingMode::HintedSmooth => {
-                let hint_key = HintCacheKey {
-                    font_id: font.data.id(),
-                    font_index: font.index,
-                    size_bits: norm_size.to_bits(),
-                    coords,
-                };
-                let hinter = get_or_create_hinter(
-                    &mut self.hint_cache,
-                    hint_key,
-                    &outlines,
-                    norm_size,
-                    skrifa_coords,
-                )
-                .ok_or(MonoGlyphMiss::NoOutline)?;
+        let hinted_ok = if matches!(smoothing, GlyphSmoothingMode::HintedSmooth) {
+            let hint_key = HintCacheKey {
+                font_id: font.data.id(),
+                font_index: font.index,
+                size_bits: norm_size.to_bits(),
+                coords,
+            };
+            get_or_create_hinter(
+                &mut self.hint_cache,
+                hint_key,
+                &outlines,
+                norm_size,
+                skrifa_coords,
+            )
+            .is_some_and(|hinter| {
                 outline
                     .draw(
                         DrawSettings::hinted(hinter, false),
                         &mut self.outline_scratch,
                     )
                     .is_ok()
+            })
+        } else {
+            false
+        };
+        let draw_ok = if hinted_ok {
+            true
+        } else {
+            self.outline_scratch.path.truncate(0);
+            let upem = f32::from(
+                font_ref
+                    .head()
+                    .map_err(|_| MonoGlyphMiss::NoOutline)?
+                    .units_per_em(),
+            );
+            if !(upem.is_finite() && upem > 0.0) {
+                return Err(MonoGlyphMiss::NoOutline);
             }
-            GlyphSmoothingMode::UnhintedSmooth | GlyphSmoothingMode::Aliased => {
-                let upem = f32::from(
-                    font_ref
-                        .head()
-                        .map_err(|_| MonoGlyphMiss::NoOutline)?
-                        .units_per_em(),
-                );
-                if !(upem.is_finite() && upem > 0.0) {
-                    return Err(MonoGlyphMiss::NoOutline);
-                }
-                unhinted_scale = f64::from(norm_size / upem);
-                outline
-                    .draw(
-                        DrawSettings::unhinted(Size::new(upem), LocationRef::new(skrifa_coords)),
-                        &mut self.outline_scratch,
-                    )
-                    .is_ok()
-            }
+            unhinted_scale = f64::from(norm_size / upem);
+            outline
+                .draw(
+                    DrawSettings::unhinted(Size::new(upem), LocationRef::new(skrifa_coords)),
+                    &mut self.outline_scratch,
+                )
+                .is_ok()
         };
         if !draw_ok {
             return Err(MonoGlyphMiss::NoOutline);
@@ -1077,9 +1149,9 @@ impl SdfMaskAtlas {
         let scale_flip = Affine::scale_non_uniform(unhinted_scale, -unhinted_scale);
         self.outline_scratch.path.apply_affine(scale_flip);
 
-        // 合成加粗（`FontEmbolden`）：在物理像素空间按字号比例向外扩张轮廓，随后再施加水平斜切。
-        if embolden {
-            let amt = (f64::from(norm_size) * 0.02).clamp(0.25, 2.0);
+        // 合成加粗（`FontEmbolden`）：调用方已按逻辑字号夹紧再乘缩放比得到物理扩张量，保持 HiDPI 与 Vello 一致。
+        if embolden_amt_phys > 0.0 {
+            let amt = f64::from(embolden_amt_phys);
             self.outline_scratch.path = expand_path(
                 &self.outline_scratch.path,
                 Diagonal2::new(amt, amt),
@@ -1310,7 +1382,7 @@ mod tests {
                     GlyphSmoothingMode::HintedSmooth,
                     0,
                     0.0,
-                    false,
+                    0.0,
                     &[],
                 )
                 .expect("hinted");
@@ -1322,7 +1394,7 @@ mod tests {
                     GlyphSmoothingMode::UnhintedSmooth,
                     0,
                     0.0,
-                    false,
+                    0.0,
                     &[],
                 )
                 .expect("unhinted");
@@ -1334,7 +1406,7 @@ mod tests {
                     GlyphSmoothingMode::UnhintedSmooth,
                     0,
                     0.0,
-                    true,
+                    0.4,
                     &[],
                 )
                 .expect("bold");
@@ -1346,7 +1418,7 @@ mod tests {
                     GlyphSmoothingMode::Aliased,
                     0,
                     0.0,
-                    false,
+                    0.0,
                     &[],
                 )
                 .expect("aliased");

@@ -571,7 +571,12 @@ fn try_build_element_sdf_foreground_inner(
                         } else {
                             0.0
                         };
-                        let embolden = run.embolden();
+                        let embolden_amt_phys = if run.embolden() {
+                            (crate::paint::font_embolden_logical_amount(run.font_size())
+                                * f64::from(sx)) as f32
+                        } else {
+                            0.0
+                        };
                         let coords = run.normalized_coords();
                         for &glyph in run.glyphs() {
                             let px = f64::from(glyph.x) * f64::from(sx) + f64::from(tx);
@@ -599,7 +604,7 @@ fn try_build_element_sdf_foreground_inner(
                                         smoothing,
                                         subpixel_x,
                                         skew_tan,
-                                        embolden,
+                                        embolden_amt_phys,
                                         coords,
                                     )
                                 } else {
@@ -610,7 +615,7 @@ fn try_build_element_sdf_foreground_inner(
                                         smoothing,
                                         subpixel_x,
                                         skew_tan,
-                                        embolden,
+                                        embolden_amt_phys,
                                         coords,
                                     )
                                 };
@@ -665,7 +670,7 @@ fn try_build_element_sdf_foreground_inner(
                                     smoothing,
                                     subpixel_x,
                                     skew_tan,
-                                    embolden,
+                                    embolden_amt_phys,
                                     text_rgba,
                                     coords,
                                 )?;
@@ -689,18 +694,9 @@ fn try_build_element_sdf_foreground_inner(
                                     ColorGlyphSlot::Color {
                                         rect: ar,
                                         dest_rel_bounds,
-                                        use_linear,
+                                        use_linear: base_linear,
+                                        is_bitmap,
                                     } => {
-                                        let gx0 = if use_linear {
-                                            (px as f32) + dest_rel_bounds[0]
-                                        } else {
-                                            (px.round() as f32) + dest_rel_bounds[0]
-                                        };
-                                        let gy0 = if use_linear {
-                                            (py as f32) + dest_rel_bounds[1]
-                                        } else {
-                                            (py.round() as f32) + dest_rel_bounds[1]
-                                        };
                                         let gw = dest_rel_bounds[2] - dest_rel_bounds[0];
                                         let gh = dest_rel_bounds[3] - dest_rel_bounds[1];
                                         if !(gw.is_finite()
@@ -710,22 +706,61 @@ fn try_build_element_sdf_foreground_inner(
                                         {
                                             continue;
                                         }
-                                        let (ox, oy, aw, ah, uv_rect, linear_flag) = if use_linear {
-                                            // 向外各扩 1 个源纹素以对齐 `uv_padded()` 的透明保护环，避免双线性缩边或渗色。
-                                            let pad_x = gw / f32::from(ar.w.max(1));
-                                            let pad_y = gh / f32::from(ar.h.max(1));
-                                            (
-                                                gx0 - pad_x,
-                                                gy0 - pad_y,
-                                                gw + 2.0 * pad_x,
-                                                gh + 2.0 * pad_y,
-                                                ar.uv_padded(),
-                                                1.0_f32,
-                                            )
-                                        } else {
-                                            (gx0, gy0, gw, gh, ar.uv_tight(), 0.0_f32)
-                                        };
-                                        let gb = [ox, oy, ox + aw, oy + ah];
+                                        let gx0 = (px as f32) + dest_rel_bounds[0];
+                                        let gy0 = (py as f32) + dest_rel_bounds[1];
+                                        let has_bitmap_skew = is_bitmap && skew_tan != 0.0;
+                                        let is_fractional = (gx0 - gx0.round()).abs() > 1e-3
+                                            || (gy0 - gy0.round()).abs() > 1e-3;
+                                        let use_linear =
+                                            base_linear || is_fractional || has_bitmap_skew;
+                                        let (origin_axis_x, axis_y_flags, uv_rect, gb) =
+                                            if use_linear {
+                                                // 向外各扩 1 个源纹素以对齐 `uv_padded()` 的透明保护环，避免双线性缩边或渗色。
+                                                let pad_x = gw / f32::from(ar.w.max(1));
+                                                let pad_y = gh / f32::from(ar.h.max(1));
+                                                let aw = gw + 2.0 * pad_x;
+                                                let ah = gh + 2.0 * pad_y;
+                                                if has_bitmap_skew {
+                                                    // 绕基线原点 `(px, py)` 施加与单色轮廓同向的水平斜切 `x' = x - skew_tan * y`。
+                                                    let rx0 = dest_rel_bounds[0] - pad_x;
+                                                    let ry0 = dest_rel_bounds[1] - pad_y;
+                                                    let ox = (px as f32) + rx0 - skew_tan * ry0;
+                                                    let oy = (py as f32) + ry0;
+                                                    let ay_x = -skew_tan * ah;
+                                                    let min_x = ox
+                                                        .min(ox + aw)
+                                                        .min(ox + ay_x)
+                                                        .min(ox + aw + ay_x);
+                                                    let max_x = ox
+                                                        .max(ox + aw)
+                                                        .max(ox + ay_x)
+                                                        .max(ox + aw + ay_x);
+                                                    (
+                                                        [ox, oy, aw, 0.0],
+                                                        [ay_x, ah, 1.0, 1.0],
+                                                        ar.uv_padded(),
+                                                        [min_x, oy, max_x, oy + ah],
+                                                    )
+                                                } else {
+                                                    let ox = gx0 - pad_x;
+                                                    let oy = gy0 - pad_y;
+                                                    (
+                                                        [ox, oy, aw, 0.0],
+                                                        [0.0, ah, 1.0, 1.0],
+                                                        ar.uv_padded(),
+                                                        [ox, oy, ox + aw, oy + ah],
+                                                    )
+                                                }
+                                            } else {
+                                                let ox = gx0.round();
+                                                let oy = gy0.round();
+                                                (
+                                                    [ox, oy, gw, 0.0],
+                                                    [0.0, gh, 0.0, 1.0],
+                                                    ar.uv_tight(),
+                                                    [ox, oy, ox + gw, oy + gh],
+                                                )
+                                            };
                                         let clipped = intersect_rect4(gb, text_clip_phys);
                                         if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
                                             continue;
@@ -745,8 +780,8 @@ fn try_build_element_sdf_foreground_inner(
                                         sprites.push(SpriteInstance {
                                             page_kind: ar.kind,
                                             page: ar.page,
-                                            origin_axis_x: [ox, oy, aw, 0.0],
-                                            axis_y_flags: [0.0, ah, linear_flag, 1.0],
+                                            origin_axis_x,
+                                            axis_y_flags,
                                             uv_rect,
                                             clip_rect: text_clip_phys,
                                             color: [1.0, 1.0, 1.0, 1.0],
@@ -1174,7 +1209,7 @@ fn emit_tofu_sprite(
     if right <= left || bottom <= top {
         return Some(());
     }
-    let stroke_w = ((size * 0.08).clamp(1.0, 2.0) * sx).clamp(1.0, 4.0);
+    let stroke_w = ((size * 0.08).clamp(1.0, 2.0) * sx).clamp(0.5, 4.0);
     let half_pad = (stroke_w * 0.5).ceil();
     let gx0 = (left - half_pad).floor();
     let gy0 = (top - half_pad).floor();

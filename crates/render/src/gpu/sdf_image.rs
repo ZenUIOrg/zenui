@@ -1,6 +1,6 @@
 //! 原生 `sdf_image` 2D 图像/外部纹理管线与双源混合 `sdf_lcd_text` 管线构建器（`#![forbid(unsafe_code)]`）。
 //!
-//! - [`ImageInstance`]：112 B 顶点实例数据 + `texture_key` 句柄，支持 `object-fit`、四角精确解析圆角裁剪、
+//! - [`ImageInstance`]：112 B 顶点实例数据 + `texture_id` 句柄，支持 `object-fit`、四角精确解析圆角裁剪、
 //!   `source_crop` 半纹素夹紧、全部 [`ExternalAlphaMode`] 与 [`ExternalOrientation`]；
 //! - [`create_image_pipeline`] 与 [`create_lcd_text_pipeline`] 均复用 `SdfMaskAtlas` 的 `@group(1)` 静态槽位布局
 //!   与共享 `(nearest, linear)` 采样器，零额外布局与采样器开销。
@@ -36,6 +36,11 @@ use crate::scene::{PaintVisuals, ResolvedStyle};
 
 /// 图像纹理常驻缓存上限；超出时按最近最少使用驱逐非本帧纹理，避免长生命周期图片流泄漏显存。
 const MAX_RESIDENT_IMAGE_TEXTURES: usize = 512;
+
+const WGSL_SDF_SPRITE: &str = concat!(
+    include_str!("sdf_common.wgsl"),
+    include_str!("sdf_sprite.wgsl")
+);
 
 const WGSL_SDF_IMAGE: &str = concat!(
     include_str!("sdf_common.wgsl"),
@@ -107,6 +112,26 @@ pub(super) struct ImageInstance {
     pub(super) params: [f32; 4],
     /// 半纹素 UV 夹紧边界 `[min_u, min_v, max_u, max_v]`。
     pub(super) uv_clamp: [f32; 4],
+}
+
+/// 按 CSS Borders 3 规则对四角圆角做等比防重叠夹紧，满足 `sdf_common.wgsl::shape_box_area` 互不相交前提。
+fn clamp_box_radii(w: f32, h: f32, r: [f32; 4]) -> [f32; 4] {
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return [0.0; 4];
+    }
+    let mut f = 1.0_f32;
+    let pairs = [
+        (r[0] + r[1], w),
+        (r[3] + r[2], w),
+        (r[0] + r[3], h),
+        (r[1] + r[2], h),
+    ];
+    for (sum, side) in pairs {
+        if sum > side && sum > 0.0 {
+            f = f.min(side / sum);
+        }
+    }
+    [r[0] * f, r[1] * f, r[2] * f, r[3] * f]
 }
 
 #[inline]
@@ -203,6 +228,44 @@ pub(super) fn create_image_pipeline(
         .expect("sdf image pipeline")
 }
 
+/// 创建多页 `MaskR8`/`ColorRgba8` 字形与图标精灵管线（复用 `@group(1)` `atlas_bgl`）。
+pub(super) fn create_sprite_pipeline(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    atlas_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    sprite_attrs: &[VertexAttribute],
+    sprite_stride: u64,
+) -> RenderPipelineId {
+    device
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("zenui sdf sprite pipeline"),
+            bind_slot_layouts: &[vp_bgl, atlas_bgl],
+            root_constants_bytes: 0,
+            shader: ShaderModuleDescriptor {
+                label: Some("zenui sdf sprite shader"),
+                source: ShaderSourcePayload::Wgsl(WGSL_SDF_SPRITE),
+                vertex_entry: Some("vs_sprite"),
+                fragment_entry: Some("fs_sprite"),
+                compute_entry: None,
+                sha256: None,
+            },
+            vertex_buffers: &[VertexBufferLayout {
+                array_stride: sprite_stride,
+                step_mode: VertexStepMode::Instance,
+                attributes: sprite_attrs,
+            }],
+            topology: PrimitiveTopology::TriangleStrip,
+            color_targets: &[ColorTargetState {
+                format,
+                blend: BlendMode::PremultipliedSrcOver,
+                write_mask: ColorWrites::ALL,
+            }],
+            depth_stencil: None,
+        })
+        .expect("sdf sprite pipeline")
+}
+
 /// 静态门控创建双源混合 LCD 亚像素文本管线；设备不支持 `dual_source_blending` 时返回 `None`。
 pub(super) fn create_lcd_text_pipeline(
     device: &impl RenderDevice,
@@ -295,13 +358,16 @@ pub(super) fn encode_external_surface_lease_draw(
             ),
         });
     }
+    let w = (dst_rect[2] - dst_rect[0]).max(0.0);
+    let h = (dst_rect[3] - dst_rect[1]).max(0.0);
+    let clamped_radii = clamp_box_radii(w, h, radii);
     let (uv_rect, uv_clamp) = external_uv_and_clamp(desc.width, desc.height, desc.source_crop);
     let inst = ImageInstance {
         texture_id: lease.handle().id(),
         bounds: dst_rect,
         clip_rect: [0.0, 0.0, target_size.0 as f32, target_size.1 as f32],
         content_bounds: dst_rect,
-        radii,
+        radii: clamped_radii,
         uv_rect,
         params: [
             if use_linear { 1.0 } else { 0.0 },
@@ -829,341 +895,5 @@ impl ImageTextureCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gpu::atlas_pool::AtlasPageKind;
-    use crate::gpu::sdf_atlas::{AtlasSlot, GlyphSmoothingMode, SdfMaskAtlas};
-    use crate::gpu::sdf_pipeline::{SPRITE_ATTRS, SPRITE_STRIDE, SdfPipelines};
-    use crate::gpu::wgpu_backend::WgpuBackend;
-    use skrifa::FontRef;
-    use skrifa::charmap::Charmap;
-    use zenui_gpu::{
-        ColorSpace, DeviceRequest, Extent3d, ExternalSyncKind, ExternalTextureDesc,
-        LiveResourceCounts, Origin3d, RectU32, RenderBackend, TextureCopyOrigin, TextureDataLayout,
-        TextureDescriptor, TextureUsages, TextureViewDescriptor,
-    };
-
-    #[test]
-    fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks() {
-        let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
-            return;
-        };
-        // 创建 4×2 源纹理：左半 `[255, 0, 0, 128]`（直通半透红），右半 `[0, 255, 0, 255]`（绿）；
-        // 测试 `source_crop = (2, 0, 2, 2)` 仅裁剪右半绿色且在 `Linear` 采样下零红色渗入！
-        let src_tex = device
-            .create_texture(&TextureDescriptor::d2(
-                Some("ext src"),
-                4,
-                2,
-                TextureFormat::Rgba8Unorm,
-                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            ))
-            .expect("src tex");
-        let mut src_bytes = vec![0_u8; 4 * 2 * 4];
-        for y in 0..2 {
-            for x in 0..4 {
-                let off = (y * 4 + x) * 4;
-                if x < 2 {
-                    src_bytes[off..off + 4].copy_from_slice(&[255, 0, 0, 128]);
-                } else {
-                    src_bytes[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
-                }
-            }
-        }
-        device
-            .write_texture_region(
-                TextureCopyOrigin {
-                    texture: src_tex,
-                    mip_level: 0,
-                    origin: Origin3d::ZERO,
-                },
-                &src_bytes,
-                TextureDataLayout {
-                    offset: 0,
-                    bytes_per_row: 16,
-                    rows_per_image: Some(2),
-                },
-                Extent3d::d2(4, 2),
-            )
-            .expect("upload src");
-        let src_view = device
-            .create_texture_view(src_tex, &TextureViewDescriptor::default())
-            .expect("src view");
-
-        let desc = ExternalTextureDesc {
-            width: 4,
-            height: 2,
-            format: TextureFormat::Rgba8Unorm,
-            color_space: ColorSpace::LegacySrgb8,
-            alpha_mode: ExternalAlphaMode::Straight,
-            source_crop: Some(RectU32::new(2, 0, 2, 2)),
-            orientation: ExternalOrientation::Rotate90,
-            sync: ExternalSyncKind::SameQueue,
-        };
-        let ext_handle = device
-            .register_external_texture_view(desc, src_view)
-            .expect("register ext");
-        let mut lease = SurfaceLease::new(ext_handle, 1, 1, None, desc);
-        assert!(!lease.is_transient_aliasable());
-
-        let dst_tex = device
-            .create_texture(&TextureDescriptor::d2(
-                Some("ext dst"),
-                64,
-                64,
-                TextureFormat::Rgba8Unorm,
-                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            ))
-            .expect("dst tex");
-        let dst_view = device
-            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
-            .expect("dst view");
-
-        {
-            let mut pipes = SdfPipelines::new(&device, TextureFormat::Rgba8Unorm);
-            let samplers = SharedAtlasSamplers::new(&device);
-            pipes.upload_viewport_for_size((64, 64), [0, 0, 255, 255]);
-            let img_pipe = pipes.ensure_image_pipeline();
-            let mut rec = device.create_command_recorder(Some("ext lease draw"));
-            let (ext_bg, inst_buf) = encode_external_surface_lease_draw(
-                &device,
-                pipes.viewport_bg(),
-                pipes.atlas_bgl(),
-                &samplers,
-                img_pipe,
-                &lease,
-                [8.0, 8.0, 56.0, 56.0],
-                [24.0; 4],
-                1.0,
-                true,
-                dst_view,
-                (64, 64),
-                Some(ClearColor::from_straight_rgba8([0, 0, 255, 255])),
-                &mut rec,
-            )
-            .expect("encode lease");
-            let cmd = device.finish_recorder(rec);
-            device.submit(cmd).expect("submit lease");
-            device.destroy_bind_group(ext_bg);
-            device.destroy_buffer(inst_buf);
-
-            // 失效后的租约必须被消费前校验拒绝。
-            lease.invalidate();
-            let mut rec2 = device.create_command_recorder(Some("invalid lease"));
-            assert!(
-                encode_external_surface_lease_draw(
-                    &device,
-                    pipes.viewport_bg(),
-                    pipes.atlas_bgl(),
-                    &samplers,
-                    img_pipe,
-                    &lease,
-                    [8.0, 8.0, 56.0, 56.0],
-                    [0.0; 4],
-                    1.0,
-                    true,
-                    dst_view,
-                    (64, 64),
-                    None,
-                    &mut rec2,
-                )
-                .is_err()
-            );
-            let _ = device.finish_recorder(rec2);
-        }
-
-        let rb = device
-            .readback_texture(dst_tex, Extent3d::d2(64, 64), TextureFormat::Rgba8Unorm)
-            .expect("readback");
-        // 圆角外侧角点 `(9, 9)` 保持蓝色背景；中心 `(32, 32)` 为裁剪后的纯绿且零红渗入。
-        assert_eq!(rb.pixel_4(9, 9), Some([0, 0, 255, 255]));
-        assert_eq!(rb.pixel_4(32, 32), Some([0, 255, 0, 255]));
-        // 左缘 `(12, 32)` 也严格无红渗色（验证半纹素 `uv_clamp` 阻断 `Linear` 跨裁剪边界）。
-        let left_edge = rb.pixel_4(12, 32).expect("left");
-        assert_eq!(
-            left_edge[0], 0,
-            "linear clamp must block red bleed across source_crop"
-        );
-
-        device.unregister_external_texture(ext_handle);
-        device.destroy_texture_view(src_view);
-        device.destroy_texture(src_tex);
-        device.destroy_texture_view(dst_view);
-        device.destroy_texture(dst_tex);
-        assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
-    }
-
-    #[test]
-    fn gpu_dual_source_lcd_rgb_vs_bgr_swizzles_only_spatial_coverage_not_foreground_color() {
-        let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
-            return;
-        };
-        if !device.capabilities().dual_source_blending {
-            eprintln!("skipping dual-source LCD test: adapter lacks DUAL_SOURCE_BLENDING");
-            return;
-        }
-        let blob = parley::fontique::Blob::new(std::sync::Arc::new(zenui_test_support::TUFFY));
-        let font = parley::FontData::new(blob, 0);
-        let font_ref = FontRef::from_index(font.data.data(), 0).expect("tuffy");
-        let gid = Charmap::new(&font_ref).map('H').expect("gid").to_u32();
-
-        let render_with_layout = |layout: SubpixelLayout, fg: [f32; 4]| -> Vec<[u8; 4]> {
-            let mut atlas = SdfMaskAtlas::new();
-            atlas.begin_frame();
-            let AtlasSlot::Occupied(ar) = atlas
-                .get_or_rasterize_lcd_glyph(
-                    &font,
-                    gid,
-                    36.0,
-                    GlyphSmoothingMode::HintedSmooth,
-                    0,
-                    0.0,
-                    false,
-                    &[],
-                )
-                .expect("lcd glyph")
-            else {
-                panic!("expected occupied LCD glyph");
-            };
-            assert_eq!(ar.kind, AtlasPageKind::LcdRgba8);
-
-            let dst_tex = device
-                .create_texture(&TextureDescriptor::d2(
-                    Some("lcd dst"),
-                    64,
-                    64,
-                    TextureFormat::Rgba8Unorm,
-                    TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-                ))
-                .expect("lcd dst");
-            let dst_view = device
-                .create_texture_view(dst_tex, &TextureViewDescriptor::default())
-                .expect("lcd view");
-            let mut pipes = SdfPipelines::new(&device, TextureFormat::Rgba8Unorm);
-            pipes.upload_viewport_for_size((64, 64), [255, 255, 255, 255]);
-            atlas.flush_to_gpu(&device, pipes.atlas_bgl());
-            let lcd_pipe = create_lcd_text_pipeline(
-                &device,
-                pipes.viewport_bg_layout(),
-                pipes.atlas_bgl(),
-                TextureFormat::Rgba8Unorm,
-                &SPRITE_ATTRS,
-                SPRITE_STRIDE,
-            )
-            .expect("lcd pipeline");
-
-            let is_bgr = subpixel_lcd_is_bgr(
-                TargetOpacityClass::OpaqueScanout,
-                device.capabilities().dual_source_blending,
-                layout,
-            )
-            .expect("eligible");
-            let mut inst_bytes = Vec::with_capacity(SPRITE_STRIDE as usize);
-            let fields = [
-                [12.0_f32, 8.0, f32::from(ar.w), 0.0],
-                [0.0, f32::from(ar.h), 0.0, if is_bgr { 1.0 } else { 0.0 }],
-                ar.uv_tight(),
-                [0.0, 0.0, 64.0, 64.0],
-                fg,
-            ];
-            for v in fields {
-                for f in v {
-                    inst_bytes.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            let vb = device
-                .create_buffer(&BufferDescriptor {
-                    label: Some("lcd vb"),
-                    size: SPRITE_STRIDE,
-                    usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-                })
-                .expect("vb");
-            device.write_buffer(vb, 0, &inst_bytes).expect("write vb");
-
-            let mut rec = device.create_command_recorder(Some("lcd draw"));
-            let att = ColorAttachment {
-                view: dst_view,
-                load_op: LoadOp::Clear(ClearColor::WHITE),
-                store_op: StoreOp::Store,
-            };
-            rec.begin_render_pass(&RenderPassDescriptor {
-                label: Some("lcd pass"),
-                color_attachments: &[att],
-                depth_stencil_attachment: None,
-                opacity_class: TargetOpacityClass::OpaqueScanout,
-            });
-            rec.set_pipeline(lcd_pipe);
-            rec.set_bind_slots(0, pipes.viewport_bg(), &[]);
-            rec.set_bind_slots(
-                1,
-                atlas
-                    .page_bind_group(AtlasPageKind::LcdRgba8, ar.page)
-                    .expect("bg"),
-                &[],
-            );
-            rec.set_vertex_buffer(0, vb, 0, None);
-            rec.draw(0..4, 0..1);
-            rec.end_render_pass();
-            let cmd = device.finish_recorder(rec);
-            device.submit(cmd).expect("submit lcd");
-
-            let rb = device
-                .readback_texture(dst_tex, Extent3d::d2(64, 64), TextureFormat::Rgba8Unorm)
-                .expect("readback lcd");
-            let mut out = Vec::with_capacity(64 * 64);
-            for y in 0..64 {
-                for x in 0..64 {
-                    out.push(rb.pixel_4(x, y).expect("px"));
-                }
-            }
-            device.destroy_buffer(vb);
-            device.destroy_render_pipeline(lcd_pipe);
-            drop(atlas);
-            drop(pipes);
-            device.destroy_texture_view(dst_view);
-            device.destroy_texture(dst_tex);
-            out
-        };
-
-        // 1. 纯红文字在 RGB 与 BGR 屏上内部实心笔画均必须严格保持纯红 `[255, 0, 0, 255]`，绝不反色变蓝！
-        let red_rgb = render_with_layout(SubpixelLayout::Rgb, [1.0, 0.0, 0.0, 1.0]);
-        let red_bgr = render_with_layout(SubpixelLayout::Bgr, [1.0, 0.0, 0.0, 1.0]);
-        let count_pure_red = |pxs: &[[u8; 4]]| {
-            pxs.iter()
-                .filter(|p| p[0] > 240 && p[1] < 15 && p[2] < 15 && p[3] == 255)
-                .count()
-        };
-        let count_pure_blue = |pxs: &[[u8; 4]]| {
-            pxs.iter()
-                .filter(|p| p[2] > 240 && p[0] < 15 && p[1] < 15)
-                .count()
-        };
-        assert!(
-            count_pure_red(&red_rgb) > 10,
-            "RGB screen must keep solid red ink"
-        );
-        assert!(
-            count_pure_red(&red_bgr) > 10,
-            "BGR screen must keep solid red ink"
-        );
-        assert_eq!(
-            count_pure_blue(&red_bgr),
-            0,
-            "BGR screen must NEVER invert red text to blue"
-        );
-
-        // 2. 黑字在白底上，RGB 与 BGR 屏的亚像素彩边镜像互换（R/B 边缘通道差异），且 Alpha 恒为 255。
-        let black_rgb = render_with_layout(SubpixelLayout::Rgb, [0.0, 0.0, 0.0, 1.0]);
-        let black_bgr = render_with_layout(SubpixelLayout::Bgr, [0.0, 0.0, 0.0, 1.0]);
-        assert!(black_rgb.iter().all(|p| p[3] == 255));
-        assert!(black_bgr.iter().all(|p| p[3] == 255));
-        assert!(
-            black_rgb
-                .iter()
-                .zip(black_bgr.iter())
-                .any(|(a, b)| a[0] == b[2] && a[2] == b[0] && a[0] != a[2]),
-            "BGR spatial coverage swizzle must mirror R/B subpixel fringes on black text"
-        );
-        assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
-    }
-}
+#[path = "sdf_image_tests.rs"]
+mod tests;

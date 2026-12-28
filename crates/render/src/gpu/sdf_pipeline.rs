@@ -1,12 +1,13 @@
 //! 原生 GPU 实例化 SDF 渲染管线（`#![forbid(unsafe_code)]`）。
 //!
-//! 按需懒编译九条独立极简实例化管线（零动态数组、零循环展开爆炸）：
+//! 按需懒编译十条独立极简实例化管线（零动态数组、零循环展开爆炸）：
 //! - `quad_pipeline`：闭式四角独立圆角矩形、实线边框环与 2-stop sRGB 线性渐变；
 //! - `quad_dashed_pipeline`：虚线边框特化管线（仅当帧内存在虚线边框时按需编译，零启动编译开销）；
 //! - `shadow_ring_pipeline`：闭式单调包含锐利内外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
 //! - `shadow_blur_pipeline`：Spandrel 卷积分解四角圆角模糊外/内阴影（`96×96×32 R16Float` 3D LUT + 八分象限交换 `GL10` 及自动纯 `GL10` 回退）；
 //! - `shadow_sharp_offset_pipeline`：偏移圆角锐利外/内阴影（自适应轴无数组求积，仅极罕见场景按需编译）；
 //! - `sprite_pipeline`：多页格式分离 `MaskR8` / `ColorRgba8` 字形与仿射旋转图标精灵管线（最近邻/双线性双采样）；
+//! - `lcd_text_pipeline`：双源混合 `LcdRgba8` 亚像素文本管线（静态门控仅在支持 `dual_source_blending` 且不透明主目标启用）；
 //! - `image_pipeline`：原生 2D 图像与外部 [`zenui_gpu::SurfaceLease`] 纹理管线（`object-fit` + 四角精确解析圆角裁剪）；
 //! - `clear_pipeline`：全屏三角形无混合裁剪清屏管线，支撑零 `scratch` 纯 SDF 局部提交；
 //! - `layer_blit_pipeline`：纯 SDF 隔离不透明度组离屏图层贴回管线。
@@ -31,7 +32,8 @@ use zenui_gpu::{
 use super::atlas_pool::AtlasPageKind;
 use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
-    IMAGE_STRIDE, ImageInstance, create_image_pipeline, create_lcd_text_pipeline, pack_image,
+    IMAGE_STRIDE, ImageInstance, create_image_pipeline, create_lcd_text_pipeline,
+    create_sprite_pipeline, pack_image,
 };
 use super::spandrel_lut::{SPANDREL_LUT_UV_DIM, SpandrelLutGpu};
 use super::wgpu_backend::WgpuDevice;
@@ -91,10 +93,6 @@ fn spandrel_phi_eval(un: f32, vn: f32, rn: f32) -> f32 {
 const WGSL_SDF_SHADOW_SHARP_OFFSET: &str = concat!(
     include_str!("sdf_common.wgsl"),
     include_str!("sdf_shadow_sharp_offset.wgsl")
-);
-const WGSL_SDF_SPRITE: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_sprite.wgsl")
 );
 const WGSL_SDF_LAYER: &str = concat!(
     include_str!("sdf_common.wgsl"),
@@ -212,13 +210,13 @@ pub(super) struct SpriteInstance {
     pub(super) page: u16,
     /// `[origin_x, origin_y, axis_x.x, axis_x.y]`（物理像素）。
     pub(super) origin_axis_x: [f32; 4],
-    /// `[axis_y.x, axis_y.y, use_linear (> 0.5 双线性), mode (0 = R8 掩码着色, 1 = RGBA 预乘彩色)]`。
+    /// `[axis_y.x, axis_y.y, use_linear (> 0.5 双线性), mode (R8=0 / ColorRgba8=1 / LcdRgba8: 0=RGB, 1=BGR)]`。
     pub(super) axis_y_flags: [f32; 4],
     /// `[u0, v0, u1, v1]`（1024×1024 图集归一化 UV）。
     pub(super) uv_rect: [f32; 4],
     /// 物理像素裁剪盒 `[x0, y0, x1, y1]`。
     pub(super) clip_rect: [f32; 4],
-    /// 直通 RGBA 颜色 `[0..1]`（`mode = 1` 时忽略）。
+    /// 直通 RGBA 颜色 `[0..1]`（`ColorRgba8` 模式仅用 `.a` 作不透明度因子）。
     pub(super) color: [f32; 4],
 }
 
@@ -621,41 +619,6 @@ fn create_shadow_pipeline(
         .expect("sdf shadow pipeline")
 }
 
-fn create_sprite_pipeline(
-    device: &impl RenderDevice,
-    vp_bgl: BindSlotLayoutId,
-    atlas_bgl: BindSlotLayoutId,
-    format: TextureFormat,
-) -> RenderPipelineId {
-    device
-        .create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("zenui sdf sprite pipeline"),
-            bind_slot_layouts: &[vp_bgl, atlas_bgl],
-            root_constants_bytes: 0,
-            shader: ShaderModuleDescriptor {
-                label: Some("zenui sdf sprite shader"),
-                source: ShaderSourcePayload::Wgsl(WGSL_SDF_SPRITE),
-                vertex_entry: Some("vs_sprite"),
-                fragment_entry: Some("fs_sprite"),
-                compute_entry: None,
-                sha256: None,
-            },
-            vertex_buffers: &[VertexBufferLayout {
-                array_stride: SPRITE_STRIDE,
-                step_mode: VertexStepMode::Instance,
-                attributes: &SPRITE_ATTRS,
-            }],
-            topology: PrimitiveTopology::TriangleStrip,
-            color_targets: &[ColorTargetState {
-                format,
-                blend: BlendMode::PremultipliedSrcOver,
-                write_mask: ColorWrites::ALL,
-            }],
-            depth_stencil: None,
-        })
-        .expect("sdf sprite pipeline")
-}
-
 fn create_clear_pipeline(
     device: &impl RenderDevice,
     vp_bgl: BindSlotLayoutId,
@@ -738,6 +701,7 @@ pub(super) struct SdfPipelines {
     shadow_sharp_offset_pipeline: Option<RenderPipelineId>,
     sprite_pipeline: Option<RenderPipelineId>,
     lcd_text_pipeline: Option<RenderPipelineId>,
+    lcd_text_failed: bool,
     image_pipeline: Option<RenderPipelineId>,
     clear_pipeline: Option<RenderPipelineId>,
     layer_blit_pipeline: Option<RenderPipelineId>,
@@ -894,6 +858,7 @@ impl SdfPipelines {
             shadow_sharp_offset_pipeline: None,
             sprite_pipeline: None,
             lcd_text_pipeline: None,
+            lcd_text_failed: false,
             image_pipeline: None,
             clear_pipeline: None,
             layer_blit_pipeline: None,
@@ -1007,22 +972,15 @@ impl SdfPipelines {
                     page_kind, range, ..
                 } if range.start < range.end => {
                     if *page_kind == AtlasPageKind::LcdRgba8 {
-                        if self.lcd_text_pipeline.is_none() {
-                            self.lcd_text_pipeline = create_lcd_text_pipeline(
-                                &self.device,
-                                self.vp_bgl,
-                                self.atlas_bgl,
-                                self.format,
-                                &SPRITE_ATTRS,
-                                SPRITE_STRIDE,
-                            );
-                        }
+                        let _ = self.probe_lcd_text_pipeline();
                     } else if self.sprite_pipeline.is_none() {
                         self.sprite_pipeline = Some(create_sprite_pipeline(
                             &self.device,
                             self.vp_bgl,
                             self.atlas_bgl,
                             self.format,
+                            &SPRITE_ATTRS,
+                            SPRITE_STRIDE,
                         ));
                     }
                 }
@@ -1040,6 +998,33 @@ impl SdfPipelines {
                     ));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// 惰性探测并缓存双源混合 LCD 文本管线是否可用；创建失败时永久记录并回退 `MaskR8`，避免每帧重编或静默丢字。
+    pub(super) fn probe_lcd_text_pipeline(&mut self) -> bool {
+        if self.lcd_text_pipeline.is_some() {
+            return true;
+        }
+        if self.lcd_text_failed {
+            return false;
+        }
+        match create_lcd_text_pipeline(
+            &self.device,
+            self.vp_bgl,
+            self.atlas_bgl,
+            self.format,
+            &SPRITE_ATTRS,
+            SPRITE_STRIDE,
+        ) {
+            Some(p) => {
+                self.lcd_text_pipeline = Some(p);
+                true
+            }
+            None => {
+                self.lcd_text_failed = true;
+                false
             }
         }
     }
@@ -1270,7 +1255,7 @@ impl SdfPipelines {
         layer_bg: Option<BindGroupId>,
     ) {
         recorder.set_bind_slots(0, vp_bg, &[]);
-        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image`
+        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText`
         let mut active_pipe = 0_u8;
         let mut active_vb = 0_u8;
         let mut active_bg1: Option<BindGroupId> = None;
