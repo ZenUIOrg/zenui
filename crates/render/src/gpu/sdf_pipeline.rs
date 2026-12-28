@@ -27,6 +27,7 @@ use zenui_gpu::{
 };
 
 use super::sdf_atlas::SdfMaskAtlas;
+use super::spandrel_lut::{SPANDREL_LUT_UV_DIM, SpandrelLutGpu};
 use super::wgpu_backend::WgpuDevice;
 
 const WGSL_SDF_QUAD: &str = concat!(
@@ -41,8 +42,44 @@ const WGSL_SDF_SHADOW_RING: &str = concat!(
     include_str!("sdf_common.wgsl"),
     include_str!("sdf_shadow_ring.wgsl")
 );
-const WGSL_SDF_SHADOW_BLUR: &str = concat!(
+const WGSL_SDF_SHADOW_BLUR_LUT: &str = concat!(
     include_str!("sdf_common.wgsl"),
+    r#"
+@group(1) @binding(0)
+var t_spandrel_lut: texture_3d<f32>;
+
+@group(1) @binding(1)
+var s_spandrel_lut: sampler;
+
+fn spandrel_phi_eval(un: f32, vn: f32, rn: f32) -> f32 {
+    if rn <= 0.0 || un <= -3.5 || un >= rn + 3.5 || vn <= -3.5 || vn >= rn + 3.5 {
+        return 0.0;
+    }
+    if rn <= 4.0 {
+        let inv_span = 1.0 / (rn + 7.0);
+        let u_n = clamp((un + 3.5) * inv_span, 0.0, 1.0);
+        let v_n = clamp((vn + 3.5) * inv_span, 0.0, 1.0);
+        let r_n = clamp(rn * 0.25, 0.0, 1.0);
+        // 半纹素中心重映射，防止端点切片边界发生 ~2.2 LSB 插值跳变。
+        let uvw = vec3<f32>(
+            (u_n * 95.0 + 0.5) / 96.0,
+            (v_n * 95.0 + 0.5) / 96.0,
+            (r_n * 31.0 + 0.5) / 32.0,
+        );
+        return textureSampleLevel(t_spandrel_lut, s_spandrel_lut, uvw, 0.0).r;
+    }
+    return spandrel_phi_gl10(un, vn, rn, false);
+}
+"#,
+    include_str!("sdf_shadow_blur.wgsl")
+);
+const WGSL_SDF_SHADOW_BLUR_GL10: &str = concat!(
+    include_str!("sdf_common.wgsl"),
+    r#"
+fn spandrel_phi_eval(un: f32, vn: f32, rn: f32) -> f32 {
+    return spandrel_phi_gl10(un, vn, rn, rn <= 4.0);
+}
+"#,
     include_str!("sdf_shadow_blur.wgsl")
 );
 const WGSL_SDF_SHADOW_SHARP_OFFSET: &str = concat!(
@@ -75,7 +112,7 @@ fn fs_clear() -> @location(0) vec4<f32> {
 );
 
 const QUAD_STRIDE: u64 = 112;
-const SHADOW_STRIDE: u64 = 96;
+const SHADOW_STRIDE: u64 = 112;
 const SPRITE_STRIDE: u64 = 80;
 const LAYER_BLIT_STRIDE: u64 = 64;
 const VIEWPORT_UNIFORM_SIZE: u64 = 48;
@@ -119,7 +156,7 @@ const QUAD_ATTRS: [VertexAttribute; 7] = [
     },
 ];
 
-const SHADOW_ATTRS: [VertexAttribute; 6] = [
+const SHADOW_ATTRS: [VertexAttribute; 7] = [
     VertexAttribute {
         format: VertexFormat::Float32x4,
         offset: 0,
@@ -149,6 +186,11 @@ const SHADOW_ATTRS: [VertexAttribute; 6] = [
         format: VertexFormat::Float32x4,
         offset: 80,
         shader_location: 5,
+    },
+    VertexAttribute {
+        format: VertexFormat::Float32x4,
+        offset: 96,
+        shader_location: 6,
     },
 ];
 
@@ -235,16 +277,20 @@ pub(super) struct QuadInstance {
     pub(super) extra: [f32; 4],
 }
 
-/// 单个实例化 SDF 外阴影图元（96 B 顶点数据 + 管线分流类别）。
+/// 单个实例化 SDF 阴影图元（112 B 顶点数据 + 管线分流类别与内外阴影标识）。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ShadowInstance {
     pub(super) kind: ShadowKind,
+    pub(super) is_inset: bool,
     pub(super) shadow_bounds: [f32; 4],
     pub(super) clip_rect: [f32; 4],
     pub(super) cutout_bounds: [f32; 4],
     pub(super) cutout_radii: [f32; 4],
     pub(super) color: [f32; 4],
+    /// `[sigma, pad_px, flags, 0.0]`（Ring: `flags > 0.5` 为无圆角矩形差；Blur: `flags > 0.5` 为 `inset` 内阴影）。
     pub(super) params: [f32; 4],
+    /// 四角独立圆形阴影半径 `[tl, tr, br, bl]`。
+    pub(super) shadow_radii: [f32; 4],
 }
 
 /// 单个实例化 `R8Unorm` 字形或仿射旋转图标精灵图元（80 B）。
@@ -422,6 +468,14 @@ impl SdfBatchBuffers {
     pub(super) const fn total_sprites(&self) -> u32 {
         self.sprite_count
     }
+
+    pub(super) const fn total_layer_blits(&self) -> u32 {
+        self.layer_blit_count
+    }
+
+    pub(super) fn draw_run_count(&self) -> u32 {
+        (self.pre_runs.len() + self.post_runs.len() + self.opacity_runs.len()) as u32
+    }
 }
 
 #[inline]
@@ -448,6 +502,7 @@ fn pack_shadow(out: &mut Vec<u8>, s: ShadowInstance) {
     push_vec4(out, s.cutout_radii);
     push_vec4(out, s.color);
     push_vec4(out, s.params);
+    push_vec4(out, s.shadow_radii);
 }
 
 fn pack_sprite(out: &mut Vec<u8>, s: SpriteInstance) {
@@ -539,6 +594,7 @@ fn create_quad_pipeline(
 fn create_shadow_pipeline(
     device: &impl RenderDevice,
     vp_bgl: BindSlotLayoutId,
+    spandrel_bgl: Option<BindSlotLayoutId>,
     format: TextureFormat,
     kind: ShadowKind,
 ) -> RenderPipelineId {
@@ -548,21 +604,34 @@ fn create_shadow_pipeline(
             "fs_shadow_ring",
             WGSL_SDF_SHADOW_RING,
         ),
-        ShadowKind::Blur => (
-            "zenui sdf shadow blur",
-            "fs_shadow_blur",
-            WGSL_SDF_SHADOW_BLUR,
-        ),
+        ShadowKind::Blur => match spandrel_bgl {
+            Some(_) => (
+                "zenui sdf shadow blur spandrel lut",
+                "fs_shadow_blur",
+                WGSL_SDF_SHADOW_BLUR_LUT,
+            ),
+            None => (
+                "zenui sdf shadow blur spandrel gl10",
+                "fs_shadow_blur",
+                WGSL_SDF_SHADOW_BLUR_GL10,
+            ),
+        },
         ShadowKind::SharpOffset => (
             "zenui sdf shadow sharp offset",
             "fs_shadow_sharp_offset",
             WGSL_SDF_SHADOW_SHARP_OFFSET,
         ),
     };
+    let layout_pair = [vp_bgl, spandrel_bgl.unwrap_or(vp_bgl)];
+    let layouts: &[BindSlotLayoutId] = if kind == ShadowKind::Blur && spandrel_bgl.is_some() {
+        &layout_pair[..2]
+    } else {
+        &layout_pair[..1]
+    };
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
             label: Some(label),
-            bind_slot_layouts: &[vp_bgl],
+            bind_slot_layouts: layouts,
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
                 label: Some(label),
@@ -695,6 +764,9 @@ pub(super) struct SdfPipelines {
     vp_bgl: BindSlotLayoutId,
     atlas_bgl: BindSlotLayoutId,
     layer_bgl: BindSlotLayoutId,
+    use_spandrel_lut: bool,
+    spandrel_bgl: Option<BindSlotLayoutId>,
+    spandrel_lut: Option<SpandrelLutGpu>,
     quad_pipeline: Option<RenderPipelineId>,
     quad_dashed_pipeline: Option<RenderPipelineId>,
     shadow_ring_pipeline: Option<RenderPipelineId>,
@@ -736,6 +808,8 @@ impl Drop for SdfPipelines {
         {
             self.device.destroy_render_pipeline(p);
         }
+        // 子资源（3D LUT 绑定组/采样器/视图/纹理）必须在父 `spandrel_bgl` 之前销毁。
+        self.spandrel_lut = None;
         self.device.destroy_bind_group(self.viewport_bg);
         self.device.destroy_bind_group(self.opacity_vp_bg);
         self.device.destroy_buffer(self.viewport_buffer);
@@ -754,11 +828,25 @@ impl Drop for SdfPipelines {
         self.device.destroy_bind_slot_layout(self.vp_bgl);
         self.device.destroy_bind_slot_layout(self.atlas_bgl);
         self.device.destroy_bind_slot_layout(self.layer_bgl);
+        if let Some(bgl) = self.spandrel_bgl {
+            self.device.destroy_bind_slot_layout(bgl);
+        }
     }
 }
 
 impl SdfPipelines {
     pub(super) fn new(device: &WgpuDevice, format: TextureFormat) -> Self {
+        let caps = device.capabilities();
+        let use_spandrel_lut =
+            caps.r16_float_linear_filtering && caps.max_texture_dimension_3d >= SPANDREL_LUT_UV_DIM;
+        Self::new_with_spandrel_mode(device, format, use_spandrel_lut)
+    }
+
+    pub(super) fn new_with_spandrel_mode(
+        device: &WgpuDevice,
+        format: TextureFormat,
+        use_spandrel_lut: bool,
+    ) -> Self {
         let vp_bgl = device
             .create_bind_slot_layout(&StaticBindLayoutDescriptor {
                 label: Some("zenui sdf viewport bgl"),
@@ -825,6 +913,9 @@ impl SdfPipelines {
             vp_bgl,
             atlas_bgl,
             layer_bgl,
+            use_spandrel_lut,
+            spandrel_bgl: None,
+            spandrel_lut: None,
             quad_pipeline: None,
             quad_dashed_pipeline: None,
             shadow_ring_pipeline: None,
@@ -880,6 +971,16 @@ impl SdfPipelines {
                     }
                 }
                 SdfDrawRun::Shadows { kind, range } if range.start < range.end => {
+                    let spandrel_bgl = if *kind == ShadowKind::Blur && self.use_spandrel_lut {
+                        let bgl = *self.spandrel_bgl.get_or_insert_with(|| {
+                            SpandrelLutGpu::create_bind_group_layout(&self.device)
+                        });
+                        self.spandrel_lut
+                            .get_or_insert_with(|| SpandrelLutGpu::new(&self.device, bgl));
+                        Some(bgl)
+                    } else {
+                        None
+                    };
                     let slot = match kind {
                         ShadowKind::Ring => &mut self.shadow_ring_pipeline,
                         ShadowKind::Blur => &mut self.shadow_blur_pipeline,
@@ -889,6 +990,7 @@ impl SdfPipelines {
                         *slot = Some(create_shadow_pipeline(
                             &self.device,
                             self.vp_bgl,
+                            spandrel_bgl,
                             self.format,
                             *kind,
                         ));
@@ -1136,7 +1238,7 @@ impl SdfPipelines {
         // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed`
         let mut active_pipe = 0_u8;
         let mut active_vb = 0_u8;
-        // `0 = None, 1 = Atlas, 2 = Layer`
+        // `0 = None, 1 = Atlas, 2 = Layer, 3 = SpandrelLut`
         let mut active_bg1 = 0_u8;
         for run in runs {
             match run {
@@ -1191,6 +1293,15 @@ impl SdfPipelines {
                     if active_pipe != pipe_id {
                         recorder.set_pipeline(pipe);
                         active_pipe = pipe_id;
+                    }
+                    if *kind == ShadowKind::Blur && self.use_spandrel_lut && active_bg1 != 3 {
+                        let bg = self
+                            .spandrel_lut
+                            .as_ref()
+                            .expect("spandrel lut ready")
+                            .bind_group();
+                        recorder.set_bind_slots(1, bg, &[]);
+                        active_bg1 = 3;
                     }
                     if active_vb != 2 {
                         recorder.set_vertex_buffer(

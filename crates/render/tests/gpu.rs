@@ -10016,3 +10016,5 @@ mod scroll_extensions;
 mod shadcn_batch3a;
 #[path = "gpu_suites/stage3b1_backend_and_filters.rs"]
 mod stage3b1_backend_and_filters;
+#[path = "gpu_suites/stage3b2a_spandrel_cmdc_cdbr.rs"]
+mod stage3b2a_spandrel_cmdc_cdbr;
