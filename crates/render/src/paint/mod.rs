@@ -1,4 +1,4 @@
-//! 场景绘制入口：把保留的绘制记录编码进后端无关 [`PaintSink`]（过渡期经 [`VelloPaintSink`] 桥接底层矢量场景编码器）。
+//! 场景绘制入口：把保留的绘制记录编码进后端无关 [`PaintSink`]（由原生 Tier-1 `SparseStrips` 与隔离层引擎直绘消费）。
 //!
 //! 编码始终产出完整帧：记录保存未平移内容坐标，这里按每条记录的平移与
 //! 有效裁剪编码一次（ADR-0010 / ADR-0048）。记录重建与 damage 的产出在
@@ -37,7 +37,7 @@ pub use scrollbar::Scrollbar;
 pub(crate) use scrollbar::{INSET as SCROLLBAR_INSET, RADIUS as SCROLLBAR_RADIUS};
 pub(crate) use sink::{
     GlyphDrawError, PaintBrush, PaintFilter, PaintGlyphRun, PaintSink, PaintTextureRegion,
-    VelloPaintSink, VelloSceneSink, font_embolden_logical_amount,
+    font_embolden_logical_amount,
 };
 
 use std::collections::HashMap;
@@ -101,23 +101,6 @@ pub(crate) fn encode(
     }
     let scene_w = u32::from(target.width());
     let scene_h = u32::from(target.height());
-    // 当根层直接存在未隔离的 `mix-blend-mode` 子树时，`vello_gpu` 会自动开启透明 `open_root_layer`
-    // 而不读取 swapchain 清屏色；先绘一张视口底色使顶层混合与窗口 `palette.background` 精确作用。
-    if frame
-        .property_trees
-        .effects
-        .get(EffectId::ROOT)
-        .subtree_has_blend
-    {
-        target.reset_transform();
-        target.set_paint(color(palette.background));
-        target.fill_rect(&KurboRect::new(
-            0.0,
-            0.0,
-            f64::from(scene_w),
-            f64::from(scene_h),
-        ));
-    }
     let mut glyph_fallbacks = 0;
     let mut ops_encoded = 0;
     let mut child_spans: Vec<Vec<u32>> = vec![Vec::new(); dl.effect_spans.len()];
@@ -1294,20 +1277,7 @@ fn intersect_rect(left: Rect, right: Rect) -> Rect {
     Rect::new(x, y, (right_edge - x).max(0.0), (bottom - y).max(0.0))
 }
 
-/// `glifo` 字形图集键按标量字号缓存（不含线性矩阵），仅在物理变换为各向同性正缩放+平移时安全。
-#[inline]
-fn is_atlas_safe_transform(xf: Affine) -> bool {
-    let [a, b, c, d, _, _] = xf.as_coeffs();
-    a.is_finite()
-        && d.is_finite()
-        && a > 0.0
-        && d > 0.0
-        && b.abs() <= 1e-4
-        && c.abs() <= 1e-4
-        && (a - d).abs() <= 1e-4
-}
-
-fn glyph_run_params(run: &TextRun, atlas_cache: bool) -> PaintGlyphRun<'_> {
+fn glyph_run_params(run: &TextRun) -> PaintGlyphRun<'_> {
     let (hint, aliased) = match run.font_smoothing() {
         FontSmoothingVal::Auto | FontSmoothingVal::SubpixelAntialiased => (true, false),
         FontSmoothingVal::Antialiased => (false, false),
@@ -1326,7 +1296,6 @@ fn glyph_run_params(run: &TextRun, atlas_cache: bool) -> PaintGlyphRun<'_> {
         font_size: run.font_size(),
         normalized_coords: run.normalized_coords(),
         hint,
-        atlas_cache,
         skew_tan,
         embolden: run.embolden(),
         aliased,
@@ -1391,12 +1360,7 @@ pub(super) fn glyphs_offset(
     let format = run.color_glyph_format();
     if format == crate::ColorGlyphFormat::Monochrome {
         let glyphs: Vec<glifo::Glyph> = run.glyphs().iter().map(to_glifo).collect();
-        // 仅在各向同性正缩放+平移、无合成倾斜且非锯齿模式下走 glifo GPU 图集；其余走直接轮廓确保变换保真。
-        let has_skew = run.skew_degrees().is_finite() && run.skew_degrees() != 0.0;
-        let use_atlas = is_atlas_safe_transform(item_transform)
-            && !matches!(run.font_smoothing(), FontSmoothingVal::None)
-            && !has_skew;
-        let params = glyph_run_params(run, use_atlas);
+        let params = glyph_run_params(run);
         if let Err(error) = target.fill_glyphs(&params, &glyphs) {
             paint_skipped_glyph_fallbacks(
                 target,
@@ -1416,7 +1380,7 @@ pub(super) fn glyphs_offset(
     let capabilities =
         crate::text::ColorGlyphCapabilities::new(run.font(), run.font_size() * glyph_scale);
     let slice = run.glyphs();
-    let params = glyph_run_params(run, true);
+    let params = glyph_run_params(run);
     let mut start = 0usize;
     while start < slice.len() {
         if let Some(capabilities) = capabilities.as_ref()

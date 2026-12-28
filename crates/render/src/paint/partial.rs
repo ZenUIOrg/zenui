@@ -1,14 +1,13 @@
-//! S07 Damage-Closed 局部编码规划与执行前置校验（ADR-0078）。
+//! Damage-Closed 局部编码规划与执行前置校验（ADR-0078 / ADR-0097）。
 //!
 //! 仅当全部前置条件成立时才启用局部编码：
 //! 1. 物理像素对齐的脏矩形集合非空、数量与面积占比均在阈值内；
-//! 2. 场景根不含触发 `vello_gpu` `root_is_blend_target` 的未隔离混合模式，且对顶层无 GPU 隔离图层的
-//!    非 `Normal` `background-blend-mode` 保守回退全帧编码；
+//! 2. 场景根不含未隔离的顶层混合模式，且对顶层无 GPU 隔离图层的非 `Normal`
+//!    `background-blend-mode` 保守回退全帧编码；
 //! 3. 所有与物理像素脏区（含 ±1px 抗锯齿边缘召回余量）相交的展示项与滤镜效果组（含被裁剪盒的
 //!    滤镜外溢祖先与嵌套子滤镜）均完整纳入；
-//! 4. 局部编码在懒分配的同尺寸暂存纹理上以硬件 `LoadOp::Clear` 与 `depth_view: None`
-//!    用原始未截断几何光栅化受影响条目，再按 `clear_rects` 经硬件 `copy_texture_to_texture`
-//!    精确回写持久纹理，彻底杜绝脏区外双混与非整数缩放边界 1 LSB 舍入漂移。
+//! 4. 局部编码直接在持久目标纹理上通过 `clear_rects` 硬件裁剪 `LoadOp::Load` 通道原位清屏与重放
+//!    （含纯 SDF、内联 `SparseStrips` 与隔离混合层），零全屏暂存纹理分配、零拷贝回写且保留 `OpaqueScanout` LCD 资格。
 //!
 //! 任一条件不满足时返回 `None`，调用方无缝回退整帧渲染。
 
@@ -16,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use vello_common::geometry::RectU16;
 use vello_common::kurbo::{Affine, Rect as KurboRect};
-use vello_common::peniko::{Fill, ImageQuality};
+use vello_common::peniko::Fill;
 use zenui_style::cascade::BlendModeVal;
 
 use crate::gpu::{RenderError, RenderPalette};
@@ -26,7 +25,7 @@ use crate::scene::{ClipId, Damage, DisplayPayload, EffectId, effective_paint_bou
 use super::blend::ResolvedFilterSlot;
 use super::clip_stack::ActiveClipStack;
 use super::records::PaintFrame;
-use super::sink::{PaintExternalImage, PaintSink, PaintTextureRegion};
+use super::sink::PaintSink;
 
 /// 局部编码允许的最大物理脏矩形个数（超过则直接回退全帧，避免复杂裁剪路径拖慢光栅化）。
 const MAX_PARTIAL_DAMAGE_RECTS: usize = 16;
@@ -316,8 +315,8 @@ pub(crate) fn plan_partial_encode(
         return None;
     }
 
-    // 前置条件 1：根层若存在未隔离的 `mix-blend-mode`，`vello_gpu` 会启用 `open_root_layer`
-    // 并将整块 tile-aligned `scene_bbox` 回贴目标纹理，局部编码无法保证脏区外零扰动。
+    // 前置条件 1：根层若存在未隔离的 `mix-blend-mode`，整屏根混合依赖完整底图内容，
+    // 局部编码回退整帧重建以保证脏区外零扰动。
     if pt.effects.get(EffectId::ROOT).subtree_has_blend {
         return None;
     }
@@ -597,8 +596,6 @@ pub(crate) fn encode_span_range(
     offscreen_slot_clip: Option<KurboRect>,
     offscreen_root_clip_ignore: Option<ClipId>,
     baked_effect_id: Option<EffectId>,
-    seed_backdrop_tex: Option<(u64, u32, u32)>,
-    fill_root_bg: Option<[u8; 4]>,
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     tile_budget: &mut usize,
@@ -610,28 +607,6 @@ pub(crate) fn encode_span_range(
     }
     let scene_w = u32::from(target.width());
     let scene_h = u32::from(target.height());
-
-    if let Some((tex_id, tw, th)) = seed_backdrop_tex {
-        target.reset_transform();
-        target.reset_paint_transform();
-        target.set_paint(PaintExternalImage {
-            texture_id: tex_id,
-            region: PaintTextureRegion::Rect(RectU16::new(0, 0, tw as u16, th as u16)),
-            has_transparency: true,
-            alpha: 1.0,
-            quality: ImageQuality::Low,
-        });
-        target.fill_rect(&KurboRect::new(0.0, 0.0, f64::from(tw), f64::from(th)));
-    } else if let Some(bg) = fill_root_bg {
-        target.reset_transform();
-        target.set_paint(super::color(bg));
-        target.fill_rect(&KurboRect::new(
-            0.0,
-            0.0,
-            f64::from(scene_w),
-            f64::from(scene_h),
-        ));
-    }
 
     if range_start >= range_end {
         target.reset_transform();

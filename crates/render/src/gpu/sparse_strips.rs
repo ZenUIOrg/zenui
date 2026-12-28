@@ -817,15 +817,10 @@ impl SparseStripBatch {
     }
 }
 
-/// GPU 侧内联 `SparseStrips` 管线与持久化存储/顶点缓冲（严格子先父后析构）。
-pub(super) struct SparseStripPipelines {
-    device: WgpuDevice,
-    format: TextureFormat,
-    vp_bgl: BindSlotLayoutId,
-    atlas_bgl: BindSlotLayoutId,
-    res_bgl: BindSlotLayoutId,
-    main_pipeline: Option<RenderPipelineId>,
-    image_pipeline: Option<RenderPipelineId>,
+/// 单次 `SparseStrips` 分派专用的隔离 GPU 上传槽位；同帧多次分派各自占用不同槽位，
+/// 杜绝单提交命令缓冲区内后序离屏分派覆写先序已录制 Pass 依赖的顶点/存储缓冲或渐变 LUT。
+#[derive(Default)]
+struct SparseStripUploadSlot {
     strip_vb: Option<BufferId>,
     strip_vb_cap: u64,
     alphas_sb: Option<BufferId>,
@@ -836,9 +831,58 @@ pub(super) struct SparseStripPipelines {
     clip_slots_sb_cap: u64,
     grad_lut_tex: Option<TextureId>,
     grad_lut_view: Option<TextureViewId>,
-    grad_lut_size: (u32, u32),
-    grad_lut_width_bits: u32,
+    grad_lut_height: u32,
     res_bg: Option<BindGroupId>,
+}
+
+impl SparseStripUploadSlot {
+    fn destroy(&mut self, device: &WgpuDevice) {
+        if let Some(bg) = self.res_bg.take() {
+            device.destroy_bind_group(bg);
+        }
+        if let Some(v) = self.grad_lut_view.take() {
+            device.destroy_texture_view(v);
+        }
+        if let Some(t) = self.grad_lut_tex.take() {
+            device.destroy_texture(t);
+        }
+        for b in [
+            self.strip_vb.take(),
+            self.alphas_sb.take(),
+            self.paint_sb.take(),
+            self.clip_slots_sb.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            device.destroy_buffer(b);
+        }
+        self.strip_vb_cap = 0;
+        self.alphas_sb_cap = 0;
+        self.paint_sb_cap = 0;
+        self.clip_slots_sb_cap = 0;
+        self.grad_lut_height = 0;
+    }
+}
+
+/// 超过该连续帧数后按近期峰值回收尾部多余上传槽位，防止瞬时深层滤镜尖峰长期占用显存。
+const UPLOAD_SLOT_TRIM_FRAMES: u32 = 60;
+
+/// GPU 侧内联 `SparseStrips` 管线与单提交安全的多槽位上传池（严格子先父后析构）。
+pub(super) struct SparseStripPipelines {
+    device: WgpuDevice,
+    format: TextureFormat,
+    vp_bgl: BindSlotLayoutId,
+    atlas_bgl: BindSlotLayoutId,
+    res_bgl: BindSlotLayoutId,
+    main_pipeline: Option<RenderPipelineId>,
+    image_pipeline: Option<RenderPipelineId>,
+    slots: Vec<SparseStripUploadSlot>,
+    active_slot_cursor: usize,
+    peak_slots_in_window: usize,
+    trim_idle_frames: u32,
+    grad_lut_width: u32,
+    grad_lut_width_bits: u32,
     scratch_bytes: Vec<u8>,
 }
 
@@ -850,26 +894,10 @@ impl Drop for SparseStripPipelines {
         {
             self.device.destroy_render_pipeline(p);
         }
-        if let Some(bg) = self.res_bg.take() {
-            self.device.destroy_bind_group(bg);
+        for slot in &mut self.slots {
+            slot.destroy(&self.device);
         }
-        if let Some(v) = self.grad_lut_view.take() {
-            self.device.destroy_texture_view(v);
-        }
-        if let Some(t) = self.grad_lut_tex.take() {
-            self.device.destroy_texture(t);
-        }
-        for b in [
-            self.strip_vb,
-            self.alphas_sb,
-            self.paint_sb,
-            self.clip_slots_sb,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self.device.destroy_buffer(b);
-        }
+        self.slots.clear();
         self.device.destroy_bind_slot_layout(self.res_bgl);
     }
 }
@@ -937,20 +965,34 @@ impl SparseStripPipelines {
             res_bgl,
             main_pipeline: None,
             image_pipeline: None,
-            strip_vb: None,
-            strip_vb_cap: 0,
-            alphas_sb: None,
-            alphas_sb_cap: 0,
-            paint_sb: None,
-            paint_sb_cap: 0,
-            clip_slots_sb: None,
-            clip_slots_sb_cap: 0,
-            grad_lut_tex: None,
-            grad_lut_view: None,
-            grad_lut_size: (lut_w, 0),
+            slots: Vec::new(),
+            active_slot_cursor: 0,
+            peak_slots_in_window: 0,
+            trim_idle_frames: 0,
+            grad_lut_width: lut_w,
             grad_lut_width_bits: lut_w_bits,
-            res_bg: None,
             scratch_bytes: Vec::with_capacity(4096),
+        }
+    }
+
+    /// 帧初归零槽位游标并在连续空闲窗口期满后回收尾部闲置槽位（每帧严格调用一次）。
+    pub(super) fn begin_frame(&mut self) {
+        let used = self.active_slot_cursor;
+        self.active_slot_cursor = 0;
+        if used < self.slots.len() {
+            self.peak_slots_in_window = self.peak_slots_in_window.max(used);
+            self.trim_idle_frames = self.trim_idle_frames.saturating_add(1);
+            if self.trim_idle_frames >= UPLOAD_SLOT_TRIM_FRAMES {
+                let keep = self.peak_slots_in_window.max(1);
+                for mut dropped in self.slots.drain(keep..) {
+                    dropped.destroy(&self.device);
+                }
+                self.peak_slots_in_window = 0;
+                self.trim_idle_frames = 0;
+            }
+        } else {
+            self.peak_slots_in_window = 0;
+            self.trim_idle_frames = 0;
         }
     }
 
@@ -1022,7 +1064,8 @@ impl SparseStripPipelines {
         })
     }
 
-    /// 将单帧全部稀疏条带、alpha 存储缓冲、画刷表、裁剪槽位表与 1D FP16 梯度 LUT 一次性上传至 GPU。
+    /// 将单次矢量分派的全部稀疏条带、alpha 存储缓冲、画刷表、裁剪槽位表与 1D FP16 梯度 LUT
+    /// 上传至本帧下一个隔离槽位；同帧多次分派互不覆写，单次提交内完全并发安全。
     pub(super) fn upload_batch(
         &mut self,
         batch: &SparseStripBatch,
@@ -1030,32 +1073,38 @@ impl SparseStripPipelines {
         if batch.is_empty() {
             return None;
         }
+        let slot_idx = self.active_slot_cursor;
+        self.active_slot_cursor += 1;
+        if slot_idx >= self.slots.len() {
+            self.slots.push(SparseStripUploadSlot::default());
+        }
+        let slot = &mut self.slots[slot_idx];
         let alphas_need = ((batch.alphas_u32().len() * 4) as u64).max(4);
         let paints_need = ((batch.paint_words().len() * 16) as u64).max(16);
         let clips_need = ((batch.clip_slot_words().len() * 16) as u64).max(32);
-        let lut_w = self.grad_lut_size.0;
+        let lut_w = self.grad_lut_width;
         let texel_count = (batch.grad_lut_f16().len() / 4).max(1) as u32;
         let req_h = texel_count.div_ceil(lut_w).max(1);
-        let will_realloc_res = self.alphas_sb.is_none()
-            || alphas_need > self.alphas_sb_cap
-            || self.paint_sb.is_none()
-            || paints_need > self.paint_sb_cap
-            || self.clip_slots_sb.is_none()
-            || clips_need > self.clip_slots_sb_cap
-            || self.grad_lut_tex.is_none()
-            || req_h > self.grad_lut_size.1;
+        let will_realloc_res = slot.alphas_sb.is_none()
+            || alphas_need > slot.alphas_sb_cap
+            || slot.paint_sb.is_none()
+            || paints_need > slot.paint_sb_cap
+            || slot.clip_slots_sb.is_none()
+            || clips_need > slot.clip_slots_sb_cap
+            || slot.grad_lut_tex.is_none()
+            || req_h > slot.grad_lut_height;
         // 严格子先父后：若任一被 `res_bg` 引用的存储缓冲或 LUT 纹理即将重建，先销毁旧 `res_bg` 再释放旧资源。
-        if will_realloc_res && let Some(old_bg) = self.res_bg.take() {
+        if will_realloc_res && let Some(old_bg) = slot.res_bg.take() {
             self.device.destroy_bind_group(old_bg);
         }
-        let mut bg_dirty = self.res_bg.is_none();
+        let mut bg_dirty = slot.res_bg.is_none();
 
         // 1. 24 B 实例顶点缓冲
         let strip_bytes = batch.strip_bytes();
         ensure_growable_buffer(
             &self.device,
-            &mut self.strip_vb,
-            &mut self.strip_vb_cap,
+            &mut slot.strip_vb,
+            &mut slot.strip_vb_cap,
             strip_bytes,
             GPU_STRIP_STRIDE * 64,
             BufferUsages::VERTEX | BufferUsages::COPY_DST,
@@ -1074,8 +1123,8 @@ impl SparseStripPipelines {
         }
         if ensure_growable_buffer(
             &self.device,
-            &mut self.alphas_sb,
-            &mut self.alphas_sb_cap,
+            &mut slot.alphas_sb,
+            &mut slot.alphas_sb_cap,
             &self.scratch_bytes,
             256,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -1098,8 +1147,8 @@ impl SparseStripPipelines {
         }
         if ensure_growable_buffer(
             &self.device,
-            &mut self.paint_sb,
-            &mut self.paint_sb_cap,
+            &mut slot.paint_sb,
+            &mut slot.paint_sb_cap,
             &self.scratch_bytes,
             256,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -1123,8 +1172,8 @@ impl SparseStripPipelines {
         }
         if ensure_growable_buffer(
             &self.device,
-            &mut self.clip_slots_sb,
-            &mut self.clip_slots_sb_cap,
+            &mut slot.clip_slots_sb,
+            &mut slot.clip_slots_sb_cap,
             &self.scratch_bytes,
             128,
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -1134,17 +1183,17 @@ impl SparseStripPipelines {
         }
 
         // 5. 1D FP16 梯度 LUT 2D 纹理（Rgba16Float，行宽固定为 2^grad_lut_width_bits）
-        if self.grad_lut_tex.is_none() || req_h > self.grad_lut_size.1 {
+        if slot.grad_lut_tex.is_none() || req_h > slot.grad_lut_height {
             let new_h = req_h
                 .next_power_of_two()
                 .min(self.device.capabilities().max_texture_dimension_2d);
-            if let Some(bg) = self.res_bg.take() {
+            if let Some(bg) = slot.res_bg.take() {
                 self.device.destroy_bind_group(bg);
             }
-            if let Some(v) = self.grad_lut_view.take() {
+            if let Some(v) = slot.grad_lut_view.take() {
                 self.device.destroy_texture_view(v);
             }
-            if let Some(t) = self.grad_lut_tex.take() {
+            if let Some(t) = slot.grad_lut_tex.take() {
                 self.device.destroy_texture(t);
             }
             let tex = self
@@ -1161,13 +1210,13 @@ impl SparseStripPipelines {
                 .device
                 .create_texture_view(tex, &TextureViewDescriptor::default())
                 .expect("fp16 grad lut view");
-            self.grad_lut_tex = Some(tex);
-            self.grad_lut_view = Some(view);
-            self.grad_lut_size.1 = new_h;
+            slot.grad_lut_tex = Some(tex);
+            slot.grad_lut_view = Some(view);
+            slot.grad_lut_height = new_h;
             bg_dirty = true;
         }
         if !batch.grad_lut_f16().is_empty() {
-            let total_rows = req_h.min(self.grad_lut_size.1);
+            let total_rows = req_h.min(slot.grad_lut_height);
             let total_texels = (lut_w as usize) * (total_rows as usize);
             let total_bytes = total_texels * 8;
             self.scratch_bytes.clear();
@@ -1180,7 +1229,7 @@ impl SparseStripPipelines {
             self.device
                 .write_texture_region(
                     TextureCopyOrigin {
-                        texture: self.grad_lut_tex.expect("grad lut tex"),
+                        texture: slot.grad_lut_tex.expect("grad lut tex"),
                         mip_level: 0,
                         origin: Origin3d::ZERO,
                     },
@@ -1196,7 +1245,7 @@ impl SparseStripPipelines {
         }
 
         if bg_dirty {
-            if let Some(old) = self.res_bg.take() {
+            if let Some(old) = slot.res_bg.take() {
                 self.device.destroy_bind_group(old);
             }
             let bg = self
@@ -1208,7 +1257,7 @@ impl SparseStripPipelines {
                         BindSlotEntry {
                             binding: 0,
                             resource: BindSlotResource::Buffer {
-                                buffer: self.alphas_sb.expect("alphas sb"),
+                                buffer: slot.alphas_sb.expect("alphas sb"),
                                 offset: 0,
                                 size: None,
                             },
@@ -1216,7 +1265,7 @@ impl SparseStripPipelines {
                         BindSlotEntry {
                             binding: 1,
                             resource: BindSlotResource::Buffer {
-                                buffer: self.paint_sb.expect("paint sb"),
+                                buffer: slot.paint_sb.expect("paint sb"),
                                 offset: 0,
                                 size: None,
                             },
@@ -1224,13 +1273,13 @@ impl SparseStripPipelines {
                         BindSlotEntry {
                             binding: 2,
                             resource: BindSlotResource::TextureView(
-                                self.grad_lut_view.expect("grad lut view"),
+                                slot.grad_lut_view.expect("grad lut view"),
                             ),
                         },
                         BindSlotEntry {
                             binding: 3,
                             resource: BindSlotResource::Buffer {
-                                buffer: self.clip_slots_sb.expect("clip slots sb"),
+                                buffer: slot.clip_slots_sb.expect("clip slots sb"),
                                 offset: 0,
                                 size: None,
                             },
@@ -1238,13 +1287,13 @@ impl SparseStripPipelines {
                     ],
                 })
                 .expect("sparse strips res bg");
-            self.res_bg = Some(bg);
+            slot.res_bg = Some(bg);
         }
 
         Some(UploadedSparseStrips {
-            strip_vb: self.strip_vb.expect("strip vb"),
-            alphas_sb: self.alphas_sb.expect("alphas sb"),
-            res_bg: self.res_bg.expect("res bg"),
+            strip_vb: slot.strip_vb.expect("strip vb"),
+            alphas_sb: slot.alphas_sb.expect("alphas sb"),
+            res_bg: slot.res_bg.expect("res bg"),
             lut_width_bits: self.grad_lut_width_bits,
         })
     }

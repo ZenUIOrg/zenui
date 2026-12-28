@@ -250,8 +250,8 @@ fn stage3b2c_inline_sparse_strips_borders_gradients_and_rotations_zero_vello() {
     let (rgba, renderer) = render_rgba_persistent(&ctx, &sc, 360, 220);
 
     assert!(
-        !renderer.vello_initialized(),
-        "inline SparseStrips + gradients + double/dotted borders + rotation must NOT initialize vello_gpu"
+        renderer.last_sparse_strip_count() > 0,
+        "inline SparseStrips + gradients + double/dotted borders + rotation must emit native strips"
     );
     assert!(
         renderer.last_sparse_strip_count() > 0,
@@ -437,8 +437,8 @@ fn stage3b2c_all_16_w3c_blend_modes_plus_lighter_and_src_in_bg_clip_text_zero_ve
     let (rgba, blend_renderer) = render_rgba_persistent(&ctx, &sc, 280, 150);
 
     assert!(
-        !blend_renderer.vello_initialized(),
-        "all 16 W3C blend modes + plus-lighter must execute natively without vello_gpu"
+        blend_renderer.last_isolation_layer_count() > 0,
+        "all 16 W3C blend modes + plus-lighter must execute through native isolation layers"
     );
     assert!(
         blend_renderer.last_isolation_layer_count() >= 16,
@@ -487,8 +487,8 @@ fn stage3b2c_all_16_w3c_blend_modes_plus_lighter_and_src_in_bg_clip_text_zero_ve
     .expect("scene bg clip text");
     let (rgba_text, text_renderer) = render_rgba_persistent(&ctx, &sc_text, 180, 90);
     assert!(
-        !text_renderer.vello_initialized(),
-        "background-clip: text (SrcIn) must execute natively without vello_gpu"
+        text_renderer.last_isolation_layer_count() > 0,
+        "background-clip: text (SrcIn) must execute through native isolation layers"
     );
     let mut colored_ink = 0usize;
     let mut white_bg = 0usize;
@@ -565,8 +565,8 @@ fn stage3b2c_nested_clip_path_deep_isolation_blurred_text_shadow_and_format_swit
     let (rgba, mut renderer) = render_rgba_persistent(&ctx, &sc, 320, 200);
 
     assert!(
-        !renderer.vello_initialized(),
-        "nested clip-path, 4-level opacity, and blurred text-shadow must run natively without vello_gpu"
+        renderer.last_isolation_layer_count() > 0 && renderer.last_clip_mask_slot_count() > 0,
+        "nested clip-path, 4-level opacity, and blurred text-shadow must run through native clip & isolation layers"
     );
     assert!(
         renderer.last_isolation_layer_count() >= 4,
@@ -627,8 +627,8 @@ fn stage3b2c_nested_clip_path_deep_isolation_blurred_text_shadow_and_format_swit
             .expect("submit srgb");
     }
     assert!(
-        !renderer.vello_initialized(),
-        "Bgra8UnormSrgb native render must stay Zero-Vello"
+        renderer.last_sparse_strip_count() > 0,
+        "Bgra8UnormSrgb native render must emit native sparse strips"
     );
 
     drop(renderer);
@@ -699,8 +699,8 @@ fn stage3b2c_translucent_colr_glyph_matches_tier0_sdf_without_double_alpha() {
     let (rgba_t1, renderer_t1) = render_rgba_persistent(&ctx, &sc_t1, 140, 80);
 
     assert!(
-        !renderer_t0.vello_initialized() && !renderer_t1.vello_initialized(),
-        "both Tier-0 and Tier-1 COLR glyph paths must be Zero-Vello"
+        renderer_t0.last_sparse_strip_count() == 0 && renderer_t1.last_clip_mask_slot_count() > 0,
+        "Tier-0 must stay pure SDF while clipped Tier-1 allocates an R8Unorm clip mask slot"
     );
     assert!(
         renderer_t0.last_sdf_sprite_count() >= 2,

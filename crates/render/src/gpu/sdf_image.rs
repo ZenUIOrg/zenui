@@ -8,8 +8,6 @@
 use std::collections::{HashMap, HashSet};
 
 use vello_common::kurbo::Rect as KurboRect;
-use vello_gpu::{TextureBindings, TextureId};
-use wgpu::TextureView;
 use zenui_gpu::{
     BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource, BlendMode,
     BufferDescriptor, BufferUsages, ClearColor, ColorAttachment, ColorSpace, ColorTargetState,
@@ -624,7 +622,6 @@ struct CachedImageTexture {
     ext_handle: ExternalTextureHandle,
     lease: SurfaceLease,
     bind_group: Option<BindGroupId>,
-    raw_view: TextureView,
 }
 
 impl Drop for CachedImageTexture {
@@ -769,8 +766,7 @@ impl ImageTextureCache {
         &mut self,
         backend: &WgpuDevice,
         frame: &PaintFrame,
-    ) -> Result<TextureBindings, RenderError> {
-        let mut bindings = TextureBindings::new();
+    ) -> Result<(), RenderError> {
         self.seen_images.clear();
         if frame.display_list.image_item_indices.is_empty() {
             if self.images.len() > MAX_RESIDENT_IMAGE_TEXTURES {
@@ -778,7 +774,7 @@ impl ImageTextureCache {
                 let cur_seq = self.frame_seq;
                 self.evict_stale(cur_seq);
             }
-            return Ok(bindings);
+            return Ok(());
         }
         self.frame_seq = self.frame_seq.saturating_add(1);
         let cur_seq = self.frame_seq;
@@ -800,11 +796,10 @@ impl ImageTextureCache {
             if !self.seen_images.insert(handle.id()) {
                 continue;
             }
-            let view = self.image_view(backend, handle, asset, cur_seq)?;
-            bindings.insert(TextureId(handle.id()), view);
+            self.ensure_image_uploaded(backend, handle, asset, cur_seq)?;
         }
         self.evict_stale(cur_seq);
-        Ok(bindings)
+        Ok(())
     }
 
     fn evict_stale(&mut self, cur_seq: u64) {
@@ -827,18 +822,18 @@ impl ImageTextureCache {
         }
     }
 
-    fn image_view(
+    fn ensure_image_uploaded(
         &mut self,
         backend: &WgpuDevice,
         handle: ImageHandle,
         asset: &ImageAsset,
         cur_seq: u64,
-    ) -> Result<TextureView, RenderError> {
+    ) -> Result<(), RenderError> {
         if let Some(cached) = self.images.get_mut(&handle.id())
             && cached.epoch == self.epoch
         {
             cached.last_used_frame = cur_seq;
-            return Ok(cached.raw_view.clone());
+            return Ok(());
         }
         self.images.remove(&handle.id());
         self.upload_image(backend, handle, asset, cur_seq)
@@ -850,7 +845,7 @@ impl ImageTextureCache {
         handle: ImageHandle,
         asset: &ImageAsset,
         cur_seq: u64,
-    ) -> Result<TextureView, RenderError> {
+    ) -> Result<(), RenderError> {
         let limit = backend.capabilities().max_texture_dimension_2d;
         if handle.width() > limit || handle.height() > limit {
             return Err(RenderError::ImageTooLarge {
@@ -899,13 +894,6 @@ impl ImageTextureCache {
                 });
             }
         };
-        let Some(raw_view) = backend.raw_texture_view(view_id) else {
-            backend.destroy_texture_view(view_id);
-            backend.destroy_texture(texture);
-            return Err(RenderError::Render {
-                message: String::from("failed to look up uploaded image texture view"),
-            });
-        };
         let ext_desc = ExternalTextureDesc {
             width: handle.width(),
             height: handle.height(),
@@ -938,11 +926,10 @@ impl ImageTextureCache {
                 ext_handle,
                 lease,
                 bind_group: None,
-                raw_view: raw_view.clone(),
             },
         );
         self.uploads += 1;
-        Ok(raw_view)
+        Ok(())
     }
 }
 

@@ -1,13 +1,10 @@
-//! 基于 [`ClipTree`] 的 LCA 裁剪栈（[`ActiveClipStack`]）与面向 [`PaintSink`]（过渡期 `vello_gpu 0.4.0`）的泛化 N 层裁剪屏障（[`ClipBarrier`]）。
+//! 基于 [`ClipTree`] 的 LCA 裁剪栈（[`ActiveClipStack`]）与面向 [`PaintSink`]（原生 `NativeGpuPaintSink`）的泛化 N 层裁剪屏障（[`ClipBarrier`]）。
 //!
-//! 关键 `vello_gpu 0.4.0` 机械契约：
-//! 1. 非隔离裁剪（`push_clip_rect` / `push_clip_path`）在 CPU `ClipContext` 上维护，零 GPU 纹理；
-//!    当栈内全为轴对齐矩形时保留 `RecordedDraw::Rect` 快路径；
-//! 2. 滤镜层 `push_filter_layer` 触发 `push_root_viewport`，会把所有未弹出的 `raw_clips` 重放到滤镜源
-//!    `ClipContext` 中导致模糊前源内容被裁切变暗；同时 `push_layer(Some(clip), ..., Some(filter))`
-//!    在 `source_shift != (0, 0)` 时发生坐标偏移错位；
-//! 3. 因此进入任意滤镜层（S03 模糊阴影或 S05 `filter`）前，[`ClipBarrier`] 将当前全部 `N` 层 `raw_clips`
-//!    （及可选局部附加裁剪 `extra_clip`，如外阴影 `EvenOdd` 挖空路径）烘焙进**单个**非滤镜 `Regular`
+//! 关键裁剪与滤镜层契约：
+//! 1. 非隔离裁剪（`push_clip_rect` / `push_clip_path`）在 CPU 裁剪栈上维护，整数轴对齐矩形裁剪零 GPU 纹理；
+//! 2. 进入滤镜层（`push_filter_layer`，如模糊阴影）时须先弹出当前全部 `raw_clips` 以避免模糊前源内容被外层裁剪截断变暗；
+//! 3. 因此进入任意滤镜层前，[`ClipBarrier`] 将当前全部 `N` 层 `raw_clips`
+//!    （及可选局部附加裁剪 `extra_clip`，如外阴影 `EvenOdd` 挖空路径）烘焙进**单个**非滤镜
 //!    `push_clip_layer`，清空 `raw_clips` 后再压入滤镜层；退出滤镜层后依次弹出并原样恢复 `raw_clips`。
 
 use vello_common::kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
@@ -275,7 +272,7 @@ impl ActiveClipStack {
             }
         }
 
-        // `vello_gpu` 在 `push_filter_layer` 时按当前 `effective_path_transform` 换算滤镜物理缩放，
+        // `push_filter_layer` 按当前 `transform` 换算滤镜物理缩放，
         // 因此必须在压入滤镜层之前设置 `item_transform`。
         target.set_transform(item_transform);
         target.set_fill_rule(Fill::NonZero);

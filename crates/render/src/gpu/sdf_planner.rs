@@ -1,4 +1,4 @@
-//! 混合 GPU-Native SDF 与 `vello_gpu` 三阶段（`Pre-SDF -> Single Vello -> Post-SDF`）规划器。
+//! 混合 Tier-0 解析 SDF 与 Tier-1 原生矢量三阶段（`Pre-SDF -> Native Vector -> Post-SDF`）规划器。
 //!
 //! 关键不变量：
 //! 1. 使用 `ExactRectMask`（`64×64` 栈分配屏幕瓦片位图快速负过滤 + 16 水平分带精确 AABB 检测）执行
@@ -10,9 +10,9 @@
 //! 3. 支持元素完整前景 SDF（多页格式分离 `MaskR8` 单色字形/旋转镜像图标/缺字豆腐块、`ColorRgba8` 原生
 //!    `CBDT`/`CBLC`/`sbix` PNG 与 `COLRv0`/`COLRv1` 彩色字形、原生 2D `sdf_image` 图像、选区、装饰线、
 //!    光标与外轮廓）、祖先圆形圆角裁剪严格包含绕过（`<Card>` / `<Badge>`）与非嵌套纯 SDF 隔离不透明度组
-//!    （`SdfOpacityScratch`），使常规桌面 UI（含图像与彩色 emoji）达到 100% Zero-Vello（`any_vello_work == false`）；
-//! 4. 不支持的特性（CSS `filter`/`backdrop-filter`/`mask`、旋转/椭圆圆角图像、嵌套/复杂裁剪）
-//!    无缝退回懒初始化的 `vello_gpu`。
+//!    （`SdfOpacityScratch`），使常规桌面 UI（含图像与彩色 emoji）留在纯 Tier-0 SDF 路径（`any_vello_work == false`）；
+//! 4. 其余特性（复杂路径、多色标渐变、`clip-path`、嵌套隔离/混合层、CSS `filter`/`backdrop-filter`/`mask`、
+//!    旋转/椭圆圆角图像）无缝交由原生 Tier-1 `NativeGpuPaintSink` + `NativeVectorEngine` 渲染。
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -50,15 +50,15 @@ use incremental::{
     try_plan_partial_incremental,
 };
 
-/// 单条展示项交给 `vello_gpu` 编码阶段的行为指令。
+/// 单条展示项交给 Tier-1 原生矢量编码阶段（`NativeGpuPaintSink`）的行为指令。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HybridVelloAction {
-    /// 完整走 `vello_gpu` 编码（按条目原本的 `ElementPart`）。
+    /// 完整走 Tier-1 原生矢量编码（按条目原本的 `ElementPart`）。
     #[default]
     Full,
-    /// 背景/边框/外阴影已由 Pre-SDF 阶段原生绘制，`vello_gpu` 仅编码前景部分（`ElementPart::ForegroundOnly`）。
+    /// 背景/边框/外阴影已由 Pre-SDF 阶段原生绘制，Tier-1 仅编码前景部分（`ElementPart::ForegroundOnly`）。
     ForegroundOnly,
-    /// 整条展示项已由 Pre-SDF 或 Post-SDF 原生绘制，`vello_gpu` 直接跳过（仍计入 `ops_encoded`）。
+    /// 整条展示项已由 Pre-SDF 或 Post-SDF 原生绘制，Tier-1 直接跳过（仍计入 `ops_encoded`）。
     Skip,
 }
 
@@ -179,7 +179,7 @@ pub(super) struct SdfPlannerScratch {
     pub(super) vello_actions: Vec<HybridVelloAction>,
 }
 
-/// 混合规划输出：纯 SDF 短路精准操作计数、缺字豆腐块计数、离屏不透明度纹理尺寸、剔除统计与本帧是否需要启动 `vello_gpu`。
+/// 混合规划输出：纯 SDF 短路精准操作计数、缺字豆腐块计数、离屏不透明度纹理尺寸、剔除统计与本帧是否需要运行 Tier-1 原生矢量阶段。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HybridPlan {
     pub(super) any_vello_work: bool,

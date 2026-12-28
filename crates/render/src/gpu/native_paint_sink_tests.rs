@@ -10,6 +10,7 @@ use zenui_gpu::{
 };
 
 use super::*;
+use crate::gpu::native_paint_sink::NativeGpuPaintSink;
 use crate::gpu::sdf_pipeline::SdfPipelines;
 use crate::gpu::wgpu_backend::WgpuBackend;
 
@@ -97,11 +98,13 @@ fn fp16_compose_plus_vs_plus_lighter_enforces_unclamped_rgb_and_clamped_alpha() 
         let mut rec = device.create_command_recorder(Some("fp16 plus test"));
         engine.execute_layered_plan(
             &mut rec,
+            None,
             dst_view,
             (32, 32),
             TargetOpacityClass::AlphaBearing,
             Some(ClearColor::TRANSPARENT),
             [0, 0, 0, 0],
+            None,
             2048,
             sprite_pipe,
             &mut atlas,
@@ -215,11 +218,13 @@ fn nested_depth_four_isolation_layers_and_clip_mask_preserve_zero_leaks() {
         let mut rec = device.create_command_recorder(Some("nested4"));
         engine.execute_layered_plan(
             &mut rec,
+            None,
             dst_view,
             (64, 64),
             TargetOpacityClass::OpaqueScanout,
             Some(ClearColor::WHITE),
             [255, 255, 255, 255],
+            None,
             2048,
             sprite_pipe,
             &mut atlas,
@@ -315,11 +320,13 @@ fn even_odd_fill_and_root_mix_blend_mode_execute_natively() {
         let mut rec = device.create_command_recorder(Some("evenodd diff"));
         engine.execute_layered_plan(
             &mut rec,
+            None,
             dst_view,
             (64, 64),
             TargetOpacityClass::OpaqueScanout,
             None,
             [0, 0, 0, 255],
+            None,
             2048,
             sprite_pipe,
             &mut atlas,
@@ -398,11 +405,13 @@ fn vertical_only_blur_and_rotated_anisotropic_blur_use_row_norms_without_hazard(
         let mut rec = device.create_command_recorder(Some("aniso blur"));
         engine.execute_layered_plan(
             &mut rec,
+            None,
             dst_view,
             (64, 64),
             TargetOpacityClass::OpaqueScanout,
             Some(ClearColor::BLACK),
             [0, 0, 0, 255],
+            None,
             2048,
             sprite_pipe,
             &mut atlas,
@@ -524,11 +533,13 @@ fn multipage_clip_atlas_and_axis_aligned_rect_clip_fast_path() {
         let mut rec = device.create_command_recorder(Some("multipage clip"));
         engine.execute_layered_plan(
             &mut rec,
+            None,
             dst_view,
             (256, 256),
             TargetOpacityClass::OpaqueScanout,
             Some(ClearColor::WHITE),
             [255, 255, 255, 255],
+            None,
             256,
             sprite_pipe,
             &mut atlas,
@@ -571,11 +582,13 @@ fn multipage_clip_atlas_and_axis_aligned_rect_clip_fast_path() {
         let mut rec2 = device.create_command_recorder(Some("fast rect clip"));
         engine.execute_layered_plan(
             &mut rec2,
+            None,
             dst_view,
             (256, 256),
             TargetOpacityClass::OpaqueScanout,
             Some(ClearColor::WHITE),
             [255, 255, 255, 255],
+            None,
             256,
             sprite_pipe,
             &mut atlas,
@@ -600,4 +613,53 @@ fn multipage_clip_atlas_and_axis_aligned_rect_clip_fast_path() {
         drop(sdf);
     }
     assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn plus_and_plus_lighter_strategy_strictly_separates_unorm_vs_fp16() {
+    use super::super::isolation_layer::{LayerCompositeStrategy, select_layer_composite_strategy};
+
+    let plus = BlendMode::new(Mix::Normal, Compose::Plus);
+    let plus_lighter = BlendMode::new(Mix::Normal, Compose::PlusLighter);
+    let src_over = BlendMode::new(Mix::Normal, Compose::SrcOver);
+    let src_in = BlendMode::new(Mix::Normal, Compose::SrcIn);
+    let multiply = BlendMode::new(Mix::Multiply, Compose::SrcOver);
+
+    // UNORM 无裁剪掩码允许硬件 One/One/Add；带裁剪掩码必须走快照着色器以遵守 `mix(backdrop, composed, clip)`。
+    assert_eq!(
+        select_layer_composite_strategy(TextureFormat::Bgra8Unorm, plus, false),
+        LayerCompositeStrategy::HardwareUnormPlus
+    );
+    assert_eq!(
+        select_layer_composite_strategy(TextureFormat::Rgba8Unorm, plus_lighter, false),
+        LayerCompositeStrategy::HardwareUnormPlus
+    );
+    assert_eq!(
+        select_layer_composite_strategy(TextureFormat::Bgra8Unorm, plus, true),
+        LayerCompositeStrategy::SnapshotShaderBlend
+    );
+
+    // FP16（Rgba16Float）严禁走硬件 One/One/Add，必须强制走乒乓快照着色器显式夹紧！
+    assert_eq!(
+        select_layer_composite_strategy(TextureFormat::Rgba16Float, plus, false),
+        LayerCompositeStrategy::SnapshotShaderBlend
+    );
+    assert_eq!(
+        select_layer_composite_strategy(TextureFormat::Rgba16Float, plus_lighter, false),
+        LayerCompositeStrategy::SnapshotShaderBlend
+    );
+
+    // SrcOver 两种格式均可走硬件快路径；SrcIn 与全部非 Normal Mix 走快照着色器。
+    assert_eq!(
+        select_layer_composite_strategy(TextureFormat::Rgba16Float, src_over, true),
+        LayerCompositeStrategy::HardwareSrcOver
+    );
+    assert_eq!(
+        select_layer_composite_strategy(TextureFormat::Bgra8Unorm, src_in, false),
+        LayerCompositeStrategy::SnapshotShaderBlend
+    );
+    assert_eq!(
+        select_layer_composite_strategy(TextureFormat::Bgra8Unorm, multiply, false),
+        LayerCompositeStrategy::SnapshotShaderBlend
+    );
 }

@@ -1212,7 +1212,7 @@ fn uniform_solid_fill_covering(
     let radii = CornerRadii::resolve(
         pe.resolved,
         pe.paint_visuals.as_deref(),
-        vello_gpu::kurbo::Rect::new(
+        vello_common::kurbo::Rect::new(
             0.0,
             0.0,
             f64::from(pe.rect.width),

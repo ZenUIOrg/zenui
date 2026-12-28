@@ -151,6 +151,7 @@ struct WgpuDeviceInner {
     adapter_info: GpuAdapterInfo,
     capabilities: BackendCapabilities,
     next_id: AtomicU64,
+    submit_count: AtomicU64,
     tables: RwLock<ResourceTables>,
     upload_ring: Mutex<UploadRingState>,
 }
@@ -188,10 +189,17 @@ impl WgpuDevice {
                 adapter_info: info,
                 capabilities,
                 next_id: AtomicU64::new(1),
+                submit_count: AtomicU64::new(0),
                 tables: RwLock::new(ResourceTables::default()),
                 upload_ring: Mutex::new(UploadRingState::default()),
             }),
         }
+    }
+
+    /// 返回经 [`RenderDevice::submit`] 提交至队列的累计次数（用于验证单提交渲染图门禁）。
+    #[must_use]
+    pub fn submit_count(&self) -> u64 {
+        self.inner.submit_count.load(Ordering::Relaxed)
     }
 
     fn alloc_raw_id(&self) -> u64 {
@@ -1134,6 +1142,7 @@ impl RenderDevice for WgpuDevice {
 
     fn submit(&self, command_buffer: Self::CommandBuffer) -> Result<(), GpuError> {
         let cb = command_buffer.0?;
+        self.inner.submit_count.fetch_add(1, Ordering::Relaxed);
         self.with_error_scope(|| {
             self.inner.queue.submit(std::iter::once(cb));
         })

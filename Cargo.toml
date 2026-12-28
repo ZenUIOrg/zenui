@@ -86,14 +86,8 @@ vello_cpu = { version = "=0.4.0", default-features = false, features = [
     "text",
     "u8_pipeline",
 ] }
-# 禁用 `vello_gpu/wgpu_default` 与 `wgpu` 非目标平台后端（Windows 仅编 DX12，macOS 仅编 Metal，
-# Linux 仅编 Vulkan），消除死链接的 ash/glow/opengl32.dll 与多余 Naga 后端代码膨胀。
-vello_gpu = { version = "=0.4.0", default-features = false, features = [
-    "std",
-    "wgpu",
-    "text",
-    "all_shader_features",
-] }
+# 禁用 `wgpu` 非目标平台后端（Windows 仅编 DX12，macOS 仅编 Metal，Linux 仅编 Vulkan），
+# 消除死链接的 ash/glow/opengl32.dll 与多余 Naga 后端代码膨胀；`vello_gpu` 已彻底移除。
 wgpu = { version = "=30.0.2", default-features = false, features = [
     "std",
     "parking_lot",

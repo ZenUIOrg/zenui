@@ -34,7 +34,7 @@ pub enum TextureFormat {
     R32Uint,
     /// 16-bit 归一化深度格式（条件 Early-Z 深度预通）。
     Depth16Unorm,
-    /// 24-bit 深度格式（`vello_gpu` 过渡期兼容）。
+    /// 24-bit 深度格式。
     Depth24Plus,
     /// 32-bit 浮点深度格式。
     Depth32Float,

@@ -183,8 +183,8 @@ fn stage3b2b_native_images_zero_vello_fit_modes_rounded_opacity_pixelated_and_pl
     let (rgba, _stats, mut renderer) = render_full(&ctx, &sc, 400, 180);
 
     assert!(
-        !renderer.vello_initialized(),
-        "standard <image> (fill/contain/cover/rounded/opacity/pixelated/placeholder) must be 100% Zero-Vello"
+        renderer.last_sparse_strip_count() == 0 && renderer.last_isolation_layer_count() == 0,
+        "standard <image> (fill/contain/cover/rounded/opacity/pixelated/placeholder) must stay pure Tier-0 SDF"
     );
     assert_eq!(
         renderer.last_sdf_image_count(),
@@ -246,7 +246,7 @@ fn stage3b2b_native_images_zero_vello_fit_modes_rounded_opacity_pixelated_and_pl
     ctx.backend_device()
         .finish_and_submit_encoder(enc2)
         .expect("submit srgb");
-    assert!(!renderer.vello_initialized());
+    assert_eq!(renderer.last_sparse_strip_count(), 0);
     assert_eq!(
         renderer.image_texture_stats().uploads(),
         1,
@@ -637,8 +637,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         "\u{1F600}",
     );
     assert!(
-        !colr_r.vello_initialized(),
-        "COLRv0 must be 100% Zero-Vello"
+        colr_r.last_sparse_strip_count() == 0 && colr_r.last_isolation_layer_count() == 0,
+        "COLRv0 must stay pure Tier-0 SDF"
     );
     assert_eq!(colr_stats.glyph_fallbacks(), 0);
     assert!(
@@ -668,8 +668,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         "\u{1F600}",
     );
     assert!(
-        !cbdt_r.vello_initialized(),
-        "CBDT PNG must be 100% Zero-Vello"
+        cbdt_r.last_sparse_strip_count() == 0 && cbdt_r.last_isolation_layer_count() == 0,
+        "CBDT PNG must stay pure Tier-0 SDF"
     );
     assert_eq!(cbdt_stats.glyph_fallbacks(), 0);
     assert!(
@@ -688,8 +688,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         "\u{1F600}",
     );
     assert!(
-        !over_r.vello_initialized(),
-        ">128 ppem bitmap tofu fallback must stay 100% Zero-Vello"
+        over_r.last_sparse_strip_count() == 0 && over_r.last_isolation_layer_count() == 0,
+        ">128 ppem bitmap tofu fallback must stay pure Tier-0 SDF"
     );
     assert_eq!(over_stats.glyph_fallbacks(), 1);
 
@@ -701,8 +701,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         "\u{1F600}",
     );
     assert!(
-        !unsup_r.vello_initialized(),
-        "unsupported bitmap tofu must stay 100% Zero-Vello"
+        unsup_r.last_sparse_strip_count() == 0 && unsup_r.last_isolation_layer_count() == 0,
+        "unsupported bitmap tofu must stay pure Tier-0 SDF"
     );
     assert_eq!(unsup_stats.glyph_fallbacks(), 1);
 
@@ -711,8 +711,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
     let (sbix_px, sbix_stats, sbix_r) =
         render_single_emoji("ZenUI Color Colr", sbix_bytes, 48, "#000000", "\u{1F600}");
     assert!(
-        !sbix_r.vello_initialized(),
-        "sbix PNG must be 100% Zero-Vello"
+        sbix_r.last_sparse_strip_count() == 0 && sbix_r.last_isolation_layer_count() == 0,
+        "sbix PNG must stay pure Tier-0 SDF"
     );
     assert_eq!(sbix_stats.glyph_fallbacks(), 0);
     let mut cyan_ys = Vec::new();
@@ -755,8 +755,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         "\u{1F600}",
     );
     assert!(
-        !v1_cyan_r.vello_initialized(),
-        "COLRv1 must be 100% Zero-Vello"
+        v1_cyan_r.last_sparse_strip_count() == 0 && v1_cyan_r.last_isolation_layer_count() == 0,
+        "COLRv1 must stay pure Tier-0 SDF"
     );
     assert_eq!(v1_cyan_stats.glyph_fallbacks(), 0);
     // Multiply(red..white, cyan) -> 左侧黑 `[0, 0, 0]`，右侧青 `[0, 255, 255]`。
@@ -779,7 +779,7 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
 
     let (v1_yellow_px, v1_yellow_stats, v1_yellow_r) =
         render_single_emoji("ZenUI Color Colr", colrv1_bytes, 64, "#ffff00", "\u{1F600}");
-    assert!(!v1_yellow_r.vello_initialized());
+    assert_eq!(v1_yellow_r.last_sparse_strip_count(), 0);
     assert_eq!(v1_yellow_stats.glyph_fallbacks(), 0);
     // Multiply(red..white, yellow) -> 左侧红 `[255, 0, 0]`，右侧黄 `[255, 255, 0]`，无黑色！
     assert!(
@@ -828,7 +828,7 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
     };
     let (reg_px, _, reg_r) = render_weight(400, false);
     let (bold_px, _, bold_r) = render_weight(800, true);
-    assert!(!reg_r.vello_initialized() && !bold_r.vello_initialized());
+    assert!(reg_r.last_sparse_strip_count() == 0 && bold_r.last_sparse_strip_count() == 0);
     let dark_ink = |pxs: &[u8]| -> usize {
         pxs.as_chunks::<4>()
             .0
@@ -866,10 +866,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
     let (sdf_2x_px, _, sdf_2x_r) = render_hidpi_bold(false);
     let (native_2x_px, _, native_2x_r) = render_hidpi_bold(true);
     assert!(
-        !sdf_2x_r.vello_initialized()
-            && !native_2x_r.vello_initialized()
-            && native_2x_r.last_sparse_strip_count() > 0,
-        "must compare pure SDF vs native Tier-1 SparseStrips outline path at 2x HiDPI without initializing Vello"
+        sdf_2x_r.last_sparse_strip_count() == 0 && native_2x_r.last_sparse_strip_count() > 0,
+        "must compare pure Tier-0 SDF vs native Tier-1 SparseStrips outline path at 2x HiDPI"
     );
     let sdf_2x_ink = dark_ink(&sdf_2x_px);
     let native_2x_ink = dark_ink(&native_2x_px);
@@ -936,8 +934,9 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
             persistent.commit_submitted(u64::from(frame_i) + 1, !stats.partial_encode());
             paint.commit();
             assert!(
-                !renderer.vello_initialized(),
-                "frame {frame_i} must remain Zero-Vello"
+                renderer.last_sparse_strip_count() == 0
+                    && renderer.last_isolation_layer_count() == 0,
+                "frame {frame_i} must remain pure Tier-0 SDF"
             );
         }
         let (mask_pages, _, _) = renderer.atlas_page_counts();
@@ -1126,7 +1125,7 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
 
         let (rgb_px, _, r_rgb) = render_with_config(&ctx, &sc, cfg_rgb);
         let (bgr_px, _, r_bgr) = render_with_config(&ctx, &sc, cfg_bgr);
-        assert!(!r_rgb.vello_initialized() && !r_bgr.vello_initialized());
+        assert!(r_rgb.last_sparse_strip_count() == 0 && r_bgr.last_sparse_strip_count() == 0);
         // 主目标走 `LcdRgba8`（池 1 >= 1），`opacity: 0.5` 离屏组静态路由至 `MaskR8`（池 0 >= 1）。
         assert!(r_rgb.atlas_page_counts().0 >= 1 && r_rgb.atlas_page_counts().1 >= 1);
         assert!(r_bgr.atlas_page_counts().0 >= 1 && r_bgr.atlas_page_counts().1 >= 1);
@@ -1303,8 +1302,9 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
                 saw_partial = true;
             }
             assert!(
-                !renderer.vello_initialized(),
-                "patched icon frame {step} must remain 100% Zero-Vello"
+                renderer.last_sparse_strip_count() == 0
+                    && renderer.last_isolation_layer_count() == 0,
+                "patched icon frame {step} must remain pure Tier-0 SDF"
             );
             ctx.backend_device()
                 .finish_and_submit_encoder(enc_k)

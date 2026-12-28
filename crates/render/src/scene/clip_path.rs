@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use vello_gpu::kurbo::{
+use vello_common::kurbo::{
     BezPath, Circle as KurboCircle, Ellipse as KurboEllipse, Point as KurboPoint,
     Rect as KurboRect, Shape, SvgArc, Vec2,
 };
-use vello_gpu::peniko::Fill;
+use vello_common::peniko::Fill;
 use zenui_style::cascade::{
     ClipBasicShape, ClipFillRule, ClipGeometryBox, ClipPathSegment, ClipPathVal, ClipRoundRadii,
     ClipShapeRadius, LengthPercentage, LengthPercentageOrAuto,
@@ -668,7 +668,7 @@ pub(crate) fn resolve_clip_path(
 }
 
 fn kurbo_arc_to_path(svg_arc: &SvgArc, path: &mut BezPath) -> bool {
-    let Some(arc) = vello_gpu::kurbo::Arc::from_svg_arc(svg_arc) else {
+    let Some(arc) = vello_common::kurbo::Arc::from_svg_arc(svg_arc) else {
         return false;
     };
     arc.to_cubic_beziers(0.1, |p1, p2, p3| {

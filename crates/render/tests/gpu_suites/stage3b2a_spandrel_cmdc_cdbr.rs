@@ -113,8 +113,8 @@ fn stage3b2a_spandrel_4corner_and_inset_shadows_zero_vello_and_accurate() {
     let (rgba, renderer) = render_full_rgba(&ctx, &sc, 360, 220);
 
     assert!(
-        !renderer.vello_initialized(),
-        "4-corner circular outer shadows + blurred/sharp/collapsed inset shadows must be 100% Zero-Vello"
+        renderer.last_sparse_strip_count() == 0 && renderer.last_isolation_layer_count() == 0,
+        "4-corner circular outer shadows + blurred/sharp/collapsed inset shadows must stay pure Tier-0 SDF"
     );
     let (_, shadows) = renderer.last_sdf_instance_counts();
     assert!(
@@ -207,9 +207,7 @@ fn stage3b2a_spandrel_4corner_and_inset_shadows_zero_vello_and_accurate() {
     .expect("sc ell");
     let (rgba_ell, r_ell) = render_full_rgba(&ctx, &sc_ell, 160, 120);
     assert!(
-        !r_ell.vello_initialized()
-            && r_ell.last_sdf_instance_counts().1 == 0
-            && r_ell.last_isolation_layer_count() > 0,
+        r_ell.last_sdf_instance_counts().1 == 0 && r_ell.last_isolation_layer_count() > 0,
         "elliptical blurred shadow must bypass circular Spandrel 3D LUT and execute natively via SparseStrips + IsolationLayerEngine blur (zero Vello)"
     );
     let ell_shadow_px =
@@ -298,7 +296,7 @@ fn stage3b2a_shadow_ring_dirty_predicate_skips_outer_shadow_with_0_lsb_parity() 
             .expect("submit f1");
         persistent.commit_submitted(1, !st.partial_encode());
         paint.commit();
-        assert!(!renderer.vello_initialized());
+        assert_eq!(renderer.last_sparse_strip_count(), 0);
         assert_eq!(renderer.last_shadow_ring_skipped(), 0);
         assert_eq!(renderer.last_sdf_instance_counts().1, 1);
     }
@@ -334,7 +332,7 @@ fn stage3b2a_shadow_ring_dirty_predicate_skips_outer_shadow_with_0_lsb_parity() 
             st.partial_encode(),
             "center button update must use partial encode"
         );
-        assert!(!renderer.vello_initialized());
+        assert_eq!(renderer.last_sparse_strip_count(), 0);
         assert_eq!(
             renderer.last_shadow_ring_skipped(),
             1,
@@ -470,8 +468,8 @@ fn stage3b2a_cmdc_culls_occluded_draws_behind_opaque_modal_with_0_lsb_parity() {
     let (rgba_occ, r_occ) = render_full_rgba(&ctx, &sc_with_occ, w, h);
     let (rgba_ref, r_ref) = render_full_rgba(&ctx, &sc_ref, w, h);
 
-    assert!(!r_occ.vello_initialized());
-    assert!(!r_ref.vello_initialized());
+    assert_eq!(r_occ.last_sparse_strip_count(), 0);
+    assert_eq!(r_ref.last_sparse_strip_count(), 0);
     assert!(
         r_occ.last_cmdc_culled_draws() >= 8,
         "CMDC must cull occluded quads and text sprites behind opaque modal, got {}",
@@ -538,7 +536,7 @@ fn stage3b2a_cdbr_collapses_card_grid_draw_runs_and_preserves_overlap_zorder() {
     .expect("sc");
     let (rgba, renderer) = render_full_rgba(&ctx, &sc, w, h);
 
-    assert!(!renderer.vello_initialized());
+    assert_eq!(renderer.last_sparse_strip_count(), 0);
     let (quads, shadows) = renderer.last_sdf_instance_counts();
     let sprites = renderer.last_sdf_sprite_count();
     let runs = renderer.last_sdf_draw_run_count();

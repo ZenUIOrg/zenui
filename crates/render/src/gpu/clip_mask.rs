@@ -442,7 +442,7 @@ pub(super) struct PendingClipSlotDraw {
     pub(super) strip_end: u32,
 }
 
-/// GPU 侧 `R8Unorm` 裁剪掩码货架图集池与光栅化管线（严格子先父后析构）。
+/// GPU 侧 `R8Unorm` 裁剪掩码货架图集池与光栅化管线（严格子先父后析构，单提交多次分派安全）。
 pub(super) struct ClipMaskPool {
     device: WgpuDevice,
     ubo_bgl: BindSlotLayoutId,
@@ -454,8 +454,10 @@ pub(super) struct ClipMaskPool {
     ubo_bg: Option<BindGroupId>,
     ubo_align: u64,
     ubo_staging: Vec<u8>,
+    retired_ubo_chunks: Vec<(BufferId, BindGroupId)>,
     ephemeral_bgs: Vec<BindGroupId>,
     pages: Vec<PooledR8Texture>,
+    retired_pages: Vec<PooledR8Texture>,
     idle_frames: u32,
 }
 
@@ -470,6 +472,7 @@ impl Drop for ClipMaskPool {
             self.device.destroy_buffer(buf);
         }
         self.pages.clear();
+        self.retired_pages.clear();
         self.device.destroy_bind_slot_layout(self.ubo_bgl);
         self.device.destroy_bind_slot_layout(self.res_bgl);
     }
@@ -545,8 +548,10 @@ impl ClipMaskPool {
             ubo_bg: None,
             ubo_align,
             ubo_staging: Vec::with_capacity(1024),
+            retired_ubo_chunks: Vec::new(),
             ephemeral_bgs: Vec::new(),
             pages: Vec::new(),
+            retired_pages: Vec::new(),
             idle_frames: 0,
         }
     }
@@ -555,6 +560,17 @@ impl ClipMaskPool {
         for bg in self.ephemeral_bgs.drain(..) {
             self.device.destroy_bind_group(bg);
         }
+        for (buf, bg) in self.retired_ubo_chunks.drain(..) {
+            self.device.destroy_bind_group(bg);
+            self.device.destroy_buffer(buf);
+        }
+        self.retired_pages.clear();
+    }
+
+    /// 帧初复位单调 UBO 暂存并释放上帧临时绑定组与退役块/页（每帧严格调用一次）。
+    pub(super) fn begin_frame(&mut self) {
+        self.clear_ephemeral_bgs();
+        self.ubo_staging.clear();
     }
 
     #[inline]
@@ -563,7 +579,7 @@ impl ClipMaskPool {
     }
 
     pub(super) fn note_idle_frame(&mut self) {
-        self.clear_ephemeral_bgs();
+        self.begin_frame();
         if !self.pages.is_empty() {
             self.idle_frames = self.idle_frames.saturating_add(1);
             if self.idle_frames >= IDLE_RECLAIM_FRAMES {
@@ -573,16 +589,18 @@ impl ClipMaskPool {
         }
     }
 
-    fn ensure_ubo_uploaded(&mut self) -> BindGroupId {
-        let needed = (self.ubo_staging.len() as u64).max(CLIP_MASK_UBO_SIZE);
-        if needed > self.ubo_capacity || self.ubo_buffer.is_none() {
-            let new_cap = needed.next_multiple_of(self.ubo_align).next_power_of_two();
-            if let Some(bg) = self.ubo_bg.take() {
-                self.device.destroy_bind_group(bg);
+    fn ensure_ubo_headroom(&mut self, add_draws: usize) -> BindGroupId {
+        let cur = (self.ubo_staging.len() as u64).next_multiple_of(self.ubo_align);
+        let add_bytes = ((add_draws as u64) * self.ubo_align).max(self.ubo_align);
+        let required = cur.saturating_add(add_bytes);
+        if required > self.ubo_capacity || self.ubo_buffer.is_none() {
+            if let (Some(old_buf), Some(old_bg)) = (self.ubo_buffer.take(), self.ubo_bg.take()) {
+                self.retired_ubo_chunks.push((old_buf, old_bg));
             }
-            if let Some(buf) = self.ubo_buffer.take() {
-                self.device.destroy_buffer(buf);
-            }
+            let new_cap = add_bytes
+                .max(self.ubo_capacity.saturating_mul(2))
+                .next_power_of_two()
+                .max(self.ubo_align.max(CLIP_MASK_UBO_SIZE));
             let buf = self
                 .device
                 .create_buffer(&BufferDescriptor {
@@ -609,11 +627,7 @@ impl ClipMaskPool {
             self.ubo_buffer = Some(buf);
             self.ubo_bg = Some(bg);
             self.ubo_capacity = new_cap;
-        }
-        if !self.ubo_staging.is_empty() {
-            self.device
-                .write_buffer(self.ubo_buffer.expect("ubo ready"), 0, &self.ubo_staging)
-                .expect("clip mask ubo upload");
+            self.ubo_staging.clear();
         }
         self.ubo_bg.expect("ubo bg ready")
     }
@@ -639,10 +653,11 @@ impl ClipMaskPool {
         aligned as u32
     }
 
-    /// 将单帧全部货架打包的裁剪掩码槽位按页光栅化进多页 `R8Unorm` 裁剪图集，返回各页视图 ID。
+    /// 将单次分派全部货架打包的裁剪掩码槽位按页光栅化进多页 `R8Unorm` 裁剪图集，返回各页视图 ID。
     ///
     /// 每个槽位绘制前均设置精确硬件裁剪矩形 `RectU32(atlas_x, atlas_y, width, height)`，杜绝 4×4
-    /// 瓦片对齐条带在非 4 倍数视口/槽位边界溢出覆写 1px 保护环或相邻槽位内容。
+    /// 瓦片对齐条带在非 4 倍数视口/槽位边界溢出覆写 1px 保护环或相邻槽位内容；同帧多次分派单调追加
+    /// UBO 切片并在页扩容时延迟退役旧页，确保单命令提交内零资源覆写。
     pub(super) fn encode_atlas_pages(
         &mut self,
         recorder: &mut impl CommandRecorder,
@@ -651,7 +666,6 @@ impl ClipMaskPool {
         alphas_sb: BufferId,
         draws: &[PendingClipSlotDraw],
     ) -> Vec<TextureViewId> {
-        self.clear_ephemeral_bgs();
         if draws.is_empty() || page_sizes.is_empty() {
             return Vec::new();
         }
@@ -668,16 +682,22 @@ impl ClipMaskPool {
                     "zenui r8 clip mask atlas",
                 ));
             } else if !self.pages[idx].matches_at_least(req_w, req_h) {
-                self.pages[idx] =
-                    PooledR8Texture::create(&self.device, req_w, req_h, "zenui r8 clip mask atlas");
+                let old = std::mem::replace(
+                    &mut self.pages[idx],
+                    PooledR8Texture::create(&self.device, req_w, req_h, "zenui r8 clip mask atlas"),
+                );
+                self.retired_pages.push(old);
             }
             let p = &self.pages[idx];
             views.push(p.view);
             actual_sizes.push((p.width, p.height));
         }
 
-        // 先一次性打包全部页的动态 UBO 并完成上传，确保跨页录制期绝不重分配 UBO 缓冲。
-        self.ubo_staging.clear();
+        // 先确保单调 UBO 具备本批连续空间，再仅将本批追加切片上传至对应偏移，绝不覆写同帧前序分派的 UBO 数据。
+        let ubo_bg = self.ensure_ubo_headroom(draws.len());
+        let aligned_start = (self.ubo_staging.len() as u64).next_multiple_of(self.ubo_align);
+        self.ubo_staging.resize(aligned_start as usize, 0);
+        let write_start = self.ubo_staging.len();
         let mut offsets = Vec::with_capacity(draws.len());
         for d in draws {
             let p_idx = usize::from(d.slot.page);
@@ -687,7 +707,16 @@ impl ClipMaskPool {
             let off = self.push_ubo_entry(atlas_size, [off_x, off_y]);
             offsets.push(off);
         }
-        let ubo_bg = self.ensure_ubo_uploaded();
+        let slice = &self.ubo_staging[write_start..];
+        if !slice.is_empty() {
+            self.device
+                .write_buffer(
+                    self.ubo_buffer.expect("ubo ready"),
+                    write_start as u64,
+                    slice,
+                )
+                .expect("clip mask ubo slice upload");
+        }
 
         let res_bg = self
             .device

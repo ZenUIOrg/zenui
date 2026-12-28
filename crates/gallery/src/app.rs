@@ -958,8 +958,8 @@ mod tests {
             paint.commit();
         }
         assert!(
-            !renderer.vello_initialized(),
-            "real GalleryApp Page::Card must render 100% Zero-Vello"
+            renderer.last_sparse_strip_count() == 0 && renderer.last_isolation_layer_count() == 0,
+            "real GalleryApp Page::Card must render 100% Pure Tier-0 SDF"
         );
         assert!(
             renderer.last_sdf_sprite_count() > 0,
@@ -1002,8 +1002,8 @@ mod tests {
             }
         }
         assert!(
-            !renderer.vello_initialized(),
-            "real GalleryApp Page::Button (with 6 spinning opacity-50 buttons) must render 100% Zero-Vello"
+            renderer.last_sparse_strip_count() == 0 && renderer.last_isolation_layer_count() == 0,
+            "real GalleryApp Page::Button (with 6 spinning opacity-50 buttons) must render 100% Pure Tier-0 SDF"
         );
         assert!(
             !persistent.has_scratch_texture(),
