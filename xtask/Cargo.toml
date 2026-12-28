@@ -10,7 +10,10 @@ rust-version.workspace = true
 description = "Workspace maintenance commands for ZenUI"
 
 [dependencies]
+naga.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+zenui-gpu.workspace = true
 
 [lints]
 workspace = true

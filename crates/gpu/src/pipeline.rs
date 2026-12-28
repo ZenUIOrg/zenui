@@ -9,6 +9,18 @@ use crate::handle::{BindSlotLayoutId, BufferId, SamplerId, TextureViewId};
 /// Naga HLSL 采样器堆容量（要求 D3D12 `ResourceBindingTier >= Tier2`）。
 pub const NAGA_SAMPLER_HEAP_CAPACITY: u32 = 2_048;
 
+/// HLSL 采样器索引结构化缓冲（`nagaGroup{G}SamplerIndexArray`）专用寄存器空间 `space8`。
+pub const HLSL_SAMPLER_INDEX_BUFFER_SPACE: u8 = 8;
+
+/// HLSL 全局非比较采样器堆保留槽位：`ClampToEdge` + `Nearest`。
+pub const SAMPLER_HEAP_SLOT_NEAREST_CLAMP: u32 = 0;
+
+/// HLSL 全局非比较采样器堆保留槽位：`ClampToEdge` + `Linear`。
+pub const SAMPLER_HEAP_SLOT_LINEAR_CLAMP: u32 = 1;
+
+/// MSL 顶点/实例缓冲槽位起始编号（`0..20` 专供 Uniform/Storage 缓冲，`20..30` 专供顶点缓冲）。
+pub const RESERVED_MSL_VERTEX_BUFFER_BASE: u32 = 20;
+
 /// MSL 动态数组 `_buffer_sizes` 保留槽位，全局排除于普通缓冲槽分配器之外。
 pub const RESERVED_MSL_SIZES_BUFFER_SLOT: u32 = 30;
 
@@ -174,19 +186,47 @@ pub enum ShaderArtifactKind {
     SpirV,
 }
 
+/// 离线 AOT 多后端着色器载荷（由 `xtask build-shaders` 生成，各原生后端按目标平台按需嵌入，零跨平台体积膨胀）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AotShaderPayload<'a> {
+    /// 着色器在离线清单中的逻辑名称。
+    pub name: &'a str,
+    /// Windows DX12 顶点阶段 DXIL SM 6.0 字节码。
+    pub dxil_vs: Option<&'a [u8]>,
+    /// Windows DX12 片元阶段 DXIL SM 6.0 字节码（纯深度管线为 `None`）。
+    pub dxil_ps: Option<&'a [u8]>,
+    /// Windows DX12 计算阶段 DXIL SM 6.0 字节码。
+    pub dxil_cs: Option<&'a [u8]>,
+    /// Apple Metal 离线 MSL 源码（`lang_version >= 1.2`）。
+    pub msl: Option<&'a str>,
+    /// Vulkan 离线 SPIR-V 字节流（小端 4 字节对齐）。
+    pub spirv: Option<&'a [u8]>,
+    /// 过渡期 `wgpu` 后端消费的源 WGSL（Windows 原生 DX12 切换后不再嵌入）。
+    pub wgsl: Option<&'a str>,
+}
+
 /// 传给后端创建管线的着色器载荷。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaderSourcePayload<'a> {
     /// WGSL 源码（过渡 `wgpu` 后端消费）。
     Wgsl(&'a str),
-    /// 离线编译并通过完整性校验的 DXIL 二进制。
+    /// 离线编译并通过完整性校验的单个阶段 DXIL 二进制（如计算着色器）。
     Dxil(&'a [u8]),
+    /// 离线编译并通过完整性校验的图形阶段 DXIL 对（顶点 + 可选片元）。
+    DxilGraphics {
+        /// 顶点阶段 DXIL SM 6.0 字节码。
+        vertex: &'a [u8],
+        /// 片元阶段 DXIL SM 6.0 字节码（纯深度预通可为 `None`）。
+        fragment: Option<&'a [u8]>,
+    },
     /// MSL 源码。
     Msl(&'a str),
     /// 预编译 metallib。
     Metallib(&'a [u8]),
     /// SPIR-V 32-bit 指令字流。
     SpirV(&'a [u32]),
+    /// 离线多后端 AOT 着色器包。
+    Aot(AotShaderPayload<'a>),
 }
 
 /// 着色器模块与入口描述。
@@ -224,6 +264,8 @@ pub struct HlslBindingTarget {
 pub struct HlslSamplerBindingTarget {
     /// 含采样器的 WGSL `@group`。
     pub group: u32,
+    /// 该采样器在组内的 WGSL `@binding`。
+    pub binding: u32,
     /// 索引结构化缓冲 `nagaGroup{G}SamplerIndexArray` 的 `space`。
     pub index_buffer_space: u8,
     /// 索引结构化缓冲的 SRV 寄存器 `tN`。

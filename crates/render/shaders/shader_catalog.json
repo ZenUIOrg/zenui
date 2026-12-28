@@ -1,0 +1,232 @@
+{
+  "schema_version": 1,
+  "wgsl_root": "crates/render/src/gpu",
+  "aot_root": "crates/render/shaders/aot",
+  "rust_module": "crates/render/src/gpu/aot_shaders.rs",
+  "shaders": [
+    {
+      "name": "sdf_quad",
+      "parts": ["sdf_common.wgsl", "sdf_quad.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_quad" },
+        { "stage": "fragment", "name": "fs_quad" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "sdf_quad_dashed",
+      "parts": ["sdf_common.wgsl", "sdf_quad_dashed.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_quad" },
+        { "stage": "fragment", "name": "fs_quad" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "sdf_shadow_ring",
+      "parts": ["sdf_common.wgsl", "sdf_shadow_ring.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_shadow" },
+        { "stage": "fragment", "name": "fs_shadow_ring" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "sdf_shadow_blur_lut",
+      "parts": ["sdf_common.wgsl", "sdf_shadow_blur_lut_hook.wgsl", "sdf_shadow_blur.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_shadow" },
+        { "stage": "fragment", "name": "fs_shadow_blur" }
+      ],
+      "samplers": [
+        { "group": 1, "binding": 1, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "sdf_shadow_blur_gl10",
+      "parts": ["sdf_common.wgsl", "sdf_shadow_blur_gl10_hook.wgsl", "sdf_shadow_blur.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_shadow" },
+        { "stage": "fragment", "name": "fs_shadow_blur" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "sdf_shadow_sharp_offset",
+      "parts": ["sdf_common.wgsl", "sdf_shadow_sharp_offset.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_shadow" },
+        { "stage": "fragment", "name": "fs_shadow_sharp_offset" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "sdf_clear",
+      "parts": ["sdf_common.wgsl", "sdf_clear.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_clear" },
+        { "stage": "fragment", "name": "fs_clear" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "sdf_layer",
+      "parts": ["sdf_common.wgsl", "sdf_layer.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_layer_blit" },
+        { "stage": "fragment", "name": "fs_layer_blit" }
+      ],
+      "samplers": [
+        { "group": 1, "binding": 1, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "sdf_sprite",
+      "parts": ["sdf_common.wgsl", "sdf_sprite.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_sprite" },
+        { "stage": "fragment", "name": "fs_sprite" }
+      ],
+      "samplers": [
+        { "group": 1, "binding": 1, "heap_slot": 0 },
+        { "group": 1, "binding": 2, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "sdf_image",
+      "parts": ["sdf_common.wgsl", "sdf_image.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_image" },
+        { "stage": "fragment", "name": "fs_image" }
+      ],
+      "samplers": [
+        { "group": 1, "binding": 1, "heap_slot": 0 },
+        { "group": 1, "binding": 2, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "sdf_lcd_text",
+      "preamble": "enable dual_source_blending;\n",
+      "parts": ["sdf_common.wgsl", "sdf_lcd_text.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_lcd_text" },
+        { "stage": "fragment", "name": "fs_lcd_text" }
+      ],
+      "samplers": [
+        { "group": 1, "binding": 1, "heap_slot": 0 },
+        { "group": 1, "binding": 2, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "clip_mask",
+      "parts": ["clip_mask.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_clip_strip" },
+        { "stage": "fragment", "name": "fs_clip_strip" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "sparse_strips_main",
+      "parts": ["sdf_common.wgsl", "sparse_strips.wgsl", "sparse_strips_main.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_sparse_strip" },
+        { "stage": "fragment", "name": "fs_sparse_strip" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "sparse_strips_image",
+      "parts": ["sdf_common.wgsl", "sparse_strips.wgsl", "sparse_strips_image.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_sparse_strip" },
+        { "stage": "fragment", "name": "fs_sparse_strip_image" }
+      ],
+      "samplers": [
+        { "group": 2, "binding": 1, "heap_slot": 0 },
+        { "group": 2, "binding": 2, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "isolation_blend",
+      "parts": ["isolation_blend.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_iso_blend" },
+        { "stage": "fragment", "name": "fs_iso_blend_snapshot" },
+        { "stage": "fragment", "name": "fs_iso_direct" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "filter_color",
+      "parts": ["filter.wgsl", "filter_color.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_main" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "filter_blur",
+      "parts": ["filter.wgsl", "filter_blur.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_main" }
+      ],
+      "samplers": [
+        { "group": 0, "binding": 1, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "filter_scale",
+      "parts": ["filter.wgsl", "filter_scale.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_main" }
+      ],
+      "samplers": [
+        { "group": 0, "binding": 1, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "filter_drop_shadow",
+      "parts": ["filter.wgsl", "filter_drop_shadow.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_main" }
+      ],
+      "samplers": [
+        { "group": 0, "binding": 1, "heap_slot": 1 }
+      ]
+    },
+    {
+      "name": "mask_composite",
+      "parts": ["filter.wgsl", "mask_composite.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_main" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "mask_apply",
+      "parts": ["filter.wgsl", "mask_apply.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_main" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "mask_affine_sample",
+      "parts": ["filter.wgsl", "mask_affine_sample.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_main" }
+      ],
+      "samplers": [
+        { "group": 0, "binding": 1, "heap_slot": 1 }
+      ]
+    }
+  ]
+}

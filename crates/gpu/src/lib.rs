@@ -48,18 +48,21 @@ pub use handle::{
     RenderPipelineId, SamplerId, TextureId, TextureViewId,
 };
 pub use pipeline::{
-    AotBindingManifest, BindSlotEntry, BindSlotResource, BindingSlotKind, ColorTargetState,
-    ComputePipelineDescriptor, HlslAotBindingMap, HlslBindingTarget, HlslSamplerBindingTarget,
-    MslAotEntryPointMap, MslBindingTarget, NAGA_SAMPLER_HEAP_CAPACITY, PrimitiveTopology,
-    RESERVED_MSL_SIZES_BUFFER_SLOT, RenderPipelineDescriptor, SamplerHeapSlot, ShaderArtifactKind,
-    ShaderBackendTarget, ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags,
-    SpirvAotBindingMap, SpirvBindingTarget, StaticBindLayoutDescriptor, StaticBindSlotEntry,
-    VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    AotBindingManifest, AotShaderPayload, BindSlotEntry, BindSlotResource, BindingSlotKind,
+    ColorTargetState, ComputePipelineDescriptor, HLSL_SAMPLER_INDEX_BUFFER_SPACE,
+    HlslAotBindingMap, HlslBindingTarget, HlslSamplerBindingTarget, MslAotEntryPointMap,
+    MslBindingTarget, NAGA_SAMPLER_HEAP_CAPACITY, PrimitiveTopology,
+    RESERVED_MSL_SIZES_BUFFER_SLOT, RESERVED_MSL_VERTEX_BUFFER_BASE, RenderPipelineDescriptor,
+    SAMPLER_HEAP_SLOT_LINEAR_CLAMP, SAMPLER_HEAP_SLOT_NEAREST_CLAMP, SamplerHeapSlot,
+    ShaderArtifactKind, ShaderBackendTarget, ShaderModuleDescriptor, ShaderSourcePayload,
+    ShaderStageFlags, SpirvAotBindingMap, SpirvBindingTarget, StaticBindLayoutDescriptor,
+    StaticBindSlotEntry, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 pub use shader_bundle::{
     DXBC_BYPASS_DIGEST, DXBC_MAGIC, DXBC_PREVIEW_BYPASS_DIGEST, DxbcContainerInfo,
     DxbcValidationError, PsoCacheKey, PsoCachePolicy, ShaderBundleEntry, ShaderBundleManifest,
-    compute_dxbc_checksum, validate_dxbc_container,
+    compute_dxbc_checksum, compute_sha256, format_sha256_hex, parse_sha256_hex,
+    validate_dxbc_container,
 };
 pub use transient::{
     AliasingBarrier, BarrierResource, ResourceBarrier, ResourceState, TransientFirstUseOp,

@@ -18,6 +18,7 @@ use zenui_gpu::{
     TextureFormat, TransientResourceRole,
 };
 
+use super::aot_shaders::{self, AotShaderEntry};
 use super::filter_graph::{ScheduledPass, TexRole};
 pub(super) use super::filter_resources::{
     AtlasSlot, BindGroupCache, DIRECT_BLUR_MAX_SIGMA, EdgeMode, MAX_COLOR_OPS_PER_PASS,
@@ -29,183 +30,6 @@ use super::wgpu_backend::WgpuDevice;
 
 /// 连续无滤镜帧数达到该阈值后自动释放离屏池化纹理，归还显存。
 const IDLE_RECLAIM_FRAMES: u32 = 60;
-
-pub(super) const WGSL_COMMON: &str = include_str!("filter.wgsl");
-
-const WGSL_COLOR_ENTRY: &str = r#"
-struct ColorOp {
-    row0: vec4<f32>,
-    row1: vec4<f32>,
-    row2: vec4<f32>,
-    alpha_pad: vec4<f32>,
-};
-
-struct ColorChainUniform {
-    header: SlotHeader,
-    op_count: vec4<u32>,
-    ops: array<ColorOp, 16>,
-};
-
-@group(0) @binding(0)
-var<uniform> u_color: ColorChainUniform;
-
-@group(1) @binding(0)
-var src_tex: texture_2d<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    return slot_vertex_pos(u_color.header, vi);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let dst_xy = vec2<i32>(floor(frag_pos.xy));
-    let off = vec2<i32>(round(u_color.header.params.xy));
-    let p = load_texel(src_tex, dst_xy + off, u_color.header.src_rect, 0.0);
-    if p.a <= 1e-6 {
-        return vec4<f32>(0.0);
-    }
-    var rgb = clamp(p.rgb / p.a, vec3<f32>(0.0), vec3<f32>(1.0));
-    var alpha = clamp(p.a, 0.0, 1.0);
-    let count = min(u_color.op_count.x, 16u);
-    for (var i: u32 = 0u; i < count; i = i + 1u) {
-        let op = u_color.ops[i];
-        let nr = dot(op.row0.xyz, rgb) + op.row0.w;
-        let ng = dot(op.row1.xyz, rgb) + op.row1.w;
-        let nb = dot(op.row2.xyz, rgb) + op.row2.w;
-        rgb = clamp(vec3<f32>(nr, ng, nb), vec3<f32>(0.0), vec3<f32>(1.0));
-        alpha = clamp(alpha * op.alpha_pad.x, 0.0, 1.0);
-    }
-    return vec4<f32>(rgb * alpha, alpha);
-}
-"#;
-
-pub(super) const WGSL_BLUR_ENTRY: &str = r#"
-struct BlurUniform {
-    header: SlotHeader,
-    // `[dir_x, dir_y, w0, edge_mode]`
-    dir_w0_edge: vec4<f32>,
-    // `[pair_count, 0, 0, 0]`
-    pair_count_pad: vec4<u32>,
-    // 最多 24 个线性配对偏移（覆盖离散半径 <= 48）
-    offsets: array<vec4<f32>, 6>,
-    // 对应 24 个配对权重（满足 w0 + 2 * sum(weights) == 1）
-    weights: array<vec4<f32>, 6>,
-};
-
-@group(0) @binding(0)
-var<uniform> u_blur: BlurUniform;
-
-@group(0) @binding(1)
-var lin_sampler: sampler;
-
-@group(1) @binding(0)
-var src_tex: texture_2d<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    return slot_vertex_pos(u_blur.header, vi);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let base_pos = frag_pos.xy + u_blur.header.params.xy;
-    let dir = u_blur.dir_w0_edge.xy;
-    let w0 = u_blur.dir_w0_edge.z;
-    let edge_mode = u_blur.dir_w0_edge.w;
-    let pair_count = min(u_blur.pair_count_pad.x, 24u);
-
-    // 对称线性配对硬件双线性高斯核（CPU 侧以 f64 预计算）：采样次数近减半，边界由槽位安全夹紧与脚印遮罩保证零串槽。
-    var acc = load_texel(src_tex, vec2<i32>(floor(base_pos)), u_blur.header.src_rect, edge_mode) * w0;
-    for (var j: u32 = 0u; j < pair_count; j = j + 1u) {
-        let vec_idx = j >> 2u;
-        let lane = j & 3u;
-        let off = u_blur.offsets[vec_idx][lane];
-        let w = u_blur.weights[vec_idx][lane];
-        let delta = dir * off;
-        let cp = sample_bilinear(src_tex, lin_sampler, base_pos + delta, u_blur.header.src_rect, edge_mode);
-        let cm = sample_bilinear(src_tex, lin_sampler, base_pos - delta, u_blur.header.src_rect, edge_mode);
-        acc = acc + (cp + cm) * w;
-    }
-    return acc;
-}
-"#;
-
-pub(super) const WGSL_SCALE_ENTRY: &str = r#"
-struct ScaleUniform {
-    header: SlotHeader,
-    scale_edge_mode: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> u_scale: ScaleUniform;
-
-@group(0) @binding(1)
-var lin_sampler: sampler;
-
-@group(1) @binding(0)
-var src_tex: texture_2d<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    return slot_vertex_pos(u_scale.header, vi);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let local_dst = frag_pos.xy - u_scale.header.dst_rect.xy;
-    let src_pos = u_scale.header.src_rect.xy + local_dst * u_scale.scale_edge_mode.xy;
-    let edge_mode = u_scale.scale_edge_mode.z;
-    if u_scale.scale_edge_mode.w > 0.5 {
-        let a = sample_bilinear(src_tex, lin_sampler, src_pos + vec2<f32>(-0.5, -0.5), u_scale.header.src_rect, edge_mode);
-        let b = sample_bilinear(src_tex, lin_sampler, src_pos + vec2<f32>(0.5, -0.5), u_scale.header.src_rect, edge_mode);
-        let c = sample_bilinear(src_tex, lin_sampler, src_pos + vec2<f32>(-0.5, 0.5), u_scale.header.src_rect, edge_mode);
-        let d = sample_bilinear(src_tex, lin_sampler, src_pos + vec2<f32>(0.5, 0.5), u_scale.header.src_rect, edge_mode);
-        return (a + b + c + d) * 0.25;
-    }
-    return sample_bilinear(src_tex, lin_sampler, src_pos, u_scale.header.src_rect, edge_mode);
-}
-"#;
-
-const WGSL_SHADOW_ENTRY: &str = r#"
-struct DropShadowUniform {
-    header: SlotHeader,
-    blurred_rect: vec4<f32>,
-    blurred_offset_shift: vec4<f32>,
-    shadow_color: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> u_shadow: DropShadowUniform;
-
-@group(0) @binding(1)
-var lin_sampler: sampler;
-
-@group(1) @binding(0)
-var orig_tex: texture_2d<f32>;
-
-@group(1) @binding(1)
-var blurred_tex: texture_2d<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    return slot_vertex_pos(u_shadow.header, vi);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let dst_xy = vec2<i32>(floor(frag_pos.xy));
-    let orig_off = vec2<i32>(round(u_shadow.header.params.xy));
-    let edge_mode = u_shadow.header.params.z;
-    let orig = load_texel(orig_tex, dst_xy + orig_off, u_shadow.header.src_rect, edge_mode);
-
-    let blur_pos = frag_pos.xy + u_shadow.blurred_offset_shift.xy - u_shadow.blurred_offset_shift.zw;
-    let blurred = sample_bilinear(blurred_tex, lin_sampler, blur_pos, u_shadow.blurred_rect, edge_mode);
-    let sa = clamp(blurred.a * u_shadow.shadow_color.a, 0.0, 1.0);
-    let shadow = vec4<f32>(u_shadow.shadow_color.rgb * sa, sa);
-    return orig + shadow * (1.0 - orig.a);
-}
-"#;
 
 /// Uniform 字节大小（各管线动态绑定最小可见窗口大小）。
 const COLOR_UNIFORM_SIZE: u64 = 1104;
@@ -377,55 +201,56 @@ impl FilterPipelines {
             })
             .expect("filter tex2 bgl");
 
-        let make_pipeline =
-            |label: &str, entry_wgsl: &str, u_bgl: BindSlotLayoutId, t_bgl: BindSlotLayoutId| {
-                let source = format!("{WGSL_COMMON}\n{entry_wgsl}");
-                device
-                    .create_render_pipeline(&RenderPipelineDescriptor {
+        let make_pipeline = |label: &str,
+                             shader: &AotShaderEntry,
+                             u_bgl: BindSlotLayoutId,
+                             t_bgl: BindSlotLayoutId| {
+            device
+                .create_render_pipeline(&RenderPipelineDescriptor {
+                    label: Some(label),
+                    bind_slot_layouts: &[u_bgl, t_bgl],
+                    root_constants_bytes: 0,
+                    shader: ShaderModuleDescriptor {
                         label: Some(label),
-                        bind_slot_layouts: &[u_bgl, t_bgl],
-                        root_constants_bytes: 0,
-                        shader: ShaderModuleDescriptor {
-                            label: Some(label),
-                            source: ShaderSourcePayload::Wgsl(&source),
-                            vertex_entry: Some("vs_main"),
-                            fragment_entry: Some("fs_main"),
-                            compute_entry: None,
-                            sha256: None,
-                        },
-                        vertex_buffers: &[],
-                        topology: PrimitiveTopology::TriangleStrip,
-                        color_targets: &[ColorTargetState {
-                            format,
-                            blend: BlendMode::Replace,
-                            write_mask: ColorWrites::ALL,
-                        }],
-                        depth_stencil: None,
-                    })
-                    .expect("filter render pipeline")
-            };
+                        source: ShaderSourcePayload::Aot(shader.payload()),
+                        vertex_entry: Some("vs_main"),
+                        fragment_entry: Some("fs_main"),
+                        compute_entry: None,
+                        sha256: Some(shader.artifact_sha256),
+                    },
+                    vertex_buffers: &[],
+                    topology: PrimitiveTopology::TriangleStrip,
+                    color_targets: &[ColorTargetState {
+                        format,
+                        blend: BlendMode::Replace,
+                        write_mask: ColorWrites::ALL,
+                    }],
+                    depth_stencil: None,
+                })
+                .expect("filter render pipeline")
+        };
 
         let color_pipeline = make_pipeline(
             "zenui filter color pipeline",
-            WGSL_COLOR_ENTRY,
+            &aot_shaders::FILTER_COLOR,
             uniform_bgl_color,
             tex1_bgl,
         );
         let blur_pipeline = make_pipeline(
             "zenui filter blur pipeline",
-            WGSL_BLUR_ENTRY,
+            &aot_shaders::FILTER_BLUR,
             uniform_bgl_blur,
             tex1_bgl,
         );
         let scale_pipeline = make_pipeline(
             "zenui filter scale pipeline",
-            WGSL_SCALE_ENTRY,
+            &aot_shaders::FILTER_SCALE,
             uniform_bgl_scale,
             tex1_bgl,
         );
         let shadow_pipeline = make_pipeline(
             "zenui filter drop-shadow pipeline",
-            WGSL_SHADOW_ENTRY,
+            &aot_shaders::FILTER_DROP_SHADOW,
             uniform_bgl_shadow,
             tex2_bgl,
         );

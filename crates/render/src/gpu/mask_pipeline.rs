@@ -16,9 +16,8 @@ use zenui_gpu::{
 };
 use zenui_style::cascade::{MaskCompositeVal, MaskModeVal};
 
-use super::filter_pipeline::{
-    AtlasSlot, BindGroupCache, EdgeMode, PooledTexture, UniformStaging, WGSL_COMMON,
-};
+use super::aot_shaders::{self, AotShaderEntry};
+use super::filter_pipeline::{AtlasSlot, BindGroupCache, EdgeMode, PooledTexture, UniformStaging};
 use super::wgpu_backend::WgpuDevice;
 
 /// 连续闲置输出页修剪阈值（与 `filter_pipeline::IDLE_RECLAIM_FRAMES` 对齐）。
@@ -27,124 +26,6 @@ const IDLE_TRIM_FRAMES: u32 = 60;
 const MASK_COMPOSITE_UNIFORM_SIZE: u64 = 80;
 const APPLY_MASK_UNIFORM_SIZE: u64 = 80;
 const AFFINE_SAMPLE_UNIFORM_SIZE: u64 = 96;
-
-const WGSL_MASK_COMPOSITE_ENTRY: &str = r#"
-struct MaskCompositeUniform {
-    header: SlotHeader,
-    mode_op_pad: vec4<u32>,
-};
-
-@group(0) @binding(0)
-var<uniform> u_mask: MaskCompositeUniform;
-
-@group(1) @binding(0)
-var src_tex: texture_2d<f32>;
-
-@group(1) @binding(1)
-var accum_tex: texture_2d<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    return slot_vertex_pos(u_mask.header, vi);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let dst_xy = vec2<i32>(floor(frag_pos.xy));
-    let src_off = vec2<i32>(round(u_mask.header.params.xy));
-    let p = load_texel(src_tex, dst_xy + src_off, u_mask.header.src_rect, 0.0);
-    var s: f32;
-    if u_mask.mode_op_pad.x == 1u {
-        // 预乘 sRGB 亮度：dot(unpremul_rgb, luma) * a == dot(premul_rgb, luma)，无除零奇点。
-        s = clamp(dot(p.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    } else {
-        s = clamp(p.a, 0.0, 1.0);
-    }
-    let op = u_mask.mode_op_pad.y;
-    var cov: f32;
-    if op == 0u {
-        cov = s;
-    } else {
-        // `mask_accum_a/b` 为 `R8Unorm`，覆盖率存储在 `.r` 通道（采样 `.a` 恒返 1.0）。
-        let d = clamp(load_texel(accum_tex, dst_xy, u_mask.header.dst_rect, 0.0).r, 0.0, 1.0);
-        if op == 1u {
-            cov = s + d * (1.0 - s);
-        } else if op == 2u {
-            cov = s * (1.0 - d);
-        } else if op == 3u {
-            cov = s * d;
-        } else {
-            cov = s * (1.0 - d) + d * (1.0 - s);
-        }
-    }
-    cov = clamp(cov, 0.0, 1.0);
-    return vec4<f32>(cov, 0.0, 0.0, 1.0);
-}
-"#;
-
-const WGSL_APPLY_MASK_ENTRY: &str = r#"
-struct ApplyMaskUniform {
-    header: SlotHeader,
-    mask_rect: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> u_apply: ApplyMaskUniform;
-
-@group(1) @binding(0)
-var content_tex: texture_2d<f32>;
-
-@group(1) @binding(1)
-var mask_tex: texture_2d<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    return slot_vertex_pos(u_apply.header, vi);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let dst_xy = vec2<i32>(floor(frag_pos.xy));
-    let c_off = vec2<i32>(round(u_apply.header.params.xy));
-    let m_off = vec2<i32>(round(u_apply.header.params.zw));
-    let c = load_texel(content_tex, dst_xy + c_off, u_apply.header.src_rect, 0.0);
-    // `mask_tex` 为 `R8Unorm` 累积结果，单通道覆盖率存于 `.r`。
-    let m = clamp(load_texel(mask_tex, dst_xy + m_off, u_apply.mask_rect, 0.0).r, 0.0, 1.0);
-    return c * m;
-}
-"#;
-
-const WGSL_AFFINE_SAMPLE_ENTRY: &str = r#"
-struct AffineSampleUniform {
-    header: SlotHeader,
-    mat_ab_cd: vec4<f32>,
-    trans_edge: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> u_aff: AffineSampleUniform;
-
-@group(0) @binding(1)
-var lin_sampler: sampler;
-
-@group(1) @binding(0)
-var src_tex: texture_2d<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    return slot_vertex_pos(u_aff.header, vi);
-}
-
-@fragment
-fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let local_dst = frag_pos.xy - u_aff.header.dst_rect.xy;
-    let src_pos = vec2<f32>(
-        u_aff.mat_ab_cd.x * local_dst.x + u_aff.mat_ab_cd.z * local_dst.y + u_aff.trans_edge.x,
-        u_aff.mat_ab_cd.y * local_dst.x + u_aff.mat_ab_cd.w * local_dst.y + u_aff.trans_edge.y,
-    );
-    return sample_bilinear(src_tex, lin_sampler, src_pos, u_aff.header.src_rect, u_aff.trans_edge.z);
-}
-"#;
 
 /// 蒙版单层合成算子编码（`0 = Set` 用于最底层，其余对应 CSS Masking 1 四算子）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,13 +251,12 @@ impl S09Pipelines {
             .expect("s09 affine bgl");
 
         let make_pipeline = |label: &str,
-                             entry_wgsl: &str,
+                             shader: &AotShaderEntry,
                              u_bgl: BindSlotLayoutId,
                              t_bgl: BindSlotLayoutId,
                              target_format: TextureFormat,
                              blend: BlendMode,
                              write_mask: ColorWrites| {
-            let source = format!("{WGSL_COMMON}\n{entry_wgsl}");
             device
                 .create_render_pipeline(&RenderPipelineDescriptor {
                     label: Some(label),
@@ -384,11 +264,11 @@ impl S09Pipelines {
                     root_constants_bytes: 0,
                     shader: ShaderModuleDescriptor {
                         label: Some(label),
-                        source: ShaderSourcePayload::Wgsl(&source),
+                        source: ShaderSourcePayload::Aot(shader.payload()),
                         vertex_entry: Some("vs_main"),
                         fragment_entry: Some("fs_main"),
                         compute_entry: None,
-                        sha256: None,
+                        sha256: Some(shader.artifact_sha256),
                     },
                     vertex_buffers: &[],
                     topology: PrimitiveTopology::TriangleStrip,
@@ -404,7 +284,7 @@ impl S09Pipelines {
 
         let mask_comp_pipeline = make_pipeline(
             "zenui mask composite pipeline",
-            WGSL_MASK_COMPOSITE_ENTRY,
+            &aot_shaders::MASK_COMPOSITE,
             uniform_bgl_mask_comp,
             tex2_bgl,
             TextureFormat::R8Unorm,
@@ -413,7 +293,7 @@ impl S09Pipelines {
         );
         let apply_mask_pipeline = make_pipeline(
             "zenui apply mask pipeline",
-            WGSL_APPLY_MASK_ENTRY,
+            &aot_shaders::MASK_APPLY,
             uniform_bgl_apply_mask,
             tex2_bgl,
             format,
@@ -422,7 +302,7 @@ impl S09Pipelines {
         );
         let affine_pipeline = make_pipeline(
             "zenui affine sample pipeline",
-            WGSL_AFFINE_SAMPLE_ENTRY,
+            &aot_shaders::MASK_AFFINE_SAMPLE,
             uniform_bgl_affine,
             tex1_bgl,
             format,
@@ -431,7 +311,7 @@ impl S09Pipelines {
         );
         let affine_src_over_pipeline = make_pipeline(
             "zenui affine sample src-over pipeline",
-            WGSL_AFFINE_SAMPLE_ENTRY,
+            &aot_shaders::MASK_AFFINE_SAMPLE,
             uniform_bgl_affine,
             tex1_bgl,
             format,

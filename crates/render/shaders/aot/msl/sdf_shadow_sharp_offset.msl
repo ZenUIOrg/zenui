@@ -1,0 +1,627 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct ViewportUniform {
+    metal::float4 scale_size;
+    metal::uint4 params;
+    metal::float4 clear_color;
+    metal::float4 origin_clip_offset;
+    metal::float4 clip_mask_rect;
+};
+struct ShadowVsIn {
+    uint vi;
+    char _pad1[12];
+    metal::float4 shadow_bounds;
+    metal::float4 clip_rect;
+    metal::float4 cutout_bounds;
+    metal::float4 cutout_radii;
+    metal::float4 color;
+    metal::float4 params;
+    metal::float4 shadow_radii;
+};
+struct ShadowVsOut {
+    metal::float4 position;
+    metal::float4 shadow_bounds;
+    metal::float4 clip_rect;
+    metal::float4 cutout_bounds;
+    metal::float4 cutout_radii;
+    metal::float4 color;
+    metal::float4 params;
+    metal::float4 shadow_radii;
+};
+
+metal::int2 naga_f2i32(metal::float2 value) {
+    return static_cast<metal::int2>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+float active_clip_mask_coverage(
+    metal::float2 pos_1,
+    constant ViewportUniform& u_vp,
+    metal::texture2d<float, metal::access::sample> t_clip_mask
+) {
+    bool local_6 = {};
+    bool local_7 = {};
+    bool local_8 = {};
+    uint _e4 = u_vp.params.y;
+    if (_e4 == 0u) {
+        return 1.0;
+    }
+    metal::float4 r_2 = u_vp.clip_mask_rect;
+    if (!((pos_1.x < r_2.x))) {
+        local_6 = pos_1.y < r_2.y;
+    } else {
+        local_6 = true;
+    }
+    bool _e21 = local_6;
+    if (!(_e21)) {
+        local_7 = pos_1.x >= r_2.z;
+    } else {
+        local_7 = true;
+    }
+    bool _e29 = local_7;
+    if (!(_e29)) {
+        local_8 = pos_1.y >= r_2.w;
+    } else {
+        local_8 = true;
+    }
+    bool _e37 = local_8;
+    if (_e37) {
+        return 0.0;
+    }
+    metal::float4 _e41 = u_vp.origin_clip_offset;
+    metal::int2 tex_xy = naga_f2i32(metal::floor(pos_1 + _e41.zw));
+    metal::float4 _e48 = t_clip_mask.read(metal::uint2(tex_xy), 0);
+    return metal::clamp(_e48.x, 0.0, 1.0);
+}
+
+metal::float4 px_to_ndc(
+    metal::float2 px,
+    constant ViewportUniform& u_vp
+) {
+    float _e5 = u_vp.scale_size.x;
+    float ndc_x = (px.x * _e5) - 1.0;
+    float _e13 = u_vp.scale_size.y;
+    float ndc_y = 1.0 - (px.y * _e13);
+    return metal::float4(ndc_x, ndc_y, 0.0, 1.0);
+}
+
+float box_pixel_coverage(
+    metal::float2 pos_2,
+    metal::float4 rect
+) {
+    float cx = metal::clamp(metal::min(pos_2.x + 0.5, rect.z) - metal::max(pos_2.x - 0.5, rect.x), 0.0, 1.0);
+    float cy = metal::clamp(metal::min(pos_2.y + 0.5, rect.w) - metal::max(pos_2.y - 0.5, rect.y), 0.0, 1.0);
+    return cx * cy;
+}
+
+float corner_spandrel_area(
+    float s0_,
+    float s1_,
+    float u0_,
+    float t0_,
+    float t1_,
+    float v0_,
+    float r
+) {
+    bool local_9 = {};
+    bool local_10 = {};
+    bool local_11 = {};
+    float area_1 = {};
+    float seg = {};
+    if (!((r <= 0.000001))) {
+        local_9 = s1_ <= s0_;
+    } else {
+        local_9 = true;
+    }
+    bool _e14 = local_9;
+    if (!(_e14)) {
+        local_10 = t1_ <= t0_;
+    } else {
+        local_10 = true;
+    }
+    bool _e20 = local_10;
+    if (_e20) {
+        return 0.0;
+    }
+    float u1_ = metal::min(u0_ + (s1_ - s0_), r);
+    float v1_ = metal::min(v0_ + (t1_ - t0_), r);
+    bool swap = (s0_ + s1_) < (t0_ + t1_);
+    float cu0_ = swap ? v0_ : u0_;
+    float cu1_ = swap ? v1_ : u1_;
+    float ct0_ = swap ? s0_ : t0_;
+    float ct1_ = swap ? s1_ : t1_;
+    if (!((cu1_ <= cu0_))) {
+        local_11 = ct1_ <= ct0_;
+    } else {
+        local_11 = true;
+    }
+    bool _e41 = local_11;
+    if (_e41) {
+        return 0.0;
+    }
+    float a_raw = metal::sqrt(metal::max(ct0_ * ((2.0 * r) - ct0_), 0.0));
+    if (cu1_ <= a_raw) {
+        return 0.0;
+    }
+    float b_raw = metal::sqrt(metal::max(ct1_ * ((2.0 * r) - ct1_), 0.0));
+    float sub_area = (cu1_ - cu0_) * (ct1_ - ct0_);
+    if (cu0_ >= b_raw) {
+        return sub_area;
+    }
+    float a = metal::clamp(a_raw, cu0_, cu1_);
+    float b = metal::clamp(b_raw, cu0_, cu1_);
+    area_1 = (cu1_ - b) * (ct1_ - ct0_);
+    if (b > a) {
+        float ta = metal::clamp((a * a) / metal::max(r + metal::sqrt(metal::max((r - a) * (r + a), 0.0)), 0.000001), ct0_, ct1_);
+        float tb = metal::clamp((b * b) / metal::max(r + metal::sqrt(metal::max((r - b) * (r + b), 0.0)), 0.000001), ct0_, ct1_);
+        float du = b - a;
+        float dt = tb - ta;
+        float trap = (du * 0.5) * ((ta - ct0_) + (tb - ct0_));
+        float chord = metal::sqrt((du * du) + (dt * dt));
+        float w = chord / (2.0 * r);
+        if (w < 0.25) {
+            float w2_ = w * w;
+            seg = (((chord * chord) * chord) / (8.0 * r)) * (0.6666667 + (w2_ * (0.2 + (w2_ * (0.10714286 + (0.06944444 * w2_))))));
+        } else {
+            float wc = metal::min(w, 1.0);
+            seg = (r * r) * (metal::asin(wc) - (wc * metal::sqrt(metal::max(1.0 - (wc * wc), 0.0))));
+        }
+        float _e142 = area_1;
+        float _e143 = seg;
+        area_1 = _e142 + metal::max(trap - _e143, 0.0);
+    }
+    float _e148 = area_1;
+    return metal::clamp(_e148, 0.0, sub_area);
+}
+
+float shape_box_area(
+    float xlo,
+    float xhi,
+    float ylo,
+    float yhi,
+    metal::float4 rect_1,
+    metal::float4 radii
+) {
+    bool local_12 = {};
+    float cut = 0.0;
+    if (!((xhi <= xlo))) {
+        local_12 = yhi <= ylo;
+    } else {
+        local_12 = true;
+    }
+    bool _e12 = local_12;
+    if (_e12) {
+        return 0.0;
+    }
+    float box_area = (xhi - xlo) * (yhi - ylo);
+    if (metal::max(metal::max(radii.x, radii.y), metal::max(radii.z, radii.w)) <= 0.000001) {
+        return metal::clamp(box_area, 0.0, 1.0);
+    }
+    if (radii.x > 0.000001) {
+        float r_3 = radii.x;
+        float _e35 = cut;
+        float _e60 = corner_spandrel_area(metal::max(xlo - rect_1.x, 0.0), metal::min(xhi - rect_1.x, r_3), metal::max((rect_1.x + r_3) - xhi, 0.0), metal::max(ylo - rect_1.y, 0.0), metal::min(yhi - rect_1.y, r_3), metal::max((rect_1.y + r_3) - yhi, 0.0), r_3);
+        cut = _e35 + _e60;
+    }
+    if (radii.y > 0.000001) {
+        float r_4 = radii.y;
+        float _e66 = cut;
+        float _e91 = corner_spandrel_area(metal::max(rect_1.z - xhi, 0.0), metal::min(rect_1.z - xlo, r_4), metal::max(xlo - (rect_1.z - r_4), 0.0), metal::max(ylo - rect_1.y, 0.0), metal::min(yhi - rect_1.y, r_4), metal::max((rect_1.y + r_4) - yhi, 0.0), r_4);
+        cut = _e66 + _e91;
+    }
+    if (radii.z > 0.000001) {
+        float r_5 = radii.z;
+        float _e97 = cut;
+        float _e122 = corner_spandrel_area(metal::max(rect_1.z - xhi, 0.0), metal::min(rect_1.z - xlo, r_5), metal::max(xlo - (rect_1.z - r_5), 0.0), metal::max(rect_1.w - yhi, 0.0), metal::min(rect_1.w - ylo, r_5), metal::max(ylo - (rect_1.w - r_5), 0.0), r_5);
+        cut = _e97 + _e122;
+    }
+    if (radii.w > 0.000001) {
+        float r_6 = radii.w;
+        float _e128 = cut;
+        float _e153 = corner_spandrel_area(metal::max(xlo - rect_1.x, 0.0), metal::min(xhi - rect_1.x, r_6), metal::max((rect_1.x + r_6) - xhi, 0.0), metal::max(rect_1.w - yhi, 0.0), metal::min(rect_1.w - ylo, r_6), metal::max(ylo - (rect_1.w - r_6), 0.0), r_6);
+        cut = _e128 + _e153;
+    }
+    float _e155 = cut;
+    return metal::clamp(box_area - _e155, 0.0, 1.0);
+}
+
+float shape_coverage_clipped(
+    metal::float2 pos_3,
+    metal::float4 rect_2,
+    metal::float4 clip_rect_1,
+    metal::float4 radii_1
+) {
+    bool local_13 = {};
+    if (!((rect_2.z <= rect_2.x))) {
+        local_13 = rect_2.w <= rect_2.y;
+    } else {
+        local_13 = true;
+    }
+    bool _e14 = local_13;
+    if (_e14) {
+        return 0.0;
+    }
+    float xlo_2 = metal::max(pos_3.x - 0.5, metal::max(rect_2.x, clip_rect_1.x));
+    float xhi_2 = metal::min(pos_3.x + 0.5, metal::min(rect_2.z, clip_rect_1.z));
+    float ylo_1 = metal::max(pos_3.y - 0.5, metal::max(rect_2.y, clip_rect_1.y));
+    float yhi_1 = metal::min(pos_3.y + 0.5, metal::min(rect_2.w, clip_rect_1.w));
+    float _e44 = shape_box_area(xlo_2, xhi_2, ylo_1, yhi_1, rect_2, radii_1);
+    return _e44;
+}
+
+float arc_inset(
+    float r_1,
+    float d
+) {
+    float ad = metal::min(metal::abs(d), r_1);
+    float root = metal::sqrt(metal::max((r_1 - ad) * (r_1 + ad), 0.0));
+    return (ad * ad) / metal::max(r_1 + root, 0.000001);
+}
+
+metal::float2 rounded_scanline_interval_exact(
+    float y,
+    float xlo_1,
+    float xhi_1,
+    metal::float4 rect_3,
+    metal::float4 radii_2
+) {
+    bool local_14 = {};
+    float lx = {};
+    float rx = {};
+    bool local_15 = {};
+    bool local_16 = {};
+    bool local_17 = {};
+    bool local_18 = {};
+    if (!((y < rect_3.y))) {
+        local_14 = y > rect_3.w;
+    } else {
+        local_14 = true;
+    }
+    bool _e13 = local_14;
+    if (_e13) {
+        return metal::float2(xlo_1, xlo_1);
+    }
+    lx = xlo_1;
+    rx = xhi_1;
+    if (radii_2.x > 0.000001) {
+        local_15 = y < (rect_3.y + radii_2.x);
+    } else {
+        local_15 = false;
+    }
+    bool _e27 = local_15;
+    if (_e27) {
+        float _e28 = lx;
+        float _e35 = arc_inset(radii_2.x, (rect_3.y + radii_2.x) - y);
+        lx = metal::max(_e28, rect_3.x + _e35);
+    }
+    if (radii_2.w > 0.000001) {
+        local_16 = y > (rect_3.w - radii_2.w);
+    } else {
+        local_16 = false;
+    }
+    bool _e48 = local_16;
+    if (_e48) {
+        float _e49 = lx;
+        float _e56 = arc_inset(radii_2.w, y - (rect_3.w - radii_2.w));
+        lx = metal::max(_e49, rect_3.x + _e56);
+    }
+    if (radii_2.y > 0.000001) {
+        local_17 = y < (rect_3.y + radii_2.y);
+    } else {
+        local_17 = false;
+    }
+    bool _e69 = local_17;
+    if (_e69) {
+        float _e70 = rx;
+        float _e77 = arc_inset(radii_2.y, (rect_3.y + radii_2.y) - y);
+        rx = metal::min(_e70, rect_3.z - _e77);
+    }
+    if (radii_2.z > 0.000001) {
+        local_18 = y > (rect_3.w - radii_2.z);
+    } else {
+        local_18 = false;
+    }
+    bool _e90 = local_18;
+    if (_e90) {
+        float _e91 = rx;
+        float _e98 = arc_inset(radii_2.z, y - (rect_3.w - radii_2.z));
+        rx = metal::min(_e91, rect_3.z - _e98);
+    }
+    float _e101 = lx;
+    float _e102 = rx;
+    return metal::float2(_e101, _e102);
+}
+
+float diff_scanline_width_exact(
+    float y_1,
+    float sx0_,
+    float sx1_,
+    metal::float4 s_rect_1,
+    metal::float4 s_radii_1,
+    float cx0_,
+    float cx1_,
+    metal::float4 c_rect_1,
+    metal::float4 c_radii_1
+) {
+    metal::float2 _e9 = rounded_scanline_interval_exact(y_1, sx0_, sx1_, s_rect_1, s_radii_1);
+    if (_e9.y <= _e9.x) {
+        return 0.0;
+    }
+    metal::float2 _e14 = rounded_scanline_interval_exact(y_1, cx0_, cx1_, c_rect_1, c_radii_1);
+    float ov = (_e14.y > _e14.x) ? metal::max(metal::min(_e9.y, _e14.y) - metal::max(_e9.x, _e14.x), 0.0) : 0.0;
+    return metal::max((_e9.y - _e9.x) - ov, 0.0);
+}
+
+struct vs_shadowInput {
+    metal::float4 shadow_bounds [[attribute(0)]];
+    metal::float4 clip_rect_2 [[attribute(1)]];
+    metal::float4 cutout_bounds [[attribute(2)]];
+    metal::float4 cutout_radii [[attribute(3)]];
+    metal::float4 color [[attribute(4)]];
+    metal::float4 params [[attribute(5)]];
+    metal::float4 shadow_radii [[attribute(6)]];
+};
+struct vs_shadowOutput {
+    metal::float4 position [[position]];
+    metal::float4 shadow_bounds [[user(loc0), center_perspective]];
+    metal::float4 clip_rect [[user(loc1), center_perspective]];
+    metal::float4 cutout_bounds [[user(loc2), center_perspective]];
+    metal::float4 cutout_radii [[user(loc3), center_perspective]];
+    metal::float4 color [[user(loc4), center_perspective]];
+    metal::float4 params [[user(loc5), center_perspective]];
+    metal::float4 shadow_radii [[user(loc6), center_perspective]];
+};
+vertex vs_shadowOutput vs_shadow(
+  vs_shadowInput varyings [[stage_in]]
+, uint vi [[vertex_id]]
+, constant ViewportUniform& u_vp [[buffer(0)]]
+) {
+    const ShadowVsIn in = { vi, {}, varyings.shadow_bounds, varyings.clip_rect_2, varyings.cutout_bounds, varyings.cutout_radii, varyings.color, varyings.params, varyings.shadow_radii };
+    ShadowVsOut out = {};
+    bool local = {};
+    float pad = in.params.y;
+    float x0_ = metal::max(metal::floor(in.shadow_bounds.x - pad), metal::floor(in.clip_rect.x)) - 1.0;
+    float y0_ = metal::max(metal::floor(in.shadow_bounds.y - pad), metal::floor(in.clip_rect.y)) - 1.0;
+    float x1_ = metal::min(metal::ceil(in.shadow_bounds.z + pad), metal::ceil(in.clip_rect.z)) + 1.0;
+    float y1_ = metal::min(metal::ceil(in.shadow_bounds.w + pad), metal::ceil(in.clip_rect.w)) + 1.0;
+    if (!((x1_ <= x0_))) {
+        local = y1_ <= y0_;
+    } else {
+        local = true;
+    }
+    bool _e50 = local;
+    if (_e50) {
+        out.position = metal::float4(-2.0, -2.0, 0.0, 1.0);
+    } else {
+        float u = static_cast<float>(in.vi & 1u);
+        float v = static_cast<float>((in.vi >> 1u) & 1u);
+        metal::float2 px_1 = metal::float2(metal::mix(x0_, x1_, u), metal::mix(y0_, y1_, v));
+        metal::float4 _e71 = px_to_ndc(px_1, u_vp);
+        out.position = _e71;
+    }
+    out.shadow_bounds = in.shadow_bounds;
+    out.clip_rect = in.clip_rect;
+    out.cutout_bounds = in.cutout_bounds;
+    out.cutout_radii = in.cutout_radii;
+    out.color = in.color;
+    out.params = in.params;
+    out.shadow_radii = in.shadow_radii;
+    ShadowVsOut _e86 = out;
+    const auto _tmp = _e86;
+    return vs_shadowOutput { _tmp.position, _tmp.shadow_bounds, _tmp.clip_rect, _tmp.cutout_bounds, _tmp.cutout_radii, _tmp.color, _tmp.params, _tmp.shadow_radii };
+}
+
+
+struct fs_shadow_sharp_offsetInput {
+    metal::float4 shadow_bounds [[user(loc0), center_perspective]];
+    metal::float4 clip_rect_2 [[user(loc1), center_perspective]];
+    metal::float4 cutout_bounds [[user(loc2), center_perspective]];
+    metal::float4 cutout_radii [[user(loc3), center_perspective]];
+    metal::float4 color [[user(loc4), center_perspective]];
+    metal::float4 params [[user(loc5), center_perspective]];
+    metal::float4 shadow_radii [[user(loc6), center_perspective]];
+};
+struct fs_shadow_sharp_offsetOutput {
+    metal::float4 member_1 [[color(0)]];
+};
+fragment fs_shadow_sharp_offsetOutput fs_shadow_sharp_offset(
+  fs_shadow_sharp_offsetInput varyings_1 [[stage_in]]
+, metal::float4 position [[position]]
+, constant ViewportUniform& u_vp [[buffer(0)]]
+, metal::texture2d<float, metal::access::sample> t_clip_mask [[texture(0)]]
+) {
+    const ShadowVsOut in_1 = { position, varyings_1.shadow_bounds, varyings_1.clip_rect_2, varyings_1.cutout_bounds, varyings_1.cutout_radii, varyings_1.color, varyings_1.params, varyings_1.shadow_radii };
+    metal::float2 pos = {};
+    metal::float4 s_rect = {};
+    metal::float4 c_rect = {};
+    metal::float4 clip_rect = {};
+    metal::float4 s_radii = {};
+    metal::float4 c_radii = {};
+    bool local_1 = {};
+    bool local_2 = {};
+    bool local_3 = {};
+    bool local_4 = {};
+    bool local_5 = {};
+    float area = 0.0;
+    float mid_area = 0.0;
+    uint i = 0u;
+    pos = in_1.position.xy;
+    s_rect = in_1.shadow_bounds;
+    c_rect = in_1.cutout_bounds;
+    clip_rect = in_1.clip_rect;
+    s_radii = in_1.shadow_radii;
+    c_radii = in_1.cutout_radii;
+    float _e15 = s_rect.z;
+    float _e17 = s_rect.x;
+    if (!((_e15 <= _e17))) {
+        float _e23 = s_rect.w;
+        float _e25 = s_rect.y;
+        local_1 = _e23 <= _e25;
+    } else {
+        local_1 = true;
+    }
+    bool _e28 = local_1;
+    if (_e28) {
+        metal::discard_fragment();
+    }
+    metal::float2 orig_pos = in_1.position.xy;
+    float _e32 = pos.x;
+    float _e34 = s_rect.x;
+    float _e38 = pos.x;
+    float _e40 = s_rect.z;
+    float _e45 = pos.x;
+    float _e47 = c_rect.x;
+    float _e51 = pos.x;
+    float _e53 = c_rect.z;
+    float min_dx = metal::min(metal::min(metal::abs(_e32 - _e34), metal::abs(_e38 - _e40)), metal::min(metal::abs(_e45 - _e47), metal::abs(_e51 - _e53)));
+    float _e59 = pos.y;
+    float _e61 = s_rect.y;
+    float _e65 = pos.y;
+    float _e67 = s_rect.w;
+    float _e72 = pos.y;
+    float _e74 = c_rect.y;
+    float _e78 = pos.y;
+    float _e80 = c_rect.w;
+    float min_dy = metal::min(metal::min(metal::abs(_e59 - _e61), metal::abs(_e65 - _e67)), metal::min(metal::abs(_e72 - _e74), metal::abs(_e78 - _e80)));
+    if (min_dy < min_dx) {
+        metal::float2 _e86 = pos;
+        pos = _e86.yx;
+        metal::float4 _e88 = s_rect;
+        s_rect = _e88.yxwz;
+        metal::float4 _e90 = c_rect;
+        c_rect = _e90.yxwz;
+        metal::float4 _e92 = clip_rect;
+        clip_rect = _e92.yxwz;
+        metal::float4 _e94 = s_radii;
+        s_radii = _e94.xwzy;
+        metal::float4 _e96 = c_radii;
+        c_radii = _e96.xwzy;
+    }
+    float _e99 = pos.x;
+    float _e103 = s_rect.x;
+    float _e105 = clip_rect.x;
+    float sx0_1 = metal::max(_e99 - 0.5, metal::max(_e103, _e105));
+    float _e109 = pos.x;
+    float _e113 = s_rect.z;
+    float _e115 = clip_rect.z;
+    float sx1_1 = metal::min(_e109 + 0.5, metal::min(_e113, _e115));
+    float _e119 = pos.y;
+    float _e123 = s_rect.y;
+    float _e125 = clip_rect.y;
+    float sy0_ = metal::max(_e119 - 0.5, metal::max(_e123, _e125));
+    float _e129 = pos.y;
+    float _e133 = s_rect.w;
+    float _e135 = clip_rect.w;
+    float sy1_ = metal::min(_e129 + 0.5, metal::min(_e133, _e135));
+    if (!((sx1_1 <= sx0_1))) {
+        local_2 = sy1_ <= sy0_;
+    } else {
+        local_2 = true;
+    }
+    bool _e144 = local_2;
+    if (_e144) {
+        metal::discard_fragment();
+    }
+    float _e146 = c_rect.z;
+    float _e148 = c_rect.x;
+    if (_e146 > _e148) {
+        float _e153 = c_rect.w;
+        float _e155 = c_rect.y;
+        local_3 = _e153 > _e155;
+    } else {
+        local_3 = false;
+    }
+    bool has_cut = local_3;
+    float _e160 = c_rect.x;
+    float cx0_1 = has_cut ? metal::max(sx0_1, _e160) : sx0_1;
+    float _e164 = c_rect.z;
+    float cx1_1 = has_cut ? metal::min(sx1_1, _e164) : sx0_1;
+    float _e168 = c_rect.y;
+    float cy0_ = has_cut ? metal::max(sy0_, _e168) : sy0_;
+    float _e172 = c_rect.w;
+    float cy1_ = has_cut ? metal::min(sy1_, _e172) : sy0_;
+    if (has_cut) {
+        local_4 = cx1_1 > cx0_1;
+    } else {
+        local_4 = false;
+    }
+    bool _e179 = local_4;
+    if (_e179) {
+        local_5 = cy1_ > cy0_;
+    } else {
+        local_5 = false;
+    }
+    bool _e184 = local_5;
+    if (!(_e184)) {
+        metal::float4 _e186 = s_rect;
+        metal::float4 _e187 = s_radii;
+        float _e188 = shape_box_area(sx0_1, sx1_1, sy0_, sy1_, _e186, _e187);
+        float _e189 = active_clip_mask_coverage(orig_pos, u_vp, t_clip_mask);
+        float alpha = (_e188 * _e189) * in_1.color.w;
+        if (alpha <= 0.0) {
+            metal::discard_fragment();
+        }
+        return fs_shadow_sharp_offsetOutput { metal::float4(in_1.color.xyz * alpha, alpha) };
+    }
+    if (cy0_ > sy0_) {
+        float _e203 = area;
+        metal::float4 _e204 = s_rect;
+        metal::float4 _e205 = s_radii;
+        float _e206 = shape_box_area(sx0_1, sx1_1, sy0_, cy0_, _e204, _e205);
+        area = _e203 + _e206;
+    }
+    if (sy1_ > cy1_) {
+        float _e209 = area;
+        metal::float4 _e210 = s_rect;
+        metal::float4 _e211 = s_radii;
+        float _e212 = shape_box_area(sx0_1, sx1_1, cy1_, sy1_, _e210, _e211);
+        area = _e209 + _e212;
+    }
+    uint _e217 = u_vp.params.x;
+    uint steps = metal::max(_e217, 1u);
+    float h = (cy1_ - cy0_) / static_cast<float>(steps);
+    float half_h = 0.5 * h;
+    float gl_off = 0.28867513 * h;
+    bool loop_init = true;
+    while(true) {
+        if (!loop_init) {
+            uint _e255 = i;
+            i = _e255 + 1u;
+        }
+        loop_init = false;
+        uint _e231 = i;
+        if (_e231 < steps) {
+        } else {
+            break;
+        }
+        {
+            uint _e233 = i;
+            float yc = cy0_ + ((static_cast<float>(_e233) + 0.5) * h);
+            metal::float4 _e240 = s_rect;
+            metal::float4 _e241 = s_radii;
+            metal::float4 _e242 = c_rect;
+            metal::float4 _e243 = c_radii;
+            float _e244 = diff_scanline_width_exact(yc - gl_off, sx0_1, sx1_1, _e240, _e241, cx0_1, cx1_1, _e242, _e243);
+            metal::float4 _e246 = s_rect;
+            metal::float4 _e247 = s_radii;
+            metal::float4 _e248 = c_rect;
+            metal::float4 _e249 = c_radii;
+            float _e250 = diff_scanline_width_exact(yc + gl_off, sx0_1, sx1_1, _e246, _e247, cx0_1, cx1_1, _e248, _e249);
+            float _e251 = mid_area;
+            mid_area = _e251 + ((_e244 + _e250) * half_h);
+        }
+    }
+    float _e258 = area;
+    float _e259 = mid_area;
+    area = metal::clamp(_e258 + _e259, 0.0, 1.0);
+    float _e264 = area;
+    float _e265 = active_clip_mask_coverage(orig_pos, u_vp, t_clip_mask);
+    float alpha_1 = (_e264 * _e265) * in_1.color.w;
+    if (alpha_1 <= 0.0) {
+        metal::discard_fragment();
+    }
+    return fs_shadow_sharp_offsetOutput { metal::float4(in_1.color.xyz * alpha_1, alpha_1) };
+}
