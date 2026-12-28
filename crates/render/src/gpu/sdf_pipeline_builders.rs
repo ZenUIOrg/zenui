@@ -6,84 +6,8 @@ use zenui_gpu::{
     TextureFormat, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
+use super::super::aot_shaders;
 use super::{QuadKind, ShadowKind};
-
-const WGSL_SDF_QUAD: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_quad.wgsl")
-);
-const WGSL_SDF_QUAD_DASHED: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_quad_dashed.wgsl")
-);
-const WGSL_SDF_SHADOW_RING: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_shadow_ring.wgsl")
-);
-const WGSL_SDF_SHADOW_BLUR_LUT: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    r#"
-@group(1) @binding(0)
-var t_spandrel_lut: texture_3d<f32>;
-
-@group(1) @binding(1)
-var s_spandrel_lut: sampler;
-
-fn spandrel_phi_eval(un: f32, vn: f32, rn: f32) -> f32 {
-    if rn <= 0.0 || un <= -3.5 || un >= rn + 3.5 || vn <= -3.5 || vn >= rn + 3.5 {
-        return 0.0;
-    }
-    if rn <= 4.0 {
-        let inv_span = 1.0 / (rn + 7.0);
-        let u_n = clamp((un + 3.5) * inv_span, 0.0, 1.0);
-        let v_n = clamp((vn + 3.5) * inv_span, 0.0, 1.0);
-        let r_n = clamp(rn * 0.25, 0.0, 1.0);
-        // 半纹素中心重映射，防止端点切片边界发生 ~2.2 LSB 插值跳变。
-        let uvw = vec3<f32>(
-            (u_n * 95.0 + 0.5) / 96.0,
-            (v_n * 95.0 + 0.5) / 96.0,
-            (r_n * 31.0 + 0.5) / 32.0,
-        );
-        return textureSampleLevel(t_spandrel_lut, s_spandrel_lut, uvw, 0.0).r;
-    }
-    return spandrel_phi_gl10(un, vn, rn, false);
-}
-"#,
-    include_str!("sdf_shadow_blur.wgsl")
-);
-const WGSL_SDF_SHADOW_BLUR_GL10: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    r#"
-fn spandrel_phi_eval(un: f32, vn: f32, rn: f32) -> f32 {
-    return spandrel_phi_gl10(un, vn, rn, rn <= 4.0);
-}
-"#,
-    include_str!("sdf_shadow_blur.wgsl")
-);
-const WGSL_SDF_SHADOW_SHARP_OFFSET: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_shadow_sharp_offset.wgsl")
-);
-const WGSL_SDF_LAYER: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_layer.wgsl")
-);
-const WGSL_SDF_CLEAR: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    r#"
-@vertex
-fn vs_clear(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
-    let x = select(-1.0, 3.0, vi == 1u);
-    let y = select(-1.0, 3.0, vi == 2u);
-    return vec4<f32>(x, y, 0.0, 1.0);
-}
-
-@fragment
-fn fs_clear() -> @location(0) vec4<f32> {
-    return u_vp.clear_color;
-}
-"#
-);
 
 pub(super) const QUAD_STRIDE: u64 = 112;
 pub(super) const SHADOW_STRIDE: u64 = 112;
@@ -127,16 +51,16 @@ pub(super) fn create_quad_pipeline(
     format: TextureFormat,
     kind: QuadKind,
 ) -> RenderPipelineId {
-    let (shader_label, pipe_label, wgsl) = match kind {
+    let (shader_label, pipe_label, shader) = match kind {
         QuadKind::Basic => (
             "zenui sdf quad shader",
             "zenui sdf quad pipeline",
-            WGSL_SDF_QUAD,
+            &aot_shaders::SDF_QUAD,
         ),
         QuadKind::Dashed => (
             "zenui sdf quad dashed shader",
             "zenui sdf quad dashed pipeline",
-            WGSL_SDF_QUAD_DASHED,
+            &aot_shaders::SDF_QUAD_DASHED,
         ),
     };
     device
@@ -146,11 +70,11 @@ pub(super) fn create_quad_pipeline(
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
                 label: Some(shader_label),
-                source: ShaderSourcePayload::Wgsl(wgsl),
+                source: ShaderSourcePayload::Aot(shader.payload()),
                 vertex_entry: Some("vs_quad"),
                 fragment_entry: Some("fs_quad"),
                 compute_entry: None,
-                sha256: None,
+                sha256: Some(shader.artifact_sha256),
             },
             vertex_buffers: &[VertexBufferLayout {
                 array_stride: QUAD_STRIDE,
@@ -175,28 +99,28 @@ pub(super) fn create_shadow_pipeline(
     format: TextureFormat,
     kind: ShadowKind,
 ) -> RenderPipelineId {
-    let (label, fs_entry, wgsl) = match kind {
+    let (label, fs_entry, shader) = match kind {
         ShadowKind::Ring => (
             "zenui sdf shadow ring",
             "fs_shadow_ring",
-            WGSL_SDF_SHADOW_RING,
+            &aot_shaders::SDF_SHADOW_RING,
         ),
         ShadowKind::Blur => match spandrel_bgl {
             Some(_) => (
                 "zenui sdf shadow blur spandrel lut",
                 "fs_shadow_blur",
-                WGSL_SDF_SHADOW_BLUR_LUT,
+                &aot_shaders::SDF_SHADOW_BLUR_LUT,
             ),
             None => (
                 "zenui sdf shadow blur spandrel gl10",
                 "fs_shadow_blur",
-                WGSL_SDF_SHADOW_BLUR_GL10,
+                &aot_shaders::SDF_SHADOW_BLUR_GL10,
             ),
         },
         ShadowKind::SharpOffset => (
             "zenui sdf shadow sharp offset",
             "fs_shadow_sharp_offset",
-            WGSL_SDF_SHADOW_SHARP_OFFSET,
+            &aot_shaders::SDF_SHADOW_SHARP_OFFSET,
         ),
     };
     let layout_pair = [vp_bgl, spandrel_bgl.unwrap_or(vp_bgl)];
@@ -212,11 +136,11 @@ pub(super) fn create_shadow_pipeline(
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
                 label: Some(label),
-                source: ShaderSourcePayload::Wgsl(wgsl),
+                source: ShaderSourcePayload::Aot(shader.payload()),
                 vertex_entry: Some("vs_shadow"),
                 fragment_entry: Some(fs_entry),
                 compute_entry: None,
-                sha256: None,
+                sha256: Some(shader.artifact_sha256),
             },
             vertex_buffers: &[VertexBufferLayout {
                 array_stride: SHADOW_STRIDE,
@@ -246,11 +170,11 @@ pub(super) fn create_clear_pipeline(
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
                 label: Some("zenui sdf clear shader"),
-                source: ShaderSourcePayload::Wgsl(WGSL_SDF_CLEAR),
+                source: ShaderSourcePayload::Aot(aot_shaders::SDF_CLEAR.payload()),
                 vertex_entry: Some("vs_clear"),
                 fragment_entry: Some("fs_clear"),
                 compute_entry: None,
-                sha256: None,
+                sha256: Some(aot_shaders::SDF_CLEAR.artifact_sha256),
             },
             vertex_buffers: &[],
             topology: PrimitiveTopology::TriangleList,
@@ -277,11 +201,11 @@ pub(super) fn create_layer_blit_pipeline(
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
                 label: Some("zenui sdf layer blit shader"),
-                source: ShaderSourcePayload::Wgsl(WGSL_SDF_LAYER),
+                source: ShaderSourcePayload::Aot(aot_shaders::SDF_LAYER.payload()),
                 vertex_entry: Some("vs_layer_blit"),
                 fragment_entry: Some("fs_layer_blit"),
                 compute_entry: None,
-                sha256: None,
+                sha256: Some(aot_shaders::SDF_LAYER.artifact_sha256),
             },
             vertex_buffers: &[VertexBufferLayout {
                 array_stride: LAYER_BLIT_STRIDE,

@@ -1,0 +1,205 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct SlotHeader {
+    metal::float4 dst_rect;
+    metal::float4 dst_inv_size;
+    metal::float4 src_rect;
+    metal::float4 params;
+};
+struct ColorOp {
+    metal::float4 row0_;
+    metal::float4 row1_;
+    metal::float4 row2_;
+    metal::float4 alpha_pad;
+};
+struct type_9 {
+    ColorOp inner[16];
+};
+struct ColorChainUniform {
+    SlotHeader header;
+    metal::uint4 op_count;
+    type_9 ops;
+};
+
+metal::float4 slot_vertex_pos(
+    SlotHeader header,
+    uint vi_1
+) {
+    float u = static_cast<float>(vi_1 & 1u);
+    float v = static_cast<float>((vi_1 >> 1u) & 1u);
+    float px = metal::mix(header.dst_rect.x, header.dst_rect.z, u);
+    float py = metal::mix(header.dst_rect.y, header.dst_rect.w, v);
+    float ndc_x = ((px * header.dst_inv_size.x) * 2.0) - 1.0;
+    float ndc_y = 1.0 - ((py * header.dst_inv_size.y) * 2.0);
+    return metal::float4(ndc_x, ndc_y, 0.0, 1.0);
+}
+
+int naga_f2i32(float value) {
+    return static_cast<int>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+metal::float4 load_texel(
+    metal::texture2d<float, metal::access::sample> tex,
+    metal::int2 coord,
+    metal::float4 rect,
+    float edge_mode
+) {
+    bool local = {};
+    bool local_1 = {};
+    bool local_2 = {};
+    bool local_3 = {};
+    metal::int2 min_c = metal::int2(naga_f2i32(rect.x), naga_f2i32(rect.y));
+    metal::int2 max_c = metal::int2(as_type<int>(as_type<uint>(naga_f2i32(rect.z)) - as_type<uint>(1)), as_type<int>(as_type<uint>(naga_f2i32(rect.w)) - as_type<uint>(1)));
+    if (!((max_c.x < min_c.x))) {
+        local = max_c.y < min_c.y;
+    } else {
+        local = true;
+    }
+    bool _e28 = local;
+    if (_e28) {
+        return metal::float4(0.0);
+    }
+    if (edge_mode > 0.5) {
+        metal::float4 _e35 = tex.read(metal::uint2(metal::clamp(coord, min_c, max_c)), 0);
+        return _e35;
+    }
+    if (!((coord.x < min_c.x))) {
+        local_1 = coord.y < min_c.y;
+    } else {
+        local_1 = true;
+    }
+    bool _e46 = local_1;
+    if (!(_e46)) {
+        local_2 = coord.x > max_c.x;
+    } else {
+        local_2 = true;
+    }
+    bool _e54 = local_2;
+    if (!(_e54)) {
+        local_3 = coord.y > max_c.y;
+    } else {
+        local_3 = true;
+    }
+    bool _e62 = local_3;
+    if (_e62) {
+        return metal::float4(0.0);
+    }
+    metal::float4 _e66 = tex.read(metal::uint2(coord), 0);
+    return _e66;
+}
+
+metal::float4 sample_bilinear(
+    metal::texture2d<float, metal::access::sample> tex_1,
+    metal::sampler lin_sampler,
+    metal::float2 pos,
+    metal::float4 rect_1,
+    float edge_mode_1
+) {
+    bool local_4 = {};
+    if (!((rect_1.z <= rect_1.x))) {
+        local_4 = rect_1.w <= rect_1.y;
+    } else {
+        local_4 = true;
+    }
+    bool _e15 = local_4;
+    if (_e15) {
+        return metal::float4(0.0);
+    }
+    metal::float2 min_pos = rect_1.xy + metal::float2(0.5, 0.5);
+    metal::float2 max_pos = metal::max(min_pos, rect_1.zw - metal::float2(0.5, 0.5));
+    metal::float2 tex_size = metal::max(static_cast<metal::float2>(metal::uint2(tex_1.get_width(), tex_1.get_height())), metal::float2(1.0, 1.0));
+    if (edge_mode_1 > 0.5) {
+        metal::float2 uv = metal::clamp(pos, min_pos, max_pos) / tex_size;
+        metal::float4 _e40 = tex_1.sample(lin_sampler, uv, metal::level(0.0));
+        return _e40;
+    }
+    float wx = metal::clamp(metal::min(pos.x - (rect_1.x - 0.5), (rect_1.z + 0.5) - pos.x), 0.0, 1.0);
+    float wy = metal::clamp(metal::min(pos.y - (rect_1.y - 0.5), (rect_1.w + 0.5) - pos.y), 0.0, 1.0);
+    float footprint = wx * wy;
+    if (footprint <= 0.0) {
+        return metal::float4(0.0);
+    }
+    metal::float2 uv_1 = metal::clamp(pos, min_pos, max_pos) / tex_size;
+    metal::float4 _e77 = tex_1.sample(lin_sampler, uv_1, metal::level(0.0));
+    return _e77 * footprint;
+}
+
+struct vs_mainInput {
+};
+struct vs_mainOutput {
+    metal::float4 member [[position]];
+};
+vertex vs_mainOutput vs_main(
+  uint vi [[vertex_id]]
+, constant ColorChainUniform& u_color [[buffer(0)]]
+) {
+    SlotHeader _e3 = u_color.header;
+    metal::float4 _e4 = slot_vertex_pos(_e3, vi);
+    return vs_mainOutput { _e4 };
+}
+
+metal::int2 naga_f2i32(metal::float2 value) {
+    return static_cast<metal::int2>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+
+struct fs_mainInput {
+};
+struct fs_mainOutput {
+    metal::float4 member_1 [[color(0)]];
+};
+fragment fs_mainOutput fs_main(
+  metal::float4 frag_pos [[position]]
+, constant ColorChainUniform& u_color [[buffer(0)]]
+, metal::texture2d<float, metal::access::sample> src_tex [[texture(0)]]
+) {
+    metal::float3 rgb = {};
+    float alpha = {};
+    uint i = 0u;
+    metal::int2 dst_xy = naga_f2i32(metal::floor(frag_pos.xy));
+    metal::float4 _e7 = u_color.header.params;
+    metal::int2 off = naga_f2i32(metal::rint(_e7.xy));
+    metal::float4 _e16 = u_color.header.src_rect;
+    metal::float4 _e18 = load_texel(src_tex, as_type<metal::int2>(as_type<metal::uint2>(dst_xy) + as_type<metal::uint2>(off)), _e16, 0.0);
+    if (_e18.w <= 0.000001) {
+        return fs_mainOutput { metal::float4(0.0) };
+    }
+    rgb = metal::clamp(_e18.xyz / metal::float3(_e18.w), metal::float3(0.0), metal::float3(1.0));
+    alpha = metal::clamp(_e18.w, 0.0, 1.0);
+    uint _e42 = u_color.op_count.x;
+    uint count = metal::min(_e42, 16u);
+    bool loop_init = true;
+    while(true) {
+        if (!loop_init) {
+            uint _e88 = i;
+            i = _e88 + 1u;
+        }
+        loop_init = false;
+        uint _e47 = i;
+        if (_e47 < count) {
+        } else {
+            break;
+        }
+        {
+            uint _e51 = i;
+            ColorOp op = u_color.ops.inner[_e51];
+            metal::float3 _e56 = rgb;
+            float nr = metal::dot(op.row0_.xyz, _e56) + op.row0_.w;
+            metal::float3 _e63 = rgb;
+            float ng = metal::dot(op.row1_.xyz, _e63) + op.row1_.w;
+            metal::float3 _e70 = rgb;
+            float nb = metal::dot(op.row2_.xyz, _e70) + op.row2_.w;
+            rgb = metal::clamp(metal::float3(nr, ng, nb), metal::float3(0.0), metal::float3(1.0));
+            float _e81 = alpha;
+            alpha = metal::clamp(_e81 * op.alpha_pad.x, 0.0, 1.0);
+        }
+    }
+    metal::float3 _e91 = rgb;
+    float _e92 = alpha;
+    float _e94 = alpha;
+    return fs_mainOutput { metal::float4(_e91 * _e92, _e94) };
+}

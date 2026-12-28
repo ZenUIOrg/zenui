@@ -21,6 +21,7 @@ use zenui_gpu::{
 };
 use zenui_style::cascade::ImageRenderingVal;
 
+use super::aot_shaders;
 use super::atlas_pool::SharedAtlasSamplers;
 use super::sdf_backdrop::all_rounded_clips_contain;
 use super::sdf_foreground::ForegroundPrim;
@@ -34,22 +35,6 @@ use crate::scene::{PaintVisuals, ResolvedStyle};
 
 /// 图像纹理常驻缓存上限；超出时按最近最少使用驱逐非本帧纹理，避免长生命周期图片流泄漏显存。
 const MAX_RESIDENT_IMAGE_TEXTURES: usize = 512;
-
-const WGSL_SDF_SPRITE: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_sprite.wgsl")
-);
-
-const WGSL_SDF_IMAGE: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_image.wgsl")
-);
-
-const WGSL_SDF_LCD_TEXT: &str = concat!(
-    "enable dual_source_blending;\n",
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_lcd_text.wgsl")
-);
 
 pub(super) const IMAGE_STRIDE: u64 = 112;
 
@@ -212,11 +197,11 @@ pub(super) fn create_image_pipeline(
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
                 label: Some("zenui sdf image shader"),
-                source: ShaderSourcePayload::Wgsl(WGSL_SDF_IMAGE),
+                source: ShaderSourcePayload::Aot(aot_shaders::SDF_IMAGE.payload()),
                 vertex_entry: Some("vs_image"),
                 fragment_entry: Some("fs_image"),
                 compute_entry: None,
-                sha256: None,
+                sha256: Some(aot_shaders::SDF_IMAGE.artifact_sha256),
             },
             vertex_buffers: &[VertexBufferLayout {
                 array_stride: IMAGE_STRIDE,
@@ -250,11 +235,11 @@ pub(super) fn create_sprite_pipeline(
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
                 label: Some("zenui sdf sprite shader"),
-                source: ShaderSourcePayload::Wgsl(WGSL_SDF_SPRITE),
+                source: ShaderSourcePayload::Aot(aot_shaders::SDF_SPRITE.payload()),
                 vertex_entry: Some("vs_sprite"),
                 fragment_entry: Some("fs_sprite"),
                 compute_entry: None,
-                sha256: None,
+                sha256: Some(aot_shaders::SDF_SPRITE.artifact_sha256),
             },
             vertex_buffers: &[VertexBufferLayout {
                 array_stride: sprite_stride,
@@ -291,11 +276,11 @@ pub(super) fn create_lcd_text_pipeline(
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
                 label: Some("zenui sdf lcd dual-source text shader"),
-                source: ShaderSourcePayload::Wgsl(WGSL_SDF_LCD_TEXT),
+                source: ShaderSourcePayload::Aot(aot_shaders::SDF_LCD_TEXT.payload()),
                 vertex_entry: Some("vs_lcd_text"),
                 fragment_entry: Some("fs_lcd_text"),
                 compute_entry: None,
-                sha256: None,
+                sha256: Some(aot_shaders::SDF_LCD_TEXT.artifact_sha256),
             },
             vertex_buffers: &[VertexBufferLayout {
                 array_stride: sprite_stride,

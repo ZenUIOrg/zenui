@@ -25,11 +25,9 @@ use zenui_gpu::{
     TransientResourceRole,
 };
 
+use super::aot_shaders::{self, AotShaderEntry};
 use super::clip_mask::DummyWhiteMask;
-use super::filter_pipeline::{
-    AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, UniformStaging, WGSL_BLUR_ENTRY, WGSL_COMMON,
-    WGSL_SCALE_ENTRY,
-};
+use super::filter_pipeline::{AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, UniformStaging};
 use super::wgpu_backend::WgpuDevice;
 
 const ISO_BLEND_UBO_SIZE: u64 = 96;
@@ -37,8 +35,6 @@ const BLUR_UBO_SIZE: u64 = 288;
 const SCALE_UBO_SIZE: u64 = 80;
 const IDLE_RECLAIM_FRAMES: u32 = 60;
 const MAX_BLUR_PYRAMID_LEVELS: usize = 6;
-
-const WGSL_ISO_BLEND: &str = include_str!("isolation_blend.wgsl");
 
 /// 单个隔离图层合成至父目标时选用的精确执行策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -662,11 +658,16 @@ impl IsolationLayerEngine {
                     root_constants_bytes: 0,
                     shader: ShaderModuleDescriptor {
                         label: Some("zenui iso blend shader"),
-                        source: ShaderSourcePayload::Wgsl(WGSL_ISO_BLEND),
+                        source: ShaderSourcePayload::Aot(
+                            aot_shaders::ISOLATION_BLEND.payload_for_entries(
+                                Some("vs_iso_blend"),
+                                Some("fs_iso_blend_snapshot"),
+                            ),
+                        ),
                         vertex_entry: Some("vs_iso_blend"),
                         fragment_entry: Some("fs_iso_blend_snapshot"),
                         compute_entry: None,
-                        sha256: None,
+                        sha256: Some(aot_shaders::ISOLATION_BLEND.artifact_sha256),
                     },
                     vertex_buffers: &[],
                     topology: PrimitiveTopology::TriangleStrip,
@@ -690,11 +691,14 @@ impl IsolationLayerEngine {
                     root_constants_bytes: 0,
                     shader: ShaderModuleDescriptor {
                         label: Some("zenui iso direct shader"),
-                        source: ShaderSourcePayload::Wgsl(WGSL_ISO_BLEND),
+                        source: ShaderSourcePayload::Aot(
+                            aot_shaders::ISOLATION_BLEND
+                                .payload_for_entries(Some("vs_iso_blend"), Some("fs_iso_direct")),
+                        ),
                         vertex_entry: Some("vs_iso_blend"),
                         fragment_entry: Some("fs_iso_direct"),
                         compute_entry: None,
-                        sha256: None,
+                        sha256: Some(aot_shaders::ISOLATION_BLEND.artifact_sha256),
                     },
                     vertex_buffers: &[],
                     topology: PrimitiveTopology::TriangleStrip,
@@ -734,11 +738,14 @@ impl IsolationLayerEngine {
                     root_constants_bytes: 0,
                     shader: ShaderModuleDescriptor {
                         label: Some("zenui iso direct shader"),
-                        source: ShaderSourcePayload::Wgsl(WGSL_ISO_BLEND),
+                        source: ShaderSourcePayload::Aot(
+                            aot_shaders::ISOLATION_BLEND
+                                .payload_for_entries(Some("vs_iso_blend"), Some("fs_iso_direct")),
+                        ),
                         vertex_entry: Some("vs_iso_blend"),
                         fragment_entry: Some("fs_iso_direct"),
                         compute_entry: None,
-                        sha256: None,
+                        sha256: Some(aot_shaders::ISOLATION_BLEND.artifact_sha256),
                     },
                     vertex_buffers: &[],
                     topology: PrimitiveTopology::TriangleStrip,
@@ -805,9 +812,7 @@ impl IsolationLayerEngine {
             })
             .expect("iso blur tex bgl");
 
-        let blur_src = format!("{WGSL_COMMON}\n{WGSL_BLUR_ENTRY}");
-        let scale_src = format!("{WGSL_COMMON}\n{WGSL_SCALE_ENTRY}");
-        let make_pipe = |label: &str, wgsl: &str, u_bgl: BindSlotLayoutId| {
+        let make_pipe = |label: &str, shader: &AotShaderEntry, u_bgl: BindSlotLayoutId| {
             self.device
                 .create_render_pipeline(&RenderPipelineDescriptor {
                     label: Some(label),
@@ -815,11 +820,11 @@ impl IsolationLayerEngine {
                     root_constants_bytes: 0,
                     shader: ShaderModuleDescriptor {
                         label: Some(label),
-                        source: ShaderSourcePayload::Wgsl(wgsl),
+                        source: ShaderSourcePayload::Aot(shader.payload()),
                         vertex_entry: Some("vs_main"),
                         fragment_entry: Some("fs_main"),
                         compute_entry: None,
-                        sha256: None,
+                        sha256: Some(shader.artifact_sha256),
                     },
                     vertex_buffers: &[],
                     topology: PrimitiveTopology::TriangleStrip,
@@ -832,8 +837,16 @@ impl IsolationLayerEngine {
                 })
                 .expect("iso blur pipeline")
         };
-        self.blur_pipeline = Some(make_pipe("zenui iso blur 1d", &blur_src, blur_ubo_bgl));
-        self.scale_pipeline = Some(make_pipe("zenui iso scale", &scale_src, scale_ubo_bgl));
+        self.blur_pipeline = Some(make_pipe(
+            "zenui iso blur 1d",
+            &aot_shaders::FILTER_BLUR,
+            blur_ubo_bgl,
+        ));
+        self.scale_pipeline = Some(make_pipe(
+            "zenui iso scale",
+            &aot_shaders::FILTER_SCALE,
+            scale_ubo_bgl,
+        ));
         self.blur_sampler = Some(sampler);
         self.blur_ubo_bgl = Some(blur_ubo_bgl);
         self.scale_ubo_bgl = Some(scale_ubo_bgl);

@@ -423,6 +423,9 @@ jobs:
       - name: Architecture checks
         run: cargo run --locked -p xtask -- check-architecture
 
+      - name: Shaders check
+        run: cargo run --locked -p xtask -- check-shaders
+
       - name: Size report
         run: cargo run --locked -p xtask -- size-report
 
@@ -506,6 +509,9 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Shaders check
+        run: cargo run --locked -p xtask -- check-shaders
 
   # 宿主 leg：只有 zenui-windows / zenui-render / zenui-conformance 需要真实
   # 窗口、DX12 适配器与 UIA。GPU/UIA 共享显示与合成资源，测试线程固定为 1；

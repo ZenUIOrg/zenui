@@ -19,6 +19,7 @@ use zenui_gpu::{
     VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
+use super::aot_shaders;
 use super::wgpu_backend::WgpuDevice;
 
 /// 共享 `ViewportUniform` 结构体字节大小（5 × `vec4` = 80 B）。
@@ -29,8 +30,6 @@ pub(super) const INTEGRAL_CAP_STEPS: u32 = 16;
 const CLIP_MASK_UBO_SIZE: u64 = 32;
 const CLIP_ATLAS_BUCKET_PX: u32 = 256;
 const IDLE_RECLAIM_FRAMES: u32 = 60;
-
-const WGSL_CLIP_MASK: &str = include_str!("clip_mask.wgsl");
 
 /// 与 `sparse_strips::GPU_STRIP_STRIDE` 同源的 24 字节紧凑 `GpuStrip` 实例属性。
 pub(super) const GPU_STRIP_STRIDE: u64 = 24;
@@ -516,11 +515,11 @@ impl ClipMaskPool {
                 root_constants_bytes: 0,
                 shader: ShaderModuleDescriptor {
                     label: Some("zenui r8 clip mask shader"),
-                    source: ShaderSourcePayload::Wgsl(WGSL_CLIP_MASK),
+                    source: ShaderSourcePayload::Aot(aot_shaders::CLIP_MASK.payload()),
                     vertex_entry: Some("vs_clip_strip"),
                     fragment_entry: Some("fs_clip_strip"),
                     compute_entry: None,
-                    sha256: None,
+                    sha256: Some(aot_shaders::CLIP_MASK.artifact_sha256),
                 },
                 vertex_buffers: &[VertexBufferLayout {
                     array_stride: GPU_STRIP_STRIDE,

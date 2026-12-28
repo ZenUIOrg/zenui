@@ -10024,3 +10024,5 @@ mod stage3b2b_atlas_images_color_glyphs;
 mod stage3b2c_sparse_strips_clip_blend_layers;
 #[path = "gpu_suites/stage3b2d_render_graph_v3_zero_vello.rs"]
 mod stage3b2d_render_graph_v3_zero_vello;
+#[path = "gpu_suites/stage3c1_aot_shader_pipeline.rs"]
+mod stage3c1_aot_shader_pipeline;

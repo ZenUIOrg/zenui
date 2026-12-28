@@ -4,6 +4,8 @@
 //! 的 surface 配置与 resize、命令编码与呈现、离屏读回，以及场景构建入口。
 //! 丢失回调只置位信号并投递合并消息，恢复在 UI 线程按代际与丢失序号推进。
 
+#[cfg(test)]
+mod d3d12_aot_pso_tests;
 pub(super) mod dcomp;
 pub(super) mod offload;
 

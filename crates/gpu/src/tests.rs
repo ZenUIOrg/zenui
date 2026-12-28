@@ -335,4 +335,53 @@ fn aot_binding_manifest_rejects_sampler_oob_and_msl_sizes_slot_collision() {
         ..Default::default()
     };
     assert!(bad_msl.validate().is_err());
+
+    let bad_vertex_overlap = AotBindingManifest {
+        msl_entries: vec![MslAotEntryPointMap {
+            entry_point: String::from("vs_main"),
+            resources: vec![MslBindingTarget {
+                group: 0,
+                binding: 0,
+                buffer_slot: Some(RESERVED_MSL_VERTEX_BUFFER_BASE as u8),
+                texture_slot: None,
+                sampler_slot: None,
+            }],
+            sizes_buffer_slot: None,
+            dummy_sizes_buffer_min_bytes: 0,
+            immediates_buffer_slot: None,
+        }],
+        ..Default::default()
+    };
+    assert!(bad_vertex_overlap.validate().is_err());
+}
+
+#[test]
+fn sha256_matches_nist_fips_180_4_vectors_and_hex_roundtrip() {
+    let cases: &[(&[u8], &str)] = &[
+        (
+            b"",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            b"abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        // 56 字节输入覆盖 `tail.len() >= 56` 双尾块填充分支。
+        (
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+        // 64 字节输入覆盖整块边界 + 空尾块分支。
+        (
+            &[b'a'; 64],
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+        ),
+    ];
+    for &(input, expected_hex) in cases {
+        let digest = compute_sha256(input);
+        assert_eq!(format_sha256_hex(&digest), expected_hex);
+        assert_eq!(parse_sha256_hex(expected_hex), Some(digest));
+    }
+    assert_eq!(parse_sha256_hex("deadbeef"), None);
+    assert_eq!(parse_sha256_hex(&"z".repeat(64)), None);
 }

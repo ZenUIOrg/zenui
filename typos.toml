@@ -14,10 +14,11 @@ extend-exclude = [
 FALT = "FALT"
 ptd = "ptd"
 
-# `NIN_SELECT` / `TME_LEAVE` 等标识符按 `_` 拆词后，单词层同样需要豁免。
+# `NIN_SELECT` / `TME_LEAVE` 等标识符按 `_` 拆词后，单词层同样需要豁免；`Fo` 为 Windows SDK `dxc.exe -Fo` 输出参数。
 [default.extend-words]
 NIN = "NIN"
 TME = "TME"
 PN = "PN"
+Fo = "Fo"
 alph = "alph"
 ede = "ede"

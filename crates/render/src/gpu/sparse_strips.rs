@@ -35,6 +35,7 @@ use zenui_gpu::{
     TextureUsages, TextureViewDescriptor, TextureViewId, VertexBufferLayout, VertexStepMode,
 };
 
+use super::aot_shaders;
 use super::clip_mask::{ClipMaskSlot, GPU_STRIP_ATTRS, GPU_STRIP_STRIDE};
 use super::sdf_image::external_uv_and_clamp;
 use super::spandrel_lut::f32_to_f16_bits;
@@ -52,82 +53,6 @@ pub(crate) const STRIP_FLAG_DENSE: u16 = 1 << 0;
 
 /// 1D FP16 梯度 LUT 纹理最大行宽（2 的幂，便于位运算折叠 2D 坐标）。
 const MAX_GRAD_LUT_TEX_WIDTH: u32 = 4096;
-
-const WGSL_SPARSE_STRIPS_MAIN: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sparse_strips.wgsl"),
-    r#"
-@fragment
-fn fs_sparse_strip(in: StripVsOut) -> @location(0) vec4<f32> {
-    let cov = ss_eval_strip_and_clip_cov(in);
-    if cov <= 0.0 {
-        discard;
-    }
-    let color_pm = ss_eval_non_image_paint(in);
-    let out_pm = color_pm * cov;
-    if out_pm.a <= 0.0 && max(out_pm.r, max(out_pm.g, out_pm.b)) <= 0.0 {
-        discard;
-    }
-    return out_pm;
-}
-"#
-);
-
-const WGSL_SPARSE_STRIPS_IMAGE: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sparse_strips.wgsl"),
-    r#"
-@group(2) @binding(0)
-var t_brush_image: texture_2d<f32>;
-
-@group(2) @binding(1)
-var s_brush_nearest: sampler;
-
-@group(2) @binding(2)
-var s_brush_linear: sampler;
-
-@fragment
-fn fs_sparse_strip_image(in: StripVsOut) -> @location(0) vec4<f32> {
-    let pidx = in.paint_idx_and_kind & 0x0fffffffu;
-    let scene_px = in.position.xy + u_vp.origin_clip_offset.xy;
-    let v0 = ss_paints[pidx];
-    let v1 = ss_paints[pidx + 1u];
-    let v2 = ss_paints[pidx + 2u];
-
-    let uv_raw = ss_apply_affine(v0, v1, scene_px);
-    let clamp_min = vec2<f32>(bitcast<f32>(v2.x), bitcast<f32>(v2.y));
-    let clamp_max = vec2<f32>(bitcast<f32>(v2.z), bitcast<f32>(v2.w));
-    let uv = clamp(uv_raw, clamp_min, clamp_max);
-
-    // 两条采样均在一致控制流内执行，满足 WGSL 隐式导数一致性要求。
-    let s_near = textureSample(t_brush_image, s_brush_nearest, uv);
-    let s_lin = textureSample(t_brush_image, s_brush_linear, uv);
-    let use_linear = (v1.w & 1u) != 0u;
-    let texel = select(s_near, s_lin, use_linear);
-
-    let cov = ss_eval_strip_and_clip_cov(in);
-    if cov <= 0.0 {
-        discard;
-    }
-
-    let alpha_mode = (v1.w >> 1u) & 3u;
-    var pm: vec4<f32>;
-    if alpha_mode == 0u {
-        pm = texel;
-    } else if alpha_mode == 1u {
-        pm = vec4<f32>(texel.rgb * texel.a, texel.a);
-    } else {
-        pm = vec4<f32>(texel.rgb, 1.0);
-    }
-    let opacity = bitcast<f32>(v1.z);
-    let out_pm = pm * (opacity * cov);
-    if out_pm.a <= 0.0 && max(out_pm.r, max(out_pm.g, out_pm.b)) <= 0.0 {
-        discard;
-    }
-    return out_pm;
-}
-"#
-);
 
 /// 画刷种类（占 `GpuStrip::paint_idx_and_kind` 高 4 位）。
 #[repr(u8)]
@@ -1009,11 +934,11 @@ impl SparseStripPipelines {
                     root_constants_bytes: 0,
                     shader: ShaderModuleDescriptor {
                         label: Some("zenui sparse strips shader"),
-                        source: ShaderSourcePayload::Wgsl(WGSL_SPARSE_STRIPS_MAIN),
+                        source: ShaderSourcePayload::Aot(aot_shaders::SPARSE_STRIPS_MAIN.payload()),
                         vertex_entry: Some("vs_sparse_strip"),
                         fragment_entry: Some("fs_sparse_strip"),
                         compute_entry: None,
-                        sha256: None,
+                        sha256: Some(aot_shaders::SPARSE_STRIPS_MAIN.artifact_sha256),
                     },
                     vertex_buffers: &[VertexBufferLayout {
                         array_stride: GPU_STRIP_STRIDE,
@@ -1041,11 +966,13 @@ impl SparseStripPipelines {
                     root_constants_bytes: 0,
                     shader: ShaderModuleDescriptor {
                         label: Some("zenui sparse strips image shader"),
-                        source: ShaderSourcePayload::Wgsl(WGSL_SPARSE_STRIPS_IMAGE),
+                        source: ShaderSourcePayload::Aot(
+                            aot_shaders::SPARSE_STRIPS_IMAGE.payload(),
+                        ),
                         vertex_entry: Some("vs_sparse_strip"),
                         fragment_entry: Some("fs_sparse_strip_image"),
                         compute_entry: None,
-                        sha256: None,
+                        sha256: Some(aot_shaders::SPARSE_STRIPS_IMAGE.artifact_sha256),
                     },
                     vertex_buffers: &[VertexBufferLayout {
                         array_stride: GPU_STRIP_STRIDE,

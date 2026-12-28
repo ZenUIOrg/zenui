@@ -1,0 +1,657 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct IsoBlendUniform {
+    metal::float4 dst_rect;
+    metal::float4 dst_scale_size;
+    metal::float4 child_origin_size;
+    metal::float4 backdrop_clip_offset;
+    metal::float4 clip_rect;
+    metal::uint4 params;
+};
+constant uint COMPOSE_CLEAR = 0u;
+constant uint COMPOSE_COPY = 1u;
+constant uint COMPOSE_DEST = 2u;
+constant uint COMPOSE_SRC_OVER = 3u;
+constant uint COMPOSE_DEST_OVER = 4u;
+constant uint COMPOSE_SRC_IN = 5u;
+constant uint COMPOSE_DEST_IN = 6u;
+constant uint COMPOSE_SRC_OUT = 7u;
+constant uint COMPOSE_DEST_OUT = 8u;
+constant uint COMPOSE_SRC_ATOP = 9u;
+constant uint COMPOSE_DEST_ATOP = 10u;
+constant uint COMPOSE_XOR = 11u;
+constant uint COMPOSE_PLUS = 12u;
+constant uint COMPOSE_PLUS_LIGHTER = 13u;
+constant uint MIX_NORMAL = 0u;
+constant uint MIX_MULTIPLY = 1u;
+constant uint MIX_SCREEN = 2u;
+constant uint MIX_OVERLAY = 3u;
+constant uint MIX_DARKEN = 4u;
+constant uint MIX_LIGHTEN = 5u;
+constant uint MIX_COLOR_DODGE = 6u;
+constant uint MIX_COLOR_BURN = 7u;
+constant uint MIX_HARD_LIGHT = 8u;
+constant uint MIX_SOFT_LIGHT = 9u;
+constant uint MIX_DIFFERENCE = 10u;
+constant uint MIX_EXCLUSION = 11u;
+constant uint MIX_HUE = 12u;
+constant uint MIX_SATURATION = 13u;
+constant uint MIX_COLOR = 14u;
+constant uint MIX_LUMINOSITY = 15u;
+
+metal::float3 iso_screen(
+    metal::float3 cb,
+    metal::float3 cs
+) {
+    return (cb + cs) - (cb * cs);
+}
+
+float iso_color_dodge(
+    float cb_1,
+    float cs_1
+) {
+    if (cb_1 == 0.0) {
+        return 0.0;
+    } else {
+        if (cs_1 >= 1.0) {
+            return 1.0;
+        } else {
+            return metal::min(1.0, cb_1 / (1.0 - cs_1));
+        }
+    }
+}
+
+float iso_color_burn(
+    float cb_2,
+    float cs_2
+) {
+    if (cb_2 >= 1.0) {
+        return 1.0;
+    } else {
+        if (cs_2 <= 0.0) {
+            return 0.0;
+        } else {
+            return 1.0 - metal::min(1.0, (1.0 - cb_2) / cs_2);
+        }
+    }
+}
+
+metal::float3 iso_hard_light(
+    metal::float3 cb_3,
+    metal::float3 cs_3
+) {
+    metal::float3 _e7 = iso_screen(cb_3, (2.0 * cs_3) - metal::float3(1.0));
+    return metal::select(_e7, (cb_3 * 2.0) * cs_3, cs_3 <= metal::float3(0.5));
+}
+
+metal::float3 iso_soft_light(
+    metal::float3 cb_4,
+    metal::float3 cs_4
+) {
+    metal::float3 d = metal::select(metal::sqrt(metal::max(cb_4, metal::float3(0.0))), ((((16.0 * cb_4) - metal::float3(12.0)) * cb_4) + metal::float3(4.0)) * cb_4, cb_4 <= metal::float3(0.25));
+    return metal::select(cb_4 + (((2.0 * cs_4) - metal::float3(1.0)) * (d - cb_4)), cb_4 - (((metal::float3(1.0) - (2.0 * cs_4)) * cb_4) * (metal::float3(1.0) - cb_4)), cs_4 <= metal::float3(0.5));
+}
+
+float iso_sat(
+    metal::float3 c
+) {
+    return metal::max(c.x, metal::max(c.y, c.z)) - metal::min(c.x, metal::min(c.y, c.z));
+}
+
+float iso_lum(
+    metal::float3 c_1
+) {
+    return metal::dot(c_1, metal::float3(0.3, 0.59, 0.11));
+}
+
+metal::float3 iso_clip_color(
+    metal::float3 c_in
+) {
+    metal::float3 c_2 = {};
+    bool local_1 = {};
+    bool local_2 = {};
+    c_2 = c_in;
+    metal::float3 _e2 = c_2;
+    float _e3 = iso_lum(_e2);
+    float _e5 = c_2.x;
+    float _e7 = c_2.y;
+    float _e9 = c_2.z;
+    float n = metal::min(_e5, metal::min(_e7, _e9));
+    float _e13 = c_2.x;
+    float _e15 = c_2.y;
+    float _e17 = c_2.z;
+    float x = metal::max(_e13, metal::max(_e15, _e17));
+    if (n < 0.0) {
+        local_1 = (_e3 - n) > 0.0;
+    } else {
+        local_1 = false;
+    }
+    bool _e28 = local_1;
+    if (_e28) {
+        metal::float3 _e29 = c_2;
+        c_2 = metal::float3(_e3) + (((_e29 - metal::float3(_e3)) * _e3) / metal::float3(_e3 - n));
+    }
+    if (x > 1.0) {
+        local_2 = (x - _e3) > 0.0;
+    } else {
+        local_2 = false;
+    }
+    bool _e46 = local_2;
+    if (_e46) {
+        metal::float3 _e47 = c_2;
+        c_2 = metal::float3(_e3) + (((_e47 - metal::float3(_e3)) * (1.0 - _e3)) / metal::float3(x - _e3));
+    }
+    metal::float3 _e58 = c_2;
+    return _e58;
+}
+
+metal::float3 iso_set_lum(
+    metal::float3 c_3,
+    float l
+) {
+    float _e2 = iso_lum(c_3);
+    metal::float3 _e6 = iso_clip_color(c_3 + metal::float3(l - _e2));
+    return _e6;
+}
+
+void iso_set_sat_inner(
+    thread float& cmin,
+    thread float& cmid,
+    thread float& cmax,
+    float s
+) {
+    float _e4 = cmax;
+    float _e5 = cmin;
+    if (_e4 > _e5) {
+        float _e7 = cmid;
+        float _e8 = cmin;
+        float _e11 = cmax;
+        float _e12 = cmin;
+        cmid = ((_e7 - _e8) * s) / (_e11 - _e12);
+        cmax = s;
+    } else {
+        cmid = 0.0;
+        cmax = 0.0;
+    }
+    cmin = 0.0;
+    return;
+}
+
+metal::float3 iso_set_sat(
+    metal::float3 c_4,
+    float s_1
+) {
+    float r = {};
+    float g = {};
+    float b = {};
+    r = c_4.x;
+    g = c_4.y;
+    b = c_4.z;
+    float _e8 = r;
+    float _e9 = g;
+    if (_e8 <= _e9) {
+        float _e11 = g;
+        float _e12 = b;
+        if (_e11 <= _e12) {
+            iso_set_sat_inner(r, g, b, s_1);
+        } else {
+            float _e14 = r;
+            float _e15 = b;
+            if (_e14 <= _e15) {
+                iso_set_sat_inner(r, b, g, s_1);
+            } else {
+                iso_set_sat_inner(b, r, g, s_1);
+            }
+        }
+    } else {
+        float _e17 = r;
+        float _e18 = b;
+        if (_e17 <= _e18) {
+            iso_set_sat_inner(g, r, b, s_1);
+        } else {
+            float _e20 = g;
+            float _e21 = b;
+            if (_e20 <= _e21) {
+                iso_set_sat_inner(g, b, r, s_1);
+            } else {
+                iso_set_sat_inner(b, g, r, s_1);
+            }
+        }
+    }
+    float _e23 = r;
+    float _e24 = g;
+    float _e25 = b;
+    return metal::float3(_e23, _e24, _e25);
+}
+
+metal::float3 iso_blend_mix(
+    metal::float3 cb_5,
+    metal::float3 cs_5,
+    uint mode
+) {
+    switch(mode) {
+        case 1u: {
+            return cb_5 * cs_5;
+        }
+        case 2u: {
+            metal::float3 _e4 = iso_screen(cb_5, cs_5);
+            return _e4;
+        }
+        case 3u: {
+            metal::float3 _e5 = iso_hard_light(cs_5, cb_5);
+            return _e5;
+        }
+        case 4u: {
+            return metal::min(cb_5, cs_5);
+        }
+        case 5u: {
+            return metal::max(cb_5, cs_5);
+        }
+        case 6u: {
+            float _e10 = iso_color_dodge(cb_5.x, cs_5.x);
+            float _e13 = iso_color_dodge(cb_5.y, cs_5.y);
+            float _e16 = iso_color_dodge(cb_5.z, cs_5.z);
+            return metal::float3(_e10, _e13, _e16);
+        }
+        case 7u: {
+            float _e20 = iso_color_burn(cb_5.x, cs_5.x);
+            float _e23 = iso_color_burn(cb_5.y, cs_5.y);
+            float _e26 = iso_color_burn(cb_5.z, cs_5.z);
+            return metal::float3(_e20, _e23, _e26);
+        }
+        case 8u: {
+            metal::float3 _e28 = iso_hard_light(cb_5, cs_5);
+            return _e28;
+        }
+        case 9u: {
+            metal::float3 _e29 = iso_soft_light(cb_5, cs_5);
+            return _e29;
+        }
+        case 10u: {
+            return metal::abs(cb_5 - cs_5);
+        }
+        case 11u: {
+            return (cb_5 + cs_5) - ((2.0 * cb_5) * cs_5);
+        }
+        case 12u: {
+            float _e37 = iso_sat(cb_5);
+            metal::float3 _e38 = iso_set_sat(cs_5, _e37);
+            float _e39 = iso_lum(cb_5);
+            metal::float3 _e40 = iso_set_lum(_e38, _e39);
+            return _e40;
+        }
+        case 13u: {
+            float _e41 = iso_sat(cs_5);
+            metal::float3 _e42 = iso_set_sat(cb_5, _e41);
+            float _e43 = iso_lum(cb_5);
+            metal::float3 _e44 = iso_set_lum(_e42, _e43);
+            return _e44;
+        }
+        case 14u: {
+            float _e45 = iso_lum(cb_5);
+            metal::float3 _e46 = iso_set_lum(cs_5, _e45);
+            return _e46;
+        }
+        case 15u: {
+            float _e47 = iso_lum(cs_5);
+            metal::float3 _e48 = iso_set_lum(cb_5, _e47);
+            return _e48;
+        }
+        default: {
+            return cs_5;
+        }
+    }
+}
+
+metal::float4 iso_compose_unpremul(
+    metal::float3 cb_6,
+    metal::float3 cs_6,
+    float ab,
+    float as,
+    uint mode_1
+) {
+    float fa = 0.0;
+    float fb = 0.0;
+    if (mode_1 == COMPOSE_PLUS_LIGHTER) {
+        return metal::min(metal::float4(1.0), metal::float4((as * cs_6) + (ab * cb_6), as + ab));
+    }
+    switch(mode_1) {
+        case 1u: {
+            fa = 1.0;
+            fb = 0.0;
+            break;
+        }
+        case 2u: {
+            fa = 0.0;
+            fb = 1.0;
+            break;
+        }
+        case 3u: {
+            fa = 1.0;
+            fb = 1.0 - as;
+            break;
+        }
+        case 4u: {
+            fa = 1.0 - ab;
+            fb = 1.0;
+            break;
+        }
+        case 5u: {
+            fa = ab;
+            fb = 0.0;
+            break;
+        }
+        case 6u: {
+            fa = 0.0;
+            fb = as;
+            break;
+        }
+        case 7u: {
+            fa = 1.0 - ab;
+            fb = 0.0;
+            break;
+        }
+        case 8u: {
+            fa = 0.0;
+            fb = 1.0 - as;
+            break;
+        }
+        case 9u: {
+            fa = ab;
+            fb = 1.0 - as;
+            break;
+        }
+        case 10u: {
+            fa = 1.0 - ab;
+            fb = as;
+            break;
+        }
+        case 11u: {
+            fa = 1.0 - ab;
+            fb = 1.0 - as;
+            break;
+        }
+        case 12u: {
+            fa = 1.0;
+            fb = 1.0;
+            break;
+        }
+        default: {
+            break;
+        }
+    }
+    float _e47 = fa;
+    float as_fa = as * _e47;
+    float _e49 = fb;
+    float ab_fb = ab * _e49;
+    metal::float3 co = (as_fa * cs_6) + (ab_fb * cb_6);
+    return metal::float4(co, metal::min(as_fa + ab_fb, 1.0));
+}
+
+metal::float4 iso_blend_mix_compose(
+    metal::float4 backdrop_1,
+    metal::float4 src,
+    uint compose_mode,
+    uint mix_mode
+) {
+    bool local_3 = {};
+    bool local_4 = {};
+    metal::float3 cs_7 = {};
+    if (mix_mode == MIX_NORMAL) {
+        switch(compose_mode) {
+            case 3u: {
+                return src + (backdrop_1 * (1.0 - src.w));
+            }
+            case 5u: {
+                return src * backdrop_1.w;
+            }
+            case 12u: {
+                return metal::float4(src.xyz + backdrop_1.xyz, metal::min(src.w + backdrop_1.w, 1.0));
+            }
+            case 13u: {
+                return metal::min(metal::float4(1.0), src + backdrop_1);
+            }
+            case 1u: {
+                return src;
+            }
+            case 0u: {
+                return metal::float4(0.0);
+            }
+            case 2u: {
+                return backdrop_1;
+            }
+            case 4u: {
+                return backdrop_1 + (src * (1.0 - backdrop_1.w));
+            }
+            case 6u: {
+                return backdrop_1 * src.w;
+            }
+            case 7u: {
+                return src * (1.0 - backdrop_1.w);
+            }
+            case 8u: {
+                return backdrop_1 * (1.0 - src.w);
+            }
+            case 9u: {
+                return (src * backdrop_1.w) + (backdrop_1 * (1.0 - src.w));
+            }
+            case 10u: {
+                return (backdrop_1 * src.w) + (src * (1.0 - backdrop_1.w));
+            }
+            case 11u: {
+                return (src * (1.0 - backdrop_1.w)) + (backdrop_1 * (1.0 - src.w));
+            }
+            default: {
+                return metal::float4(0.0);
+            }
+        }
+    }
+    if (mix_mode != MIX_NORMAL) {
+        local_3 = compose_mode == COMPOSE_SRC_OVER;
+    } else {
+        local_3 = false;
+    }
+    bool _e75 = local_3;
+    if (_e75) {
+        local_4 = src.w <= 0.0;
+    } else {
+        local_4 = false;
+    }
+    bool _e82 = local_4;
+    if (_e82) {
+        return backdrop_1;
+    }
+    cs_7 = (src.w > 0.0000001) ? (src.xyz / metal::float3(src.w)) : metal::float3(0.0);
+    metal::float3 cb_7 = (backdrop_1.w > 0.0000001) ? (backdrop_1.xyz / metal::float3(backdrop_1.w)) : metal::float3(0.0);
+    metal::float3 _e104 = cs_7;
+    metal::float3 _e105 = iso_blend_mix(cb_7, _e104, mix_mode);
+    metal::float3 _e106 = cs_7;
+    cs_7 = metal::mix(_e106, _e105, backdrop_1.w);
+    if (compose_mode == COMPOSE_SRC_OVER) {
+        metal::float3 _e112 = cs_7;
+        metal::float3 co_1 = metal::mix(backdrop_1.xyz, _e112, src.w);
+        return metal::float4(co_1, src.w + (backdrop_1.w * (1.0 - src.w)));
+    }
+    metal::float3 _e123 = cs_7;
+    metal::float4 _e126 = iso_compose_unpremul(cb_7, _e123, backdrop_1.w, src.w, compose_mode);
+    return _e126;
+}
+
+metal::int2 naga_f2i32(metal::float2 value) {
+    return static_cast<metal::int2>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+metal::float4 iso_load_child(
+    metal::float2 parent_xy,
+    constant IsoBlendUniform& u_iso,
+    metal::texture2d<float, metal::access::sample> t_child
+) {
+    bool local_5 = {};
+    bool local_6 = {};
+    bool local_7 = {};
+    uint _e4 = u_iso.params.z;
+    float opacity = as_type<float>(_e4);
+    metal::float4 _e8 = u_iso.child_origin_size;
+    metal::float2 local_11 = parent_xy - _e8.xy;
+    if (!((local_11.x < 0.0))) {
+        local_5 = local_11.y < 0.0;
+    } else {
+        local_5 = true;
+    }
+    bool _e21 = local_5;
+    if (!(_e21)) {
+        float _e29 = u_iso.child_origin_size.z;
+        local_6 = local_11.x >= _e29;
+    } else {
+        local_6 = true;
+    }
+    bool _e32 = local_6;
+    if (!(_e32)) {
+        float _e40 = u_iso.child_origin_size.w;
+        local_7 = local_11.y >= _e40;
+    } else {
+        local_7 = true;
+    }
+    bool _e43 = local_7;
+    if (_e43) {
+        return metal::float4(0.0);
+    }
+    uint _e49 = u_iso.params.w;
+    int gutter = ((_e49 & 2u) != 0u) ? 1 : 0;
+    metal::int2 tex_xy = as_type<metal::int2>(as_type<metal::uint2>(naga_f2i32(metal::floor(local_11))) + as_type<metal::uint2>(metal::int2(gutter, gutter)));
+    metal::float4 _e63 = t_child.read(metal::uint2(tex_xy), 0);
+    return _e63 * opacity;
+}
+
+float iso_load_clip_cov(
+    metal::float2 parent_xy_1,
+    constant IsoBlendUniform& u_iso,
+    metal::texture2d<float, metal::access::sample> t_iso_clip_mask
+) {
+    bool local_8 = {};
+    bool local_9 = {};
+    bool local_10 = {};
+    uint _e4 = u_iso.params.w;
+    if ((_e4 & 1u) == 0u) {
+        return 1.0;
+    }
+    metal::float4 r_1 = u_iso.clip_rect;
+    if (!((parent_xy_1.x < r_1.x))) {
+        local_8 = parent_xy_1.y < r_1.y;
+    } else {
+        local_8 = true;
+    }
+    bool _e23 = local_8;
+    if (!(_e23)) {
+        local_9 = parent_xy_1.x >= r_1.z;
+    } else {
+        local_9 = true;
+    }
+    bool _e31 = local_9;
+    if (!(_e31)) {
+        local_10 = parent_xy_1.y >= r_1.w;
+    } else {
+        local_10 = true;
+    }
+    bool _e39 = local_10;
+    if (_e39) {
+        return 0.0;
+    }
+    metal::float4 _e43 = u_iso.backdrop_clip_offset;
+    metal::int2 tex_xy_1 = naga_f2i32(metal::floor(parent_xy_1 + _e43.zw));
+    metal::float4 _e50 = t_iso_clip_mask.read(metal::uint2(tex_xy_1), 0);
+    return metal::clamp(_e50.x, 0.0, 1.0);
+}
+
+struct vs_iso_blendInput {
+};
+struct vs_iso_blendOutput {
+    metal::float4 member [[position]];
+};
+vertex vs_iso_blendOutput vs_iso_blend(
+  uint vi [[vertex_id]]
+, constant IsoBlendUniform& u_iso [[buffer(0)]]
+) {
+    float u = static_cast<float>(vi & 1u);
+    float v = static_cast<float>((vi >> 1u) & 1u);
+    float _e12 = u_iso.dst_rect.x;
+    float _e16 = u_iso.dst_rect.z;
+    float _e21 = u_iso.dst_rect.y;
+    float _e25 = u_iso.dst_rect.w;
+    metal::float2 px = metal::float2(metal::mix(_e12, _e16, u), metal::mix(_e21, _e25, v));
+    float _e32 = u_iso.dst_scale_size.x;
+    float _e40 = u_iso.dst_scale_size.y;
+    return vs_iso_blendOutput { metal::float4((px.x * _e32) - 1.0, 1.0 - (px.y * _e40), 0.0, 1.0) };
+}
+
+
+struct fs_iso_blend_snapshotInput {
+};
+struct fs_iso_blend_snapshotOutput {
+    metal::float4 member_1 [[color(0)]];
+};
+fragment fs_iso_blend_snapshotOutput fs_iso_blend_snapshot(
+  metal::float4 frag_pos [[position]]
+, constant IsoBlendUniform& u_iso [[buffer(0)]]
+, metal::texture2d<float, metal::access::sample> t_child [[texture(0)]]
+, metal::texture2d<float, metal::access::sample> t_backdrop [[texture(1)]]
+, metal::texture2d<float, metal::access::sample> t_iso_clip_mask [[texture(2)]]
+) {
+    metal::float4 backdrop = metal::float4(0.0);
+    metal::float2 parent_xy_2 = frag_pos.xy;
+    uint _e8 = u_iso.params.w;
+    if ((_e8 & 4u) != 0u) {
+        metal::float4 _e15 = u_iso.backdrop_clip_offset;
+        metal::int2 bd_xy = naga_f2i32(metal::floor(parent_xy_2 + _e15.xy));
+        metal::float4 _e22 = t_backdrop.read(metal::uint2(bd_xy), 0);
+        backdrop = _e22;
+    }
+    metal::float4 _e23 = iso_load_child(parent_xy_2, u_iso, t_child);
+    float _e24 = iso_load_clip_cov(parent_xy_2, u_iso, t_iso_clip_mask);
+    if (_e24 <= 0.0) {
+        metal::float4 _e27 = backdrop;
+        return fs_iso_blend_snapshotOutput { _e27 };
+    }
+    metal::float4 _e28 = backdrop;
+    uint _e32 = u_iso.params.x;
+    uint _e36 = u_iso.params.y;
+    metal::float4 _e37 = iso_blend_mix_compose(_e28, _e23, _e32, _e36);
+    metal::float4 _e38 = backdrop;
+    return fs_iso_blend_snapshotOutput { metal::mix(_e38, _e37, _e24) };
+}
+
+
+struct fs_iso_directInput {
+};
+struct fs_iso_directOutput {
+    metal::float4 member_2 [[color(0)]];
+};
+fragment fs_iso_directOutput fs_iso_direct(
+  metal::float4 frag_pos_1 [[position]]
+, constant IsoBlendUniform& u_iso [[buffer(0)]]
+, metal::texture2d<float, metal::access::sample> t_child [[texture(0)]]
+, metal::texture2d<float, metal::access::sample> t_iso_clip_mask [[texture(2)]]
+) {
+    bool local = {};
+    metal::float2 parent_xy_3 = frag_pos_1.xy;
+    float _e2 = iso_load_clip_cov(parent_xy_3, u_iso, t_iso_clip_mask);
+    if (_e2 <= 0.0) {
+        metal::discard_fragment();
+    }
+    metal::float4 _e5 = iso_load_child(parent_xy_3, u_iso, t_child);
+    metal::float4 out_pm = _e5 * _e2;
+    if (out_pm.w <= 0.0) {
+        local = metal::max(out_pm.x, metal::max(out_pm.y, out_pm.z)) <= 0.0;
+    } else {
+        local = false;
+    }
+    bool _e20 = local;
+    if (_e20) {
+        metal::discard_fragment();
+    }
+    return fs_iso_directOutput { out_pm };
+}

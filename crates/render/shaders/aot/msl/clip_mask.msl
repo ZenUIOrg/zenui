@@ -1,0 +1,101 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct _mslBufferSizes {
+    uint size1;
+};
+
+struct ClipMaskViewport {
+    metal::float4 scale_size;
+    metal::float4 dst_offset_pad;
+};
+typedef uint type_3[1];
+struct ClipStripVsIn {
+    uint vi;
+    char _pad1[12];
+    metal::uint4 packed0_;
+    metal::uint2 packed1_;
+    char _pad3[8];
+};
+struct ClipStripVsOut {
+    metal::float4 position;
+    metal::float2 local_xy;
+    uint alpha_offset;
+    char _pad3[4];
+    metal::uint2 flags_and_max_lx;
+    char _pad4[8];
+};
+constant uint STRIP_FLAG_DENSE = 1u;
+
+struct vs_clip_stripInput {
+    metal::uint4 packed0_ [[attribute(0)]];
+    metal::uint2 packed1_ [[attribute(1)]];
+};
+struct vs_clip_stripOutput {
+    metal::float4 position [[position]];
+    metal::float2 local_xy [[user(loc0), center_perspective]];
+    uint alpha_offset [[user(loc1), flat]];
+    metal::uint2 flags_and_max_lx [[user(loc2), flat]];
+};
+vertex vs_clip_stripOutput vs_clip_strip(
+  vs_clip_stripInput varyings [[stage_in]]
+, uint vi [[vertex_id]]
+, constant ClipMaskViewport& u_cm [[buffer(0)]]
+) {
+    const ClipStripVsIn in = { vi, {}, varyings.packed0_, varyings.packed1_ };
+    ClipStripVsOut out = {};
+    float sx = static_cast<float>(in.packed0_.x & 65535u);
+    float sy = static_cast<float>((in.packed0_.x >> 16u) & 65535u);
+    uint sw_u = in.packed0_.y & 65535u;
+    float sw = static_cast<float>(sw_u);
+    float sh = static_cast<float>((in.packed0_.y >> 16u) & 65535u);
+    float cx = static_cast<float>(in.vi & 1u);
+    float cy = static_cast<float>((in.vi >> 1u) & 1u);
+    metal::float2 local_xy = metal::float2(cx * sw, cy * sh);
+    metal::float4 _e42 = u_cm.dst_offset_pad;
+    metal::float2 dst_xy = (metal::float2(sx, sy) + local_xy) + _e42.xy;
+    float _e51 = u_cm.scale_size.x;
+    float _e59 = u_cm.scale_size.y;
+    out.position = metal::float4((dst_xy.x * _e51) - 1.0, 1.0 - (dst_xy.y * _e59), 0.0, 1.0);
+    out.local_xy = local_xy;
+    out.alpha_offset = in.packed0_.z;
+    uint flags = (in.packed1_.x >> 16u) & 65535u;
+    out.flags_and_max_lx = metal::uint2(flags, (sw_u > 0u) ? (sw_u - 1u) : 0u);
+    ClipStripVsOut _e84 = out;
+    const auto _tmp = _e84;
+    return vs_clip_stripOutput { _tmp.position, _tmp.local_xy, _tmp.alpha_offset, _tmp.flags_and_max_lx };
+}
+
+uint naga_f2u32(float value) {
+    return static_cast<uint>(metal::clamp(value, 0.0, 4294967000.0));
+}
+
+
+struct fs_clip_stripInput {
+    metal::float2 local_xy [[user(loc0), center_perspective]];
+    uint alpha_offset [[user(loc1), flat]];
+    metal::uint2 flags_and_max_lx [[user(loc2), flat]];
+};
+struct fs_clip_stripOutput {
+    metal::float4 member_1 [[color(0)]];
+};
+fragment fs_clip_stripOutput fs_clip_strip(
+  fs_clip_stripInput varyings_1 [[stage_in]]
+, metal::float4 position [[position]]
+, device type_3 const& cm_alphas [[buffer(1)]]
+, constant _mslBufferSizes& _buffer_sizes [[buffer(30)]]
+) {
+    const ClipStripVsOut in_1 = { position, varyings_1.local_xy, varyings_1.alpha_offset, {}, varyings_1.flags_and_max_lx };
+    float cov = 1.0;
+    if ((in_1.flags_and_max_lx.x & STRIP_FLAG_DENSE) == 0u) {
+        uint lx = metal::min(naga_f2u32(metal::max(metal::floor(in_1.local_xy.x), 0.0)), in_1.flags_and_max_lx.y);
+        uint ly = metal::min(naga_f2u32(metal::max(metal::floor(in_1.local_xy.y), 0.0)), 3u);
+        uint word = cm_alphas[in_1.alpha_offset + lx];
+        cov = static_cast<float>((word >> (ly * 8u)) & 255u) * 0.003921569;
+    }
+    float _e39 = cov;
+    return fs_clip_stripOutput { metal::float4(metal::clamp(_e39, 0.0, 1.0), 0.0, 0.0, 1.0) };
+}

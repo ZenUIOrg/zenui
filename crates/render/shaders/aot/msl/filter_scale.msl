@@ -1,0 +1,168 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct SlotHeader {
+    metal::float4 dst_rect;
+    metal::float4 dst_inv_size;
+    metal::float4 src_rect;
+    metal::float4 params;
+};
+struct ScaleUniform {
+    SlotHeader header;
+    metal::float4 scale_edge_mode;
+};
+
+metal::float4 slot_vertex_pos(
+    SlotHeader header,
+    uint vi_1
+) {
+    float u = static_cast<float>(vi_1 & 1u);
+    float v = static_cast<float>((vi_1 >> 1u) & 1u);
+    float px = metal::mix(header.dst_rect.x, header.dst_rect.z, u);
+    float py = metal::mix(header.dst_rect.y, header.dst_rect.w, v);
+    float ndc_x = ((px * header.dst_inv_size.x) * 2.0) - 1.0;
+    float ndc_y = 1.0 - ((py * header.dst_inv_size.y) * 2.0);
+    return metal::float4(ndc_x, ndc_y, 0.0, 1.0);
+}
+
+int naga_f2i32(float value) {
+    return static_cast<int>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+metal::float4 load_texel(
+    metal::texture2d<float, metal::access::sample> tex,
+    metal::int2 coord,
+    metal::float4 rect,
+    float edge_mode
+) {
+    bool local = {};
+    bool local_1 = {};
+    bool local_2 = {};
+    bool local_3 = {};
+    metal::int2 min_c = metal::int2(naga_f2i32(rect.x), naga_f2i32(rect.y));
+    metal::int2 max_c = metal::int2(as_type<int>(as_type<uint>(naga_f2i32(rect.z)) - as_type<uint>(1)), as_type<int>(as_type<uint>(naga_f2i32(rect.w)) - as_type<uint>(1)));
+    if (!((max_c.x < min_c.x))) {
+        local = max_c.y < min_c.y;
+    } else {
+        local = true;
+    }
+    bool _e28 = local;
+    if (_e28) {
+        return metal::float4(0.0);
+    }
+    if (edge_mode > 0.5) {
+        metal::float4 _e35 = tex.read(metal::uint2(metal::clamp(coord, min_c, max_c)), 0);
+        return _e35;
+    }
+    if (!((coord.x < min_c.x))) {
+        local_1 = coord.y < min_c.y;
+    } else {
+        local_1 = true;
+    }
+    bool _e46 = local_1;
+    if (!(_e46)) {
+        local_2 = coord.x > max_c.x;
+    } else {
+        local_2 = true;
+    }
+    bool _e54 = local_2;
+    if (!(_e54)) {
+        local_3 = coord.y > max_c.y;
+    } else {
+        local_3 = true;
+    }
+    bool _e62 = local_3;
+    if (_e62) {
+        return metal::float4(0.0);
+    }
+    metal::float4 _e66 = tex.read(metal::uint2(coord), 0);
+    return _e66;
+}
+
+metal::float4 sample_bilinear(
+    metal::texture2d<float, metal::access::sample> tex_1,
+    metal::sampler lin_sampler,
+    metal::float2 pos,
+    metal::float4 rect_1,
+    float edge_mode_1
+) {
+    bool local_4 = {};
+    if (!((rect_1.z <= rect_1.x))) {
+        local_4 = rect_1.w <= rect_1.y;
+    } else {
+        local_4 = true;
+    }
+    bool _e15 = local_4;
+    if (_e15) {
+        return metal::float4(0.0);
+    }
+    metal::float2 min_pos = rect_1.xy + metal::float2(0.5, 0.5);
+    metal::float2 max_pos = metal::max(min_pos, rect_1.zw - metal::float2(0.5, 0.5));
+    metal::float2 tex_size = metal::max(static_cast<metal::float2>(metal::uint2(tex_1.get_width(), tex_1.get_height())), metal::float2(1.0, 1.0));
+    if (edge_mode_1 > 0.5) {
+        metal::float2 uv = metal::clamp(pos, min_pos, max_pos) / tex_size;
+        metal::float4 _e40 = tex_1.sample(lin_sampler, uv, metal::level(0.0));
+        return _e40;
+    }
+    float wx = metal::clamp(metal::min(pos.x - (rect_1.x - 0.5), (rect_1.z + 0.5) - pos.x), 0.0, 1.0);
+    float wy = metal::clamp(metal::min(pos.y - (rect_1.y - 0.5), (rect_1.w + 0.5) - pos.y), 0.0, 1.0);
+    float footprint = wx * wy;
+    if (footprint <= 0.0) {
+        return metal::float4(0.0);
+    }
+    metal::float2 uv_1 = metal::clamp(pos, min_pos, max_pos) / tex_size;
+    metal::float4 _e77 = tex_1.sample(lin_sampler, uv_1, metal::level(0.0));
+    return _e77 * footprint;
+}
+
+struct vs_mainInput {
+};
+struct vs_mainOutput {
+    metal::float4 member [[position]];
+};
+vertex vs_mainOutput vs_main(
+  uint vi [[vertex_id]]
+, constant ScaleUniform& u_scale [[buffer(0)]]
+) {
+    SlotHeader _e3 = u_scale.header;
+    metal::float4 _e4 = slot_vertex_pos(_e3, vi);
+    return vs_mainOutput { _e4 };
+}
+
+
+struct fs_mainInput {
+};
+struct fs_mainOutput {
+    metal::float4 member_1 [[color(0)]];
+};
+fragment fs_mainOutput fs_main(
+  metal::float4 frag_pos [[position]]
+, constant ScaleUniform& u_scale [[buffer(0)]]
+, metal::sampler lin_sampler_1 [[sampler(0)]]
+, metal::texture2d<float, metal::access::sample> src_tex [[texture(0)]]
+) {
+    metal::float4 _e5 = u_scale.header.dst_rect;
+    metal::float2 local_dst = frag_pos.xy - _e5.xy;
+    metal::float4 _e11 = u_scale.header.src_rect;
+    metal::float4 _e15 = u_scale.scale_edge_mode;
+    metal::float2 src_pos = _e11.xy + (local_dst * _e15.xy);
+    float edge_mode_2 = u_scale.scale_edge_mode.z;
+    float _e26 = u_scale.scale_edge_mode.w;
+    if (_e26 > 0.5) {
+        metal::float4 _e38 = u_scale.header.src_rect;
+        metal::float4 _e39 = sample_bilinear(src_tex, lin_sampler_1, src_pos + metal::float2(-0.5, -0.5), _e38, edge_mode_2);
+        metal::float4 _e49 = u_scale.header.src_rect;
+        metal::float4 _e50 = sample_bilinear(src_tex, lin_sampler_1, src_pos + metal::float2(0.5, -0.5), _e49, edge_mode_2);
+        metal::float4 _e60 = u_scale.header.src_rect;
+        metal::float4 _e61 = sample_bilinear(src_tex, lin_sampler_1, src_pos + metal::float2(-0.5, 0.5), _e60, edge_mode_2);
+        metal::float4 _e71 = u_scale.header.src_rect;
+        metal::float4 _e72 = sample_bilinear(src_tex, lin_sampler_1, src_pos + metal::float2(0.5, 0.5), _e71, edge_mode_2);
+        return fs_mainOutput { (((_e39 + _e50) + _e61) + _e72) * 0.25 };
+    }
+    metal::float4 _e83 = u_scale.header.src_rect;
+    metal::float4 _e84 = sample_bilinear(src_tex, lin_sampler_1, src_pos, _e83, edge_mode_2);
+    return fs_mainOutput { _e84 };
+}

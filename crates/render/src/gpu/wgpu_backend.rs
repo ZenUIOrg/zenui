@@ -900,11 +900,7 @@ impl RenderDevice for WgpuDevice {
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipelineId, GpuError> {
-        let ShaderSourcePayload::Wgsl(wgsl) = desc.shader.source else {
-            return Err(GpuError::UnsupportedFeature {
-                feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
-            });
-        };
+        let wgsl = extract_wgpu_wgsl_source(desc.shader.source)?;
         let max_vb = self.inner.device.limits().max_vertex_buffers as usize;
         if desc.vertex_buffers.len() > max_vb {
             return Err(GpuError::InvalidDescriptor {
@@ -994,11 +990,7 @@ impl RenderDevice for WgpuDevice {
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
-        let ShaderSourcePayload::Wgsl(wgsl) = desc.shader.source else {
-            return Err(GpuError::UnsupportedFeature {
-                feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
-            });
-        };
+        let wgsl = extract_wgpu_wgsl_source(desc.shader.source)?;
         let owned_bgls = self.resolve_bind_group_layouts(desc.bind_slot_layouts)?;
         let bgls: Vec<Option<&wgpu::BindGroupLayout>> = owned_bgls.iter().map(Some).collect();
         let pipeline = self.with_error_scope(|| {
@@ -1487,5 +1479,20 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
 
     fn supports_color_space(&self, color_space: ColorSpace) -> bool {
         color_space == ColorSpace::LegacySrgb8
+    }
+}
+
+fn extract_wgpu_wgsl_source<'a>(source: ShaderSourcePayload<'a>) -> Result<&'a str, GpuError> {
+    match source {
+        ShaderSourcePayload::Wgsl(src) => Ok(src),
+        ShaderSourcePayload::Aot(aot) => aot.wgsl.ok_or_else(|| GpuError::UnsupportedFeature {
+            feature: format!(
+                "wgpu transitional adapter requires WGSL source in AOT bundle `{}`",
+                aot.name
+            ),
+        }),
+        _ => Err(GpuError::UnsupportedFeature {
+            feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
+        }),
     }
 }

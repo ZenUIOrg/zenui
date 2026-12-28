@@ -5,6 +5,7 @@
 //! 颜色来自场景携带的主题派生调色板（[`Scene::palette`]），渲染器不保存
 //! 第二份调色板。
 
+pub mod aot_shaders;
 mod atlas_pool;
 mod backdrop_graph;
 mod backdrop_plan;
