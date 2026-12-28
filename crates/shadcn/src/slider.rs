@@ -56,7 +56,7 @@ pub fn slider_track_recipe() -> &'static Sheet {
 pub fn slider_indicator_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "bg-primary select-none data-horizontal:h-full data-vertical:w-full forced-colors:bg-[Highlight]"
+        "bg-primary rounded-full select-none data-horizontal:h-full data-vertical:w-full forced-colors:bg-[Highlight]"
     )
 }
 
@@ -65,7 +65,7 @@ pub fn slider_indicator_recipe() -> &'static Sheet {
 pub fn slider_thumb_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "block size-3 shrink-0 rounded-full border border-ring bg-white ring-ring/50 select-none transition-[color,box-shadow] after:absolute after:-inset-2 hover:ring-3 focus-visible:ring-3 focus-visible:outline-hidden active:ring-3 disabled:pointer-events-none disabled:opacity-50 forced-colors:border-[ButtonText] forced-colors:bg-[Canvas]"
+        "block size-3 shrink-0 rounded-full border border-ring bg-white ring-ring/50 select-none transition-[color,box-shadow] hover:ring-3 focus-visible:ring-3 focus-visible:outline-hidden active:ring-3 disabled:pointer-events-none forced-colors:border-[ButtonText] forced-colors:bg-[Canvas]"
     )
 }
 
@@ -370,6 +370,30 @@ mod tests {
             thumb_style.layout.width,
             SizeValue::Length(LengthPercentage::Px(px)) if (px.to_f64_px() - 12.0).abs() < 0.05
         ));
+
+        // 禁用态由父 SliderControl 统一承担 opacity-50，SliderThumb 自身保持 opacity=1.0 避免 0.25 双重淡化。
+        let disabled_thumb = Resolve::run_with_written(ResolveInput::new(
+            thumb_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view")
+                    .with_attr("role", "slider")
+                    .with_states(zenui_style::cascade::PseudoStateFlags::DISABLED),
+                slider_thumb_recipe(),
+            )),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("disabled thumb")
+        .style;
+        assert!(
+            (disabled_thumb.paint.opacity.to_f64() - 1.0).abs() < 0.01,
+            "SliderThumb must not compound opacity-50 on top of SliderControl data-disabled:opacity-50"
+        );
+        assert_eq!(
+            disabled_thumb.props.pointer_events,
+            zenui_style::cascade::PointerEventsVal::None
+        );
 
         let mut hc_env = env;
         hc_env.forced_colors = ForcedColorsPref::Active;

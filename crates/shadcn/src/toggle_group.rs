@@ -42,7 +42,7 @@ pub fn toggle_group_recipe() -> &'static Sheet {
 pub fn toggle_group_item_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "shrink-0 focus:z-10 focus-visible:z-10 group-data-[spacing=0]/toggle-group:rounded-none group-data-[spacing=0]/toggle-group:px-2 group-data-[spacing=0]/toggle-group:has-data-[icon=inline-end]:pe-1.5 group-data-[spacing=0]/toggle-group:has-data-[icon=inline-start]:ps-1.5 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-s-lg group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-e-lg group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-t-lg group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-b-lg group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-s-0 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-s group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-t-0 group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-t"
+        "shrink-0 focus:z-10 focus-visible:z-10 group-data-vertical/toggle-group:w-auto group-data-[spacing=0]/toggle-group:rounded-none group-data-[spacing=0]/toggle-group:px-2 group-data-[spacing=0]/toggle-group:has-[>[data-icon=inline-end]]:pe-1.5 group-data-[spacing=0]/toggle-group:has-[>[data-icon=inline-start]]:ps-1.5 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-s-lg group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-e-lg group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:first:rounded-s-[min(var(--radius-md),10px)] group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:last:rounded-e-[min(var(--radius-md),10px)] group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-t-lg group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-b-lg group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:first:rounded-t-[min(var(--radius-md),10px)] group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:last:rounded-b-[min(var(--radius-md),10px)] group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-s-0 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-s group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-t-0 group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-t"
     )
 }
 
@@ -339,5 +339,86 @@ mod tests {
                 }
             }
         }
+
+        // 垂直拼接组 + Sm 尺寸：子项必须解析 w-auto 响应 items-stretch，且首项顶圆角与容器 Sm 圆角一致。
+        let mut env = Environment::new();
+        env.theme_vars = Arc::new(theme.to_cascade_theme_vars());
+        let [sb, sv, ss] = toggle_variants(ToggleVariant::Outline, ToggleSize::Sm);
+        let sm_item_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(sb)
+                .with_recipe(sv)
+                .with_recipe(ss)
+                .with_recipe(toggle_group_item_recipe()),
+        )
+        .unwrap();
+        let mut vtree = ElementTree::new();
+        let vgroup = vtree
+            .add_node(
+                None,
+                attach(
+                    NodeFacts::new("view")
+                        .with_attr("role", "group")
+                        .with_attr("data-slot", "toggle-group")
+                        .with_attr("data-size", "sm")
+                        .with_attr("data-spacing", "0")
+                        .with_attr("data-orientation", "vertical")
+                        .with_attr("data-vertical", ""),
+                    toggle_group_recipe(),
+                ),
+            )
+            .unwrap();
+        let vfirst = vtree
+            .add_node(
+                Some(vgroup),
+                attach(
+                    attach(
+                        attach(
+                            attach(
+                                NodeFacts::new("button")
+                                    .with_attr("data-slot", "toggle-group-item")
+                                    .with_attr("data-variant", "outline")
+                                    .with_attr("data-size", "sm"),
+                                sb,
+                            ),
+                            sv,
+                        ),
+                        ss,
+                    ),
+                    toggle_group_item_recipe(),
+                ),
+            )
+            .unwrap();
+        let vtree = Arc::new(vtree);
+        let vgroup_style = Resolve::run_with_written(ResolveInput::new(
+            group_set,
+            &Facts::in_tree(Arc::clone(&vtree), vgroup),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("vgroup")
+        .style;
+        let vfirst_style = Resolve::run_with_written(ResolveInput::new(
+            sm_item_set,
+            &Facts::in_tree(Arc::clone(&vtree), vfirst),
+            &Inherited::from_parent(&vgroup_style),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("vfirst")
+        .style;
+        assert_eq!(
+            vfirst_style.layout.width,
+            zenui_style::cascade::SizeValue::Auto,
+            "vertical ToggleGroupItem must resolve w-auto so items-stretch equalizes widths"
+        );
+        assert!(
+            (lp_px(vfirst_style.paint.border_radius.top_left)
+                - lp_px(vgroup_style.paint.border_radius.top_left))
+            .abs()
+                < 0.05,
+            "ToggleSize::Sm spacing=0 first item outer radius must match ToggleGroup container radius"
+        );
     }
 }

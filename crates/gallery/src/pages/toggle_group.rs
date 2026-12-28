@@ -1,5 +1,6 @@
 //! `ToggleGroup` 交互工作台：单选拼接栏（`spacing = 0`）、多选格式栏、垂直排列与 roving 导航。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle,
@@ -54,7 +55,7 @@ pub fn ToggleGroupPage(#[optional] direction: DirectionProp) -> MountResult<Moun
         .spacing(0);
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Multiple & Attached Single ToggleGroups"</CardTitle>
@@ -117,6 +118,6 @@ pub fn ToggleGroupPage(#[optional] direction: DirectionProp) -> MountResult<Moun
                     </ToggleGroup>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

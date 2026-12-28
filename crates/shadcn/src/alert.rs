@@ -6,7 +6,7 @@
 //!   `LiveRegion::Assertive`）、`data-slot="alert"` 与 `data-variant="default" | "destructive"`；
 //! - 带直接子 `<icon>` 时通过 `has-[>icon]:grid-cols-[auto_1fr]`、`*:[icon]:row-span-2` 与
 //!   `group-has-[>icon]/alert:col-start-2` 自动形成左图标右标题/描述双列网格；
-//! - 带 `<AlertAction>` 时通过 `has-data-[slot=alert-action]:pe-18` 与 `absolute top-2 end-2`
+//! - 带 `<AlertAction>` 时通过直接子代 `has-[>[data-slot=alert-action]]:pe-18` 与 `absolute top-2 end-2`
 //!   在逻辑尾侧为动作区留白并对齐（LTR 与 RTL 自动镜像）。
 
 use zenui_macro::{component, recipe, view};
@@ -45,7 +45,7 @@ impl AlertVariant {
 fn alert_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/alert relative w-full grid gap-0.5 rounded-lg border border-border px-2.5 py-2 text-start text-sm has-data-[slot=alert-action]:relative has-data-[slot=alert-action]:pe-18 has-[>icon]:grid-cols-[auto_1fr] has-[>icon]:gap-x-2 *:[icon]:row-span-2 *:[icon]:translate-y-0.5 *:[icon]:text-current *:[icon:not([class*='size-'])]:size-4"
+        "group/alert relative w-full grid gap-0.5 rounded-lg border border-border px-2.5 py-2 text-start text-sm has-[>[data-slot=alert-action]]:pe-18 has-[>icon]:grid-cols-[auto_1fr] has-[>icon]:gap-x-2 *:[icon]:row-span-2 *:[icon]:translate-y-0.5 *:[icon]:text-current *:[icon:not([class*='size-'])]:size-4"
     )
 }
 
@@ -82,7 +82,7 @@ pub fn alert_title_recipe() -> &'static Sheet {
 pub fn alert_description_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "text-muted-foreground text-sm text-balance md:text-pretty [&_text:not(:last-child)]:mb-4 [&_[role=link]]:underline [&_[role=link]]:underline-offset-3 [&_[role=link]]:hover:text-foreground"
+        "text-muted-foreground text-sm text-balance md:text-pretty group-has-[>icon]/alert:col-start-2 [&_text:not(:last-child)]:mb-4 [&_[role=link]]:underline [&_[role=link]]:underline-offset-3 [&_[role=link]]:hover:text-foreground"
     )
 }
 
@@ -384,6 +384,14 @@ mod tests {
         ))
         .expect("desc")
         .style;
+        assert_eq!(
+            desc_style
+                .grid
+                .as_deref()
+                .map(|g| g.column_start_typed.clone()),
+            Some(zenui_style::cascade::GridLinePlacement::Line(2)),
+            "AlertDescription must align to column 2 when Alert has a leading icon"
+        );
         let desc_inherited = Inherited::from_parent(&desc_style);
 
         let first_p_style = Resolve::run_with_written(ResolveInput::new(

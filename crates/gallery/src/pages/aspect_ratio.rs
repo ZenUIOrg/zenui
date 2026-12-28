@@ -1,5 +1,6 @@
 //! `AspectRatio` 交互工作台：实时切换 `16/9`、`4/3`、`1/1`、`21/9` 宽高比并对比静态网格。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     AspectRatio, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction,
@@ -36,7 +37,7 @@ pub fn AspectRatioPage() -> MountResult<MountPlan> {
     let badge_text = memo(move || format!("--ratio: {}", preset.get().label()));
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive AspectRatio Playground"</CardTitle>
@@ -96,36 +97,36 @@ pub fn AspectRatioPage() -> MountResult<MountPlan> {
                             <AspectRatio
                                 aria:label="Playground aspect ratio"
                                 ratio={16.0 / 9.0}
-                                class="w-[360px] rounded-lg overflow-hidden border border-border bg-muted"
+                                class="w-[360px] max-w-full rounded-lg overflow-hidden border border-border bg-muted"
                             >
-                                <image name="gallery-banner" class="size-full object-cover" />
+                                <image name="gallery-banner" class="size-full object-cover rounded-[calc(var(--radius-lg)-1px)]" />
                             </AspectRatio>
                         </Show>
                         <Show when={is_4_3}>
                             <AspectRatio
                                 aria:label="Playground aspect ratio"
                                 ratio={4.0 / 3.0}
-                                class="w-[360px] rounded-lg overflow-hidden border border-border bg-muted"
+                                class="w-[360px] max-w-full rounded-lg overflow-hidden border border-border bg-muted"
                             >
-                                <image name="gallery-banner" class="size-full object-cover" />
+                                <image name="gallery-banner" class="size-full object-cover rounded-[calc(var(--radius-lg)-1px)]" />
                             </AspectRatio>
                         </Show>
                         <Show when={is_1_1}>
                             <AspectRatio
                                 aria:label="Playground aspect ratio"
                                 ratio={1.0}
-                                class="w-[240px] rounded-lg overflow-hidden border border-border bg-muted"
+                                class="w-[240px] max-w-full rounded-lg overflow-hidden border border-border bg-muted"
                             >
-                                <image name="gallery-banner" class="size-full object-cover" />
+                                <image name="gallery-banner" class="size-full object-cover rounded-[calc(var(--radius-lg)-1px)]" />
                             </AspectRatio>
                         </Show>
                         <Show when={is_21_9}>
                             <AspectRatio
                                 aria:label="Playground aspect ratio"
                                 ratio={21.0 / 9.0}
-                                class="w-[420px] rounded-lg overflow-hidden border border-border bg-muted"
+                                class="w-[420px] max-w-full rounded-lg overflow-hidden border border-border bg-muted"
                             >
-                                <image name="gallery-banner" class="size-full object-cover" />
+                                <image name="gallery-banner" class="size-full object-cover rounded-[calc(var(--radius-lg)-1px)]" />
                             </AspectRatio>
                         </Show>
                     </view>
@@ -139,7 +140,7 @@ pub fn AspectRatioPage() -> MountResult<MountPlan> {
                     </CardHeader>
                     <CardContent>
                         <AspectRatio ratio={16.0 / 9.0} class="w-full rounded-md overflow-hidden bg-muted">
-                            <image name="gallery-banner" class="size-full object-cover" />
+                            <image name="gallery-banner" class="size-full object-cover rounded-md" />
                         </AspectRatio>
                     </CardContent>
                 </Card>
@@ -150,7 +151,7 @@ pub fn AspectRatioPage() -> MountResult<MountPlan> {
                     </CardHeader>
                     <CardContent>
                         <AspectRatio ratio={4.0 / 3.0} class="w-full rounded-md overflow-hidden bg-muted">
-                            <image name="gallery-banner" class="size-full object-cover" />
+                            <image name="gallery-banner" class="size-full object-cover rounded-md" />
                         </AspectRatio>
                     </CardContent>
                 </Card>
@@ -161,11 +162,11 @@ pub fn AspectRatioPage() -> MountResult<MountPlan> {
                     </CardHeader>
                     <CardContent>
                         <AspectRatio class="w-full rounded-md overflow-hidden bg-muted">
-                            <image name="avatar-ada" class="size-full object-cover" />
+                            <image name="avatar-ada" class="size-full object-cover rounded-md" />
                         </AspectRatio>
                     </CardContent>
                 </Card>
             </view>
-        </view>
+        </GalleryPageScroll>
     }
 }

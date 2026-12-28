@@ -1,5 +1,6 @@
 //! `Switch` 交互工作台：Default 与 Sm 双尺寸、受控即时切换、LTR/RTL 滑块镜像与禁用/只读/错误态。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle,
@@ -26,7 +27,7 @@ pub fn SwitchPage() -> MountResult<MountPlan> {
     let readonly_label = element_ref();
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Switches (Default & Sm)"</CardTitle>
@@ -102,6 +103,6 @@ pub fn SwitchPage() -> MountResult<MountPlan> {
                     </view>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

@@ -13,6 +13,8 @@
 
 mod app;
 mod pages;
+#[cfg(test)]
+mod tests;
 
 use zenui_render::{IconRegistry, IconShape, ImageAlphaMode, ImageAsset, ImageInfo, ImageRegistry};
 

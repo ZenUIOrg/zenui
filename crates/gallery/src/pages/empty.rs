@@ -1,5 +1,6 @@
 //! `Empty` 交互工作台：`EmptyMediaVariant`（Default / Icon）、边框切换与操作区布局。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
@@ -32,7 +33,7 @@ pub fn EmptyPage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Empty State Playground"</CardTitle>
@@ -105,13 +106,13 @@ pub fn EmptyPage() -> MountResult<MountPlan> {
                                 </Button>
                                 <Button variant={ButtonVariant::Outline}>"Import Project"</Button>
                             </view>
-                            <text role="link" tab-index={0} class="text-xs text-muted-foreground hover:text-primary underline underline-offset-4">
+                            <text role="link" tab-index={0} class="cursor-pointer text-xs text-muted-foreground hover:text-primary underline underline-offset-4">
                                 "Learn More"
                             </text>
                         </EmptyContent>
                     </Empty>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

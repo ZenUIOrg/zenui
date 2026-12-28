@@ -1,5 +1,6 @@
 //! `Marker` 交互工作台：Default / Separator / Border 变体、`MarkerIcon` 与 `MarkerContent`。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
@@ -17,7 +18,7 @@ pub fn MarkerPage() -> MountResult<MountPlan> {
     let badge_text = memo(move || format!("variant={}", variant.get().as_str()));
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Marker Playground"</CardTitle>
@@ -102,13 +103,13 @@ pub fn MarkerPage() -> MountResult<MountPlan> {
                     </Marker>
                     <Marker variant={MarkerVariant::Border}>
                         <MarkerIcon><icon name="file-text" /></MarkerIcon>
-                        <MarkerContent>
-                            "Bordered section heading with "
-                            <text role="link" tab-index={0}>"linked reference"</text>
+                        <MarkerContent class="flex flex-row flex-wrap items-baseline gap-x-1">
+                            <text>"Bordered section heading with"</text>
+                            <text role="link" tab-index={0} class="cursor-pointer">"linked reference"</text>
                         </MarkerContent>
                     </Marker>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

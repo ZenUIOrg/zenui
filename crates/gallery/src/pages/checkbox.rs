@@ -1,5 +1,6 @@
 //! `Checkbox` 交互工作台：三态（未选 / 已选 / 部分选中）、受控全选组、禁用/只读/错误态与 `Label` 联动。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
@@ -46,7 +47,7 @@ pub fn CheckboxPage() -> MountResult<MountPlan> {
     let readonly_label = element_ref();
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Tri-State Parent & Child Checkboxes"</CardTitle>
@@ -72,7 +73,7 @@ pub fn CheckboxPage() -> MountResult<MountPlan> {
                         <Label ref={all_label}>"All notifications"</Label>
                     </view>
 
-                    <view class="ps-6 flex flex-col gap-3 border-s border-border bg-transparent">
+                    <view class="ms-2 ps-6 flex flex-col gap-3 border-s border-border bg-transparent">
                         <view class="flex flex-row items-center gap-3 bg-transparent">
                             <Checkbox
                                 aria:label="Email alerts"
@@ -164,6 +165,6 @@ pub fn CheckboxPage() -> MountResult<MountPlan> {
                     </view>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

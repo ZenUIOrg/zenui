@@ -1,5 +1,6 @@
 //! `Slider` 交互工作台：单值、双端范围（最小间距约束）、垂直轨道与 240Hz 响应式零分配百分比布局。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle,
@@ -55,7 +56,7 @@ pub fn SliderPage(#[optional] direction: DirectionProp) -> MountResult<MountPlan
         .build();
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Single & Multi-Thumb Range Sliders"</CardTitle>
@@ -99,12 +100,14 @@ pub fn SliderPage(#[optional] direction: DirectionProp) -> MountResult<MountPlan
                     <CardTitle>"Vertical & Disabled Sliders"</CardTitle>
                     <CardDescription>"Vertical tracks grow upward; disabled sliders remain non-interactive."</CardDescription>
                 </CardHeader>
-                <CardContent class="flex flex-row items-center gap-12">
-                    <view class="flex flex-col items-center gap-2 h-44 bg-transparent">
-                        <Slider
-                            context={vertical_ctx}
-                            thumb_labels={vec![String::from("Channel Gain")]}
-                        />
+                <CardContent class="flex flex-row items-center gap-12 py-2">
+                    <view class="flex flex-col items-center gap-3 bg-transparent">
+                        <view class="h-44 flex items-center justify-center bg-transparent">
+                            <Slider
+                                context={vertical_ctx}
+                                thumb_labels={vec![String::from("Channel Gain")]}
+                            />
+                        </view>
                         <text class="text-xs text-muted-foreground tabular-nums">{move || format!("{:.0} dB", gain.get())}</text>
                     </view>
 
@@ -119,6 +122,6 @@ pub fn SliderPage(#[optional] direction: DirectionProp) -> MountResult<MountPlan
                     </view>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

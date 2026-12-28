@@ -1,5 +1,6 @@
 //! `Toggle` 交互工作台：Default/Outline 变体 × Sm/Default/Lg 尺寸、光学图标留白与软禁用态。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle,
@@ -22,7 +23,7 @@ pub fn TogglePage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Toggles"</CardTitle>
@@ -89,6 +90,6 @@ pub fn TogglePage() -> MountResult<MountPlan> {
                     </Toggle>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

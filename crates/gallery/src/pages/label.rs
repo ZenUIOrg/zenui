@@ -1,5 +1,6 @@
-//! `Label` 交互工作台：`labelled-by` 无障碍绑定、`group-data-[disabled=true]` 与 `peer-disabled` 联动态。
+//! `Label` 交互工作台：`labelled-by` 无障碍绑定、布尔 `group-data-[disabled]` 与 `peer-disabled` 联动态。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader, CardTitle,
@@ -14,12 +15,12 @@ pub fn LabelPage() -> MountResult<MountPlan> {
     let label_ref = element_ref();
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Label States & Accessibility Binding"</CardTitle>
                     <CardDescription>
-                        "Demonstrates labelled-by association, group-data-[disabled=true]:opacity-50, and peer-disabled:cursor-not-allowed."
+                        "Demonstrates labelled-by association, group data-disabled opacity-50, and peer-disabled:cursor-not-allowed."
                     </CardDescription>
                 </CardHeader>
                 <CardContent class="flex flex-col gap-5">
@@ -32,7 +33,7 @@ pub fn LabelPage() -> MountResult<MountPlan> {
                             class="aria-pressed:bg-primary aria-pressed:text-primary-foreground aria-pressed:border-primary"
                             on:click={move || group_disabled.set(!group_disabled.get())}
                         >
-                            "group data-disabled=true"
+                            "group data-disabled"
                         </Button>
                         <Button
                             aria:label="Toggle peer disabled"
@@ -58,7 +59,7 @@ pub fn LabelPage() -> MountResult<MountPlan> {
                         <text-input
                             labelled-by={label_ref}
                             disabled={group_disabled}
-                            class="h-8 w-80 rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
+                            class="h-8 w-80 max-w-full rounded-md border border-input bg-background px-2.5 text-sm text-foreground disabled:opacity-50 disabled:cursor-not-allowed"
                         />
                     </view>
 
@@ -76,6 +77,6 @@ pub fn LabelPage() -> MountResult<MountPlan> {
                     </view>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

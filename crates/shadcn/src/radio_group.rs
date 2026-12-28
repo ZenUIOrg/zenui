@@ -26,7 +26,7 @@ use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr};
 pub fn radio_group_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "grid gap-2 w-full"
+        "grid gap-2 w-full data-[orientation=horizontal]:flex data-[orientation=horizontal]:flex-row data-[orientation=horizontal]:flex-wrap data-[orientation=horizontal]:items-center data-[orientation=horizontal]:gap-4"
     )
 }
 
@@ -35,7 +35,7 @@ pub fn radio_group_recipe() -> &'static Sheet {
 pub fn radio_group_item_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/radio-group-item peer relative flex size-4 aspect-square shrink-0 items-center justify-center rounded-full border border-input bg-transparent dark:bg-input/30 outline-none after:absolute after:-inset-x-3 after:-inset-y-2 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 data-checked:bg-primary data-checked:text-primary-foreground data-checked:border-primary dark:data-checked:bg-primary aria-invalid:data-checked:border-primary disabled:cursor-not-allowed disabled:opacity-50 forced-colors:border-border forced-colors:data-checked:bg-[Highlight] forced-colors:data-checked:border-[Highlight]"
+        "group/radio-group-item peer relative flex size-4 aspect-square shrink-0 items-center justify-center rounded-full border border-input bg-transparent dark:bg-input/30 outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 data-checked:bg-primary data-checked:text-primary-foreground data-checked:border-primary dark:data-checked:bg-primary aria-invalid:data-checked:border-primary disabled:cursor-not-allowed disabled:opacity-50 forced-colors:border-border forced-colors:data-checked:bg-[Highlight] forced-colors:data-checked:border-[Highlight] forced-colors:aria-invalid:data-checked:border-[Highlight]"
     )
 }
 
@@ -44,7 +44,7 @@ pub fn radio_group_item_recipe() -> &'static Sheet {
 pub fn radio_group_indicator_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "flex size-4 items-center justify-center"
+        "flex size-full items-center justify-center"
     )
 }
 
@@ -202,6 +202,45 @@ mod tests {
         .style;
         assert_eq!(group_style.layout.display, DisplayVal::Grid);
 
+        let horiz_group = Resolve::run_with_written(ResolveInput::new(
+            group_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view")
+                    .with_attr("data-slot", "radio-group")
+                    .with_attr("data-orientation", "horizontal"),
+                radio_group_recipe(),
+            )),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("horizontal radio group")
+        .style;
+        assert_eq!(horiz_group.layout.display, DisplayVal::Flex);
+
+        let ind_set =
+            Compose::run(ComposeInput::new().with_recipe(radio_group_indicator_recipe())).unwrap();
+        let ind_style = Resolve::run_with_written(ResolveInput::new(
+            ind_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view").with_attr("data-slot", "radio-group-indicator"),
+                radio_group_indicator_recipe(),
+            )),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("radio indicator")
+        .style;
+        assert!(
+            matches!(
+                ind_style.layout.width,
+                SizeValue::Length(LengthPercentage::Percent(p))
+                    if p == zenui_style::cascade::FixedPercent::HUNDRED
+            ),
+            "RadioGroupIndicator must use size-full to fit cleanly inside the 14px inner box"
+        );
+
         let item_set =
             Compose::run(ComposeInput::new().with_recipe(radio_group_item_recipe())).unwrap();
         let checked = Resolve::run_with_written(ResolveInput::new(
@@ -248,6 +287,7 @@ mod tests {
             &Facts::standalone(attach(
                 NodeFacts::new("view")
                     .with_attr("role", "radio")
+                    .with_attr("aria-invalid", "true")
                     .with_attr("data-checked", ""),
                 radio_group_item_recipe(),
             )),
@@ -259,6 +299,10 @@ mod tests {
         .style;
         assert_eq!(
             hc_checked.paint.background_color,
+            hc_env.system_colors.highlight
+        );
+        assert_eq!(
+            hc_checked.paint.border_color.top,
             hc_env.system_colors.highlight
         );
     }

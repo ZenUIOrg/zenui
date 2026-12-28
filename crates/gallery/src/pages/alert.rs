@@ -1,5 +1,6 @@
 //! `Alert` 交互工作台：Default / Destructive 变体、图标双列网格、AlertAction 与实时区域预览。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Alert, AlertAction, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant, Button,
@@ -18,7 +19,7 @@ pub fn AlertPage() -> MountResult<MountPlan> {
     let retry_badge = memo(move || format!("Action clicks: {}", retries.get()));
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Alert Playground"</CardTitle>
@@ -119,7 +120,7 @@ pub fn AlertPage() -> MountResult<MountPlan> {
                     </AlertDescription>
                 </Alert>
             </view>
-        </view>
+        </GalleryPageScroll>
     }
 }
 

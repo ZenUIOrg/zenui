@@ -1,6 +1,7 @@
 //! `Button` 交互式工作台页：实时 Playground + Rust 代码检查器、6 变体 × 状态矩阵、
 //! 8 尺寸与按钮组圆角、图标光学留白与 RTL 镜像、原生 `<form>` 提交/重置与多态 `render`。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{Button, ButtonSize, ButtonVariant, Separator, button_variants_part};
 use zenui::ui::ButtonType;
@@ -162,9 +163,8 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto pe-2 bg-transparent">
-            <view class="flex flex-col gap-6 pb-8 bg-transparent">
-                // 1. Interactive Playground + Live Code Inspector
+        <GalleryPageScroll>
+            // 1. Interactive Playground + Live Code Inspector
                 <view class="flex flex-col gap-4 p-5 rounded-xl border border-border bg-card text-card-foreground">
                     <view class="flex flex-row items-center justify-between gap-3 bg-transparent">
                         <view class="flex flex-col gap-0.5 bg-transparent">
@@ -202,9 +202,11 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
                             </text>
                         </view>
 
-                        <view class="w-[340px] shrink-0 flex flex-col gap-2 p-3.5 rounded-lg border border-border bg-muted/40">
+                        <view class="w-[340px] max-w-full shrink-0 flex flex-col gap-2 p-3.5 rounded-lg border border-border bg-muted/40">
                             <text class="text-xs font-semibold text-muted-foreground">"Generated view! Snippet"</text>
-                            <text class="text-xs font-mono text-foreground break-all">{snippet}</text>
+                            <view dir="ltr" class="bg-transparent">
+                                <text class="text-xs font-mono text-foreground wrap-break-word">{snippet}</text>
+                            </view>
                         </view>
                     </view>
 
@@ -402,8 +404,7 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
                         <text class="text-xs font-mono text-muted-foreground">{poly_status}</text>
                     </view>
                 </view>
-            </view>
-        </view>
+        </GalleryPageScroll>
     }
 }
 
@@ -603,7 +604,7 @@ fn VariantMatrixRows() -> MountResult<MountPlan> {
         let name = variant_label(v);
         rows.push(zenui::view::component("VariantRow", move || {
             view! {
-                <view class="flex flex-row flex-wrap items-center gap-3 py-2 border-b border-border/60 bg-transparent">
+                <view class="flex flex-row flex-wrap items-center gap-3 py-2 border-b border-border/60 last:border-b-0 bg-transparent">
                     <text class="w-24 text-xs font-medium text-muted-foreground">{name}</text>
                     <Button variant={v}>{name}</Button>
                     <Button variant={v} aria:invalid={true}>"Invalid"</Button>

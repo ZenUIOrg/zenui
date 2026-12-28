@@ -1,5 +1,6 @@
 //! `Kbd` 交互工作台：单键、组合键 `KbdGroup`、按钮内嵌快捷键与 Tooltip 浮层反色自适应。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader, CardTitle,
@@ -12,7 +13,7 @@ pub fn KbdPage() -> MountResult<MountPlan> {
     let tooltip_preview = signal(true);
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Keycaps & Shortcut Groups"</CardTitle>
@@ -85,6 +86,6 @@ pub fn KbdPage() -> MountResult<MountPlan> {
                     </Show>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

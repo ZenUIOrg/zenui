@@ -191,7 +191,7 @@ pub fn GalleryApp(
 
             <view
                 aria:label="Gallery navigation"
-                class="w-[232px] shrink-0 h-full flex flex-col gap-5 p-4 border-e border-sidebar-border bg-sidebar text-sidebar-foreground"
+                class="w-60 shrink-0 h-full flex flex-col gap-5 p-4 border-e border-sidebar-border bg-sidebar text-sidebar-foreground"
             >
                 <view class="flex flex-row items-center gap-2.5 px-1 bg-transparent">
                     <view class="size-7 rounded-md bg-sidebar-primary text-sidebar-primary-foreground flex items-center justify-center shrink-0">
@@ -205,40 +205,42 @@ pub fn GalleryApp(
 
                 <Separator />
 
-                <view class="flex-1 min-h-0 overflow-y-auto flex flex-col gap-5 bg-transparent">
-                    <view class="flex flex-col gap-1 bg-transparent">
-                        <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
-                            {PageSection::Foundations.title()}
-                        </text>
-                        <SidebarNavItem page={Page::Icons} active_page={page} />
-                    </view>
+                <view class="flex-1 min-h-0 overflow-y-auto bg-transparent">
+                    <view class="flex flex-col gap-5 p-1 pe-4 pb-4 bg-transparent">
+                        <view class="flex flex-col gap-1 bg-transparent">
+                            <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+                                {PageSection::Foundations.title()}
+                            </text>
+                            <SidebarNavItem page={Page::Icons} active_page={page} />
+                        </view>
 
-                    <view class="flex flex-col gap-1 bg-transparent">
-                        <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
-                            {PageSection::Components.title()}
-                        </text>
-                        <SidebarNavItem page={Page::Alert} active_page={page} />
-                        <SidebarNavItem page={Page::AspectRatio} active_page={page} />
-                        <SidebarNavItem page={Page::Avatar} active_page={page} />
-                        <SidebarNavItem page={Page::Badge} active_page={page} />
-                        <SidebarNavItem page={Page::Button} active_page={page} />
-                        <SidebarNavItem page={Page::ButtonGroup} active_page={page} />
-                        <SidebarNavItem page={Page::Card} active_page={page} />
-                        <SidebarNavItem page={Page::Checkbox} active_page={page} />
-                        <SidebarNavItem page={Page::Empty} active_page={page} />
-                        <SidebarNavItem page={Page::Item} active_page={page} />
-                        <SidebarNavItem page={Page::Kbd} active_page={page} />
-                        <SidebarNavItem page={Page::Label} active_page={page} />
-                        <SidebarNavItem page={Page::Marker} active_page={page} />
-                        <SidebarNavItem page={Page::Progress} active_page={page} />
-                        <SidebarNavItem page={Page::RadioGroup} active_page={page} />
-                        <SidebarNavItem page={Page::Separator} active_page={page} />
-                        <SidebarNavItem page={Page::Skeleton} active_page={page} />
-                        <SidebarNavItem page={Page::Slider} active_page={page} />
-                        <SidebarNavItem page={Page::Spinner} active_page={page} />
-                        <SidebarNavItem page={Page::Switch} active_page={page} />
-                        <SidebarNavItem page={Page::Toggle} active_page={page} />
-                        <SidebarNavItem page={Page::ToggleGroup} active_page={page} />
+                        <view class="flex flex-col gap-1 bg-transparent">
+                            <text class="px-2 py-1 text-[11px] font-semibold text-muted-foreground">
+                                {PageSection::Components.title()}
+                            </text>
+                            <SidebarNavItem page={Page::Alert} active_page={page} />
+                            <SidebarNavItem page={Page::AspectRatio} active_page={page} />
+                            <SidebarNavItem page={Page::Avatar} active_page={page} />
+                            <SidebarNavItem page={Page::Badge} active_page={page} />
+                            <SidebarNavItem page={Page::Button} active_page={page} />
+                            <SidebarNavItem page={Page::ButtonGroup} active_page={page} />
+                            <SidebarNavItem page={Page::Card} active_page={page} />
+                            <SidebarNavItem page={Page::Checkbox} active_page={page} />
+                            <SidebarNavItem page={Page::Empty} active_page={page} />
+                            <SidebarNavItem page={Page::Item} active_page={page} />
+                            <SidebarNavItem page={Page::Kbd} active_page={page} />
+                            <SidebarNavItem page={Page::Label} active_page={page} />
+                            <SidebarNavItem page={Page::Marker} active_page={page} />
+                            <SidebarNavItem page={Page::Progress} active_page={page} />
+                            <SidebarNavItem page={Page::RadioGroup} active_page={page} />
+                            <SidebarNavItem page={Page::Separator} active_page={page} />
+                            <SidebarNavItem page={Page::Skeleton} active_page={page} />
+                            <SidebarNavItem page={Page::Slider} active_page={page} />
+                            <SidebarNavItem page={Page::Spinner} active_page={page} />
+                            <SidebarNavItem page={Page::Switch} active_page={page} />
+                            <SidebarNavItem page={Page::Toggle} active_page={page} />
+                            <SidebarNavItem page={Page::ToggleGroup} active_page={page} />
+                        </view>
                     </view>
                 </view>
             </view>
@@ -264,6 +266,7 @@ pub fn GalleryApp(
                             aria:label="Toggle direction"
                             variant={ButtonVariant::Outline}
                             size={ButtonSize::Sm}
+                            class="aria-pressed:bg-accent aria-pressed:text-accent-foreground"
                             aria:pressed={rtl}
                             on:click={move || rtl.set(!rtl.get())}
                         >
@@ -370,6 +373,14 @@ pub fn GalleryApp(
 fn SidebarNavItem(page: Page, active_page: Signal<Page>) -> MountResult<MountPlan> {
     let selected = memo(move || active_page.get() == page);
     let label = format!("{} page", page.title());
+    let icon_class = if zenui_render::BuiltinIcon::ALL
+        .iter()
+        .any(|icon| icon.name() == page.icon() && icon.is_directional())
+    {
+        SheetRef::new(recipe!("rtl:-scale-x-100"))
+    } else {
+        SheetRef::EMPTY
+    };
     view! {
         <Button
             aria:label={once(label)}
@@ -379,7 +390,7 @@ fn SidebarNavItem(page: Page, active_page: Signal<Page>) -> MountResult<MountPla
             aria:pressed={selected}
             on:click={move || active_page.set(page)}
         >
-            <icon name={page.icon()} data:icon="inline-start" />
+            <icon name={page.icon()} data:icon="inline-start" class={icon_class} />
             <text>{page.title()}</text>
         </Button>
     }

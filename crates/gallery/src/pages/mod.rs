@@ -50,6 +50,22 @@ pub(crate) use switch::SwitchPage;
 pub(crate) use toggle::TogglePage;
 pub(crate) use toggle_group::ToggleGroupPage;
 
+/// 统一组件工作台滚动壳层：外层独立承担 `overflow-y-auto`（避免定高 `flex-col`
+/// 压扁内部 `overflow-hidden` 卡片），内层提供四周安全留白（`p-1` 保护 `focus-visible:ring-3`
+/// 等外描边、`pe-4` 留足 16px 避开 12px 覆盖式滚动条并在 RTL 自动镜像、`pb-8` 留出底部呼吸空间）。
+#[zenui::prelude::component]
+pub(crate) fn GalleryPageScroll(
+    children: zenui::prelude::Children,
+) -> zenui::prelude::MountResult<zenui::prelude::MountPlan> {
+    zenui::prelude::view! {
+        <view class="w-full h-full overflow-y-auto bg-transparent">
+            <view class="flex flex-col gap-6 p-1 pe-4 pb-8 bg-transparent">
+                {children}
+            </view>
+        </view>
+    }
+}
+
 /// 侧栏导航分组。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PageSection {
@@ -97,7 +113,7 @@ pub enum Page {
     Item,
     /// `zenui::shadcn::Kbd` / `KbdGroup`（按键帽、组合与 tooltip 浮层反色）。
     Kbd,
-    /// `zenui::shadcn::Label`（无障碍 `labelled-by`、`group-data-[disabled=true]` 与 `peer-disabled`）。
+    /// `zenui::shadcn::Label`（无障碍 `labelled-by`、布尔 `group-data-[disabled]` 与 `peer-disabled`）。
     Label,
     /// `zenui::shadcn::Marker`（Default / Separator 伪元素分割线 / Border 章节标题）。
     Marker,
@@ -275,7 +291,7 @@ impl Page {
             Self::AspectRatio => "image",
             Self::Avatar => "user",
             Self::Badge => "shield",
-            Self::Button => "sliders-horizontal",
+            Self::Button => "zap",
             Self::ButtonGroup => "container",
             Self::Card => "credit-card",
             Self::Checkbox => "check",
@@ -334,7 +350,7 @@ impl Page {
                 "Keycaps & KbdGroup with role=\"kbd\" and tooltip-content adaptive surface"
             }
             Self::Label => {
-                "Accessible field labels with group-data-[disabled=true] & peer-disabled states"
+                "Accessible field labels with group-data-[disabled] & peer-disabled states"
             }
             Self::Marker => {
                 "Default, ::before/::after Separator & Border section markers with MarkerIcon and MarkerContent"

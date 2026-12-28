@@ -4,8 +4,8 @@
 //! - **三张有序编译期配方表（`Origin::Components`）**：`[base, variant, size]` 依次叠加，
 //!   保证 `size-*` 图标按钮正方形尺寸稳定覆写基础 `w-fit`，且任意调用方 `class`
 //!   （`Origin::Utilities`）天然覆写三张配方表而无需手写 `!important`。
-//! - **原生逻辑光学留白**：使用 `has-data-[icon=inline-start]:ps-*` 与
-//!   `has-data-[icon=inline-end]:pe-*`，在 LTR 下与 nova `pl-*`/`pr-*` 像素一致，
+//! - **原生逻辑光学留白**：使用直接子代 `has-[>[data-icon=inline-start]]:ps-*` 与
+//!   `has-[>[data-icon=inline-end]]:pe-*`，在 LTR 下与 nova `pl-*`/`pr-*` 像素一致，
 //!   在 RTL 下自动镜像。
 //! - **软禁用视觉语义**：叠加 `aria-disabled:opacity-50`（不附带 `pointer-events-none`），
 //!   让 `focusable_when_disabled` 与 `pending` 按钮保持可聚焦、可悬停显示 tooltip 并维持
@@ -155,19 +155,19 @@ fn button_size_sheet(size: ButtonSize) -> &'static Sheet {
     match size {
         ButtonSize::Default => recipe!(
             root = ::zenui_runtime;
-            "h-8 gap-1.5 px-2.5 has-data-[icon=inline-end]:pe-2 has-data-[icon=inline-start]:ps-2"
+            "h-8 gap-1.5 px-2.5 has-[>[data-icon=inline-end]]:pe-2 has-[>[data-icon=inline-start]]:ps-2"
         ),
         ButtonSize::Xs => recipe!(
             root = ::zenui_runtime;
-            "h-6 gap-1 rounded-[min(var(--radius-md),10px)] px-2 text-xs in-data-[slot=button-group]:rounded-lg has-data-[icon=inline-end]:pe-1.5 has-data-[icon=inline-start]:ps-1.5 [&_icon:not([class*='size-'])]:size-3"
+            "h-6 gap-1 rounded-[min(var(--radius-md),10px)] px-2 text-xs in-data-[slot=button-group]:rounded-lg has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 [&_icon:not([class*='size-'])]:size-3"
         ),
         ButtonSize::Sm => recipe!(
             root = ::zenui_runtime;
-            "h-7 gap-1 rounded-[min(var(--radius-md),12px)] px-2.5 text-[0.8rem] in-data-[slot=button-group]:rounded-lg has-data-[icon=inline-end]:pe-1.5 has-data-[icon=inline-start]:ps-1.5 [&_icon:not([class*='size-'])]:size-3.5"
+            "h-7 gap-1 rounded-[min(var(--radius-md),12px)] px-2.5 text-[0.8rem] in-data-[slot=button-group]:rounded-lg has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 [&_icon:not([class*='size-'])]:size-3.5"
         ),
         ButtonSize::Lg => recipe!(
             root = ::zenui_runtime;
-            "h-9 gap-1.5 px-2.5 has-data-[icon=inline-end]:pe-2 has-data-[icon=inline-start]:ps-2"
+            "h-9 gap-1.5 px-2.5 has-[>[data-icon=inline-end]]:pe-2 has-[>[data-icon=inline-start]]:ps-2"
         ),
         ButtonSize::Icon => recipe!(
             root = ::zenui_runtime;

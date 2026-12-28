@@ -5,10 +5,12 @@
 //!   `ItemMedia`（3 变体）、`ItemContent`、`ItemTitle`、`ItemDescription`、`ItemActions`、
 //!   `ItemHeader`、`ItemFooter`；
 //! - 导出配方函数：`item_variants`、`item_variants_part`、`item_media_variants` 及各子部件配方；
-//! - `ItemGroup` 通过 `has-data-[size=sm]:gap-2.5` 与 `has-data-[size=xs]:gap-2` 自动收紧子项间距；
+//! - `ItemGroup` 通过直接子代 `has-[>[data-slot=item][data-size=sm]]:gap-2.5` 与
+//!   `has-[>[data-slot=item][data-size=xs]]:gap-2` 自动收紧子项间距（不被内部小号按钮串扰）；
 //! - `ItemMedia` 借助 `group-has-data-[slot=item-description]/item:self-start` 在存在描述时自动顶对齐，
 //!   并在 `ItemMediaVariant::Image` 下随 `ItemSize` 缩放为 40px / 32px / 24px；
-//! - `ItemDescription` 使用逻辑 `text-start` 与 `line-clamp-2`，在 LTR 与 RTL 下自动镜像。
+//! - `ItemContent` 声明 `min-w-0` 允许窄容器内文本收缩，`ItemTitle` / `ItemDescription` 搭配
+//!   `line-clamp-*` + `text-ellipsis` 输出省略号，并在 LTR 与 RTL 下自动镜像。
 
 use zenui_macro::{component, recipe, view};
 #[allow(
@@ -180,7 +182,7 @@ fn item_media_variant_sheet(variant: ItemMediaVariant) -> &'static Sheet {
         ),
         ItemMediaVariant::Image => recipe!(
             root = ::zenui_runtime;
-            "size-10 overflow-hidden rounded-sm group-data-[size=sm]/item:size-8 group-data-[size=xs]/item:size-6 [&_image]:size-full [&_image]:object-cover"
+            "size-10 overflow-hidden rounded-sm group-data-[size=sm]/item:size-8 group-data-[size=xs]/item:size-6 [&_image]:size-full [&_image]:rounded-sm [&_image]:object-cover"
         ),
     }
 }
@@ -196,7 +198,7 @@ pub fn item_media_variants(variant: ItemMediaVariant) -> [&'static Sheet; 2] {
 pub fn item_group_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/item-group flex w-full flex-col gap-4 has-data-[size=sm]:gap-2.5 has-data-[size=xs]:gap-2"
+        "group/item-group flex w-full flex-col gap-4 has-[>[data-slot=item][data-size=sm]]:gap-2.5 has-[>[data-slot=item][data-size=xs]]:gap-2"
     )
 }
 
@@ -214,7 +216,7 @@ pub fn item_separator_recipe() -> &'static Sheet {
 pub fn item_content_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "flex flex-1 flex-col gap-1 group-data-[size=xs]/item:gap-0 [&+[data-slot=item-content]]:flex-none"
+        "flex min-w-0 flex-1 flex-col gap-1 group-data-[size=xs]/item:gap-0 [&+[data-slot=item-content]]:flex-none"
     )
 }
 
@@ -223,7 +225,7 @@ pub fn item_content_recipe() -> &'static Sheet {
 pub fn item_title_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "line-clamp-1 flex w-fit items-center gap-2 text-sm leading-snug font-medium underline-offset-4"
+        "line-clamp-1 text-ellipsis flex w-fit items-center gap-2 text-sm leading-snug font-medium underline-offset-4"
     )
 }
 
@@ -232,7 +234,7 @@ pub fn item_title_recipe() -> &'static Sheet {
 pub fn item_description_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "text-muted-foreground line-clamp-2 text-start text-sm leading-normal font-normal group-data-[size=xs]/item:text-xs [&>[role=link]]:underline [&>[role=link]]:underline-offset-4 [&>[role=link]]:hover:text-primary"
+        "text-muted-foreground line-clamp-2 text-ellipsis text-start text-sm leading-normal font-normal group-data-[size=xs]/item:text-xs [&>[role=link]]:underline [&>[role=link]]:underline-offset-4 [&>[role=link]]:hover:text-primary"
     )
 }
 
@@ -758,5 +760,93 @@ mod tests {
         .style;
         assert_eq!(c2_out.layout.flex_grow.to_f32(), 0.0);
         assert_eq!(c2_out.layout.flex_shrink.to_f32(), 0.0);
+        assert!(
+            (size_px(c2_out.layout.min_width)).abs() < 0.05,
+            "ItemContent must resolve min-w-0 so long text shrinks inside flex-wrap Item"
+        );
+
+        // ItemGroup 仅响应直接子 Item 的 data-size：默认 Item 内部的小按钮 data-size="sm" 不得劫持组间距。
+        let mut ntree = ElementTree::new();
+        let nroot = ntree.add_node(None, NodeFacts::new("view")).expect("root");
+        let ngroup = ntree
+            .add_node(
+                Some(nroot),
+                attach(
+                    NodeFacts::new("view").with_attr("data-slot", "item-group"),
+                    item_group_recipe(),
+                ),
+            )
+            .expect("group");
+        let nitem = ntree
+            .add_node(
+                Some(ngroup),
+                NodeFacts::new("view")
+                    .with_attr("data-slot", "item")
+                    .with_attr("data-size", "default"),
+            )
+            .expect("default item");
+        let nactions = ntree
+            .add_node(
+                Some(nitem),
+                NodeFacts::new("view").with_attr("data-slot", "item-actions"),
+            )
+            .expect("actions");
+        let _sm_btn = ntree
+            .add_node(
+                Some(nactions),
+                NodeFacts::new("button")
+                    .with_attr("data-slot", "button")
+                    .with_attr("data-size", "sm"),
+            )
+            .expect("sm button");
+        let ntree = Arc::new(ntree);
+        let ngroup_out = Resolve::run_with_written(ResolveInput::new(
+            group_set,
+            &Facts::in_tree(Arc::clone(&ntree), ngroup),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("group with nested sm button")
+        .style;
+        assert!(
+            (lp_px(ngroup_out.layout.row_gap.to_length_percentage()) - 16.0).abs() < 0.05,
+            "nested Button[data-size=sm] inside default Item must not shrink ItemGroup gap from 16px"
+        );
+
+        // ItemTitle 与 ItemDescription 均配置 text-ellipsis，配合 line-clamp 输出省略号而非硬裁切。
+        let title_set = Compose::run(ComposeInput::new().with_recipe(item_title_recipe())).unwrap();
+        let title_out = Resolve::run_with_written(ResolveInput::new(
+            title_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view").with_attr("data-slot", "item-title"),
+                item_title_recipe(),
+            )),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("title")
+        .style;
+        assert_eq!(
+            title_out.text.text_overflow,
+            zenui_style::cascade::TextOverflowVal::Ellipsis
+        );
+        let desc_standalone = Resolve::run_with_written(ResolveInput::new(
+            desc_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view").with_attr("data-slot", "item-description"),
+                item_description_recipe(),
+            )),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("desc")
+        .style;
+        assert_eq!(
+            desc_standalone.text.text_overflow,
+            zenui_style::cascade::TextOverflowVal::Ellipsis
+        );
     }
 }

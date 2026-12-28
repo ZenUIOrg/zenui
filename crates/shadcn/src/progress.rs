@@ -38,7 +38,7 @@ pub fn progress_recipe() -> &'static Sheet {
 pub fn progress_track_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "relative flex w-full items-center overflow-x-hidden bg-muted h-1 rounded-full forced-colors:border forced-colors:border-border"
+        "relative flex w-full shrink-0 items-center overflow-hidden bg-muted h-1 rounded-full forced-colors:border forced-colors:border-border"
     )
 }
 
@@ -47,7 +47,7 @@ pub fn progress_track_recipe() -> &'static Sheet {
 pub fn progress_indicator_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "bg-primary h-full transition-all data-[indeterminate=]:animate-pulse forced-colors:bg-[Highlight]"
+        "bg-primary h-full rounded-full transition-all data-[indeterminate=]:animate-pulse forced-colors:bg-[Highlight]"
     )
 }
 
@@ -334,6 +334,16 @@ mod tests {
             track_light.layout.height,
             SizeValue::Length(LengthPercentage::Px(px)) if (px.to_f64_px() - 4.0).abs() < 0.05
         ));
+        assert_eq!(
+            track_light.layout.overflow_x,
+            zenui_style::cascade::OverflowVal::Hidden
+        );
+        assert_eq!(
+            track_light.layout.overflow_y,
+            zenui_style::cascade::OverflowVal::Hidden,
+            "ProgressTrack must clip both axes cleanly without upgrading overflow-y to auto"
+        );
+        assert_eq!(track_light.layout.flex_shrink.to_f32(), 0.0);
         assert!(track_light.layout.border_width.top.to_f64_px().abs() < 0.01);
 
         let ind_set =
