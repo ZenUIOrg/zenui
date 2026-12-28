@@ -68,7 +68,7 @@ impl ToggleSize {
 fn toggle_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/toggle flex w-fit items-center justify-center gap-1 whitespace-nowrap rounded-lg text-sm font-medium outline-none transition-all hover:bg-muted hover:text-foreground aria-pressed:bg-muted data-[state=on]:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 disabled:pointer-events-none disabled:opacity-50 aria-disabled:opacity-50 [&_icon]:pointer-events-none [&_icon]:shrink-0 [&_icon:not([class*='size-'])]:size-4 forced-colors:data-pressed:bg-[Highlight] forced-colors:data-pressed:text-[HighlightText]"
+        "group/toggle flex w-fit shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-transparent text-sm font-medium outline-none transition-all hover:bg-muted hover:text-foreground aria-pressed:bg-muted data-[state=on]:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 disabled:pointer-events-none disabled:opacity-50 aria-disabled:opacity-50 [&_icon]:pointer-events-none [&_icon]:shrink-0 [&_icon:not([class*='size-'])]:size-4 forced-colors:data-pressed:bg-[Highlight] forced-colors:data-pressed:text-[HighlightText]"
     )
 }
 
@@ -80,7 +80,7 @@ fn toggle_variant_sheet(variant: ToggleVariant) -> &'static Sheet {
         ),
         ToggleVariant::Outline => recipe!(
             root = ::zenui_runtime;
-            "border border-input bg-transparent hover:bg-muted forced-colors:border-border"
+            "border-input bg-transparent forced-colors:border-border"
         ),
     }
 }
@@ -89,15 +89,15 @@ fn toggle_size_sheet(size: ToggleSize) -> &'static Sheet {
     match size {
         ToggleSize::Default => recipe!(
             root = ::zenui_runtime;
-            "h-8 min-w-8 px-2.5 has-data-[icon=inline-end]:pe-2 has-data-[icon=inline-start]:ps-2"
+            "h-8 min-w-8 px-2.5 has-[>[data-icon=inline-end]]:pe-2 has-[>[data-icon=inline-start]]:ps-2"
         ),
         ToggleSize::Sm => recipe!(
             root = ::zenui_runtime;
-            "h-7 min-w-7 rounded-[min(var(--radius-md),12px)] px-2.5 text-[0.8rem] has-data-[icon=inline-end]:pe-1.5 has-data-[icon=inline-start]:ps-1.5 [&_icon:not([class*='size-'])]:size-3.5"
+            "h-7 min-w-7 rounded-[min(var(--radius-md),12px)] px-2.5 text-[0.8rem] has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 [&_icon:not([class*='size-'])]:size-3.5"
         ),
         ToggleSize::Lg => recipe!(
             root = ::zenui_runtime;
-            "h-9 min-w-9 px-2.5 has-data-[icon=inline-end]:pe-2 has-data-[icon=inline-start]:ps-2"
+            "h-9 min-w-9 px-2.5 has-[>[data-icon=inline-end]]:pe-2 has-[>[data-icon=inline-start]]:ps-2"
         ),
     }
 }
@@ -226,20 +226,24 @@ mod tests {
                 .expect("toggle")
                 .style;
                 assert_eq!(style.paint.background_color.0, muted);
+                assert_eq!(style.layout.flex_shrink.to_f32(), 0.0);
+                assert!(
+                    (style.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05,
+                    "{variant:?} must keep a 1px border box so focus/invalid/forced-colors borders never shift layout"
+                );
                 assert!(matches!(
                     style.layout.height,
                     SizeValue::Length(LengthPercentage::Px(px)) if (px.to_f64_px() - exp_h).abs() < 0.05
                 ));
                 if variant == ToggleVariant::Outline {
                     assert_eq!(style.paint.border_color.top.0, input_border);
-                    assert!((style.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05);
                 }
 
                 let mut hc_env = env.clone();
                 hc_env.forced_colors = ForcedColorsPref::Active;
                 let hc_style = Resolve::run_with_written(ResolveInput::new(
                     set,
-                    &Facts::standalone(facts),
+                    &Facts::standalone(facts.with_states(PseudoStateFlags::HOVER)),
                     &Inherited::root(&hc_env),
                     &hc_env,
                     ThemeGeneration::INITIAL,

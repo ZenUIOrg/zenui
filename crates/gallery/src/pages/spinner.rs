@@ -1,5 +1,6 @@
 //! `Spinner` 交互工作台：默认 `loader-2` 旋转、尺寸/色彩覆写、按钮/徽标内嵌与自定义 `render` 图标。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription,
@@ -12,7 +13,7 @@ pub fn SpinnerPage() -> MountResult<MountPlan> {
     let busy = signal(true);
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Spinner Sizes & Colors"</CardTitle>
@@ -21,7 +22,7 @@ pub fn SpinnerPage() -> MountResult<MountPlan> {
                     </CardDescription>
                 </CardHeader>
                 <CardContent class="flex flex-col gap-5">
-                    <view class="flex flex-row items-center gap-6 p-4 rounded-lg border border-border bg-card">
+                    <view class="flex flex-row flex-wrap items-center gap-6 p-4 rounded-lg border border-border bg-card">
                         <view class="flex flex-row items-center gap-2 bg-transparent">
                             <Spinner class="size-3" aria:label="Small spinner" />
                             <text class="text-xs text-muted-foreground">"size-3"</text>
@@ -72,6 +73,6 @@ pub fn SpinnerPage() -> MountResult<MountPlan> {
                     </view>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

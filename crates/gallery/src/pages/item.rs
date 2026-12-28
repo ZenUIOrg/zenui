@@ -1,5 +1,6 @@
 //! `Item` 交互工作台：3 变体 × 3 尺寸矩阵、`ItemMedia`（Default/Icon/Image）、`ItemGroup` 与多态链接项。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
@@ -34,7 +35,7 @@ pub fn ItemPage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Item Playground"</CardTitle>
@@ -160,6 +161,7 @@ pub fn ItemPage() -> MountResult<MountPlan> {
                             aria:label="Polymorphic item link"
                             variant={ItemVariant::Outline}
                             size={ItemSize::Sm}
+                            class="cursor-pointer"
                             on:click={move || link_clicks.set(link_clicks.get() + 1)}
                             render={|part| view! { <view role="link" tab-index={0} part={part} /> }}
                         >
@@ -171,13 +173,13 @@ pub fn ItemPage() -> MountResult<MountPlan> {
                                 <ItemDescription>"Click this polymorphic link item to increment the counter."</ItemDescription>
                             </ItemContent>
                             <ItemActions>
-                                <icon name="chevron-right" class="size-4 text-muted-foreground" />
+                                <icon name="chevron-right" class="size-4 text-muted-foreground rtl:-scale-x-100" />
                             </ItemActions>
                         </Item>
                     </ItemGroup>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }
 

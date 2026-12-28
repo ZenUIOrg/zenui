@@ -1,5 +1,6 @@
 //! `Skeleton` 交互工作台：脉冲占位、圆形/卡片组合骨架与调用方 `animate-none` 覆写。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Button, ButtonSize, ButtonVariant, Card, CardContent, CardDescription, CardHeader, CardTitle,
@@ -12,28 +13,56 @@ pub fn SkeletonPage() -> MountResult<MountPlan> {
     let animated = signal(true);
     let circle_class = memo(move || {
         if animated.get() {
-            SheetRef::new(recipe!("size-12 rounded-full"))
+            SheetRef::new(recipe!("size-12 shrink-0 rounded-full"))
         } else {
-            SheetRef::new(recipe!("size-12 rounded-full animate-none"))
+            SheetRef::new(recipe!("size-12 shrink-0 rounded-full animate-none"))
         }
     });
     let line_long_class = memo(move || {
         if animated.get() {
-            SheetRef::new(recipe!("h-4 w-64"))
+            SheetRef::new(recipe!("h-4 w-64 max-w-full"))
         } else {
-            SheetRef::new(recipe!("h-4 w-64 animate-none"))
+            SheetRef::new(recipe!("h-4 w-64 max-w-full animate-none"))
         }
     });
     let line_short_class = memo(move || {
         if animated.get() {
-            SheetRef::new(recipe!("h-4 w-48"))
+            SheetRef::new(recipe!("h-4 w-48 max-w-full"))
         } else {
-            SheetRef::new(recipe!("h-4 w-48 animate-none"))
+            SheetRef::new(recipe!("h-4 w-48 max-w-full animate-none"))
+        }
+    });
+    let card_title_class = memo(move || {
+        if animated.get() {
+            SheetRef::new(recipe!("h-4 w-32"))
+        } else {
+            SheetRef::new(recipe!("h-4 w-32 animate-none"))
+        }
+    });
+    let card_desc_class = memo(move || {
+        if animated.get() {
+            SheetRef::new(recipe!("h-3 w-48 max-w-full"))
+        } else {
+            SheetRef::new(recipe!("h-3 w-48 max-w-full animate-none"))
+        }
+    });
+    let card_media_class = memo(move || {
+        if animated.get() {
+            SheetRef::new(recipe!("h-24 w-full rounded-lg"))
+        } else {
+            SheetRef::new(recipe!("h-24 w-full rounded-lg animate-none"))
+        }
+    });
+    let card_foot_class = memo(move || {
+        if animated.get() {
+            SheetRef::new(recipe!("h-3 w-40"))
+        } else {
+            SheetRef::new(recipe!("h-3 w-40 animate-none"))
         }
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Skeleton Loading Placeholders"</CardTitle>
@@ -66,12 +95,12 @@ pub fn SkeletonPage() -> MountResult<MountPlan> {
                     <view class="grid grid-cols-2 gap-4 bg-transparent">
                         <Card>
                             <CardHeader>
-                                <Skeleton class="h-4 w-32" />
-                                <Skeleton class="h-3 w-48" />
+                                <Skeleton class={card_title_class} />
+                                <Skeleton class={card_desc_class} />
                             </CardHeader>
                             <CardContent class="flex flex-col gap-2">
-                                <Skeleton class="h-24 w-full rounded-lg" />
-                                <Skeleton class="h-3 w-40" />
+                                <Skeleton class={card_media_class} />
+                                <Skeleton class={card_foot_class} />
                             </CardContent>
                         </Card>
 
@@ -89,6 +118,6 @@ pub fn SkeletonPage() -> MountResult<MountPlan> {
                     </view>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

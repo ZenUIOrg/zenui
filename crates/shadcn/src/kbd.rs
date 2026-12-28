@@ -21,7 +21,7 @@ use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr, semantic
 pub fn kbd_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "pointer-events-none flex w-fit items-center justify-center select-none bg-muted text-muted-foreground in-data-[slot=tooltip-content]:bg-background/20 in-data-[slot=tooltip-content]:text-background dark:in-data-[slot=tooltip-content]:bg-background/10 h-5 min-w-5 gap-1 rounded-sm px-1 text-xs font-medium forced-colors:border forced-colors:border-border [&_icon:not([class*='size-'])]:size-3"
+        "pointer-events-none flex w-fit shrink-0 items-center justify-center select-none bg-muted text-muted-foreground in-data-[slot=tooltip-content]:bg-background/20 in-data-[slot=tooltip-content]:text-background dark:in-data-[slot=tooltip-content]:bg-background/10 h-5 min-w-5 gap-1 rounded-sm px-1 text-xs font-medium forced-colors:border forced-colors:border-border [&_icon:not([class*='size-'])]:size-3"
     )
 }
 

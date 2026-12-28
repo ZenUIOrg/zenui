@@ -18,11 +18,15 @@ use zenui_style::vocabulary::Role;
 use zenui_view::{ClassInput, PartContext, PartRenderer, attr, semantic_label, semantic_role};
 
 /// `Spinner` 的编译期 nova 配方表（`Origin::Components`）。
+///
+/// 使用 `w-4 h-4` 而非 `size-4` 以保持默认 16×16 尺寸，同时允许父级按钮的
+/// `[&_icon:not([class*='size-'])]:size-*` 在 `ButtonSize::Xs`/`Sm` 下自动缩小，
+/// 且调用方显式传 `class="size-6"` 时仍按 `Origin::Utilities` 与 `size-` 豁免胜出。
 #[must_use]
 pub fn spinner_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "size-4 animate-spin"
+        "w-4 h-4 animate-spin"
     )
 }
 
@@ -102,7 +106,7 @@ mod tests {
         .unwrap();
         let overridden = Resolve::run_with_written(ResolveInput::new(
             override_set,
-            &Facts::standalone(facts.with_class("size-6")),
+            &Facts::standalone(facts.clone().with_class("size-6")),
             &Inherited::root(&env),
             &env,
             ThemeGeneration::INITIAL,
@@ -111,5 +115,43 @@ mod tests {
         .style;
         assert!((size_px(overridden.layout.width) - 24.0).abs() < 0.05);
         assert!((size_px(overridden.layout.height) - 24.0).abs() < 0.05);
+
+        // 嵌入 ButtonSize::Xs 时应随父级 [&_icon:not([class*='size-'])]:size-3 自动缩为 12×12。
+        let [btn_base, btn_var, btn_xs] =
+            crate::button::button_variants(crate::ButtonVariant::Default, crate::ButtonSize::Xs);
+        let btn_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(btn_base)
+                .with_recipe(btn_var)
+                .with_recipe(btn_xs),
+        )
+        .unwrap();
+        let btn_desc = btn_set.descendant_component_sheets();
+        let mut tree = zenui_style::cascade::ElementTree::new();
+        let mut btn_facts = NodeFacts::new("button");
+        for sheet in [btn_base, btn_var, btn_xs] {
+            for &tok in sheet.tokens().unwrap_or(&[]) {
+                btn_facts = btn_facts.with_class(tok);
+            }
+        }
+        let btn_id = tree.add_node(None, btn_facts).unwrap();
+        let spin_id = tree.add_node(Some(btn_id), facts).unwrap();
+        let tree = Arc::new(tree);
+        let inside_xs = Resolve::run_with_written(
+            ResolveInput::new(
+                set,
+                &Facts::in_tree(tree, spin_id),
+                &Inherited::root(&env),
+                &env,
+                ThemeGeneration::INITIAL,
+            )
+            .with_ancestor_components(&btn_desc),
+        )
+        .expect("spinner inside ButtonSize::Xs")
+        .style;
+        assert!(
+            (size_px(inside_xs.layout.width) - 12.0).abs() < 0.05,
+            "Spinner inside ButtonSize::Xs must scale down to 12px via parent [&_icon:not([class*='size-'])]:size-3"
+        );
     }
 }

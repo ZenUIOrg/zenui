@@ -60,7 +60,7 @@ fn button_group_orientation_sheet(orientation: ButtonGroupOrientation) -> &'stat
         ),
         ButtonGroupOrientation::Vertical => recipe!(
             root = ::zenui_runtime;
-            "flex-col [&>[data-slot]:not([popover]):has(+[data-slot]:not([popover]))]:rounded-b-none [&>[data-slot]:not([popover])~[data-slot]:not([popover])]:rounded-t-none [&>[data-slot]:not([popover])~[data-slot]:not([popover])]:border-t-0"
+            "flex-col [&>[data-slot=button]:not([data-size^=icon])]:w-auto [&>[data-slot]:not([popover]):has(+[data-slot]:not([popover]))]:rounded-b-none [&>[data-slot]:not([popover])~[data-slot]:not([popover])]:rounded-t-none [&>[data-slot]:not([popover])~[data-slot]:not([popover])]:border-t-0"
         ),
     }
 }
@@ -91,7 +91,7 @@ pub fn button_group_variants_part(orientation: ButtonGroupOrientation) -> PartCo
 pub fn button_group_text_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "flex items-center bg-muted gap-2 rounded-lg border border-border px-2.5 text-sm font-medium [&_icon]:pointer-events-none [&_icon:not([class*='size-'])]:size-4"
+        "flex shrink-0 items-center bg-muted gap-2 rounded-lg border border-border px-2.5 text-sm font-medium [&_icon]:pointer-events-none [&_icon:not([class*='size-'])]:size-4"
     )
 }
 
@@ -340,7 +340,9 @@ mod tests {
             attach(
                 attach(
                     attach(
-                        NodeFacts::new("button").with_attr("data-slot", "button"),
+                        NodeFacts::new("button")
+                            .with_attr("data-slot", "button")
+                            .with_attr("data-size", "default"),
                         b_base,
                     ),
                     b_var,
@@ -388,6 +390,11 @@ mod tests {
         assert!(
             lp_px(vl.paint.border_radius.bottom_left) > 4.0,
             "trailing [popover] sibling must not flatten the last real button's bottom radius"
+        );
+        assert_eq!(
+            vf.layout.width,
+            zenui_style::cascade::SizeValue::Auto,
+            "vertical ButtonGroup text buttons must resolve w-auto so items-stretch equalizes widths"
         );
 
         // 单子项 ButtonGroup 保留四角圆角与全部边框；嵌套 ButtonGroup 自动获得 gap-2 (8px)。

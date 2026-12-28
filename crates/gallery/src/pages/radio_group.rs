@@ -1,5 +1,6 @@
 //! `RadioGroup` 交互工作台：字符串键单选、方向键自动激活、禁用项跳过与只读模式。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle,
@@ -33,7 +34,7 @@ pub fn RadioGroupPage(#[optional] direction: DirectionProp) -> MountResult<Mount
     let l_pro = element_ref();
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive RadioGroup"</CardTitle>
@@ -121,6 +122,6 @@ pub fn RadioGroupPage(#[optional] direction: DirectionProp) -> MountResult<Mount
                     </RadioGroup>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

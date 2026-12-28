@@ -1,5 +1,6 @@
 //! `Card` 交互工作台：尺寸切换（Default / Sm）、页眉动作区、页脚与分割线实时预览。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
@@ -26,7 +27,7 @@ pub fn CardPage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Card Playground"</CardTitle>
@@ -156,7 +157,7 @@ pub fn CardPage() -> MountResult<MountPlan> {
                     </CardFooter>
                 </Card>
             </view>
-        </view>
+        </GalleryPageScroll>
     }
 }
 
@@ -176,7 +177,7 @@ fn LiveCardSample(
         }
     });
     view! {
-        <Card aria:label="Playground card" size={size} class="w-[420px]">
+        <Card aria:label="Playground card" size={size} class="w-[420px] max-w-full">
             <CardHeader class={header_class}>
                 <CardTitle>"Team Workspace"</CardTitle>
                 <CardDescription>"Manage DX12 render budgets and release channels."</CardDescription>
@@ -200,7 +201,12 @@ fn LiveCardSample(
             <Show when={show_footer}>
                 <CardFooter class="justify-between">
                     <text class="text-xs text-muted-foreground">"2 members online"</text>
-                    <Button variant={ButtonVariant::Default} size={ButtonSize::Sm}>"Save"</Button>
+                    <Button
+                        aria:label="Card footer save"
+                        variant={ButtonVariant::Default}
+                        size={ButtonSize::Sm}
+                        on:click={move || action_clicks.set(action_clicks.get() + 1)}
+                    >"Save"</Button>
                 </CardFooter>
             </Show>
         </Card>

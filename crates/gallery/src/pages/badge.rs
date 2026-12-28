@@ -1,5 +1,6 @@
 //! `Badge` 交互工作台：6 变体、逻辑光学图标留白、aria-invalid 环与多态 `role="link"` 渲染。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
@@ -28,7 +29,7 @@ pub fn BadgePage() -> MountResult<MountPlan> {
     let clicks_label = memo(move || format!("Link clicks: {}", link_clicks.get()));
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Badge Variants & States"</CardTitle>
@@ -94,6 +95,7 @@ pub fn BadgePage() -> MountResult<MountPlan> {
                         aria:label="Direct part badge link"
                         role="link"
                         tab-index={0}
+                        class="cursor-pointer"
                         part={badge_variants_part(BadgeVariant::Secondary)}
                         on:click={move || link_clicks.set(link_clicks.get() + 1)}
                     >
@@ -104,7 +106,7 @@ pub fn BadgePage() -> MountResult<MountPlan> {
                     </Badge>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }
 
@@ -171,7 +173,7 @@ fn BadgeMatrixRows(link_clicks: Signal<u32>) -> MountResult<MountPlan> {
         let link_aria = format!("Polymorphic {} badge link", candidate.as_str());
         rows.push(zenui::view::component("BadgeMatrixRow", move || {
             view! {
-                <view class="flex flex-row flex-wrap items-center gap-3 py-1.5 border-b border-border/60 bg-transparent">
+                <view class="flex flex-row flex-wrap items-center gap-3 py-1.5 border-b border-border/60 last:border-b-0 bg-transparent">
                     <text class="w-24 text-xs font-medium text-muted-foreground">{name}</text>
                     <Badge variant={candidate}>{name}</Badge>
                     <Badge variant={candidate}>
@@ -180,11 +182,12 @@ fn BadgeMatrixRows(link_clicks: Signal<u32>) -> MountResult<MountPlan> {
                     </Badge>
                     <Badge variant={candidate}>
                         "Docs"
-                        <icon name="arrow-up-right" data:icon="inline-end" />
+                        <icon name="arrow-up-right" data:icon="inline-end" class="rtl:-scale-x-100" />
                     </Badge>
                     <Badge
                         aria:label={once(link_aria.clone())}
                         variant={candidate}
+                        class="cursor-pointer"
                         on:click={move || link_clicks.set(link_clicks.get() + 1)}
                         render={|part| view! { <text role="link" tab-index={0} part={part} /> }}
                     >

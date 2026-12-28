@@ -50,6 +50,22 @@ pub(crate) use switch::SwitchPage;
 pub(crate) use toggle::TogglePage;
 pub(crate) use toggle_group::ToggleGroupPage;
 
+/// 统一组件工作台滚动壳层：外层独立承担 `overflow-y-auto`（避免定高 `flex-col`
+/// 压扁内部 `overflow-hidden` 卡片），内层提供四周安全留白（`p-1` 保护 `focus-visible:ring-3`
+/// 等外描边、`pe-4` 留足 16px 避开 12px 覆盖式滚动条并在 RTL 自动镜像、`pb-8` 留出底部呼吸空间）。
+#[zenui::prelude::component]
+pub(crate) fn GalleryPageScroll(
+    children: zenui::prelude::Children,
+) -> zenui::prelude::MountResult<zenui::prelude::MountPlan> {
+    zenui::prelude::view! {
+        <view class="w-full h-full overflow-y-auto bg-transparent">
+            <view class="flex flex-col gap-6 p-1 pe-4 pb-8 bg-transparent">
+                {children}
+            </view>
+        </view>
+    }
+}
+
 /// 侧栏导航分组。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PageSection {
@@ -275,7 +291,7 @@ impl Page {
             Self::AspectRatio => "image",
             Self::Avatar => "user",
             Self::Badge => "shield",
-            Self::Button => "sliders-horizontal",
+            Self::Button => "zap",
             Self::ButtonGroup => "container",
             Self::Card => "credit-card",
             Self::Checkbox => "check",

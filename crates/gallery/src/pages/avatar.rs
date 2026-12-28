@@ -1,5 +1,6 @@
 //! `Avatar` 交互工作台：3 档尺寸、4 态图片加载切换、`AvatarBadge` 与 `AvatarGroup`。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Avatar, AvatarBadge, AvatarFallback, AvatarGroup, AvatarGroupCount, AvatarImage, AvatarSize,
@@ -32,7 +33,7 @@ pub fn AvatarPage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Avatar Playground"</CardTitle>
@@ -190,7 +191,7 @@ pub fn AvatarPage() -> MountResult<MountPlan> {
                                 <AvatarImage src="avatar-ada" alt="Ada Lg" />
                                 <AvatarFallback>"AL"</AvatarFallback>
                             </Avatar>
-                            <Avatar size={AvatarSize::Lg}>
+                            <Avatar size={AvatarSize::Lg} status={AvatarLoadingStatus::Error}>
                                 <AvatarFallback status={AvatarLoadingStatus::Error}>"ZK"</AvatarFallback>
                             </Avatar>
                             <AvatarGroupCount>
@@ -200,7 +201,7 @@ pub fn AvatarPage() -> MountResult<MountPlan> {
                     </CardContent>
                 </Card>
             </view>
-        </view>
+        </GalleryPageScroll>
     }
 }
 

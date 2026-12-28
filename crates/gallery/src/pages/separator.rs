@@ -1,5 +1,6 @@
 //! `Separator` 交互工作台：水平/垂直方向、装饰模式切换与工具栏内联示例。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
@@ -24,7 +25,7 @@ pub fn SeparatorPage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Separator Playground"</CardTitle>
@@ -114,6 +115,6 @@ pub fn SeparatorPage() -> MountResult<MountPlan> {
                     <Separator class="bg-primary/40 h-[2px]" />
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

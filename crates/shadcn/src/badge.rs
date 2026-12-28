@@ -5,8 +5,8 @@
 //!   调用方 `class`（`Origin::Utilities`）天然覆写配方；
 //! - **多态 `render`**：通过 [`PartRenderer`] 可将徽标渲染为链接（`<text role="link" part={part} />`）
 //!   或按钮，并在自身带 `role="link"` 时激活 `[&[role=link]]:hover:*` 交互态；
-//! - **逻辑光学图标留白**：使用 `has-data-[icon=inline-start]:ps-1.5` 与
-//!   `has-data-[icon=inline-end]:pe-1.5`，在 LTR 与 RTL 下均对称贴合，直接子图标固定为 `size-3!`（12px）。
+//! - **逻辑光学图标留白**：使用直接子代 `has-[>[data-icon=inline-start]]:ps-1.5` 与
+//!   `has-[>[data-icon=inline-end]]:pe-1.5`，在 LTR 与 RTL 下均对称贴合，直接子图标固定为 `size-3!`（12px）。
 
 use zenui_macro::{component, recipe, view};
 #[allow(
@@ -62,7 +62,7 @@ impl BadgeVariant {
 fn badge_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/badge flex w-fit shrink-0 items-center justify-center overflow-hidden whitespace-nowrap h-5 gap-1 rounded-4xl border border-transparent px-2 py-0.5 text-xs font-medium transition-all has-data-[icon=inline-end]:pe-1.5 has-data-[icon=inline-start]:ps-1.5 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&>icon]:pointer-events-none [&>icon]:size-3!"
+        "group/badge flex w-fit shrink-0 items-center justify-center overflow-hidden whitespace-nowrap h-5 gap-1 rounded-4xl border border-transparent px-2 py-0.5 text-xs font-medium transition-all has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-[3px] aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&>icon]:pointer-events-none [&>icon]:size-3!"
     )
 }
 
@@ -327,6 +327,21 @@ mod tests {
                 "forced-colors {variant:?} badge must keep an opaque 1px system border via border border-transparent"
             );
         }
+
+        let invalid_badge = resolve_badge(
+            BadgeVariant::Default,
+            |f| f.with_attr("aria-invalid", "true"),
+            &env,
+        );
+        assert!(
+            !invalid_badge
+                .paint
+                .box_shadow
+                .as_deref()
+                .unwrap_or(&[])
+                .is_empty(),
+            "aria-invalid Badge must emit a 3px destructive ring via aria-invalid:ring-[3px]"
+        );
     }
 
     #[test]

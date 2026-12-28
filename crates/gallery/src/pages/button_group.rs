@@ -1,5 +1,6 @@
 //! `ButtonGroup` 交互工作台：水平/垂直方向切换、逻辑拼缝拉平、嵌套分组、`ButtonGroupText` 与 `ButtonGroupSeparator`。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonGroup, ButtonGroupOrientation, ButtonGroupSeparator,
@@ -24,7 +25,7 @@ pub fn ButtonGroupPage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive ButtonGroup Playground"</CardTitle>
@@ -122,7 +123,7 @@ pub fn ButtonGroupPage() -> MountResult<MountPlan> {
                         <CardDescription>"Nested ButtonGroup auto-spaces with gap-2; ButtonGroupSeparator divides split actions."</CardDescription>
                     </CardHeader>
                     <CardContent class="flex flex-col gap-4">
-                        <ButtonGroup>
+                        <ButtonGroup class="flex-wrap">
                             <ButtonGroup>
                                 <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>"Archive"</Button>
                                 <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>"Report"</Button>
@@ -168,6 +169,6 @@ pub fn ButtonGroupPage() -> MountResult<MountPlan> {
                     </CardContent>
                 </Card>
             </view>
-        </view>
+        </GalleryPageScroll>
     }
 }

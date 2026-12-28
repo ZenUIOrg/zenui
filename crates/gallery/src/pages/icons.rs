@@ -216,15 +216,31 @@ fn directional_icon_sheet(size: IconSize, stroke: StrokePreset, rtl_preview: boo
     })
 }
 
-fn hero_icon_sheet(stroke: StrokePreset, directional: bool) -> SheetRef {
-    SheetRef::new(match (stroke, directional) {
-        (StrokePreset::Thin, false) => recipe!("size-12 stroke-[1.5]"),
-        (StrokePreset::Regular, false) => recipe!("size-12 stroke-2"),
-        (StrokePreset::Bold, false) => recipe!("size-12 stroke-[2.5]"),
-        (StrokePreset::Thin, true) => recipe!("size-12 stroke-[1.5] rtl:-scale-x-100"),
-        (StrokePreset::Regular, true) => recipe!("size-12 stroke-2 rtl:-scale-x-100"),
-        (StrokePreset::Bold, true) => recipe!("size-12 stroke-[2.5] rtl:-scale-x-100"),
+fn hero_icon_sheet(stroke: StrokePreset, directional: bool, rtl_preview: bool) -> SheetRef {
+    SheetRef::new(match (stroke, directional, rtl_preview) {
+        (StrokePreset::Thin, false, _) => recipe!("size-12 stroke-[1.5]"),
+        (StrokePreset::Regular, false, _) => recipe!("size-12 stroke-2"),
+        (StrokePreset::Bold, false, _) => recipe!("size-12 stroke-[2.5]"),
+        (StrokePreset::Thin, true, true) => recipe!("size-12 stroke-[1.5] -scale-x-100"),
+        (StrokePreset::Regular, true, true) => recipe!("size-12 stroke-2 -scale-x-100"),
+        (StrokePreset::Bold, true, true) => recipe!("size-12 stroke-[2.5] -scale-x-100"),
+        (StrokePreset::Thin, true, false) => recipe!("size-12 stroke-[1.5] rtl:-scale-x-100"),
+        (StrokePreset::Regular, true, false) => recipe!("size-12 stroke-2 rtl:-scale-x-100"),
+        (StrokePreset::Bold, true, false) => recipe!("size-12 stroke-[2.5] rtl:-scale-x-100"),
     })
+}
+
+fn inspector_preview_icon_sheet(
+    size: IconSize,
+    stroke: StrokePreset,
+    directional: bool,
+    rtl_preview: bool,
+) -> SheetRef {
+    if directional {
+        directional_icon_sheet(size, stroke, rtl_preview)
+    } else {
+        symmetric_icon_sheet(size, stroke)
+    }
 }
 
 /// 图标展示与实时交互检查页。
@@ -268,7 +284,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                         <text-input
                             aria:label="Filter icons"
                             placeholder="Filter icons by kebab-case name (e.g. chevron, loader, alert)..."
-                            class="border-0 p-0 bg-transparent text-sm text-foreground placeholder:text-muted-foreground"
+                            class="border-0 p-0 bg-transparent outline-none text-sm text-foreground placeholder:text-muted-foreground"
                             value={query}
                             on:input={move |event: &mut InputEvent| query.set(event.value().to_owned())}
                         />
@@ -402,8 +418,8 @@ pub fn IconsPage() -> MountResult<MountPlan> {
             </view>
 
             <view class="flex-1 flex flex-row gap-4 min-h-0 bg-transparent">
-                <view class="flex-1 min-w-0 min-h-0 overflow-y-auto pe-2 bg-transparent">
-                    <view class="flex flex-col gap-5 pb-4 bg-transparent">
+                <view class="flex-1 min-w-0 min-h-0 overflow-y-auto bg-transparent">
+                    <view class="flex flex-col gap-5 p-1 pe-4 pb-4 bg-transparent">
                         <view class="flex flex-row flex-wrap gap-2.5 bg-transparent">
                             <BuiltinIconGrid
                                 query={query}
@@ -454,7 +470,12 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                     </view>
                 </view>
 
-                <IconInspector selected={selected} size={size} stroke={stroke} />
+                <IconInspector
+                    selected={selected}
+                    size={size}
+                    stroke={stroke}
+                    rtl_preview={rtl_preview}
+                />
             </view>
         </view>
     }
@@ -514,7 +535,7 @@ fn icon_card(
         <Show when={visible}>
             <button
                 aria:label={name}
-                class="w-[120px] h-[96px] flex flex-col items-center justify-center gap-1.5 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
+                class="w-[120px] min-h-[96px] flex flex-col items-center justify-center gap-1.5 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
                 aria:pressed={is_selected}
                 on:click={move || selected.set(SelectedIcon::Builtin(icon))}
             >
@@ -535,6 +556,7 @@ fn IconInspector(
     selected: Signal<SelectedIcon>,
     size: Signal<IconSize>,
     stroke: Signal<StrokePreset>,
+    rtl_preview: Signal<bool>,
 ) -> MountResult<MountPlan> {
     let icon_name = memo(move || selected.get().name().to_owned());
     let meta = memo(move || {
@@ -566,111 +588,177 @@ fn IconInspector(
             format!("<icon name=\"{}\" class=\"{sz} {sw}\" />", item.name())
         }
     });
-    let hero_class = memo(move || hero_icon_sheet(stroke.get(), selected.get().is_directional()));
+    let hero_class = memo(move || {
+        hero_icon_sheet(
+            stroke.get(),
+            selected.get().is_directional(),
+            rtl_preview.get(),
+        )
+    });
     let button_icon_class = memo(move || {
-        if selected.get().is_directional() {
-            SheetRef::new(recipe!("rtl:-scale-x-100"))
-        } else {
+        if !selected.get().is_directional() {
             SheetRef::EMPTY
+        } else if rtl_preview.get() {
+            SheetRef::new(recipe!("-scale-x-100"))
+        } else {
+            SheetRef::new(recipe!("rtl:-scale-x-100"))
         }
+    });
+    let scale_16_class = memo(move || {
+        inspector_preview_icon_sheet(
+            IconSize::Px16,
+            StrokePreset::Regular,
+            selected.get().is_directional(),
+            rtl_preview.get(),
+        )
+    });
+    let scale_20_class = memo(move || {
+        inspector_preview_icon_sheet(
+            IconSize::Px20,
+            StrokePreset::Regular,
+            selected.get().is_directional(),
+            rtl_preview.get(),
+        )
+    });
+    let scale_24_class = memo(move || {
+        inspector_preview_icon_sheet(
+            IconSize::Px24,
+            StrokePreset::Regular,
+            selected.get().is_directional(),
+            rtl_preview.get(),
+        )
+    });
+    let scale_32_class = memo(move || {
+        inspector_preview_icon_sheet(
+            IconSize::Px32,
+            StrokePreset::Regular,
+            selected.get().is_directional(),
+            rtl_preview.get(),
+        )
+    });
+    let stroke_thin_class = memo(move || {
+        inspector_preview_icon_sheet(
+            IconSize::Px24,
+            StrokePreset::Thin,
+            selected.get().is_directional(),
+            rtl_preview.get(),
+        )
+    });
+    let stroke_reg_class = memo(move || {
+        inspector_preview_icon_sheet(
+            IconSize::Px24,
+            StrokePreset::Regular,
+            selected.get().is_directional(),
+            rtl_preview.get(),
+        )
+    });
+    let stroke_bold_class = memo(move || {
+        inspector_preview_icon_sheet(
+            IconSize::Px24,
+            StrokePreset::Bold,
+            selected.get().is_directional(),
+            rtl_preview.get(),
+        )
     });
     let is_directional = memo(move || selected.get().is_directional());
 
     view! {
         <view
             aria:label="Icon inspector"
-            class="w-[312px] shrink-0 flex flex-col gap-3 p-4 rounded-xl border border-border bg-card text-card-foreground overflow-y-auto"
+            class="w-[312px] shrink-0 h-full rounded-xl border border-border bg-card text-card-foreground overflow-y-auto"
         >
-            <view class="flex flex-col gap-0.5 bg-transparent">
-                <text class="text-base font-semibold text-foreground">{icon_name}</text>
-                <text class="text-xs text-muted-foreground">{meta}</text>
-            </view>
-
-            <view class="h-[88px] shrink-0 flex items-center justify-center rounded-lg border border-border bg-background text-foreground">
-                <icon name={icon_name} class={hero_class} />
-            </view>
-
-            <view class="flex flex-col gap-1.5 bg-transparent">
-                <text class="text-xs font-medium text-muted-foreground">"In shadcn::Button"</text>
-                <view class="flex flex-row flex-wrap items-center gap-2 p-3 rounded-lg border border-border bg-background">
-                    <Button size={ButtonSize::Sm}>
-                        <icon name={icon_name} data:icon="inline-start" class={button_icon_class} />
-                        "Action"
-                    </Button>
-                    <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>
-                        "Next"
-                        <icon name={icon_name} data:icon="inline-end" class={button_icon_class} />
-                    </Button>
-                    <Button
-                        variant={ButtonVariant::Secondary}
-                        size={ButtonSize::IconSm}
-                        aria:label="Selected icon button preview"
-                    >
-                        <icon name={icon_name} class={button_icon_class} />
-                    </Button>
+            <view class="flex flex-col gap-2.5 p-3.5 bg-transparent">
+                <view class="flex flex-col gap-0.5 bg-transparent">
+                    <text class="text-base font-semibold text-foreground">{icon_name}</text>
+                    <text class="text-xs text-muted-foreground">{meta}</text>
                 </view>
-            </view>
 
-            <view class="flex flex-col gap-1.5 bg-transparent">
-                <text class="text-xs font-medium text-muted-foreground">"Scale ladder"</text>
-                <view class="flex flex-row items-end justify-between px-3 py-2.5 rounded-lg border border-border bg-background text-foreground">
-                    <view class="flex flex-col items-center gap-1 bg-transparent">
-                        <icon name={icon_name} class="size-4 stroke-2" />
-                        <text class="text-[10px] text-muted-foreground">"16"</text>
-                    </view>
-                    <view class="flex flex-col items-center gap-1 bg-transparent">
-                        <icon name={icon_name} class="size-5 stroke-2" />
-                        <text class="text-[10px] text-muted-foreground">"20"</text>
-                    </view>
-                    <view class="flex flex-col items-center gap-1 bg-transparent">
-                        <icon name={icon_name} class="size-6 stroke-2" />
-                        <text class="text-[10px] text-muted-foreground">"24"</text>
-                    </view>
-                    <view class="flex flex-col items-center gap-1 bg-transparent">
-                        <icon name={icon_name} class="size-8 stroke-2" />
-                        <text class="text-[10px] text-muted-foreground">"32"</text>
+                <view class="h-[68px] shrink-0 flex items-center justify-center rounded-lg border border-border bg-background text-foreground">
+                    <icon name={icon_name} class={hero_class} />
+                </view>
+
+                <view class="flex flex-col gap-1 bg-transparent">
+                    <text class="text-xs font-medium text-muted-foreground">"In shadcn::Button"</text>
+                    <view class="flex flex-row flex-wrap items-center gap-2 p-2.5 rounded-lg border border-border bg-background">
+                        <Button size={ButtonSize::Sm}>
+                            <icon name={icon_name} data:icon="inline-start" class={button_icon_class} />
+                            "Action"
+                        </Button>
+                        <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>
+                            "Next"
+                            <icon name={icon_name} data:icon="inline-end" class={button_icon_class} />
+                        </Button>
+                        <Button
+                            variant={ButtonVariant::Secondary}
+                            size={ButtonSize::IconSm}
+                            aria:label="Selected icon button preview"
+                        >
+                            <icon name={icon_name} class={button_icon_class} />
+                        </Button>
                     </view>
                 </view>
-            </view>
 
-            <view class="flex flex-col gap-1.5 bg-transparent">
-                <text class="text-xs font-medium text-muted-foreground">"Stroke weight"</text>
-                <view class="flex flex-row items-center justify-around px-3 py-2.5 rounded-lg border border-border bg-background text-foreground">
-                    <view class="flex flex-col items-center gap-1 bg-transparent">
-                        <icon name={icon_name} class="size-6 stroke-[1.5]" />
-                        <text class="text-[10px] text-muted-foreground">{StrokePreset::Thin.label()}</text>
-                    </view>
-                    <view class="flex flex-col items-center gap-1 bg-transparent">
-                        <icon name={icon_name} class="size-6 stroke-2" />
-                        <text class="text-[10px] text-muted-foreground">{StrokePreset::Regular.label()}</text>
-                    </view>
-                    <view class="flex flex-col items-center gap-1 bg-transparent">
-                        <icon name={icon_name} class="size-6 stroke-[2.5]" />
-                        <text class="text-[10px] text-muted-foreground">{StrokePreset::Bold.label()}</text>
-                    </view>
-                </view>
-            </view>
-
-            <Show when={is_directional}>
-                <view class="flex flex-col gap-1.5 bg-transparent">
-                    <text class="text-xs font-medium text-muted-foreground">"Directional RTL (rtl:-scale-x-100)"</text>
-                    <view class="flex flex-row items-center justify-around px-3 py-2.5 rounded-lg border border-border bg-background text-foreground">
+                <view class="flex flex-col gap-1 bg-transparent">
+                    <text class="text-xs font-medium text-muted-foreground">"Scale ladder"</text>
+                    <view class="flex flex-row items-end justify-between px-3 py-2 rounded-lg border border-border bg-background text-foreground">
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class="size-6 stroke-2" />
-                            <text class="text-[10px] text-muted-foreground">"LTR"</text>
+                            <icon name={icon_name} class={scale_16_class} />
+                            <text class="text-[10px] text-muted-foreground">"16"</text>
                         </view>
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class="size-6 stroke-2 -scale-x-100" />
-                            <text class="text-[10px] text-primary">"RTL"</text>
+                            <icon name={icon_name} class={scale_20_class} />
+                            <text class="text-[10px] text-muted-foreground">"20"</text>
+                        </view>
+                        <view class="flex flex-col items-center gap-1 bg-transparent">
+                            <icon name={icon_name} class={scale_24_class} />
+                            <text class="text-[10px] text-muted-foreground">"24"</text>
+                        </view>
+                        <view class="flex flex-col items-center gap-1 bg-transparent">
+                            <icon name={icon_name} class={scale_32_class} />
+                            <text class="text-[10px] text-muted-foreground">"32"</text>
                         </view>
                     </view>
                 </view>
-            </Show>
 
-            <view class="flex flex-col gap-1.5 bg-transparent">
-                <text class="text-xs font-medium text-muted-foreground">"Usage"</text>
-                <view class="p-2.5 rounded-lg border border-border bg-background">
-                    <text class="text-xs font-mono text-foreground break-all">{snippet}</text>
+                <view class="flex flex-col gap-1 bg-transparent">
+                    <text class="text-xs font-medium text-muted-foreground">"Stroke weight"</text>
+                    <view class="flex flex-row items-center justify-around px-3 py-2 rounded-lg border border-border bg-background text-foreground">
+                        <view class="flex flex-col items-center gap-1 bg-transparent">
+                            <icon name={icon_name} class={stroke_thin_class} />
+                            <text class="text-[10px] text-muted-foreground">{StrokePreset::Thin.label()}</text>
+                        </view>
+                        <view class="flex flex-col items-center gap-1 bg-transparent">
+                            <icon name={icon_name} class={stroke_reg_class} />
+                            <text class="text-[10px] text-muted-foreground">{StrokePreset::Regular.label()}</text>
+                        </view>
+                        <view class="flex flex-col items-center gap-1 bg-transparent">
+                            <icon name={icon_name} class={stroke_bold_class} />
+                            <text class="text-[10px] text-muted-foreground">{StrokePreset::Bold.label()}</text>
+                        </view>
+                    </view>
+                </view>
+
+                <Show when={is_directional}>
+                    <view class="flex flex-col gap-1 bg-transparent">
+                        <text class="text-xs font-medium text-muted-foreground">"Directional RTL (rtl:-scale-x-100)"</text>
+                        <view class="flex flex-row items-center justify-around px-3 py-2 rounded-lg border border-border bg-background text-foreground">
+                            <view class="flex flex-col items-center gap-1 bg-transparent">
+                                <icon name={icon_name} class="size-6 stroke-2" />
+                                <text class="text-[10px] text-muted-foreground">"LTR"</text>
+                            </view>
+                            <view class="flex flex-col items-center gap-1 bg-transparent">
+                                <icon name={icon_name} class="size-6 stroke-2 -scale-x-100" />
+                                <text class="text-[10px] text-primary">"RTL"</text>
+                            </view>
+                        </view>
+                    </view>
+                </Show>
+
+                <view class="flex flex-col gap-1 bg-transparent">
+                    <text class="text-xs font-medium text-muted-foreground">"Usage"</text>
+                    <view dir="ltr" class="p-2.5 rounded-lg border border-border bg-background">
+                        <text class="text-xs font-mono text-foreground wrap-break-word">{snippet}</text>
+                    </view>
                 </view>
             </view>
         </view>

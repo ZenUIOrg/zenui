@@ -99,7 +99,7 @@ pub fn marker_icon_recipe() -> &'static Sheet {
 pub fn marker_content_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "min-w-0 wrap-break-word group-data-[variant=separator]/marker:flex-none group-data-[variant=separator]/marker:text-center [&>[role=link]]:hover:text-foreground [&>[role=link]]:underline [&>[role=link]]:underline-offset-3"
+        "min-w-0 wrap-break-word group-data-[variant=separator]/marker:flex-initial group-data-[variant=separator]/marker:text-center [&>[role=link]]:hover:text-foreground [&>[role=link]]:underline [&>[role=link]]:underline-offset-3"
     )
 }
 
@@ -285,6 +285,12 @@ mod tests {
         .expect("content")
         .style;
         assert_eq!(content_out.text.text_align, TextAlignVal::Center);
+        assert_eq!(content_out.layout.flex_grow.to_f32(), 0.0);
+        assert_eq!(
+            content_out.layout.flex_shrink.to_f32(),
+            1.0,
+            "Separator MarkerContent must allow shrinking (flex-initial) so long captions wrap instead of overflowing"
+        );
 
         let content_desc = content_set.descendant_component_sheets();
         let empty_set = Compose::run(ComposeInput::new()).unwrap();

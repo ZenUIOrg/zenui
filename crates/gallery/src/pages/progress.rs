@@ -1,5 +1,6 @@
 //! `Progress` 交互工作台：确定值阶梯（0%/25%/65%/100%）、不确定态切换、`ProgressLabel`/`ProgressValue` 与自定义轨道。
 
+use super::GalleryPageScroll;
 use zenui::prelude::*;
 use zenui::shadcn::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Card, CardAction, CardContent,
@@ -14,6 +15,10 @@ pub fn ProgressPage() -> MountResult<MountPlan> {
     let label_ref = element_ref();
     let custom_label_ref = element_ref();
 
+    let is_0 = memo(move || reading.get() == Some(0.0));
+    let is_25 = memo(move || reading.get() == Some(25.0));
+    let is_65 = memo(move || reading.get() == Some(65.0));
+    let is_100 = memo(move || reading.get() == Some(100.0));
     let is_indeterminate = memo(move || reading.get().is_none());
     let badge_text = memo(move || match reading.get() {
         Some(v) if v >= 100.0 => format!("complete ({v:.0}%)"),
@@ -22,7 +27,7 @@ pub fn ProgressPage() -> MountResult<MountPlan> {
     });
 
     view! {
-        <view class="w-full h-full overflow-y-auto flex flex-col gap-6 pe-2 bg-transparent">
+        <GalleryPageScroll>
             <Card>
                 <CardHeader class="border-b">
                     <CardTitle>"Interactive Progress Playground"</CardTitle>
@@ -39,6 +44,8 @@ pub fn ProgressPage() -> MountResult<MountPlan> {
                             aria:label="Progress 0%"
                             variant={ButtonVariant::Outline}
                             size={ButtonSize::Xs}
+                            aria:pressed={is_0}
+                            class="aria-pressed:bg-primary aria-pressed:text-primary-foreground aria-pressed:border-primary"
                             on:click={move || reading.set(Some(0.0))}
                         >
                             "0%"
@@ -47,6 +54,8 @@ pub fn ProgressPage() -> MountResult<MountPlan> {
                             aria:label="Progress 25%"
                             variant={ButtonVariant::Outline}
                             size={ButtonSize::Xs}
+                            aria:pressed={is_25}
+                            class="aria-pressed:bg-primary aria-pressed:text-primary-foreground aria-pressed:border-primary"
                             on:click={move || reading.set(Some(25.0))}
                         >
                             "25%"
@@ -55,6 +64,8 @@ pub fn ProgressPage() -> MountResult<MountPlan> {
                             aria:label="Progress 65%"
                             variant={ButtonVariant::Outline}
                             size={ButtonSize::Xs}
+                            aria:pressed={is_65}
+                            class="aria-pressed:bg-primary aria-pressed:text-primary-foreground aria-pressed:border-primary"
                             on:click={move || reading.set(Some(65.0))}
                         >
                             "65%"
@@ -63,6 +74,8 @@ pub fn ProgressPage() -> MountResult<MountPlan> {
                             aria:label="Progress 100%"
                             variant={ButtonVariant::Outline}
                             size={ButtonSize::Xs}
+                            aria:pressed={is_100}
+                            class="aria-pressed:bg-primary aria-pressed:text-primary-foreground aria-pressed:border-primary"
                             on:click={move || reading.set(Some(100.0))}
                         >
                             "100%"
@@ -119,6 +132,6 @@ pub fn ProgressPage() -> MountResult<MountPlan> {
                     </Progress>
                 </CardContent>
             </Card>
-        </view>
+        </GalleryPageScroll>
     }
 }

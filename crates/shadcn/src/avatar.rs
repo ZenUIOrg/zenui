@@ -8,7 +8,7 @@
 //!   [`zenui_ui::AvatarStatus`] 同步 `data-loading-status` 与可见性切换；
 //! - `Avatar` 通过 `after:` 伪元素描边 + `mix-blend-darken`/`dark:after:mix-blend-lighten`
 //!   提供柔和内环，高对比度下自动补 1px 系统边框并隐藏 `::after` 避免双边框；`AvatarBadge` 使用逻辑 `end-0` 在 RTL 下自动镜像；
-//! - `AvatarGroupCount` 经 `group-has-data-[size=lg]/avatar-group:*` 与 `sm` 条件自适应同组尺寸。
+//! - `AvatarGroupCount` 经直接子代 `group-has-[>[data-slot=avatar][data-size=lg]]/avatar-group:*` 与 `sm` 条件自适应同组尺寸。
 
 use zenui_macro::{component, recipe, view};
 #[allow(
@@ -81,7 +81,7 @@ pub fn avatar_fallback_recipe() -> &'static Sheet {
 pub fn avatar_badge_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "absolute end-0 bottom-0 z-10 flex items-center justify-center rounded-full bg-primary text-primary-foreground ring-2 ring-background bg-blend-color select-none forced-colors:border forced-colors:border-border group-data-[size=sm]/avatar:size-2 group-data-[size=sm]/avatar:[&>icon]:hidden group-data-[size=default]/avatar:size-2.5 group-data-[size=default]/avatar:[&>icon]:size-2 group-data-[size=lg]/avatar:size-3 group-data-[size=lg]/avatar:[&>icon]:size-2"
+        "absolute end-0 bottom-0 z-10 flex items-center justify-center rounded-full bg-primary text-primary-foreground ring-2 ring-background select-none forced-colors:border forced-colors:border-border group-data-[size=sm]/avatar:size-2 group-data-[size=sm]/avatar:[&>icon]:hidden group-data-[size=default]/avatar:size-2.5 group-data-[size=default]/avatar:[&>icon]:size-2 group-data-[size=lg]/avatar:size-3 group-data-[size=lg]/avatar:[&>icon]:size-2"
     )
 }
 
@@ -99,7 +99,7 @@ pub fn avatar_group_recipe() -> &'static Sheet {
 pub fn avatar_group_count_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "relative flex shrink-0 items-center justify-center ring-2 ring-background bg-muted text-muted-foreground size-8 rounded-full text-sm forced-colors:border forced-colors:border-border group-has-data-[size=lg]/avatar-group:size-10 group-has-data-[size=sm]/avatar-group:size-6 [&>icon]:size-4 group-has-data-[size=lg]/avatar-group:[&>icon]:size-5 group-has-data-[size=sm]/avatar-group:[&>icon]:size-3"
+        "relative flex shrink-0 items-center justify-center ring-2 ring-background bg-muted text-muted-foreground size-8 rounded-full text-sm forced-colors:border forced-colors:border-border group-has-[>[data-slot=avatar][data-size=lg]]/avatar-group:size-10 group-has-[>[data-slot=avatar][data-size=sm]]/avatar-group:size-6 [&>icon]:size-4 group-has-[>[data-slot=avatar][data-size=lg]]/avatar-group:[&>icon]:size-5 group-has-[>[data-slot=avatar][data-size=sm]]/avatar-group:[&>icon]:size-3"
     )
 }
 
@@ -429,6 +429,11 @@ mod tests {
             .expect("resolve badge")
             .style;
             assert!((size_px(badge_out.layout.width) - expected_badge_px).abs() < 0.05);
+            assert_eq!(
+                badge_out.paint.background_blend_mode,
+                zenui_style::cascade::BlendModeVal::Normal,
+                "AvatarBadge has no background-image and must keep Normal blend mode to stay on Pure SDF"
+            );
 
             let badge_desc = badge_set.descendant_component_sheets();
             let empty_set = Compose::run(ComposeInput::new()).unwrap();

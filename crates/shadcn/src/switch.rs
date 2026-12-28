@@ -47,7 +47,7 @@ impl SwitchSize {
 pub fn switch_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "peer group/switch relative flex shrink-0 items-center rounded-full border border-transparent transition-all outline-none after:absolute after:-inset-x-3 after:-inset-y-2 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 data-checked:bg-primary data-unchecked:bg-input dark:data-unchecked:bg-input/80 data-disabled:cursor-not-allowed data-disabled:opacity-50 data-[size=default]:h-[18.4px] data-[size=default]:w-[32px] data-[size=sm]:h-[14px] data-[size=sm]:w-[24px] forced-colors:border-border forced-colors:data-checked:bg-[Highlight] forced-colors:data-checked:border-[Highlight]"
+        "peer group/switch relative flex shrink-0 items-center rounded-full border border-transparent transition-all outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 data-checked:bg-primary data-unchecked:bg-input dark:data-unchecked:bg-input/80 disabled:cursor-not-allowed disabled:opacity-50 data-disabled:cursor-not-allowed data-disabled:opacity-50 data-[size=default]:h-[18.4px] data-[size=default]:w-[32px] data-[size=sm]:h-[14px] data-[size=sm]:w-[24px] forced-colors:border-border forced-colors:data-checked:bg-[Highlight] forced-colors:data-checked:border-[Highlight]"
     )
 }
 
@@ -56,7 +56,7 @@ pub fn switch_recipe() -> &'static Sheet {
 pub fn switch_thumb_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "pointer-events-none block rounded-full ring-0 transition-transform bg-background dark:data-unchecked:bg-foreground dark:data-checked:bg-primary-foreground group-data-[size=default]/switch:size-4 group-data-[size=sm]/switch:size-3 data-unchecked:translate-x-0 ltr:data-checked:translate-x-[calc(100%-2px)] rtl:data-checked:-translate-x-[calc(100%-2px)] forced-colors:bg-[ButtonText] forced-colors:data-checked:bg-[HighlightText]"
+        "pointer-events-none block rounded-full ring-0 transition-transform bg-background dark:data-unchecked:bg-foreground dark:data-checked:bg-primary-foreground group-data-[size=default]/switch:size-4 group-data-[size=sm]/switch:size-3 data-unchecked:translate-x-0 ltr:data-checked:translate-x-[calc(100%-2px)] rtl:data-checked:-translate-x-[calc(100%-2px)] forced-colors:bg-[ButtonText] forced-colors:data-unchecked:bg-[ButtonText] forced-colors:data-checked:bg-[HighlightText]"
     )
 }
 
@@ -320,6 +320,30 @@ mod tests {
         assert_eq!(
             hc_root.paint.background_color,
             hc_env.system_colors.highlight
+        );
+
+        // Dark + Unchecked + Forced-Colors 下 SwitchThumb 必须维持 ButtonText，不被 dark:data-unchecked:bg-foreground 覆盖成 Canvas 隐形。
+        let mut dark_hc_env = Environment::new();
+        dark_hc_env.theme_vars = Arc::new(Theme::dark().to_cascade_theme_vars());
+        dark_hc_env.color_scheme = zenui_style::cascade::ColorSchemePref::Dark;
+        dark_hc_env.forced_colors = ForcedColorsPref::Active;
+        let dark_hc_thumb = Resolve::run_with_written(ResolveInput::new(
+            thumb_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view")
+                    .with_attr("data-slot", "switch-thumb")
+                    .with_attr("data-unchecked", ""),
+                switch_thumb_recipe(),
+            )),
+            &Inherited::root(&dark_hc_env),
+            &dark_hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("dark hc unchecked thumb")
+        .style;
+        assert_eq!(
+            dark_hc_thumb.paint.background_color, dark_hc_env.system_colors.button_text,
+            "dark + forced-colors unchecked SwitchThumb must resolve ButtonText rather than Canvas"
         );
     }
 }
