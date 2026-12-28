@@ -9,8 +9,9 @@ struct ShadowVsIn {
     @location(2) cutout_bounds: vec4<f32>,
     @location(3) cutout_radii: vec4<f32>,
     @location(4) color: vec4<f32>,
-    // [shadow_radius, sigma, pad_px, 0.0]
+    // [sigma, pad_px, flags, 0.0]
     @location(5) params: vec4<f32>,
+    @location(6) shadow_radii: vec4<f32>,
 };
 
 struct ShadowVsOut {
@@ -21,11 +22,12 @@ struct ShadowVsOut {
     @location(3) cutout_radii: vec4<f32>,
     @location(4) color: vec4<f32>,
     @location(5) params: vec4<f32>,
+    @location(6) shadow_radii: vec4<f32>,
 };
 
 @vertex
 fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
-    let pad = in.params.z;
+    let pad = in.params.y;
     let x0 = max(floor(in.shadow_bounds.x - pad), floor(in.clip_rect.x)) - 1.0;
     let y0 = max(floor(in.shadow_bounds.y - pad), floor(in.clip_rect.y)) - 1.0;
     let x1 = min(ceil(in.shadow_bounds.z + pad), ceil(in.clip_rect.z)) + 1.0;
@@ -46,6 +48,7 @@ fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
     out.cutout_radii = in.cutout_radii;
     out.color = in.color;
     out.params = in.params;
+    out.shadow_radii = in.shadow_radii;
     return out;
 }
 
@@ -109,7 +112,7 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
     var s_rect = in.shadow_bounds;
     var c_rect = in.cutout_bounds;
     var clip_rect = in.clip_rect;
-    var s_radii = vec4<f32>(in.params.x);
+    var s_radii = in.shadow_radii;
     var c_radii = in.cutout_radii;
 
     if s_rect.z <= s_rect.x || s_rect.w <= s_rect.y {

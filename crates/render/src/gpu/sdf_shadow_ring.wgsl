@@ -9,8 +9,9 @@ struct ShadowVsIn {
     @location(2) cutout_bounds: vec4<f32>,
     @location(3) cutout_radii: vec4<f32>,
     @location(4) color: vec4<f32>,
-    // [shadow_radius, sigma, pad_px, ring_mode (0.0 = monotone rounded, 1.0 = rect-rect diff)]
+    // [sigma, pad_px, flags (0.0 = monotone rounded, 1.0 = rect-rect diff), 0.0]
     @location(5) params: vec4<f32>,
+    @location(6) shadow_radii: vec4<f32>,
 };
 
 struct ShadowVsOut {
@@ -21,11 +22,12 @@ struct ShadowVsOut {
     @location(3) cutout_radii: vec4<f32>,
     @location(4) color: vec4<f32>,
     @location(5) params: vec4<f32>,
+    @location(6) shadow_radii: vec4<f32>,
 };
 
 @vertex
 fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
-    let pad = in.params.z;
+    let pad = in.params.y;
     let x0 = max(floor(in.shadow_bounds.x - pad), floor(in.clip_rect.x)) - 1.0;
     let y0 = max(floor(in.shadow_bounds.y - pad), floor(in.clip_rect.y)) - 1.0;
     let x1 = min(ceil(in.shadow_bounds.z + pad), ceil(in.clip_rect.z)) + 1.0;
@@ -46,6 +48,7 @@ fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
     out.cutout_radii = in.cutout_radii;
     out.color = in.color;
     out.params = in.params;
+    out.shadow_radii = in.shadow_radii;
     return out;
 }
 
@@ -53,7 +56,7 @@ fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
 fn fs_shadow_ring(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let pos = in.position.xy;
     var diff_cov: f32;
-    if in.params.w > 0.5 {
+    if in.params.z > 0.5 {
         // 无圆角轴对齐矩形阴影精确集合差：`Area((S \ C) ∩ clip ∩ pixel) = Area(S') - Area(S' ∩ C)`。
         let sx0 = max(in.shadow_bounds.x, in.clip_rect.x);
         let sy0 = max(in.shadow_bounds.y, in.clip_rect.y);
@@ -74,7 +77,7 @@ fn fs_shadow_ring(in: ShadowVsOut) -> @location(0) vec4<f32> {
             pos,
             in.shadow_bounds,
             in.clip_rect,
-            vec4<f32>(in.params.x),
+            in.shadow_radii,
         );
         if cov_s <= 0.0 {
             discard;

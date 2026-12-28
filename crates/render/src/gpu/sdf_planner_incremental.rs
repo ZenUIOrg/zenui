@@ -8,6 +8,10 @@ use crate::scene::{DisplayItem, DisplayPayload, EffectId, ElementPart, PropertyT
 
 use super::super::RenderPalette;
 use super::super::sdf_atlas::SdfMaskAtlas;
+use super::super::sdf_backdrop::BackdropPrim;
+use super::super::sdf_culling::{
+    CullingStats, StagedSdfDraw, should_skip_outer_shadow_for_clear_rects,
+};
 use super::super::sdf_foreground::{ForegroundPrim, try_build_element_sdf_foreground};
 use super::super::sdf_opacity::OpacitySlotAlloc;
 use super::super::sdf_pipeline::{
@@ -31,6 +35,7 @@ pub(super) fn try_collect_opacity_group(
     let sh_start = ctx.shadows_arena.len();
     let q_start = ctx.quads_arena.len();
     let sp_start = ctx.sprites_arena.len();
+    let bp_start = ctx.backdrop_prims_arena.len();
     let fg_start = ctx.fg_prims_arena.len();
     let child_start = ctx.opacity_children_arena.len();
     let ops_count_before = *ctx.pure_sdf_ops_count;
@@ -47,6 +52,7 @@ pub(super) fn try_collect_opacity_group(
         ctx.shadows_arena.truncate(sh_start);
         ctx.quads_arena.truncate(q_start);
         ctx.sprites_arena.truncate(sp_start);
+        ctx.backdrop_prims_arena.truncate(bp_start);
         ctx.fg_prims_arena.truncate(fg_start);
         ctx.opacity_children_arena.truncate(child_start);
         *ctx.pure_sdf_ops_count = ops_count_before;
@@ -89,6 +95,7 @@ pub(super) fn try_collect_opacity_group(
         ctx.shadows_arena.truncate(sh_start);
         ctx.quads_arena.truncate(q_start);
         ctx.sprites_arena.truncate(sp_start);
+        ctx.backdrop_prims_arena.truncate(bp_start);
         ctx.fg_prims_arena.truncate(fg_start);
         ctx.opacity_children_arena.truncate(child_start);
         *ctx.pure_sdf_ops_count = ops_count_before;
@@ -294,6 +301,7 @@ pub(super) fn try_plan_partial_incremental(
     palette: RenderPalette,
     vp_rect: [f32; 4],
     opacity_tex_size: (u32, u32),
+    allow_shadow_ring_skip: bool,
     atlas: &mut SdfMaskAtlas,
     scratch: &mut SdfPlannerScratch,
     batches: &mut SdfBatchBuffers,
@@ -373,15 +381,13 @@ pub(super) fn try_plan_partial_incremental(
                 bounds: old_b,
                 payload:
                     SdfPayload::Element {
-                        shadows,
-                        backdrop_quads,
+                        backdrop_prims,
                         fg_prims,
                     },
             } => {
                 if *rec_idx != idx
                     || ancestor_has_gpu_layer(pt, item.effect_id)
-                    || !shadows.is_empty()
-                    || !backdrop_quads.is_empty()
+                    || !backdrop_prims.is_empty()
                     || fg_prims.len() != 1
                 {
                     return None;
@@ -458,14 +464,13 @@ pub(super) fn try_plan_partial_incremental(
                     .iter()
                     .find(|c| c.item_idx == idx)?;
                 let SdfPayload::Element {
-                    shadows,
-                    backdrop_quads,
+                    backdrop_prims,
                     fg_prims,
                 } = &child.payload
                 else {
                     return None;
                 };
-                if !shadows.is_empty() || !backdrop_quads.is_empty() || fg_prims.len() != 1 {
+                if !backdrop_prims.is_empty() || fg_prims.len() != 1 {
                     return None;
                 }
                 let ForegroundPrim::Sprite(sprite_idx) = scratch.fg_prims_arena[fg_prims.start]
@@ -693,7 +698,9 @@ pub(super) fn try_plan_partial_incremental(
 
     let mut any_vello_work = false;
     let mut pure_sdf_ops_count = 0_u64;
-    scratch.emitted_group_ops.clear();
+    scratch.pre_staged.clear();
+    scratch.post_staged.clear();
+    scratch.opacity_staged.clear();
     let tex_opt = (opacity_tex_size.0 > 0 && opacity_tex_size.1 > 0).then_some(opacity_tex_size);
 
     for &item_idx in &plan.included_items {
@@ -707,69 +714,105 @@ pub(super) fn try_plan_partial_incremental(
         }
         let phase = scratch.phases[op_idx as usize];
         match &scratch.ops[op_idx as usize] {
-            PlannedOpKind::PureSdf { payload, .. } => match phase {
-                OpPhase::PreSdf => emit_payload(
-                    batches,
-                    SdfPassTarget::Pre,
+            PlannedOpKind::PureSdf { .. } | PlannedOpKind::PureSdfOpacityGroup { .. } => {
+                if phase == OpPhase::Vello {
+                    any_vello_work = true;
+                }
+            }
+            PlannedOpKind::SplitSdfAndVello { .. } | PlannedOpKind::VelloOnly { .. } => {
+                any_vello_work = true;
+            }
+        }
+    }
+
+    let shadow_skip_rects: Vec<[u32; 4]> = if allow_shadow_ring_skip && !any_vello_work {
+        plan.clear_rects
+            .iter()
+            .filter_map(|r| {
+                let w = u32::from(r.x1.saturating_sub(r.x0));
+                let h = u32::from(r.y1.saturating_sub(r.y0));
+                (w > 0 && h > 0).then_some([u32::from(r.x0), u32::from(r.y0), w, h])
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let active_skip_rects = (!shadow_skip_rects.is_empty()).then_some(shadow_skip_rects.as_slice());
+    let mut culling_stats = CullingStats::default();
+
+    scratch.emitted_group_ops.clear();
+    for &item_idx in &plan.included_items {
+        let op_idx = scratch.item_to_op[item_idx as usize];
+        if op_idx == u32::MAX {
+            continue;
+        }
+        let phase = scratch.phases[op_idx as usize];
+        match &scratch.ops[op_idx as usize] {
+            PlannedOpKind::PureSdf { payload, .. } if phase == OpPhase::PreSdf => {
+                let item_patched = manifest
+                    .patched_items
+                    .iter()
+                    .any(|p| p.item_idx == item_idx);
+                let rects = (!item_patched).then_some(active_skip_rects).flatten();
+                stage_payload(
+                    &mut scratch.pre_staged,
                     payload,
+                    rects,
+                    &mut culling_stats.shadow_ring_skipped,
                     &scratch.shadows_arena,
                     &scratch.quads_arena,
                     &scratch.sprites_arena,
+                    &scratch.backdrop_prims_arena,
                     &scratch.fg_prims_arena,
-                ),
-                OpPhase::PostSdf => {}
-                OpPhase::Vello => any_vello_work = true,
-            },
+                );
+            }
             PlannedOpKind::PureSdfOpacityGroup {
                 dst_rect,
                 slot,
                 opacity,
                 children,
                 ..
-            } => {
+            } if phase == OpPhase::PreSdf => {
                 if scratch.emitted_group_ops.contains(&op_idx) {
                     continue;
                 }
                 scratch.emitted_group_ops.push(op_idx);
-                match phase {
-                    OpPhase::PreSdf => {
-                        if let (Some(slot), Some(tex_size)) = (*slot, tex_opt) {
-                            emit_opacity_group(
-                                batches,
-                                SdfPassTarget::Pre,
-                                *dst_rect,
-                                slot,
-                                *opacity,
-                                tex_size,
-                                &scratch.opacity_children_arena[children.clone()],
-                                &scratch.shadows_arena,
-                                &scratch.quads_arena,
-                                &scratch.sprites_arena,
-                                &scratch.fg_prims_arena,
-                            );
-                        }
-                    }
-                    OpPhase::PostSdf => {}
-                    OpPhase::Vello => any_vello_work = true,
-                }
-            }
-            PlannedOpKind::SplitSdfAndVello { payload, .. } => {
-                if phase == OpPhase::PreSdf {
-                    emit_payload(
-                        batches,
-                        SdfPassTarget::Pre,
-                        payload,
+                if let (Some(slot), Some(tex_size)) = (*slot, tex_opt) {
+                    stage_opacity_group(
+                        &mut scratch.pre_staged,
+                        &mut scratch.opacity_staged,
+                        *dst_rect,
+                        slot,
+                        *opacity,
+                        tex_size,
+                        &scratch.opacity_children_arena[children.clone()],
                         &scratch.shadows_arena,
                         &scratch.quads_arena,
                         &scratch.sprites_arena,
+                        &scratch.backdrop_prims_arena,
                         &scratch.fg_prims_arena,
                     );
                 }
-                any_vello_work = true;
             }
-            PlannedOpKind::VelloOnly { .. } => {
-                any_vello_work = true;
+            PlannedOpKind::SplitSdfAndVello { payload, .. } if phase == OpPhase::PreSdf => {
+                stage_payload(
+                    &mut scratch.pre_staged,
+                    payload,
+                    None,
+                    &mut culling_stats.shadow_ring_skipped,
+                    &scratch.shadows_arena,
+                    &scratch.quads_arena,
+                    &scratch.sprites_arena,
+                    &scratch.backdrop_prims_arena,
+                    &scratch.fg_prims_arena,
+                );
             }
+            PlannedOpKind::VelloOnly { bounds, .. } => {
+                scratch.pre_staged.push(StagedSdfDraw::Barrier {
+                    readback_domain: *bounds,
+                });
+            }
+            _ => {}
         }
     }
 
@@ -780,15 +823,24 @@ pub(super) fn try_plan_partial_incremental(
             continue;
         }
         match &scratch.ops[op_idx as usize] {
-            PlannedOpKind::PureSdf { payload, .. } => emit_payload(
-                batches,
-                SdfPassTarget::Post,
-                payload,
-                &scratch.shadows_arena,
-                &scratch.quads_arena,
-                &scratch.sprites_arena,
-                &scratch.fg_prims_arena,
-            ),
+            PlannedOpKind::PureSdf { payload, .. } => {
+                let item_patched = manifest
+                    .patched_items
+                    .iter()
+                    .any(|p| p.item_idx == item_idx);
+                let rects = (!item_patched).then_some(active_skip_rects).flatten();
+                stage_payload(
+                    &mut scratch.post_staged,
+                    payload,
+                    rects,
+                    &mut culling_stats.shadow_ring_skipped,
+                    &scratch.shadows_arena,
+                    &scratch.quads_arena,
+                    &scratch.sprites_arena,
+                    &scratch.backdrop_prims_arena,
+                    &scratch.fg_prims_arena,
+                );
+            }
             PlannedOpKind::PureSdfOpacityGroup {
                 dst_rect,
                 slot,
@@ -801,9 +853,9 @@ pub(super) fn try_plan_partial_incremental(
                 }
                 scratch.emitted_group_ops.push(op_idx);
                 if let (Some(slot), Some(tex_size)) = (*slot, tex_opt) {
-                    emit_opacity_group(
-                        batches,
-                        SdfPassTarget::Post,
+                    stage_opacity_group(
+                        &mut scratch.post_staged,
+                        &mut scratch.opacity_staged,
                         *dst_rect,
                         slot,
                         *opacity,
@@ -812,6 +864,7 @@ pub(super) fn try_plan_partial_incremental(
                         &scratch.shadows_arena,
                         &scratch.quads_arena,
                         &scratch.sprites_arena,
+                        &scratch.backdrop_prims_arena,
                         &scratch.fg_prims_arena,
                     );
                 }
@@ -820,10 +873,39 @@ pub(super) fn try_plan_partial_incremental(
         }
     }
 
+    let vp_size = (vp_rect[2].max(1.0), vp_rect[3].max(1.0));
+    culling_stats.cmdc_culled_draws += scratch.cdbr.compile_wave(
+        &scratch.pre_staged,
+        SdfPassTarget::Pre,
+        vp_size,
+        true,
+        batches,
+    );
+    culling_stats.cmdc_culled_draws += scratch.cdbr.compile_wave(
+        &scratch.post_staged,
+        SdfPassTarget::Post,
+        vp_size,
+        true,
+        batches,
+    );
+    if !scratch.opacity_staged.is_empty()
+        && batches.total_layer_blits() > 0
+        && let Some((ow, oh)) = tex_opt
+    {
+        scratch.cdbr.compile_wave(
+            &scratch.opacity_staged,
+            SdfPassTarget::Opacity,
+            (ow.max(1) as f32, oh.max(1) as f32),
+            false,
+            batches,
+        );
+    }
+
     Some(HybridPlan {
         any_vello_work,
         pure_sdf_ops_count,
         opacity_tex_size: batches.has_opacity().then_some(tex_opt).flatten(),
+        culling_stats,
     })
 }
 
@@ -939,46 +1021,59 @@ fn shift_rect4(r: &mut [f32; 4], dx: f32, dy: f32) {
     r[3] += dy;
 }
 
-pub(super) fn emit_payload(
-    batches: &mut SdfBatchBuffers,
-    target: SdfPassTarget,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_payload(
+    out: &mut Vec<StagedSdfDraw>,
     payload: &SdfPayload,
+    persistent_clear_rects: Option<&[[u32; 4]]>,
+    shadow_ring_skipped: &mut u32,
     shadows_arena: &[ShadowInstance],
     quads_arena: &[QuadInstance],
     sprites_arena: &[SpriteInstance],
+    backdrop_prims_arena: &[BackdropPrim],
     fg_prims_arena: &[ForegroundPrim],
 ) {
     match payload {
         SdfPayload::Element {
-            shadows,
-            backdrop_quads,
+            backdrop_prims,
             fg_prims,
         } => {
-            for &s in &shadows_arena[shadows.clone()] {
-                batches.push_shadow_to(target, s);
-            }
-            for &q in &quads_arena[backdrop_quads.clone()] {
-                batches.push_quad_to(target, q);
+            for &prim in &backdrop_prims_arena[backdrop_prims.clone()] {
+                match prim {
+                    BackdropPrim::Shadow(si) => {
+                        let s = shadows_arena[si];
+                        if let Some(rects) = persistent_clear_rects
+                            && should_skip_outer_shadow_for_clear_rects(&s, rects)
+                        {
+                            *shadow_ring_skipped += 1;
+                            continue;
+                        }
+                        out.push(StagedSdfDraw::Shadow(s));
+                    }
+                    BackdropPrim::Quad(qi) => out.push(StagedSdfDraw::Quad(quads_arena[qi])),
+                }
             }
             for &prim in &fg_prims_arena[fg_prims.clone()] {
                 match prim {
-                    ForegroundPrim::Quad(qi) => batches.push_quad_to(target, quads_arena[qi]),
-                    ForegroundPrim::Sprite(si) => batches.push_sprite_to(target, sprites_arena[si]),
+                    ForegroundPrim::Quad(qi) => out.push(StagedSdfDraw::Quad(quads_arena[qi])),
+                    ForegroundPrim::Sprite(si) => {
+                        out.push(StagedSdfDraw::Sprite(sprites_arena[si]))
+                    }
                 }
             }
         }
         SdfPayload::Scrollbar { quads } => {
             for q in quads.iter().flatten() {
-                batches.push_quad_to(target, *q);
+                out.push(StagedSdfDraw::Quad(*q));
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_opacity_group(
-    batches: &mut SdfBatchBuffers,
-    main_target: SdfPassTarget,
+pub(super) fn stage_opacity_group(
+    main_out: &mut Vec<StagedSdfDraw>,
+    opacity_out: &mut Vec<StagedSdfDraw>,
     dst_rect: [f32; 4],
     slot: OpacitySlotAlloc,
     opacity: f32,
@@ -987,16 +1082,21 @@ pub(super) fn emit_opacity_group(
     shadows_arena: &[ShadowInstance],
     quads_arena: &[QuadInstance],
     sprites_arena: &[SpriteInstance],
+    backdrop_prims_arena: &[BackdropPrim],
     fg_prims_arena: &[ForegroundPrim],
 ) {
+    let mut ignored_skips = 0_u32;
     for child in children {
-        emit_payload(
-            batches,
-            SdfPassTarget::Opacity,
+        // 离屏不透明度槽位每次重绘均以 `LoadOp::Clear(TRANSPARENT)` 清空，严禁跳过外阴影。
+        stage_payload(
+            opacity_out,
             &child.payload,
+            None,
+            &mut ignored_skips,
             shadows_arena,
             quads_arena,
             sprites_arena,
+            backdrop_prims_arena,
             fg_prims_arena,
         );
     }
@@ -1008,13 +1108,10 @@ pub(super) fn emit_opacity_group(
         (slot.x + slot.w) as f32 / tw,
         (slot.y + slot.h) as f32 / th,
     ];
-    batches.push_layer_blit_to(
-        main_target,
-        LayerBlitInstance {
-            dst_rect,
-            uv_rect,
-            clip_rect: dst_rect,
-            params: [opacity, 0.0, 0.0, 0.0],
-        },
-    );
+    main_out.push(StagedSdfDraw::LayerBlit(LayerBlitInstance {
+        dst_rect,
+        uv_rect,
+        clip_rect: dst_rect,
+        params: [opacity, 0.0, 0.0, 0.0],
+    }));
 }
