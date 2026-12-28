@@ -3,9 +3,9 @@
 //! 按需懒编译八条独立极简实例化管线（零动态数组、零循环展开爆炸）：
 //! - `quad_pipeline`：闭式四角独立圆角矩形、实线边框环与 2-stop sRGB 线性渐变；
 //! - `quad_dashed_pipeline`：虚线边框特化管线（仅当帧内存在虚线边框时按需编译，零启动编译开销）；
-//! - `shadow_ring_pipeline`：闭式单调包含锐利外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
-//! - `shadow_blur_pipeline`：解析高斯误差函数模糊圆角外阴影（uniform 步长防 FXC 展开）；
-//! - `shadow_sharp_offset_pipeline`：偏移圆角锐利外阴影（自适应轴无数组求积，仅极罕见场景按需编译）；
+//! - `shadow_ring_pipeline`：闭式单调包含锐利内外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
+//! - `shadow_blur_pipeline`：Spandrel 卷积分解四角圆角模糊外/内阴影（`96×96×32 R16Float` 3D LUT + 八分象限交换 `GL10` 及自动纯 `GL10` 回退）；
+//! - `shadow_sharp_offset_pipeline`：偏移圆角锐利外/内阴影（自适应轴无数组求积，仅极罕见场景按需编译）；
 //! - `sprite_pipeline`：`R8Unorm` 共享字形/仿射旋转图标精灵管线（最近邻/双线性双采样）；
 //! - `clear_pipeline`：全屏三角形无混合裁剪清屏管线，支撑零 `scratch` 纯 SDF 局部提交；
 //! - `layer_blit_pipeline`：纯 SDF 隔离不透明度组离屏图层贴回管线。
@@ -254,14 +254,14 @@ pub(super) enum QuadKind {
     Dashed,
 }
 
-/// 外阴影渲染管线分流类别（同类型连续实例自动合批，未用到的类别永不编译 PSO）。
+/// 阴影渲染管线分流类别（覆盖外阴影与 `inset` 内阴影；同类型连续实例自动合批，未用到的类别永不编译 PSO）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ShadowKind {
     /// 闭式单调包含锐利环（`C ⊆ S` / `S ⊆ C`）或无圆角矩形平移锐利阴影。
     Ring,
-    /// 高斯模糊外阴影（`sigma > 1e-4`）。
+    /// Spandrel 卷积分解高斯模糊外/内阴影（`sigma > 1e-4`）。
     Blur,
-    /// 偏移圆角锐利外阴影（非单调包含且存在圆角）。
+    /// 偏移圆角锐利外/内阴影（非单调包含且存在圆角）。
     SharpOffset,
 }
 

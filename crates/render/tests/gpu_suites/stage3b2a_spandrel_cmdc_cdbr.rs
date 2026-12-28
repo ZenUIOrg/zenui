@@ -482,7 +482,7 @@ fn stage3b2a_cmdc_culls_occluded_draws_behind_opaque_modal_with_0_lsb_parity() {
 }
 
 #[test]
-fn stage3b2a_cdbr_collapses_card_grid_draw_runs_with_0_lsb_parity() {
+fn stage3b2a_cdbr_collapses_card_grid_draw_runs_and_preserves_overlap_zorder() {
     let Some(ctx) = context() else {
         return;
     };

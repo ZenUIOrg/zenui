@@ -1,8 +1,8 @@
 //! 过绘消除与合批调度子系统：CMDC（512 B 不透明支配剔除）、阴影环脏区谓词与全影响域 CDBR（`#![forbid(unsafe_code)]`）。
 //!
 //! 全部变换与剔除决策遵守严格 0-LSB 等价不变量：
-//! - **CMDC（[`OpaqueDominanceMask`]）**：固定 512 字节 `64×64` 屏幕瓦片位图，仅由严格内缩 `1.0px`
-//!   的不透明根级圆角矩形标注完全覆写瓦片，仅当早期图元外扩 `1.0px` 包围盒所触及的全部瓦片位均为 `1`
+//! - **CMDC（[`OpaqueDominanceMask`]）**：固定 512 字节 `64×64` 屏幕瓦片位图，在根级波次中由严格内缩
+//!   `1.0px` 的不透明圆角矩形标注完全覆写瓦片，仅当早期图元外扩 `1.0px` 包围盒所触及的全部瓦片位均为 `1`
 //!   且未被任何回读屏障清空时才剔除；
 //! - **阴影环脏区谓词（[`should_skip_outer_shadow_for_clear_rects`]）**：仅限主目标 `PersistentTarget`
 //!   局部剪裁更新（绝不用于全帧或 `SdfOpacityScratch`/`filter`/`mask` 离屏重绘），当且仅当全部向外对齐
@@ -265,6 +265,16 @@ impl OpaqueDominanceMask {
     /// 回读屏障（`backdrop-filter` / `world_input_outset` / 非 `normal` 混合域）：
     /// 清除与外扩 `1.0px` 回读域相交的全部瓦片，确保屏障之后的图元绝不会被屏障前的遮挡体错误剔除。
     pub(super) fn clear_readback_domain(&mut self, domain: [f32; 4], vp_w: f32, vp_h: f32) {
+        if !(vp_w.is_finite()
+            && vp_h.is_finite()
+            && vp_w > 0.0
+            && vp_h > 0.0
+            && domain.iter().all(|v| v.is_finite()))
+        {
+            // 非有限坐标保守清空整张支配掩码，确保绝不跨未知回读域误剔除。
+            self.clear();
+            return;
+        }
         let Some((mask, ty0, ty1)) = intersecting_tile_span(domain, vp_w, vp_h) else {
             return;
         };
@@ -274,7 +284,7 @@ impl OpaqueDominanceMask {
         }
     }
 
-    /// 检查外扩 `1.0px` 后的图元影响域是否已被前景不透明瓦片 100% 覆盖（视口外空域视为已剔除）。
+    /// 检查外扩 `1.0px` 后的图元影响域是否已被前景不透明瓦片 100% 覆盖（空盒或视口外空域视为已剔除）。
     pub(super) fn is_fully_occluded(&self, bounds: [f32; 4], vp_w: f32, vp_h: f32) -> bool {
         if !(vp_w.is_finite()
             && vp_h.is_finite()
@@ -283,6 +293,9 @@ impl OpaqueDominanceMask {
             && bounds.iter().all(|v| v.is_finite()))
         {
             return false;
+        }
+        if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
+            return true;
         }
         let qx0 = (bounds[0] - 1.0).max(0.0);
         let qy0 = (bounds[1] - 1.0).max(0.0);
@@ -452,7 +465,7 @@ pub(super) fn should_skip_outer_shadow_for_clear_rects(
     if shadow.is_inset || clear_rects.is_empty() {
         return false;
     }
-    let cb = shadow.cutout_bounds;
+    let cb = split_shadow_bounds(shadow).content_bounds;
     if !cb.iter().all(|v| v.is_finite()) || !shadow.cutout_radii.iter().all(|v| v.is_finite()) {
         return false;
     }
@@ -460,7 +473,7 @@ pub(super) fn should_skip_outer_shadow_for_clear_rects(
     if inset_bounds[2] <= inset_bounds[0] || inset_bounds[3] <= inset_bounds[1] {
         return false;
     }
-    // 同心内缩 1.0px 后不人为缩窄半径：对单侧大圆角依然保持精确同心内缩包含判定。
+    // 精确同心内缩 1.0px 后逐角半径同步减 1.0（不做额外盒宽夹紧，保持单侧大圆角同心圆心不变）。
     let inset_radii = shadow.cutout_radii.map(|r| (r - 1.0).max(0.0));
     let mut saw_non_empty = false;
     for &[x, y, w, h] in clear_rects {
@@ -926,6 +939,11 @@ mod tests {
         mask.clear_readback_domain([80.0, 80.0, 120.0, 120.0], 640.0, 640.0);
         assert!(!mask.is_fully_occluded([70.0, 70.0, 130.0, 130.0], 640.0, 640.0));
         assert!(mask.is_fully_occluded([25.0, 25.0, 60.0, 60.0], 640.0, 640.0));
+        // 空盒在空掩码上也直接返回已剔除，而非外扩到 [-1, -1, 1, 1] 探测瓦片 (0, 0)。
+        assert!(OpaqueDominanceMask::new().is_fully_occluded([0.0; 4], 640.0, 640.0));
+        // 非有限回读域保守清空整张掩码，杜绝跨未知回读域误剔除。
+        mask.clear_readback_domain([f32::NAN, 0.0, 10.0, 10.0], 640.0, 640.0);
+        assert!(!mask.is_fully_occluded([25.0, 25.0, 60.0, 60.0], 640.0, 640.0));
     }
 
     #[test]

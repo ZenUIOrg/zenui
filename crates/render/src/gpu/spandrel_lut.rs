@@ -578,7 +578,8 @@ mod tests {
                 for s in [mid - dx, mid + dx] {
                     let t = s * s;
                     let d = rn - t;
-                    let x_max = (d * d) / (rn + (t * (2.0 * rn - t)).max(0.0).sqrt()).max(1e-6);
+                    let rad = t.max(0.0).sqrt() * (2.0 * rn - t).max(0.0).sqrt();
+                    let x_max = (d / (rn + rad).max(1e-6)) * d;
                     let dv = sv - t;
                     let gy = inv_sqrt_2pi * (-0.5 * dv * dv).exp();
                     let ix = gauss_cdf_diff_f32_wgsl(su_s2, (su - x_max) * inv_s2);
@@ -596,7 +597,8 @@ mod tests {
             let w = GL10_POS_WEIGHTS[i];
             for t in [mid - dx, mid + dx] {
                 let d = rn - t;
-                let x_max = (d * d) / (rn + (t * (2.0 * rn - t)).max(0.0).sqrt()).max(1e-6);
+                let rad = t.max(0.0).sqrt() * (2.0 * rn - t).max(0.0).sqrt();
+                let x_max = (d / (rn + rad).max(1e-6)) * d;
                 let dv = sv - t;
                 let gy = inv_sqrt_2pi * (-0.5 * dv * dv).exp();
                 let ix = gauss_cdf_diff_f32_wgsl(su_s2, (su - x_max) * inv_s2);
