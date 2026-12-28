@@ -1,22 +1,23 @@
-//! 元素前景（文字字形、矢量图标、选区/占位、装饰线、光标、原生复选框与外轮廓）的原生 GPU SDF 降级构建器。
+//! 元素前景（文字字形、彩色字形、2D 图像、矢量图标、选区/占位、装饰线、光标、原生复选框与外轮廓）的原生 GPU SDF 降级构建器。
 //!
-//! 严格按 `paint::paint_item`（CSS 2.2 Appendix E）的精确绘制顺序发射 `QuadInstance` 与 `SpriteInstance`：
+//! 严格按 `paint::paint_item`（CSS 2.2 Appendix E）的精确绘制顺序发射 `QuadInstance`、`ImageInstance` 与 `SpriteInstance`：
 //! 1. 原生 `<checkbox checked />` 指示块；
 //! 2. 单色矢量图标（支持 `animate-spin` 任意角度旋转与 `rtl:-scale-x-100` 水平镜像，图集按未旋转物理尺寸缓存一次）；
-//! 3. 元素自身 `overflow` 内边距盒裁剪（纯矩形直接收窄 `text_clip_phys`；圆形圆角当全部前景严格包含于圆角内时零裁剪降级）；
-//! 4. 选区高亮（经 `paint::disjoint_rect_union` 不相交分解）与 IME `PreeditUnderline`；
-//! 5. `::placeholder` 背景与前景色；
-//! 6. `Solid` / `Double` 文本装饰线（含 `propagated_decorations` 与 `AccessKey`）；
-//! 7. 单色 `TextRun` 字形（共享 `1024×1024 R8Unorm` 掩码图集，三态 `FontSmoothingVal` + 合成斜切 + 4 档亚像素 X）；
-//! 8. 文本光标（仅在 `caret_visible == true` 时发射实例，但分类判断不依赖闪烁态）；
-//! 9. 位于自身 `overflow` 裁剪之外的 `Solid` / `Auto` / `Dashed` 外轮廓。
+//! 3. 2D 图像叶节点（支持 `object-fit`、圆形四角精确解析圆角裁剪、`image-rendering` 与占位框）；
+//! 4. 元素自身 `overflow` 内边距盒裁剪（纯矩形直接收窄 `text_clip_phys`；圆形圆角当全部前景严格包含于圆角内时零裁剪降级）；
+//! 5. 选区高亮（经 `paint::disjoint_rect_union` 不相交分解）与 IME `PreeditUnderline`；
+//! 6. `::placeholder` 背景与前景色；
+//! 7. `Solid` / `Double` 文本装饰线（含 `propagated_decorations` 与 `AccessKey`）；
+//! 8. `TextRun` 字形（多页格式分离 `MaskR8` 单色字形 + `FontEmbolden` + 确定性缺字豆腐块，`ColorRgba8` 原生 `CBDT`/`CBLC`/`sbix` PNG 与 `COLRv0`/`COLRv1` 彩色字形）；
+//! 9. 文本光标（仅在 `caret_visible == true` 时发射实例，但分类判断不依赖闪烁态）；
+//! 10. 位于自身 `overflow` 裁剪之外的 `Solid` / `Auto` / `Dashed` 外轮廓。
 //!
-//! 任一不支持特性（图像、COLR/CBDT 彩色字形、缺失字形轮廓、`text-shadow`、`::selection` 覆写前景/装饰、
-//! 非实/双装饰线、超限字号/瓦片、图集溢出或祖先圆角裁边）一律原子回滚并退回 Vello。
+//! 任一不支持特性（`text-shadow`、`::selection` 覆写前景/装饰、非实/双装饰线、旋转图像、椭圆圆角图像、
+//! 超限字号/瓦片、图集溢出或祖先圆角裁边）一律原子回滚并退回 Vello。
 
 use std::ops::Range;
 
-use vello_gpu::kurbo::Rect as KurboRect;
+use vello_common::kurbo::Rect as KurboRect;
 use zenui_style::cascade::{BorderStyleVal, TextDecorationStyleVal};
 
 use crate::ColorGlyphFormat;
@@ -25,23 +26,29 @@ use crate::paint::{
     CornerRadii, disjoint_rect_union, effective_border_widths, outline_outer_corners,
 };
 use crate::scene::{
-    DecorationKind, DynamicColorOverride, IconPaint, PaintElement, PaintVisuals, ResolvedStyle,
-    SelectionDecorationPlan, double_decoration_metrics, effective_decoration_flags,
-    propagated_decoration_flags, resolve_selection_decoration_plan, scrollbar_gutter_insets,
+    DecorationKind, DynamicColorOverride, IconPaint, PaintElement, PaintVisuals, PositionedGlyph,
+    ResolvedStyle, SelectionDecorationPlan, TextRun, double_decoration_metrics,
+    effective_decoration_flags, propagated_decoration_flags, resolve_selection_decoration_plan,
+    scrollbar_gutter_insets,
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
-use super::sdf_atlas::{AtlasSlot, GlyphSmoothingMode, SdfMaskAtlas};
+use super::atlas_pool::MAX_TILE_DIM;
+use super::sdf_atlas::{
+    AtlasRect, AtlasSlot, ColorGlyphSlot, GlyphSmoothingMode, MonoGlyphMiss, SdfMaskAtlas,
+};
 use super::sdf_backdrop::all_rounded_clips_contain;
+use super::sdf_image::{ImageInstance, emit_image_foreground};
 use super::sdf_pipeline::{QuadInstance, SpriteInstance};
 use super::sdf_planner::{circular_phys_radii, intersect_rect4, rgba_to_f32, union_rect4};
 use super::{RenderPalette, resolve_color};
 
-/// 单条有序前景 SDF 原语索引（指向规划器复用的 `quads_arena` / `sprites_arena`）。
+/// 单条有序前景 SDF 原语索引（指向规划器复用的 `quads_arena` / `sprites_arena` / `images_arena`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ForegroundPrim {
     Quad(usize),
     Sprite(usize),
+    Image(usize),
 }
 
 /// 尝试将元素的前景完整降级为原生 GPU SDF 原语序列；失败时无损回滚全部暂存槽位。
@@ -49,6 +56,7 @@ pub(super) enum ForegroundPrim {
 pub(super) fn try_build_element_sdf_foreground(
     element: &PaintElement,
     caret_visible: bool,
+    lcd_is_bgr: Option<bool>,
     world_phys: [f32; 6],
     is_axis_aligned_positive: bool,
     clip_phys: [f32; 4],
@@ -57,14 +65,19 @@ pub(super) fn try_build_element_sdf_foreground(
     atlas: &mut SdfMaskAtlas,
     quads_arena: &mut Vec<QuadInstance>,
     sprites_arena: &mut Vec<SpriteInstance>,
+    images_arena: &mut Vec<ImageInstance>,
     prims_arena: &mut Vec<ForegroundPrim>,
+    glyph_fallbacks: &mut u64,
 ) -> Option<(Range<usize>, [f32; 4])> {
     let q_start = quads_arena.len();
     let s_start = sprites_arena.len();
+    let i_start = images_arena.len();
     let p_start = prims_arena.len();
+    let gf_start = *glyph_fallbacks;
     let Some(overall) = try_build_element_sdf_foreground_inner(
         element,
         caret_visible,
+        lcd_is_bgr,
         world_phys,
         is_axis_aligned_positive,
         clip_phys,
@@ -73,11 +86,15 @@ pub(super) fn try_build_element_sdf_foreground(
         atlas,
         quads_arena,
         sprites_arena,
+        images_arena,
         prims_arena,
+        glyph_fallbacks,
     ) else {
         quads_arena.truncate(q_start);
         sprites_arena.truncate(s_start);
+        images_arena.truncate(i_start);
         prims_arena.truncate(p_start);
+        *glyph_fallbacks = gf_start;
         return None;
     };
     Some((p_start..prims_arena.len(), overall))
@@ -87,6 +104,7 @@ pub(super) fn try_build_element_sdf_foreground(
 fn try_build_element_sdf_foreground_inner(
     element: &PaintElement,
     caret_visible: bool,
+    lcd_is_bgr: Option<bool>,
     world_phys: [f32; 6],
     is_axis_aligned_positive: bool,
     clip_phys: [f32; 4],
@@ -95,12 +113,10 @@ fn try_build_element_sdf_foreground_inner(
     atlas: &mut SdfMaskAtlas,
     quads: &mut Vec<QuadInstance>,
     sprites: &mut Vec<SpriteInstance>,
+    images: &mut Vec<ImageInstance>,
     prims: &mut Vec<ForegroundPrim>,
+    glyph_fallbacks: &mut u64,
 ) -> Option<[f32; 4]> {
-    if element.image.is_some() {
-        return None;
-    }
-
     let style = element.resolved;
     let visuals = element.paint_visuals.as_deref();
     let [a, _b, _c, d, tx, ty] = world_phys;
@@ -114,6 +130,7 @@ fn try_build_element_sdf_foreground_inner(
     // 旋转/镜像正交变换只允许纯单色图标叶节点（覆盖 `animate-spin` 与 `rtl:-scale-x-100`）。
     if !is_axis_aligned_positive {
         if element.checkbox_native_indicator
+            || element.image.is_some()
             || !element.text.is_empty()
             || !element.decorations.is_empty()
             || !element.propagated_decorations.is_empty()
@@ -201,7 +218,7 @@ fn try_build_element_sdf_foreground_inner(
         }
     }
 
-    // 6. 图标叶节点（轴对齐场景）。
+    // 6. 图标与图像叶节点（轴对齐场景）。
     if let Some(icon) = &element.icon {
         let icon_bounds = emit_icon_sprite(
             icon,
@@ -217,6 +234,24 @@ fn try_build_element_sdf_foreground_inner(
             prims,
         )?;
         overall = union_rect4(overall, icon_bounds);
+    }
+    if let Some(image) = &element.image {
+        let img_bounds = emit_image_foreground(
+            image,
+            sx,
+            sy,
+            tx,
+            ty,
+            clip_phys,
+            rounded_clips,
+            style,
+            visuals,
+            palette,
+            quads,
+            images,
+            prims,
+        )?;
+        overall = union_rect4(overall, img_bounds);
     }
 
     // 7. 文本背景选区、占位、装饰线、字形与内联光标（受自身 `overflow` 内边距盒裁剪）。
@@ -497,7 +532,7 @@ fn try_build_element_sdf_foreground_inner(
                 }
             }
 
-            // 文本阴影与单色字形 run。
+            // 文本阴影与字形 run（覆盖单色轮廓、`FontEmbolden`、缺字豆腐块与 COLR/CBDT/sbix 彩色字形）。
             if !element.text.is_empty() {
                 let active_shadows = if let Some(ph) = placeholder_override
                     && ph.text_shadows_explicit
@@ -512,17 +547,18 @@ fn try_build_element_sdf_foreground_inner(
                 if !uniform_scale {
                     return None;
                 }
-                if text_rgba[3] > 0 && text_stage_non_empty {
+                if text_rgba[3] > 0 {
                     let color_f32 = rgba_to_f32(text_rgba);
                     for run in element.text.iter() {
                         if run.font_size() <= 0.0 {
                             continue;
                         }
-                        if run.color_glyph_format() != ColorGlyphFormat::Monochrome {
+                        let phys_size = run.font_size() * sx;
+                        if !(phys_size.is_finite() && phys_size > 0.0) {
                             return None;
                         }
-                        let phys_size = run.font_size() * sx;
-                        if !(phys_size.is_finite() && phys_size > 0.0 && phys_size <= 128.0) {
+                        let format = run.color_glyph_format();
+                        if format == ColorGlyphFormat::Monochrome && phys_size > 256.0 {
                             return None;
                         }
                         let smoothing = GlyphSmoothingMode::from_style(run.font_smoothing());
@@ -535,8 +571,14 @@ fn try_build_element_sdf_foreground_inner(
                         } else {
                             0.0
                         };
+                        let embolden_amt_phys = if run.embolden() {
+                            (crate::paint::font_embolden_logical_amount(run.font_size())
+                                * f64::from(sx)) as f32
+                        } else {
+                            0.0
+                        };
                         let coords = run.normalized_coords();
-                        for glyph in run.glyphs() {
+                        for &glyph in run.glyphs() {
                             let px = f64::from(glyph.x) * f64::from(sx) + f64::from(tx);
                             let py = f64::from(glyph.y) * f64::from(sy) + f64::from(ty);
                             if !(px.is_finite() && py.is_finite()) {
@@ -550,43 +592,223 @@ fn try_build_element_sdf_foreground_inner(
                                 GlyphSmoothingMode::UnhintedSmooth
                                 | GlyphSmoothingMode::Aliased => py.floor(),
                             };
-                            let slot = atlas.get_or_rasterize_glyph(
-                                run.font(),
-                                glyph.id,
-                                phys_size,
-                                smoothing,
-                                subpixel_x,
-                                skew_tan,
-                                coords,
-                            )?;
-                            let AtlasSlot::Occupied(ar) = slot else {
-                                continue;
-                            };
-                            let gx0 = (px_floor as f32) + f32::from(ar.bearing_x);
-                            let gy0 = (py_base as f32) + f32::from(ar.bearing_y);
-                            let gw = f32::from(ar.w);
-                            let gh = f32::from(ar.h);
-                            let gb = [gx0, gy0, gx0 + gw, gy0 + gh];
-                            let clipped = intersect_rect4(gb, text_clip_phys);
-                            if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
-                                continue;
+
+                            if format == ColorGlyphFormat::Monochrome {
+                                let use_lcd = lcd_is_bgr
+                                    .filter(|_| smoothing == GlyphSmoothingMode::HintedSmooth);
+                                let glyph_res = if use_lcd.is_some() {
+                                    atlas.get_or_rasterize_lcd_glyph(
+                                        run.font(),
+                                        glyph.id,
+                                        phys_size,
+                                        smoothing,
+                                        subpixel_x,
+                                        skew_tan,
+                                        embolden_amt_phys,
+                                        coords,
+                                    )
+                                } else {
+                                    atlas.get_or_rasterize_glyph(
+                                        run.font(),
+                                        glyph.id,
+                                        phys_size,
+                                        smoothing,
+                                        subpixel_x,
+                                        skew_tan,
+                                        embolden_amt_phys,
+                                        coords,
+                                    )
+                                };
+                                match glyph_res {
+                                    Ok(AtlasSlot::Empty) => continue,
+                                    Ok(AtlasSlot::Occupied(ar)) => {
+                                        let mode_flag = if use_lcd == Some(true) {
+                                            1.0_f32
+                                        } else {
+                                            0.0_f32
+                                        };
+                                        push_atlas_glyph_sprite(
+                                            ar,
+                                            px_floor,
+                                            py_base,
+                                            mode_flag,
+                                            text_clip_phys,
+                                            rounded_clips,
+                                            color_f32,
+                                            sprites,
+                                            prims,
+                                            &mut text_stage_bounds,
+                                            &mut overall,
+                                        )?;
+                                    }
+                                    Err(MonoGlyphMiss::NoOutline) => {
+                                        *glyph_fallbacks += 1;
+                                        emit_tofu_sprite(
+                                            run,
+                                            glyph,
+                                            sx,
+                                            sy,
+                                            tx,
+                                            ty,
+                                            text_clip_phys,
+                                            rounded_clips,
+                                            color_f32,
+                                            atlas,
+                                            sprites,
+                                            prims,
+                                            &mut text_stage_bounds,
+                                            &mut overall,
+                                        )?;
+                                    }
+                                    Err(MonoGlyphMiss::OversizedOrFull) => return None,
+                                }
+                            } else {
+                                let slot = atlas.get_or_rasterize_color_glyph(
+                                    run.font(),
+                                    glyph.id,
+                                    phys_size,
+                                    smoothing,
+                                    subpixel_x,
+                                    skew_tan,
+                                    embolden_amt_phys,
+                                    text_rgba,
+                                    coords,
+                                )?;
+                                match slot {
+                                    ColorGlyphSlot::Empty => continue,
+                                    ColorGlyphSlot::Mono(ar) => {
+                                        push_atlas_glyph_sprite(
+                                            ar,
+                                            px_floor,
+                                            py_base,
+                                            0.0,
+                                            text_clip_phys,
+                                            rounded_clips,
+                                            color_f32,
+                                            sprites,
+                                            prims,
+                                            &mut text_stage_bounds,
+                                            &mut overall,
+                                        )?;
+                                    }
+                                    ColorGlyphSlot::Color {
+                                        rect: ar,
+                                        dest_rel_bounds,
+                                        use_linear: base_linear,
+                                        is_bitmap,
+                                    } => {
+                                        let gw = dest_rel_bounds[2] - dest_rel_bounds[0];
+                                        let gh = dest_rel_bounds[3] - dest_rel_bounds[1];
+                                        if !(gw.is_finite()
+                                            && gh.is_finite()
+                                            && gw > 0.0
+                                            && gh > 0.0)
+                                        {
+                                            continue;
+                                        }
+                                        let gx0 = (px as f32) + dest_rel_bounds[0];
+                                        let gy0 = (py as f32) + dest_rel_bounds[1];
+                                        let has_bitmap_skew = is_bitmap && skew_tan != 0.0;
+                                        let is_fractional = (gx0 - gx0.round()).abs() > 1e-3
+                                            || (gy0 - gy0.round()).abs() > 1e-3;
+                                        let use_linear =
+                                            base_linear || is_fractional || has_bitmap_skew;
+                                        let (origin_axis_x, axis_y_flags, uv_rect, gb) =
+                                            if use_linear {
+                                                // 向外各扩 1 个源纹素以对齐 `uv_padded()` 的透明保护环，避免双线性缩边或渗色。
+                                                let pad_x = gw / f32::from(ar.w.max(1));
+                                                let pad_y = gh / f32::from(ar.h.max(1));
+                                                let aw = gw + 2.0 * pad_x;
+                                                let ah = gh + 2.0 * pad_y;
+                                                if has_bitmap_skew {
+                                                    // 绕基线原点 `(px, py)` 施加与单色轮廓同向的水平斜切 `x' = x - skew_tan * y`。
+                                                    let rx0 = dest_rel_bounds[0] - pad_x;
+                                                    let ry0 = dest_rel_bounds[1] - pad_y;
+                                                    let ox = (px as f32) + rx0 - skew_tan * ry0;
+                                                    let oy = (py as f32) + ry0;
+                                                    let ay_x = -skew_tan * ah;
+                                                    let min_x = ox
+                                                        .min(ox + aw)
+                                                        .min(ox + ay_x)
+                                                        .min(ox + aw + ay_x);
+                                                    let max_x = ox
+                                                        .max(ox + aw)
+                                                        .max(ox + ay_x)
+                                                        .max(ox + aw + ay_x);
+                                                    (
+                                                        [ox, oy, aw, 0.0],
+                                                        [ay_x, ah, 1.0, 1.0],
+                                                        ar.uv_padded(),
+                                                        [min_x, oy, max_x, oy + ah],
+                                                    )
+                                                } else {
+                                                    let ox = gx0 - pad_x;
+                                                    let oy = gy0 - pad_y;
+                                                    (
+                                                        [ox, oy, aw, 0.0],
+                                                        [0.0, ah, 1.0, 1.0],
+                                                        ar.uv_padded(),
+                                                        [ox, oy, ox + aw, oy + ah],
+                                                    )
+                                                }
+                                            } else {
+                                                let ox = gx0.round();
+                                                let oy = gy0.round();
+                                                (
+                                                    [ox, oy, gw, 0.0],
+                                                    [0.0, gh, 0.0, 1.0],
+                                                    ar.uv_tight(),
+                                                    [ox, oy, ox + gw, oy + gh],
+                                                )
+                                            };
+                                        let clipped = intersect_rect4(gb, text_clip_phys);
+                                        if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
+                                            continue;
+                                        }
+                                        if !rounded_clips.is_empty()
+                                            && !all_rounded_clips_contain(
+                                                rounded_clips,
+                                                gb,
+                                                [0.0; 4],
+                                            )
+                                        {
+                                            return None;
+                                        }
+                                        text_stage_bounds = union_rect4(text_stage_bounds, gb);
+                                        overall = union_rect4(overall, clipped);
+                                        let si = sprites.len();
+                                        sprites.push(SpriteInstance {
+                                            page_kind: ar.kind,
+                                            page: ar.page,
+                                            origin_axis_x,
+                                            axis_y_flags,
+                                            uv_rect,
+                                            clip_rect: text_clip_phys,
+                                            color: [1.0, 1.0, 1.0, 1.0],
+                                        });
+                                        prims.push(ForegroundPrim::Sprite(si));
+                                    }
+                                    ColorGlyphSlot::NeedsTofu => {
+                                        *glyph_fallbacks += 1;
+                                        emit_tofu_sprite(
+                                            run,
+                                            glyph,
+                                            sx,
+                                            sy,
+                                            tx,
+                                            ty,
+                                            text_clip_phys,
+                                            rounded_clips,
+                                            color_f32,
+                                            atlas,
+                                            sprites,
+                                            prims,
+                                            &mut text_stage_bounds,
+                                            &mut overall,
+                                        )?;
+                                    }
+                                }
                             }
-                            if !rounded_clips.is_empty()
-                                && !all_rounded_clips_contain(rounded_clips, gb, [0.0; 4])
-                            {
-                                return None;
-                            }
-                            text_stage_bounds = union_rect4(text_stage_bounds, gb);
-                            overall = union_rect4(overall, clipped);
-                            let si = sprites.len();
-                            sprites.push(SpriteInstance {
-                                origin_axis_x: [gx0, gy0, gw, 0.0],
-                                axis_y_flags: [0.0, gh, 0.0, 0.0],
-                                uv_rect: ar.uv_tight(),
-                                clip_rect: text_clip_phys,
-                                color: color_f32,
-                            });
-                            prims.push(ForegroundPrim::Sprite(si));
                         }
                     }
                 }
@@ -903,6 +1125,8 @@ fn emit_icon_sprite(
 
     let si = sprites.len();
     sprites.push(SpriteInstance {
+        page_kind: ar.kind,
+        page: ar.page,
         origin_axis_x: [origin[0], origin[1], axis_x[0], axis_x[1]],
         axis_y_flags: [axis_y[0], axis_y[1], use_linear, 0.0],
         uv_rect,
@@ -911,6 +1135,119 @@ fn emit_icon_sprite(
     });
     prims.push(ForegroundPrim::Sprite(si));
     Some(clipped)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_atlas_glyph_sprite(
+    ar: AtlasRect,
+    px_floor: f64,
+    py_base: f64,
+    mode_flag: f32,
+    text_clip_phys: [f32; 4],
+    rounded_clips: &[([f32; 4], [f32; 4])],
+    color_f32: [f32; 4],
+    sprites: &mut Vec<SpriteInstance>,
+    prims: &mut Vec<ForegroundPrim>,
+    text_stage_bounds: &mut [f32; 4],
+    overall: &mut [f32; 4],
+) -> Option<()> {
+    let gx0 = (px_floor as f32) + f32::from(ar.bearing_x);
+    let gy0 = (py_base as f32) + f32::from(ar.bearing_y);
+    let gw = f32::from(ar.w);
+    let gh = f32::from(ar.h);
+    let gb = [gx0, gy0, gx0 + gw, gy0 + gh];
+    let clipped = intersect_rect4(gb, text_clip_phys);
+    if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
+        return Some(());
+    }
+    if !rounded_clips.is_empty() && !all_rounded_clips_contain(rounded_clips, gb, [0.0; 4]) {
+        return None;
+    }
+    *text_stage_bounds = union_rect4(*text_stage_bounds, gb);
+    *overall = union_rect4(*overall, clipped);
+    let si = sprites.len();
+    sprites.push(SpriteInstance {
+        page_kind: ar.kind,
+        page: ar.page,
+        origin_axis_x: [gx0, gy0, gw, 0.0],
+        axis_y_flags: [0.0, gh, 0.0, mode_flag],
+        uv_rect: ar.uv_tight(),
+        clip_rect: text_clip_phys,
+        color: color_f32,
+    });
+    prims.push(ForegroundPrim::Sprite(si));
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tofu_sprite(
+    run: &TextRun,
+    glyph: PositionedGlyph,
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+    text_clip_phys: [f32; 4],
+    rounded_clips: &[([f32; 4], [f32; 4])],
+    color_f32: [f32; 4],
+    atlas: &mut SdfMaskAtlas,
+    sprites: &mut Vec<SpriteInstance>,
+    prims: &mut Vec<ForegroundPrim>,
+    text_stage_bounds: &mut [f32; 4],
+    overall: &mut [f32; 4],
+) -> Option<()> {
+    let size = run.font_size().max(1.0);
+    let advance = glyph.advance.max(size * 0.25);
+    let inset = (advance * 0.12).min(size * 0.12);
+    let left = (glyph.x + inset) * sx + tx;
+    let right = (glyph.x + advance - inset) * sx + tx;
+    let top = (run.baseline() - size * 0.72) * sy + ty;
+    let bottom = (run.baseline() + size * 0.12) * sy + ty;
+    if !(left.is_finite() && right.is_finite() && top.is_finite() && bottom.is_finite()) {
+        return None;
+    }
+    if right <= left || bottom <= top {
+        return Some(());
+    }
+    let stroke_w = ((size * 0.08).clamp(1.0, 2.0) * sx).clamp(0.5, 4.0);
+    let half_pad = (stroke_w * 0.5).ceil();
+    let gx0 = (left - half_pad).floor();
+    let gy0 = (top - half_pad).floor();
+    let gx1 = (right + half_pad).ceil();
+    let gy1 = (bottom + half_pad).ceil();
+    let tw = (gx1 - gx0) as i64;
+    let th = (gy1 - gy0) as i64;
+    if tw <= 0 || th <= 0 {
+        return Some(());
+    }
+    if tw > i64::from(MAX_TILE_DIM) || th > i64::from(MAX_TILE_DIM) {
+        return None;
+    }
+    let ar = atlas.get_or_rasterize_tofu(tw as u16, th as u16, stroke_w)?;
+    let gw = f32::from(ar.w);
+    let gh = f32::from(ar.h);
+    let gb = [gx0, gy0, gx0 + gw, gy0 + gh];
+    let clipped = intersect_rect4(gb, text_clip_phys);
+    if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
+        return Some(());
+    }
+    if !rounded_clips.is_empty() && !all_rounded_clips_contain(rounded_clips, gb, [0.0; 4]) {
+        return None;
+    }
+    *text_stage_bounds = union_rect4(*text_stage_bounds, gb);
+    *overall = union_rect4(*overall, clipped);
+    let si = sprites.len();
+    sprites.push(SpriteInstance {
+        page_kind: ar.kind,
+        page: ar.page,
+        origin_axis_x: [gx0, gy0, gw, 0.0],
+        axis_y_flags: [0.0, gh, 0.0, 0.0],
+        uv_rect: ar.uv_tight(),
+        clip_rect: text_clip_phys,
+        color: color_f32,
+    });
+    prims.push(ForegroundPrim::Sprite(si));
+    Some(())
 }
 
 type RoundedClipPhys = ([f32; 4], [f32; 4]);

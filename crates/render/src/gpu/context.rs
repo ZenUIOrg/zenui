@@ -7,22 +7,24 @@ use vello_gpu::RenderTargetConfig as VelloTargetConfig;
 use wgpu::{Device, Queue, TextureFormat};
 use zenui_gpu::{
     BackendCapabilities, DeviceRequest, Extent3d, GpuAdapterInfo, GpuError, ReadbackPixels,
-    RenderBackend, RenderDevice, TextureFormat as GpuTextureFormat, TextureId as GpuTextureId,
+    RenderBackend, RenderDevice, SubpixelLayout, TextureFormat as GpuTextureFormat,
+    TextureId as GpuTextureId,
 };
 
 use super::wgpu_backend::{WgpuBackend, WgpuDevice};
 use super::wgpu_conv::to_wgpu_format;
 
-/// 渲染目标的物理像素格式与尺寸。
+/// 渲染目标的物理像素格式、尺寸与每表面子像素条纹排布。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RenderTargetConfig {
     pub(super) format: TextureFormat,
     pub(super) width: u16,
     pub(super) height: u16,
+    pub(super) subpixel_layout: SubpixelLayout,
 }
 
 impl RenderTargetConfig {
-    /// 只接受 `Bgra8Unorm` 与 `Bgra8UnormSrgb`，并要求非零尺寸。
+    /// 只接受 `Bgra8Unorm` 与 `Bgra8UnormSrgb`，并要求非零尺寸（默认 `SubpixelLayout::Unknown` 灰阶文本）。
     pub fn new(format: TextureFormat, width: u16, height: u16) -> Result<Self, RenderError> {
         if !matches!(
             format,
@@ -37,7 +39,21 @@ impl RenderTargetConfig {
             format,
             width,
             height,
+            subpixel_layout: SubpixelLayout::Unknown,
         })
+    }
+
+    /// 绑定当前表面所在显示器的子像素条纹排布（不透明主目标且设备支持双源混合时启用原生 LCD 文本）。
+    #[must_use]
+    pub const fn with_subpixel_layout(mut self, subpixel_layout: SubpixelLayout) -> Self {
+        self.subpixel_layout = subpixel_layout;
+        self
+    }
+
+    /// 返回当前表面配置的子像素条纹排布。
+    #[must_use]
+    pub const fn subpixel_layout(self) -> SubpixelLayout {
+        self.subpixel_layout
     }
 
     /// 从后端无关的 [`GpuTextureFormat`] 构造目标配置；仅接受 `Bgra8Unorm` 与 `Bgra8UnormSrgb` 且尺寸非零。

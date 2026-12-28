@@ -2509,6 +2509,7 @@ dependencies = [
  "icu_segmenter",
  "parley",
  "parley_engine",
+ "png",
  "pollster",
  "skrifa",
  "taffy",

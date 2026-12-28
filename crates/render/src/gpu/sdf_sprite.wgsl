@@ -1,5 +1,5 @@
 // ============================================================================
-// Pipeline 5: 实例化 R8Unorm 单色字形与仿射旋转图标精灵管线
+// Pipeline 5: 多页实例化字形/图标/彩色字形精灵管线（R8Unorm 掩码 + Rgba8Unorm 预乘彩色）
 // ============================================================================
 
 @group(1) @binding(0)
@@ -15,13 +15,13 @@ struct SpriteVsIn {
     @builtin(vertex_index) vi: u32,
     // [origin_x, origin_y, axis_x.x, axis_x.y]（物理像素）
     @location(0) origin_axis_x: vec4<f32>,
-    // [axis_y.x, axis_y.y, use_linear (> 0.5 启用双线性，否则最近邻), 0.0]
+    // [axis_y.x, axis_y.y, use_linear (> 0.5 双线性), sprite_mode (0.0 = R8 掩码着色, 1.0 = RGBA 预乘彩色)]
     @location(1) axis_y_flags: vec4<f32>,
     // [u0, v0, u1, v1]（1024x1024 图集归一化 UV）
     @location(2) uv_rect: vec4<f32>,
     // 物理像素裁剪盒 [x0, y0, x1, y1]
     @location(3) clip_rect: vec4<f32>,
-    // 直通 RGBA 颜色 [0..1]
+    // R8 模式：直通 RGBA 着色；RGBA 模式：color.a 为不透明度调制因子
     @location(4) color: vec4<f32>,
 };
 
@@ -30,7 +30,7 @@ struct SpriteVsOut {
     @location(0) uv: vec2<f32>,
     @location(1) clip_rect: vec4<f32>,
     @location(2) color: vec4<f32>,
-    @location(3) use_linear: f32,
+    @location(3) flags: vec2<f32>,
 };
 
 @vertex
@@ -47,18 +47,25 @@ fn vs_sprite(in: SpriteVsIn) -> SpriteVsOut {
     out.uv = mix(in.uv_rect.xy, in.uv_rect.zw, vec2<f32>(u, v));
     out.clip_rect = in.clip_rect;
     out.color = in.color;
-    out.use_linear = in.axis_y_flags.z;
+    out.flags = in.axis_y_flags.zw;
     return out;
 }
 
 @fragment
 fn fs_sprite(in: SpriteVsOut) -> @location(0) vec4<f32> {
     // 两条采样均位于一致控制流内，满足 WGSL 隐式导数一致性校验。
-    let cov_nearest = textureSample(t_atlas, s_nearest, in.uv).r;
-    let cov_linear = textureSample(t_atlas, s_linear, in.uv).r;
-    let cov = select(cov_nearest, cov_linear, in.use_linear > 0.5);
+    let s_nearest_val = textureSample(t_atlas, s_nearest, in.uv);
+    let s_linear_val = textureSample(t_atlas, s_linear, in.uv);
+    let texel = select(s_nearest_val, s_linear_val, in.flags.x > 0.5);
     let clip_cov = box_pixel_coverage(in.position.xy, in.clip_rect);
-    let a = in.color.a * cov * clip_cov;
+    if in.flags.y >= 0.5 {
+        let out_rgba = texel * (in.color.a * clip_cov);
+        if out_rgba.a <= 0.0 && max(out_rgba.r, max(out_rgba.g, out_rgba.b)) <= 0.0 {
+            discard;
+        }
+        return out_rgba;
+    }
+    let a = in.color.a * texel.r * clip_cov;
     if a <= 0.0 {
         discard;
     }

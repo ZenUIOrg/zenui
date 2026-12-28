@@ -1,6 +1,6 @@
 # 彩色字形与 Emoji
 
-本页是彩色字形、Emoji 与字体 fallback 的 canonical 页面：文本 run 如何报告字体声明的彩色格式、glifo/vello 如何绘制、无法绘制时如何显式回退，以及缓存与辅助功能边界。文本排版与显示映射见[文本排版参考](文本排版参考.md)，字体资产契约见 [ADR-0021](../adr/0021-text-assets-contract.md)，决策见 [ADR-0061](../adr/0061-color-glyphs-and-emoji-fallback.md)。
+本页是彩色字形、Emoji 与字体 fallback 的 canonical 页面：文本 run 如何报告字体声明的彩色格式、原生 SDF 图集路径与回退路径如何绘制、无法绘制时如何显式回退，以及缓存与辅助功能边界。文本排版与显示映射见[文本排版参考](文本排版参考.md)，字体资产契约见 [ADR-0021](../adr/0021-text-assets-contract.md)，决策见 [ADR-0061](../adr/0061-color-glyphs-and-emoji-fallback.md)。
 
 本页只描述 `main` 上已实现的行为。富文本、内嵌图片与 SVG-in-text 仍不在范围内。
 
@@ -26,16 +26,17 @@
 
 ## 绘制与回退
 
-绘制使用 glifo 的 COLR > 位图 > 轮廓级联：
+绘制采用统一的 COLR > 位图 > 轮廓级联（常规文本与标准 UI 走零 Vello 原生 SDF 多页 `ColorRgba8`/`MaskR8` 图集路径，涉及滤镜/裁剪等回退元素走 glifo/`vello_gpu` 路径并保持一致语义）：
 
-- COLR 字形按 CPAL 调色板绘制，调色板的 alpha 与底层混合；`0xFFFF` 调色板项使用当前文本色。
-- CBDT/CBLC 与 sbix 的 PNG 位图经 glifo 字形图集上传后绘制。Vello GPU 不支持直接绘制 `Pixmap` 图像源，因此位图 run 必须使用图集路径。
-- 位图数据是原始 BGRA、掩码或无法解码时，glifo 回退到字形轮廓；字体没有可见轮廓时空位会被填空，因此绘制层先检查能力。
+- `COLRv0`/`COLRv1` 字形按 CPAL 调色板与 `ColorPainter` 绘制（支持线性/径向/扫描渐变、变换/裁剪栈与全套 OpenType 合成模式），调色板的 alpha 与底层混合；`0xFFFF` 调色板项使用当前文本色。
+- `CBDT`/`CBLC` 与 `sbix` 的 PNG 位图经原生 PNG 解码器（回退路径经 glifo 图集）转为预乘 `RGBA8` 并上传至当前设备代际的多页 Shelf-LRU `ColorRgba8` 图集页后绘制。
+- 位图数据是原始 BGRA、掩码或无法解码时，回退到字形轮廓；字体没有可见轮廓时空位会被填空，因此绘制层先检查能力。
+- 伪粗体（`FontEmbolden`）在两条路径下一致对字形轮廓执行描边扩展。
 
 无法绘制时不会让整帧失败，也不会留白：绘制层在字形位置画一个确定性的替换标记（描边矩形加对角线），使用当前文本色与不透明度。替换标记出现在以下情况：
 
 - 字形没有任何轮廓，且没有可绘制的彩色表示（例如只有不支持的原始位图数据）；
-- PNG 位图字形的字号超过字形图集的缓存上限（128 ppem）。超过上限时 glifo 会改走 Vello GPU 不支持的 `Pixmap` 路径，因此按显式替换处理。
+- PNG 位图字形的字号超过字形图集的缓存上限（128 ppem）。超过上限时按显式替换处理，避免超大位图绕过图集上限。
 
 `PaintStats::glyph_fallbacks()` 报告最近一次 `render_prepared` 中以替换标记绘制的字形数。替换标记只用于绘制，不进入命中、caret、selection 或 UIA 几何。
 
@@ -51,7 +52,7 @@
 
 - shaping 缓存按文本、字号、字重、行高、字距、断行、换行、截断、对齐与装饰区分；同一文本的不同字号不会复用整形结果。
 - 绘制记录按元素载荷比较，文本 run 的身份包含字体句柄、字号、variation、字形位置与 `ColorGlyphFormat`；字体或格式变化不会复用另一个 run 的绘制记录。
-- 彩色 run 的字形图集属于当前 `vello_gpu::Resources`：缓存键包含字体身份、glyph、字号、variation、上下文颜色与格式分支，图集随渲染器实例的设备代际重建。设备丢失后新渲染器重新缓存并重绘，像素结果一致。
+- 彩色与单色字形图集属于当前渲染器的设备代际（原生路径使用 `SdfMaskAtlas` 的多页格式分离 Shelf-LRU `ColorRgba8`/`MaskR8`/`LcdRgba8` 池，回退路径使用 `vello_gpu::Resources`）：缓存键包含字体身份、glyph、字号、variation、伪粗体标志、上下文颜色与格式分支，图集随渲染器实例的设备代际重建。设备丢失后新渲染器重新缓存并重绘，像素结果一致。
 - 字体资产是不可变的缓存输入；改变资产或 fallback 链需要新的 `SceneCache`，不会把旧字形的缓存键迁移到新字体。
 
 ## 明确限制

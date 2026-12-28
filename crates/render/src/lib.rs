@@ -11,7 +11,7 @@
 //! 布局；场景不持有闭包、平台句柄或第二棵可修改界面树，也不读取运行时内部。
 //!
 //! 本 crate 依赖 `zenui-gpu`、`zenui-presentation` 与 `zenui-style`；Taffy、Parley、glifo、
-//! skrifa 与过渡期 `vello_gpu`/`wgpu` 适配器只在这里接入。它不依赖 runtime、host、
+//! skrifa、png 与过渡期 `vello_gpu`/`wgpu` 适配器只在这里接入。它不依赖 runtime、host、
 //! windows 或 facade；`scene`、`PaintSink` 与 `zenui-gpu` 共同构成替换渲染后端的 seam。
 //!
 //! 模块按职责拆分：`layout` 是 Taffy 布局与几何，`text` 是整形、测量与彩色

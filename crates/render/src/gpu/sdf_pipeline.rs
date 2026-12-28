@@ -1,12 +1,14 @@
 //! 原生 GPU 实例化 SDF 渲染管线（`#![forbid(unsafe_code)]`）。
 //!
-//! 按需懒编译八条独立极简实例化管线（零动态数组、零循环展开爆炸）：
+//! 按需懒编译十条独立极简实例化管线（零动态数组、零循环展开爆炸）：
 //! - `quad_pipeline`：闭式四角独立圆角矩形、实线边框环与 2-stop sRGB 线性渐变；
 //! - `quad_dashed_pipeline`：虚线边框特化管线（仅当帧内存在虚线边框时按需编译，零启动编译开销）；
 //! - `shadow_ring_pipeline`：闭式单调包含锐利内外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
 //! - `shadow_blur_pipeline`：Spandrel 卷积分解四角圆角模糊外/内阴影（`96×96×32 R16Float` 3D LUT + 八分象限交换 `GL10` 及自动纯 `GL10` 回退）；
 //! - `shadow_sharp_offset_pipeline`：偏移圆角锐利外/内阴影（自适应轴无数组求积，仅极罕见场景按需编译）；
-//! - `sprite_pipeline`：`R8Unorm` 共享字形/仿射旋转图标精灵管线（最近邻/双线性双采样）；
+//! - `sprite_pipeline`：多页格式分离 `MaskR8` / `ColorRgba8` 字形与仿射旋转图标精灵管线（最近邻/双线性双采样）；
+//! - `lcd_text_pipeline`：双源混合 `LcdRgba8` 亚像素文本管线（静态门控仅在支持 `dual_source_blending` 且不透明主目标启用）；
+//! - `image_pipeline`：原生 2D 图像与外部 [`zenui_gpu::SurfaceLease`] 纹理管线（`object-fit` + 四角精确解析圆角裁剪）；
 //! - `clear_pipeline`：全屏三角形无混合裁剪清屏管线，支撑零 `scratch` 纯 SDF 局部提交；
 //! - `layer_blit_pipeline`：纯 SDF 隔离不透明度组离屏图层贴回管线。
 //!
@@ -14,6 +16,7 @@
 //! 单帧内 Pre-Vello、Post-Vello 与离屏不透明度阶段共享同一组可自动扩容的 GPU 实例缓冲，
 //! 每帧最多一次 `queue.write_buffer` 上传，杜绝多阶段写入覆盖竞态。
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use zenui_gpu::{
@@ -26,7 +29,12 @@ use zenui_gpu::{
     VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
+use super::atlas_pool::AtlasPageKind;
 use super::sdf_atlas::SdfMaskAtlas;
+use super::sdf_image::{
+    IMAGE_STRIDE, ImageInstance, create_image_pipeline, create_lcd_text_pipeline,
+    create_sprite_pipeline, pack_image,
+};
 use super::spandrel_lut::{SPANDREL_LUT_UV_DIM, SpandrelLutGpu};
 use super::wgpu_backend::WgpuDevice;
 
@@ -86,10 +94,6 @@ const WGSL_SDF_SHADOW_SHARP_OFFSET: &str = concat!(
     include_str!("sdf_common.wgsl"),
     include_str!("sdf_shadow_sharp_offset.wgsl")
 );
-const WGSL_SDF_SPRITE: &str = concat!(
-    include_str!("sdf_common.wgsl"),
-    include_str!("sdf_sprite.wgsl")
-);
 const WGSL_SDF_LAYER: &str = concat!(
     include_str!("sdf_common.wgsl"),
     include_str!("sdf_layer.wgsl")
@@ -113,137 +117,41 @@ fn fs_clear() -> @location(0) vec4<f32> {
 
 const QUAD_STRIDE: u64 = 112;
 const SHADOW_STRIDE: u64 = 112;
-const SPRITE_STRIDE: u64 = 80;
+pub(super) const SPRITE_STRIDE: u64 = 80;
 const LAYER_BLIT_STRIDE: u64 = 64;
 const VIEWPORT_UNIFORM_SIZE: u64 = 48;
 const INTEGRAL_CAP_STEPS: u32 = 16;
 
+const fn f32x4_attr(slot: u32) -> VertexAttribute {
+    VertexAttribute {
+        format: VertexFormat::Float32x4,
+        offset: (slot as u64) * 16,
+        shader_location: slot,
+    }
+}
+
 const QUAD_ATTRS: [VertexAttribute; 7] = [
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 0,
-        shader_location: 0,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 16,
-        shader_location: 1,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 32,
-        shader_location: 2,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 48,
-        shader_location: 3,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 64,
-        shader_location: 4,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 80,
-        shader_location: 5,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 96,
-        shader_location: 6,
-    },
+    f32x4_attr(0),
+    f32x4_attr(1),
+    f32x4_attr(2),
+    f32x4_attr(3),
+    f32x4_attr(4),
+    f32x4_attr(5),
+    f32x4_attr(6),
 ];
 
-const SHADOW_ATTRS: [VertexAttribute; 7] = [
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 0,
-        shader_location: 0,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 16,
-        shader_location: 1,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 32,
-        shader_location: 2,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 48,
-        shader_location: 3,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 64,
-        shader_location: 4,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 80,
-        shader_location: 5,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 96,
-        shader_location: 6,
-    },
+const SHADOW_ATTRS: [VertexAttribute; 7] = QUAD_ATTRS;
+
+pub(super) const SPRITE_ATTRS: [VertexAttribute; 5] = [
+    f32x4_attr(0),
+    f32x4_attr(1),
+    f32x4_attr(2),
+    f32x4_attr(3),
+    f32x4_attr(4),
 ];
 
-const SPRITE_ATTRS: [VertexAttribute; 5] = [
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 0,
-        shader_location: 0,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 16,
-        shader_location: 1,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 32,
-        shader_location: 2,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 48,
-        shader_location: 3,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 64,
-        shader_location: 4,
-    },
-];
-
-const LAYER_BLIT_ATTRS: [VertexAttribute; 4] = [
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 0,
-        shader_location: 0,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 16,
-        shader_location: 1,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 32,
-        shader_location: 2,
-    },
-    VertexAttribute {
-        format: VertexFormat::Float32x4,
-        offset: 48,
-        shader_location: 3,
-    },
-];
+const LAYER_BLIT_ATTRS: [VertexAttribute; 4] =
+    [f32x4_attr(0), f32x4_attr(1), f32x4_attr(2), f32x4_attr(3)];
 
 /// 圆角矩形渲染管线分流类别（未出现虚线边框时永不编译虚线特化 PSO）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -293,18 +201,22 @@ pub(super) struct ShadowInstance {
     pub(super) shadow_radii: [f32; 4],
 }
 
-/// 单个实例化 `R8Unorm` 字形或仿射旋转图标精灵图元（80 B）。
+/// 单个实例化多页图集字形或仿射旋转图标精灵图元（80 B 顶点数据 + 所属图集页索引）。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SpriteInstance {
+    /// 所属图集池格式分类（`MaskR8` / `ColorRgba8`）。
+    pub(super) page_kind: AtlasPageKind,
+    /// 所属多页图集页索引。
+    pub(super) page: u16,
     /// `[origin_x, origin_y, axis_x.x, axis_x.y]`（物理像素）。
     pub(super) origin_axis_x: [f32; 4],
-    /// `[axis_y.x, axis_y.y, use_linear (> 0.5 双线性), 0.0]`。
+    /// `[axis_y.x, axis_y.y, use_linear (> 0.5 双线性), mode (R8=0 / ColorRgba8=1 / LcdRgba8: 0=RGB, 1=BGR)]`。
     pub(super) axis_y_flags: [f32; 4],
     /// `[u0, v0, u1, v1]`（1024×1024 图集归一化 UV）。
     pub(super) uv_rect: [f32; 4],
     /// 物理像素裁剪盒 `[x0, y0, x1, y1]`。
     pub(super) clip_rect: [f32; 4],
-    /// 直通 RGBA 颜色 `[0..1]`。
+    /// 直通 RGBA 颜色 `[0..1]`（`ColorRgba8` 模式仅用 `.a` 作不透明度因子）。
     pub(super) color: [f32; 4],
 }
 
@@ -317,12 +229,26 @@ pub(super) struct LayerBlitInstance {
     pub(super) params: [f32; 4],
 }
 
-/// 单个 SDF 阶段内的保序合批绘制段（保持阴影、矩形、精灵与不透明度贴回之间的精确 Z-order）。
+/// 单个 SDF 阶段内的保序合批绘制段（保持阴影、矩形、图像、精灵与不透明度贴回之间的精确 Z-order）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SdfDrawRun {
-    Quads { kind: QuadKind, range: Range<u32> },
-    Shadows { kind: ShadowKind, range: Range<u32> },
-    Sprites(Range<u32>),
+    Quads {
+        kind: QuadKind,
+        range: Range<u32>,
+    },
+    Shadows {
+        kind: ShadowKind,
+        range: Range<u32>,
+    },
+    Sprites {
+        page_kind: AtlasPageKind,
+        page: u16,
+        range: Range<u32>,
+    },
+    Images {
+        texture_id: u64,
+        range: Range<u32>,
+    },
     LayerBlits(Range<u32>),
 }
 
@@ -340,10 +266,12 @@ pub(super) struct SdfBatchBuffers {
     quad_bytes: Vec<u8>,
     shadow_bytes: Vec<u8>,
     sprite_bytes: Vec<u8>,
+    image_bytes: Vec<u8>,
     layer_blit_bytes: Vec<u8>,
     quad_count: u32,
     shadow_count: u32,
     sprite_count: u32,
+    image_count: u32,
     layer_blit_count: u32,
     pub(super) pre_runs: Vec<SdfDrawRun>,
     pub(super) post_runs: Vec<SdfDrawRun>,
@@ -355,10 +283,12 @@ impl SdfBatchBuffers {
         self.quad_bytes.clear();
         self.shadow_bytes.clear();
         self.sprite_bytes.clear();
+        self.image_bytes.clear();
         self.layer_blit_bytes.clear();
         self.quad_count = 0;
         self.shadow_count = 0;
         self.sprite_count = 0;
+        self.image_count = 0;
         self.layer_blit_count = 0;
         self.pre_runs.clear();
         self.post_runs.clear();
@@ -434,12 +364,40 @@ impl SdfBatchBuffers {
         self.sprite_count += 1;
         pack_sprite(&mut self.sprite_bytes, inst);
         let runs = self.runs_mut(target);
-        if let Some(SdfDrawRun::Sprites(range)) = runs.last_mut()
+        if let Some(SdfDrawRun::Sprites {
+            page_kind,
+            page,
+            range,
+        }) = runs.last_mut()
+            && *page_kind == inst.page_kind
+            && *page == inst.page
             && range.end == idx
         {
             range.end = idx + 1;
         } else {
-            runs.push(SdfDrawRun::Sprites(idx..(idx + 1)));
+            runs.push(SdfDrawRun::Sprites {
+                page_kind: inst.page_kind,
+                page: inst.page,
+                range: idx..(idx + 1),
+            });
+        }
+    }
+
+    pub(super) fn push_image_to(&mut self, target: SdfPassTarget, inst: ImageInstance) {
+        let idx = self.image_count;
+        self.image_count += 1;
+        pack_image(&mut self.image_bytes, inst);
+        let runs = self.runs_mut(target);
+        if let Some(SdfDrawRun::Images { texture_id, range }) = runs.last_mut()
+            && *texture_id == inst.texture_id
+            && range.end == idx
+        {
+            range.end = idx + 1;
+        } else {
+            runs.push(SdfDrawRun::Images {
+                texture_id: inst.texture_id,
+                range: idx..(idx + 1),
+            });
         }
     }
 
@@ -467,6 +425,10 @@ impl SdfBatchBuffers {
 
     pub(super) const fn total_sprites(&self) -> u32 {
         self.sprite_count
+    }
+
+    pub(super) const fn total_images(&self) -> u32 {
+        self.image_count
     }
 
     pub(super) const fn total_layer_blits(&self) -> u32 {
@@ -657,41 +619,6 @@ fn create_shadow_pipeline(
         .expect("sdf shadow pipeline")
 }
 
-fn create_sprite_pipeline(
-    device: &impl RenderDevice,
-    vp_bgl: BindSlotLayoutId,
-    atlas_bgl: BindSlotLayoutId,
-    format: TextureFormat,
-) -> RenderPipelineId {
-    device
-        .create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("zenui sdf sprite pipeline"),
-            bind_slot_layouts: &[vp_bgl, atlas_bgl],
-            root_constants_bytes: 0,
-            shader: ShaderModuleDescriptor {
-                label: Some("zenui sdf sprite shader"),
-                source: ShaderSourcePayload::Wgsl(WGSL_SDF_SPRITE),
-                vertex_entry: Some("vs_sprite"),
-                fragment_entry: Some("fs_sprite"),
-                compute_entry: None,
-                sha256: None,
-            },
-            vertex_buffers: &[VertexBufferLayout {
-                array_stride: SPRITE_STRIDE,
-                step_mode: VertexStepMode::Instance,
-                attributes: &SPRITE_ATTRS,
-            }],
-            topology: PrimitiveTopology::TriangleStrip,
-            color_targets: &[ColorTargetState {
-                format,
-                blend: BlendMode::PremultipliedSrcOver,
-                write_mask: ColorWrites::ALL,
-            }],
-            depth_stencil: None,
-        })
-        .expect("sdf sprite pipeline")
-}
-
 fn create_clear_pipeline(
     device: &impl RenderDevice,
     vp_bgl: BindSlotLayoutId,
@@ -773,6 +700,9 @@ pub(super) struct SdfPipelines {
     shadow_blur_pipeline: Option<RenderPipelineId>,
     shadow_sharp_offset_pipeline: Option<RenderPipelineId>,
     sprite_pipeline: Option<RenderPipelineId>,
+    lcd_text_pipeline: Option<RenderPipelineId>,
+    lcd_text_failed: bool,
+    image_pipeline: Option<RenderPipelineId>,
     clear_pipeline: Option<RenderPipelineId>,
     layer_blit_pipeline: Option<RenderPipelineId>,
     viewport_buffer: BufferId,
@@ -787,6 +717,8 @@ pub(super) struct SdfPipelines {
     shadow_capacity: u64,
     sprite_buffer: Option<BufferId>,
     sprite_capacity: u64,
+    image_buffer: Option<BufferId>,
+    image_capacity: u64,
     layer_blit_buffer: Option<BufferId>,
     layer_blit_capacity: u64,
 }
@@ -800,6 +732,8 @@ impl Drop for SdfPipelines {
             self.shadow_blur_pipeline,
             self.shadow_sharp_offset_pipeline,
             self.sprite_pipeline,
+            self.lcd_text_pipeline,
+            self.image_pipeline,
             self.clear_pipeline,
             self.layer_blit_pipeline,
         ]
@@ -818,6 +752,7 @@ impl Drop for SdfPipelines {
             self.quad_buffer,
             self.shadow_buffer,
             self.sprite_buffer,
+            self.image_buffer,
             self.layer_blit_buffer,
         ]
         .into_iter()
@@ -922,6 +857,9 @@ impl SdfPipelines {
             shadow_blur_pipeline: None,
             shadow_sharp_offset_pipeline: None,
             sprite_pipeline: None,
+            lcd_text_pipeline: None,
+            lcd_text_failed: false,
+            image_pipeline: None,
             clear_pipeline: None,
             layer_blit_pipeline: None,
             viewport_buffer,
@@ -936,6 +874,8 @@ impl SdfPipelines {
             shadow_capacity: 0,
             sprite_buffer: None,
             sprite_capacity: 0,
+            image_buffer: None,
+            image_capacity: 0,
             layer_blit_buffer: None,
             layer_blit_capacity: 0,
         }
@@ -945,12 +885,44 @@ impl SdfPipelines {
         self.format
     }
 
+    pub(super) const fn viewport_bg(&self) -> BindGroupId {
+        self.viewport_bg
+    }
+
+    #[cfg(test)]
+    pub(super) const fn viewport_bg_layout(&self) -> BindSlotLayoutId {
+        self.vp_bgl
+    }
+
     pub(super) const fn atlas_bgl(&self) -> BindSlotLayoutId {
         self.atlas_bgl
     }
 
     pub(super) const fn layer_bgl(&self) -> BindSlotLayoutId {
         self.layer_bgl
+    }
+
+    pub(super) fn ensure_image_pipeline(&mut self) -> RenderPipelineId {
+        *self.image_pipeline.get_or_insert_with(|| {
+            create_image_pipeline(&self.device, self.vp_bgl, self.atlas_bgl, self.format)
+        })
+    }
+
+    pub(super) fn upload_viewport_for_size(
+        &mut self,
+        target_tex_size: (u32, u32),
+        clear_rgba: [u8; 4],
+    ) {
+        let tw = target_tex_size.0.max(1);
+        let th = target_tex_size.1.max(1);
+        let vp_key = (tw, th, clear_rgba);
+        if self.last_vp_key != vp_key {
+            let vp_bytes = pack_viewport_uniform(tw, th, clear_rgba);
+            self.device
+                .write_buffer(self.viewport_buffer, 0, &vp_bytes)
+                .expect("sdf viewport upload");
+            self.last_vp_key = vp_key;
+        }
     }
 
     fn ensure_pipelines_for_runs(&mut self, runs: &[SdfDrawRun]) {
@@ -996,15 +968,24 @@ impl SdfPipelines {
                         ));
                     }
                 }
-                SdfDrawRun::Sprites(range)
-                    if range.start < range.end && self.sprite_pipeline.is_none() =>
-                {
-                    self.sprite_pipeline = Some(create_sprite_pipeline(
-                        &self.device,
-                        self.vp_bgl,
-                        self.atlas_bgl,
-                        self.format,
-                    ));
+                SdfDrawRun::Sprites {
+                    page_kind, range, ..
+                } if range.start < range.end => {
+                    if *page_kind == AtlasPageKind::LcdRgba8 {
+                        let _ = self.probe_lcd_text_pipeline();
+                    } else if self.sprite_pipeline.is_none() {
+                        self.sprite_pipeline = Some(create_sprite_pipeline(
+                            &self.device,
+                            self.vp_bgl,
+                            self.atlas_bgl,
+                            self.format,
+                            &SPRITE_ATTRS,
+                            SPRITE_STRIDE,
+                        ));
+                    }
+                }
+                SdfDrawRun::Images { range, .. } if range.start < range.end => {
+                    let _ = self.ensure_image_pipeline();
                 }
                 SdfDrawRun::LayerBlits(range)
                     if range.start < range.end && self.layer_blit_pipeline.is_none() =>
@@ -1017,6 +998,33 @@ impl SdfPipelines {
                     ));
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// 惰性探测并缓存双源混合 LCD 文本管线是否可用；创建失败时永久记录并回退 `MaskR8`，避免每帧重编或静默丢字。
+    pub(super) fn probe_lcd_text_pipeline(&mut self) -> bool {
+        if self.lcd_text_pipeline.is_some() {
+            return true;
+        }
+        if self.lcd_text_failed {
+            return false;
+        }
+        match create_lcd_text_pipeline(
+            &self.device,
+            self.vp_bgl,
+            self.atlas_bgl,
+            self.format,
+            &SPRITE_ATTRS,
+            SPRITE_STRIDE,
+        ) {
+            Some(p) => {
+                self.lcd_text_pipeline = Some(p);
+                true
+            }
+            None => {
+                self.lcd_text_failed = true;
+                false
             }
         }
     }
@@ -1048,16 +1056,7 @@ impl SdfPipelines {
             self.ensure_clear_pipeline();
         }
 
-        let tw = target_tex_size.0.max(1);
-        let th = target_tex_size.1.max(1);
-        let vp_key = (tw, th, clear_rgba);
-        if self.last_vp_key != vp_key {
-            let vp_bytes = pack_viewport_uniform(tw, th, clear_rgba);
-            self.device
-                .write_buffer(self.viewport_buffer, 0, &vp_bytes)
-                .expect("sdf viewport upload");
-            self.last_vp_key = vp_key;
-        }
+        self.upload_viewport_for_size(target_tex_size, clear_rgba);
 
         if let Some((ow, oh)) = opacity_tex_size {
             let ow = ow.max(1);
@@ -1097,6 +1096,14 @@ impl SdfPipelines {
         );
         upload_instance_buffer(
             &self.device,
+            &mut self.image_buffer,
+            &mut self.image_capacity,
+            &batches.image_bytes,
+            IMAGE_STRIDE * 16,
+            "zenui sdf image instances",
+        );
+        upload_instance_buffer(
+            &self.device,
             &mut self.layer_blit_buffer,
             &mut self.layer_blit_capacity,
             &batches.layer_blit_bytes,
@@ -1111,7 +1118,8 @@ impl SdfPipelines {
         recorder: &mut impl CommandRecorder,
         opacity_view: TextureViewId,
         runs: &[SdfDrawRun],
-        atlas_bg: Option<BindGroupId>,
+        atlas: &SdfMaskAtlas,
+        image_bgs: &HashMap<u64, BindGroupId>,
     ) {
         if runs.is_empty() {
             return;
@@ -1127,7 +1135,7 @@ impl SdfPipelines {
             depth_stencil_attachment: None,
             opacity_class: TargetOpacityClass::AlphaBearing,
         });
-        self.record_runs_into_pass(recorder, self.opacity_vp_bg, runs, atlas_bg, None);
+        self.record_runs_into_pass(recorder, self.opacity_vp_bg, runs, atlas, image_bgs, None);
         recorder.end_render_pass();
     }
 
@@ -1140,7 +1148,8 @@ impl SdfPipelines {
         opacity_class: TargetOpacityClass,
         clear_color: Option<ClearColor>,
         runs: &[SdfDrawRun],
-        atlas_bg: Option<BindGroupId>,
+        atlas: &SdfMaskAtlas,
+        image_bgs: &HashMap<u64, BindGroupId>,
         layer_bg: Option<BindGroupId>,
     ) {
         if runs.is_empty() && clear_color.is_none() {
@@ -1162,7 +1171,14 @@ impl SdfPipelines {
             opacity_class,
         });
         if !runs.is_empty() {
-            self.record_runs_into_pass(recorder, self.viewport_bg, runs, atlas_bg, layer_bg);
+            self.record_runs_into_pass(
+                recorder,
+                self.viewport_bg,
+                runs,
+                atlas,
+                image_bgs,
+                layer_bg,
+            );
         }
         recorder.end_render_pass();
     }
@@ -1178,7 +1194,8 @@ impl SdfPipelines {
         clear_rects: &[[u32; 4]],
         pre_runs: &[SdfDrawRun],
         post_runs: &[SdfDrawRun],
-        atlas_bg: Option<BindGroupId>,
+        atlas: &SdfMaskAtlas,
+        image_bgs: &HashMap<u64, BindGroupId>,
         layer_bg: Option<BindGroupId>,
     ) {
         if clear_rects.is_empty() {
@@ -1209,7 +1226,8 @@ impl SdfPipelines {
                     recorder,
                     self.viewport_bg,
                     pre_runs,
-                    atlas_bg,
+                    atlas,
+                    image_bgs,
                     layer_bg,
                 );
             }
@@ -1218,7 +1236,8 @@ impl SdfPipelines {
                     recorder,
                     self.viewport_bg,
                     post_runs,
-                    atlas_bg,
+                    atlas,
+                    image_bgs,
                     layer_bg,
                 );
             }
@@ -1231,15 +1250,15 @@ impl SdfPipelines {
         recorder: &mut impl CommandRecorder,
         vp_bg: BindGroupId,
         runs: &[SdfDrawRun],
-        atlas_bg: Option<BindGroupId>,
+        atlas: &SdfMaskAtlas,
+        image_bgs: &HashMap<u64, BindGroupId>,
         layer_bg: Option<BindGroupId>,
     ) {
         recorder.set_bind_slots(0, vp_bg, &[]);
-        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed`
+        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText`
         let mut active_pipe = 0_u8;
         let mut active_vb = 0_u8;
-        // `0 = None, 1 = Atlas, 2 = Layer, 3 = SpandrelLut`
-        let mut active_bg1 = 0_u8;
+        let mut active_bg1: Option<BindGroupId> = None;
         for run in runs {
             match run {
                 SdfDrawRun::Quads { kind, range } => {
@@ -1294,14 +1313,16 @@ impl SdfPipelines {
                         recorder.set_pipeline(pipe);
                         active_pipe = pipe_id;
                     }
-                    if *kind == ShadowKind::Blur && self.use_spandrel_lut && active_bg1 != 3 {
+                    if *kind == ShadowKind::Blur && self.use_spandrel_lut {
                         let bg = self
                             .spandrel_lut
                             .as_ref()
                             .expect("spandrel lut ready")
                             .bind_group();
-                        recorder.set_bind_slots(1, bg, &[]);
-                        active_bg1 = 3;
+                        if active_bg1 != Some(bg) {
+                            recorder.set_bind_slots(1, bg, &[]);
+                            active_bg1 = Some(bg);
+                        }
                     }
                     if active_vb != 2 {
                         recorder.set_vertex_buffer(
@@ -1314,17 +1335,32 @@ impl SdfPipelines {
                     }
                     recorder.draw(0..4, range.clone());
                 }
-                SdfDrawRun::Sprites(range) => {
+                SdfDrawRun::Sprites {
+                    page_kind,
+                    page,
+                    range,
+                } => {
                     if range.start >= range.end {
                         continue;
                     }
-                    if active_pipe != 5 {
-                        recorder.set_pipeline(self.sprite_pipeline.expect("sprite pipeline ready"));
-                        active_pipe = 5;
+                    let Some(bg) = atlas.page_bind_group(*page_kind, *page) else {
+                        continue;
+                    };
+                    let (pipe_id, pipe) = if *page_kind == AtlasPageKind::LcdRgba8 {
+                        let Some(p) = self.lcd_text_pipeline else {
+                            continue;
+                        };
+                        (9_u8, p)
+                    } else {
+                        (5_u8, self.sprite_pipeline.expect("sprite pipeline ready"))
+                    };
+                    if active_pipe != pipe_id {
+                        recorder.set_pipeline(pipe);
+                        active_pipe = pipe_id;
                     }
-                    if active_bg1 != 1 {
-                        recorder.set_bind_slots(1, atlas_bg.expect("atlas bind group ready"), &[]);
-                        active_bg1 = 1;
+                    if active_bg1 != Some(bg) {
+                        recorder.set_bind_slots(1, bg, &[]);
+                        active_bg1 = Some(bg);
                     }
                     if active_vb != 3 {
                         recorder.set_vertex_buffer(
@@ -1334,6 +1370,32 @@ impl SdfPipelines {
                             None,
                         );
                         active_vb = 3;
+                    }
+                    recorder.draw(0..4, range.clone());
+                }
+                SdfDrawRun::Images { texture_id, range } => {
+                    if range.start >= range.end {
+                        continue;
+                    }
+                    let Some(&bg) = image_bgs.get(texture_id) else {
+                        continue;
+                    };
+                    if active_pipe != 8 {
+                        recorder.set_pipeline(self.image_pipeline.expect("image pipeline ready"));
+                        active_pipe = 8;
+                    }
+                    if active_bg1 != Some(bg) {
+                        recorder.set_bind_slots(1, bg, &[]);
+                        active_bg1 = Some(bg);
+                    }
+                    if active_vb != 5 {
+                        recorder.set_vertex_buffer(
+                            0,
+                            self.image_buffer.expect("image buffer ready"),
+                            0,
+                            None,
+                        );
+                        active_vb = 5;
                     }
                     recorder.draw(0..4, range.clone());
                 }
@@ -1350,9 +1412,9 @@ impl SdfPipelines {
                         );
                         active_pipe = 6;
                     }
-                    if active_bg1 != 2 {
+                    if active_bg1 != Some(bg) {
                         recorder.set_bind_slots(1, bg, &[]);
-                        active_bg1 = 2;
+                        active_bg1 = Some(bg);
                     }
                     if active_vb != 4 {
                         recorder.set_vertex_buffer(

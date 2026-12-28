@@ -81,6 +81,7 @@ pub(crate) struct PaintGlyphRun<'a> {
     pub(crate) hint: bool,
     pub(crate) atlas_cache: bool,
     pub(crate) skew_tan: Option<f64>,
+    pub(crate) embolden: bool,
     pub(crate) aliased: bool,
 }
 
@@ -243,6 +244,12 @@ fn apply_vello_filter_layer(scene: &mut vello_gpu::Scene, filter: PaintFilter) {
     }
 }
 
+/// 单源 `FontEmbolden` 逻辑像素扩张量（供 `VelloPaintSink` 与原生 `SdfMaskAtlas` 共享，确保任意 DPI 缩放一致）。
+#[inline]
+pub(crate) fn font_embolden_logical_amount(logical_font_size: f32) -> f64 {
+    (f64::from(logical_font_size) * 0.02).clamp(0.25, 2.0)
+}
+
 fn run_vello_glyphs(
     scene: &mut vello_gpu::Scene,
     resources: &mut vello_gpu::Resources,
@@ -253,10 +260,17 @@ fn run_vello_glyphs(
         scene.set_aliasing_threshold(Some(128));
     }
     let iter = glyphs.iter().copied();
+    let embolden = if params.embolden {
+        let amt = font_embolden_logical_amount(params.font_size);
+        glifo::FontEmbolden::new(vello_common::kurbo::Diagonal2::new(amt, amt))
+    } else {
+        glifo::FontEmbolden::default()
+    };
     let builder = scene
         .glyph_run(resources, params.font)
         .font_size(params.font_size)
         .normalized_coords(params.normalized_coords)
+        .font_embolden(embolden)
         .hint(params.hint)
         .atlas_cache(params.atlas_cache);
     let result = if let Some(tan) = params.skew_tan {

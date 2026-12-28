@@ -379,12 +379,14 @@ pub(crate) fn runs(
                 continue;
             };
             let run = glyph_run.run();
-            let raw_skew = run.synthesis().skew().unwrap_or(0.0);
+            let synthesis = run.synthesis();
+            let raw_skew = synthesis.skew().unwrap_or(0.0);
             let skew_degrees = if raw_skew.is_finite() {
                 raw_skew.clamp(-MAX_SYNTHETIC_OBLIQUE_DEG, MAX_SYNTHETIC_OBLIQUE_DEG)
             } else {
                 0.0
             };
+            let embolden = synthesis.embolden();
             let glyphs: Arc<[PositionedGlyph]> = glyph_run
                 .positioned_glyphs()
                 .map(|glyph| PositionedGlyph {
@@ -404,6 +406,7 @@ pub(crate) fn runs(
                 origin.y + glyph_run.baseline(),
                 glyphs,
                 skew_degrees,
+                embolden,
                 run.font_metrics().underline_size,
                 font_smoothing,
             ));

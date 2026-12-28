@@ -35,7 +35,7 @@ pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 pub(crate) use scrollbar::{INSET as SCROLLBAR_INSET, RADIUS as SCROLLBAR_RADIUS};
-pub(crate) use sink::{VelloPaintSink, VelloSceneSink};
+pub(crate) use sink::{VelloPaintSink, VelloSceneSink, font_embolden_logical_amount};
 
 use std::collections::HashMap;
 
@@ -1327,6 +1327,7 @@ fn glyph_run_params(run: &TextRun, atlas_cache: bool) -> PaintGlyphRun<'_> {
         hint,
         atlas_cache,
         skew_tan,
+        embolden: run.embolden(),
         aliased,
     }
 }
