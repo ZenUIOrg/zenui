@@ -1152,7 +1152,7 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
         RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 320, 220).expect("cfg"),
     );
 
-    // 1. 空场景（零绘制图元，仅视口清屏）：走纯 SDF 清屏快路径，绝不初始化 `vello_gpu`。
+    // 1. 空场景（零绘制图元，仅视口清屏）：走纯 Tier-0 SDF 清屏快路径。
     {
         let mut app_empty = Runtime::new();
         app_empty
@@ -1175,8 +1175,8 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
             220,
         );
         assert!(
-            !renderer.vello_initialized(),
-            "empty viewport clear must never initialize vello_gpu"
+            renderer.last_sparse_strip_count() == 0 && renderer.last_isolation_layer_count() == 0,
+            "empty viewport clear must stay pure Tier-0 SDF"
         );
         assert_eq!(px_empty.at(160, 110), BLUE_BGRA);
     }
@@ -1240,8 +1240,8 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
             220,
         );
         assert!(
-            !renderer.vello_initialized(),
-            "Card + CardHeader(border-b) + Badge + dashed border + outline + monochrome text must stay 100% Zero-Vello"
+            renderer.last_sparse_strip_count() == 0 && renderer.last_isolation_layer_count() == 0,
+            "Card + CardHeader(border-b) + Badge + dashed border + outline + monochrome text must stay pure Tier-0 SDF"
         );
         assert!(
             renderer.last_sdf_sprite_count() > 0,
@@ -1279,7 +1279,7 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
 
     // 3. 隔离 `opacity: 0.5` 按钮内旋转 `loader-2` 图标 + 文本：
     //    连续推进多帧（跨越 1000ms 周期回绕）验证：
-    //    - 零 Vello 初始化 (`!vello_initialized()`);
+    //    - 零 Tier-1 稀疏条带与隔离层回退 (`last_sparse_strip_count() == 0`);
     //    - 零 `scratch_texture` 分配 (`!persistent.has_scratch_texture()`);
     //    - 每帧走 Tier-1C + `partial_encode` 且与冷全帧 0-LSB 逐像素一致；
     //    - 图标像素确实在相邻帧发生旋转位移（非空白/静止假阳性）。
@@ -1370,8 +1370,9 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
                 "opacity spinner frame {frame_idx} (+{step_ms}ms) must take partial encode fast path"
             );
             assert!(
-                !renderer.vello_initialized(),
-                "opacity spinner frame {frame_idx} must remain 100% Zero-Vello"
+                renderer.last_sparse_strip_count() == 0
+                    && renderer.last_isolation_layer_count() == 0,
+                "opacity spinner frame {frame_idx} must remain pure Tier-0 SDF"
             );
             assert!(
                 !persistent.has_scratch_texture(),
@@ -1402,7 +1403,7 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
     }
 
     // 4. 在同一 `GpuRenderer` 实例上渲染含 CSS `filter: blur(2px)` 的场景：
-    //    验证 `vello_gpu` 按需惰性初始化（false -> true）且产出有效模糊像素。
+    //    验证单提交 Render-Graph v3 与原生矢量引擎产出有效模糊像素。
     {
         let mut app_blur = Runtime::new();
         app_blur
@@ -1430,8 +1431,8 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
             220,
         );
         assert!(
-            renderer.vello_initialized(),
-            "CSS filter: blur must lazily initialize vello_gpu on demand"
+            renderer.last_sparse_strip_count() > 0,
+            "CSS filter: blur must execute natively through Render-Graph v3 SparseStrips"
         );
         // 模糊外扩到边界外 1px (39, 70) 必须呈现非纯白非纯黑的灰阶抗锯齿过渡。
         let fringe = px_blur.at(39, 70);
@@ -1530,7 +1531,7 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
             persistent.commit_submitted(100, !st.partial_encode());
             paint.commit();
             assert!(st.partial_encode());
-            assert!(!renderer.vello_initialized());
+            assert_eq!(renderer.last_sparse_strip_count(), 0);
         }
         let partial_px = Pixels::read(
             &context,
@@ -1579,8 +1580,8 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
             120,
         );
         assert!(
-            !r.vello_initialized(),
-            "sharp 4px dashed box must stay Zero-Vello"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "sharp 4px dashed box must stay pure Tier-0 SDF"
         );
         let corner_dash = px.at(100, 2);
         assert!(
@@ -1628,8 +1629,8 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
             40,
         );
         assert!(
-            !r.vello_initialized(),
-            "narrow rounded-t-xl border-b-2 must stay Zero-Vello with exact outer ∩ inner SDF"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "narrow rounded-t-xl border-b-2 must stay pure Tier-0 SDF with exact outer ∩ inner SDF"
         );
         // 像素 (3, 3) 位于 r=12 顶左圆角外弧处（覆盖率约 48%，叠白底后 B/G 通道应相等且约 130 而非溢出满红或漏出蓝边）。
         let arc_px = px.at(3, 3);
@@ -1697,8 +1698,8 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
             60,
         );
         assert!(
-            !r.vello_initialized(),
-            "colored AccessKey button must stay Zero-Vello"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "colored AccessKey button must stay pure Tier-0 SDF"
         );
         let mut red_pixels = 0usize;
         let mut dark_black_pixels = 0usize;
@@ -1865,8 +1866,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             120,
         );
         assert!(
-            !r.vello_initialized(),
-            "rounded 2px dashed box must stay Zero-Vello"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "rounded 2px dashed box must stay pure Tier-0 SDF"
         );
         let br_start = px.at(98, 90);
         assert!(
@@ -1907,8 +1908,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             40,
         );
         assert!(
-            !r.vello_initialized(),
-            "odd-diameter rounded-full dashed circle must stay Zero-Vello"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "odd-diameter rounded-full dashed circle must stay pure Tier-0 SDF"
         );
         // 顶切点 `(10, 0)` 恰在 `s=0` 实段起缝（左半为间隙 `59.19..59.69`，右半为首段实线 `0..0.5` -> 精确 50% 覆盖）；
         // 左右切点 `(20, 10)`（`s≈14.92`）与 `(0, 10)`（`s≈44.77`）均位于实段中段 -> 满实蓝（均无 0 覆盖针孔）。
@@ -1963,8 +1964,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             100,
         );
         assert!(
-            !r.vello_initialized(),
-            "1.25x DPI sharp dashed box must stay Zero-Vello"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "1.25x DPI sharp dashed box must stay pure Tier-0 SDF"
         );
         let edge_px = px.at(5, 2);
         assert!(
@@ -2007,8 +2008,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             100,
         );
         assert!(
-            !r.vello_initialized(),
-            "1.25x DPI rounded dashed box must stay Zero-Vello"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "1.25x DPI rounded dashed box must stay pure Tier-0 SDF"
         );
         let tangent_px = px.at(112, 1);
         assert!(
@@ -2054,8 +2055,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             100,
         );
         assert!(
-            !r.vello_initialized(),
-            "sharp 3px dashed butt-cap and miter boxes must stay Zero-Vello"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "sharp 3px dashed butt-cap and miter boxes must stay pure Tier-0 SDF"
         );
         assert_eq!(
             px.at(76, 0),
@@ -2127,8 +2128,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             40,
         );
         assert!(
-            !r.vello_initialized(),
-            "1.25x DPI narrow rounded-t-xl border-b-2 must stay Zero-Vello"
+            r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
+            "1.25x DPI narrow rounded-t-xl border-b-2 must stay pure Tier-0 SDF"
         );
         // 像素 `(0, 12)`：白≈0.214、红≈0.372、蓝≈0.414 -> BGRA ≈ `[160, 55, 150, 255]`（旧算法错算出 B≈128, R≈182）。
         let seam_px = px.at(0, 12);
@@ -2226,8 +2227,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             32,
         );
         assert!(
-            !r_out.vello_initialized() && r_out.last_sparse_strip_count() > 0,
-            "7x7 4px dashed outline with mid < w must bypass SDF dashed quad and execute natively via Tier-1 SparseStrips without initializing Vello"
+            r_out.last_sparse_strip_count() > 0,
+            "7x7 4px dashed outline with mid < w must bypass SDF dashed quad and execute natively via Tier-1 SparseStrips"
         );
         assert_eq!(
             px_out.at(7, 7),
@@ -2265,8 +2266,8 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             90,
         );
         assert!(
-            !r_rw.vello_initialized(),
-            "1.5x 40x40 r==w dashed box must stay Zero-Vello"
+            r_rw.last_sparse_strip_count() == 0 && r_rw.last_isolation_layer_count() == 0,
+            "1.5x 40x40 r==w dashed box must stay pure Tier-0 SDF"
         );
         let center_px = px_rw.at(4, 4);
         assert!(

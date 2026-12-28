@@ -675,7 +675,7 @@ fn all_22_non_avatar_gallery_pages_stay_zero_vello_on_real_gpu() {
     let env = base_env();
     let paths = InteractionPaths::default();
     let mut sc_cache = SceneCache::new();
-    let mut vello_pages = Vec::new();
+    let mut tier1_pages = Vec::new();
     for page in Page::ALL {
         let nav_label = format!("{} page", page.title());
         runtime.click_label(&nav_label).expect(&nav_label);
@@ -693,19 +693,21 @@ fn all_22_non_avatar_gallery_pages_stay_zero_vello_on_real_gpu() {
             .render_prepared_persistent(&scene, &mut page_paint, &mut page_persistent, &mut encoder)
             .unwrap_or_else(|e| panic!("{page:?} render error: {e:?}"));
         context.queue().submit([encoder.finish()]);
-        if page_renderer.vello_initialized() {
-            vello_pages.push(page);
+        if page_renderer.last_sparse_strip_count() > 0
+            || page_renderer.last_isolation_layer_count() > 0
+        {
+            tier1_pages.push(page);
         }
     }
-    // 22 / 23 页必须保持 100% Zero-Vello Pure SDF；仅 `Page::Avatar` 因刻意保留上游
-    // `after:mix-blend-darken` / `dark:after:mix-blend-lighten` 内描边而按需触发 Vello 合成。
-    let unexpected: Vec<Page> = vello_pages
+    // 22 / 23 页必须保持 100% Pure Tier-0 SDF；仅 `Page::Avatar` 因刻意保留上游
+    // `after:mix-blend-darken` / `dark:after:mix-blend-lighten` 内描边而按需进入原生 Tier-1 隔离层合成。
+    let unexpected: Vec<Page> = tier1_pages
         .iter()
         .copied()
         .filter(|&p| p != Page::Avatar)
         .collect();
     assert!(
         unexpected.is_empty(),
-        "All non-Avatar gallery pages (22/23) must render 100% Zero-Vello Pure SDF; unexpected Vello pages: {unexpected:?}"
+        "All non-Avatar gallery pages (22/23) must render 100% Pure Tier-0 SDF; unexpected Tier-1 pages: {unexpected:?}"
     );
 }

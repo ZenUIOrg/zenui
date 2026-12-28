@@ -2,7 +2,7 @@
 //!
 //! 两者共享同一份无 `unsafe` 扁平通道暂存缓冲 [`PassBuffer`]：在录制期即急切解析并克隆底层
 //! `Arc` 计数 `wgpu` 句柄（保证录制后即便宿主销毁句柄表槽位也不会触发悬空或跨锁持有），并在
-//! `end_render_pass` / `end_compute_pass` 时一次性回放至 `wgpu::CommandEncoder`（桥接 `vello_gpu` 前须确保无未闭合通道）。
+//! `end_render_pass` / `end_compute_pass` 时一次性回放至 `wgpu::CommandEncoder`。
 //! 除防御 `wgpu` 客户端侧 Rust panic（空/越界缓冲切片、倒序绘制区间、`NaN` 视口、跨维度纹理拷贝、
 //! 根常量对齐/上限与零上限管线空写入）与严格通道作用域纪律外，全部 WebGPU 规则统一交由 `wgpu-core`
 //! 通过线程局部错误作用域（`with_error_scope`）单源校验并锁存为 [`GpuError`]：自有录制器在
@@ -25,11 +25,6 @@ use super::wgpu_conv::to_wgpu_origin;
 /// [`zenui_gpu::RenderDevice::finish_recorder`] 产出的已结束命令缓冲（可携带录制期或 `finish` 校验锁存的错误）。
 pub struct WgpuCommandBuffer(pub(super) Result<wgpu::CommandBuffer, GpuError>);
 
-/// 过渡期内部桥接：`wgpu` 命令录制器在无未闭合通道的前提下可借出底层 `wgpu::CommandEncoder` 供 `vello_gpu` 录制。
-pub(crate) trait WgpuVelloBridge: CommandRecorder {
-    fn raw_encoder_mut(&mut self) -> &mut wgpu::CommandEncoder;
-}
-
 /// 持有自有 `wgpu::CommandEncoder` 的 [`CommandRecorder`] 实现。
 pub struct WgpuCommandRecorder {
     pub(super) device: WgpuDevice,
@@ -44,13 +39,6 @@ impl WgpuCommandRecorder {
             return WgpuCommandBuffer(Err(error));
         }
         WgpuCommandBuffer(self.device.with_error_scope(|| self.encoder.finish()))
-    }
-}
-
-impl WgpuVelloBridge for WgpuCommandRecorder {
-    fn raw_encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
-        let _ = self.pass_buf.require_no_active_pass("raw_encoder_mut");
-        &mut self.encoder
     }
 }
 
@@ -71,13 +59,6 @@ impl WgpuBorrowedRecorder<'_> {
             return Err(error);
         }
         Ok(())
-    }
-}
-
-impl WgpuVelloBridge for WgpuBorrowedRecorder<'_> {
-    fn raw_encoder_mut(&mut self) -> &mut wgpu::CommandEncoder {
-        let _ = self.pass_buf.require_no_active_pass("raw_encoder_mut");
-        self.encoder
     }
 }
 

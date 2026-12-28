@@ -3,9 +3,9 @@
 //! 从 [`super::backdrop_graph`] 拆分出纯规划与分析逻辑，保持渲染图执行器与规划器各自聚焦且
 //! 远低于生产文件行数预算。
 
-use vello_gpu::kurbo::Affine;
-use vello_gpu::peniko::ImageQuality;
-use zenui_style::cascade::{BlendModeVal, FilterOp};
+use vello_common::kurbo::Affine;
+use vello_common::peniko::ImageQuality;
+use zenui_style::cascade::FilterOp;
 
 use crate::layout::geometry::Rect;
 use crate::paint::PaintFrame;
@@ -206,52 +206,6 @@ fn partition_backdrop_waves(
         }
     }
     waves
-}
-
-/// 检查 `[range_start, range_end)` 内是否存在直接对 `root_span_idx` 表面生效的未隔离 `mix-blend-mode`。
-pub(super) fn chunk_has_unisolated_root_blend(
-    frame: &PaintFrame,
-    child_spans: &[Vec<u32>],
-    root_span_idx: u32,
-    range_start: u32,
-    range_end: u32,
-) -> bool {
-    let dl = &frame.display_list;
-    let pt = &frame.property_trees;
-    if !pt
-        .effects
-        .get(dl.effect_spans[root_span_idx as usize].effect_id)
-        .subtree_has_blend
-    {
-        return false;
-    }
-    fn scan(
-        span_idx: u32,
-        range_start: u32,
-        range_end: u32,
-        dl: &DisplayList,
-        pt: &PropertyTrees,
-        child_spans: &[Vec<u32>],
-    ) -> bool {
-        for &c in &child_spans[span_idx as usize] {
-            let child = dl.effect_spans[c as usize];
-            if child.item_end <= range_start || child.item_start >= range_end {
-                continue;
-            }
-            let eff = pt.effects.get(child.effect_id);
-            if eff.is_invisible() {
-                continue;
-            }
-            if eff.mix_blend_mode != BlendModeVal::Normal {
-                return true;
-            }
-            if !eff.isolation && scan(c, range_start, range_end, dl, pt, child_spans) {
-                return true;
-            }
-        }
-        false
-    }
-    scan(root_span_idx, range_start, range_end, dl, pt, child_spans)
 }
 
 /// 规划单个 `backdrop-filter` 消费者的滤波空间、反向输入域与图集 slot 尺寸。

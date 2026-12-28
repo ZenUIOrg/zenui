@@ -126,11 +126,9 @@ impl BackingTexture {
     }
 }
 
-/// 单窗口 / 单离屏目标的持久纹理与提交事务状态。
+/// 单窗口 / 单离屏目标的持久纹理与提交事务状态（全帧与局部更新均直接原位渲染，零全屏暂存纹理）。
 pub struct PersistentTarget {
     primary: Option<BackingTexture>,
-    depth: Option<BackingTexture>,
-    scratch: Option<BackingTexture>,
     width: u16,
     height: u16,
     alloc_width: u16,
@@ -144,12 +142,7 @@ pub struct PersistentTarget {
     valid: bool,
     uncommitted_dirty: Damage,
     last_committed_scene_id: Option<u64>,
-    /// 连续未复用 `scratch` 的全帧计数；达到阈值后自动释放闲置暂存纹理。
-    frames_since_scratch_used: u32,
 }
-
-/// 连续超过该数量的全帧未触发局部编码时自动回收 `scratch` 纹理（与 `FilterPipelines` 同周期）。
-const SCRATCH_IDLE_RECLAIM_FRAMES: u32 = 60;
 
 impl PersistentTarget {
     /// 创建初始无效的持久目标；首帧必然执行全帧构建。
@@ -157,8 +150,6 @@ impl PersistentTarget {
     pub const fn new() -> Self {
         Self {
             primary: None,
-            depth: None,
-            scratch: None,
             width: 0,
             height: 0,
             alloc_width: 0,
@@ -172,7 +163,6 @@ impl PersistentTarget {
             valid: false,
             uncommitted_dirty: Damage::none(),
             last_committed_scene_id: None,
-            frames_since_scratch_used: 0,
         }
     }
 
@@ -186,9 +176,9 @@ impl PersistentTarget {
         self.valid && self.primary.is_some()
     }
 
-    /// 是否已懒分配局部编码暂存纹理（纯 SDF 局部提交与全帧路径均保持 `false`）。
+    /// 是否持有全屏局部编码暂存纹理（Render-Graph v3 下所有局部提交均原位裁剪执行，恒为 `false`）。
     pub const fn has_scratch_texture(&self) -> bool {
-        self.scratch.is_some()
+        false
     }
 
     /// 检查当前持久纹理是否有效且与给定物理尺寸、缩放比和调色板兼容（供 CPU 侧规划精确匹配 GPU 路径）。
@@ -236,21 +226,6 @@ impl PersistentTarget {
         (self.alloc_width as u32, self.alloc_height as u32)
     }
 
-    /// 与底层持久纹理同分配尺寸的深度视图引用（按需懒分配，避免混合 SDF 帧白建 `Depth24Plus` 纹理）。
-    pub(crate) fn ensure_depth_view(&mut self, device: &WgpuDevice) -> &TextureView {
-        if self.depth.is_none() {
-            self.depth = Some(BackingTexture::Managed(OwnedGpuTexture::create(
-                device,
-                "zenui persistent depth",
-                u32::from(self.alloc_width.max(1)),
-                u32::from(self.alloc_height.max(1)),
-                GpuTextureFormat::Depth24Plus,
-                GpuTextureUsages::RENDER_ATTACHMENT,
-            )));
-        }
-        self.depth.as_ref().expect("depth initialized").raw_view()
-    }
-
     /// 立即作废当前持久纹理状态（resize、scale/format/palette 变更、设备丢失或 `present` 失败时调用）。
     pub fn invalidate(&mut self) {
         self.valid = false;
@@ -262,64 +237,13 @@ impl PersistentTarget {
     /// 释放 GPU 纹理对象并作废状态（设备丢失重建前调用）。
     pub fn drop_texture(&mut self) {
         self.primary = None;
-        self.depth = None;
-        self.scratch = None;
         self.width = 0;
         self.height = 0;
         self.alloc_width = 0;
         self.alloc_height = 0;
         self.format = None;
         self.device_epoch = 0;
-        self.frames_since_scratch_used = 0;
         self.invalidate();
-    }
-
-    /// 懒分配与持久纹理同分配桶尺寸同格式的局部编码暂存纹理（仅在首次触发局部编码时分配，全帧路径零显存开销）。
-    pub(crate) fn ensure_scratch(
-        &mut self,
-        device: &WgpuDevice,
-    ) -> (TextureId, TextureViewId, &TextureView) {
-        self.frames_since_scratch_used = 0;
-        if self.scratch.is_none() {
-            let format = self
-                .format
-                .expect("ensure_compatible called before ensure_scratch");
-            self.scratch = Some(BackingTexture::Managed(OwnedGpuTexture::create(
-                device,
-                "zenui persistent partial scratch",
-                u32::from(self.alloc_width.max(1)),
-                u32::from(self.alloc_height.max(1)),
-                format,
-                GpuTextureUsages::RENDER_ATTACHMENT
-                    | GpuTextureUsages::COPY_SRC
-                    | GpuTextureUsages::COPY_DST,
-            )));
-        }
-        let b = self.scratch.as_ref().expect("scratch initialized");
-        (
-            b.texture_id().expect("managed scratch id"),
-            b.view_id().expect("managed scratch view id"),
-            b.raw_view(),
-        )
-    }
-
-    /// 获取 `(scratch_id, persistent_id)` 句柄对，用于经 [`zenui_gpu::CommandRecorder::copy_texture_region`] 回写。
-    pub(crate) fn scratch_and_target_ids(&self) -> Option<(TextureId, TextureId)> {
-        Some((
-            self.scratch.as_ref()?.texture_id()?,
-            self.primary.as_ref()?.texture_id()?,
-        ))
-    }
-
-    /// 纯 SDF 零 `scratch` 局部提交帧通知本帧未触碰暂存纹理；连续 60 帧闲置后自动释放既有 `scratch` 纹理。
-    pub(crate) fn note_scratch_unused(&mut self) {
-        if self.scratch.is_some() {
-            self.frames_since_scratch_used = self.frames_since_scratch_used.saturating_add(1);
-            if self.frames_since_scratch_used >= SCRATCH_IDLE_RECLAIM_FRAMES {
-                self.scratch = None;
-                self.frames_since_scratch_used = 0;
-            }
-        }
     }
 
     /// 确保底层持久纹理与当前 `(width, height, format, scale, palette)` 完全匹配；
@@ -363,8 +287,6 @@ impl PersistentTarget {
             });
             let view = texture.create_view(&TextureViewDescriptor::default());
             self.primary = Some(BackingTexture::Raw { texture, view });
-            self.depth = None;
-            self.scratch = None;
             self.width = width;
             self.height = height;
             self.alloc_width = alloc_w;
@@ -419,8 +341,6 @@ impl PersistentTarget {
             let alloc_w = bucket_dim(width, max_dim);
             let alloc_h = bucket_dim(height, max_dim);
             self.primary = None;
-            self.depth = None;
-            self.scratch = None;
             self.primary = Some(BackingTexture::Managed(OwnedGpuTexture::create(
                 device,
                 "zenui persistent render target",
@@ -482,13 +402,6 @@ impl PersistentTarget {
             self.valid = true;
             self.uncommitted_dirty = Damage::none();
             self.last_committed_scene_id = Some(scene_id);
-        }
-        if was_full_frame && self.scratch.is_some() {
-            self.frames_since_scratch_used = self.frames_since_scratch_used.saturating_add(1);
-            if self.frames_since_scratch_used >= SCRATCH_IDLE_RECLAIM_FRAMES {
-                self.scratch = None;
-                self.frames_since_scratch_used = 0;
-            }
         }
     }
 

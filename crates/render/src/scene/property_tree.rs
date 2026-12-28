@@ -766,7 +766,7 @@ pub(super) fn build_backdrop_and_mask_data(
     if bf_ops.is_none() && mask_layers.is_none() {
         return (None, None);
     }
-    let kr = vello_gpu::kurbo::Rect::new(
+    let kr = vello_common::kurbo::Rect::new(
         f64::from(local_rect.x),
         f64::from(local_rect.y),
         f64::from(local_rect.right()),

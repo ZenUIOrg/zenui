@@ -1,4 +1,4 @@
-//! 统一 WGSL 效果 Render-Graph 规划与按深度合批执行器（S05 CSS `filter`）。
+//! 统一 WGSL 效果 Render-Graph v3 规划与单提交按深度合批执行器（CSS `filter` / `mask`）。
 //!
 //! 职责：
 //! 1. 扫描展示列表中的 `EffectSpan`，若整帧无非恒等 CSS `filter` 则走零开销快路径；
@@ -7,18 +7,18 @@
 //!    预旋转局部缩放空间滤波后再以残余仿射矩阵合成回父场景，保证各向异性模糊与斜向阴影方向精确；
 //! 4. 对超大或部分离屏元素执行“可见输出裁剪 + 滤镜链反向输入依赖传播”，避免 5000px 长页分配超大纹理
 //!    同时确保屏幕外投射进视口的 `drop-shadow` / `blur` 源内容零截断；
-//! 5. 同深度滤镜子树按货架打包（shelf-pack）合批进单张离屏图集，每深度仅一次 `queue.submit()`，
-//!    彻底规避 `vello_gpu` 字形图集的跨编码器竞态。
+//! 5. 同深度滤镜子树按货架打包（shelf-pack）合批进离屏图集，所有离屏原生矢量分派、WGSL 滤波与
+//!    蒙版合成全部录制进调用方同一条 [`CommandRecorder`]，整帧严格单次 `queue.submit()`。
 
 use std::collections::{HashMap, HashSet};
 
-use vello_gpu::color::AlphaColor;
-use vello_gpu::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
-use vello_gpu::peniko::ImageQuality;
-use vello_gpu::{
-    ClearSettings, RenderOptions, RenderTarget, TargetInit, TextureBindings, TextureId,
+use vello_common::geometry::RectU16;
+use vello_common::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
+use vello_common::peniko::ImageQuality;
+use zenui_gpu::{
+    BindSlotLayoutId, ClearColor, CommandRecorder, RenderDevice, RenderPipelineId,
+    TargetOpacityClass, TextureFormat,
 };
-use zenui_gpu::{RenderDevice, TextureFormat};
 use zenui_style::cascade::FilterOp;
 
 use crate::gpu::RenderError;
@@ -34,8 +34,11 @@ use super::filter_schedule::schedule_gaussian_blur;
 pub(super) use super::filter_schedule::{
     PoolSizes, coalesce_independent_slot_passes, schedule_slot_passes_with_edge,
 };
+use super::native_paint_sink::NativeGpuPaintSink;
+use super::native_vector_engine::{NativeVectorEngine, collect_external_textures};
+use super::sdf_atlas::SdfMaskAtlas;
+use super::sdf_image::ImageTextureCache;
 use super::wgpu_backend::WgpuDevice;
-use super::wgpu_recorder::WgpuVelloBridge;
 
 /// 滤镜离屏图集专用 `TextureId` 高位保留段，与用户图像 `ImageHandle` 单调递增编号永久隔离。
 pub(super) const FILTER_ATLAS_TEXTURE_ID_BASE: u64 = 1_u64 << 63;
@@ -299,9 +302,9 @@ pub(crate) fn planned_resolved_filter_spans(
     out
 }
 
-/// 为当前帧中全部（或 `allowed_spans` 指定的）活跃 CSS `filter` / `mask` 效果组执行自底向上 WGSL Render-Graph 合成。
+/// 为当前帧中全部（或 `allowed_spans` 指定的）活跃 CSS `filter` / `mask` 效果组在单条 `recorder` 内执行自底向上 WGSL Render-Graph v3 合成。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_filter_graph(
+pub(super) fn execute_filter_graph<R: CommandRecorder>(
     device: &WgpuDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
@@ -309,16 +312,22 @@ pub(super) fn execute_filter_graph(
     scale: f32,
     frame: &PaintFrame,
     allowed_spans: Option<&HashSet<u32>>,
-    vello: &mut vello_gpu::Renderer,
-    resources: &mut vello_gpu::Resources,
+    recorder: &mut R,
+    native: &mut NativeVectorEngine,
+    atlas: &mut SdfMaskAtlas,
+    images: &mut ImageTextureCache,
+    sprite_pipe: RenderPipelineId,
+    atlas_bgl: BindSlotLayoutId,
     pipelines: &mut Option<FilterPipelines>,
-    bindings: &mut TextureBindings,
     glyph_fallbacks: &mut u64,
     tile_budget: &mut usize,
 ) -> Result<HashMap<u32, ResolvedFilterSlot>, RenderError> {
     let mut resolved = HashMap::new();
     let empty_backdrops = HashMap::new();
     let mut output_page_idx = 0usize;
+    if let Some(pipes) = pipelines.as_mut() {
+        pipes.begin_frame();
+    }
     let ran = execute_filter_graph_into(
         device,
         format,
@@ -328,10 +337,13 @@ pub(super) fn execute_filter_graph(
         frame,
         allowed_spans,
         false,
-        vello,
-        resources,
+        recorder,
+        native,
+        atlas,
+        images,
+        sprite_pipe,
+        atlas_bgl,
         pipelines,
-        bindings,
         &mut resolved,
         &empty_backdrops,
         &mut output_page_idx,
@@ -340,6 +352,7 @@ pub(super) fn execute_filter_graph(
     )?;
     if ran {
         if let Some(pipes) = pipelines.as_mut() {
+            pipes.flush_frame_uniforms();
             pipes.note_used_level_outputs(output_page_idx);
             // 非 backdrop 帧上主动归零背景池峰值计数，使关闭玻璃浮层后即使仍有 filter/mask 动画也能在 60 帧后回收背景表面。
             pipes
@@ -352,9 +365,9 @@ pub(super) fn execute_filter_graph(
     Ok(resolved)
 }
 
-/// 供 `execute_filter_graph` 与 `backdrop_graph` 共用的作用域离屏滤波/蒙版执行器。
+/// 供 `execute_filter_graph` 与 `backdrop_graph` 共用的单提交作用域离屏滤波/蒙版执行器。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_filter_graph_into(
+pub(super) fn execute_filter_graph_into<R: CommandRecorder>(
     device: &WgpuDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
@@ -363,20 +376,24 @@ pub(super) fn execute_filter_graph_into(
     frame: &PaintFrame,
     allowed_spans: Option<&HashSet<u32>>,
     skip_nested_backdrop_roots: bool,
-    vello: &mut vello_gpu::Renderer,
-    resources: &mut vello_gpu::Resources,
+    recorder: &mut R,
+    native: &mut NativeVectorEngine,
+    atlas: &mut SdfMaskAtlas,
+    images: &mut ImageTextureCache,
+    sprite_pipe: RenderPipelineId,
+    atlas_bgl: BindSlotLayoutId,
     pipelines: &mut Option<FilterPipelines>,
-    bindings: &mut TextureBindings,
     resolved: &mut HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     output_page_idx: &mut usize,
     glyph_fallbacks: &mut u64,
     tile_budget: &mut usize,
 ) -> Result<bool, RenderError> {
-    let max_dim = device
+    let device_max = device
         .capabilities()
         .max_texture_dimension_2d
-        .min(u32::from(u16::MAX))
+        .min(u32::from(u16::MAX));
+    let max_dim = device_max
         .min(max_filter_dims.0.max(max_filter_dims.1))
         .max(64);
     let (by_depth, child_spans) = collect_filter_tasks(
@@ -395,7 +412,7 @@ pub(super) fn execute_filter_graph_into(
     let pipes = pipelines.get_or_insert_with(|| FilterPipelines::new(device, format));
     pipes.note_active_frame();
 
-    // 3. 按深度从叶到根执行；每张图集页独立 `recorder -> submit()`，杜绝字形图集竞态。
+    // 3. 按深度从叶到根执行；所有页全部编码进调用方同一条 `recorder`，严禁中帧提交。
     for tasks in by_depth {
         if tasks.is_empty() {
             continue;
@@ -403,7 +420,7 @@ pub(super) fn execute_filter_graph_into(
         let pages = shelf_pack_pages(tasks, max_dim);
         for (atlas_w, atlas_h, packed_tasks) in pages {
             let page_idx = *output_page_idx;
-            let tex_id = TextureId(FILTER_ATLAS_TEXTURE_ID_BASE | (page_idx as u64));
+            let tex_id = FILTER_ATLAS_TEXTURE_ID_BASE | (page_idx as u64);
             let needs_c = packed_tasks.iter().any(|p| task_needs_scratch_c(&p.task));
             let any_mask = packed_tasks.iter().any(|p| p.task.has_mask);
 
@@ -414,71 +431,73 @@ pub(super) fn execute_filter_graph_into(
             }
             pipes.ensure_level_output(page_idx, atlas_w, atlas_h);
 
-            let (tex_a_w, tex_a_h, scratch_a_view_id) = {
+            let (tex_a_w, tex_a_h, scratch_a_tex_id, scratch_a_view_id) = {
                 let a = pipes.scratch_a.as_ref().expect("scratch A allocated");
-                (a.width, a.height, a.view)
+                (a.width, a.height, a.texture, a.view)
             };
 
-            // 3a. 将本页全部 slot 编码进复用的 `vello_gpu::Scene` 并光栅化到 `scratch_a`。
-            super::reset_vello_scene(&mut pipes.offscreen_scene, tex_a_w as u16, tex_a_h as u16);
-            for pt in &packed_tasks {
-                let slot_base = Affine::translate((f64::from(pt.slot.x0), f64::from(pt.slot.y0)))
-                    * pt.task.slot_base_transform;
-                let slot_clip = KurboRect::new(
-                    f64::from(pt.slot.x0),
-                    f64::from(pt.slot.y0),
-                    f64::from(pt.slot.x1()),
-                    f64::from(pt.slot.y1()),
-                );
-                let mut sink =
-                    crate::paint::VelloPaintSink::new(&mut pipes.offscreen_scene, resources);
-                let fallbacks = crate::paint::encode_filtered_span_offscreen(
-                    frame,
-                    &child_spans,
-                    pt.task.span_idx,
-                    scale,
-                    frame.palette,
-                    (max_filter_dims.0, max_filter_dims.1),
-                    slot_base,
-                    slot_clip,
-                    resolved,
-                    resolved_backdrops,
-                    tile_budget,
-                    &mut sink,
-                )?;
-                *glyph_fallbacks += fallbacks;
-            }
-
-            let mut sub_recorder =
-                device.create_command_recorder(Some("zenui filter depth encoder"));
+            // 3a. 将本页全部 slot 编码进原生 `NativePaintPlan` 并单提交光栅化至 `scratch_a`。
+            let external_textures = collect_external_textures(resolved, resolved_backdrops);
             {
-                let mut options = RenderOptions::default();
-                options.target_init = TargetInit::Clear(ClearSettings::Viewport {
-                    color: AlphaColor::TRANSPARENT,
-                });
-                let scratch_a_raw = device
-                    .raw_texture_view(scratch_a_view_id)
-                    .expect("scratch A raw view");
-                vello
-                    .render(
-                        &pipes.offscreen_scene,
-                        resources,
-                        sub_recorder.raw_encoder_mut(),
-                        RenderTarget {
-                            view: &scratch_a_raw,
-                            depth_view: None,
-                        },
-                        bindings,
-                        options,
-                    )
-                    .map_err(|error| RenderError::Render {
-                        message: error.to_string(),
-                    })?;
+                let mut sink = NativeGpuPaintSink::new(
+                    &mut native.plan,
+                    atlas,
+                    images,
+                    &external_textures,
+                    tex_a_w as u16,
+                    tex_a_h as u16,
+                    device_max,
+                );
+                for pt in &packed_tasks {
+                    let slot_base =
+                        Affine::translate((f64::from(pt.slot.x0), f64::from(pt.slot.y0)))
+                            * pt.task.slot_base_transform;
+                    let slot_clip = KurboRect::new(
+                        f64::from(pt.slot.x0),
+                        f64::from(pt.slot.y0),
+                        f64::from(pt.slot.x1()),
+                        f64::from(pt.slot.y1()),
+                    );
+                    let fallbacks = crate::paint::encode_filtered_span_offscreen(
+                        frame,
+                        &child_spans,
+                        pt.task.span_idx,
+                        scale,
+                        frame.palette,
+                        (max_filter_dims.0, max_filter_dims.1),
+                        slot_base,
+                        slot_clip,
+                        resolved,
+                        resolved_backdrops,
+                        tile_budget,
+                        &mut sink,
+                    )?;
+                    *glyph_fallbacks += fallbacks;
+                }
             }
+            native.dispatch_plan_onto_target(
+                recorder,
+                Some(scratch_a_tex_id),
+                scratch_a_view_id,
+                (tex_a_w, tex_a_h),
+                TargetOpacityClass::AlphaBearing,
+                Some(ClearColor::TRANSPARENT),
+                [0, 0, 0, 0],
+                device_max,
+                sprite_pipe,
+                atlas,
+                images,
+                &external_textures,
+                atlas_bgl,
+            );
 
-            // 3b. Phase A：按互不重叠 slot 独立规划并贪心同目标合批 WGSL 滤镜 pass。
+            // 3b. Phase A：预留本页单调 Uniform 余量并按互不重叠 slot 规划同目标合批 WGSL 滤镜 pass。
             let tex_sizes = pool_sizes_for(pipes, page_idx, needs_c);
-            pipes.staging.clear();
+            let need_uniform_bytes: u64 = packed_tasks
+                .iter()
+                .map(|pt| pipes.estimate_ops_uniform_bytes(&pt.task.ops))
+                .sum();
+            pipes.ensure_uniform_headroom(need_uniform_bytes);
             let mut slot_queues: Vec<Vec<ScheduledPass>> = Vec::with_capacity(packed_tasks.len());
             let mut mask_content_roles: Vec<Option<TexRole>> =
                 Vec::with_capacity(packed_tasks.len());
@@ -526,26 +545,17 @@ pub(super) fn execute_filter_graph_into(
             }
             let scheduled = coalesce_independent_slot_passes(&slot_queues);
 
-            // 3c. Phase B：在任何 render pass 录制前一次性上传 Uniform。
-            pipes.upload_staged_uniforms();
-
-            // 3d. Phase C：按同目标合并 `RenderPass` 并复用持久化 `BindGroup` 录制全部 WGSL 滤镜 pass。
+            // 3c. Phase B：按同目标合并 `RenderPass` 并复用持久化 `BindGroup` 录制全部 WGSL 滤镜 pass。
             let mut cleared_output = false;
             pipes.encode_scheduled_passes(
-                &mut sub_recorder,
+                recorder,
                 &scheduled,
                 false,
                 page_idx,
                 &mut cleared_output,
             );
 
-            // 3e. 立即提交本深度页，使离屏内容与字形图集均已落盘。
-            let cmd = device.finish_recorder(sub_recorder);
-            device.submit(cmd).map_err(|error| RenderError::Render {
-                message: error.to_string(),
-            })?;
-
-            // 3f. 若本页存在 CSS `mask-*` 任务，按 W3C 顺序在滤镜之后执行多层蒙版合成并写入 `LevelOutput`。
+            // 3d. 若本页存在 CSS `mask-*` 任务，按 W3C 顺序在滤镜之后于同一 `recorder` 内执行多层蒙版合成并写入 `LevelOutput`。
             if any_mask {
                 super::backdrop_graph::execute_mask_page(
                     device,
@@ -557,10 +567,13 @@ pub(super) fn execute_filter_graph_into(
                     atlas_h,
                     page_idx,
                     &mut cleared_output,
-                    vello,
-                    resources,
+                    recorder,
+                    native,
+                    atlas,
+                    images,
+                    sprite_pipe,
+                    atlas_bgl,
                     pipes,
-                    bindings,
                     tile_budget,
                 )?;
             }
@@ -568,13 +581,9 @@ pub(super) fn execute_filter_graph_into(
             let out_page = &pipes.level_outputs[page_idx];
             let out_view_id = out_page.view;
             let out_atlas_size = (out_page.width, out_page.height);
-            let out_raw = device
-                .raw_texture_view(out_view_id)
-                .expect("level output raw view");
-            bindings.insert(tex_id, out_raw);
 
             for pt in packed_tasks {
-                let region = vello_gpu::RectU16::new(
+                let region = RectU16::new(
                     pt.slot.x0 as u16,
                     pt.slot.y0 as u16,
                     pt.slot.x1() as u16,
@@ -583,7 +592,7 @@ pub(super) fn execute_filter_graph_into(
                 resolved.insert(
                     pt.task.span_idx,
                     ResolvedFilterSlot {
-                        texture_id: tex_id.0,
+                        texture_id: tex_id,
                         view_id: out_view_id,
                         atlas_size: out_atlas_size,
                         region,

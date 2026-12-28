@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use vello_gpu::kurbo::{Arc as KurboArc, PathEl, Point as KurboPoint, Vec2};
+use vello_common::kurbo::{Arc as KurboArc, PathEl, Point as KurboPoint, Vec2};
 use zenui_style::cascade::{ClipPathSegment, parse_svg_path_data};
 
 use super::{IconCommand, IconPath, IconPoint, IconShape};

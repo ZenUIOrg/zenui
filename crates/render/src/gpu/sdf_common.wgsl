@@ -1,6 +1,6 @@
 // ZenUI 原生 GPU 实例化 SDF 公共几何与闭式覆盖率模块。
 //
-// 所有颜色输入均为直通 RGBA [0..1]，片段输出预乘 RGBA [0..1]，与 `vello_gpu` 共享同一 sRGB/Unorm
+// 所有颜色输入均为直通 RGBA [0..1]，片段输出预乘 RGBA [0..1]，与 Tier-1 原生矢量管线共享同一 sRGB/Unorm
 // 目标视图语义及 `PREMULTIPLIED_ALPHA_BLENDING` 管线状态。
 
 struct ViewportUniform {
@@ -43,7 +43,7 @@ fn px_to_ndc(px: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
 }
 
-// 轴对齐精确像素盒覆盖率（与 `vello_gpu` `split_rect` 在任意整数与小数 DPI 下解析面积一致）。
+// 轴对齐精确像素盒覆盖率（在任意整数与小数 DPI 下保持解析面积一致）。
 fn box_pixel_coverage(pos: vec2<f32>, rect: vec4<f32>) -> f32 {
     let cx = clamp(min(pos.x + 0.5, rect.z) - max(pos.x - 0.5, rect.x), 0.0, 1.0);
     let cy = clamp(min(pos.y + 0.5, rect.w) - max(pos.y - 0.5, rect.y), 0.0, 1.0);

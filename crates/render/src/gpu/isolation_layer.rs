@@ -18,7 +18,7 @@ use zenui_gpu::{
     BindSlotResource, BindingSlotKind, BlendComponent, BlendFactor, BlendMode, BlendOperation,
     BlendState, BufferDescriptor, BufferId, BufferUsages, ClearColor, ColorAttachment,
     ColorTargetState, ColorWrites, CommandRecorder, Extent3d, FilterMode, LoadOp, Origin3d,
-    PrimitiveTopology, RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor,
+    PrimitiveTopology, RectU32, RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor,
     RenderPipelineId, SamplerDescriptor, SamplerId, ShaderModuleDescriptor, ShaderSourcePayload,
     ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry, StoreOp, TargetOpacityClass,
     TextureCopyOrigin, TextureDescriptor, TextureFormat, TextureId, TextureUsages, TextureViewId,
@@ -246,13 +246,16 @@ pub(crate) struct IsolationLayerEngine {
     iso_ubo_cap: u64,
     iso_ubo_bg: Option<BindGroupId>,
     iso_ubo_staging: Vec<u8>,
+    iso_ubo_uploaded_len: usize,
     blur_ubo_buffer: Option<BufferId>,
     blur_ubo_cap: u64,
     blur_ubo_bg: Option<BindGroupId>,
     scale_ubo_bg: Option<BindGroupId>,
     blur_staging: UniformStaging,
-    // 帧内临时绑定组与因帧内扩容退役的纹理（均在提交前保活、下帧初或析构时先毁绑定组再释纹理）。
+    blur_ubo_uploaded_len: usize,
+    // 帧内临时绑定组、溢块退役动态 UBO 与因帧内扩容退役的纹理（提交前保活、下帧初或析构时先毁绑定组再释底层资源）。
     ephemeral_bgs: Vec<BindGroupId>,
+    retired_ubo_chunks: Vec<(BindGroupId, Option<BindGroupId>, BufferId)>,
     retired_textures: Vec<PooledIsoTex>,
     // 任意深度离屏图层纹理池 + 乒乓快照 + 高斯模糊暂存。
     layer_pool: Vec<PooledIsoTex>,
@@ -369,12 +372,15 @@ impl IsolationLayerEngine {
             iso_ubo_cap: 0,
             iso_ubo_bg: None,
             iso_ubo_staging: Vec::with_capacity(1024),
+            iso_ubo_uploaded_len: 0,
             blur_ubo_buffer: None,
             blur_ubo_cap: 0,
             blur_ubo_bg: None,
             scale_ubo_bg: None,
             blur_staging: UniformStaging::new(min_align),
+            blur_ubo_uploaded_len: 0,
             ephemeral_bgs: Vec::new(),
+            retired_ubo_chunks: Vec::new(),
             retired_textures: Vec::new(),
             layer_pool: Vec::new(),
             snapshot_tex: None,
@@ -386,15 +392,31 @@ impl IsolationLayerEngine {
     }
 
     pub(crate) fn clear_ephemeral_bgs(&mut self) {
-        // 严格子先父后：先销毁所有引用帧内临时视图的绑定组，再释放帧内扩容退役的旧纹理/视图。
+        // 严格子先父后：先销毁所有引用帧内临时视图与退役动态 UBO 的绑定组，再释放退役缓冲与纹理。
         for bg in self.ephemeral_bgs.drain(..) {
             self.device.destroy_bind_group(bg);
+        }
+        for (bg0, bg1, buf) in self.retired_ubo_chunks.drain(..) {
+            self.device.destroy_bind_group(bg0);
+            if let Some(b1) = bg1 {
+                self.device.destroy_bind_group(b1);
+            }
+            self.device.destroy_buffer(buf);
         }
         self.retired_textures.clear();
     }
 
-    pub(crate) fn note_idle_frame(&mut self) {
+    /// 帧初复位单调动态 UBO 暂存并释放上帧退役绑定组、缓冲与纹理（每帧严格调用一次）。
+    pub(crate) fn begin_frame(&mut self) {
         self.clear_ephemeral_bgs();
+        self.iso_ubo_staging.clear();
+        self.iso_ubo_uploaded_len = 0;
+        self.blur_staging.clear();
+        self.blur_ubo_uploaded_len = 0;
+    }
+
+    pub(crate) fn note_idle_frame(&mut self) {
+        self.begin_frame();
         if !self.layer_pool.is_empty()
             || self.snapshot_tex.is_some()
             || self.blur_scratch_a.is_some()
@@ -411,23 +433,29 @@ impl IsolationLayerEngine {
         }
     }
 
-    /// 录制前定容：在开启本帧任何 Pass 之前锁定动态 Uniform 缓冲容量与身份，杜绝录制期重分配。
-    pub(crate) fn begin_frame_with_budget(&mut self, max_blend_ops: usize, max_blur_passes: usize) {
+    /// 为单次隔离层分派预留连续动态 UBO 余量；支持同帧多次调用，超容时刷出并延迟退役旧块，绝不破坏已录制 Pass。
+    pub(crate) fn reserve_budget(&mut self, add_blend_ops: usize, add_blur_passes: usize) {
         self.idle_frames = 0;
-        self.clear_ephemeral_bgs();
-        self.iso_ubo_staging.clear();
-        self.blur_staging.clear();
-
-        if max_blend_ops > 0 {
-            let need_iso = ((max_blend_ops as u64) * self.ubo_align).max(self.ubo_align);
-            if need_iso > self.iso_ubo_cap || self.iso_ubo_buffer.is_none() {
-                let new_cap = need_iso.next_power_of_two();
-                if let Some(bg) = self.iso_ubo_bg.take() {
-                    self.device.destroy_bind_group(bg);
+        if add_blend_ops > 0 {
+            let cur = (self.iso_ubo_staging.len() as u64).next_multiple_of(self.ubo_align);
+            let add_bytes = ((add_blend_ops as u64) * self.ubo_align).max(self.ubo_align);
+            if self.iso_ubo_buffer.is_none() || cur.saturating_add(add_bytes) > self.iso_ubo_cap {
+                if self.iso_ubo_uploaded_len < self.iso_ubo_staging.len()
+                    && let Some(old_buf) = self.iso_ubo_buffer
+                {
+                    let slice = &self.iso_ubo_staging[self.iso_ubo_uploaded_len..];
+                    self.device
+                        .write_buffer(old_buf, self.iso_ubo_uploaded_len as u64, slice)
+                        .expect("iso spilled blend ubo upload");
                 }
-                if let Some(buf) = self.iso_ubo_buffer.take() {
-                    self.device.destroy_buffer(buf);
+                if let (Some(old_bg), Some(old_buf)) =
+                    (self.iso_ubo_bg.take(), self.iso_ubo_buffer.take())
+                {
+                    self.retired_ubo_chunks.push((old_bg, None, old_buf));
                 }
+                let new_cap = add_bytes
+                    .max(self.iso_ubo_cap.saturating_mul(2))
+                    .next_power_of_two();
                 let buf = self
                     .device
                     .create_buffer(&BufferDescriptor {
@@ -454,24 +482,36 @@ impl IsolationLayerEngine {
                 self.iso_ubo_buffer = Some(buf);
                 self.iso_ubo_bg = Some(bg);
                 self.iso_ubo_cap = new_cap;
+                self.iso_ubo_staging.clear();
+                self.iso_ubo_uploaded_len = 0;
             }
         }
 
-        if max_blur_passes > 0 {
+        if add_blur_passes > 0 {
             self.ensure_blur_pipelines();
             let stride = BLUR_UBO_SIZE.next_multiple_of(self.ubo_align);
-            let need_blur = ((max_blur_passes as u64) * stride).max(stride);
-            if need_blur > self.blur_ubo_cap || self.blur_ubo_buffer.is_none() {
-                let new_cap = need_blur.next_power_of_two();
-                if let Some(bg) = self.blur_ubo_bg.take() {
-                    self.device.destroy_bind_group(bg);
+            let cur = (self.blur_staging.as_bytes().len() as u64).next_multiple_of(self.ubo_align);
+            let add_bytes = ((add_blur_passes as u64) * stride).max(stride);
+            if self.blur_ubo_buffer.is_none() || cur.saturating_add(add_bytes) > self.blur_ubo_cap {
+                let bytes = self.blur_staging.as_bytes();
+                if self.blur_ubo_uploaded_len < bytes.len()
+                    && let Some(old_buf) = self.blur_ubo_buffer
+                {
+                    let slice = &bytes[self.blur_ubo_uploaded_len..];
+                    self.device
+                        .write_buffer(old_buf, self.blur_ubo_uploaded_len as u64, slice)
+                        .expect("iso spilled blur ubo upload");
                 }
-                if let Some(bg) = self.scale_ubo_bg.take() {
-                    self.device.destroy_bind_group(bg);
+                if let (Some(old_bg), old_sbg, Some(old_buf)) = (
+                    self.blur_ubo_bg.take(),
+                    self.scale_ubo_bg.take(),
+                    self.blur_ubo_buffer.take(),
+                ) {
+                    self.retired_ubo_chunks.push((old_bg, old_sbg, old_buf));
                 }
-                if let Some(buf) = self.blur_ubo_buffer.take() {
-                    self.device.destroy_buffer(buf);
-                }
+                let new_cap = add_bytes
+                    .max(self.blur_ubo_cap.saturating_mul(2))
+                    .next_power_of_two();
                 let buf = self
                     .device
                     .create_buffer(&BufferDescriptor {
@@ -527,28 +567,34 @@ impl IsolationLayerEngine {
                 self.blur_ubo_bg = Some(blur_bg);
                 self.scale_ubo_bg = Some(scale_bg);
                 self.blur_ubo_cap = new_cap;
+                self.blur_staging.clear();
+                self.blur_ubo_uploaded_len = 0;
             }
         }
     }
 
-    /// 整帧录制结束后一次性上传全部单调暂存的混合与模糊 Uniform（严格在命令提交之前生效）。
-    pub(crate) fn flush_staged_uniforms(&self) {
-        if !self.iso_ubo_staging.is_empty()
+    /// 增量上传本批次新追加的混合与模糊 Uniform 切片（严格在命令提交之前生效且绝不覆写已上传片段）。
+    pub(crate) fn flush_staged_uniforms(&mut self) {
+        if self.iso_ubo_uploaded_len < self.iso_ubo_staging.len()
             && let Some(buf) = self.iso_ubo_buffer
         {
             debug_assert!((self.iso_ubo_staging.len() as u64) <= self.iso_ubo_cap);
+            let slice = &self.iso_ubo_staging[self.iso_ubo_uploaded_len..];
             self.device
-                .write_buffer(buf, 0, &self.iso_ubo_staging)
+                .write_buffer(buf, self.iso_ubo_uploaded_len as u64, slice)
                 .expect("iso blend ubo upload");
+            self.iso_ubo_uploaded_len = self.iso_ubo_staging.len();
         }
         let blur_bytes = self.blur_staging.as_bytes();
-        if !blur_bytes.is_empty()
+        if self.blur_ubo_uploaded_len < blur_bytes.len()
             && let Some(buf) = self.blur_ubo_buffer
         {
             debug_assert!((blur_bytes.len() as u64) <= self.blur_ubo_cap);
+            let slice = &blur_bytes[self.blur_ubo_uploaded_len..];
             self.device
-                .write_buffer(buf, 0, blur_bytes)
+                .write_buffer(buf, self.blur_ubo_uploaded_len as u64, slice)
                 .expect("iso blur ubo upload");
+            self.blur_ubo_uploaded_len = blur_bytes.len();
         }
     }
 
@@ -954,6 +1000,7 @@ impl IsolationLayerEngine {
     }
 
     /// 以 `BlendMode::Replace`（`Compose::Copy`）将离屏根层像素原样写回最终目标，避免半透明背景在 `SrcOver` 下被二次叠加。
+    /// 当传入 `scissors` 时在 `LoadOp::Load` 通道内仅覆写指定脏矩形，保护持久目标脏区外像素零扰动。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_replace_blit(
         &mut self,
@@ -963,6 +1010,7 @@ impl IsolationLayerEngine {
         dst_rect: [u32; 4],
         dst_opacity_class: TargetOpacityClass,
         clear_dst: Option<ClearColor>,
+        scissors: Option<&[[u32; 4]]>,
         src_view: TextureViewId,
         src_content_size: (u32, u32),
     ) {
@@ -970,12 +1018,16 @@ impl IsolationLayerEngine {
         let y0 = dst_rect[1].min(dst_size.1);
         let x1 = dst_rect[2].min(dst_size.0);
         let y1 = dst_rect[3].min(dst_size.1);
-        let load_op = match clear_dst {
-            Some(c) => LoadOp::Clear(c),
-            None => LoadOp::Load,
+        let load_op = if scissors.is_some() {
+            LoadOp::Load
+        } else {
+            match clear_dst {
+                Some(c) => LoadOp::Clear(c),
+                None => LoadOp::Load,
+            }
         };
-        if x1 <= x0 || y1 <= y0 {
-            if clear_dst.is_some() {
+        if x1 <= x0 || y1 <= y0 || scissors.is_some_and(|s| s.is_empty()) {
+            if scissors.is_none() && clear_dst.is_some() {
                 let att = ColorAttachment {
                     view: dst_view,
                     load_op,
@@ -1045,7 +1097,16 @@ impl IsolationLayerEngine {
         recorder.set_pipeline(pipeline);
         recorder.set_bind_slots(0, self.iso_ubo_bg.expect("iso ubo bg ready"), &[ubo_off]);
         recorder.set_bind_slots(1, tex_bg, &[]);
-        recorder.draw(0..4, 0..1);
+        if let Some(rects) = scissors {
+            for &[sx, sy, sw, sh] in rects {
+                if sw > 0 && sh > 0 {
+                    recorder.set_scissor_rect(RectU32::new(sx, sy, sw, sh));
+                    recorder.draw(0..4, 0..1);
+                }
+            }
+        } else {
+            recorder.draw(0..4, 0..1);
+        }
         recorder.end_render_pass();
     }
 
@@ -1385,57 +1446,5 @@ impl IsolationLayerEngine {
             .expect("iso blur tex bg");
         self.ephemeral_bgs.push(bg);
         bg
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plus_and_plus_lighter_strategy_strictly_separates_unorm_vs_fp16() {
-        let plus = PenikoBlendMode::new(Mix::Normal, Compose::Plus);
-        let plus_lighter = PenikoBlendMode::new(Mix::Normal, Compose::PlusLighter);
-        let src_over = PenikoBlendMode::new(Mix::Normal, Compose::SrcOver);
-        let src_in = PenikoBlendMode::new(Mix::Normal, Compose::SrcIn);
-        let multiply = PenikoBlendMode::new(Mix::Multiply, Compose::SrcOver);
-
-        // UNORM 无裁剪掩码允许硬件 One/One/Add；带裁剪掩码必须走快照着色器以遵守 `mix(backdrop, composed, clip)`。
-        assert_eq!(
-            select_layer_composite_strategy(TextureFormat::Bgra8Unorm, plus, false),
-            LayerCompositeStrategy::HardwareUnormPlus
-        );
-        assert_eq!(
-            select_layer_composite_strategy(TextureFormat::Rgba8Unorm, plus_lighter, false),
-            LayerCompositeStrategy::HardwareUnormPlus
-        );
-        assert_eq!(
-            select_layer_composite_strategy(TextureFormat::Bgra8Unorm, plus, true),
-            LayerCompositeStrategy::SnapshotShaderBlend
-        );
-
-        // FP16（Rgba16Float）严禁走硬件 One/One/Add，必须强制走乒乓快照着色器显式夹紧！
-        assert_eq!(
-            select_layer_composite_strategy(TextureFormat::Rgba16Float, plus, false),
-            LayerCompositeStrategy::SnapshotShaderBlend
-        );
-        assert_eq!(
-            select_layer_composite_strategy(TextureFormat::Rgba16Float, plus_lighter, false),
-            LayerCompositeStrategy::SnapshotShaderBlend
-        );
-
-        // SrcOver 两种格式均可走硬件快路径；SrcIn 与全部非 Normal Mix 走快照着色器。
-        assert_eq!(
-            select_layer_composite_strategy(TextureFormat::Rgba16Float, src_over, true),
-            LayerCompositeStrategy::HardwareSrcOver
-        );
-        assert_eq!(
-            select_layer_composite_strategy(TextureFormat::Bgra8Unorm, src_in, false),
-            LayerCompositeStrategy::SnapshotShaderBlend
-        );
-        assert_eq!(
-            select_layer_composite_strategy(TextureFormat::Bgra8Unorm, multiply, false),
-            LayerCompositeStrategy::SnapshotShaderBlend
-        );
     }
 }

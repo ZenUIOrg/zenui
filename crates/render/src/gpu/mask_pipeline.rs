@@ -8,12 +8,11 @@
 
 use zenui_gpu::{
     BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource,
-    BindingSlotKind, BlendMode, BufferDescriptor, BufferId, BufferUsages, ClearColor,
-    ColorAttachment, ColorTargetState, ColorWrites, CommandRecorder, LoadOp, PrimitiveTopology,
-    RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineId, SamplerId,
-    ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor,
-    StaticBindSlotEntry, StoreOp, TargetOpacityClass, TextureFormat, TextureViewId,
-    TransientResourceRole,
+    BindingSlotKind, BlendMode, BufferId, ClearColor, ColorAttachment, ColorTargetState,
+    ColorWrites, CommandRecorder, LoadOp, PrimitiveTopology, RenderDevice, RenderPassDescriptor,
+    RenderPipelineDescriptor, RenderPipelineId, SamplerId, ShaderModuleDescriptor,
+    ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry,
+    StoreOp, TargetOpacityClass, TextureFormat, TextureViewId, TransientResourceRole,
 };
 use zenui_style::cascade::{MaskCompositeVal, MaskModeVal};
 
@@ -271,13 +270,10 @@ pub(super) struct S09Pipelines {
     uniform_bg_mask_comp: BindGroupId,
     uniform_bg_apply_mask: BindGroupId,
     uniform_bg_affine: BindGroupId,
-    /// 供最终全屏拷屏（录制到调用方命令录制器）独占的静态 96 B Uniform 缓冲，绝不与帧内动态暂存冲突。
-    blit_uniform_buffer: BufferId,
-    blit_uniform_bg: BindGroupId,
     pub(super) mask_layer_tex: Option<PooledTexture>,
     pub(super) mask_accum_a: Option<PooledTexture>,
     pub(super) mask_accum_b: Option<PooledTexture>,
-    /// 按 Backdrop 作用域递归深度分配的三联离屏表面（`depth * 3 + {0, 1, 2}`：`surf_a` / `surf_b` / `snap_surf`）。
+    /// 按 Backdrop 作用域递归深度分配的双联离屏表面（`depth * 2 + {0, 1}`：`cur_surf` / `snap_surf`）。
     pub(super) backdrop_surfaces: Vec<PooledTexture>,
     /// 帧内各波次已滤波 `backdrop-filter` 图集输出页。
     pub(super) backdrop_outputs: Vec<PooledTexture>,
@@ -314,11 +310,9 @@ impl S09Pipelines {
             self.uniform_bg_mask_comp,
             self.uniform_bg_apply_mask,
             self.uniform_bg_affine,
-            self.blit_uniform_bg,
         ] {
             self.device.destroy_bind_group(bg);
         }
-        self.device.destroy_buffer(self.blit_uniform_buffer);
         for bgl in [
             self.uniform_bgl_mask_comp,
             self.uniform_bgl_apply_mask,
@@ -455,34 +449,6 @@ impl S09Pipelines {
                 uniform_bgl_affine,
             );
 
-        let blit_uniform_buffer = device
-            .create_buffer(&BufferDescriptor {
-                label: Some("zenui backdrop final blit ubo"),
-                size: AFFINE_SAMPLE_UNIFORM_SIZE,
-                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            })
-            .expect("backdrop blit uniform buffer");
-        let blit_uniform_bg = device
-            .create_bind_group(&BindGroupDescriptor {
-                label: Some("zenui backdrop final blit ubo bg"),
-                layout: uniform_bgl_affine,
-                entries: &[
-                    BindSlotEntry {
-                        binding: 0,
-                        resource: BindSlotResource::Buffer {
-                            buffer: blit_uniform_buffer,
-                            offset: 0,
-                            size: Some(AFFINE_SAMPLE_UNIFORM_SIZE),
-                        },
-                    },
-                    BindSlotEntry {
-                        binding: 1,
-                        resource: BindSlotResource::Sampler(linear_sampler),
-                    },
-                ],
-            })
-            .expect("backdrop blit uniform bg");
-
         Self {
             device: device.clone(),
             format,
@@ -496,8 +462,6 @@ impl S09Pipelines {
             uniform_bg_mask_comp,
             uniform_bg_apply_mask,
             uniform_bg_affine,
-            blit_uniform_buffer,
-            blit_uniform_bg,
             mask_layer_tex: None,
             mask_accum_a: None,
             mask_accum_b: None,
@@ -570,14 +534,12 @@ impl S09Pipelines {
         )
     }
 
-    pub(super) fn rebind_uniform_buffer(&mut self, buffer: BufferId, linear_sampler: SamplerId) {
-        for old_bg in [
-            self.uniform_bg_mask_comp,
-            self.uniform_bg_apply_mask,
-            self.uniform_bg_affine,
-        ] {
-            self.device.destroy_bind_group(old_bg);
-        }
+    /// 替换共享动态 UBO 绑定并返回旧绑定组供上层延迟退役（防止帧内溢块破坏已录制 Pass）。
+    pub(super) fn replace_uniform_buffer(
+        &mut self,
+        buffer: BufferId,
+        linear_sampler: SamplerId,
+    ) -> [BindGroupId; 3] {
         let (bg_c, bg_a, bg_f) = Self::create_uniform_bind_groups(
             &self.device,
             buffer,
@@ -586,9 +548,11 @@ impl S09Pipelines {
             self.uniform_bgl_apply_mask,
             self.uniform_bgl_affine,
         );
-        self.uniform_bg_mask_comp = bg_c;
-        self.uniform_bg_apply_mask = bg_a;
-        self.uniform_bg_affine = bg_f;
+        [
+            std::mem::replace(&mut self.uniform_bg_mask_comp, bg_c),
+            std::mem::replace(&mut self.uniform_bg_apply_mask, bg_a),
+            std::mem::replace(&mut self.uniform_bg_affine, bg_f),
+        ]
     }
 
     pub(super) fn release_textures(&mut self) {
@@ -610,7 +574,7 @@ impl S09Pipelines {
             .is_some_and(|t| t.matches_at_least(self.format, w, h));
         if !reuse {
             if let Some(old) = self.mask_layer_tex.take() {
-                bg_cache.evict(old.id);
+                bg_cache.retire_texture(old);
             }
             self.mask_layer_tex = Some(PooledTexture::create(
                 &self.device,
@@ -630,7 +594,7 @@ impl S09Pipelines {
             .is_some_and(|t| t.matches_at_least(TextureFormat::R8Unorm, w, h));
         if !reuse {
             if let Some(old) = self.mask_accum_a.take() {
-                bg_cache.evict(old.id);
+                bg_cache.retire_texture(old);
             }
             self.mask_accum_a = Some(PooledTexture::create(
                 &self.device,
@@ -650,7 +614,7 @@ impl S09Pipelines {
             .is_some_and(|t| t.matches_at_least(TextureFormat::R8Unorm, w, h));
         if !reuse {
             if let Some(old) = self.mask_accum_b.take() {
-                bg_cache.evict(old.id);
+                bg_cache.retire_texture(old);
             }
             self.mask_accum_b = Some(PooledTexture::create(
                 &self.device,
@@ -672,16 +636,18 @@ impl S09Pipelines {
     ) {
         if index < self.backdrop_surfaces.len() {
             if !self.backdrop_surfaces[index].matches_at_least(self.format, w, h) {
-                let old_id = self.backdrop_surfaces[index].id;
-                bg_cache.evict(old_id);
-                self.backdrop_surfaces[index] = PooledTexture::create(
-                    &self.device,
-                    TransientResourceRole::BackdropScratch,
-                    self.format,
-                    w,
-                    h,
-                    "zenui backdrop surface",
+                let old = std::mem::replace(
+                    &mut self.backdrop_surfaces[index],
+                    PooledTexture::create(
+                        &self.device,
+                        TransientResourceRole::BackdropScratch,
+                        self.format,
+                        w,
+                        h,
+                        "zenui backdrop surface",
+                    ),
                 );
+                bg_cache.retire_texture(old);
             }
         } else {
             while self.backdrop_surfaces.len() <= index {
@@ -706,16 +672,18 @@ impl S09Pipelines {
     ) {
         if index < self.backdrop_outputs.len() {
             if !self.backdrop_outputs[index].matches_at_least(self.format, w, h) {
-                let old_id = self.backdrop_outputs[index].id;
-                bg_cache.evict(old_id);
-                self.backdrop_outputs[index] = PooledTexture::create(
-                    &self.device,
-                    TransientResourceRole::BackdropScratch,
-                    self.format,
-                    w,
-                    h,
-                    "zenui backdrop output",
+                let old = std::mem::replace(
+                    &mut self.backdrop_outputs[index],
+                    PooledTexture::create(
+                        &self.device,
+                        TransientResourceRole::BackdropScratch,
+                        self.format,
+                        w,
+                        h,
+                        "zenui backdrop output",
+                    ),
                 );
+                bg_cache.retire_texture(old);
             }
         } else {
             while self.backdrop_outputs.len() <= index {
@@ -834,61 +802,15 @@ impl S09Pipelines {
         );
     }
 
-    /// 将最终合成的根 Backdrop 表面 1:1 拷屏至调用方 `target` 渲染目标（零堆分配独占静态 Uniform 缓冲）。
-    #[allow(clippy::too_many_arguments)]
+    /// 将最终合成的根 Backdrop 表面 1:1 拷屏至调用方 `target` 渲染目标（复用帧内单调动态 Uniform 偏移，零独立静态 UBO）。
     pub(super) fn encode_final_blit(
         &self,
         recorder: &mut impl CommandRecorder,
         dst_view: TextureViewId,
         src_tex_bg: BindGroupId,
-        width: u32,
-        height: u32,
-        dst_size: (u32, u32),
+        uniform_offset: u32,
+        opacity_class: TargetOpacityClass,
     ) {
-        let mut bytes = [0_u8; 96];
-        let mut off = 0usize;
-        let mut write_f32 = |v: f32| {
-            bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
-            off += 4;
-        };
-        let w = width as f32;
-        let h = height as f32;
-        let inv_dw = 1.0 / dst_size.0.max(1) as f32;
-        let inv_dh = 1.0 / dst_size.1.max(1) as f32;
-        // SlotHeader: dst_rect, dst_inv_size, src_rect, params
-        for v in [
-            0.0,
-            0.0,
-            w,
-            h,
-            inv_dw,
-            inv_dh,
-            dst_size.0 as f32,
-            dst_size.1 as f32,
-            0.0,
-            0.0,
-            w,
-            h,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            // mat_ab_cd (IDENTITY)
-            1.0,
-            0.0,
-            0.0,
-            1.0,
-            // trans_edge (0, 0, EdgeMode::Clamp, 0)
-            0.0,
-            0.0,
-            EdgeMode::Clamp.as_f32(),
-            0.0,
-        ] {
-            write_f32(v);
-        }
-        self.device
-            .write_buffer(self.blit_uniform_buffer, 0, &bytes)
-            .expect("backdrop final blit ubo upload");
         let att = ColorAttachment {
             view: dst_view,
             load_op: LoadOp::Clear(ClearColor::TRANSPARENT),
@@ -898,10 +820,10 @@ impl S09Pipelines {
             label: Some("zenui backdrop final blit"),
             color_attachments: &[att],
             depth_stencil_attachment: None,
-            opacity_class: TargetOpacityClass::OpaqueScanout,
+            opacity_class,
         });
         recorder.set_pipeline(self.affine_pipeline);
-        recorder.set_bind_slots(0, self.blit_uniform_bg, &[0]);
+        recorder.set_bind_slots(0, self.uniform_bg_affine, &[uniform_offset]);
         recorder.set_bind_slots(1, src_tex_bg, &[]);
         recorder.draw(0..4, 0..1);
         recorder.end_render_pass();

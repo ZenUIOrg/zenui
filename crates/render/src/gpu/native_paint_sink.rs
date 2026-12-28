@@ -1351,6 +1351,31 @@ impl PaintSink for NativeGpuPaintSink<'_> {
         let [a, b, c, d, _, _] = item_transform.as_coeffs();
         let phys_scale = (a.hypot(b).max(c.hypot(d)) as f32).max(1e-3);
         let phys_size = params.font_size * phys_scale;
+        let logical_emb = if params.embolden {
+            font_embolden_logical_amount(params.font_size) as f32
+        } else {
+            0.0
+        };
+        let skew_tan = params.skew_tan.unwrap_or(0.0) as f32;
+        let smoothing = if params.aliased {
+            GlyphSmoothingMode::Aliased
+        } else if params.hint {
+            GlyphSmoothingMode::HintedSmooth
+        } else {
+            GlyphSmoothingMode::UnhintedSmooth
+        };
+        let fg_rgba = match self.brush {
+            PaintBrush::Solid(col) => {
+                let c = col.components;
+                [
+                    (c[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                    (c[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                    (c[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                    (c[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                ]
+            }
+            _ => [0, 0, 0, 255],
+        };
         let has_color_tables = FontRef::from_index(params.font.data.data(), params.font.index)
             .ok()
             .is_some_and(|fr| fr.colr().is_ok() || !fr.bitmap_strikes().is_empty());
@@ -1361,11 +1386,11 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                     params.font,
                     glyph.id,
                     phys_size,
-                    GlyphSmoothingMode::UnhintedSmooth,
+                    smoothing,
                     0,
-                    0.0,
-                    0.0,
-                    [0, 0, 0, 255],
+                    skew_tan,
+                    logical_emb * phys_scale,
+                    fg_rgba,
                     params.normalized_coords,
                 ) {
                     Some(ColorGlyphSlot::NeedsTofu) => true,
@@ -1377,8 +1402,8 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                             glyph.id,
                             params.font_size,
                             false,
-                            0.0,
-                            0.0,
+                            skew_tan,
+                            logical_emb,
                             params.normalized_coords,
                         )
                         .is_err(),
@@ -1390,8 +1415,8 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                         glyph.id,
                         params.font_size,
                         false,
-                        0.0,
-                        0.0,
+                        skew_tan,
+                        logical_emb,
                         params.normalized_coords,
                     )
                     .is_err()

@@ -274,8 +274,8 @@ impl PaintMatrix {
     }
 
     /// 转为 `kurbo::Affine`（逻辑坐标系）。
-    pub(crate) fn to_kurbo(self) -> vello_gpu::kurbo::Affine {
-        vello_gpu::kurbo::Affine::new([
+    pub(crate) fn to_kurbo(self) -> vello_common::kurbo::Affine {
+        vello_common::kurbo::Affine::new([
             f64::from(self.a),
             f64::from(self.b),
             f64::from(self.c),

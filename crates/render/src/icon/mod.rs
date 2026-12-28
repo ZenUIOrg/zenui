@@ -19,7 +19,7 @@ pub use svg::SvgPathError;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use vello_gpu::kurbo::{BezPath, Point as KurboPoint};
+use vello_common::kurbo::{BezPath, Point as KurboPoint};
 
 use crate::layout::geometry::{Point, Rect};
 

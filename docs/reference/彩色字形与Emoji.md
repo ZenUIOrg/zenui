@@ -26,10 +26,10 @@
 
 ## 绘制与回退
 
-绘制采用统一的 COLR > 位图 > 轮廓级联（常规文本与标准 UI 走零 Vello 原生 SDF 多页 `ColorRgba8`/`MaskR8` 图集路径，涉及滤镜/裁剪等回退元素走 glifo/`vello_gpu` 路径并保持一致语义）：
+绘制采用统一的 COLR > 位图 > 轮廓级联（常规 Tier-0 SDF 路径与经滤镜/裁剪/隔离层的 Tier-1 `NativeGpuPaintSink` 路径共用同一套多页 `ColorRgba8`/`MaskR8` 图集与光栅化语义）：
 
 - `COLRv0`/`COLRv1` 字形按 CPAL 调色板与 `ColorPainter` 绘制（支持线性/径向/扫描渐变、变换/裁剪栈与全套 OpenType 合成模式），调色板的 alpha 与底层混合；`0xFFFF` 调色板项使用当前文本色。
-- `CBDT`/`CBLC` 与 `sbix` 的 PNG 位图经原生 PNG 解码器（回退路径经 glifo 图集）转为预乘 `RGBA8` 并上传至当前设备代际的多页 Shelf-LRU `ColorRgba8` 图集页后绘制。
+- `CBDT`/`CBLC` 与 `sbix` 的 PNG 位图经原生 PNG 解码器转为预乘 `RGBA8` 并上传至当前设备代际的多页 Shelf-LRU `ColorRgba8` 图集页后绘制。
 - 位图数据是原始 BGRA、掩码或无法解码时，回退到字形轮廓；字体没有可见轮廓时空位会被填空，因此绘制层先检查能力。
 - 伪粗体（`FontEmbolden`）在两条路径下一致对字形轮廓执行描边扩展。
 
@@ -52,7 +52,7 @@
 
 - shaping 缓存按文本、字号、字重、行高、字距、断行、换行、截断、对齐与装饰区分；同一文本的不同字号不会复用整形结果。
 - 绘制记录按元素载荷比较，文本 run 的身份包含字体句柄、字号、variation、字形位置与 `ColorGlyphFormat`；字体或格式变化不会复用另一个 run 的绘制记录。
-- 彩色与单色字形图集属于当前渲染器的设备代际（原生路径使用 `SdfMaskAtlas` 的多页格式分离 Shelf-LRU `ColorRgba8`/`MaskR8`/`LcdRgba8` 池，回退路径使用 `vello_gpu::Resources`）：缓存键包含字体身份、glyph、字号、variation、伪粗体标志、上下文颜色与格式分支，图集随渲染器实例的设备代际重建。设备丢失后新渲染器重新缓存并重绘，像素结果一致。
+- 彩色与单色字形图集属于当前渲染器的设备代际（Tier-0 与 Tier-1 统一共用 `SdfMaskAtlas` 的多页格式分离 Shelf-LRU `ColorRgba8`/`MaskR8`/`LcdRgba8` 池）：缓存键包含字体身份、glyph、字号、variation、伪粗体标志、上下文颜色与格式分支，图集随渲染器实例的设备代际重建。设备丢失后新渲染器重新缓存并重绘，像素结果一致。
 - 字体资产是不可变的缓存输入；改变资产或 fallback 链需要新的 `SceneCache`，不会把旧字形的缓存键迁移到新字体。
 
 ## 明确限制

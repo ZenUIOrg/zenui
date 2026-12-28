@@ -3,7 +3,6 @@
 use std::error::Error;
 use std::fmt;
 
-use vello_gpu::RenderTargetConfig as VelloTargetConfig;
 use wgpu::{Device, Queue, TextureFormat};
 use zenui_gpu::{
     BackendCapabilities, DeviceRequest, Extent3d, GpuAdapterInfo, GpuError, ReadbackPixels,
@@ -87,14 +86,6 @@ impl RenderTargetConfig {
     pub const fn height(self) -> u16 {
         self.height
     }
-
-    pub(super) fn vello(self) -> VelloTargetConfig {
-        VelloTargetConfig {
-            format: self.format,
-            width: self.width,
-            height: self.height,
-        }
-    }
 }
 
 /// 经 [`WgpuBackend`] 创建的无头 GPU 设备上下文；适配器或设备不可用时返回明确错误。
@@ -117,7 +108,7 @@ impl GpuContext {
         Ok(Self { backend })
     }
 
-    /// 创建设备时使用的底层 `wgpu::Device`（过渡期保留，供 `vello_gpu` 与外部探针互操作）。
+    /// 创建设备时使用的底层 `wgpu::Device`（供宿主表面与外部互操作使用）。
     pub fn device(&self) -> &Device {
         self.backend.wgpu_device()
     }
