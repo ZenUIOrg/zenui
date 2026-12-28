@@ -30,7 +30,7 @@ mod visibility;
 pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
 #[cfg(test)]
-pub(super) use proc::{DeferredVBlankGuard, try_coalesce_message};
+pub(super) use proc::{DeferredVBlankGuard, take_def_wndproc_messages, try_coalesce_message};
 use proc::{pump_loop, run_loop};
 pub(in crate::host) use visibility::trace_startup;
 
@@ -852,7 +852,9 @@ impl Host {
                 | WM_KEYDOWN
                 | WM_SYSKEYDOWN
         ) {
+            const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
             let skip_input_scene_refresh = matches!(message, WM_MOUSEMOVE | WM_POINTERUPDATE)
+                && (message != WM_POINTERUPDATE || (wparam.0 & POINTER_MSG_FLAG_CANCELED) == 0)
                 && window.scrollbar_drag.is_some_and(|drag| {
                     let rev = self
                         .runtime
@@ -869,7 +871,11 @@ impl Host {
                 // 输入必须命中当前滚动偏移的场景；surface 被遮挡时渲染可能没有
                 // 更新 `window.scene`，这里先补一次只重建、不呈现的同步。
                 self.refresh_input_scene(window)?;
-                if let Some(drag) = window.scrollbar_drag.as_mut() {
+                if let Some(drag) = window.scrollbar_drag.as_mut()
+                    && window.scene.as_ref().is_some_and(|scene| {
+                        scene.cache_key().env_generation() == window.env_generation
+                    })
+                {
                     drag.drag_env_generation = window.env_generation;
                 }
             }
@@ -1083,18 +1089,21 @@ impl Host {
         }
     }
 
-    /// 响应系统 `WM_CANCELMODE`：一并退出模态缩放与滚动条拖动，补发延后的无障碍树。
+    /// 响应系统 `WM_CANCELMODE`：一并退出模态缩放与滚动条拖动，补发延后的无障碍树并刷新光标。
     pub(super) fn cancel_mode(&mut self, hwnd: HWND) {
         self.set_in_size_move(hwnd, false);
         let Some(key) = self.key_for(hwnd) else {
             return;
         };
-        if let Some(window) = self.windows.get_mut(key)
-            && crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, window)
-        {
-            window.release_capture = true;
-            window.paint_requested = true;
-        }
+        let _ = self.with_window(key, |host, window| {
+            if host.abort_scrollbar_drag(window) {
+                window.release_capture = true;
+                window.paint_requested = true;
+                crate::host::gpu::request_repaint(window);
+                host.refresh_cursor(window);
+            }
+            Ok(())
+        });
     }
 
     /// `WM_PAINT` 的宿主处理；错误留给消息循环返回。

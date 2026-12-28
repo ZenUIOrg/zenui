@@ -1566,9 +1566,6 @@ impl Host {
         // 仅在收敛提交的最终场景上采用滚动偏移，杜绝被丢弃的试探 Pass 污染宿主滚动状态与环境代际。
         adopt_scroll_offset(window, &scene, requested_scroll);
         adopt_container_offsets(window, &scene);
-        if let Some(drag) = window.scrollbar_drag.as_mut() {
-            drag.drag_env_generation = window.env_generation;
-        }
         window.smooth_scroll.retain_containers(|target| {
             scene
                 .scroll_container(target)

@@ -9,6 +9,36 @@ use super::*;
 use super::super::dialog::service_file_dialogs;
 use crate::host::menu_tray::{ContextMenuWork, context_menu_presenter_call, handle_tray_callback};
 
+#[cfg(test)]
+thread_local! {
+    /// 测试期记录转发到 `DefWindowProcW` 的消息编号，供回归测试直接验证客户区 `WM_POINTER*`
+    /// 未落入默认窗口过程，而 `WM_POINTERACTIVATE` / `WM_NCPOINTER*` 仍交由系统处理。
+    static DEF_WNDPROC_MESSAGES: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_def_wndproc_messages() -> Vec<u32> {
+    DEF_WNDPROC_MESSAGES.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
+/// 统一转发 `DefWindowProcW`；测试构建同步记录转发的消息编号，生产构建零开销直通。
+///
+/// # Safety
+///
+/// 调用方必须提供来自窗口过程的有效 `hwnd` 与消息参数。
+#[inline]
+unsafe fn call_def_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    #[cfg(test)]
+    DEF_WNDPROC_MESSAGES.with(|log| log.borrow_mut().push(message));
+    // 安全：由调用方保证参数来自当前窗口过程回调。
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
 /// 在窗口过程里取回宿主并执行一次动作；未安装指针时什么也不做。
 ///
 /// # Safety
@@ -537,7 +567,16 @@ pub(super) unsafe extern "system" fn wndproc(
                 with_host(hwnd, |host| host.cancel_mode(hwnd));
             }
             // 安全：默认窗口过程完成模式取消并释放捕获。
-            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            let result = unsafe { call_def_window_proc(hwnd, message, wparam, lparam) };
+            // 若当前并未持有 OS 捕获（例如触控拖动或系统已提前收回捕获），`DefWindowProcW`
+            // 不会补发 `WM_CAPTURECHANGED`；必须在这里排空延迟捕获释放标志，杜绝泄漏到下一次按下。
+            if unsafe { take_capture_release(hwnd) } {
+                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            result
         }
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
@@ -827,7 +866,7 @@ pub(super) unsafe extern "system" fn wndproc(
         }
         _ => {
             // 安全：默认窗口过程。
-            let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            let result = unsafe { call_def_window_proc(hwnd, message, wparam, lparam) };
             // 安全：默认过程已返回；窗口过程借出宿主处理这条消息。
             unsafe {
                 with_host(hwnd, |host| {

@@ -80,7 +80,7 @@ pub(in crate::host) fn flush_deferred_accessibility(
 /// 树与场景来自同一份快照，因此名称、状态和边界始终对应屏幕上这一帧。
 /// 当无 UIA 客户端监听且窗口尚未收到 `WM_GETOBJECT` 时，提交路径完全跳过
 /// 无障碍树构建与 COM 事件投递，收到 `WM_GETOBJECT` 或诊断读取时再按需派生；
-/// 窗口处于模态缩放（`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`）期间延后至缩放结束发布。
+/// 窗口处于模态缩放（`WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`）或活动滚动条 thumb 拖动期间延后至结束时发布。
 pub(in crate::host) fn commit_scene(
     host: &mut Host,
     window: &mut WindowHost,
@@ -103,6 +103,11 @@ pub(in crate::host) fn commit_scene(
     }
     window.committed_snapshot = Some(snapshot.clone());
     window.scene = Some(scene);
+    // 仅在场景真正提交到 `window.scene` 后才推进拖动同步代际，位于事实/滚动回调之前：
+    // 未提交的遮挡/超时候选构建不会污染快路径，回调产生的外部 env 变化仍会触发刷新。
+    if let Some(drag) = window.scrollbar_drag.as_mut() {
+        drag.drag_env_generation = window.env_generation;
+    }
     // 场景是光标语义的唯一来源；提交后就地刷新，禁用、命中路径或角色变化
     // 不需要等到下一次鼠标移动。
     host.refresh_cursor(window);

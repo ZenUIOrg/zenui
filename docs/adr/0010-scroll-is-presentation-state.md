@@ -1,7 +1,7 @@
 ---
 status: superseded-in-part
 date: 2026-11-22
-superseded_by: [0011, 0048]
+superseded_by: [0011, 0048, 0100]
 ---
 
 # Scroll is host-owned presentation state over the full snapshot
