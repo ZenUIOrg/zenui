@@ -90,7 +90,7 @@ pub fn Combobox(
     let on_select = on_select.into();
     let (text, text_controlled) = resolve_text(value, &selected, &items);
     let placeholder = options.placeholder_text().to_owned();
-    let filled = zenui_runtime::memo(move || !text.get().is_empty());
+    let filled = zenui_runtime::memo(move || !text.with(String::is_empty));
     let spec = FieldSpec::new("Combobox", label.clone(), options.field_options())
         .with_filled(FieldFlag::Memo(filled));
     let label_read = Read::Static(label);

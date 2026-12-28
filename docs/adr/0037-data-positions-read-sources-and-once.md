@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
+superseded_by: [0099]
 ---
 
 # 数据位置、读源与一次性快照

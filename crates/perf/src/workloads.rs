@@ -141,6 +141,22 @@ pub const WORKLOADS: &[Workload] = &[
         name: "memory_soak",
         run: memory_soak,
     },
+    Workload {
+        name: "memo_clean_chain_1k",
+        run: crate::reactive_workloads::memo_clean_chain_1k,
+    },
+    Workload {
+        name: "diamond_early_cutoff_1k",
+        run: crate::reactive_workloads::diamond_early_cutoff_1k,
+    },
+    Workload {
+        name: "slider_drag_120hz",
+        run: crate::reactive_workloads::slider_drag_120hz,
+    },
+    Workload {
+        name: "shared_signal_10k_churn",
+        run: crate::reactive_workloads::shared_signal_10k_churn,
+    },
 ];
 
 #[component]

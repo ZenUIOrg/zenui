@@ -193,8 +193,12 @@ fn a_no_tree_refresh_internal_settles_the_deferred_deletion() {
     let key = attempt_key(&app, &store, row);
     {
         let mut state = app.state.borrow_mut();
-        state.bump(DepKey::Field(key));
-        state.note_field_key_write(key);
+        let fid = state
+            .reactive
+            .fields
+            .intern(crate::reactive::compact_dep::CompactFieldKey::from_field_key(key));
+        state.bump_compact(crate::reactive::compact_dep::CompactDep::field(fid));
+        state.reactive.fields.bump_write_attempt_by_id(fid);
         state.queue_row_purge(&[row]);
         state
             .pending
@@ -332,7 +336,7 @@ fn MemoFaultProbe() -> MountResult<MountPlan> {
 /// `removed` 的 Todo 提交，单独固定删除行记录路径。
 ///
 /// 只有 `pending_quarantine_rows` 含该行是独立 pin：失败的 flush 仍保留
-/// 提交日志，`quarantined_rows()` 只是同一集合的派生视图，
+/// 提交日志，`QuarantineCtx::pre_structure` 只是同一集合的派生视图，
 /// `pending_quarantine_stores` 为空说明本提交没有成员迁移；后两条是
 /// 一致性观察，不是互相独立的回归证据。
 #[test]
@@ -377,8 +381,8 @@ fn a_todo_removal_without_membership_is_recorded_in_the_persistent_quarantine() 
         "consistency: the commit carries no membership change"
     );
     assert!(
-        state.quarantined_rows().contains(&row),
-        "consistency: the derived quarantine view contains the same row"
+        crate::runtime::state::QuarantineCtx::pre_structure(&state).contains_row(row),
+        "consistency: the derived quarantine view contains the removed row"
     );
 }
 
@@ -498,8 +502,12 @@ fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
     let key = attempt_key(&app, &store, row);
     {
         let mut state = app.state.borrow_mut();
-        state.bump(DepKey::Field(key));
-        state.note_field_key_write(key);
+        let fid = state
+            .reactive
+            .fields
+            .intern(crate::reactive::compact_dep::CompactFieldKey::from_field_key(key));
+        state.bump_compact(crate::reactive::compact_dep::CompactDep::field(fid));
+        state.reactive.fields.bump_write_attempt_by_id(fid);
         state.queue_row_purge(&[row]);
         state.pending_quarantine_rows.insert(row);
     }
@@ -507,9 +515,8 @@ fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
     assert_eq!(before.field_write_entries, 1);
     assert_eq!(before.write_epoch_entries, 1);
     assert_eq!(before.pending_row_purges, 1);
-    assert_eq!(
-        app.state.borrow().quarantined_rows().len(),
-        1,
+    assert!(
+        crate::runtime::state::QuarantineCtx::pre_structure(&app.state.borrow()).contains_row(row),
         "the queued deletion is quarantined before the failed open"
     );
 
@@ -546,7 +553,7 @@ fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
         "the failed-open cleanup purges the queued row"
     );
     assert!(
-        app.state.borrow().quarantined_rows().is_empty(),
+        crate::runtime::state::QuarantineCtx::pre_structure(&app.state.borrow()).is_empty(),
         "the failed-open cleanup clears the quarantine"
     );
 

@@ -9,23 +9,19 @@
 use super::*;
 use zenui_view::ElementRefId;
 
-/// 按 `ElementRef` 槽位索引的子树结构订阅状态与待派发队列。
+/// 按 `ElementRef` 槽位索引的子树结构待派发队列与阶段守卫状态。
+///
+/// 订阅者计数与反向边统一归口于 `State::reactive`（`subtree_watcher_count` / `subtree_subs_heads`），
+/// 消除平行 `watchers` 镜像表。
 #[derive(Default)]
 pub(crate) struct SubtreeStructureState {
-    pub(crate) watchers: BTreeSet<u32>,
     pub(crate) pending_nodes: Vec<NodeRef>,
     /// 带代际校验的待派发 `ElementRef` 变更队列 `(slot, generation)`，防止同轮槽位复用 ABA。
     pub(crate) pending_refs: Vec<(u32, u32)>,
     /// 响应式结构消费者失效代数：仅由 `invalidate_structure_node` 递增，
     /// 用于在结构阶段判断是否因 `SubtreeStructure` 或跨子树释放产生了新的结构脏节点。
     pub(crate) structure_invalidation_epoch: u64,
-    /// 既有存活 memo 被响应式失效的代数：结构阶段释放信号或子树变更命中现有 memo 时递增，
-    /// 即使本轮卸载了最后一个 `ElementRef` 也必须结算其下游（如 `KeySelector`）。
-    pub(crate) dirty_memo_epoch: u64,
-    /// 新建 memo 代数：仅在存在存活 `ElementRef` 或 `KeySelector` 时于 Phase 1 提前结算，
-    /// 保留无引用树的新挂载 `<For>` 行普通值绑定在各自树 Phase 2 按树序求值。
-    pub(crate) created_memo_epoch: u64,
-    /// 值阶段刷新守卫标志：防止 Phase 2 借出树期间的惰性 memo 评估向 `pending_refs` 误塞通知。
+    /// 值阶段刷新守卫标志：防止 Phase 2 期间的惰性 memo 评估向 `pending_refs` 误塞通知。
     pub(crate) in_value_refresh: bool,
     /// 当前正在执行 `source.evaluate()` 的 `<Show>`/`<For>` 节点：仅该节点自身的惰性重算
     /// 回调不推进 `structure_invalidation_epoch`，避免无意义重入。
@@ -161,7 +157,7 @@ impl State {
     }
 
     fn alloc_element_ref(&mut self, owner: u32) -> (u32, u32) {
-        if let Some(id) = self.free_element_refs.pop() {
+        let (id, generation) = if let Some(id) = self.free_element_refs.pop() {
             let cell = &mut self.element_refs[id as usize];
             debug_assert!(cell.generation != u32::MAX, "retired slots never return");
             let generation = cell.generation.wrapping_add(1);
@@ -181,7 +177,9 @@ impl State {
                 bindings: Vec::new(),
             });
             (id, 0)
-        }
+        };
+        self.reactive.reset_subtree_slot(id);
+        (id, generation)
     }
 
     pub(crate) fn element_ref_cell(
@@ -375,7 +373,7 @@ impl State {
 
     /// 记录结构阶段发生已提交子树变更的节点；无子树观察者时 O(1) 跳过。
     pub(crate) fn note_subtree_structure_changed(&mut self, node: NodeRef) {
-        if !self.subtree_structure.watchers.is_empty() {
+        if self.reactive.subtree_watcher_count > 0 {
             self.subtree_structure.pending_nodes.push(node);
         }
     }
@@ -426,7 +424,7 @@ impl State {
         }
         let nodes = std::mem::take(&mut self.subtree_structure.pending_nodes);
         let refs = std::mem::take(&mut self.subtree_structure.pending_refs);
-        if self.subtree_structure.watchers.is_empty() {
+        if self.reactive.subtree_watcher_count == 0 {
             return false;
         }
         let mut notified = BTreeSet::new();
@@ -448,7 +446,7 @@ impl State {
                     && let Some(element) = self.elements.get(payload as usize)
                 {
                     for &(ref_slot, ref_gen) in &element.element_refs {
-                        if self.subtree_structure.watchers.contains(&ref_slot)
+                        if self.reactive.has_subtree_watcher(ref_slot)
                             && self
                                 .element_refs
                                 .get(ref_slot as usize)
@@ -462,7 +460,7 @@ impl State {
             }
         }
         for (ref_slot, ref_gen) in refs {
-            if self.subtree_structure.watchers.contains(&ref_slot)
+            if self.reactive.has_subtree_watcher(ref_slot)
                 && self
                     .element_refs
                     .get(ref_slot as usize)
@@ -473,7 +471,9 @@ impl State {
             }
         }
         for ref_slot in to_invalidate {
-            self.invalidate_dependents(DepKey::SubtreeStructure(ref_slot));
+            self.bump_compact(crate::reactive::compact_dep::CompactDep::subtree_structure(
+                ref_slot,
+            ));
         }
         !notified.is_empty()
     }
@@ -555,7 +555,7 @@ impl State {
         if !cell.bindings.contains(&node) {
             cell.bindings.push(node);
             self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
-            if self.subtree_structure.watchers.contains(&id.slot) {
+            if self.reactive.has_subtree_watcher(id.slot) {
                 self.subtree_structure
                     .pending_refs
                     .push((id.slot, id.generation));
@@ -581,7 +581,7 @@ impl State {
         cell.bindings.retain(|binding| *binding != node);
         if cell.bindings.len() != before {
             self.element_ref_binding_version = self.element_ref_binding_version.wrapping_add(1);
-            if self.subtree_structure.watchers.contains(&slot) {
+            if self.reactive.has_subtree_watcher(slot) {
                 self.subtree_structure.pending_refs.push((slot, generation));
             }
         }

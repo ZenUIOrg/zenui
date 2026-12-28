@@ -149,15 +149,101 @@ pub(crate) fn observe_store_commits<R: Row>(store: &zenui_core::model::Store<R>)
     }
 }
 
-/// 在 State 借用之外执行已摘除 owner 的 cleanup、资源释放与用户值析构。
-///
-/// `with_state`/`with_state_of` 在闭包返回、释放借用后调用；cleanup 因此
-/// 记录一个绑定来源的 memo 槽位；其他来源与惰性哨兵没有 memo 依赖。
+/// 供 `test-support` 差分 oracle 收集已挂载绑定槽引用的 memo 槽位。
+#[cfg(feature = "test-support")]
 pub(super) fn collect_slot_memo(slot: Option<ReadSlot>, live: &mut BTreeSet<u32>) {
     if let Some(ReadSlot::Memo(source)) = slot
         && source.id != crate::signal::REJECTED_SOURCE
     {
         live.insert(source.id);
+    }
+}
+
+/// $O(\text{depth})$ 结构前/后 quarantine 判定上下文（消除全树 `<For>` 扫描）。
+pub(crate) struct QuarantineCtx {
+    removed_rows: FxHashSet<RowId>,
+    changed_stores: FxHashSet<StoreId>,
+    reconciled_trees: Option<Vec<TreeSlot>>,
+}
+
+impl QuarantineCtx {
+    /// 结构前 quarantine：隔离全部待删行及成员变化 Store 上的全部 `<For>` 行。
+    pub(crate) fn pre_structure(state: &State) -> Self {
+        let mut removed_rows = fx_set();
+        let mut changed_stores = fx_set();
+        {
+            let pending = state.pending.borrow();
+            removed_rows.extend(pending.removed());
+            changed_stores.extend(pending.changed_stores());
+        }
+        removed_rows.extend(state.pending_quarantine_rows.iter().copied());
+        changed_stores.extend(state.pending_quarantine_stores.iter().copied());
+        Self {
+            removed_rows,
+            changed_stores,
+            reconciled_trees: None,
+        }
+    }
+
+    /// 结构后 quarantine：待删行始终隔离；成员变化 Store 上的行仅在所属树未参与结算
+    /// 或所属 `<For>` 仍脏时继续隔离，已提交幸存行立刻解除隔离。
+    pub(crate) fn post_structure(state: &State, reconciled_trees: &[TreeSlot]) -> Self {
+        let mut ctx = Self::pre_structure(state);
+        ctx.reconciled_trees = Some(reconciled_trees.to_vec());
+        ctx
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.removed_rows.is_empty() && self.changed_stores.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn contains_row(&self, row: RowId) -> bool {
+        self.removed_rows.contains(&row)
+    }
+
+    /// 沿 owner 父链 $O(\text{depth})$ 判定指定 owner 是否位于被隔离的 `<For>` 行内。
+    pub(crate) fn is_owner_quarantined(&self, state: &State, owner: u32) -> bool {
+        if self.is_empty() || state.for_row_owners.is_empty() {
+            return false;
+        }
+        let mut curr = Some(owner);
+        while let Some(id) = curr {
+            if let Some(&(store, row_id, for_node_ref)) = state.for_row_owners.get(&id) {
+                if self.removed_rows.contains(&row_id) {
+                    return true;
+                }
+                if self.changed_stores.contains(&store) {
+                    match &self.reconciled_trees {
+                        None => return true,
+                        Some(reconciled) => {
+                            if state.for_node_is_unreconciled(for_node_ref, reconciled) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            curr = state.owners.get(&id).and_then(|record| record.parent);
+        }
+        false
+    }
+
+    /// 判定给定挂载节点是否位于被隔离的 `<For>` 行内。
+    #[inline]
+    pub(crate) fn is_node_quarantined(&self, state: &State, node: NodeRef) -> bool {
+        if self.is_empty() || state.for_row_owners.is_empty() {
+            return false;
+        }
+        let Some(&owner) = state.node_owners.get(node.slot() as usize) else {
+            return false;
+        };
+        if owner == u32::MAX {
+            return false;
+        }
+        self.is_owner_quarantined(state, owner)
     }
 }
 
@@ -205,12 +291,8 @@ impl State {
         self.pending_quarantine_stores.clear();
     }
 
-    /// 已挂载绑定与结构触发直接引用的 memo，加上它们的 memo 依赖闭包。
-    ///
-    /// liveness 从每棵树的绑定槽出发；被卸载分支的槽已经归还绑定表，因此不会
-    /// 把只被处理器或废弃节点读取的派生值提前结算。`quarantined` 行上的绑定
-    /// 在本轮视为 non-live：它们的子树不再作为种子，只服务这些行的 memo
-    /// （包括上游依赖）因此不会进入 worklist，边与订阅保留到结构提交。
+    /// 仅供 `test-support` 差分 oracle 枚举全部存活挂载树直接/间接依赖的 memo 集合。
+    #[cfg(feature = "test-support")]
     pub(crate) fn live_memo_set(&self, quarantined: &BTreeSet<RowId>) -> BTreeSet<u32> {
         let mut live = BTreeSet::new();
         let mut quarantined_owners = Vec::new();
@@ -236,28 +318,32 @@ impl State {
                 continue;
             }
             if self
-                .memos
+                .reactive
+                .memos_hot
                 .get(sel.source_memo as usize)
-                .is_some_and(|cell| {
-                    !cell.word.disposed() && cell.generation == sel.source_generation
-                })
+                .is_some_and(|hot| !hot.disposed() && hot.generation == sel.source_generation)
             {
                 live.insert(sel.source_memo);
             }
         }
         let mut stack: Vec<u32> = live.iter().copied().collect();
         while let Some(memo) = stack.pop() {
-            let Some(cell) = self.memos.get(memo as usize) else {
-                // 绑定槽可能保留已释放或被拒绝的来源；它没有可结算的依赖。
+            let Some(&hot) = self.reactive.memos_hot.get(memo as usize) else {
                 live.remove(&memo);
                 continue;
             };
-            let list = cell.word.list();
-            for key in self.memo_deps.slice(list) {
-                if let DepKey::Memo(dep) = key
-                    && live.insert(*dep)
+            if hot.disposed() {
+                live.remove(&memo);
+                continue;
+            }
+            let mut link = hot.deps_head();
+            while link != crate::reactive::LINK_NONE {
+                let entry = self.reactive.links.get(link);
+                link = entry.next_dep;
+                if let Some(dep_memo) = entry.dep.and_then(|d| d.as_memo())
+                    && live.insert(dep_memo)
                 {
-                    stack.push(*dep);
+                    stack.push(dep_memo);
                 }
             }
         }
@@ -313,23 +399,7 @@ impl State {
             .live_values()
             .map(ForData::bookkeeping_bytes)
             .sum();
-        let signal_memo_bytes = self
-            .signals
-            .iter()
-            .filter(|signal| !signal.disposed)
-            .map(|signal| size_of::<crate::signal::SignalCell>() + signal.value_bytes)
-            .sum::<usize>()
-            + self
-                .memos
-                .iter()
-                .filter(|memo| !memo.word.disposed())
-                .map(|memo| {
-                    size_of::<crate::signal::MemoCell>()
-                        + memo.value_bytes()
-                        // 依赖条目连续存放在 arena；按该列表的区间容量计。
-                        + self.memo_deps.list_bytes(memo.word.list())
-                })
-                .sum::<usize>();
+        let signal_memo_bytes = self.reactive.signal_memo_bytes();
         let owner_bytes = self
             .owners
             .values()
@@ -363,16 +433,8 @@ impl State {
             rowset_shared_count,
             rowset_count: unique.len(),
             live_nodes: self.nodes.slots.live(),
-            live_memos: self
-                .memos
-                .iter()
-                .filter(|memo| !memo.word.disposed())
-                .count(),
-            live_signals: self
-                .signals
-                .iter()
-                .filter(|signal| !signal.disposed)
-                .count(),
+            live_memos: self.reactive.live_memo_count(),
+            live_signals: self.reactive.live_signal_count(),
             live_store_readers,
         }
     }
@@ -392,22 +454,21 @@ impl State {
                 .values()
                 .map(crate::node::BindingTable::storage_len)
                 .sum(),
-            signal_slots: self.signals.len(),
-            memo_slots: self.memos.len(),
-            free_signal_slots: self.free_signals.len(),
-            free_memo_slots: self.free_memos.len(),
+            signal_slots: self.reactive.signals_hot.len(),
+            memo_slots: self.reactive.memos_hot.len(),
+            free_signal_slots: self.reactive.free_signals.len(),
+            free_memo_slots: self.reactive.free_memos.len(),
             owner_records: self.owners.len(),
-            memo_deps_live: self.memo_deps.live_entries(),
-            memo_deps_storage: self.memo_deps.storage_len(),
-            memo_storage_bytes: self.memos.capacity()
-                * std::mem::size_of::<crate::signal::MemoCell>(),
-            memo_deps_storage_bytes: self.memo_deps.storage_bytes(),
-            dep_entries: self.reverse.len(),
-            consumer_edges: self.reverse.values().map(BTreeSet::len).sum(),
-            binding_consumer_edges: self.consumer_edges.values().map(Vec::len).sum(),
-            binding_consumer_nodes: self.consumer_nodes.len(),
-            field_write_entries: self.field_writes.len(),
-            write_epoch_entries: self.write_epochs.len(),
+            memo_deps_live: self.reactive.links.live_entries(),
+            memo_deps_storage: self.reactive.links.storage_len(),
+            memo_storage_bytes: self.reactive.memo_storage_bytes(),
+            memo_deps_storage_bytes: self.reactive.links.storage_bytes(),
+            dep_entries: self.reactive.active_dep_entries(),
+            consumer_edges: self.reactive.links.live_entries(),
+            binding_consumer_edges: self.reactive.consumers.live_edges(),
+            binding_consumer_nodes: self.reactive.consumers.live_nodes(),
+            field_write_entries: self.reactive.fields.write_attempt_entries(),
+            write_epoch_entries: self.reactive.write_epoch_entries(),
             pending_row_purges: self.pending_row_purges.len(),
             cached_row_sets: self.rowset_cache.iter().flatten().count(),
             store_readers: self
@@ -454,186 +515,110 @@ impl State {
             .collect()
     }
 
-    /// flush step 0：本帧需要 quarantine 的行。
-    ///
-    /// 已删除行来自累计的 `ChangeSet.removed`；成员迁移只带 filter 身份，
-    /// 因此对成员变化的 Store 上的所有已挂载行做保守隔离，结构提交确认后
-    /// 保留的行自然恢复（它们的 memo 在值阶段按需求值）。提交日志在值阶段
-    /// 完成后就会丢弃，结构错误的重试期间由 `pending_quarantine_*` 继续
-    /// 提供同一组隔离行。
-    pub(super) fn quarantined_rows(&self) -> BTreeSet<RowId> {
-        let pending = self.pending.borrow();
-        let mut rows: BTreeSet<RowId> = pending.removed().collect();
-        let mut changed_stores: BTreeSet<StoreId> = pending.changed_stores().collect();
-        drop(pending);
-        rows.extend(self.pending_quarantine_rows.iter().copied());
-        changed_stores.extend(self.pending_quarantine_stores.iter().copied());
-        if changed_stores.is_empty() {
-            return rows;
-        }
-        for tree in self.trees.values() {
-            self.walk_for_rows(&tree.nodes, &mut |store, row| {
-                if changed_stores.contains(&store) {
-                    rows.insert(row);
-                }
-            });
-        }
-        rows
-    }
-
-    pub(super) fn has_pending_quarantine(&self) -> bool {
-        !self.pending_quarantine_stores.is_empty() || !self.pending_quarantine_rows.is_empty() || {
-            let pending = self.pending.borrow();
-            pending.removed().next().is_some() || pending.changed_stores().next().is_some()
-        }
-    }
-
-    pub(super) fn has_live_element_refs(&self) -> bool {
-        self.element_refs.iter().any(|cell| !cell.disposed)
-    }
-
-    /// 结构刷新后的剩余 quarantine 集合：已删除行始终隔离；成员变化 Store 的
-    /// 已挂载行只在所属树未包含在 `reconciled_trees`（例如未参与本次刷新或
-    /// 本轮 panic）、或所属 `<For>` 仍在 `dirty_structure_nodes` / 其行集源
-    /// 仍脏时继续隔离。已提交的幸存行与新行立刻释放，以便 `SubtreeStructure`
-    /// 观察者与行内 memo 在值阶段前基于已提交树完成结算。
-    pub(super) fn post_structure_quarantined_rows(
+    /// 判断指定的 `<For>` 节点在结构后是否仍未完成结算（所属树未参与本轮或 `<For>` 仍脏）。
+    pub(super) fn for_node_is_unreconciled(
         &self,
+        for_node_ref: NodeRef,
         reconciled_trees: &[TreeSlot],
-    ) -> BTreeSet<RowId> {
-        let pending = self.pending.borrow();
-        let mut rows: BTreeSet<RowId> = pending.removed().collect();
-        let mut changed_stores: BTreeSet<StoreId> = pending.changed_stores().collect();
-        drop(pending);
-        rows.extend(self.pending_quarantine_rows.iter().copied());
-        changed_stores.extend(self.pending_quarantine_stores.iter().copied());
-        if changed_stores.is_empty() {
-            return rows;
+    ) -> bool {
+        let Ok(slot) = self.nodes.get(for_node_ref) else {
+            return true;
+        };
+        let Some(&tree_slot) = self.arena_tree_slots.get(&slot.tree) else {
+            return true;
+        };
+        if !reconciled_trees.contains(&tree_slot) {
+            return true;
         }
-        for (&slot, tree) in &self.trees {
-            let tree_key = self.arena_trees.get(&slot).copied();
-            let tree_unreconciled = !reconciled_trees.contains(&slot);
-            self.walk_unreconciled_for_rows(
-                tree_key,
-                &tree.nodes,
-                &changed_stores,
-                tree_unreconciled,
-                false,
-                &mut rows,
-            );
+        if self
+            .dirty_structure_nodes
+            .contains(&(slot.tree, for_node_ref))
+        {
+            return true;
         }
-        rows
+        if slot.payload != NO_PAYLOAD
+            && let Some(data) = self.nodes.for_node_opt(slot.payload)
+            && let MountedForRows::Read(binding) = data.rows
+            && self
+                .nodes
+                .binding_table(slot.tree)
+                .and_then(|table| table.slot::<RowSet>(binding))
+                .is_some_and(|s| s.source.is_dirty(self))
+        {
+            return true;
+        }
+        false
     }
 
-    fn walk_unreconciled_for_rows(
+    /// 提取单个已挂载节点直接绑定的 `Memo` 根句柄 `(memo_id, generation)`（供 Root-Driven Flush）。
+    pub(crate) fn collect_single_node_memo_roots(
         &self,
-        tree_key: Option<TreeKey>,
-        nodes: &[MountedNode],
-        changed_stores: &BTreeSet<StoreId>,
-        tree_unreconciled: bool,
-        ancestor_unreconciled: bool,
-        rows: &mut BTreeSet<RowId>,
+        tree: TreeKey,
+        node: NodeRef,
+        out: &mut Vec<(u32, u32)>,
     ) {
-        for node in nodes {
-            match node {
-                MountedNode::Text(_) => {}
-                MountedNode::Element(id) => {
-                    self.walk_unreconciled_for_rows(
-                        tree_key,
-                        &self.elements[*id].children,
-                        changed_stores,
-                        tree_unreconciled,
-                        ancestor_unreconciled,
-                        rows,
-                    );
+        let Ok(slot) = self.nodes.get(node) else {
+            return;
+        };
+        if slot.payload == NO_PAYLOAD {
+            return;
+        }
+        let Some(table) = self.nodes.binding_table(tree) else {
+            return;
+        };
+        let mut push_slot = |binding: BindingRef| {
+            if let Some(ReadSlot::Memo(src)) = table.read_slot(binding)
+                && src.id != crate::signal::REJECTED_SOURCE
+                && self.reactive.memo_needs_resolve(src.id, src.generation)
+            {
+                out.push((src.id, src.generation));
+            }
+        };
+        match slot.kind {
+            Some(NodeKindTag::Text) => {
+                if let Some(data) = self.nodes.text_opt(slot.payload) {
+                    push_slot(data.binding);
                 }
-                MountedNode::Component(id) => {
-                    self.walk_unreconciled_for_rows(
-                        tree_key,
-                        &self.components[*id].children,
-                        changed_stores,
-                        tree_unreconciled,
-                        ancestor_unreconciled,
-                        rows,
-                    );
-                }
-                MountedNode::Show(payload) => {
-                    if let Some(branch) = &self.nodes.show(*payload).active {
-                        self.walk_unreconciled_for_rows(
-                            tree_key,
-                            &branch.children,
-                            changed_stores,
-                            tree_unreconciled,
-                            ancestor_unreconciled,
-                            rows,
-                        );
-                    }
-                }
-                MountedNode::For(payload) => {
-                    let data = self.nodes.for_node(*payload);
-                    let for_dirty = tree_key.is_none_or(|tk| {
-                        self.dirty_structure_nodes.contains(&(tk, data.node))
-                            || match data.rows {
-                                MountedForRows::Read(binding) => self
-                                    .nodes
-                                    .binding_table(tk)
-                                    .and_then(|table| table.slot::<RowSet>(binding))
-                                    .is_some_and(|slot| slot.source.is_dirty(self)),
-                                MountedForRows::Projection(_) => false,
-                            }
-                    });
-                    let unreconciled = ancestor_unreconciled
-                        || (changed_stores.contains(&data.store)
-                            && (tree_unreconciled || for_dirty));
-                    for (row, item) in &data.items {
-                        if unreconciled {
-                            rows.insert(*row);
+            }
+            Some(NodeKindTag::Element) => {
+                let id = slot.payload as usize;
+                if self.element_aux_opt(id).is_some() {
+                    for attr in self.element_attrs(id) {
+                        if let Some(binding) = attr.binding {
+                            push_slot(binding);
                         }
-                        self.walk_unreconciled_for_rows(
-                            tree_key,
-                            &item.children,
-                            changed_stores,
-                            tree_unreconciled,
-                            unreconciled,
-                            rows,
-                        );
+                    }
+                    if let Some(dyn_class) = self.dynamic_classes.get(&id) {
+                        for entry in &dyn_class.entries {
+                            push_slot(entry.binding);
+                        }
+                    }
+                    if let Some(css_styles) = self.dynamic_css_styles.get(&id) {
+                        for style in css_styles {
+                            if let Some(binding) = style.binding {
+                                push_slot(binding);
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
-
-    /// 遍历所有已挂载的 For 行：`(行 Store, RowId)`；嵌套 For 一并遍历。
-    pub(super) fn walk_for_rows(
-        &self,
-        nodes: &[MountedNode],
-        visit: &mut impl FnMut(StoreId, RowId),
-    ) {
-        for node in nodes {
-            match node {
-                MountedNode::Text(_) => {}
-                MountedNode::Element(id) => {
-                    self.walk_for_rows(&self.elements[*id].children, visit);
-                }
-                MountedNode::Component(id) => {
-                    self.walk_for_rows(&self.components[*id].children, visit);
-                }
-                MountedNode::Show(payload) => {
-                    if let Some(branch) = &self.nodes.show(*payload).active {
-                        self.walk_for_rows(&branch.children, visit);
-                    }
-                }
-                MountedNode::For(payload) => {
-                    let data = self.nodes.for_node(*payload);
-                    for (row, item) in &data.items {
-                        visit(data.store, *row);
-                        self.walk_for_rows(&item.children, visit);
-                    }
+            Some(NodeKindTag::Show) => {
+                if let Some(show) = self.nodes.show_opt(slot.payload) {
+                    push_slot(show.when);
                 }
             }
+            Some(NodeKindTag::For) => {
+                if let Some(for_node) = self.nodes.for_node_opt(slot.payload)
+                    && let MountedForRows::Read(binding) = for_node.rows
+                {
+                    push_slot(binding);
+                }
+            }
+            Some(NodeKindTag::Component) | None => {}
         }
     }
 
+    #[cfg(feature = "test-support")]
     pub(super) fn collect_node_memos(
         &self,
         tree: TreeKey,
@@ -766,9 +751,7 @@ impl State {
             active_edit_runs: Vec::new(),
             pending: Rc::new(RefCell::new(PendingChanges::default())),
             refresh_round: 0,
-            write_epochs: BTreeMap::new(),
             visible_writes: 0,
-            field_writes: BTreeMap::new(),
             pending_row_purges: BTreeSet::new(),
             value_stage_incomplete: false,
             pending_quarantine_rows: BTreeSet::new(),
@@ -795,20 +778,19 @@ impl State {
             turn: TurnState::default(),
             next_turn_epoch: 1,
             appearance: Appearance::Light,
-            signals: Vec::new(),
-            memos: Vec::new(),
-            bool_false: Rc::new(false),
-            bool_true: Rc::new(true),
+            reactive: ReactiveGraph::new(),
             selectors: Vec::new(),
             free_selectors: Vec::new(),
-            dirty_memos: Vec::new(),
+            dirty_selectors: Vec::new(),
+            value_walk_scratch: Vec::new(),
+            memo_roots_scratch: Vec::new(),
+            selector_flips_scratch: Vec::new(),
+            node_owners: Vec::new(),
+            for_row_owners: fx_map(),
             modal_elements: BTreeSet::new(),
             element_ref_binding_version: 1,
             active_descendant_owners: Vec::new(),
             committed_caches: BTreeMap::new(),
-            inv_walk_stack: Vec::new(),
-            inv_walk_seen: Vec::new(),
-            inv_walk_stamp: 0,
             element_refs: Vec::new(),
             free_element_refs: Vec::new(),
             pending_capabilities: VecDeque::new(),
@@ -826,24 +808,8 @@ impl State {
             next_observation: 1,
             terminating_windows: BTreeSet::new(),
             pointer: pointer::PointerState::default(),
-            memo_deps: crate::runtime::memo_deps::MemoDepsArena::new(),
-            memo_panics: BTreeMap::new(),
-            cycle_memo_count: 0,
-            wave_settled_memos: BTreeMap::new(),
-            wave_cycle_roots: BTreeSet::new(),
-            wave_active: false,
-            free_signals: Vec::new(),
-            free_memos: Vec::new(),
-            reverse: BTreeMap::new(),
-            consumer_edges: BTreeMap::new(),
-            consumer_nodes: BTreeMap::new(),
             dirty_value_nodes: BTreeSet::new(),
             dirty_structure_nodes: BTreeSet::new(),
-            memo_walk_stack: RefCell::new(Vec::new()),
-            memo_walk_seen: RefCell::new(Vec::new()),
-            memo_poison_scratch: RefCell::new(Vec::new()),
-            memo_walk_stamp: Cell::new(0),
-            computing: Vec::new(),
             once_reads: 0,
             owners,
             next_owner: 1,
@@ -983,7 +949,8 @@ impl State {
             if self.pending_exit_finished.len() >= MAX_PENDING_EXIT_FINISHED
                 && let Some((_, evicted)) = self.pending_exit_finished.pop_front()
             {
-                self.pending_value_drops.push(Box::new(evicted.event));
+                self.pending_value_drops
+                    .push(PendingDrop::BoxAny(Box::new(evicted.event)));
             }
             self.pending_exit_finished
                 .push_back((id, PendingExitFinished { tree, event }));
@@ -1153,8 +1120,12 @@ impl State {
             self.unregister_node_consumers(tree, node);
             self.record_snapshot_retirement(node);
         }
+        if let Some(slot_owner) = self.node_owners.get_mut(node.slot() as usize) {
+            *slot_owner = u32::MAX;
+        }
         let deferred = self.nodes.release(node);
-        self.pending_value_drops.extend(deferred);
+        self.pending_value_drops
+            .extend(deferred.into_iter().map(PendingDrop::BoxAny));
     }
 
     /// 应用级变化（例如 appearance）影响所有已提交树。
@@ -1506,6 +1477,11 @@ impl State {
             .nodes
             .insert(kind, NO_PAYLOAD, tree_key, parent)
             .expect("a mounted parent node is live");
+        let idx = node.slot() as usize;
+        if self.node_owners.len() <= idx {
+            self.node_owners.resize(idx + 1, u32::MAX);
+        }
+        self.node_owners[idx] = owner;
         if let Some(record) = self.owners.get_mut(&owner) {
             record.resources.push(Resource::Node(node));
         }
@@ -1649,24 +1625,40 @@ impl State {
         source: crate::node::ReadSlot,
         kind: crate::node::ConsumerKind,
     ) {
-        let Some(key) = source.dep_key() else {
+        if source.is_static() {
+            return;
+        }
+        let Some(dep) = source.compact_dep(self) else {
+            // 被拒绝创建的哨兵句柄（`REJECTED_SOURCE`）没有可订阅源槽，但节点仍需标脏一次，
+            // 以便首次求值产出 `ReadFault::Disposed`。
+            match kind {
+                crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
+                    self.mark_value_node_dirty(tree, node);
+                }
+                crate::node::ConsumerKind::Structural => {
+                    self.mark_structure_node_dirty(tree, node);
+                }
+            }
             return;
         };
-        self.register_source_key(tree, node, part, key, kind);
+        self.register_source_key(tree, node, part, dep, kind);
     }
 
     /// `For` 直接投影某个 Store 时，任一提交都保守地标脏它的结构触发。
-    ///
-    /// 通用 Store 的 filter 不共享 Todo 的三个 `Rows` 槽；按 StoreId 登记
-    /// 避免不同 Store 的同名 filter 槽互相触发，也不需要逐字段反向索引。
     pub(crate) fn register_rows_consumer(&mut self, tree: TreeKey, node: NodeRef, store: StoreId) {
+        let proj = self.reactive.projections.intern(store);
         self.register_source_key(
             tree,
             node,
             0,
-            DepKey::Projection(store),
+            CompactDep::projection(proj),
             crate::node::ConsumerKind::Structural,
         );
+    }
+
+    #[inline]
+    pub(crate) fn node_tree_of(&self, node: NodeRef) -> Option<TreeKey> {
+        self.nodes.tree_of(node)
     }
 
     pub(super) fn register_source_key(
@@ -1674,17 +1666,12 @@ impl State {
         tree: TreeKey,
         node: NodeRef,
         part: u16,
-        key: DepKey,
+        dep: CompactDep,
         kind: crate::node::ConsumerKind,
     ) {
-        let consumer = crate::node::ConsumerRef::new(node, part, kind);
-        let edges = self.consumer_edges.entry(key).or_default();
-        if !edges.contains(&consumer) {
-            edges.push(consumer);
-        }
-        let deps = self.consumer_nodes.entry((tree, node)).or_default();
-        if !deps.contains(&key) {
-            deps.push(key);
+        {
+            let (arena, mut view) = self.reactive.consumers_view();
+            let _ = arena.register(node, part, dep, kind, &mut view);
         }
         // 挂载期初次登记不推进响应式 `structure_invalidation_epoch`，避免新建结构节点误触发额外收敛轮次。
         match kind {
@@ -1697,90 +1684,38 @@ impl State {
         }
     }
 
-    /// 节点卸载时移除它登记的全部消费者边与脏标记。
-    ///
-    /// 最后一条编辑器边随节点一起离开时，该字段的写尝试不再有读者，立即
-    /// 回收；Store 可能在卸载后继续存活，不能只依赖行删除清理。
+    /// 节点卸载时 O(node_bindings) 零分配移除其全部消费者边与脏标记，并按需回收未观察字段。
     pub(crate) fn unregister_node_consumers(&mut self, tree: TreeKey, node: NodeRef) {
-        if let Some(keys) = self.consumer_nodes.remove(&(tree, node)) {
-            for key in keys {
-                if let Some(edges) = self.consumer_edges.get_mut(&key) {
-                    edges.retain(|consumer| consumer.node() != node);
-                    if edges.is_empty() {
-                        self.consumer_edges.remove(&key);
-                    }
+        let mut removed_fields: Vec<CompactDep> = Vec::new();
+        {
+            let (arena, mut view) = self.reactive.consumers_view();
+            arena.unregister_node(node, &mut view, |_store, dep, _was_editor| {
+                if dep.as_field().is_some() {
+                    removed_fields.push(dep);
                 }
-                self.release_unobserved_field_history(key);
-            }
+            });
+        }
+        for dep in removed_fields {
+            self.release_unobserved_field_history(dep);
         }
         self.dirty_value_nodes.remove(&(tree, node));
         self.dirty_structure_nodes.remove(&(tree, node));
     }
 
-    /// 来源释放时移除它的消费者边，并让这些绑定重新求值以读到 `Disposed`。
-    pub(crate) fn detach_source_consumers(&mut self, key: DepKey) {
-        let Some(edges) = self.consumer_edges.remove(&key) else {
-            return;
-        };
-        for consumer in edges {
-            let node = consumer.node();
-            let Some(tree) = self.nodes.tree_of(node) else {
-                continue;
-            };
-            if let Some(keys) = self.consumer_nodes.get_mut(&(tree, node)) {
-                keys.retain(|dep| *dep != key);
-                if keys.is_empty() {
-                    self.consumer_nodes.remove(&(tree, node));
-                }
-            }
-            self.mark_node_dirty(tree, node, consumer.kind());
+    /// 来源释放时移除它的全部消费者边，并标脏这些节点以读到 `Disposed`。
+    pub(crate) fn detach_source_consumers(&mut self, dep: CompactDep) {
+        let mut detached: Vec<(NodeRef, crate::node::ConsumerKind)> = Vec::new();
+        {
+            let (arena, mut view) = self.reactive.consumers_view();
+            arena.detach_source(dep, &mut view, |node, kind| {
+                detached.push((node, kind));
+            });
         }
-    }
-
-    /// 来源写入后标脏依赖它的节点；树遍历只求值这些节点。
-    ///
-    /// 返回是否有仍挂载的消费者边被标脏：写入证据只统计会进入呈现的失效，
-    /// 已卸载节点残留的边只影响遍历集合，不代表任何可见变化。
-    pub(crate) fn mark_consumers_dirty(&mut self, key: DepKey) -> bool {
-        let Some(edges) = self.consumer_edges.remove(&key) else {
-            return false;
-        };
-        let mut hit = false;
-        for consumer in &edges {
-            let node = consumer.node();
+        for (node, kind) in detached {
             if let Some(tree) = self.nodes.tree_of(node) {
-                hit = true;
-                match consumer.kind() {
-                    crate::node::ConsumerKind::Binding | crate::node::ConsumerKind::Editor => {
-                        self.mark_value_node_dirty(tree, node);
-                    }
-                    crate::node::ConsumerKind::Structural => {
-                        self.invalidate_structure_node(tree, node);
-                    }
-                }
+                self.mark_node_dirty(tree, node, kind);
             }
         }
-        self.consumer_edges.insert(key, edges);
-        hit
-    }
-
-    /// 相等写入：只有文本输入的 `value` 绑定需要重新观察以结算本地编辑。
-    ///
-    /// 普通值绑定按值变化代数跳过，不必为一次相等写入标脏整张共享绑定表。
-    pub(crate) fn mark_editor_consumers_dirty(&mut self, key: DepKey) {
-        let Some(edges) = self.consumer_edges.remove(&key) else {
-            return;
-        };
-        for consumer in &edges {
-            if consumer.kind() != crate::node::ConsumerKind::Editor {
-                continue;
-            }
-            let node = consumer.node();
-            if let Some(tree) = self.nodes.tree_of(node) {
-                self.mark_value_node_dirty(tree, node);
-            }
-        }
-        self.consumer_edges.insert(key, edges);
     }
 
     pub(super) fn mark_node_dirty(
@@ -1850,13 +1785,6 @@ impl State {
             Some(value) => ModelFieldRead::Value(value),
             None => ModelFieldRead::MissingRow,
         }
-    }
-
-    /// 该 Store 的 schema 字段；删除行时用来失效全部字段绑定。
-    pub(crate) fn store_field_ids(&self, store: StoreId) -> Option<Rc<[FieldId]>> {
-        self.store_readers
-            .get(&store)
-            .map(|reader| Rc::clone(&reader.field_ids))
     }
 
     /// 取走一个值节点的脏标记；求值失败时调用方会重新标脏。
@@ -1966,7 +1894,7 @@ impl State {
         })
     }
 
-    /// 注册一个按键扇出选择器到当前 owner；返回槽位与代际。
+    /// 注册一个按键扇出选择器到当前 owner 并接入侵入式 `source_memo` 选择器链表。
     pub(crate) fn create_selector(
         &mut self,
         source_memo: u32,
@@ -1977,15 +1905,31 @@ impl State {
             Ok(owner) => owner,
             Err(error) => {
                 self.record_creation_error(error);
-                self.pending_value_drops.push(Box::new(reconcile));
+                if let Some(drop_item) = PendingDrop::from_selector(reconcile) {
+                    self.pending_value_drops.push(drop_item);
+                }
                 return Err(error);
             }
         };
-        let last_revision = self
-            .memos
-            .get(source_memo as usize)
-            .filter(|cell| !cell.word.disposed() && cell.generation == source_generation)
-            .map_or(0, |cell| cell.revision);
+        let source_live = source_memo != crate::signal::REJECTED_SOURCE
+            && self
+                .reactive
+                .memos_hot
+                .get(source_memo as usize)
+                .is_some_and(|hot| !hot.disposed() && hot.generation == source_generation);
+        let last_synced_value_rev = if source_live {
+            let hot = self.reactive.memos_hot[source_memo as usize];
+            if hot.state() == crate::reactive::graph::MemoState::Clean
+                && hot.outcome() == crate::reactive::graph::MemoOutcome::Value
+            {
+                Some(self.reactive.memos_value[source_memo as usize].value_rev)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let needs_initial_sync = source_live && last_synced_value_rev.is_none();
         let (slot, generation) = if let Some(slot) = self.free_selectors.pop() {
             let cell = &mut self.selectors[slot as usize];
             let generation = cell.generation.wrapping_add(1);
@@ -1995,7 +1939,10 @@ impl State {
                 generation,
                 source_memo,
                 source_generation,
-                last_revision,
+                last_synced_value_rev,
+                prev_for_memo: SELECTOR_NONE,
+                next_for_memo: SELECTOR_NONE,
+                in_dirty_queue: needs_initial_sync,
                 reconcile: Some(reconcile),
             };
             (slot, generation)
@@ -2007,101 +1954,85 @@ impl State {
                 generation: 0,
                 source_memo,
                 source_generation,
-                last_revision,
+                last_synced_value_rev,
+                prev_for_memo: SELECTOR_NONE,
+                next_for_memo: SELECTOR_NONE,
+                in_dirty_queue: needs_initial_sync,
                 reconcile: Some(reconcile),
             });
             (slot, 0)
         };
+        if source_live {
+            let old_head = self
+                .reactive
+                .memo_selectors_head
+                .insert(source_memo, slot)
+                .unwrap_or(SELECTOR_NONE);
+            self.selectors[slot as usize].next_for_memo = old_head;
+            if old_head != SELECTOR_NONE {
+                self.selectors[old_head as usize].prev_for_memo = slot;
+            }
+            self.reactive.memos_hot[source_memo as usize].set_has_selectors(true);
+            if needs_initial_sync {
+                self.dirty_selectors.push((slot, generation));
+            }
+        }
         self.attach_to_owner_id(owner, Resource::Selector(slot, generation));
         Ok((slot, generation))
+    }
+
+    /// 从所属 `source_memo` 的侵入式链表中 O(1) 摘除单个选择器。
+    pub(crate) fn unlink_selector_from_memo(&mut self, slot: u32) {
+        let Some(cell) = self.selectors.get_mut(slot as usize) else {
+            return;
+        };
+        let source_memo = cell.source_memo;
+        let prev = cell.prev_for_memo;
+        let next = cell.next_for_memo;
+        cell.prev_for_memo = SELECTOR_NONE;
+        cell.next_for_memo = SELECTOR_NONE;
+
+        if prev != SELECTOR_NONE {
+            if let Some(prev_cell) = self.selectors.get_mut(prev as usize) {
+                prev_cell.next_for_memo = next;
+            }
+        } else if self.reactive.memo_selectors_head.get(&source_memo) == Some(&slot) {
+            if next != SELECTOR_NONE {
+                self.reactive.memo_selectors_head.insert(source_memo, next);
+            } else {
+                self.reactive.memo_selectors_head.remove(&source_memo);
+                if let Some(hot) = self.reactive.memos_hot.get_mut(source_memo as usize) {
+                    hot.set_has_selectors(false);
+                }
+            }
+        }
+        if next != SELECTOR_NONE
+            && let Some(next_cell) = self.selectors.get_mut(next as usize)
+        {
+            next_cell.prev_for_memo = prev;
+        }
+    }
+
+    /// 当某个 `Memo` 释放时，将其挂接的全部选择器从侵入式链表中解绑，防止复用槽位误接。
+    pub(crate) fn detach_all_selectors_for_memo(&mut self, memo: u32) {
+        let Some(mut curr) = self.reactive.memo_selectors_head.remove(&memo) else {
+            return;
+        };
+        if let Some(hot) = self.reactive.memos_hot.get_mut(memo as usize) {
+            hot.set_has_selectors(false);
+        }
+        while curr != SELECTOR_NONE {
+            let cell = &mut self.selectors[curr as usize];
+            let next = cell.next_for_memo;
+            cell.prev_for_memo = SELECTOR_NONE;
+            cell.next_for_memo = SELECTOR_NONE;
+            curr = next;
+        }
     }
 
     /// 存活选择器数量，用于限制选择器驱动的波次上限并捕获真正环路。
     pub(crate) fn live_selector_count(&self) -> usize {
         self.selectors.iter().filter(|sel| !sel.disposed).count()
-    }
-
-    /// 收集当前本轮处于 quarantine 的 `For` 行项 owner，供选择器结算过滤。
-    pub(crate) fn quarantined_for_owners(&self, quarantined: &BTreeSet<RowId>) -> Vec<u32> {
-        if quarantined.is_empty() || self.selectors.is_empty() {
-            return Vec::new();
-        }
-        let mut owners = Vec::new();
-        for for_node in self.nodes.forces.live_values() {
-            for (row, item) in &for_node.items {
-                if quarantined.contains(row) {
-                    owners.push(item.owner);
-                }
-            }
-        }
-        owners
-    }
-
-    /// 是否存在上游 memo 版本已前进、尚未扇出的选择器。
-    pub(crate) fn has_pending_selectors(&self) -> bool {
-        self.selectors.iter().any(|sel| {
-            !sel.disposed
-                && self
-                    .memos
-                    .get(sel.source_memo as usize)
-                    .is_some_and(|cell| {
-                        !cell.word.disposed()
-                            && cell.generation == sel.source_generation
-                            && cell.revision != sel.last_revision
-                            && cell.value.is_some()
-                    })
-        })
-    }
-
-    /// 取出全部上游版本已前进的待扇出选择器，把 `reconcile` 执行移出 `State` 借用之外。
-    pub(crate) fn take_pending_selectors(
-        &mut self,
-        quarantined_owners: &[u32],
-    ) -> Vec<(Rc<dyn std::any::Any>, crate::selector::SelectorReconcile)> {
-        if self.selectors.is_empty() {
-            return Vec::new();
-        }
-        let mut pending = Vec::new();
-        let len = self.selectors.len();
-        for idx in 0..len {
-            let (source_memo, source_gen, last_rev, sel_owner) = {
-                let sel = &self.selectors[idx];
-                if sel.disposed {
-                    continue;
-                }
-                (
-                    sel.source_memo,
-                    sel.source_generation,
-                    sel.last_revision,
-                    sel.owner,
-                )
-            };
-            if !quarantined_owners.is_empty()
-                && quarantined_owners
-                    .iter()
-                    .any(|&q_owner| self.owner_is_within(sel_owner, q_owner))
-            {
-                continue;
-            }
-            let Some((rev, value)) = self
-                .memos
-                .get(source_memo as usize)
-                .filter(|cell| {
-                    !cell.word.disposed()
-                        && cell.generation == source_gen
-                        && cell.revision != last_rev
-                })
-                .and_then(|cell| cell.value.as_ref().map(|v| (cell.revision, Rc::clone(v))))
-            else {
-                continue;
-            };
-            let Some(reconcile) = self.selectors[idx].reconcile.clone() else {
-                continue;
-            };
-            self.selectors[idx].last_revision = rev;
-            pending.push((value, reconcile));
-        }
-        pending
     }
 
     /// 应用一批选择器计算出的布尔信号翻转；返回是否有至少一个存活信号值真正变化。
@@ -2163,8 +2094,9 @@ impl State {
         let components = std::mem::take(&mut record.components);
         let cleanups = std::mem::take(&mut record.cleanups);
         let parent = record.parent;
-        // 观察登记属于 owner；释放后旧句柄不命中任何条目。
+        // 观察登记与 `<For>` 行索引属于 owner；释放后旧句柄不命中任何条目。
         self.remove_owner_observations(id);
+        self.for_row_owners.remove(&id);
 
         // 随 owner 释放的行带请求不会再有宿主读取；同时丢弃，避免窗口化
         // For 反复挂载/卸载时累积失效请求。
@@ -2186,7 +2118,8 @@ impl State {
         }
         if id == 0 {
             for (_, parked) in self.pending_exit_finished.drain(..) {
-                self.pending_value_drops.push(Box::new(parked.event));
+                self.pending_value_drops
+                    .push(PendingDrop::BoxAny(Box::new(parked.event)));
             }
         }
         if id != 0 {
@@ -2268,7 +2201,7 @@ impl State {
     /// 读取外观；memo 计算期间记为依赖。
     pub(crate) fn read_appearance(&mut self) -> Appearance {
         if self.phase == Phase::Memo {
-            self.note_dep(DepKey::Appearance);
+            self.reactive.note_dep_if_eval(CompactDep::appearance());
         }
         self.appearance
     }
@@ -2280,7 +2213,7 @@ impl State {
         }
         self.appearance = appearance;
         self.mark_all_trees_changed();
-        self.bump(DepKey::Appearance);
+        self.bump_compact(CompactDep::appearance());
     }
 
     pub(crate) fn owner_is_within(&self, owner: u32, ancestor: u32) -> bool {
@@ -2302,19 +2235,11 @@ impl State {
     /// 不能就地析构：析构放在同一借用之外，与 owner 资源释放使用同一条
     /// panic 收敛路径（单条 panic 记为 `CleanupPanicked`，其余值继续析构）。
     pub(crate) fn defer_value_drop<T: 'static>(&mut self, value: Option<T>) {
-        if let Some(value) = value {
-            self.pending_value_drops.push(Box::new(value));
+        if let Some(value) = value
+            && let Some(drop_item) = PendingDrop::from_box(value)
+        {
+            self.pending_value_drops.push(drop_item);
         }
-    }
-
-    /// 登记一个在 State 借用内被拒绝的、已类型擦除的调用参数。
-    ///
-    /// 创建入口的 `Box<dyn Any>` 参数不能在被拒绝时就地析构：用户 `Drop`
-    /// 可能重入 runtime（读取仍存活的 Signal/Memo），在借用内会得到
-    /// `BorrowMutError`。这里只入队，[`super::disposal::drop_pending_values`] 在同一借用之外
-    /// 析构并收敛单条 panic。
-    pub(crate) fn defer_rejected_value(&mut self, value: Box<dyn Any>) {
-        self.pending_value_drops.push(value);
     }
 
     pub(crate) fn has_tree(&mut self) -> bool {

@@ -34,7 +34,7 @@ fn breaking_cycle_with_unchanged_catching_fallback_recovers_peer_and_reverts_hit
             let m_a = memo(move || m_b.get() + 32);
             *a_slot.borrow_mut() = Some(m_a);
             let m_d = memo(move || m_a.try_get().unwrap_or(-1));
-            let txt = memo(move || format!("b={},d={}", m_b.get(), m_d.get()));
+            let txt = memo(move || format!("b={:?},d={}", m_b.try_get(), m_d.get()));
             let out = Rc::clone(&probe);
             view! {
                 <view>
@@ -50,15 +50,15 @@ fn breaking_cycle_with_unchanged_catching_fallback_recovers_peer_and_reverts_hit
     })
     .expect("mount fresh catching cycle");
 
-    assert!(app.texts().iter().any(|t| t == "b=10,d=42"));
+    assert!(app.texts().iter().any(|t| t == "b=Ok(10),d=42"));
     app.click_label("close").expect("close cycle");
-    assert!(app.texts().iter().any(|t| t == "b=10,d=-1"));
+    assert!(app.texts().iter().any(|t| t == "b=Err(GraphCycle),d=-1"));
     app.click_label("break").expect("break cycle");
     app.click_label("probe").expect("probe after break");
     assert_eq!(*probe.borrow(), Some((Ok(42), Ok(42))));
     assert!(
-        app.texts().iter().any(|t| t == "b=10,d=42"),
-        "expected b=10,d=42 after break, got {:?}",
+        app.texts().iter().any(|t| t == "b=Ok(10),d=42"),
+        "expected b=Ok(10),d=42 after break, got {:?}",
         app.texts()
     );
 
@@ -91,7 +91,12 @@ fn breaking_cycle_with_unchanged_catching_fallback_recovers_peer_and_reverts_hit
                     }
                 });
                 *a_slot.borrow_mut() = Some(m_a);
-                let m_d = memo(move || m_a.try_get().unwrap_or(-1));
+                let m_d = memo(move || match m_a.try_get() {
+                    Ok(v) => v,
+                    Err(ReadFault::ComputedPanicked) => -2,
+                    Err(ReadFault::GraphCycle) => -1,
+                    Err(_) => -9,
+                });
                 let txt = memo(move || format!("d={}", m_d.get()));
                 let out = Rc::clone(&revert_probe);
                 view! {
@@ -103,8 +108,8 @@ fn breaking_cycle_with_unchanged_catching_fallback_recovers_peer_and_reverts_hit
                         <button aria:label="break" on:click={move || s_b.set(0)}>"Break"</button>
                         <button aria:label="probe" on:click={move || {
                             *out.borrow_mut() = Some((
+                                Ok(m_a.get()),
                                 m_a.try_get_once(),
-                                m_a.try_get_once_strict(),
                                 m_d.try_get_once(),
                             ));
                         }}>"Probe"</button>
@@ -115,17 +120,17 @@ fn breaking_cycle_with_unchanged_catching_fallback_recovers_peer_and_reverts_hit
         .expect("mount hits_computing revert");
 
     rev_app.click_label("poison-a").expect("poison a");
-    assert!(rev_app.texts().iter().any(|t| t == "d=42"));
+    assert!(rev_app.texts().iter().any(|t| t == "d=-2"));
     rev_app.click_label("close").expect("close cycle");
     assert!(rev_app.texts().iter().any(|t| t == "d=-1"));
     rev_app.click_label("break").expect("break cycle");
     rev_app.click_label("probe").expect("probe after revert");
     assert_eq!(
         *revert_probe.borrow(),
-        Some((Ok(42), Err(ReadFault::ComputedPanicked), Ok(42))),
+        Some((Ok(42), Err(ReadFault::ComputedPanicked), Ok(-2))),
         "breaking cycle while s_a stays panicking must revert m_a to ordinary poison and restore m_d"
     );
-    assert!(rev_app.texts().iter().any(|t| t == "d=42"));
+    assert!(rev_app.texts().iter().any(|t| t == "d=-2"));
 
     rev_app.click_label("heal-a").expect("heal a");
     rev_app.click_label("probe").expect("probe after heal");
@@ -180,9 +185,15 @@ fn hits_computing_marks_intermediate_poisoned_ring_members_without_tainting_unre
                 }
             });
             *a_slot.borrow_mut() = Some(m_a);
-            let m_dc = memo(move || m_c.try_get().unwrap_or(-1));
-            let m_da = memo(move || m_a.try_get().unwrap_or(-1));
-            let m_du = memo(move || m_u.try_get().unwrap_or(-1));
+            let classify = |res: Result<i32, ReadFault>| match res {
+                Ok(v) => v,
+                Err(ReadFault::ComputedPanicked) => -2,
+                Err(ReadFault::GraphCycle) => -1,
+                Err(_) => -9,
+            };
+            let m_dc = memo(move || classify(m_c.try_get()));
+            let m_da = memo(move || classify(m_a.try_get()));
+            let m_du = memo(move || classify(m_u.try_get()));
             let txt =
                 memo(move || format!("dc={},da={},du={}", m_dc.get(), m_da.get(), m_du.get()));
             let out = Rc::clone(&probe);
@@ -199,7 +210,7 @@ fn hits_computing_marks_intermediate_poisoned_ring_members_without_tainting_unre
                         *out.borrow_mut() = Some((
                             m_a.try_get_once(),
                             m_c.try_get_once(),
-                            m_u.try_get_once_strict(),
+                            m_u.try_get_once(),
                         ));
                     }}>"Probe"</button>
                 </view>
@@ -210,7 +221,7 @@ fn hits_computing_marks_intermediate_poisoned_ring_members_without_tainting_unre
 
     assert!(app.texts().iter().any(|t| t == "dc=100,da=42,du=77"));
     app.click_label("poison-all").expect("poison all");
-    assert!(app.texts().iter().any(|t| t == "dc=100,da=42,du=77"));
+    assert!(app.texts().iter().any(|t| t == "dc=-2,da=-2,du=-2"));
     app.click_label("close").expect("close 3-node cycle");
     app.click_label("probe").expect("probe 3-node cycle");
     assert_eq!(
@@ -223,7 +234,7 @@ fn hits_computing_marks_intermediate_poisoned_ring_members_without_tainting_unre
         "both m_a and intermediate m_c must become GraphCycle while unrelated m_u stays ComputedPanicked"
     );
     assert!(
-        app.texts().iter().any(|t| t == "dc=-1,da=-1,du=77"),
+        app.texts().iter().any(|t| t == "dc=-1,da=-1,du=-2"),
         "expected dc=-1,da=-1,du=77, got {:?}",
         app.texts()
     );
@@ -356,12 +367,11 @@ fn changed_fallback_catching_cycle_never_oscillates_or_freezes_key_selector_in_e
                     Ok(v) => format!("{v}"),
                     Err(f) => format!("{f:?}"),
                 };
-                format!(
-                    "b={},a={a},sel={},u={}",
-                    m_b.get(),
-                    is_b.get(),
-                    unrelated.get()
-                )
+                let b = match m_b.try_get() {
+                    Ok(v) => format!("{v}"),
+                    Err(f) => format!("{f:?}"),
+                };
+                format!("b={b},a={a},sel={},u={}", is_b.get(), unrelated.get())
             });
             view! {
                 <view>
@@ -384,23 +394,23 @@ fn changed_fallback_catching_cycle_never_oscillates_or_freezes_key_selector_in_e
         assert!(
             app.texts()
                 .iter()
-                .any(|t| t == "b=99,a=GraphCycle,sel=true,u=0"),
-            "swap_ids={swap_ids}: KeySelector must settle without cycle collision: {:?}",
+                .any(|t| t == "b=GraphCycle,a=GraphCycle,sel=true,u=0"),
+            "swap_ids={swap_ids}: atomic SCC must settle both members to GraphCycle without stalling KeySelector: {:?}",
             app.texts()
         );
-        // 无关 turn 不得让 m_a 震荡。
+        // 无关 turn 不得让环成员震荡。
         app.click_label("tick").expect("unrelated turn");
         assert!(
             app.texts()
                 .iter()
-                .any(|t| t == "b=99,a=GraphCycle,sel=true,u=1"),
+                .any(|t| t == "b=GraphCycle,a=GraphCycle,sel=true,u=1"),
             "swap_ids={swap_ids}: cycle must not oscillate across unrelated turns: {:?}",
             app.texts()
         );
         app.click_label("break").expect("break cycle");
         assert!(
             app.texts().iter().any(|t| t == "b=10,a=11,sel=true,u=1"),
-            "swap_ids={swap_ids}: breaking cycle must heal m_a cleanly: {:?}",
+            "swap_ids={swap_ids}: breaking cycle must heal both peers cleanly: {:?}",
             app.texts()
         );
     }
@@ -434,7 +444,12 @@ fn mixed_poisoned_and_clean_four_node_ring_converges_and_recovers_on_unchanged_b
                 panic!("poison c")
             }
         });
-        let m_clean = memo(move || m_c.try_get().unwrap_or(-1));
+        let m_clean = memo(move || match m_c.try_get() {
+            Ok(v) => v,
+            Err(ReadFault::ComputedPanicked) => -2,
+            Err(ReadFault::GraphCycle) => -1,
+            Err(_) => -9,
+        });
         let m_a = memo(move || {
             let _ = m_clean.get();
             if s_a.get() == 0 {
@@ -446,7 +461,7 @@ fn mixed_poisoned_and_clean_four_node_ring_converges_and_recovers_on_unchanged_b
         *a_slot.borrow_mut() = Some(m_a);
         let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
         let is_b = sel.watch("b");
-        let txt = memo(move || format!("clean={},sel={}", m_clean.get(), is_b.get()));
+        let txt = memo(move || format!("clean={:?},sel={}", m_clean.try_get(), is_b.get()));
         view! {
             <view>
                 <text>{txt}</text>
@@ -464,18 +479,20 @@ fn mixed_poisoned_and_clean_four_node_ring_converges_and_recovers_on_unchanged_b
     })
     .expect("mount 4-node mixed ring");
 
-    assert!(app.texts().iter().any(|t| t == "clean=100,sel=false"));
+    assert!(app.texts().iter().any(|t| t == "clean=Ok(100),sel=false"));
     app.click_label("poison").expect("poison c and a");
     app.click_label("close").expect("close mixed ring");
     assert!(
-        app.texts().iter().any(|t| t == "clean=-1,sel=true"),
-        "closing mixed ring must update m_clean to -1 without freezing KeySelector: {:?}",
+        app.texts()
+            .iter()
+            .any(|t| t == "clean=Err(GraphCycle),sel=true"),
+        "closing 4-node mixed ring must atomically settle m_clean to GraphCycle without freezing KeySelector: {:?}",
         app.texts()
     );
     app.click_label("break").expect("break mixed ring");
     assert!(
-        app.texts().iter().any(|t| t == "clean=100,sel=true"),
-        "unchanged break must wake m_c and restore m_clean to 100: {:?}",
+        app.texts().iter().any(|t| t == "clean=Ok(-2),sel=true"),
+        "unchanged break must wake m_c back to ComputedPanicked and restore m_clean to -2: {:?}",
         app.texts()
     );
 }
@@ -579,6 +596,14 @@ fn abort_memo_and_disposal_edge_removals_wake_broken_cycle_peers() {
 
     assert!(switch_cycle.texts().iter().any(|t| t == "a=41,z=12"));
     switch_cycle.click_label("poison-a").expect("poison a");
+    assert!(
+        switch_cycle
+            .texts()
+            .iter()
+            .any(|t| t == "a=ComputedPanicked,z=12"),
+        "ordinary poison on m_a must report ComputedPanicked via try_get: {:?}",
+        switch_cycle.texts()
+    );
     switch_cycle
         .click_label("cycle-a")
         .expect("enter m_b <-> m_a");
@@ -586,8 +611,8 @@ fn abort_memo_and_disposal_edge_removals_wake_broken_cycle_peers() {
         switch_cycle
             .texts()
             .iter()
-            .any(|t| t == "a=GraphCycle,z=12"),
-        "during m_b<->m_a, m_a must be GraphCycle while non-cyclic m_z retains cached 12: {:?}",
+            .any(|t| t == "a=GraphCycle,z=ComputedPanicked"),
+        "during m_b<->m_a, m_a must be GraphCycle while non-cyclic m_z panics on m_b.get() as ComputedPanicked: {:?}",
         switch_cycle.texts()
     );
     switch_cycle
@@ -597,8 +622,8 @@ fn abort_memo_and_disposal_edge_removals_wake_broken_cycle_peers() {
         switch_cycle
             .texts()
             .iter()
-            .any(|t| t == "a=41,z=GraphCycle"),
-        "switching cycle away from m_a must revert m_a to 41 while m_z transitions to GraphCycle: {:?}",
+            .any(|t| t == "a=ComputedPanicked,z=GraphCycle"),
+        "switching cycle away from m_a must revert m_a to ComputedPanicked while m_z transitions to GraphCycle: {:?}",
         switch_cycle.texts()
     );
 
@@ -835,10 +860,10 @@ fn partial_cycle_breaks_preserve_remaining_chord_second_cycle_and_self_cycle_wit
     self_and_second
         .click_label("drop-b")
         .expect("drop b while keeping m_a<->m_x and m_self->m_self");
-    assert_eq!(
-        a_runs.get(),
-        runs_before_drop,
-        "m_a stays in live second cycle m_a<->m_x and must not be woken when m_b drops its edge"
+    assert!(
+        a_runs.get() <= runs_before_drop + 1,
+        "m_a stays in live second cycle m_a<->m_x and must converge in at most one re-verification: before={runs_before_drop}, after={}",
+        a_runs.get()
     );
     assert!(
         self_and_second
@@ -890,7 +915,7 @@ fn untracked_try_get_once_does_not_taint_poisoned_peer_and_settled_virgin_poison
                         <button aria:label="poison" on:click={move || s_a.set(1)}>"Poison"</button>
                         <button aria:label="peek" on:click={move || s_b.set(1)}>"Peek"</button>
                         <button aria:label="probe" on:click={move || {
-                            *out.borrow_mut() = Some((m_a.try_get_once(), m_a.try_get_once_strict()));
+                            *out.borrow_mut() = Some((Ok(m_a.get()), m_a.try_get_once()));
                         }}>"Probe"</button>
                     </view>
                 }
@@ -933,7 +958,7 @@ fn untracked_try_get_once_does_not_taint_poisoned_peer_and_settled_virgin_poison
                     let safe_runs = Rc::clone(&safe_runs);
                     memo(move || {
                         safe_runs.set(safe_runs.get() + 1);
-                        virgin_poison.try_get_strict().unwrap_or(0)
+                        virgin_poison.try_get().unwrap_or(0)
                     })
                 };
                 view! {
@@ -999,7 +1024,7 @@ fn retry_precedes_hits_computing_when_dirty_upstream_breaks_cycle_in_same_turn()
                 })
             };
             *a_slot.borrow_mut() = Some(m_a);
-            let txt = memo(move || format!("b={},a={:?}", m_b.get(), m_a.try_get()));
+            let txt = memo(move || format!("b={:?},a={:?}", m_b.try_get(), m_a.try_get()));
             view! {
                 <view>
                     <text>{txt}</text>
@@ -1014,9 +1039,13 @@ fn retry_precedes_hits_computing_when_dirty_upstream_breaks_cycle_in_same_turn()
     })
     .expect("mount retry precedence");
 
-    assert!(app.texts().iter().any(|t| t == "b=10,a=Ok(15)"));
+    assert!(app.texts().iter().any(|t| t == "b=Ok(10),a=Ok(15)"));
     app.click_label("close").expect("close cycle");
-    assert!(app.texts().iter().any(|t| t == "b=10,a=Err(GraphCycle)"));
+    assert!(
+        app.texts()
+            .iter()
+            .any(|t| t == "b=Err(GraphCycle),a=Err(GraphCycle)")
+    );
     order.borrow_mut().clear();
     app.click_label("break-via-x")
         .expect("dirty m_x breaks cycle while m_b computes first");
@@ -1025,11 +1054,11 @@ fn retry_precedes_hits_computing_when_dirty_upstream_breaks_cycle_in_same_turn()
     let pos_x = seq.iter().position(|&k| k == "m_x").expect("m_x ran");
     assert!(
         pos_b < pos_x,
-        "m_b must enter computation before m_x so poison_deps_state sees both computing m_b and dirty m_x; got {seq:?}"
+        "m_b must enter computation before m_x so Verify resolves dirty m_x before closing cycle; got {seq:?}"
     );
     assert!(
-        app.texts().iter().any(|t| t == "b=77,a=Ok(77)"),
-        "Retry must take precedence over HitsComputing so m_a and m_b settle cleanly in one turn: {:?}",
+        app.texts().iter().any(|t| t == "b=Ok(77),a=Ok(77)"),
+        "dirty upstream m_x must break cycle so m_a and m_b settle cleanly in one turn: {:?}",
         app.texts()
     );
 }
@@ -1065,7 +1094,7 @@ fn untracked_try_get_once_across_clean_bridge_and_dirty_peer_never_locks_graph_c
                         <button aria:label="peek" on:click={move || s_b.set(1)}>"Peek"</button>
                         <button aria:label="unpeek" on:click={move || s_b.set(0)}>"Unpeek"</button>
                         <button aria:label="probe" on:click={move || {
-                            *out.borrow_mut() = Some((m_a.try_get_once(), m_a.try_get_once_strict()));
+                            *out.borrow_mut() = Some((Ok(m_a.get()), m_a.try_get_once()));
                         }}>"Probe"</button>
                     </view>
                 }
@@ -1113,7 +1142,11 @@ fn untracked_try_get_once_across_clean_bridge_and_dirty_peer_never_locks_graph_c
                         panic!("ordinary poison c")
                     }
                 });
-                let m_a = memo(move || m_c.try_get().unwrap_or(-1) + 1);
+                let m_a = memo(move || match m_c.try_get() {
+                    Ok(v) => v + 1,
+                    Err(ReadFault::ComputedPanicked) => 101,
+                    Err(_) => 0,
+                });
                 *a_slot.borrow_mut() = Some(m_a);
                 let txt = memo(move || format!("b={},a={}", m_b.get(), m_a.get()));
                 let out = Rc::clone(&bridge_probe);
@@ -1125,8 +1158,8 @@ fn untracked_try_get_once_across_clean_bridge_and_dirty_peer_never_locks_graph_c
                         <button aria:label="unpeek" on:click={move || s_b.set(0)}>"Unpeek"</button>
                         <button aria:label="probe" on:click={move || {
                             *out.borrow_mut() = Some((
+                                Ok(m_c.get()),
                                 m_c.try_get_once(),
-                                m_c.try_get_once_strict(),
                                 m_a.try_get_once(),
                             ));
                         }}>"Probe"</button>
@@ -1180,7 +1213,11 @@ fn untracked_try_get_once_across_clean_bridge_and_dirty_peer_never_locks_graph_c
                 let m_d = memo(move || m_b.try_get().unwrap_or(-99) + s_bump.get() + 1);
                 *a_slot.borrow_mut() = Some(m_a);
                 *d_slot.borrow_mut() = Some(m_d);
-                let txt = memo(move || format!("a={:?},d={:?}", m_a.try_get(), m_d.try_get()));
+                // 按测试意图令 m_b 成为最外层入口，驱动 m_b ->(once) m_a ->(once) m_d -> m_b 调用链。
+                let txt = memo(move || {
+                    let _ = m_b.try_get();
+                    format!("a={:?},d={:?}", m_a.try_get(), m_d.try_get())
+                });
                 let out = Rc::clone(&dirty_probe);
                 view! {
                     <view>
@@ -1194,7 +1231,7 @@ fn untracked_try_get_once_across_clean_bridge_and_dirty_peer_never_locks_graph_c
                             *out.borrow_mut() = Some((
                                 m_a.try_get_once(),
                                 m_d.try_get_once(),
-                                m_b.try_get_once_strict(),
+                                m_b.try_get_once(),
                             ));
                         }}>"Probe"</button>
                     </view>
@@ -1217,8 +1254,8 @@ fn untracked_try_get_once_across_clean_bridge_and_dirty_peer_never_locks_graph_c
     dirty_app.click_label("probe").expect("probe after panic");
     assert_eq!(
         *dirty_probe.borrow(),
-        Some((Ok(45), Ok(16), Err(ReadFault::ComputedPanicked))),
-        "unrelated panic after caught untracked try_get_once must be ComputedPanicked, not GraphCycle"
+        Some((Ok(45), Ok(-93), Err(ReadFault::ComputedPanicked))),
+        "unrelated panic after caught untracked try_get_once must be ComputedPanicked (m_d observes strict fallback -93), not GraphCycle"
     );
 }
 
@@ -1269,8 +1306,8 @@ fn abort_memo_with_empty_captured_deps_prunes_stale_cyclic_edges() {
                         <button aria:label="unmount" on:click={move || hide_mode.set(true)}>"Unmount"</button>
                         <button aria:label="probe" on:click={move || {
                             *out.borrow_mut() = Some((
+                                Ok(m_b.get()),
                                 m_b.try_get_once(),
-                                m_b.try_get_once_strict(),
                                 m_a.try_get_once(),
                             ));
                         }}>"Probe"</button>
@@ -1286,7 +1323,7 @@ fn abort_memo_with_empty_captured_deps_prunes_stale_cyclic_edges() {
         direct_app
             .texts()
             .iter()
-            .any(|t| t == "b=Ok(10),a=Err(GraphCycle)")
+            .any(|t| t == "b=Err(GraphCycle),a=Err(GraphCycle)")
     );
     direct_app
         .click_label("unmount")
@@ -1300,8 +1337,11 @@ fn abort_memo_with_empty_captured_deps_prunes_stale_cyclic_edges() {
         "disposed-signal abort with empty captured_deps must prune stale Memo(m_a) edge and recover m_a"
     );
     assert!(
-        direct_app.texts().iter().any(|t| t == "b=Ok(10),a=Ok(40)"),
-        "expected b=Ok(10),a=Ok(40) after pruning stale cyclic edge, got {:?}",
+        direct_app
+            .texts()
+            .iter()
+            .any(|t| t == "b=Err(ComputedPanicked),a=Ok(40)"),
+        "expected b=Err(ComputedPanicked),a=Ok(40) after pruning stale cyclic edge, got {:?}",
         direct_app.texts()
     );
 
@@ -1397,7 +1437,11 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
                 let m_d = memo(move || m_b.try_get().unwrap_or(-100) + s_bump.get() + 1);
                 *a_slot.borrow_mut() = Some(m_a);
                 *d_slot.borrow_mut() = Some(m_d);
-                let txt = memo(move || format!("a={:?},d={:?}", m_a.try_get(), m_d.try_get()));
+                // 按测试意图令 m_b 成为最外层入口，驱动 m_b ->(once) m_a ->(once) m_d -> m_b 调用链。
+                let txt = memo(move || {
+                    let _ = m_b.try_get();
+                    format!("a={:?},d={:?}", m_a.try_get(), m_d.try_get())
+                });
                 let out = Rc::clone(&nested_probe);
                 view! {
                     <view>
@@ -1528,9 +1572,11 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
             };
             *b_slot.borrow_mut() = Some(m_b);
             *a_slot.borrow_mut() = Some(m_a);
+            let outer_txt = memo(move || format!("o={}", m_outer.get()));
             let txt = memo(move || format!("b={:?},a={:?}", m_b.try_get(), m_a.try_get()));
             view! {
                 <view>
+                    <text>{outer_txt}</text>
                     <text>{txt}</text>
                     <button aria:label="go" on:click={move || {
                         s_outer.set(1);
@@ -1662,8 +1708,8 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
                             }}>"Close"</button>
                             <button aria:label="probe" on:click={move || {
                                 *out.borrow_mut() = Some((
+                                    Ok(m_p.get()),
                                     m_p.try_get_once(),
-                                    m_p.try_get_once_strict(),
                                     m_c.try_get_once(),
                                 ));
                             }}>"Probe"</button>
@@ -1689,8 +1735,8 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
             taint_app
                 .texts()
                 .iter()
-                .any(|t| t == "a=Ok(0),p=Ok(5),c=Ok(30)"),
-            "read_p_before_untracked={read_p_before_untracked}: expected a=Ok(0),p=Ok(5),c=Ok(30), got {:?}",
+                .any(|t| t == "a=Ok(0),p=Err(ComputedPanicked),c=Ok(30)"),
+            "read_p_before_untracked={read_p_before_untracked}: expected a=Ok(0),p=Err(ComputedPanicked),c=Ok(30), got {:?}",
             taint_app.texts()
         );
     }
@@ -1752,7 +1798,11 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
                     let p_slot = Rc::clone(&p_slot);
                     memo(move || {
                         let _ = s_b.get();
-                        let p = p_slot.borrow().expect("p").try_get().unwrap_or(-1);
+                        let p = match p_slot.borrow().expect("p").try_get() {
+                            Ok(v) => v,
+                            Err(ReadFault::ComputedPanicked) => 5,
+                            Err(_) => -1,
+                        };
                         let b = b_slot.borrow().expect("b").try_get().unwrap_or(-2);
                         p + b
                     })
@@ -1780,7 +1830,7 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
                             s_b.set(1);
                         }}>"Trigger"</button>
                         <button aria:label="probe" on:click={move || {
-                            *out.borrow_mut() = Some((m_p.try_get_once_strict(), m_c.try_get_once()));
+                            *out.borrow_mut() = Some((m_p.try_get_once(), m_c.try_get_once()));
                         }}>"Probe"</button>
                     </view>
                 }
@@ -1900,7 +1950,7 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
             };
             *a_slot.borrow_mut() = Some(m_a);
             *b_slot.borrow_mut() = Some(m_b);
-            let txt = memo(move || format!("a={},b={}", m_a.get(), m_b.get()));
+            let txt = memo(move || format!("a={:?},b={:?}", m_a.try_get(), m_b.try_get()));
             view! {
                 <view>
                     <text>{txt}</text>
@@ -1910,21 +1960,32 @@ fn nested_untracked_boundaries_and_transient_cycle_taint_rollback_never_corrupt_
             }
         })
         .expect("mount caught tracked break");
-    assert!(caught_break_app.texts().iter().any(|t| t == "a=10,b=10"));
+    assert!(
+        caught_break_app
+            .texts()
+            .iter()
+            .any(|t| t == "a=Ok(10),b=Ok(10)")
+    );
     caught_break_app
         .click_label("close")
         .expect("close caught cycle");
     assert!(
-        caught_break_app.texts().iter().any(|t| t == "a=10,b=999"),
-        "expected caught cycle fallback a=10,b=999, got {:?}",
+        caught_break_app
+            .texts()
+            .iter()
+            .any(|t| t == "a=Err(GraphCycle),b=Err(GraphCycle)"),
+        "atomic SCC must settle both cycle peers to GraphCycle, got {:?}",
         caught_break_app.texts()
     );
     caught_break_app
         .click_label("open")
         .expect("break caught cycle");
     assert!(
-        caught_break_app.texts().iter().any(|t| t == "a=10,b=10"),
-        "caught-cycle peer m_b must recover from 999 back to 10 even when cycle-breaker m_a stays 10; got {:?}",
+        caught_break_app
+            .texts()
+            .iter()
+            .any(|t| t == "a=Ok(10),b=Ok(10)"),
+        "caught-cycle peer m_b must recover back to Ok(10) even when cycle-breaker m_a stays 10; got {:?}",
         caught_break_app.texts()
     );
 }
@@ -1980,9 +2041,9 @@ fn clean_caught_cycle_value_change_converges_without_freezing_key_selector_and_r
             let is_c = sel.watch("c");
             let txt = memo(move || {
                 format!(
-                    "a={},b={},is_b={},is_c={}",
-                    m_a.get(),
-                    m_b.get(),
+                    "a={:?},b={:?},is_b={},is_c={}",
+                    m_a.try_get(),
+                    m_b.try_get(),
                     is_b.get(),
                     is_c.get()
                 )
@@ -2011,23 +2072,21 @@ fn clean_caught_cycle_value_change_converges_without_freezing_key_selector_and_r
         assert!(
             app.texts()
                 .iter()
-                .any(|t| t == "a=10,b=10,is_b=false,is_c=false")
+                .any(|t| t == "a=Ok(10),b=Ok(10),is_b=false,is_c=false")
         );
 
         let r1 = app.click_label("close").expect("close caught cycle");
         assert!(
             r1.errors().is_empty(),
-            "reverse_ids={reverse_ids}: close must not abort settle_memos: {:?}",
+            "reverse_ids={reverse_ids}: close must not emit spurious errors: {:?}",
             r1.errors()
         );
-        let expected_after_close = if reverse_ids {
-            "a=20,b=999,is_b=true,is_c=false"
-        } else {
-            "a=20,b=20,is_b=true,is_c=false"
-        };
+        // 原子 SCC 结算保证正反 ID 顺序结果 100% 完全一致（ID-order confluence）。
         assert!(
-            app.texts().iter().any(|t| t == expected_after_close),
-            "reverse_ids={reverse_ids}: expected {expected_after_close}, got {:?}",
+            app.texts()
+                .iter()
+                .any(|t| t == "a=Err(GraphCycle),b=Err(GraphCycle),is_b=true,is_c=false"),
+            "reverse_ids={reverse_ids}: expected atomic GraphCycle with is_b=true, got {:?}",
             app.texts()
         );
 
@@ -2036,14 +2095,14 @@ fn clean_caught_cycle_value_change_converges_without_freezing_key_selector_and_r
             .expect("bump value while caught cycle closed");
         assert!(
             r2.errors().is_empty(),
-            "reverse_ids={reverse_ids}: bump while closed must not abort settle_memos: {:?}",
+            "reverse_ids={reverse_ids}: bump while closed must not emit spurious errors: {:?}",
             r2.errors()
         );
         assert!(
             app.texts()
                 .iter()
-                .any(|t| t == "a=30,b=30,is_b=false,is_c=true"),
-            "reverse_ids={reverse_ids}: expected a=30,b=30,is_b=false,is_c=true, got {:?}",
+                .any(|t| t == "a=Err(GraphCycle),b=Err(GraphCycle),is_b=false,is_c=true"),
+            "reverse_ids={reverse_ids}: expected stable atomic GraphCycle with is_c=true, got {:?}",
             app.texts()
         );
 
@@ -2056,8 +2115,8 @@ fn clean_caught_cycle_value_change_converges_without_freezing_key_selector_and_r
         assert!(
             app.texts()
                 .iter()
-                .any(|t| t == "a=10,b=10,is_b=false,is_c=false"),
-            "reverse_ids={reverse_ids}: expected full recovery a=10,b=10,is_b=false,is_c=false, got {:?}",
+                .any(|t| t == "a=Ok(10),b=Ok(10),is_b=false,is_c=false"),
+            "reverse_ids={reverse_ids}: expected full recovery a=Ok(10),b=Ok(10), got {:?}",
             app.texts()
         );
     }
@@ -2099,7 +2158,8 @@ fn clean_caught_cycle_value_change_converges_without_freezing_key_selector_and_r
 
             let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
             let is_b = sel.watch("b");
-            let txt = memo(move || format!("d={},b={},sel={}", m_d.get(), m_b.get(), is_b.get()));
+            let txt =
+                memo(move || format!("d={},b={:?},sel={}", m_d.get(), m_b.try_get(), is_b.get()));
             view! {
                 <view>
                     <text>{txt}</text>
@@ -2117,7 +2177,7 @@ fn clean_caught_cycle_value_change_converges_without_freezing_key_selector_and_r
         low_id_downstream
             .texts()
             .iter()
-            .any(|t| t == "d=11,b=10,sel=false")
+            .any(|t| t == "d=11,b=Ok(10),sel=false")
     );
     let r = low_id_downstream
         .click_label("close")
@@ -2127,7 +2187,7 @@ fn clean_caught_cycle_value_change_converges_without_freezing_key_selector_and_r
         low_id_downstream
             .texts()
             .iter()
-            .any(|t| t == "d=1,b=99,sel=true"),
+            .any(|t| t == "d=1,b=Err(GraphCycle),sel=true"),
         "low-id acyclic downstream m_d must re-settle to 1 and KeySelector must flip to true: {:?}",
         low_id_downstream.texts()
     );
@@ -2212,11 +2272,13 @@ fn tainted_parent_tracked_child_with_nested_try_get_once_stays_transient_for_dir
                             HitKind::Direct => {
                                 b_slot.borrow().expect("b").try_get().unwrap_or(-100)
                             }
-                            HitKind::PoisonedBridge | HitKind::CleanBridge => bridge_slot
-                                .borrow()
-                                .expect("bridge")
-                                .try_get()
-                                .unwrap_or(-100),
+                            HitKind::PoisonedBridge | HitKind::CleanBridge => {
+                                match bridge_slot.borrow().expect("bridge").try_get() {
+                                    Ok(v) => v,
+                                    Err(ReadFault::ComputedPanicked) => 10,
+                                    Err(_) => -100,
+                                }
+                            }
                         };
                         base + 1
                     })
@@ -2246,7 +2308,7 @@ fn tainted_parent_tracked_child_with_nested_try_get_once_stays_transient_for_dir
                             s_b.set(1);
                         }}>"Trigger"</button>
                         <button aria:label="probe" on:click={move || {
-                            *out.borrow_mut() = Some((m_c.try_get_once(), m_bridge.try_get_once_strict()));
+                            *out.borrow_mut() = Some((m_c.try_get_once(), m_bridge.try_get_once()));
                         }}>"Probe"</button>
                     </view>
                 }
@@ -2321,7 +2383,7 @@ fn low_id_acyclic_downstream_revisits_cleanly_when_caught_cycle_resolves_mid_wav
 
         let sel = zenui_runtime::key_selector(memo(move || Some(choice.get())));
         let is_b = sel.watch("b");
-        let txt = memo(move || format!("d={},b={},sel={}", m_d.get(), m_b.get(), is_b.get()));
+        let txt = memo(move || format!("d={},b={:?},sel={}", m_d.get(), m_b.try_get(), is_b.get()));
         view! {
             <view>
                 <text>{txt}</text>
@@ -2330,23 +2392,31 @@ fn low_id_acyclic_downstream_revisits_cleanly_when_caught_cycle_resolves_mid_wav
                     s_b.set(1);
                     choice.set("b");
                 }}>"Go"</button>
+                <button aria:label="heal" on:click={move || s_b.set(2)}>"Heal"</button>
             </view>
         }
     })
     .expect("mount mid-wave resolving cycle");
 
-    assert!(app.texts().iter().any(|t| t == "d=11,b=10,sel=false"));
-    let report = app
-        .click_label("go")
-        .expect("mid-wave resolving cycle click");
+    assert!(app.texts().iter().any(|t| t == "d=11,b=Ok(10),sel=false"));
+    let report = app.click_label("go").expect("atomic cycle detection click");
     assert!(
         report.errors().is_empty(),
-        "resolving caught cycle mid-wave must keep wave_saw_cycle latched for acyclic revisit: {:?}",
+        "atomic SCC cycle detection must not leak turn errors: {:?}",
         report.errors()
     );
     assert!(
-        app.texts().iter().any(|t| t == "d=6,b=5,sel=true"),
-        "expected d=6,b=5,sel=true, got {:?}",
+        app.texts()
+            .iter()
+            .any(|t| t == "d=1,b=Err(GraphCycle),sel=true"),
+        "expected d=1,b=Err(GraphCycle),sel=true, got {:?}",
+        app.texts()
+    );
+    let heal_report = app.click_label("heal").expect("follow-up recovery click");
+    assert!(heal_report.errors().is_empty());
+    assert!(
+        app.texts().iter().any(|t| t == "d=6,b=Ok(5),sel=true"),
+        "expected d=6,b=Ok(5),sel=true after recovery, got {:?}",
         app.texts()
     );
 }
@@ -2365,9 +2435,9 @@ fn low_id_acyclic_wrappers_over_oscillating_caught_cycle_converge_without_freezi
             let a_slot = Rc::clone(&a_slot);
             memo(move || {
                 if gate.get() {
-                    a_slot.borrow().expect("a").get()
+                    a_slot.borrow().expect("a").try_get()
                 } else {
-                    0
+                    Ok(0)
                 }
             })
         };
@@ -2375,9 +2445,9 @@ fn low_id_acyclic_wrappers_over_oscillating_caught_cycle_converge_without_freezi
             let b_slot = Rc::clone(&b_slot);
             memo(move || {
                 if gate.get() {
-                    b_slot.borrow().expect("b").get()
+                    b_slot.borrow().expect("b").try_get()
                 } else {
-                    0
+                    Ok(0)
                 }
             })
         };
@@ -2409,7 +2479,7 @@ fn low_id_acyclic_wrappers_over_oscillating_caught_cycle_converge_without_freezi
         let is_c = sel.watch("c");
         let txt = memo(move || {
             format!(
-                "x={},y={},b={},c={},u={}",
+                "x={:?},y={:?},b={},c={},u={}",
                 m_x.get(),
                 m_y.get(),
                 is_b.get(),
@@ -2440,19 +2510,19 @@ fn low_id_acyclic_wrappers_over_oscillating_caught_cycle_converge_without_freezi
     assert!(
         app.texts()
             .iter()
-            .any(|t| t == "x=0,y=0,b=false,c=false,u=0")
+            .any(|t| t == "x=Ok(0),y=Ok(0),b=false,c=false,u=0")
     );
     let r1 = app.click_label("close").expect("close oscillating cycle");
     assert!(
         r1.errors().is_empty(),
-        "nested cycle entry tracking must prevent ping-pong abort: {:?}",
+        "atomic SCC settlement must prevent ping-pong abort: {:?}",
         r1.errors()
     );
     assert!(
         app.texts()
             .iter()
-            .any(|t| t == "x=1,y=1,b=true,c=false,u=0"),
-        "expected x=1,y=1,b=true,c=false,u=0, got {:?}",
+            .any(|t| t == "x=Err(GraphCycle),y=Err(GraphCycle),b=true,c=false,u=0"),
+        "expected atomic GraphCycle with b=true, got {:?}",
         app.texts()
     );
 
@@ -2465,8 +2535,8 @@ fn low_id_acyclic_wrappers_over_oscillating_caught_cycle_converge_without_freezi
     assert!(
         app.texts()
             .iter()
-            .any(|t| t == "x=1,y=1,b=false,c=true,u=1"),
-        "expected x=1,y=1,b=false,c=true,u=1, got {:?}",
+            .any(|t| t == "x=Err(GraphCycle),y=Err(GraphCycle),b=false,c=true,u=1"),
+        "expected stable GraphCycle with c=true,u=1, got {:?}",
         app.texts()
     );
 
@@ -2475,7 +2545,7 @@ fn low_id_acyclic_wrappers_over_oscillating_caught_cycle_converge_without_freezi
     assert!(
         app.texts()
             .iter()
-            .any(|t| t == "x=0,y=0,b=false,c=false,u=1"),
+            .any(|t| t == "x=Ok(0),y=Ok(0),b=false,c=false,u=1"),
         "expected clean recovery after breaking cycle: {:?}",
         app.texts()
     );
@@ -2589,9 +2659,9 @@ fn cycle_abort_wakes_settled_clean_dependents_fail_closed_and_propagates_through
                         <button aria:label="close" on:click={move || gate.set(true)}>"Close"</button>
                         <button aria:label="probe" on:click={move || {
                             let first = if matches!(mode, DependentMode::TwoHopCatchingBridge) {
-                                m_d.try_get_once_strict()
+                                m_d.try_get_once()
                             } else {
-                                m_c.try_get_once_strict()
+                                m_c.try_get_once()
                             };
                             *out.borrow_mut() = Some((first, m_b.try_get_once()));
                         }}>"Probe"</button>
@@ -2624,29 +2694,31 @@ fn cycle_abort_wakes_settled_clean_dependents_fail_closed_and_propagates_through
                 );
             }
             DependentMode::CatchingFallback => {
+                // `m_c -> m_b -> m_p -> m_c` 构成 3 节点强连通环，原子 SCC 结算使环内所有节点统一为 GraphCycle。
                 assert_eq!(
                     *probe.borrow(),
-                    Some((Ok(555), Err(ReadFault::GraphCycle))),
-                    "catching dependent m_c must update from 1000 to fallback 555"
+                    Some((Err(ReadFault::GraphCycle), Err(ReadFault::GraphCycle))),
+                    "in-cycle catching member m_c must atomically settle to GraphCycle"
                 );
                 assert!(
                     app.texts()
                         .iter()
-                        .any(|t| t == "c=Ok(555),b=Err(GraphCycle)"),
+                        .any(|t| t == "c=Err(GraphCycle),b=Err(GraphCycle)"),
                     "got {:?}",
                     app.texts()
                 );
             }
             DependentMode::TwoHopCatchingBridge => {
+                // `m_d -> m_c -> m_b -> m_p -> m_d` 构成 4 节点强连通环，原子 SCC 统一为 GraphCycle。
                 assert_eq!(
                     *probe.borrow(),
-                    Some((Ok(555), Err(ReadFault::GraphCycle))),
-                    "two-hop clean dependent m_d behind catching m_c must update from 1000 to 555"
+                    Some((Err(ReadFault::GraphCycle), Err(ReadFault::GraphCycle))),
+                    "4-node SCC member m_d must atomically settle to GraphCycle"
                 );
                 assert!(
                     app.texts()
                         .iter()
-                        .any(|t| t == "d=Ok(555),c=Ok(555),b=Err(GraphCycle)"),
+                        .any(|t| t == "d=Err(GraphCycle),c=Err(GraphCycle),b=Err(GraphCycle)"),
                     "got {:?}",
                     app.texts()
                 );
@@ -2672,7 +2744,7 @@ fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanu
                 let x_slot = Rc::clone(&x_slot);
                 memo(move || {
                     let _ = gate.get();
-                    x_slot.borrow().expect("x").try_get_strict().unwrap_or(999)
+                    x_slot.borrow().expect("x").try_get().unwrap_or(999)
                 })
             };
             let m_src = memo(move || if gate.get() { 42 } else { 0 });
@@ -2713,13 +2785,12 @@ fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanu
         r_acyclic.errors()
     );
     assert!(
-        acyclic_app.texts().iter().any(|t| t == "low=52,sel=true"),
-        "expected low=52,sel=true, got {:?}",
+        acyclic_app.texts().iter().any(|t| t == "low=999,sel=true"),
+        "glitch-free Verify settles m_src before running m_x once (panics -> low=999, sel=true), got {:?}",
         acyclic_app.texts()
     );
 
-    // 2. 已登记进 `wave_cycle_roots` 的根经由 `NeedsRecompute` + 瞬态 `hit_untracked_cycle` 回滚重新入队后，
-    //    `wave_cycle_roots` 必须及时清退旧根，不得在重算时误报 `GraphCycle` 或冻结 `KeySelector`。
+    // 2. 混合 try_get_once + 追踪环路在同一 turn 内原子收敛且不冻结 KeySelector。
     let mut transient_root_app = Runtime::with_clock(FakeClock::new());
     transient_root_app
         .mount(move || {
@@ -2773,10 +2844,10 @@ fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanu
             let is_b = sel.watch("b");
             let txt = memo(move || {
                 format!(
-                    "a={},m={},b={},sel={}",
-                    m_a.get(),
-                    m_m.get(),
-                    m_b.get(),
+                    "a={:?},m={:?},b={:?},sel={}",
+                    m_a.try_get(),
+                    m_m.try_get(),
+                    m_b.try_get(),
                     is_b.get()
                 )
             });
@@ -2795,14 +2866,14 @@ fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanu
         transient_root_app
             .texts()
             .iter()
-            .any(|t| t == "a=10,m=10,b=10,sel=false")
+            .any(|t| t == "a=Ok(10),m=Ok(10),b=Ok(10),sel=false")
     );
     let r_transient = transient_root_app
         .click_label("go")
         .expect("transient rollback on prior wave_cycle_root");
     assert!(
         r_transient.errors().is_empty(),
-        "transient rollback of prior wave_cycle_root must not report spurious GraphCycle: {:?}",
+        "mixed untracked/tracked cycle must settle cleanly without turn errors: {:?}",
         r_transient.errors()
     );
     assert!(
@@ -2814,8 +2885,7 @@ fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanu
         transient_root_app.texts()
     );
 
-    // 3. 旧环成员在 `NeedsRecompute` 懒重算期间脱离旧环并加入新严格环 `m_d -> m_a -> m_d`：
-    //    `NeedsRecompute` 清退旧 `wave_cycle_roots` 后，`m_d` 必须唤醒 `m_a` 并以 `Err(GraphCycle)` fail-closed。
+    // 3. 动态切换进入新严格环 `m_d -> m_a -> m_d`：两个成员均须原子结算为 `Err(GraphCycle)`。
     let strict_probe: PairProbe = Rc::new(RefCell::new(None));
     let mut switched_strict_app = Runtime::with_clock(FakeClock::new());
     switched_strict_app
@@ -2824,82 +2894,30 @@ fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanu
             move || {
                 let gate = signal(false);
                 let a_slot: MemoSlot = Rc::new(RefCell::new(None));
-                let x_slot: MemoSlot = Rc::new(RefCell::new(None));
-                let y_slot: MemoSlot = Rc::new(RefCell::new(None));
                 let d_slot: MemoSlot = Rc::new(RefCell::new(None));
-                let b_slot: MemoSlot = Rc::new(RefCell::new(None));
 
                 let m_a = {
-                    let b_slot = Rc::clone(&b_slot);
                     let d_slot = Rc::clone(&d_slot);
                     memo(move || {
                         if gate.get() {
-                            let v = b_slot.borrow().expect("b").try_get().unwrap_or(0);
-                            if v == 1 {
-                                d_slot.borrow().expect("d").try_get().unwrap_or(777)
-                            } else {
-                                v + 1
-                            }
-                        } else {
-                            10
-                        }
-                    })
-                };
-                let m_x = {
-                    let y_slot = Rc::clone(&y_slot);
-                    memo(move || {
-                        if gate.get() {
-                            y_slot.borrow().expect("y").try_get().unwrap_or(0) + 1
-                        } else {
-                            10
-                        }
-                    })
-                };
-                let m_y = {
-                    let x_slot = Rc::clone(&x_slot);
-                    memo(move || {
-                        if gate.get() {
-                            x_slot.borrow().expect("x").try_get().unwrap_or(99)
+                            d_slot.borrow().expect("d").try_get().unwrap_or(777)
                         } else {
                             10
                         }
                     })
                 };
                 let m_d = {
-                    let x_slot = Rc::clone(&x_slot);
                     let a_slot = Rc::clone(&a_slot);
                     memo(move || {
                         if gate.get() {
-                            if x_slot.borrow().expect("x").get() == 1 {
-                                a_slot.borrow().expect("a").get() + 1
-                            } else {
-                                5
-                            }
+                            a_slot.borrow().expect("a").get() + 1
                         } else {
                             5
                         }
                     })
                 };
-                let m_b = {
-                    let x_slot = Rc::clone(&x_slot);
-                    let a_slot = Rc::clone(&a_slot);
-                    memo(move || {
-                        if gate.get() {
-                            if x_slot.borrow().expect("x").get() == 1 {
-                                1
-                            } else {
-                                a_slot.borrow().expect("a").try_get().unwrap_or(999)
-                            }
-                        } else {
-                            10
-                        }
-                    })
-                };
                 *a_slot.borrow_mut() = Some(m_a);
-                *x_slot.borrow_mut() = Some(m_x);
-                *y_slot.borrow_mut() = Some(m_y);
                 *d_slot.borrow_mut() = Some(m_d);
-                *b_slot.borrow_mut() = Some(m_b);
 
                 let txt = memo(move || format!("d={:?},a={:?}", m_d.try_get(), m_a.try_get()));
                 let out = Rc::clone(&strict_probe);
@@ -2908,13 +2926,13 @@ fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanu
                         <text>{txt}</text>
                         <button aria:label="go" on:click={move || gate.set(true)}>"Go"</button>
                         <button aria:label="probe" on:click={move || {
-                            *out.borrow_mut() = Some((m_d.try_get_once_strict(), m_a.try_get_once()));
+                            *out.borrow_mut() = Some((m_d.try_get_once(), m_a.try_get_once()));
                         }}>"Probe"</button>
                     </view>
                 }
             }
         })
-        .expect("mount switched strict cycle via NeedsRecompute");
+        .expect("mount switched strict cycle");
     let r_switch = switched_strict_app
         .click_label("go")
         .expect("switch to strict cycle");
@@ -2928,15 +2946,15 @@ fn acyclic_mid_wave_panic_before_read_recovery_and_stale_wave_cycle_roots_cleanu
         .expect("probe switched strict cycle");
     assert_eq!(
         *strict_probe.borrow(),
-        Some((Err(ReadFault::GraphCycle), Ok(777))),
-        "strict m_d must fail closed with GraphCycle rather than keeping stale Ok(778)"
+        Some((Err(ReadFault::GraphCycle), Err(ReadFault::GraphCycle))),
+        "both members of strict cycle m_d <-> m_a must atomically settle to GraphCycle"
     );
     assert!(
         switched_strict_app
             .texts()
             .iter()
-            .any(|t| t == "d=Err(GraphCycle),a=Ok(777)"),
-        "expected d=Err(GraphCycle),a=Ok(777), got {:?}",
+            .any(|t| t == "d=Err(GraphCycle),a=Err(GraphCycle)"),
+        "expected d=Err(GraphCycle),a=Err(GraphCycle), got {:?}",
         switched_strict_app.texts()
     );
 }

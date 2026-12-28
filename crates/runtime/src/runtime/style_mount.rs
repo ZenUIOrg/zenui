@@ -704,7 +704,7 @@ pub(crate) fn refresh_element_dynamic_css_styles(
     _node: NodeRef,
     id: usize,
 ) -> (bool, bool) {
-    let plans = with_state(|state| {
+    let candidates = with_state(|state| {
         let styles = state.element_dynamic_css_styles(id);
         if styles.is_empty() {
             return Vec::new();
@@ -723,16 +723,29 @@ pub(crate) fn refresh_element_dynamic_css_styles(
             if source.is_static() {
                 continue;
             }
-            let should_eval = source.is_disposed(state)
-                || table.has_fault(binding)
-                || table.last_epoch(binding) != source.change_epoch(state)
-                || source.is_dirty(state);
-            if !should_eval {
-                continue;
-            }
             out.push((idx, item.property, binding, item.kind, source));
         }
         out
+    });
+    if candidates.is_empty() {
+        return (false, false);
+    }
+    for &(_, _, _, _, source) in &candidates {
+        source.ensure_clean();
+    }
+    let plans = with_state(|state| {
+        let Some(table) = state.nodes.binding_table(tree) else {
+            return Vec::new();
+        };
+        candidates
+            .into_iter()
+            .filter(|&(_, _, binding, _, source)| {
+                source.is_disposed(state)
+                    || table.has_fault(binding)
+                    || table.last_epoch(binding) != source.change_epoch(state)
+                    || source.is_dirty(state)
+            })
+            .collect::<Vec<_>>()
     });
     if plans.is_empty() {
         return (false, false);
@@ -929,6 +942,24 @@ pub(crate) fn refresh_element_dynamic_class(
             committed: Option<SheetRef>,
             next_sheet_ref: SheetRef,
         },
+    }
+
+    let candidate_sources: Vec<ReadSlot> = with_state(|state| {
+        let Some(dyn_class) = state.element_dynamic_class(id) else {
+            return Vec::new();
+        };
+        let Some(table) = state.nodes.binding_table(tree) else {
+            return Vec::new();
+        };
+        dyn_class
+            .entries
+            .iter()
+            .filter_map(|entry| table.read_slot(entry.binding))
+            .filter(|source| !source.is_static())
+            .collect()
+    });
+    for source in candidate_sources {
+        source.ensure_clean();
     }
 
     let plan = with_state(|state| {

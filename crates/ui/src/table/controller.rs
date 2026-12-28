@@ -256,7 +256,7 @@ pub(crate) fn mount(
     });
     let view = signal(Arc::clone(&captured));
     let order_pos_signal = signal(Arc::clone(&key_index));
-    let selected_memo = memo(move || Arc::clone(&view.get().selected));
+    let selected_memo = memo(move || view.with(|v| Arc::clone(&v.selected)));
     let selected_selector = hash_set_selector(selected_memo);
     let last_store_revision = Cell::new(store.data_revision());
     let empty_at_mount = info.is_empty();

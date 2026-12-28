@@ -16,8 +16,8 @@ use crate::form::FormField;
 ///
 /// `required`、`invalid`、`read-only`、`disabled` 与 `filled` 接受静态
 /// `bool`、`Once<bool>`、`Signal<bool>`、`Memo<bool>` 或类型擦除的
-/// `Read<bool>`。`Signal`/`Memo` 保留响应式更新；`Read` 是挂载期快照，
-/// 读取失败按“收紧”处理：禁用与只读按真，必填与校验失败按假，已填写按真。
+/// `Read<bool>`。`Signal`、`Memo` 与动态 `Read` 均保留响应式更新，读取失败
+/// 按“收紧”处理：禁用与只读按真，必填与校验失败按假，已填写按真。
 #[derive(Clone)]
 pub enum FieldFlag {
     /// 静态值或显式一次快照。
@@ -26,7 +26,7 @@ pub enum FieldFlag {
     Signal(Signal<bool>),
     /// 响应式 memo。
     Memo(Memo<bool>),
-    /// 类型擦除读源；按当前值读取，不形成新的响应式绑定。
+    /// 类型擦除读源；按响应式追踪语义读取。
     Read(Read<bool>),
 }
 
@@ -35,9 +35,9 @@ impl FieldFlag {
     pub(crate) fn value_or(&self, unknown: bool) -> bool {
         match self {
             Self::Static(value) => *value,
-            Self::Signal(signal) => signal.get(),
-            Self::Memo(memo) => memo.get(),
-            Self::Read(read) => read.clone().read_once().unwrap_or(unknown),
+            Self::Signal(signal) => signal.try_get().unwrap_or(unknown),
+            Self::Memo(memo) => memo.try_get().unwrap_or(unknown),
+            Self::Read(read) => read.read_tracked().unwrap_or(unknown),
         }
     }
 }

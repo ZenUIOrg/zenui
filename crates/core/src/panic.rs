@@ -63,12 +63,16 @@ impl std::error::Error for PanicInfo {}
 pub fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, PanicInfo> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(value) => Ok(value),
-        Err(payload) => {
-            let info = PanicInfo::from_payload(payload.as_ref());
-            dispose_payload(payload);
-            Err(info)
-        }
+        Err(payload) => Err(finish_panic_payload(payload)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_panic_payload(payload: Box<dyn Any + Send>) -> PanicInfo {
+    let info = PanicInfo::from_payload(payload.as_ref());
+    dispose_payload(payload);
+    info
 }
 
 /// 在第二层 unwind 边界内析构 panic payload。

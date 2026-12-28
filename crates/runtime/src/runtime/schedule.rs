@@ -562,7 +562,10 @@ impl State {
                     if *slot == id.slot && *generation == id.generation)
             });
         }
-        self.pending_value_drops.push(Box::new(source));
+        self.pending_value_drops
+            .push(crate::reactive::value_slot::PendingDrop::BoxAny(Box::new(
+                source,
+            )));
         true
     }
 

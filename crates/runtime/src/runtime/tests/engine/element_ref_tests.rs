@@ -1469,7 +1469,7 @@ fn owner_is_being_replaced_and_subtree_structure_tracking_zero_leak() {
     app.click_label("toggle-watched").expect("unmount watched");
     let baseline = app.storage_report();
     assert_eq!(
-        app.state.borrow().subtree_structure.watchers.len(),
+        app.state.borrow().reactive.subtree_watcher_count,
         2,
         "outer watcher stays registered by ElementRef slot while alive"
     );
@@ -1486,7 +1486,7 @@ fn owner_is_being_replaced_and_subtree_structure_tracking_zero_leak() {
         let after = app.storage_report();
         assert_eq!(after.dep_entries, baseline.dep_entries);
         assert_eq!(after.consumer_edges, baseline.consumer_edges);
-        assert_eq!(app.state.borrow().subtree_structure.watchers.len(), 2);
+        assert_eq!(app.state.borrow().reactive.subtree_watcher_count, 2);
     }
 }
 
@@ -1663,7 +1663,7 @@ fn subtree_structure_initial_show_structural_consumer_sibling_error_and_owner_cl
     );
     assert!(app.texts().iter().any(|t| t == "branch=a-first"));
     assert!(app.texts().iter().any(|t| t == "target=mounted"));
-    assert_eq!(app.state.borrow().subtree_structure.watchers.len(), 3);
+    assert_eq!(app.state.borrow().reactive.subtree_watcher_count, 3);
 
     // 1b. 被观察的 ElementRef 卸载/重挂时，外层存活观察者在同一 turn 立即感知 Unbound 与重新挂载。
     app.click_label("toggle-target").expect("unmount target");
@@ -1704,7 +1704,7 @@ fn subtree_structure_initial_show_structural_consumer_sibling_error_and_owner_cl
     // 4. 嵌套 owner 卸载后，其局部 ElementRef 观察者与 watchers 集合彻底回收。
     app.click_label("hide-nested").expect("hide nested");
     assert_eq!(
-        app.state.borrow().subtree_structure.watchers.len(),
+        app.state.borrow().reactive.subtree_watcher_count,
         2,
         "disposing nested owner must release its SubtreeStructure watcher slot"
     );

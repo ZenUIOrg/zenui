@@ -567,7 +567,7 @@ impl TreeInner {
         };
         let visible_set = {
             let slots = Rc::clone(&slots);
-            memo(move || Arc::new(VisibleRows::derive(&slots, &expanded_set.get())))
+            memo(move || expanded_set.with(|set| Arc::new(VisibleRows::derive(&slots, set))))
         };
         let initial_visible = visible_set.get();
 
@@ -656,8 +656,9 @@ impl TreeInner {
         let (checked_selector, indeterminate_selector) = if check_plan.nodes.is_empty() {
             (None, None)
         } else {
-            let checked_keys = memo(move || Arc::new(checked_state.get().checked.clone()));
-            let indet_keys = memo(move || Arc::new(checked_state.get().indeterminate.clone()));
+            let checked_keys = memo(move || checked_state.with(|s| Arc::new(s.checked.clone())));
+            let indet_keys =
+                memo(move || checked_state.with(|s| Arc::new(s.indeterminate.clone())));
             (
                 Some(set_selector(checked_keys)),
                 Some(set_selector(indet_keys)),
@@ -760,7 +761,8 @@ impl TreeInner {
     }
 
     fn is_expanded(&self, node: usize) -> bool {
-        self.expanded_set.get().contains(&self.slots[node].key)
+        self.expanded_set
+            .with(|set| set.contains(&self.slots[node].key))
     }
 
     fn expanded_ordered(&self, set: &BTreeSet<String>) -> Vec<String> {

@@ -1,5 +1,6 @@
 //! runtime `row_window` 子模块：窗口化 `For` 的行带批量挂载与原子回滚。
 
+use super::state::QuarantineCtx;
 use super::*;
 
 impl Runtime {
@@ -218,12 +219,13 @@ impl Runtime {
                         let woke = with_state(|state| state.flush_subtree_structure_changes());
                         if woke
                             || with_state(|state| {
-                                !state.dirty_memos.is_empty() || state.has_pending_selectors()
+                                !state.dirty_selectors.is_empty()
+                                    || !state.dirty_structure_nodes.is_empty()
                             })
                         {
-                            let quarantined =
-                                with_state(|state| state.post_structure_quarantined_rows(&[key]));
-                            self.settle_memos(&quarantined);
+                            let post_ctx =
+                                with_state(|state| QuarantineCtx::post_structure(state, &[key]));
+                            self.settle_dirty_roots(&post_ctx, false);
                         }
                         if let Err(MountError::Creation(error)) = self.refresh_values_once(key) {
                             with_state(|state| {

@@ -62,14 +62,14 @@ impl ToggleGroupValue {
     fn read_once(&self) -> Vec<String> {
         match &self.0 {
             ToggleGroupValueSource::Uncontrolled(v) => v.clone(),
-            ToggleGroupValueSource::Controlled(r) => r.clone().read_once().unwrap_or_default(),
+            ToggleGroupValueSource::Controlled(r) => r.read_once().unwrap_or_default(),
         }
     }
 
     fn read_tracked(&self) -> Vec<String> {
         match &self.0 {
             ToggleGroupValueSource::Uncontrolled(v) => v.clone(),
-            ToggleGroupValueSource::Controlled(r) => r.clone().read_tracked().unwrap_or_default(),
+            ToggleGroupValueSource::Controlled(r) => r.read_tracked().unwrap_or_default(),
         }
     }
 }

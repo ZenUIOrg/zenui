@@ -9,6 +9,31 @@ use super::bindings::{
 };
 use super::clear_history_in_nodes;
 
+/// Phase 2 值阶段复用的单栈遍历缓冲（退出或 panic 时归还 `State::value_walk_scratch` 保留容量）。
+pub(in crate::runtime) struct ValueWalkBuf {
+    pub(in crate::runtime) buf: Vec<MountedNode>,
+}
+
+impl ValueWalkBuf {
+    pub(in crate::runtime) fn take() -> Self {
+        let mut buf = with_state(|state| std::mem::take(&mut state.value_walk_scratch));
+        buf.clear();
+        Self { buf }
+    }
+}
+
+impl Drop for ValueWalkBuf {
+    fn drop(&mut self) {
+        self.buf.clear();
+        let buf = std::mem::take(&mut self.buf);
+        with_state(|state| {
+            if buf.capacity() > state.value_walk_scratch.capacity() {
+                state.value_walk_scratch = buf;
+            }
+        });
+    }
+}
+
 impl Runtime {
     /// 一个 turn 的绑定刷新：结构触发先求值并提交，然后才求值文本/属性/样式。
     ///
@@ -181,70 +206,135 @@ impl Runtime {
         }
     }
 
+    /// Zero-Take Phase 2 值绑定刷新：不借出任何树、元素、组件或 Show/For 载荷，
+    /// 仅复制脏 `MountedNode: Copy` 句柄并在原地更新状态，保证已提交树全程可读。
+    ///
+    /// 复用 `State::value_walk_scratch` 单栈缓冲，稳态下整棵树的 Phase 2 遍历零堆分配。
     pub(in crate::runtime) fn refresh_value_nodes(
         &mut self,
-        nodes: &mut [MountedNode],
+        nodes: &[MountedNode],
     ) -> Result<(), MountError> {
-        let dirty_indices: Vec<usize> = with_state(|state| {
+        let mut walk = ValueWalkBuf::take();
+        with_state(|state| {
             if state.dirty_value_nodes.is_empty() {
-                return Vec::new();
+                return;
             }
-            let mut out = Vec::new();
-            for (index, node) in nodes.iter().enumerate() {
-                if let Some(node_ref) = state.mounted_node_ref(node)
+            for &node in nodes {
+                if let Some(node_ref) = state.mounted_node_ref(&node)
                     && state
                         .nodes
                         .has_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE)
                 {
-                    // Show 节点可能因本轮预刷新跳过，不在外层提前清除其标志，交给 `refresh_show_values`。
                     if !matches!(node, MountedNode::Show(_)) {
                         state
                             .nodes
                             .clear_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE);
                     }
-                    out.push(index);
+                    walk.buf.push(node);
                 }
             }
-            out
         });
-        if dirty_indices.is_empty() {
+        if walk.buf.is_empty() {
             return Ok(());
         }
-        for index in dirty_indices {
-            match &mut nodes[index] {
+        self.refresh_value_range(&mut walk.buf, 0)
+    }
+
+    /// 复用单栈缓冲遍历 `buf[start..]` 区间内的脏节点，递归子级追加至栈尾并原位截断。
+    pub(in crate::runtime) fn refresh_value_range(
+        &mut self,
+        buf: &mut Vec<MountedNode>,
+        start: usize,
+    ) -> Result<(), MountError> {
+        let end = buf.len();
+        for idx in start..end {
+            match buf[idx] {
                 MountedNode::Text(payload) => {
-                    // 只有登记过的来源写入才会标脏；静态/once 文本永不重算。
                     let dirty = with_state(|state| {
-                        let data = state.nodes.text(*payload);
+                        let data = state.nodes.text(payload);
                         state.take_value_dirty(data.tree, data.node)
                     });
                     if dirty {
-                        self.refresh_text(*payload)?;
+                        self.refresh_text(payload)?;
                     }
                 }
                 MountedNode::Element(id) => {
                     let elem_dirty = with_state(|state| {
-                        let tree = state.element_tree(*id)?;
-                        let element_node = state.elements.get(*id)?.id.node();
+                        let tree = state.element_tree(id)?;
+                        let element_node = state.elements.get(id)?.id.node();
                         Some(state.take_value_dirty(tree, element_node))
                     })
                     .unwrap_or(false);
                     if elem_dirty {
-                        self.refresh_element(*id);
+                        self.refresh_element(id);
                     }
-                    let mut guard = ChildrenGuard::take(ChildrenOwner::Element(*id));
-                    let result = self.refresh_value_nodes(guard.children_mut());
-                    guard.restore();
-                    result?;
+                    let child_start = buf.len();
+                    with_state(|state| {
+                        if state.dirty_value_nodes.is_empty() {
+                            return;
+                        }
+                        let Some(el) = state.elements.get(id) else {
+                            return;
+                        };
+                        for &child in &el.children {
+                            if let Some(node_ref) = state.mounted_node_ref(&child)
+                                && state
+                                    .nodes
+                                    .has_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE)
+                            {
+                                buf.push(child);
+                            }
+                        }
+                        for &child in &buf[child_start..] {
+                            if !matches!(child, MountedNode::Show(_))
+                                && let Some(node_ref) = state.mounted_node_ref(&child)
+                            {
+                                state
+                                    .nodes
+                                    .clear_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE);
+                            }
+                        }
+                    });
+                    if buf.len() > child_start {
+                        self.refresh_value_range(buf, child_start)?;
+                        buf.truncate(child_start);
+                    }
                 }
                 MountedNode::Component(id) => {
-                    let mut guard = ChildrenGuard::take(ChildrenOwner::Component(*id));
-                    let result = self.refresh_value_nodes(guard.children_mut());
-                    guard.restore();
-                    result?;
+                    let child_start = buf.len();
+                    with_state(|state| {
+                        if state.dirty_value_nodes.is_empty() {
+                            return;
+                        }
+                        let Some(comp) = state.components.get(id) else {
+                            return;
+                        };
+                        for &child in &comp.children {
+                            if let Some(node_ref) = state.mounted_node_ref(&child)
+                                && state
+                                    .nodes
+                                    .has_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE)
+                            {
+                                buf.push(child);
+                            }
+                        }
+                        for &child in &buf[child_start..] {
+                            if !matches!(child, MountedNode::Show(_))
+                                && let Some(node_ref) = state.mounted_node_ref(&child)
+                            {
+                                state
+                                    .nodes
+                                    .clear_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE);
+                            }
+                        }
+                    });
+                    if buf.len() > child_start {
+                        self.refresh_value_range(buf, child_start)?;
+                        buf.truncate(child_start);
+                    }
                 }
-                MountedNode::Show(payload) => self.refresh_show_values(*payload)?,
-                MountedNode::For(payload) => self.refresh_for_values(*payload)?,
+                MountedNode::Show(payload) => self.refresh_show_values(payload, buf)?,
+                MountedNode::For(payload) => self.refresh_for_values(payload, buf)?,
             }
         }
         Ok(())
@@ -252,7 +342,7 @@ impl Runtime {
 
     /// 求值一个文本槽；`Static`/`Once` 在挂载时已提交，不再重算。
     fn refresh_text(&mut self, payload: u32) -> Result<(), MountError> {
-        let (binding, source, tree, node, skip) = with_state(|state| {
+        let (binding, source, tree, node) = with_state(|state| {
             let data = state.nodes.text(payload);
             let table = state
                 .nodes
@@ -261,15 +351,23 @@ impl Runtime {
             let slot = table
                 .slot::<String>(data.binding)
                 .expect("a mounted text binding slot is live");
-            // 源的值变化代数未推进时，已提交值仍然精确；带 fault 的槽每轮重试。
-            let skip = !slot.source.is_static()
-                && !slot.source.is_disposed(state)
-                && !table.has_fault(data.binding)
-                && table.last_epoch(data.binding) == slot.source.change_epoch(state)
-                && !slot.source.is_dirty(state);
-            (data.binding, slot.source, data.tree, data.node, skip)
+            (data.binding, slot.source, data.tree, data.node)
         });
-        if source.is_static() || skip {
+        if source.is_static() {
+            return Ok(());
+        }
+        source.ensure_clean();
+        let skip = with_state(|state| {
+            let table = state
+                .nodes
+                .binding_table(tree)
+                .expect("a mounted text node has a binding table");
+            !source.is_disposed(state)
+                && !table.has_fault(binding)
+                && table.last_epoch(binding) == source.change_epoch(state)
+                && !source.is_dirty(state)
+        });
+        if skip {
             return Ok(());
         }
         let next = source.evaluate::<String>();
@@ -324,50 +422,103 @@ impl Runtime {
         Ok(())
     }
 
-    /// 求值 Show 活动分支里的值绑定；结构阶段已经决定分支。
-    fn refresh_show_values(&mut self, payload: u32) -> Result<(), MountError> {
-        let data = with_state(|state| state.nodes.take_show(payload));
-        let mut guard = ShowPayloadGuard {
-            payload,
-            data: Some(data),
-        };
-        let round = with_state(|state| state.refresh_round);
-        let show = guard.data_mut();
-        let show_node = show.node;
-        // 结构阶段刚预刷新过这个分支时，值阶段不再把同一批 binding 求值一次，
-        // 但必须清除节点自身的 `SUBTREE_VALUE` 脏位，避免下拍继续进入空值刷新。
-        if show.values_round == round {
-            with_state(|state| {
-                state
-                    .nodes
-                    .clear_dirty(show_node, crate::node::DirtyFlags::SUBTREE_VALUE);
-            });
-            return Ok(());
-        }
-        with_state(|state| {
+    /// Zero-Take 求值 Show 活动分支里的值绑定；结构阶段已经决定分支。
+    fn refresh_show_values(
+        &mut self,
+        payload: u32,
+        buf: &mut Vec<MountedNode>,
+    ) -> Result<(), MountError> {
+        let child_start = buf.len();
+        let (round, run) = with_state(|state| {
+            let round = state.refresh_round;
+            let Some(show) = state.nodes.show_opt(payload) else {
+                return (round, false);
+            };
+            let show_node = show.node;
+            let already_done = show.values_round == round;
+            if !already_done && let Some(branch) = &show.active {
+                for &child in &branch.children {
+                    if let Some(node_ref) = state.mounted_node_ref(&child)
+                        && state
+                            .nodes
+                            .has_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE)
+                    {
+                        buf.push(child);
+                    }
+                }
+            }
             state
                 .nodes
                 .clear_dirty(show_node, crate::node::DirtyFlags::SUBTREE_VALUE);
+            if already_done {
+                return (round, false);
+            }
+            for &child in &buf[child_start..] {
+                if !matches!(child, MountedNode::Show(_))
+                    && let Some(node_ref) = state.mounted_node_ref(&child)
+                {
+                    state
+                        .nodes
+                        .clear_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE);
+                }
+            }
+            (round, true)
         });
-        if let Some(branch) = &mut show.active {
-            self.refresh_value_nodes(&mut branch.children)?;
+        if !run {
+            return Ok(());
         }
-        show.values_round = round;
+        if buf.len() > child_start {
+            self.refresh_value_range(buf, child_start)?;
+            buf.truncate(child_start);
+        }
+        with_state(|state| {
+            if let Some(show) = state.nodes.show_mut_opt(payload) {
+                show.values_round = round;
+            }
+        });
         Ok(())
     }
 
-    /// 求值已挂载行的值绑定；结构阶段已经完成行的挂载/卸载。
-    fn refresh_for_values(&mut self, payload: u32) -> Result<(), MountError> {
-        let data = with_state(|state| state.nodes.take_for(payload));
-        let mut guard = ForPayloadGuard {
-            payload,
-            data: Some(data),
-        };
-        let data = guard.data_mut();
-        for key in &data.order {
-            if let Some(item) = data.items.get_mut(key) {
-                self.refresh_value_nodes(&mut item.children)?;
+    /// Zero-Take 求值已挂载行的值绑定；结构阶段已经完成行的挂载/卸载。
+    fn refresh_for_values(
+        &mut self,
+        payload: u32,
+        buf: &mut Vec<MountedNode>,
+    ) -> Result<(), MountError> {
+        let child_start = buf.len();
+        with_state(|state| {
+            if state.dirty_value_nodes.is_empty() {
+                return;
             }
+            let Some(for_node) = state.nodes.for_node_opt(payload) else {
+                return;
+            };
+            for key in &for_node.order {
+                if let Some(item) = for_node.items.get(key) {
+                    for &child in &item.children {
+                        if let Some(node_ref) = state.mounted_node_ref(&child)
+                            && state
+                                .nodes
+                                .has_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE)
+                        {
+                            buf.push(child);
+                        }
+                    }
+                }
+            }
+            for &child in &buf[child_start..] {
+                if !matches!(child, MountedNode::Show(_))
+                    && let Some(node_ref) = state.mounted_node_ref(&child)
+                {
+                    state
+                        .nodes
+                        .clear_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE);
+                }
+            }
+        });
+        if buf.len() > child_start {
+            self.refresh_value_range(buf, child_start)?;
+            buf.truncate(child_start);
         }
         Ok(())
     }
@@ -405,6 +556,9 @@ impl Runtime {
             .find(|attr| attr.name == "value")
             .and_then(|attr| attr.binding);
         let value_is_editor = with_state(|state| state.element_tag(id) == "text-input");
+        for plan in &attr_plans {
+            plan.source.ensure_clean();
+        }
         let attr_evaluate: Vec<bool> = with_state(|state| {
             let Some(table) = state.nodes.binding_table(tree) else {
                 return attr_plans.iter().map(|_| true).collect();
@@ -594,7 +748,7 @@ impl Runtime {
             state.take_structure_dirty(tree, node);
             tree
         });
-        let (source, committed, skip) = with_state(|state| {
+        let (source, committed) = with_state(|state| {
             let table = state
                 .nodes
                 .binding_table(tree)
@@ -602,14 +756,23 @@ impl Runtime {
             let slot = table
                 .slot::<bool>(binding)
                 .expect("a mounted Show binding slot is live");
-            // 值变化代数未推进且没有 fault 时，已提交分支仍然精确。
-            let skip = !slot.source.is_static()
-                && slot.current.is_some()
-                && !slot.source.is_disposed(state)
+            (slot.source, slot.current)
+        });
+        {
+            let _eval = StructureSourceEvalGuard::enter(node);
+            source.ensure_clean();
+        }
+        let skip = with_state(|state| {
+            let table = state
+                .nodes
+                .binding_table(tree)
+                .expect("a mounted Show node has a binding table");
+            !source.is_static()
+                && committed.is_some()
+                && !source.is_disposed(state)
                 && !table.has_fault(binding)
-                && table.last_epoch(binding) == slot.source.change_epoch(state)
-                && !slot.source.is_dirty(state);
-            (slot.source, slot.current, skip)
+                && table.last_epoch(binding) == source.change_epoch(state)
+                && !source.is_dirty(state)
         });
         // `Static`/`Once` 在挂载时提交；动态源失败时保持当前分支。
         let active = if source.is_static() {
@@ -897,7 +1060,7 @@ impl Runtime {
         let mut source_error = None;
         let rows: Option<RowSet> = match for_node.rows {
             MountedForRows::Read(binding) => {
-                let (source, committed, skip) = with_state(|state| {
+                let (source, committed) = with_state(|state| {
                     let table = state
                         .nodes
                         .binding_table(tree)
@@ -905,15 +1068,23 @@ impl Runtime {
                     let slot = table
                         .slot::<RowSet>(binding)
                         .expect("a mounted For binding slot is live");
-                    // 行集 memo 的值变化 algebra 未推进时，投影保持不变；带
-                    // fault 的槽仍每轮重试。
-                    let skip = !slot.source.is_static()
-                        && slot.current.is_some()
-                        && !slot.source.is_disposed(state)
+                    (slot.source, slot.current.clone())
+                });
+                {
+                    let _eval = StructureSourceEvalGuard::enter(node);
+                    source.ensure_clean();
+                }
+                let skip = with_state(|state| {
+                    let table = state
+                        .nodes
+                        .binding_table(tree)
+                        .expect("a mounted For node has a binding table");
+                    !source.is_static()
+                        && committed.is_some()
+                        && !source.is_disposed(state)
                         && !table.has_fault(binding)
-                        && table.last_epoch(binding) == slot.source.change_epoch(state)
-                        && !slot.source.is_dirty(state);
-                    (slot.source, slot.current.clone(), skip)
+                        && table.last_epoch(binding) == source.change_epoch(state)
+                        && !source.is_dirty(state)
                 });
                 if source.is_static() || skip {
                     committed
@@ -1282,7 +1453,13 @@ impl Runtime {
             }
         }
         for (id, item) in fresh {
+            let item_owner = item.owner;
             for_node.items.insert(id, item);
+            with_state(|state| {
+                state
+                    .for_row_owners
+                    .insert(item_owner, (for_node.store, id, for_node.node));
+            });
         }
         let mut row_indices_changed = false;
         for (id, index) in row_indices {

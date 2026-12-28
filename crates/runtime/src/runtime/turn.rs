@@ -3,293 +3,8 @@
 //! turn 循环：刷新、收尾、预算与报告通道；输入、焦点与文本入口位于
 //! `input`/`focus`/`text` 子模块。
 
+use super::state::QuarantineCtx;
 use super::*;
-
-impl TurnOutcome {
-    /// 处理器是否消费了事件；消费停止后续捕获/冒泡阶段与全部默认动作。
-    ///
-    /// 它不表示模型事务是否成功，后者由 [`TurnReport::errors`] 表达。
-    pub const fn consumed(self) -> bool {
-        self.consumed
-    }
-
-    /// 处理器是否请求阻止默认动作；只跳过默认，不停止事件传播。
-    pub const fn prevent_default(self) -> bool {
-        self.prevent_default
-    }
-}
-
-impl TurnBudget {
-    /// 默认预算：处理器 1024、窗口/会话请求 64、结构/焦点结算 8 轮。
-    ///
-    /// 超限后不再运行用户处理器或接受请求，已执行写入保留，turn 报告记录
-    /// [`TurnError::BudgetExceeded`]。
-    pub const DEFAULT: Self = Self {
-        handlers: 1024,
-        window_requests: 64,
-        structure_rounds: 8,
-    };
-}
-
-impl PendingError {
-    pub(super) fn into_turn_error(self) -> TurnError {
-        match self.result {
-            PendingResult::HandlerFailed(error) => TurnError::HandlerFailed(error),
-            PendingResult::HandlerPanicked(panic) => TurnError::HandlerPanicked(panic),
-            PendingResult::Mount(error) => turn_error_from_mount(error),
-        }
-    }
-
-    pub(super) fn into_mount_error(self) -> MountError {
-        match self.result {
-            PendingResult::HandlerFailed(error) => MountError::HandlerFailed(error),
-            PendingResult::HandlerPanicked(panic) => MountError::HandlerPanicked(panic),
-            PendingResult::Mount(error) => error,
-        }
-    }
-}
-
-impl fmt::Display for ReactiveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Context { operation, phase } => {
-                write!(f, "{operation} is not allowed during {phase:?}")
-            }
-            Self::Write(error) => write!(f, "{error}"),
-            Self::DuplicateKey => f.write_str("duplicate For key before interface publication"),
-            Self::Store(error) => write!(f, "{error}"),
-            Self::WrongStore { expected, found } => write!(
-                f,
-                "For rows belong to store {found:?}, expected {expected:?}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ReactiveError {}
-
-impl fmt::Display for TurnError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::HandlerFailed(error) => write!(f, "handler failed: {error}"),
-            Self::HandlerPanicked(panic) => write!(f, "handler panicked: {panic}"),
-            Self::Reactive(error) => write!(f, "reactive failure: {error}"),
-            Self::FactoryFailed(error) => write!(f, "factory failed: {error}"),
-            Self::FactoryPanicked(panic) => write!(f, "factory panicked: {panic}"),
-            Self::CleanupPanicked(panic) => write!(f, "cleanup panicked: {panic}"),
-            Self::StructureWriteRejected => f.write_str("a structure turn rejected a UI write"),
-            Self::FieldFault(error) => write!(f, "field read failed: {error}"),
-            Self::Creation(error) => write!(f, "reactive creation rejected: {error}"),
-            Self::CloseConfirmationNotShown { window, key } => write!(
-                f,
-                "window {key} kept close request {:?} without a visible confirmation window",
-                window
-            ),
-            Self::BudgetExceeded(budget) => write!(
-                f,
-                "turn budget exceeded (handlers {}, window requests {}, structure rounds {})",
-                budget.handlers, budget.window_requests, budget.structure_rounds
-            ),
-            Self::Schedule(fault) => write!(f, "{fault}"),
-        }
-    }
-}
-
-impl std::error::Error for TurnError {}
-
-impl TurnReport {
-    /// 本 turn 的 flow 结果；宿主据此决定是否执行原生默认动作。
-    pub const fn outcome(&self) -> TurnOutcome {
-        self.outcome
-    }
-
-    /// 本 turn 遇到的错误，按发生顺序。
-    ///
-    /// 这是 turn 的唯一错误通道：元素/窗口/焦点/组合处理器、factory、flush、
-    /// 结构写入拒绝、绑定读取失败与预算超限都进入这里；入口返回的 typed
-    /// 错误只表达目标级拒绝。一次多树 flush 的每棵失败树都在其中。
-    pub fn errors(&self) -> &[TurnError] {
-        &self.errors
-    }
-
-    /// 本 turn 是否没有错误。
-    pub fn is_ok(&self) -> bool {
-        self.errors.is_empty()
-    }
-
-    /// 本 turn 中焦点、caret/selection 与组合的变化；宿主据此申请显露。
-    pub const fn reveal(&self) -> RevealFlags {
-        self.reveal
-    }
-
-    /// 本 turn 是否改变了已提交的呈现。
-    ///
-    /// 判定依据是本 turn 收尾实际提交的帧，而不是命令形状：提交帧在焦点、
-    /// 文本值、caret/anchor/selection、preedit 或结构上与 turn 前不同，或
-    /// 处理器写下了随收尾提交的可见状态时置位。文本输入的整体替换与文本
-    /// 编辑都比较完整帧：绑定丢弃的替换/编辑只有连 caret/selection 都还原
-    /// 时才静默，等值替换移动到末尾的 caret 仍算变化；重复提交相同的
-    /// preedit 本身不改变帧；其收尾 flush 若发布了别处保留的帧，仍按已
-    /// 提交帧差置位。空的 keydown、未移动的焦点遍历本身、
-    /// 无写入的处理器、等值写入、没有已挂载消费者的写入与被受控绑定重新
-    /// 对齐的本地默认不置位；但这些 turn 的收尾 flush 若发布了早先失败
-    /// turn 保留的帧，仍按已提交帧差置位。焦点/失焦/遍历命令同样只看提交
-    /// 后的呈现：重复聚焦当前控件本身不移动焦点，收尾提交的保留帧仍会
-    /// 置位，提交帧相同的等值对齐保持静默。
-    ///
-    /// 收尾在提交 revision **之后**才返回错误（失败的 Show/For 工厂或绑定
-    /// 读写）时，新帧已经进入呈现，仍然按提交的帧差置位；已提交帧与 turn
-    /// 开始相同（等值对齐）且没有写入证据时保持静默。刷新之前失败的收尾
-    /// （settle/fault/写错误）没有运行值阶段，也没有新帧，不置位。
-    ///
-    /// 比较基线是宿主看到的上一次提交，而不是派发前的本地帧。刷新之前
-    /// 失败的 turn 会保留未发布的组合移除、文本编辑或复选切换，值阶段的
-    /// 模型写入也可能等到之后的收尾才发布；真正提交这些帧的 turn 按提交
-    /// 置位，即使变化在被处理或编辑的元素之外（包括另一个窗口的树）。
-    /// `reveal` 也只来自同一份已提交影子：普通 turn 与焦点命令都不再用
-    /// 派发前后的本地探针补充或覆盖位置标志。
-    ///
-    /// 处理器写入只按真实传播到已挂载绑定的值失效（直接消费者，或 memo 链
-    /// 每一跳重算出不同值并命中绑定）与本 runtime 观察到的 Store 非空提交
-    /// 记账；memo 链的后续跳在收尾 flush 里结算，证据窗口覆盖到 flush 之后。
-    /// 观察者由 `For` 行集的 attach 与 `Field` 句柄安装：从未被本 runtime
-    /// 观察的 Store 的提交不进入证据。撤销/重做的 handler 返回 `Err` 或
-    /// panic 时，失败前写下的绑定值若随收尾提交仍置位，即使本地派发已经
-    /// 恢复。
-    ///
-    /// 文本编辑的 handler panic 会放弃尚未结算的本地编辑：受控输入由 `value`
-    /// 绑定还原，帧不变则不置位；没有 `value` 绑定的输入在收尾提交时保留并
-    /// 发布已输入的文本，按已提交帧差异置位。收尾在刷新之前失败（未提交）
-    /// 时，两类输入都恢复到 turn 前帧。`input()` 的外部替换在 panic 时不会被撤销，
-    /// 绑定丢弃或对齐回已提交帧的替换/编辑按已提交影子判定，帧相同则保持
-    /// 静默。`value={once(...)}` 同样是文本值绑定：panic 回滚恢复 turn 前帧，
-    /// 随后的收尾把编辑器对齐到字面值，已输入但未提交的文本因此被替换。
-    ///
-    /// 这是“提交了一个不同帧”的信号，不是逐像素的呈现 diff：处理器写入后
-    /// 又提交一帧等值呈现仍算变化。需要精确内容比较的宿主要读取已提交的
-    /// 快照。普通 turn（复选 `change`、文本编辑与 `input()`、撤销/重做、
-    /// 组合、click/press/submit、直接与路由 keydown、文件拖放与窗口/应用
-    /// 命令）都按整棵树的已提交呈现比较：值阶段在这些收尾里发布的文本帧
-    /// 模型写入（被处理元素之外也算）、被处理输入的 caret 默认、已提交的
-    /// 复选/文本帧变化、纯文本节点文本与属性/样式值的变化与提交的挂载
-    /// 结构都会置位，即使焦点在别的节点上。拖放与命令没有单一目标树，
-    /// 比较与显露标志覆盖所有树。比较覆盖仍挂载的文本输入帧、复选值、
-    /// 焦点、挂载结构，以及
-    /// 快照在它们之外渲染的已提交内容（文本节点文本、属性值与样式值，含
-    /// 文本输入的 `value` 与复选框的 `checked` 本地覆盖）；快照不渲染的
-    /// 状态不参与。焦点/失焦/遍历命令不采样写入证据，只按已提交呈现差异
-    /// 报告；随它们的收尾一并发布的 handler 写入同样按快照可见的内容变化
-    /// 置位。
-    /// 直接 caret/selection 原语（`set_caret_node`/
-    /// `set_selection_node`/`select_all_node`）同样按提交判定：编辑位置真的
-    /// 变化并推进了树 revision 时置位——已提交的文本帧包含未聚焦输入的
-    /// caret/anchor/selection，因此不持焦点的输入也按同一提交规则报告；
-    /// 等位重复写入、夹取到当前位置与空输入的 select_all 不提交也不置位。
-    /// 这些直接原语的 `reveal` 仍只来自焦点元素的本地探针；拖放与命令的
-    /// `reveal` 与普通 turn 一样来自已提交影子。
-    pub const fn changed(&self) -> bool {
-        self.changed
-    }
-
-    pub(super) fn set_reveal(&mut self, reveal: RevealFlags) {
-        self.reveal = reveal;
-    }
-
-    /// 并入已提交影子给出的显露标志；与报告里已有的标志取并集。
-    pub(super) fn merge_reveal(&mut self, reveal: RevealFlags) {
-        self.reveal.merge(reveal);
-    }
-
-    pub(super) fn push_error(&mut self, error: TurnError) {
-        self.errors.push(error);
-    }
-
-    pub(super) fn set_outcome(&mut self, consumed: bool, prevent_default: bool) {
-        self.outcome = TurnOutcome {
-            consumed,
-            prevent_default,
-        };
-    }
-
-    /// 合并内层默认动作（submit/checkbox）已经写入的 flow。
-    pub(super) fn extend_outcome(&mut self, consumed: bool, prevent_default: bool) {
-        self.outcome.consumed |= consumed;
-        self.outcome.prevent_default |= prevent_default;
-    }
-
-    pub(super) fn mark_changed(&mut self) {
-        self.changed = true;
-    }
-
-    /// 合并另一条 turn 报告（例如将成对 `keydown` + `keyup` 的变化、错误与显露结果合为一次交互报告）。
-    pub fn merge(&mut self, other: Self) {
-        self.absorb(other);
-    }
-
-    /// 合并一个嵌套默认动作的报告：错误、flow、显露标志与 changed 都要回到外层 turn。
-    pub(super) fn absorb(&mut self, other: Self) {
-        self.errors.extend(other.errors);
-        self.changed |= other.changed;
-        self.reveal.merge(other.reveal);
-        self.outcome.consumed |= other.outcome.consumed;
-        self.outcome.prevent_default |= other.outcome.prevent_default;
-    }
-
-    /// 取走错误列表；Delivery 批次把嵌套 Intent turn 的 typed 错误转换成
-    /// 批次通道的 [`MountError`]。
-    pub(crate) fn into_errors(self) -> Vec<TurnError> {
-        self.errors
-    }
-}
-
-impl FinishOutcome {
-    /// 把收尾错误并入报告，返回是否提交了新 revision。
-    pub(super) fn into_committed(self, report: &mut TurnReport) -> bool {
-        if let Some(error) = self.error {
-            report.push_error(turn_error_from_mount(error));
-        }
-        self.committed
-    }
-}
-
-impl RefreshReport {
-    /// 是否有任何有效呈现变化。
-    pub const fn changed(&self) -> bool {
-        self.changed
-    }
-
-    /// revision 推进的窗口键。
-    pub fn changed_windows(&self) -> &[&'static str] {
-        &self.changed_windows
-    }
-
-    /// 本次刷新遇到的 typed 读取失败，按值去重。
-    ///
-    /// 去重是 flush 级契约：`ReadFault` 不携带树身份，两个窗口读到相同
-    /// fault 时只报告一份。
-    pub fn faults(&self) -> &[ReadFault] {
-        &self.faults
-    }
-
-    /// 本次刷新失败的树，按树顺序；每一棵都在这里，不只第一棵。
-    ///
-    /// 失败树里被拒绝的拟议结构不发布、保持其已提交状态；同一棵树中先
-    /// 完成的结构提交与值绑定仍然有效，其它树照常刷新。绑定读取失败单独
-    /// 由 [`RefreshReport::faults`] 报告。
-    pub fn errors(&self) -> &[MountError] {
-        &self.errors
-    }
-
-    /// 本次刷新是否没有失败树。
-    pub fn is_ok(&self) -> bool {
-        self.errors.is_empty()
-    }
-
-    /// 自上次刷新报告或显式排空以来累积的开发诊断。
-    pub fn diagnostics(&self) -> &[RuntimeDiagnostic] {
-        &self.diagnostics
-    }
-}
 
 impl State {
     /// 取走 Delivery 批次收尾仍未消费的 flush 错误。
@@ -765,13 +480,16 @@ impl Runtime {
         // 通用 Store 的投影 `For` 没有 Todo filter 的 `Rows` 槽；按 StoreId
         // 保守标脏：任一提交都可能改变成员、顺序或行数据。
         for store in stores {
-            self.state
-                .borrow_mut()
-                .mark_consumers_dirty(DepKey::Projection(store));
+            let mut state = self.state.borrow_mut();
+            if let Some(proj_id) = state.reactive.projections.lookup(store) {
+                state.bump_compact(crate::reactive::compact_dep::CompactDep::projection(
+                    proj_id,
+                ));
+            }
         }
-        // 通用行字段：精确字段变化按 (RowId, FieldId) 失效；删除行保守失效
-        // 该 Store 的全部已注册字段。Todo Store 的提交在 finish_transaction
-        // 里同步应用，这里跳过以免重复。
+        // 通用行字段：精确字段变化按已观察 `(RowId, FieldId)` 惰性失效；删除行精准失效
+        // 该行在 `FieldDepTable` 中已驻留的全部观察字段。Todo Store 的提交在
+        // `finish_transaction` 里同步应用，这里跳过以免重复。
         let state_rc = self.state.clone();
         let todo_store = state_rc.borrow().todo_store.id();
         let pending = Rc::clone(&state_rc.borrow().pending);
@@ -781,11 +499,6 @@ impl Runtime {
             let mut state = state_rc.borrow_mut();
             let runtime = state.id;
             for (store, changes, updated, entry_turn, in_flush) in pending.entries_mut() {
-                // 提交日志在本帧值阶段完成后丢弃；结构错误的重试仍要
-                // 隔离这些删除行与成员迁移 Store，否则 memo 会在卸载前重算。
-                // Todo 提交也走这里：它的删除/成员迁移在 finish_transaction
-                // 里同步标脏，但隔离集合必须与其它 Store 一样在丢弃日志前
-                // 留下，失败重试才不会再求值已删除行的 memo。
                 if !changes.removed.is_empty() {
                     state
                         .pending_quarantine_rows
@@ -795,45 +508,44 @@ impl Runtime {
                     state.pending_quarantine_stores.insert(store);
                 }
                 if store == todo_store {
-                    // Todo 的别名尝试在 finish_transaction 中同步记录；
-                    // 这里仍消费掉更新的行，失败重试才不会再应用一次。
                     updated.clear();
                     continue;
                 }
-                // 等值尝试只在“本 turn、非 flush 产生的处理器写入”语义下
-                // 推进；真实值变化不受这条限制。
                 let handler_attempts = entry_turn == current_turn && !in_flush;
                 for (row, field) in &changes.fields {
                     let key = crate::node::FieldKey::new(runtime, store, Some(*row), *field, None);
-                    state.bump(DepKey::Field(key));
+                    state.bump_field_if_observed(key);
                     if !handler_attempts {
-                        // 真实值变化必须送达编辑器：过期提交或 flush 内提交
-                        // 若只推进失效代数，编辑器不会重新观察，会保留过期
-                        // 本地文本并在下一次编辑时覆盖已提交的真实写入。
-                        // 字段级尝试只结算真正变了的字段。
                         state.note_field_write_attempt(key);
                     }
                 }
-                if let Some(fields) = state.store_field_ids(store) {
-                    // 更新尝试覆盖相等写入：字段值没变时净变化为空，但
-                    // 挂载的文本输入仍要把本地编辑结算到已提交值。等值尝试
-                    // 只在记录它的 turn、且不在 flush 内产生时推进。
-                    if handler_attempts {
-                        state.note_row_write_attempts(store, updated);
-                    }
-                    // 删除先把失效代数推到已挂载绑定：文本输入与普通绑定
-                    // 本帧都要读到 `FieldMissing`；历史在值阶段之后丢弃。
-                    for row in &changes.removed {
-                        for field in fields.iter() {
-                            let key = crate::node::FieldKey::new(
-                                runtime,
-                                store,
-                                Some(*row),
-                                *field,
-                                None,
+                if handler_attempts {
+                    state.note_row_write_attempts(store, updated);
+                }
+                let store_idx = store.index();
+                for row in &changes.removed {
+                    let observed: Vec<u32> =
+                        state.reactive.fields.observed_ids_for_row(*row).to_vec();
+                    for fid in observed {
+                        let matches_store = state
+                            .reactive
+                            .fields
+                            .get(fid)
+                            .is_some_and(|e| e.key.store == store_idx);
+                        if !matches_store {
+                            continue;
+                        }
+                        state.bump_compact(crate::reactive::compact_dep::CompactDep::field(fid));
+                        if state
+                            .reactive
+                            .fields
+                            .get(fid)
+                            .is_some_and(|e| e.has_editor_consumer())
+                        {
+                            state.reactive.fields.bump_write_attempt_by_id(fid);
+                            state.mark_editor_consumers_dirty_compact(
+                                crate::reactive::compact_dep::CompactDep::field(fid),
                             );
-                            state.bump(DepKey::Field(key));
-                            state.note_field_key_write(key);
                         }
                     }
                 }
@@ -844,17 +556,16 @@ impl Runtime {
         consumed
     }
 
-    /// 执行一轮已由 [`Self::prepare_pending_commits`] 准备就绪的 memo 结算、结构/值刷新、
-    /// 提交排空与幸存隔离行选择器补结算；`refresh_internal_once` 与 `settle_focus` 共享此协议。
+    /// 执行一轮已由 [`Self::prepare_pending_commits`] 准备就绪的 Root-Driven memo/选择器结算、
+    /// 结构/值刷新与提交排空；`refresh_internal_once` 与 `settle_focus` 共享此协议。
     pub(super) fn flush_prepared_round(
         &mut self,
         consumed: usize,
         saved_creation: &mut Option<CreationError>,
     ) -> Result<(), MountError> {
-        // 初始挂载或元素绑定变化可能已经把受观察的 `ElementRef` 槽位排入队列；
-        // 在本轮 memo 结算前先派发失效，确保 `<Show when={true}>` 子树在首次挂载即可收敛。
         self.state.borrow_mut().flush_subtree_structure_changes();
-        let had_quarantine = self.settle_quarantined_memos();
+        let pre_ctx = QuarantineCtx::pre_structure(&self.state.borrow());
+        self.settle_dirty_roots(&pre_ctx, true);
         if let Err(error) = self.take_flush_faults() {
             if let Some(first) = saved_creation.take() {
                 self.defer_flush_errors([MountError::Creation(first)]);
@@ -864,10 +575,6 @@ impl Runtime {
         }
         self.state.borrow_mut().value_stage_incomplete = false;
         let refresh = self.refresh_all_once();
-        // 删除清理与已消费提交的丢弃在值阶段完成后立即结算，而不是等整次
-        // 刷新成功：结构错误之后值阶段仍然完整执行，保留日志只会让下一次
-        // 重试按 removed × fields 重放失效与尝试。值阶段中途失败时后面的
-        // 绑定还没读到删除帧，必须保留待清理行与日志。
         if !self.state.borrow().value_stage_incomplete {
             self.state.borrow_mut().purge_queued_rows();
             self.state
@@ -891,11 +598,6 @@ impl Runtime {
         }
         // 结构已结算：隔离集合只服务未完成的结构重试，成功一帧即可释放。
         self.state.borrow_mut().clear_quarantine();
-        // 若本轮曾因 quarantine 跳过幸存 `<For>` 行内的选择器或其上游 memo，
-        // 在结构提交销毁已移除行后补结算一次选择器扇出并刷新其下游绑定。
-        if had_quarantine {
-            self.settle_post_quarantine_selectors(saved_creation)?;
-        }
         Ok(())
     }
 
@@ -920,49 +622,213 @@ impl Runtime {
         }
     }
 
-    /// flush step 0 + 1：按累计提交计算 quarantine，再结算可达的脏 memo；
-    /// 返回本轮是否跳过了至少一行被隔离的 `<For>` 行。
-    pub(super) fn settle_quarantined_memos(&mut self) -> bool {
-        let quarantined = self.state.borrow().quarantined_rows();
-        self.settle_memos(&quarantined);
-        !quarantined.is_empty()
-    }
-
-    /// 结构结算并释放已移除行后，补结算幸存 `<For>` 行内曾被 quarantine 延后的选择器与其上游 memo。
-    pub(super) fn settle_post_quarantine_selectors(
-        &mut self,
-        saved_creation: &mut Option<CreationError>,
-    ) -> Result<(), MountError> {
-        let needs_settle = {
+    /// 全局 $O(\text{dirty-roots})$ Root-Driven 结算引擎：
+    /// 仅从非隔离 `dirty_selectors` 与非隔离脏结构根（及按需含脏值根）按需拉取
+    /// `ensure_memo_clean`，彻底消除全局 `dirty_memos` 队列与全树扫描。
+    pub(super) fn settle_dirty_roots(&mut self, ctx: &QuarantineCtx, include_value_roots: bool) {
+        let has_candidates = {
             let state = self.state.borrow();
-            state.live_selector_count() > 0
-                && (!state.dirty_memos.is_empty() || state.has_pending_selectors())
+            !state.dirty_selectors.is_empty()
+                || !state.dirty_structure_nodes.is_empty()
+                || (include_value_roots && !state.dirty_value_nodes.is_empty())
         };
-        if !needs_settle {
-            return Ok(());
+        if !has_candidates {
+            return;
         }
-        self.settle_memos(&BTreeSet::new());
-        if let Err(error) = self.take_flush_faults() {
-            if let Some(first) = saved_creation.take() {
-                self.defer_flush_errors([MountError::Creation(first)]);
+        let state_rc = self.state.clone();
+        context::install(&state_rc, || {
+            let mut selector_waves = 0usize;
+            struct RootScratchGuard {
+                memo_roots: Vec<(u32, u32)>,
+                flips: Vec<(u32, u32, bool)>,
             }
-            self.clear_invalid_focus();
-            return Err(error);
-        }
-        if let Err(error) = self.refresh_all_once() {
-            if let Some(first) = saved_creation.take() {
-                self.defer_flush_errors([MountError::Creation(first)]);
+            impl Drop for RootScratchGuard {
+                fn drop(&mut self) {
+                    self.memo_roots.clear();
+                    self.flips.clear();
+                    let memo_roots = std::mem::take(&mut self.memo_roots);
+                    let flips = std::mem::take(&mut self.flips);
+                    with_state(|state| {
+                        if memo_roots.capacity() > state.memo_roots_scratch.capacity() {
+                            state.memo_roots_scratch = memo_roots;
+                        }
+                        if flips.capacity() > state.selector_flips_scratch.capacity() {
+                            state.selector_flips_scratch = flips;
+                        }
+                    });
+                }
             }
-            self.clear_invalid_focus();
-            return Err(error);
-        }
-        let round_creation = self.state.borrow_mut().creation_error.take();
-        if saved_creation.is_none() {
-            *saved_creation = round_creation;
-        } else if let Some(extra) = round_creation {
-            self.defer_flush_errors([MountError::Creation(extra)]);
-        }
-        Ok(())
+            let mut scratch = with_state(|state| RootScratchGuard {
+                memo_roots: std::mem::take(&mut state.memo_roots_scratch),
+                flips: std::mem::take(&mut state.selector_flips_scratch),
+            });
+            loop {
+                let runnable_selectors: Vec<(u32, u32, u32, u32)> = with_state(|state| {
+                    if state.dirty_selectors.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut runnable = Vec::new();
+                    let mut write = 0usize;
+                    let len = state.dirty_selectors.len();
+                    for read in 0..len {
+                        let (slot, sel_gen) = state.dirty_selectors[read];
+                        let Some(sel) = state.selectors.get(slot as usize) else {
+                            continue;
+                        };
+                        if sel.disposed || sel.generation != sel_gen {
+                            continue;
+                        }
+                        if ctx.is_owner_quarantined(state, sel.owner) {
+                            state.dirty_selectors[write] = (slot, sel_gen);
+                            write += 1;
+                            continue;
+                        }
+                        let src_memo = sel.source_memo;
+                        let src_gen = sel.source_generation;
+                        if src_memo != crate::signal::REJECTED_SOURCE {
+                            // 保持 `in_dirty_queue = true` 跨过 `ensure_memo_clean`，防止源 memo
+                            // 结算时的自推失效把同一选择器重复压回队列引发多余波次。
+                            runnable.push((slot, sel_gen, src_memo, src_gen));
+                        } else {
+                            state.selectors[slot as usize].in_dirty_queue = false;
+                        }
+                    }
+                    state.dirty_selectors.truncate(write);
+                    runnable
+                });
+
+                for &(_, _, src_memo, src_gen) in &runnable_selectors {
+                    crate::reactive::engine::ensure_memo_clean(&state_rc, src_memo, src_gen);
+                }
+
+                struct PendingReconcile {
+                    slot: u32,
+                    generation: u32,
+                    prev_rev: Option<u64>,
+                    value: Rc<dyn Any>,
+                    reconcile: crate::selector::SelectorReconcile,
+                }
+                let pending_reconciles: Vec<PendingReconcile> = with_state(|state| {
+                    let mut out = Vec::new();
+                    for &(slot, sel_gen, src_memo, src_gen) in &runnable_selectors {
+                        let Some(sel) = state.selectors.get_mut(slot as usize) else {
+                            continue;
+                        };
+                        if sel.disposed || sel.generation != sel_gen {
+                            continue;
+                        }
+                        sel.in_dirty_queue = false;
+                        let Some(&hot) = state.reactive.memos_hot.get(src_memo as usize) else {
+                            continue;
+                        };
+                        if hot.disposed()
+                            || hot.generation != src_gen
+                            || hot.state() != crate::reactive::graph::MemoState::Clean
+                            || hot.outcome() != crate::reactive::graph::MemoOutcome::Value
+                        {
+                            continue;
+                        }
+                        let value_rev = state.reactive.memos_value[src_memo as usize].value_rev;
+                        if sel.last_synced_value_rev == Some(value_rev) {
+                            continue;
+                        }
+                        let Some(value) = state.reactive.memos_value[src_memo as usize]
+                            .last_good
+                            .to_rc_any()
+                        else {
+                            continue;
+                        };
+                        let Some(reconcile) = sel.reconcile.clone() else {
+                            continue;
+                        };
+                        let prev_rev = sel.last_synced_value_rev;
+                        sel.last_synced_value_rev = Some(value_rev);
+                        out.push(PendingReconcile {
+                            slot,
+                            generation: sel_gen,
+                            prev_rev,
+                            value,
+                            reconcile,
+                        });
+                    }
+                    out
+                });
+
+                if !pending_reconciles.is_empty() {
+                    scratch.flips.clear();
+                    for item in pending_reconciles {
+                        let mark = scratch.flips.len();
+                        if let Err(_panic) =
+                            catch_panic(|| (item.reconcile)(&*item.value, &mut scratch.flips))
+                        {
+                            scratch.flips.truncate(mark);
+                            with_state(|state| {
+                                if let Some(sel) = state.selectors.get_mut(item.slot as usize)
+                                    && !sel.disposed
+                                    && sel.generation == item.generation
+                                {
+                                    // `reconcile` 中途 panic 时回退游标，避免同值恢复后永久失步。
+                                    sel.last_synced_value_rev = item.prev_rev;
+                                }
+                                state.record_read_fault(ReadFault::ComputedPanicked);
+                            });
+                        }
+                    }
+                    let any_flipped =
+                        with_state(|state| state.apply_selector_flips(&scratch.flips));
+                    if any_flipped {
+                        selector_waves += 1;
+                        let max_waves =
+                            with_state(|state| state.live_selector_count()).saturating_add(1);
+                        if selector_waves > max_waves {
+                            with_state(|state| state.record_read_fault(ReadFault::GraphCycle));
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                scratch.memo_roots.clear();
+                with_state(|state| {
+                    for &(tree, node) in &state.dirty_structure_nodes {
+                        if !ctx.is_node_quarantined(state, node) {
+                            state.collect_single_node_memo_roots(
+                                tree,
+                                node,
+                                &mut scratch.memo_roots,
+                            );
+                        }
+                    }
+                    if include_value_roots {
+                        for &(tree, node) in &state.dirty_value_nodes {
+                            if !ctx.is_node_quarantined(state, node) {
+                                state.collect_single_node_memo_roots(
+                                    tree,
+                                    node,
+                                    &mut scratch.memo_roots,
+                                );
+                            }
+                        }
+                    }
+                });
+                for &(memo_id, memo_gen) in &scratch.memo_roots {
+                    crate::reactive::engine::ensure_memo_clean(&state_rc, memo_id, memo_gen);
+                }
+
+                let has_more_selectors = with_state(|state| {
+                    state.dirty_selectors.iter().any(|&(slot, sel_gen)| {
+                        state.selectors.get(slot as usize).is_some_and(|sel| {
+                            !sel.disposed
+                                && sel.generation == sel_gen
+                                && !ctx.is_owner_quarantined(state, sel.owner)
+                        })
+                    })
+                });
+                if !has_more_selectors {
+                    break;
+                }
+            }
+        });
     }
 
     /// settle 在 Phase::Memo 中运行；非法写入要像刷新期写入一样冒泡为
@@ -1080,85 +946,6 @@ impl Runtime {
         self.state.borrow().trees.keys().copied().collect()
     }
 
-    /// flush step 1：只结算仍被已挂载消费者可达的脏 memo。
-    ///
-    /// 一个 memo 重算相等时不会传播，因此下游不会被拉进 worklist；只被事件
-    /// 处理器读取的 memo 保持惰性，也不会有挂载期副作用。`quarantined` 行上的
-    /// 绑定不作为 liveness 种子：只服务这些行的 memo 本轮跳过，边保留到结构
-    /// 提交确认卸载。
-    pub(super) fn settle_memos(&mut self, quarantined: &BTreeSet<RowId>) {
-        let should_run = {
-            let state = self.state.borrow();
-            !state.dirty_memos.is_empty() || state.has_pending_selectors()
-        };
-        if !should_run {
-            return;
-        }
-        let state = self.state.clone();
-        context::install(&state, || {
-            let _wave = State::enter_memo_wave(&state);
-            let mut selector_waves = 0usize;
-            let mut live_quarantined: Option<BTreeSet<u32>> = None;
-            let quarantined_owners = with_state(|state| state.quarantined_for_owners(quarantined));
-            let mut flips = Vec::new();
-            loop {
-                let next_id = if quarantined.is_empty() {
-                    with_state(State::next_dirty_live_memo_fast)
-                } else {
-                    let live = live_quarantined.get_or_insert_with(|| {
-                        with_state(|state| state.live_memo_set(quarantined))
-                    });
-                    with_state(|state| state.next_dirty_live_memo(live))
-                };
-                if let Some(id) = next_id {
-                    // 无环图里每个 memo 在同一选择器波次内最多结算一次；若存在捕获环，仅允许
-                    // 非环路下游在环路稳定后有限次重算，同环节点或超限重入均判为 GraphCycle。
-                    if !with_state(|state| state.enter_wave_memo(id)) {
-                        with_state(|state| state.record_read_fault(ReadFault::GraphCycle));
-                        break;
-                    }
-                    let (compute, previous) = with_state(|state| state.begin_memo(id));
-                    match catch_panic(|| compute.call()) {
-                        Ok(value) => {
-                            with_state(|state| state.finish_memo(id, value, previous, compute));
-                        }
-                        Err(panic) => {
-                            with_state(|state| state.abort_memo(id, panic, previous));
-                        }
-                    }
-                    continue;
-                }
-                let pending = with_state(|state| state.take_pending_selectors(&quarantined_owners));
-                if pending.is_empty() {
-                    break;
-                }
-                flips.clear();
-                for (value, reconcile) in pending {
-                    let mark = flips.len();
-                    if let Err(_panic) = catch_panic(|| reconcile(&*value, &mut flips)) {
-                        flips.truncate(mark);
-                        with_state(|state| state.record_read_fault(ReadFault::ComputedPanicked));
-                    }
-                }
-                let any_flipped = with_state(|state| state.apply_selector_flips(&flips));
-                if any_flipped {
-                    selector_waves += 1;
-                    let max_waves =
-                        with_state(|state| state.live_selector_count()).saturating_add(1);
-                    if selector_waves > max_waves {
-                        with_state(|state| state.record_read_fault(ReadFault::GraphCycle));
-                        break;
-                    }
-                    // 选择器翻转目标键信号开启新一轮无环下游波次：清空本波次已结算集，
-                    // 允许合法菱形依赖（同时依赖源信号与选择器信号的下游 memo）二次收敛。
-                    with_state(State::reset_memo_wave);
-                    continue;
-                }
-                break;
-            }
-        });
-    }
-
     pub(super) fn refresh_all_once(&mut self) -> Result<(), MountError> {
         // 每轮开始新的求值轮次；同一 binding 每轮最多求值一次。
         // 这里不在已安装的上下文里，直接借 state。
@@ -1223,31 +1010,24 @@ impl Runtime {
         }
         let state = self.state.clone();
         context::install(&state, || {
-            let (previous_phase, previous_tree, had_quarantine, initial_structure_work) =
-                with_state(|state| {
-                    let any_dirty = !state.dirty_structure_nodes.is_empty()
-                        && keys.iter().any(|&key| {
-                            state.tree(key).is_some_and(|tree| {
-                                state.any_node_dirty(
-                                    &tree.nodes,
-                                    crate::node::DirtyFlags::SUBTREE_STRUCTURE,
-                                )
-                            })
-                        });
-                    let had_quarantine = state.has_pending_quarantine();
-                    (
-                        state.phase,
-                        state.building_tree,
-                        had_quarantine,
-                        any_dirty
-                            || state.subtree_structure.has_pending()
-                            || (had_quarantine
-                                && ((state.has_live_element_refs()
-                                    || state.live_selector_count() > 0)
-                                    && !state.dirty_memos.is_empty()
-                                    || state.has_pending_selectors())),
-                    )
-                });
+            let (previous_phase, previous_tree, initial_structure_work) = with_state(|state| {
+                let any_dirty = !state.dirty_structure_nodes.is_empty()
+                    && keys.iter().any(|&key| {
+                        state.tree(key).is_some_and(|tree| {
+                            state.any_node_dirty(
+                                &tree.nodes,
+                                crate::node::DirtyFlags::SUBTREE_STRUCTURE,
+                            )
+                        })
+                    });
+                (
+                    state.phase,
+                    state.building_tree,
+                    any_dirty
+                        || state.subtree_structure.has_pending()
+                        || !state.dirty_selectors.is_empty(),
+                )
+            });
 
             let mut slots: Vec<(TreeSlot, TreePass)> = keys
                 .iter()
@@ -1259,14 +1039,8 @@ impl Runtime {
             // Phase 1：全树有界结构收敛。
             if initial_structure_work {
                 loop {
-                    let (before_struct_epoch, before_memo_epoch, before_created_epoch) =
-                        with_state(|state| {
-                            (
-                                state.subtree_structure.structure_invalidation_epoch,
-                                state.subtree_structure.dirty_memo_epoch,
-                                state.subtree_structure.created_memo_epoch,
-                            )
-                        });
+                    let before_struct_epoch =
+                        with_state(|state| state.subtree_structure.structure_invalidation_epoch);
                     for (key, slot) in &mut slots {
                         if slot.panicked.is_some() {
                             continue;
@@ -1347,9 +1121,8 @@ impl Runtime {
                         }
                     }
 
-                    // 守卫全部归还后派发子树结构失效并在值阶段前结算新标脏 memo；
-                    // 已完成结构刷新的 `<For>` 行立即解除 quarantine，使行内
-                    // `SubtreeStructure` 观察者与 memo 基于已提交树完成结算。
+                    // 守卫全部归还后派发子树结构失效并在值阶段前结算非隔离选择器与结构根；
+                    // 已完成结构刷新的 `<For>` 幸存行立刻解除 quarantine。
                     let woke = with_state(|state| state.flush_subtree_structure_changes());
                     let reconciled: Vec<TreeSlot> = slots
                         .iter()
@@ -1358,20 +1131,15 @@ impl Runtime {
                     if reconciled.is_empty() {
                         break;
                     }
-                    let memos_dirtied = with_state(|state| {
-                        let needs_new_or_quarantined =
-                            state.has_live_element_refs() || state.live_selector_count() > 0;
-                        state.subtree_structure.dirty_memo_epoch != before_memo_epoch
-                            || state.has_pending_selectors()
-                            || (needs_new_or_quarantined
-                                && (state.subtree_structure.created_memo_epoch
-                                    != before_created_epoch
-                                    || (had_quarantine && !state.dirty_memos.is_empty())))
-                    });
-                    if woke || memos_dirtied {
-                        let quarantined =
-                            with_state(|state| state.post_structure_quarantined_rows(&reconciled));
-                        self.settle_memos(&quarantined);
+                    let has_post_work = woke
+                        || with_state(|state| {
+                            !state.dirty_selectors.is_empty()
+                                || !state.dirty_structure_nodes.is_empty()
+                        });
+                    if has_post_work {
+                        let post_ctx =
+                            with_state(|state| QuarantineCtx::post_structure(state, &reconciled));
+                        self.settle_dirty_roots(&post_ctx, false);
                         let (sw, f, w, c) = with_state(|state| {
                             (
                                 state.take_structure_write(),
@@ -1410,7 +1178,8 @@ impl Runtime {
                 }
             }
 
-            // Phase 2：全树结构稳定后顺序刷新各树值绑定并提交 revision。
+            // Phase 2（Zero-Take）：不从 `State::trees` 借出任何树或节点载荷，
+            // 直接按 `MountedNode: Copy` 句柄刷新脏值绑定，保持已提交树全程完整可读。
             let _val_guard = element_ref::ValueRefreshGuard::enter(&state);
             let mut errors: Vec<MountError> = Vec::new();
             let mut any_changed = false;
@@ -1425,31 +1194,64 @@ impl Runtime {
                 let result: Result<(), MountError> = if let Some(panic) = slot.panicked.take() {
                     Err(MountError::Panic(panic))
                 } else {
-                    let taken = with_state(|state| {
-                        let has_dirty_value = !state.dirty_value_nodes.is_empty()
-                            && state.tree(key).is_some_and(|tree| {
-                                state.any_node_dirty(
-                                    &tree.nodes,
-                                    crate::node::DirtyFlags::SUBTREE_VALUE,
-                                )
-                            });
-                        if !has_dirty_value {
-                            return None;
+                    let mut walk = super::mount::ValueWalkBuf::take();
+                    let has_dirty_roots = with_state(|state| {
+                        if state.dirty_value_nodes.is_empty() {
+                            return false;
+                        }
+                        let Some(tree) = state.tree(key) else {
+                            return false;
+                        };
+                        for &node in &tree.nodes {
+                            if let Some(node_ref) = state.mounted_node_ref(&node)
+                                && state
+                                    .nodes
+                                    .has_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE)
+                            {
+                                walk.buf.push(node);
+                            }
+                        }
+                        if walk.buf.is_empty() {
+                            return false;
+                        }
+                        for &node in &walk.buf {
+                            if !matches!(node, MountedNode::Show(_))
+                                && let Some(node_ref) = state.mounted_node_ref(&node)
+                            {
+                                state
+                                    .nodes
+                                    .clear_dirty(node_ref, crate::node::DirtyFlags::SUBTREE_VALUE);
+                            }
                         }
                         state.fault = None;
                         state.write_error = None;
                         state.creation_error = None;
                         state.phase = Phase::Binding;
                         state.building_tree = Some(key);
-                        state.take_tree(key)
+                        true
                     });
-                    let values_result = if let Some(tree) = taken {
-                        let mut guard =
-                            TreeRefreshGuard::new(key, tree, previous_phase, previous_tree);
+                    let values_result = if has_dirty_roots {
+                        struct PhaseRestoreGuard {
+                            phase: Phase,
+                            tree: Option<TreeSlot>,
+                        }
+                        impl Drop for PhaseRestoreGuard {
+                            fn drop(&mut self) {
+                                with_state(|state| {
+                                    state.phase = self.phase;
+                                    state.building_tree = self.tree;
+                                });
+                            }
+                        }
+                        let _restore = PhaseRestoreGuard {
+                            phase: previous_phase,
+                            tree: previous_tree,
+                        };
                         let step3 = catch_panic(std::panic::AssertUnwindSafe(|| {
-                            self.refresh_value_nodes(guard.nodes())
+                            self.refresh_value_range(&mut walk.buf, 0)
                         }));
-                        guard.restore();
+                        drop(_restore);
+                        drop(walk);
                         let (f, w, c) = with_state(|state| {
                             if !state.dirty_structure_nodes.is_empty()
                                 || !state.dirty_value_nodes.is_empty()
@@ -1549,27 +1351,42 @@ impl Runtime {
         let state = self.state.clone();
         context::install(&state, || {
             let _val_guard = element_ref::ValueRefreshGuard::enter(&state);
-            let (taken, previous_phase, previous_tree) = with_state(|state| {
+            let (roots, previous_phase, previous_tree) = with_state(|state| {
                 let previous_phase = state.phase;
                 let previous_tree = state.building_tree;
+                let Some(tree) = state.tree(key) else {
+                    return (None, previous_phase, previous_tree);
+                };
+                let roots = tree.nodes.clone();
                 state.phase = Phase::Binding;
                 state.building_tree = Some(key);
                 state.refresh_focus = None;
                 state.refresh_focus_id = None;
-                (state.take_tree(key), previous_phase, previous_tree)
+                (Some(roots), previous_phase, previous_tree)
             });
-            let Some(tree) = taken else {
-                with_state(|state| {
-                    state.phase = previous_phase;
-                    state.building_tree = previous_tree;
-                });
+            let Some(roots) = roots else {
                 return Ok(());
             };
-            let mut guard = TreeRefreshGuard::new(key, tree, previous_phase, previous_tree);
+            struct PhaseRestoreGuard {
+                phase: Phase,
+                tree: Option<TreeSlot>,
+            }
+            impl Drop for PhaseRestoreGuard {
+                fn drop(&mut self) {
+                    with_state(|state| {
+                        state.phase = self.phase;
+                        state.building_tree = self.tree;
+                    });
+                }
+            }
+            let _restore = PhaseRestoreGuard {
+                phase: previous_phase,
+                tree: previous_tree,
+            };
             let result = catch_panic(std::panic::AssertUnwindSafe(|| {
-                self.refresh_value_nodes(guard.nodes())
+                self.refresh_value_nodes(&roots)
             }));
-            guard.restore();
+            drop(_restore);
             with_state(|state| {
                 if !state.dirty_structure_nodes.is_empty() || !state.dirty_value_nodes.is_empty() {
                     state.repropagate_dirty_flags();

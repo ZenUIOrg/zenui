@@ -1490,7 +1490,7 @@ impl ComboboxInner {
             return;
         }
         let visible_changed = self.sync_visible();
-        if !self.visible.get().options.contains(&index) {
+        if !self.visible.with(|v| v.options.contains(&index)) {
             if visible_changed {
                 self.reveal_active();
             }
@@ -1508,7 +1508,7 @@ impl ComboboxInner {
         let source = Some(ChangeSource::of_input(event.source(), None));
         if event.proposed() {
             let visible_changed = self.sync_visible();
-            if self.visible.get().options.contains(&index) {
+            if self.visible.with(|v| v.options.contains(&index)) {
                 self.commit_index(index, source);
             } else if visible_changed {
                 self.reveal_active();
@@ -1719,13 +1719,14 @@ impl ComboboxInner {
         self.clearable
             && !self.is_disabled()
             && !self.is_read_only()
-            && (!self.text.get().is_empty() || self.view.get().selected.iter().any(|flag| *flag))
+            && (!self.text.with(String::is_empty)
+                || self.view.with(|v| v.selected.iter().any(|flag| *flag)))
     }
 
     pub(crate) fn row_visibility(&self, entry: usize) -> Read<bool> {
         let visible = self.visible;
         Read::from(memo(move || {
-            visible.get().entries.get(entry).copied().unwrap_or(false)
+            visible.with(|v| v.entries.get(entry).copied().unwrap_or(false))
         }))
     }
 }
