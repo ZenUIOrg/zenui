@@ -726,7 +726,19 @@ impl Host {
             return Ok(());
         }
 
-        self.queue.submit([encoder.finish()]);
+        if let Err(error) = self
+            .renderer
+            .backend_device()
+            .finish_and_submit_encoder(encoder)
+        {
+            if reconfigured {
+                return Err(HostError::Render(zenui_render::RenderError::Render {
+                    message: error.to_string(),
+                }));
+            }
+            self.surface_lost()?;
+            return Ok(());
+        }
         if let Some(fence) = self.resize_fence.as_mut() {
             fence.signal_and_wait(&self.queue, RESIZE_FENCE_TIMEOUT_MS);
         }

@@ -1,8 +1,8 @@
 //! 混合模式映射、滤镜槽位/模糊预算与背景盒几何辅助（供 `paint`、`gradient`、`gpu` 共享）。
 
-use vello_gpu::kurbo::{Affine, Rect as KurboRect};
-use vello_gpu::peniko::{BlendMode, Compose, ImageQuality, Mix};
-use vello_gpu::{RectU16, TextureId};
+use vello_common::geometry::RectU16;
+use vello_common::kurbo::{Affine, Rect as KurboRect};
+use vello_common::peniko::{BlendMode, Compose, ImageQuality, Mix};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundSizeLayer, BlendModeVal, LengthPercentageOrAuto,
 };
@@ -59,7 +59,7 @@ pub(super) struct FilterBlurCtx {
 
 /// 已由 WGSL Render-Graph 完成离屏滤波的 `EffectSpan` 产物槽位，供父场景直接贴回。
 pub(crate) struct ResolvedFilterSlot {
-    pub(crate) texture_id: TextureId,
+    pub(crate) texture_id: u64,
     pub(crate) region: RectU16,
     pub(crate) composite_transform: Affine,
     pub(crate) width: u32,

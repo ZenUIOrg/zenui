@@ -247,7 +247,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
     let mut hot_atlas = SdfMaskAtlas::new();
     let mut hot_opacity = SdfOpacityScratch::new();
     let empty_filters = HashMap::new();
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = zenui_gpu::TextureFormat::Bgra8Unorm;
 
     let sc0 = Scene::build_cached(&snap, viewport, &env, &paths, &mut cache).expect("sc0");
     let _ = paint.prepare(&sc0);
@@ -461,7 +461,7 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
     let mut hot_atlas = SdfMaskAtlas::new();
     let mut hot_opacity = SdfOpacityScratch::new();
     let empty_filters = HashMap::new();
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = zenui_gpu::TextureFormat::Bgra8Unorm;
 
     let sc0 = Scene::build_cached(&snap, viewport, &env, &paths, &mut cache).expect("sc0");
     let _ = paint.prepare(&sc0);

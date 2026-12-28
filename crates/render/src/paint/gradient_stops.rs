@@ -10,9 +10,9 @@
 //!   几何感知均色积分统一位于 [`super::gradient_avg`]。
 
 #[cfg(test)]
-use vello_gpu::color::{AlphaColor, Srgb};
-use vello_gpu::color::{ColorSpaceTag, DynamicColor, Flags, HueDirection, Missing};
-use vello_gpu::peniko::{ColorStop, ColorStops};
+use vello_common::color::{AlphaColor, Srgb};
+use vello_common::color::{ColorSpaceTag, DynamicColor, Flags, HueDirection, Missing};
+use vello_common::peniko::{ColorStop, ColorStops};
 use zenui_style::cascade::{
     GradientColorSpace, GradientHueDirection, GradientStopColor, GradientStopItem, GradientStopPos,
 };

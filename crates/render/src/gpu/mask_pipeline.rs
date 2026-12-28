@@ -1,22 +1,26 @@
 //! S09 统一 WGSL 蒙版合成、蒙版应用与仿射采样/全屏拷屏管线及离屏池（`#![forbid(unsafe_code)]`）。
 //!
-//! 复用 `filter.wgsl` 的 `SlotHeader` / `load_texel` / `sample_bilinear` 以及 `FilterPipelines` 的
-//! 动态 Uniform 缓冲与纹理绑定组布局，无额外第三方依赖，无任何 `unsafe` 代码。
+//! 经 [`zenui_gpu::RenderDevice`] 与 [`zenui_gpu::CommandRecorder`] 运行：
+//! - `mask_accum_a/b` 使用单通道 `TextureFormat::R8Unorm`（`ColorWrites::RED`），着色器统一读取 `.r`
+//!   通道（`R8Unorm` 采样 `.a` 恒返 `1.0`），节省 75% 蒙版累积显存；
+//! - `mask_layer_tex` 保持目标 RGBA 格式以完整支撑 `mask-mode: luminance`；
+//! - `affine_sample` 复用 `filter.wgsl` 槽位安全硬件双线性采样。
 
-use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBinding, BufferBindingType,
-    BufferDescriptor, BufferUsages, Color, ColorTargetState, ColorWrites, CommandEncoder, Device,
-    FragmentState, LoadOp, Operations, PipelineCompilationOptions, PipelineLayoutDescriptor,
-    PrimitiveState, PrimitiveTopology, Queue, RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages,
-    StoreOp, TextureFormat, TextureView, VertexState,
+use zenui_gpu::{
+    BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource,
+    BindingSlotKind, BlendMode, BufferDescriptor, BufferId, BufferUsages, ClearColor,
+    ColorAttachment, ColorTargetState, ColorWrites, CommandRecorder, LoadOp, PrimitiveTopology,
+    RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineId, SamplerId,
+    ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor,
+    StaticBindSlotEntry, StoreOp, TargetOpacityClass, TextureFormat, TextureViewId,
+    TransientResourceRole,
 };
 use zenui_style::cascade::{MaskCompositeVal, MaskModeVal};
 
 use super::filter_pipeline::{
     AtlasSlot, BindGroupCache, EdgeMode, PooledTexture, UniformStaging, WGSL_COMMON,
 };
+use super::wgpu_backend::WgpuDevice;
 
 /// 连续闲置输出页修剪阈值（与 `filter_pipeline::IDLE_RECLAIM_FRAMES` 对齐）。
 const IDLE_TRIM_FRAMES: u32 = 60;
@@ -62,7 +66,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     if op == 0u {
         cov = s;
     } else {
-        let d = clamp(load_texel(accum_tex, dst_xy, u_mask.header.dst_rect, 0.0).a, 0.0, 1.0);
+        // `mask_accum_a/b` 为 `R8Unorm`，覆盖率存储在 `.r` 通道（采样 `.a` 恒返 1.0）。
+        let d = clamp(load_texel(accum_tex, dst_xy, u_mask.header.dst_rect, 0.0).r, 0.0, 1.0);
         if op == 1u {
             cov = s + d * (1.0 - s);
         } else if op == 2u {
@@ -74,7 +79,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
     cov = clamp(cov, 0.0, 1.0);
-    return vec4<f32>(cov, cov, cov, cov);
+    return vec4<f32>(cov, 0.0, 0.0, 1.0);
 }
 "#;
 
@@ -104,7 +109,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let c_off = vec2<i32>(round(u_apply.header.params.xy));
     let m_off = vec2<i32>(round(u_apply.header.params.zw));
     let c = load_texel(content_tex, dst_xy + c_off, u_apply.header.src_rect, 0.0);
-    let m = clamp(load_texel(mask_tex, dst_xy + m_off, u_apply.mask_rect, 0.0).a, 0.0, 1.0);
+    // `mask_tex` 为 `R8Unorm` 累积结果，单通道覆盖率存于 `.r`。
+    let m = clamp(load_texel(mask_tex, dst_xy + m_off, u_apply.mask_rect, 0.0).r, 0.0, 1.0);
     return c * m;
 }
 "#;
@@ -118,6 +124,9 @@ struct AffineSampleUniform {
 
 @group(0) @binding(0)
 var<uniform> u_aff: AffineSampleUniform;
+
+@group(0) @binding(1)
+var lin_sampler: sampler;
 
 @group(1) @binding(0)
 var src_tex: texture_2d<f32>;
@@ -134,7 +143,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         u_aff.mat_ab_cd.x * local_dst.x + u_aff.mat_ab_cd.z * local_dst.y + u_aff.trans_edge.x,
         u_aff.mat_ab_cd.y * local_dst.x + u_aff.mat_ab_cd.w * local_dst.y + u_aff.trans_edge.y,
     );
-    return sample_bilinear(src_tex, src_pos, u_aff.header.src_rect, u_aff.trans_edge.z);
+    return sample_bilinear(src_tex, lin_sampler, src_pos, u_aff.header.src_rect, u_aff.trans_edge.z);
 }
 "#;
 
@@ -226,7 +235,7 @@ impl UniformStaging {
         dst_slot: AtlasSlot,
         dst_tex_size: (u32, u32),
         src_rect: AtlasSlot,
-        local_to_src: vello_gpu::kurbo::Affine,
+        local_to_src: vello_common::kurbo::Affine,
         edge: EdgeMode,
     ) -> u32 {
         let off = self.align_offset();
@@ -248,22 +257,23 @@ pub(super) enum S09PassKind {
     AffineSampleSrcOver,
 }
 
-/// 挂在 [`super::filter_pipeline::FilterPipelines`] 内的 S09 蒙版与背景滤镜管线/纹理池。
+/// 挂在 [`super::filter_pipeline::FilterPipelines`] 内的 S09 蒙版与背景滤镜管线/瞬态纹理池。
 pub(super) struct S09Pipelines {
+    device: WgpuDevice,
     format: TextureFormat,
-    uniform_bgl_mask_comp: BindGroupLayout,
-    uniform_bgl_apply_mask: BindGroupLayout,
-    uniform_bgl_affine: BindGroupLayout,
-    mask_comp_pipeline: RenderPipeline,
-    apply_mask_pipeline: RenderPipeline,
-    affine_pipeline: RenderPipeline,
-    affine_src_over_pipeline: RenderPipeline,
-    uniform_bg_mask_comp: BindGroup,
-    uniform_bg_apply_mask: BindGroup,
-    uniform_bg_affine: BindGroup,
-    /// 供最终全屏拷屏（录制到调用方 `CommandEncoder`）独占的静态 96 B Uniform 缓冲，绝不与帧内动态暂存冲突。
-    blit_uniform_buffer: Buffer,
-    blit_uniform_bg: BindGroup,
+    uniform_bgl_mask_comp: BindSlotLayoutId,
+    uniform_bgl_apply_mask: BindSlotLayoutId,
+    uniform_bgl_affine: BindSlotLayoutId,
+    mask_comp_pipeline: RenderPipelineId,
+    apply_mask_pipeline: RenderPipelineId,
+    affine_pipeline: RenderPipelineId,
+    affine_src_over_pipeline: RenderPipelineId,
+    uniform_bg_mask_comp: BindGroupId,
+    uniform_bg_apply_mask: BindGroupId,
+    uniform_bg_affine: BindGroupId,
+    /// 供最终全屏拷屏（录制到调用方命令录制器）独占的静态 96 B Uniform 缓冲，绝不与帧内动态暂存冲突。
+    blit_uniform_buffer: BufferId,
+    blit_uniform_bg: BindGroupId,
     pub(super) mask_layer_tex: Option<PooledTexture>,
     pub(super) mask_accum_a: Option<PooledTexture>,
     pub(super) mask_accum_b: Option<PooledTexture>,
@@ -275,141 +285,206 @@ pub(super) struct S09Pipelines {
     bd_output_trim_frames: u32,
     recent_peak_bd_surfaces: usize,
     bd_surface_trim_frames: u32,
+    destroyed: bool,
+}
+
+impl Drop for S09Pipelines {
+    fn drop(&mut self) {
+        self.destroy_gpu_resources();
+    }
 }
 
 impl S09Pipelines {
+    /// 幂等地按子先父后顺序销毁 `S09Pipelines` 自有管线、绑定组、缓冲与布局（供 `FilterPipelines::drop` 在销毁共享资源前先行调用）。
+    pub(super) fn destroy_gpu_resources(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        self.release_textures();
+        for p in [
+            self.mask_comp_pipeline,
+            self.apply_mask_pipeline,
+            self.affine_pipeline,
+            self.affine_src_over_pipeline,
+        ] {
+            self.device.destroy_render_pipeline(p);
+        }
+        for bg in [
+            self.uniform_bg_mask_comp,
+            self.uniform_bg_apply_mask,
+            self.uniform_bg_affine,
+            self.blit_uniform_bg,
+        ] {
+            self.device.destroy_bind_group(bg);
+        }
+        self.device.destroy_buffer(self.blit_uniform_buffer);
+        for bgl in [
+            self.uniform_bgl_mask_comp,
+            self.uniform_bgl_apply_mask,
+            self.uniform_bgl_affine,
+        ] {
+            self.device.destroy_bind_slot_layout(bgl);
+        }
+    }
     pub(super) fn new(
-        device: &Device,
+        device: &WgpuDevice,
         format: TextureFormat,
-        shared_uniform_buffer: &Buffer,
-        tex1_bgl: &BindGroupLayout,
-        tex2_bgl: &BindGroupLayout,
+        shared_uniform_buffer: BufferId,
+        linear_sampler: SamplerId,
+        tex1_bgl: BindSlotLayoutId,
+        tex2_bgl: BindSlotLayoutId,
     ) -> Self {
-        let make_uniform_bgl = |label: &str, min_size: u64| {
-            device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries: &[BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::VERTEX_FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(min_size),
-                    },
-                    count: None,
-                }],
-            })
+        let make_uniform_only_bgl = |label: &str, min_size: u64| {
+            device
+                .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+                    label: Some(label),
+                    entries: &[StaticBindSlotEntry {
+                        binding: 0,
+                        visibility: ShaderStageFlags::VERTEX_FRAGMENT,
+                        kind: BindingSlotKind::UniformBuffer {
+                            dynamic_offset: true,
+                            min_size,
+                        },
+                    }],
+                })
+                .expect("s09 uniform bgl")
         };
         let uniform_bgl_mask_comp =
-            make_uniform_bgl("zenui mask composite ubo bgl", MASK_COMPOSITE_UNIFORM_SIZE);
+            make_uniform_only_bgl("zenui mask composite ubo bgl", MASK_COMPOSITE_UNIFORM_SIZE);
         let uniform_bgl_apply_mask =
-            make_uniform_bgl("zenui apply mask ubo bgl", APPLY_MASK_UNIFORM_SIZE);
-        let uniform_bgl_affine =
-            make_uniform_bgl("zenui affine sample ubo bgl", AFFINE_SAMPLE_UNIFORM_SIZE);
+            make_uniform_only_bgl("zenui apply mask ubo bgl", APPLY_MASK_UNIFORM_SIZE);
+        let uniform_bgl_affine = device
+            .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+                label: Some("zenui affine sample ubo bgl"),
+                entries: &[
+                    StaticBindSlotEntry {
+                        binding: 0,
+                        visibility: ShaderStageFlags::VERTEX_FRAGMENT,
+                        kind: BindingSlotKind::UniformBuffer {
+                            dynamic_offset: true,
+                            min_size: AFFINE_SAMPLE_UNIFORM_SIZE,
+                        },
+                    },
+                    StaticBindSlotEntry {
+                        binding: 1,
+                        visibility: ShaderStageFlags::FRAGMENT,
+                        kind: BindingSlotKind::Sampler,
+                    },
+                ],
+            })
+            .expect("s09 affine bgl");
 
         let make_pipeline = |label: &str,
                              entry_wgsl: &str,
-                             u_bgl: &BindGroupLayout,
-                             t_bgl: &BindGroupLayout,
-                             blend: Option<wgpu::BlendState>| {
+                             u_bgl: BindSlotLayoutId,
+                             t_bgl: BindSlotLayoutId,
+                             target_format: TextureFormat,
+                             blend: BlendMode,
+                             write_mask: ColorWrites| {
             let source = format!("{WGSL_COMMON}\n{entry_wgsl}");
-            let module = device.create_shader_module(ShaderModuleDescriptor {
-                label: Some(label),
-                source: ShaderSource::Wgsl(source.into()),
-            });
-            let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(u_bgl), Some(t_bgl)],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    buffers: &[],
-                    compilation_options: PipelineCompilationOptions::default(),
-                },
-                fragment: Some(FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(ColorTargetState {
-                        format,
-                        blend,
-                        write_mask: ColorWrites::ALL,
-                    })],
-                    compilation_options: PipelineCompilationOptions::default(),
-                }),
-                primitive: PrimitiveState {
+            device
+                .create_render_pipeline(&RenderPipelineDescriptor {
+                    label: Some(label),
+                    bind_slot_layouts: &[u_bgl, t_bgl],
+                    root_constants_bytes: 0,
+                    shader: ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: ShaderSourcePayload::Wgsl(&source),
+                        vertex_entry: Some("vs_main"),
+                        fragment_entry: Some("fs_main"),
+                        compute_entry: None,
+                        sha256: None,
+                    },
+                    vertex_buffers: &[],
                     topology: PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+                    color_targets: &[ColorTargetState {
+                        format: target_format,
+                        blend,
+                        write_mask,
+                    }],
+                    depth_stencil: None,
+                })
+                .expect("s09 pipeline")
         };
 
         let mask_comp_pipeline = make_pipeline(
             "zenui mask composite pipeline",
             WGSL_MASK_COMPOSITE_ENTRY,
-            &uniform_bgl_mask_comp,
+            uniform_bgl_mask_comp,
             tex2_bgl,
-            None,
+            TextureFormat::R8Unorm,
+            BlendMode::Replace,
+            ColorWrites::RED,
         );
         let apply_mask_pipeline = make_pipeline(
             "zenui apply mask pipeline",
             WGSL_APPLY_MASK_ENTRY,
-            &uniform_bgl_apply_mask,
+            uniform_bgl_apply_mask,
             tex2_bgl,
-            None,
+            format,
+            BlendMode::Replace,
+            ColorWrites::ALL,
         );
         let affine_pipeline = make_pipeline(
             "zenui affine sample pipeline",
             WGSL_AFFINE_SAMPLE_ENTRY,
-            &uniform_bgl_affine,
+            uniform_bgl_affine,
             tex1_bgl,
-            None,
+            format,
+            BlendMode::Replace,
+            ColorWrites::ALL,
         );
         let affine_src_over_pipeline = make_pipeline(
             "zenui affine sample src-over pipeline",
             WGSL_AFFINE_SAMPLE_ENTRY,
-            &uniform_bgl_affine,
+            uniform_bgl_affine,
             tex1_bgl,
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            format,
+            BlendMode::PremultipliedSrcOver,
+            ColorWrites::ALL,
         );
 
         let (uniform_bg_mask_comp, uniform_bg_apply_mask, uniform_bg_affine) =
             Self::create_uniform_bind_groups(
                 device,
                 shared_uniform_buffer,
-                &uniform_bgl_mask_comp,
-                &uniform_bgl_apply_mask,
-                &uniform_bgl_affine,
+                linear_sampler,
+                uniform_bgl_mask_comp,
+                uniform_bgl_apply_mask,
+                uniform_bgl_affine,
             );
 
-        let blit_uniform_buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("zenui backdrop final blit ubo"),
-            size: AFFINE_SAMPLE_UNIFORM_SIZE,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let blit_uniform_bg = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("zenui backdrop final blit ubo bg"),
-            layout: &uniform_bgl_affine,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::Buffer(BufferBinding {
-                    buffer: &blit_uniform_buffer,
-                    offset: 0,
-                    size: std::num::NonZeroU64::new(AFFINE_SAMPLE_UNIFORM_SIZE),
-                }),
-            }],
-        });
+        let blit_uniform_buffer = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("zenui backdrop final blit ubo"),
+                size: AFFINE_SAMPLE_UNIFORM_SIZE,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            })
+            .expect("backdrop blit uniform buffer");
+        let blit_uniform_bg = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("zenui backdrop final blit ubo bg"),
+                layout: uniform_bgl_affine,
+                entries: &[
+                    BindSlotEntry {
+                        binding: 0,
+                        resource: BindSlotResource::Buffer {
+                            buffer: blit_uniform_buffer,
+                            offset: 0,
+                            size: Some(AFFINE_SAMPLE_UNIFORM_SIZE),
+                        },
+                    },
+                    BindSlotEntry {
+                        binding: 1,
+                        resource: BindSlotResource::Sampler(linear_sampler),
+                    },
+                ],
+            })
+            .expect("backdrop blit uniform bg");
 
         Self {
+            device: device.clone(),
             format,
             uniform_bgl_mask_comp,
             uniform_bgl_apply_mask,
@@ -432,56 +507,84 @@ impl S09Pipelines {
             bd_output_trim_frames: 0,
             recent_peak_bd_surfaces: 0,
             bd_surface_trim_frames: 0,
+            destroyed: false,
         }
     }
 
     fn create_uniform_bind_groups(
-        device: &Device,
-        buffer: &Buffer,
-        bgl_comp: &BindGroupLayout,
-        bgl_apply: &BindGroupLayout,
-        bgl_aff: &BindGroupLayout,
-    ) -> (BindGroup, BindGroup, BindGroup) {
-        let make = |label: &str, layout: &BindGroupLayout, size: u64| {
-            device.create_bind_group(&BindGroupDescriptor {
-                label: Some(label),
-                layout,
-                entries: &[BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::Buffer(BufferBinding {
-                        buffer,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(size),
-                    }),
-                }],
-            })
+        device: &WgpuDevice,
+        buffer: BufferId,
+        linear_sampler: SamplerId,
+        bgl_comp: BindSlotLayoutId,
+        bgl_apply: BindSlotLayoutId,
+        bgl_aff: BindSlotLayoutId,
+    ) -> (BindGroupId, BindGroupId, BindGroupId) {
+        let make_ubo = |label: &str, layout: BindSlotLayoutId, size: u64| {
+            device
+                .create_bind_group(&BindGroupDescriptor {
+                    label: Some(label),
+                    layout,
+                    entries: &[BindSlotEntry {
+                        binding: 0,
+                        resource: BindSlotResource::Buffer {
+                            buffer,
+                            offset: 0,
+                            size: Some(size),
+                        },
+                    }],
+                })
+                .expect("s09 ubo bg")
         };
+        let bg_aff = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("zenui affine sample ubo bg"),
+                layout: bgl_aff,
+                entries: &[
+                    BindSlotEntry {
+                        binding: 0,
+                        resource: BindSlotResource::Buffer {
+                            buffer,
+                            offset: 0,
+                            size: Some(AFFINE_SAMPLE_UNIFORM_SIZE),
+                        },
+                    },
+                    BindSlotEntry {
+                        binding: 1,
+                        resource: BindSlotResource::Sampler(linear_sampler),
+                    },
+                ],
+            })
+            .expect("s09 affine ubo bg");
         (
-            make(
+            make_ubo(
                 "zenui mask composite ubo bg",
                 bgl_comp,
                 MASK_COMPOSITE_UNIFORM_SIZE,
             ),
-            make(
+            make_ubo(
                 "zenui apply mask ubo bg",
                 bgl_apply,
                 APPLY_MASK_UNIFORM_SIZE,
             ),
-            make(
-                "zenui affine sample ubo bg",
-                bgl_aff,
-                AFFINE_SAMPLE_UNIFORM_SIZE,
-            ),
+            bg_aff,
         )
     }
 
-    pub(super) fn rebind_uniform_buffer(&mut self, device: &Device, buffer: &Buffer) {
+    pub(super) fn rebind_uniform_buffer(&mut self, buffer: BufferId, linear_sampler: SamplerId) {
+        for old_bg in [
+            self.uniform_bg_mask_comp,
+            self.uniform_bg_apply_mask,
+            self.uniform_bg_affine,
+        ] {
+            self.device.destroy_bind_group(old_bg);
+        }
         let (bg_c, bg_a, bg_f) = Self::create_uniform_bind_groups(
-            device,
+            &self.device,
             buffer,
-            &self.uniform_bgl_mask_comp,
-            &self.uniform_bgl_apply_mask,
-            &self.uniform_bgl_affine,
+            linear_sampler,
+            self.uniform_bgl_mask_comp,
+            self.uniform_bgl_apply_mask,
+            self.uniform_bgl_affine,
         );
         self.uniform_bg_mask_comp = bg_c;
         self.uniform_bg_apply_mask = bg_a;
@@ -500,13 +603,7 @@ impl S09Pipelines {
         self.bd_surface_trim_frames = 0;
     }
 
-    pub(super) fn ensure_mask_layer_tex(
-        &mut self,
-        device: &Device,
-        bg_cache: &mut BindGroupCache,
-        w: u32,
-        h: u32,
-    ) {
+    pub(super) fn ensure_mask_layer_tex(&mut self, bg_cache: &mut BindGroupCache, w: u32, h: u32) {
         let reuse = self
             .mask_layer_tex
             .as_ref()
@@ -516,7 +613,8 @@ impl S09Pipelines {
                 bg_cache.evict(old.id);
             }
             self.mask_layer_tex = Some(PooledTexture::create(
-                device,
+                &self.device,
+                TransientResourceRole::MaskScratch,
                 self.format,
                 w,
                 h,
@@ -525,59 +623,48 @@ impl S09Pipelines {
         }
     }
 
-    pub(super) fn ensure_mask_accum_a(
-        &mut self,
-        device: &Device,
-        bg_cache: &mut BindGroupCache,
-        w: u32,
-        h: u32,
-    ) {
+    pub(super) fn ensure_mask_accum_a(&mut self, bg_cache: &mut BindGroupCache, w: u32, h: u32) {
         let reuse = self
             .mask_accum_a
             .as_ref()
-            .is_some_and(|t| t.matches_at_least(self.format, w, h));
+            .is_some_and(|t| t.matches_at_least(TextureFormat::R8Unorm, w, h));
         if !reuse {
             if let Some(old) = self.mask_accum_a.take() {
                 bg_cache.evict(old.id);
             }
             self.mask_accum_a = Some(PooledTexture::create(
-                device,
-                self.format,
+                &self.device,
+                TransientResourceRole::MaskScratch,
+                TextureFormat::R8Unorm,
                 w,
                 h,
-                "zenui mask accum A",
+                "zenui mask accum A (R8Unorm)",
             ));
         }
     }
 
-    pub(super) fn ensure_mask_accum_b(
-        &mut self,
-        device: &Device,
-        bg_cache: &mut BindGroupCache,
-        w: u32,
-        h: u32,
-    ) {
+    pub(super) fn ensure_mask_accum_b(&mut self, bg_cache: &mut BindGroupCache, w: u32, h: u32) {
         let reuse = self
             .mask_accum_b
             .as_ref()
-            .is_some_and(|t| t.matches_at_least(self.format, w, h));
+            .is_some_and(|t| t.matches_at_least(TextureFormat::R8Unorm, w, h));
         if !reuse {
             if let Some(old) = self.mask_accum_b.take() {
                 bg_cache.evict(old.id);
             }
             self.mask_accum_b = Some(PooledTexture::create(
-                device,
-                self.format,
+                &self.device,
+                TransientResourceRole::MaskScratch,
+                TextureFormat::R8Unorm,
                 w,
                 h,
-                "zenui mask accum B",
+                "zenui mask accum B (R8Unorm)",
             ));
         }
     }
 
     pub(super) fn ensure_backdrop_surface(
         &mut self,
-        device: &Device,
         bg_cache: &mut BindGroupCache,
         index: usize,
         w: u32,
@@ -587,13 +674,20 @@ impl S09Pipelines {
             if !self.backdrop_surfaces[index].matches_at_least(self.format, w, h) {
                 let old_id = self.backdrop_surfaces[index].id;
                 bg_cache.evict(old_id);
-                self.backdrop_surfaces[index] =
-                    PooledTexture::create(device, self.format, w, h, "zenui backdrop surface");
+                self.backdrop_surfaces[index] = PooledTexture::create(
+                    &self.device,
+                    TransientResourceRole::BackdropScratch,
+                    self.format,
+                    w,
+                    h,
+                    "zenui backdrop surface",
+                );
             }
         } else {
             while self.backdrop_surfaces.len() <= index {
                 self.backdrop_surfaces.push(PooledTexture::create(
-                    device,
+                    &self.device,
+                    TransientResourceRole::BackdropScratch,
                     self.format,
                     w,
                     h,
@@ -605,7 +699,6 @@ impl S09Pipelines {
 
     pub(super) fn ensure_backdrop_output(
         &mut self,
-        device: &Device,
         bg_cache: &mut BindGroupCache,
         index: usize,
         w: u32,
@@ -615,13 +708,20 @@ impl S09Pipelines {
             if !self.backdrop_outputs[index].matches_at_least(self.format, w, h) {
                 let old_id = self.backdrop_outputs[index].id;
                 bg_cache.evict(old_id);
-                self.backdrop_outputs[index] =
-                    PooledTexture::create(device, self.format, w, h, "zenui backdrop output");
+                self.backdrop_outputs[index] = PooledTexture::create(
+                    &self.device,
+                    TransientResourceRole::BackdropScratch,
+                    self.format,
+                    w,
+                    h,
+                    "zenui backdrop output",
+                );
             }
         } else {
             while self.backdrop_outputs.len() <= index {
                 self.backdrop_outputs.push(PooledTexture::create(
-                    device,
+                    &self.device,
+                    TransientResourceRole::BackdropScratch,
                     self.format,
                     w,
                     h,
@@ -668,72 +768,66 @@ impl S09Pipelines {
     }
 
     /// 在单次 `RenderPass` 中合批绘制多个同目标蒙版/仿射采样 pass（支持同 pass 内切换管线/绑定组与动态偏移）。
-    pub(super) fn encode_pass_batch<'a>(
+    pub(super) fn encode_pass_batch(
         &self,
-        encoder: &mut CommandEncoder,
-        dst_view: &TextureView,
+        recorder: &mut impl CommandRecorder,
+        dst_view: TextureViewId,
         clear_target: bool,
-        draws: impl IntoIterator<Item = (S09PassKind, &'a BindGroup, u32)>,
+        draws: impl IntoIterator<Item = (S09PassKind, BindGroupId, u32)>,
     ) {
         let mut iter = draws.into_iter().peekable();
         if iter.peek().is_none() {
             return;
         }
-        let load = if clear_target {
-            LoadOp::Clear(Color::TRANSPARENT)
+        let load_op = if clear_target {
+            LoadOp::Clear(ClearColor::TRANSPARENT)
         } else {
             LoadOp::Load
         };
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        let att = ColorAttachment {
+            view: dst_view,
+            load_op,
+            store_op: StoreOp::Store,
+        };
+        recorder.begin_render_pass(&RenderPassDescriptor {
             label: Some("zenui s09 coalesced pass"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: dst_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load,
-                    store: StoreOp::Store,
-                },
-            })],
+            color_attachments: &[att],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
+            opacity_class: TargetOpacityClass::AlphaBearing,
         });
         let mut bound_kind: Option<S09PassKind> = None;
         for (kind, tex_bg, uniform_offset) in iter {
             let (pipeline, u_bg) = match kind {
-                S09PassKind::MaskComposite => {
-                    (&self.mask_comp_pipeline, &self.uniform_bg_mask_comp)
-                }
-                S09PassKind::ApplyMask => (&self.apply_mask_pipeline, &self.uniform_bg_apply_mask),
-                S09PassKind::AffineSample => (&self.affine_pipeline, &self.uniform_bg_affine),
+                S09PassKind::MaskComposite => (self.mask_comp_pipeline, self.uniform_bg_mask_comp),
+                S09PassKind::ApplyMask => (self.apply_mask_pipeline, self.uniform_bg_apply_mask),
+                S09PassKind::AffineSample => (self.affine_pipeline, self.uniform_bg_affine),
                 S09PassKind::AffineSampleSrcOver => {
-                    (&self.affine_src_over_pipeline, &self.uniform_bg_affine)
+                    (self.affine_src_over_pipeline, self.uniform_bg_affine)
                 }
             };
             if bound_kind != Some(kind) {
-                pass.set_pipeline(pipeline);
+                recorder.set_pipeline(pipeline);
                 bound_kind = Some(kind);
             }
-            pass.set_bind_group(0, u_bg, &[uniform_offset]);
-            pass.set_bind_group(1, tex_bg, &[]);
-            pass.draw(0..4, 0..1);
+            recorder.set_bind_slots(0, u_bg, &[uniform_offset]);
+            recorder.set_bind_slots(1, tex_bg, &[]);
+            recorder.draw(0..4, 0..1);
         }
+        recorder.end_render_pass();
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_pass(
         &self,
-        encoder: &mut CommandEncoder,
+        recorder: &mut impl CommandRecorder,
         kind: S09PassKind,
-        dst_view: &TextureView,
+        dst_view: TextureViewId,
         clear_target: bool,
-        tex_bg: &BindGroup,
+        tex_bg: BindGroupId,
         uniform_offset: u32,
     ) {
         self.encode_pass_batch(
-            encoder,
+            recorder,
             dst_view,
             clear_target,
             std::iter::once((kind, tex_bg, uniform_offset)),
@@ -744,10 +838,9 @@ impl S09Pipelines {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_final_blit(
         &self,
-        queue: &Queue,
-        encoder: &mut CommandEncoder,
-        dst_view: &TextureView,
-        src_tex_bg: &BindGroup,
+        recorder: &mut impl CommandRecorder,
+        dst_view: TextureViewId,
+        src_tex_bg: BindGroupId,
         width: u32,
         height: u32,
         dst_size: (u32, u32),
@@ -793,26 +886,24 @@ impl S09Pipelines {
         ] {
             write_f32(v);
         }
-        queue.write_buffer(&self.blit_uniform_buffer, 0, &bytes);
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        self.device
+            .write_buffer(self.blit_uniform_buffer, 0, &bytes)
+            .expect("backdrop final blit ubo upload");
+        let att = ColorAttachment {
+            view: dst_view,
+            load_op: LoadOp::Clear(ClearColor::TRANSPARENT),
+            store_op: StoreOp::Store,
+        };
+        recorder.begin_render_pass(&RenderPassDescriptor {
             label: Some("zenui backdrop final blit"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: dst_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear(Color::TRANSPARENT),
-                    store: StoreOp::Store,
-                },
-            })],
+            color_attachments: &[att],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
+            opacity_class: TargetOpacityClass::OpaqueScanout,
         });
-        pass.set_pipeline(&self.affine_pipeline);
-        pass.set_bind_group(0, &self.blit_uniform_bg, &[0]);
-        pass.set_bind_group(1, src_tex_bg, &[]);
-        pass.draw(0..4, 0..1);
+        recorder.set_pipeline(self.affine_pipeline);
+        recorder.set_bind_slots(0, self.blit_uniform_bg, &[0]);
+        recorder.set_bind_slots(1, src_tex_bg, &[]);
+        recorder.draw(0..4, 0..1);
+        recorder.end_render_pass();
     }
 }

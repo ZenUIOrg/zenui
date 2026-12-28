@@ -12,6 +12,7 @@ members = [
     "crates/css",
     "crates/tailwind",
     "crates/view",
+    "crates/gpu",
     "crates/render",
     "crates/runtime",
     "crates/host",
@@ -49,6 +50,7 @@ zenui-behavior = { path = "crates/behavior" }
 zenui-core = { path = "crates/core" }
 zenui-css = { path = "crates/css" }
 zenui-demo = { path = "crates/demo" }
+zenui-gpu = { path = "crates/gpu" }
 zenui-macro = { path = "crates/macro" }
 zenui-host = { path = "crates/host" }
 zenui-presentation = { path = "crates/presentation" }

@@ -1,4 +1,4 @@
-//! 基于 [`ClipTree`] 的 LCA 裁剪栈（[`ActiveClipStack`]）与面向 `vello_gpu 0.4.0` 的泛化 N 层裁剪屏障（[`ClipBarrier`]）。
+//! 基于 [`ClipTree`] 的 LCA 裁剪栈（[`ActiveClipStack`]）与面向 [`PaintSink`]（过渡期 `vello_gpu 0.4.0`）的泛化 N 层裁剪屏障（[`ClipBarrier`]）。
 //!
 //! 关键 `vello_gpu 0.4.0` 机械契约：
 //! 1. 非隔离裁剪（`push_clip_rect` / `push_clip_path`）在 CPU `ClipContext` 上维护，零 GPU 纹理；
@@ -10,16 +10,16 @@
 //!    （及可选局部附加裁剪 `extra_clip`，如外阴影 `EvenOdd` 挖空路径）烘焙进**单个**非滤镜 `Regular`
 //!    `push_clip_layer`，清空 `raw_clips` 后再压入滤镜层；退出滤镜层后依次弹出并原样恢复 `raw_clips`。
 
-use vello_gpu::filter_effects::Filter;
-use vello_gpu::kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
-use vello_gpu::peniko::Fill;
+use vello_common::kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
+use vello_common::peniko::Fill;
 
 use crate::layout::geometry::Rect;
 use crate::scene::{ClipId, ClipShape, ClipTree, EffectId, TransformTree};
 
 use super::shape::build_rounded_rect_path;
+use super::sink::{PaintFilter, PaintSink};
 
-/// 压入 `vello_gpu::Scene` 的单条 `raw_clips` 记录（用于退出滤镜屏障后原样恢复）。
+/// 压入 [`PaintSink`] 裁剪栈的单条 `raw_clips` 记录（用于退出滤镜屏障后原样恢复）。
 #[derive(Clone)]
 pub(crate) struct PushedRawClip {
     pub(crate) clip_id: ClipId,
@@ -54,11 +54,11 @@ pub(crate) struct ExtraClip<'a> {
 const PINNED_CLIP_ID: ClipId = ClipId(u32::MAX - 1);
 const EPHEMERAL_CLIP_ID: ClipId = ClipId(u32::MAX);
 
-/// 跟踪当前已压入 `vello_gpu::Scene` `raw_clips` 栈的 [`ClipTree`] 节点链。
+/// 跟踪当前已压入 [`PaintSink`] 裁剪栈的 [`ClipTree`] 节点链。
 pub(crate) struct ActiveClipStack {
     /// 当前逻辑裁剪目标（位于 `ClipTree`）。
     current_clip: ClipId,
-    /// 实际已压入 `vello_gpu::Scene` 的 `raw_clips` 条目（跳过已被外层 `EffectNode` 图层烘焙的 `clip-path`）。
+    /// 实际已压入 [`PaintSink`] 的 `raw_clips` 条目（跳过已被外层 `EffectNode` 图层烘焙的 `clip-path`）。
     pushed: Vec<PushedRawClip>,
     /// 位于 `pushed` 最底层、跨越 [`Self::clear`] 仍保持生效的固定裁剪数量（如离屏滤镜图集 slot 边界）。
     pinned_count: usize,
@@ -84,7 +84,7 @@ impl ActiveClipStack {
 
     /// 压入跨越 [`Self::clear`] 保持生效的底层固定矩形裁剪（供离屏滤镜图集 slot 隔离边界使用，
     /// 并完整纳入 [`Self::with_filter_layer`] 的 N 层裁剪屏障烘焙与恢复流程，杜绝模糊阴影跨区渗色或预模糊裁切）。
-    pub(crate) fn push_pinned_rect(&mut self, target: &mut vello_gpu::Scene, rect: KurboRect) {
+    pub(crate) fn push_pinned_rect(&mut self, target: &mut impl PaintSink, rect: KurboRect) {
         debug_assert_eq!(self.pushed.len(), self.pinned_count);
         let shape = RawClipKind::Rect(rect);
         push_raw_clip(target, Affine::IDENTITY, &shape, Fill::NonZero);
@@ -100,7 +100,7 @@ impl ActiveClipStack {
     }
 
     /// 弹出 [`Self::push_pinned_rect`] 压入的底层固定裁剪（须在清空普通裁剪后成对调用）。
-    pub(crate) fn pop_pinned(&mut self, target: &mut vello_gpu::Scene) {
+    pub(crate) fn pop_pinned(&mut self, target: &mut impl PaintSink) {
         debug_assert!(self.pinned_count > 0);
         debug_assert_eq!(self.pushed.len(), self.pinned_count);
         let popped = self.pushed.pop();
@@ -131,12 +131,12 @@ impl ActiveClipStack {
         debug_assert_eq!(popped, Some(effect_id));
     }
 
-    /// 将 `vello_gpu::Scene` 的 `raw_clips` 增量过渡到目标 `target_clip`（基于 `ClipTree` LCA）。
+    /// 将目标 [`PaintSink`] 的 `raw_clips` 增量过渡到目标 `target_clip`（基于 `ClipTree` LCA）。
     ///
     /// 始终在调用后重置 `target` 的 `transform` 与 `fill_rule` 为默认值。
     pub(crate) fn sync_to(
         &mut self,
-        target: &mut vello_gpu::Scene,
+        target: &mut impl PaintSink,
         clips: &ClipTree,
         transforms: &TransformTree,
         window_scale: f32,
@@ -199,7 +199,7 @@ impl ActiveClipStack {
     }
 
     /// 弹出全部非固定 `raw_clips`（常用于 `EffectNode` 图层开闭边界与整帧收尾；保留底层固定裁剪）。
-    pub(crate) fn clear(&mut self, target: &mut vello_gpu::Scene) {
+    pub(crate) fn clear(&mut self, target: &mut impl PaintSink) {
         while self.pushed.len() > self.pinned_count {
             self.pushed.pop();
             target.pop_clip();
@@ -210,7 +210,7 @@ impl ActiveClipStack {
     /// 临时压入元素自身的非隔离 `overflow` 裁剪（如 `<text-input>` 自身 padding box 裁剪）。
     pub(crate) fn push_ephemeral(
         &mut self,
-        target: &mut vello_gpu::Scene,
+        target: &mut impl PaintSink,
         transform: Affine,
         shape: RawClipKind,
         fill_rule: Fill,
@@ -227,25 +227,25 @@ impl ActiveClipStack {
     }
 
     /// 弹出 [`Self::push_ephemeral`] 压入的临时裁剪。
-    pub(crate) fn pop_ephemeral(&mut self, target: &mut vello_gpu::Scene) {
+    pub(crate) fn pop_ephemeral(&mut self, target: &mut impl PaintSink) {
         let popped = self.pushed.pop();
         debug_assert!(popped.is_some_and(|p| p.clip_id == EPHEMERAL_CLIP_ID));
         target.pop_clip();
     }
 
-    /// 在泛化 N 层裁剪屏障保护下执行单个 `vello_gpu` 滤镜层（S03 模糊阴影或 S05 滤镜链单元）。
+    /// 在泛化 N 层裁剪屏障保护下执行单个离屏滤镜层（S03 模糊阴影或 S05 滤镜链单元）。
     ///
     /// - 当 `self.pushed` 与 `extra` 均为空时：零额外 `Regular` 图层，直接压入 `Filter` 层；
     /// - 当存在 `extra` 或 `self.pushed` 非空时：用 1 个 `Regular` `push_clip_layer` 将全部
     ///   `N` 层 `raw_clips`（及 `extra`）精确交集成 `LayerClip`，弹出全部 `N` 层 `raw_clips`
     ///   使滤镜层内部以空 `raw_clips` 运行，执行 `draw_inside_filter` 后逆序弹出并原样恢复 `raw_clips`。
-    pub(crate) fn with_filter_layer<E>(
+    pub(crate) fn with_filter_layer<S: PaintSink, E>(
         &self,
-        target: &mut vello_gpu::Scene,
+        target: &mut S,
         item_transform: Affine,
-        filter: Filter,
+        filter: PaintFilter,
         extra: Option<ExtraClip<'_>>,
-        draw_inside_filter: impl FnOnce(&mut vello_gpu::Scene) -> Result<(), E>,
+        draw_inside_filter: impl FnOnce(&mut S) -> Result<(), E>,
     ) -> Result<(), E> {
         let n = self.pushed.len();
         let has_clip_layer = extra.is_some() || n > 0;
@@ -297,7 +297,7 @@ impl ActiveClipStack {
 }
 
 fn push_raw_clip(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     transform: Affine,
     shape: &RawClipKind,
     fill_rule: Fill,
@@ -321,11 +321,11 @@ fn to_kurbo_rect(r: Rect) -> KurboRect {
 
 #[cfg(test)]
 mod tests {
-    use vello_gpu::filter_effects::Filter;
-    use vello_gpu::kurbo::Shape;
+    use vello_common::kurbo::Shape;
 
     use super::*;
     use crate::layout::geometry::{Point, Viewport};
+    use crate::paint::sink::RecordingPaintSink;
     use crate::scene::PropertyTrees;
 
     #[test]
@@ -362,7 +362,7 @@ mod tests {
             None,
         );
 
-        let mut target = vello_gpu::Scene::new(200, 200);
+        let mut target = RecordingPaintSink::new(200, 200);
         let mut stack = ActiveClipStack::new();
         stack.sync_to(
             &mut target,
@@ -375,16 +375,12 @@ mod tests {
         assert_eq!(stack.pushed.len(), 2);
 
         // Run N=2 ClipBarrier both without and with ExtraClip.
-        let blur =
-            Filter::from_primitive(vello_gpu::filter_effects::FilterPrimitive::gaussian_blur(
-                4.0,
-                vello_gpu::filter_effects::EdgeMode::None,
-            ));
+        let blur = PaintFilter::GaussianBlur { std_deviation: 4.0 };
         stack
             .with_filter_layer(
                 &mut target,
                 Affine::IDENTITY,
-                blur.clone(),
+                blur,
                 None,
                 |s| -> Result<(), ()> {
                     s.fill_rect(&KurboRect::new(30.0, 30.0, 80.0, 80.0));
@@ -430,11 +426,7 @@ mod tests {
         assert!(stack.pushed.is_empty());
 
         // Verify pinned slot clip survives `clear()` and participates in `with_filter_layer` barrier.
-        let blur2 =
-            Filter::from_primitive(vello_gpu::filter_effects::FilterPrimitive::gaussian_blur(
-                4.0,
-                vello_gpu::filter_effects::EdgeMode::None,
-            ));
+        let blur2 = PaintFilter::GaussianBlur { std_deviation: 4.0 };
         stack.push_pinned_rect(&mut target, KurboRect::new(0.0, 0.0, 80.0, 80.0));
         stack.sync_to(
             &mut target,
@@ -463,5 +455,8 @@ mod tests {
         assert_eq!(stack.pushed.len(), 1);
         stack.pop_pinned(&mut target);
         assert!(stack.pushed.is_empty());
+        assert!(target.is_balanced());
+        assert_eq!(target.filter_layers, 3);
+        assert_eq!(target.fill_rects, 3);
     }
 }

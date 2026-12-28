@@ -7,6 +7,7 @@
 
 mod backdrop_graph;
 mod backdrop_plan;
+mod context;
 pub(crate) mod filter_graph;
 mod filter_pipeline;
 mod filter_schedule;
@@ -20,22 +21,34 @@ mod sdf_opacity;
 mod sdf_pipeline;
 mod sdf_planner;
 mod vello_state;
+mod wgpu_backend;
+mod wgpu_conv;
+mod wgpu_recorder;
 
+pub use context::{GpuContext, ImageTextureStats, RenderError, RenderTargetConfig};
 pub use palette::RenderPalette;
 pub use persistent::PersistentTarget;
 pub use sdf_atlas::rasterize_compositor_icon_bgra;
 pub(crate) use sdf_planner::HybridVelloAction;
+pub use wgpu_backend::{
+    WgpuBackend, WgpuDevice, WgpuSurface, WgpuSurfaceFrame, adapter_info_from_wgpu,
+};
+pub use wgpu_conv::acquire_status_from_wgpu;
+pub use wgpu_recorder::{WgpuCommandBuffer, WgpuCommandRecorder};
 
 use std::collections::{HashMap, HashSet};
-use std::error::Error;
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vello_gpu::{
-    ClearSettings, RenderOptions, RenderSize, RenderTarget,
-    RenderTargetConfig as VelloTargetConfig, TargetInit, TextureBindings, TextureId,
+    ClearSettings, RenderOptions, RenderSize, RenderTarget, TargetInit, TextureBindings, TextureId,
 };
-use wgpu::{CommandEncoder, Device, Queue, TextureFormat, TextureView};
+use wgpu::{CommandEncoder, Device, Queue, TextureView};
+use zenui_gpu::{
+    Extent3d, Origin3d, RenderDevice, TargetOpacityClass, TextureCopyOrigin, TextureDataLayout,
+    TextureDescriptor as GpuTextureDescriptor, TextureFormat as GpuTextureFormat,
+    TextureId as GpuTextureId, TextureUsages as GpuTextureUsages,
+    TextureViewDescriptor as GpuTextureViewDescriptor, TextureViewId,
+};
 use zenui_style::Color;
 pub use zenui_style::theme::HighContrastColors;
 
@@ -44,144 +57,28 @@ use crate::paint::PaintFrame;
 use crate::paint::{PaintCache, PaintStats};
 use crate::scene::Scene;
 
-/// 渲染目标的物理像素格式与尺寸。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RenderTargetConfig {
-    format: TextureFormat,
-    width: u16,
-    height: u16,
-}
-
-impl RenderTargetConfig {
-    /// 只接受 `Bgra8Unorm` 与 `Bgra8UnormSrgb`，并要求非零尺寸。
-    pub fn new(format: TextureFormat, width: u16, height: u16) -> Result<Self, RenderError> {
-        if !matches!(
-            format,
-            TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
-        ) {
-            return Err(RenderError::UnsupportedFormat { format });
-        }
-        if width == 0 || height == 0 {
-            return Err(RenderError::InvalidTargetSize { width, height });
-        }
-        Ok(Self {
-            format,
-            width,
-            height,
-        })
-    }
-
-    /// 目标视图必须匹配的纹理格式。
-    pub const fn format(self) -> TextureFormat {
-        self.format
-    }
-
-    /// 目标视图必须匹配的物理宽度。
-    pub const fn width(self) -> u16 {
-        self.width
-    }
-
-    /// 目标视图必须匹配的物理高度。
-    pub const fn height(self) -> u16 {
-        self.height
-    }
-
-    fn vello(self) -> VelloTargetConfig {
-        VelloTargetConfig {
-            format: self.format,
-            width: self.width,
-            height: self.height,
-        }
-    }
-}
-
-/// 一个 wgpu 设备与队列；适配器或设备不可用时返回明确错误。
-pub struct GpuContext {
-    device: Device,
-    queue: Queue,
-}
-
-impl GpuContext {
-    /// 请求默认适配器与设备。没有可用适配器时返回 [`RenderError::NoAdapter`]。
-    pub fn new() -> Result<Self, RenderError> {
-        pollster::block_on(async {
-            let adapter = wgpu::Instance::default()
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|_| RenderError::NoAdapter)?;
-            let required_limits = wgpu::Limits {
-                max_non_sampler_bindings: adapter.limits().max_non_sampler_bindings.min(4_096),
-                ..Default::default()
-            };
-            let desc = wgpu::DeviceDescriptor {
-                label: Some("zenui render device"),
-                required_features: wgpu::Features::empty(),
-                required_limits,
-                memory_hints: wgpu::MemoryHints::Manual {
-                    suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
-                },
-                ..Default::default()
-            };
-            let (device, queue) =
-                adapter
-                    .request_device(&desc)
-                    .await
-                    .map_err(|error| RenderError::NoDevice {
-                        message: error.to_string(),
-                    })?;
-            Ok(Self { device, queue })
-        })
-    }
-
-    /// 创建设备时使用的 wgpu device。
-    pub const fn device(&self) -> &Device {
-        &self.device
-    }
-
-    /// 与设备配套的 wgpu queue。
-    pub const fn queue(&self) -> &Queue {
-        &self.queue
-    }
-}
+use self::wgpu_recorder::WgpuVelloBridge;
 
 /// 图像纹理常驻缓存上限；超出时按最近最少使用驱逐非本帧纹理，避免长生命周期图片流泄漏显存。
 const MAX_RESIDENT_IMAGE_TEXTURES: usize = 512;
 
-/// 一份图像内容上传到当前设备后的纹理。
+/// 一份图像内容上传到当前设备后的纹理（析构时自动经 [`RenderDevice`] 释放句柄）。
 ///
 /// 纹理与 `epoch` 绑定：渲染器实例拥有唯一的设备代际，条目只在同一代际内
 /// 复用；设备丢失后宿主重建渲染器与 device，旧纹理随之失效。
 struct CachedImageTexture {
+    device: WgpuDevice,
     epoch: u64,
     last_used_frame: u64,
-    view: TextureView,
+    texture: GpuTextureId,
+    view_id: TextureViewId,
+    raw_view: TextureView,
 }
 
-/// 渲染器的图像纹理缓存计数；用于诊断与离屏回归。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ImageTextureStats {
-    epoch: u64,
-    uploads: u64,
-    resident: usize,
-}
-
-impl ImageTextureStats {
-    /// 当前渲染器的设备代际。
-    pub const fn epoch(self) -> u64 {
-        self.epoch
-    }
-
-    /// 本渲染器累计上传的图像纹理数；设备代际内每份内容只上传一次。
-    pub const fn uploads(self) -> u64 {
-        self.uploads
-    }
-
-    /// 当前仍驻留的纹理数。
-    pub const fn resident(self) -> usize {
-        self.resident
+impl Drop for CachedImageTexture {
+    fn drop(&mut self) {
+        self.device.destroy_texture_view(self.view_id);
+        self.device.destroy_texture(self.texture);
     }
 }
 
@@ -199,8 +96,7 @@ pub struct GpuRenderer {
     /// 非持久直接目标使用的精确尺寸深度视图（按需懒分配，避免窗口拖拽缩放时为持久路径白建深度纹理）。
     depth: Option<(u16, u16, TextureView)>,
     config: RenderTargetConfig,
-    device: Device,
-    queue: Queue,
+    backend: WgpuDevice,
     /// 本实例的设备代际；纹理缓存条目必须与它相同才可复用。
     epoch: u64,
     images: HashMap<u64, CachedImageTexture>,
@@ -209,10 +105,11 @@ pub struct GpuRenderer {
     image_uploads: u64,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
-    /// 原生 GPU 实例化 SDF 管线、共享 `R8Unorm` 掩码图集、隔离不透明度离屏池与复用规划缓冲。
-    sdf_pipelines: Option<sdf_pipeline::SdfPipelines>,
+    /// 共享 `R8Unorm` 掩码图集与隔离不透明度离屏池（声明在 `sdf_pipelines` 之前，确保析构时子 `BindGroupId` 先于父 `BindSlotLayoutId` 销毁）。
     sdf_atlas: sdf_atlas::SdfMaskAtlas,
     sdf_opacity: sdf_opacity::SdfOpacityScratch,
+    /// 原生 GPU 实例化 SDF 管线与复用规划缓冲。
+    sdf_pipelines: Option<sdf_pipeline::SdfPipelines>,
     sdf_batches: sdf_pipeline::SdfBatchBuffers,
     sdf_scratch: sdf_planner::SdfPlannerScratch,
     /// 最近一帧通过原生 SDF 管线绘制的实例统计 `(quads, shadows)` 与精灵数（用于诊断与测试验证）。
@@ -223,19 +120,18 @@ pub struct GpuRenderer {
 impl GpuRenderer {
     /// 为目标配置创建渲染器；视图必须与该配置的格式和尺寸一致。
     pub fn new(context: &GpuContext, config: RenderTargetConfig) -> Self {
-        Self::from_parts(context.device(), context.queue(), config)
+        Self::from_backend_device(context.backend_device().clone(), config)
     }
 
-    /// 用已有的 device/queue 创建渲染器；surface 宿主可复用它的适配器。
+    /// 用已有的后端无关 [`WgpuDevice`] 创建渲染器。
     ///
     /// 构造期不初始化 `vello_gpu`，纯 SDF 页面冷启动零 Vello 着色器编译与零 4 MiB+ 图集分配。
-    pub fn from_parts(device: &Device, queue: &Queue, config: RenderTargetConfig) -> Self {
+    pub fn from_backend_device(backend: WgpuDevice, config: RenderTargetConfig) -> Self {
         Self {
             vello: None,
             depth: None,
             config,
-            device: device.clone(),
-            queue: queue.clone(),
+            backend,
             epoch: NEXT_DEVICE_EPOCH.fetch_add(1, Ordering::Relaxed),
             images: HashMap::new(),
             seen_images: HashSet::new(),
@@ -252,6 +148,21 @@ impl GpuRenderer {
         }
     }
 
+    /// 用已有的 device/queue 创建渲染器；surface 宿主可复用它的适配器。
+    ///
+    /// 构造期不初始化 `vello_gpu`，纯 SDF 页面冷启动零 Vello 着色器编译与零 4 MiB+ 图集分配。
+    pub fn from_parts(device: &Device, queue: &Queue, config: RenderTargetConfig) -> Self {
+        Self::from_backend_device(
+            WgpuDevice::from_raw_parts(device.clone(), queue.clone(), None),
+            config,
+        )
+    }
+
+    /// 获取本渲染器绑定的 [`WgpuDevice`]（实现 [`zenui_gpu::RenderDevice`]）。
+    pub const fn backend_device(&self) -> &WgpuDevice {
+        &self.backend
+    }
+
     /// 诊断查询：`vello_gpu` 后端是否已被本渲染器按需惰性初始化（纯 SDF 页面应为 `false`）。
     pub const fn vello_initialized(&self) -> bool {
         self.vello.is_some()
@@ -265,14 +176,18 @@ impl GpuRenderer {
             self.depth = None;
             self.sdf_opacity.clear_for_format_change();
         }
+        let next_gpu_fmt = config.gpu_format();
         if let Some(pipes) = self.filter_pipelines.as_mut()
-            && pipes.format() != config.format
+            && pipes.format() != next_gpu_fmt
         {
             self.filter_pipelines = None;
         }
         if let Some(sdf) = self.sdf_pipelines.as_mut()
-            && sdf.format() != config.format
+            && sdf.format() != next_gpu_fmt
         {
+            // 先释放引用旧 `atlas_bgl` / `layer_bgl` 的子绑定组，再销毁 `SdfPipelines`。
+            self.sdf_atlas.clear_gpu_for_layout_change();
+            self.sdf_opacity.clear_for_format_change();
             self.sdf_pipelines = None;
         }
         self.last_sdf_stats = (0, 0);
@@ -296,7 +211,7 @@ impl GpuRenderer {
     /// - 纯 SDF 帧（`!plan.any_vello_work`）跳过 `vello_gpu` 惰性初始化与编码；
     /// - 混合 SDF 帧下不透明背景/边框已由 SDF 管线绘制，Vello 传入 `depth_view: None` 跳过深度缓冲开销。
     #[allow(clippy::too_many_arguments)]
-    fn execute_hybrid_target(
+    fn execute_hybrid_target<R: WgpuVelloBridge>(
         &mut self,
         frame: &PaintFrame,
         scale: f32,
@@ -307,13 +222,17 @@ impl GpuRenderer {
         partial: Option<&crate::paint::PartialEncodePlan>,
         preplanned: Option<Option<sdf_planner::HybridPlan>>,
         bindings: &TextureBindings,
-        target_view: &TextureView,
+        target_view_id: TextureViewId,
+        raw_target_view: &TextureView,
+        target_tex_size: (u32, u32),
+        opacity_class: TargetOpacityClass,
         allow_fallback_depth: bool,
-        encoder: &mut CommandEncoder,
+        recorder: &mut R,
         glyph_fallbacks: &mut u64,
         tile_budget: &mut usize,
     ) -> Result<u64, RenderError> {
         let empty_backdrops = HashMap::new();
+        let gpu_fmt = self.config.gpu_format();
         let hybrid = match preplanned {
             Some(existing) => existing,
             None => {
@@ -324,7 +243,7 @@ impl GpuRenderer {
                     palette,
                     (self.config.width, self.config.height),
                     device_max,
-                    self.config.format,
+                    gpu_fmt,
                     resolved_filters,
                     partial,
                     &mut self.sdf_atlas,
@@ -342,13 +261,12 @@ impl GpuRenderer {
             self.last_sdf_stats = (0, 0);
             self.last_sdf_sprites = 0;
             self.sdf_opacity.note_idle_frame();
-            let vello = self.vello.get_or_insert_with(|| {
-                vello_state::VelloState::new(&self.device, &self.queue, self.config)
-            });
+            let vello = self
+                .vello
+                .get_or_insert_with(|| vello_state::VelloState::new(&self.backend, self.config));
             let fallback_depth = if allow_fallback_depth && partial.is_none() {
-                let target_tex = target_view.texture();
-                let depth_w = u16::try_from(target_tex.width()).unwrap_or(self.config.width);
-                let depth_h = u16::try_from(target_tex.height()).unwrap_or(self.config.height);
+                let depth_w = u16::try_from(target_tex_size.0).unwrap_or(self.config.width);
+                let depth_h = u16::try_from(target_tex_size.1).unwrap_or(self.config.height);
                 Some(ensure_depth_view_with(
                     &mut self.depth,
                     &vello.renderer,
@@ -359,32 +277,34 @@ impl GpuRenderer {
                 None
             };
             reset_vello_scene(&mut vello.main_scene, self.config.width, self.config.height);
-            let encoded = match partial {
-                Some(p) => crate::paint::encode_partial(
-                    frame,
-                    p,
-                    scale,
-                    palette,
-                    max_filter_dims,
-                    resolved_filters,
-                    &empty_backdrops,
-                    None,
-                    tile_budget,
-                    &mut vello.main_scene,
-                    &mut vello.resources,
-                )?,
-                None => crate::paint::encode(
-                    frame,
-                    scale,
-                    palette,
-                    max_filter_dims,
-                    resolved_filters,
-                    &empty_backdrops,
-                    None,
-                    tile_budget,
-                    &mut vello.main_scene,
-                    &mut vello.resources,
-                )?,
+            let encoded = {
+                let mut sink =
+                    crate::paint::VelloPaintSink::new(&mut vello.main_scene, &mut vello.resources);
+                match partial {
+                    Some(p) => crate::paint::encode_partial(
+                        frame,
+                        p,
+                        scale,
+                        palette,
+                        max_filter_dims,
+                        resolved_filters,
+                        &empty_backdrops,
+                        None,
+                        tile_budget,
+                        &mut sink,
+                    )?,
+                    None => crate::paint::encode(
+                        frame,
+                        scale,
+                        palette,
+                        max_filter_dims,
+                        resolved_filters,
+                        &empty_backdrops,
+                        None,
+                        tile_budget,
+                        &mut sink,
+                    )?,
+                }
             };
             *glyph_fallbacks += encoded.glyph_fallbacks;
             let mut options = RenderOptions::default();
@@ -396,9 +316,9 @@ impl GpuRenderer {
                 .render(
                     &vello.main_scene,
                     &mut vello.resources,
-                    encoder,
+                    recorder.raw_encoder_mut(),
                     RenderTarget {
-                        view: target_view,
+                        view: raw_target_view,
                         depth_view: fallback_depth.as_ref(),
                     },
                     bindings,
@@ -415,14 +335,11 @@ impl GpuRenderer {
             self.sdf_batches.total_shadows(),
         );
         self.last_sdf_sprites = self.sdf_batches.total_sprites();
-        let dst_tex = target_view.texture();
-        let target_tex_size = (dst_tex.width(), dst_tex.height());
-        let sdf = self.sdf_pipelines.get_or_insert_with(|| {
-            sdf_pipeline::SdfPipelines::new(&self.device, self.config.format)
-        });
+        let sdf = self
+            .sdf_pipelines
+            .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
         let atlas_bg = if self.sdf_batches.total_sprites() > 0 {
-            self.sdf_atlas
-                .flush_to_gpu(&self.device, &self.queue, sdf.atlas_bgl())
+            self.sdf_atlas.flush_to_gpu(&self.backend, sdf.atlas_bgl())
         } else {
             self.sdf_atlas.bind_group()
         };
@@ -430,15 +347,13 @@ impl GpuRenderer {
             && let Some(req_size) = plan.opacity_tex_size
         {
             self.sdf_opacity
-                .ensure_gpu(&self.device, self.config.format, sdf.layer_bgl(), req_size)
+                .ensure_gpu(&self.backend, gpu_fmt, sdf.layer_bgl(), req_size)
         } else {
             self.sdf_opacity.note_idle_frame();
             None
         };
         let opacity_size = opacity_gpu.map(|(_, _, sz)| sz);
         sdf.upload_frame(
-            &self.device,
-            &self.queue,
             target_tex_size,
             palette.background,
             opacity_size,
@@ -448,7 +363,7 @@ impl GpuRenderer {
 
         // Phase 0: 离屏纯 SDF 隔离不透明度预渲染（单次透明清屏 RenderPass）。
         if let Some((op_view, _, _)) = opacity_gpu {
-            sdf.encode_opacity_pass(encoder, op_view, &self.sdf_batches.opacity_runs, atlas_bg);
+            sdf.encode_opacity_pass(recorder, op_view, &self.sdf_batches.opacity_runs, atlas_bg);
         }
         let layer_bg = opacity_gpu.map(|(_, bg, _)| bg);
 
@@ -460,8 +375,9 @@ impl GpuRenderer {
         let pre_handles_clear = has_pre || (!has_post && !plan.any_vello_work);
         if pre_handles_clear {
             sdf.encode_runs(
-                encoder,
-                target_view,
+                recorder,
+                target_view_id,
+                opacity_class,
                 Some(bg_clear),
                 &self.sdf_batches.pre_runs,
                 atlas_bg,
@@ -471,36 +387,38 @@ impl GpuRenderer {
 
         // Phase 2: 唯一一次 Vello 编码与渲染（若整帧纯 SDF 则完全不初始化、不调用 Vello）。
         let ops_encoded = if plan.any_vello_work {
-            let vello = self.vello.get_or_insert_with(|| {
-                vello_state::VelloState::new(&self.device, &self.queue, self.config)
-            });
+            let vello = self
+                .vello
+                .get_or_insert_with(|| vello_state::VelloState::new(&self.backend, self.config));
             reset_vello_scene(&mut vello.main_scene, self.config.width, self.config.height);
-            let encoded = match partial {
-                Some(p) => crate::paint::encode_partial(
-                    frame,
-                    p,
-                    scale,
-                    palette,
-                    max_filter_dims,
-                    resolved_filters,
-                    &empty_backdrops,
-                    Some(&self.sdf_scratch.vello_actions),
-                    tile_budget,
-                    &mut vello.main_scene,
-                    &mut vello.resources,
-                )?,
-                None => crate::paint::encode(
-                    frame,
-                    scale,
-                    palette,
-                    max_filter_dims,
-                    resolved_filters,
-                    &empty_backdrops,
-                    Some(&self.sdf_scratch.vello_actions),
-                    tile_budget,
-                    &mut vello.main_scene,
-                    &mut vello.resources,
-                )?,
+            let encoded = {
+                let mut sink =
+                    crate::paint::VelloPaintSink::new(&mut vello.main_scene, &mut vello.resources);
+                match partial {
+                    Some(p) => crate::paint::encode_partial(
+                        frame,
+                        p,
+                        scale,
+                        palette,
+                        max_filter_dims,
+                        resolved_filters,
+                        &empty_backdrops,
+                        Some(&self.sdf_scratch.vello_actions),
+                        tile_budget,
+                        &mut sink,
+                    )?,
+                    None => crate::paint::encode(
+                        frame,
+                        scale,
+                        palette,
+                        max_filter_dims,
+                        resolved_filters,
+                        &empty_backdrops,
+                        Some(&self.sdf_scratch.vello_actions),
+                        tile_budget,
+                        &mut sink,
+                    )?,
+                }
             };
             *glyph_fallbacks += encoded.glyph_fallbacks;
             let mut options = RenderOptions::default();
@@ -516,9 +434,9 @@ impl GpuRenderer {
                 .render(
                     &vello.main_scene,
                     &mut vello.resources,
-                    encoder,
+                    recorder.raw_encoder_mut(),
                     RenderTarget {
-                        view: target_view,
+                        view: raw_target_view,
                         depth_view: None,
                     },
                     bindings,
@@ -541,14 +459,15 @@ impl GpuRenderer {
                 && let Some(req_size) = plan.opacity_tex_size
             {
                 self.sdf_opacity
-                    .ensure_gpu(&self.device, self.config.format, sdf.layer_bgl(), req_size)
+                    .ensure_gpu(&self.backend, gpu_fmt, sdf.layer_bgl(), req_size)
                     .map(|(_, bg, _)| bg)
             } else {
                 None
             };
             sdf.encode_runs(
-                encoder,
-                target_view,
+                recorder,
+                target_view_id,
+                opacity_class,
                 post_clear,
                 &self.sdf_batches.post_runs,
                 atlas_bg,
@@ -557,6 +476,41 @@ impl GpuRenderer {
         }
 
         Ok(ops_encoded)
+    }
+
+    /// 经后端无关 [`TextureViewId`] 与 [`WgpuCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`。
+    pub fn render_with_recorder(
+        &mut self,
+        scene: &Scene,
+        target: TextureViewId,
+        recorder: &mut WgpuCommandRecorder,
+    ) -> Result<(), RenderError> {
+        let mut paint = PaintCache::new();
+        self.render_prepared_with_recorder(scene, &mut paint, target, recorder)
+            .map(|_| ())
+    }
+
+    /// 经后端无关 [`TextureViewId`] 与 [`WgpuCommandRecorder`] 用保留绘制记录编码完整帧。
+    pub fn render_prepared_with_recorder(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        target: TextureViewId,
+        recorder: &mut WgpuCommandRecorder,
+    ) -> Result<PaintStats, RenderError> {
+        self.render_prepared_with_omissions_recorder(scene, paint, &[], target, recorder)
+    }
+
+    /// 经后端无关 [`TextureViewId`] 与 [`WgpuCommandRecorder`] 编码完整帧，跳过 `omitted_items`。
+    pub fn render_prepared_with_omissions_recorder(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        omitted_items: &[u32],
+        target: TextureViewId,
+        recorder: &mut WgpuCommandRecorder,
+    ) -> Result<PaintStats, RenderError> {
+        self.render_prepared_with_omissions_inner(scene, paint, omitted_items, target, recorder)
     }
 
     /// 把场景编码进 `encoder`；调用方负责提交。
@@ -602,16 +556,62 @@ impl GpuRenderer {
         target: &TextureView,
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
+        // 声明顺序确保 `recorder` 先于 `adopted` 结束并释放，随后再回收临时视图句柄。
+        // 无论内部是否返回 `Err`，都先调用 `finish_borrowed()` 校验无未闭合通道并消费锁存错误，避免调试期 `Drop` 误触发断言。
+        let adopted = self.backend.adopt_external_view(target);
+        let mut recorder = self.backend.borrow_recorder(encoder);
+        let res = self.render_prepared_with_omissions_inner(
+            scene,
+            paint,
+            omitted_items,
+            adopted.id(),
+            &mut recorder,
+        );
+        let finish = recorder.finish_borrowed();
+        let stats = res?;
+        finish.map_err(|error| RenderError::Render {
+            message: error.to_string(),
+        })?;
+        Ok(stats)
+    }
+
+    fn render_prepared_with_omissions_inner<R: WgpuVelloBridge>(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        omitted_items: &[u32],
+        target_view_id: TextureViewId,
+        recorder: &mut R,
+    ) -> Result<PaintStats, RenderError> {
         let mut stats = paint.prepare_with_omissions(scene, omitted_items);
         let frame = paint.frame().ok_or_else(|| RenderError::Render {
             message: String::from("the paint cache has no prepared frame"),
         })?;
+        let raw_target = self
+            .backend
+            .raw_texture_view(target_view_id)
+            .ok_or_else(|| RenderError::Render {
+                message: format!("unknown target texture view id {}", target_view_id.raw()),
+            })?;
+        let target_tex = raw_target.texture();
+        let expected_fmt = self.config.format();
+        if target_tex.format() != expected_fmt {
+            return Err(RenderError::Render {
+                message: format!(
+                    "target texture format {:?} does not match renderer config format {:?}",
+                    target_tex.format(),
+                    expected_fmt
+                ),
+            });
+        }
+        let target_tex_size = (target_tex.width(), target_tex.height());
         let palette = frame.palette;
+        let gpu_fmt = self.config.gpu_format();
         // 绑定只包含本帧实际绘制的图像；占位与不可见元素不上传纹理。
         let mut bindings = self.sync_image_textures(frame)?;
         let device_max = self
-            .device
-            .limits()
+            .backend
+            .capabilities()
             .max_texture_dimension_2d
             .min(u32::from(u16::MAX));
         // 窗口尺寸之外预留 512px 滤镜外扩余量（仍受设备 `max_texture_dimension_2d` 约束），
@@ -637,25 +637,25 @@ impl GpuRenderer {
             self.last_sdf_stats = (0, 0);
             self.last_sdf_sprites = 0;
             self.sdf_opacity.note_idle_frame();
-            let vello = self.vello.get_or_insert_with(|| {
-                vello_state::VelloState::new(&self.device, &self.queue, self.config)
-            });
-            let target_tex = target.texture();
-            let depth_w = u16::try_from(target_tex.width()).unwrap_or(self.config.width);
-            let depth_h = u16::try_from(target_tex.height()).unwrap_or(self.config.height);
+            let vello = self
+                .vello
+                .get_or_insert_with(|| vello_state::VelloState::new(&self.backend, self.config));
+            let depth_w = u16::try_from(target_tex_size.0).unwrap_or(self.config.width);
+            let depth_h = u16::try_from(target_tex_size.1).unwrap_or(self.config.height);
             let depth_view =
                 ensure_depth_view_with(&mut self.depth, &vello.renderer, depth_w, depth_h);
             let encoded = backdrop_graph::render_frame_with_backdrops(
-                &self.device,
-                &self.queue,
-                self.config.format,
+                &self.backend,
+                gpu_fmt,
                 (self.config.width, self.config.height),
                 (max_filter_w, max_filter_h),
                 scene.viewport().scale(),
                 frame,
-                target,
+                target_view_id,
+                None,
+                &raw_target,
                 Some(&depth_view),
-                encoder,
+                recorder,
                 &mut vello.renderer,
                 &mut vello.resources,
                 &mut self.filter_pipelines,
@@ -668,13 +668,12 @@ impl GpuRenderer {
         }
 
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
-            let vello = self.vello.get_or_insert_with(|| {
-                vello_state::VelloState::new(&self.device, &self.queue, self.config)
-            });
+            let vello = self
+                .vello
+                .get_or_insert_with(|| vello_state::VelloState::new(&self.backend, self.config));
             filter_graph::execute_filter_graph(
-                &self.device,
-                &self.queue,
-                self.config.format,
+                &self.backend,
+                gpu_fmt,
                 (self.config.width, self.config.height),
                 (max_filter_w, max_filter_h),
                 scene.viewport().scale(),
@@ -704,15 +703,53 @@ impl GpuRenderer {
             None,
             None,
             &bindings,
-            target,
+            target_view_id,
+            &raw_target,
+            target_tex_size,
+            TargetOpacityClass::OpaqueScanout,
             true,
-            encoder,
+            recorder,
             &mut glyph_fallbacks,
             &mut tile_budget,
         )?;
         stats.set_glyph_fallbacks(glyph_fallbacks);
         stats.set_ops_encoded(ops_encoded, false);
         Ok(stats)
+    }
+
+    /// 经后端无关 [`WgpuCommandRecorder`] 使用事务性持久目标 [`PersistentTarget`] 编码本帧。
+    pub fn render_prepared_persistent_with_recorder(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        persistent: &mut PersistentTarget,
+        recorder: &mut WgpuCommandRecorder,
+    ) -> Result<PaintStats, RenderError> {
+        self.render_prepared_persistent_with_omissions_recorder(
+            scene,
+            paint,
+            &[],
+            persistent,
+            recorder,
+        )
+    }
+
+    /// 经后端无关 [`WgpuCommandRecorder`] 使用事务性持久目标编码本帧，并跳过 `omitted_items`。
+    pub fn render_prepared_persistent_with_omissions_recorder(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        omitted_items: &[u32],
+        persistent: &mut PersistentTarget,
+        recorder: &mut WgpuCommandRecorder,
+    ) -> Result<PaintStats, RenderError> {
+        self.render_prepared_persistent_with_omissions_inner(
+            scene,
+            paint,
+            omitted_items,
+            persistent,
+            recorder,
+        )
     }
 
     /// 用事务性持久目标 [`PersistentTarget`] 编码本帧：前置条件全部满足时走 damage-closed 局部编码：
@@ -743,21 +780,47 @@ impl GpuRenderer {
         persistent: &mut PersistentTarget,
         encoder: &mut CommandEncoder,
     ) -> Result<PaintStats, RenderError> {
+        let mut recorder = self.backend.borrow_recorder(encoder);
+        let res = self.render_prepared_persistent_with_omissions_inner(
+            scene,
+            paint,
+            omitted_items,
+            persistent,
+            &mut recorder,
+        );
+        let finish = recorder.finish_borrowed();
+        let stats = res?;
+        finish.map_err(|error| RenderError::Render {
+            message: error.to_string(),
+        })?;
+        Ok(stats)
+    }
+
+    fn render_prepared_persistent_with_omissions_inner<R: WgpuVelloBridge>(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        omitted_items: &[u32],
+        persistent: &mut PersistentTarget,
+        recorder: &mut R,
+    ) -> Result<PaintStats, RenderError> {
         let mut stats = paint.prepare_with_omissions(scene, omitted_items);
         let frame = paint.frame().ok_or_else(|| RenderError::Render {
             message: String::from("the paint cache has no prepared frame"),
         })?;
         let palette = frame.palette;
         let scale = scene.viewport().scale();
-        persistent.ensure_compatible_for_epoch(
-            &self.device,
+        let gpu_fmt = self.config.gpu_format();
+        let persistent_view_id = persistent.ensure_compatible_for_epoch(
+            &self.backend,
             self.epoch,
             self.config.width,
             self.config.height,
-            self.config.format,
+            gpu_fmt,
             scale,
             palette,
         );
+        let persistent_tex_size = persistent.alloc_size();
         let effective_damage = persistent.effective_damage(stats.damage(), scene.viewport());
         // 在任何 GPU 编码或提交前先登记未提交脏区，确保中途出错或跳过提交时绝不丢脏。
         persistent.note_uncommitted(stats.damage(), scene.viewport());
@@ -789,8 +852,8 @@ impl GpuRenderer {
 
         let mut bindings = self.sync_image_textures(frame)?;
         let device_max = self
-            .device
-            .limits()
+            .backend
+            .capabilities()
             .max_texture_dimension_2d
             .min(u32::from(u16::MAX));
         let max_filter_w = 4096_u32
@@ -814,12 +877,11 @@ impl GpuRenderer {
         if let Some(plan) = partial_plan {
             let resolved_filters = if !plan.active_filter_spans.is_empty() {
                 let vello = self.vello.get_or_insert_with(|| {
-                    vello_state::VelloState::new(&self.device, &self.queue, self.config)
+                    vello_state::VelloState::new(&self.backend, self.config)
                 });
                 filter_graph::execute_filter_graph(
-                    &self.device,
-                    &self.queue,
-                    self.config.format,
+                    &self.backend,
+                    gpu_fmt,
                     (self.config.width, self.config.height),
                     (max_filter_w, max_filter_h),
                     scale,
@@ -848,7 +910,7 @@ impl GpuRenderer {
                 palette,
                 (self.config.width, self.config.height),
                 device_max,
-                self.config.format,
+                gpu_fmt,
                 &resolved_filters,
                 Some(&plan),
                 &mut self.sdf_atlas,
@@ -867,38 +929,26 @@ impl GpuRenderer {
                 );
                 self.last_sdf_sprites = self.sdf_batches.total_sprites();
                 persistent.note_scratch_unused();
-                let target_view = persistent
-                    .view()
-                    .expect("ensure_compatible initialized view");
-                let dst_tex = target_view.texture();
-                let target_tex_size = (dst_tex.width(), dst_tex.height());
-                let sdf = self.sdf_pipelines.get_or_insert_with(|| {
-                    sdf_pipeline::SdfPipelines::new(&self.device, self.config.format)
-                });
+                let sdf = self
+                    .sdf_pipelines
+                    .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
                 let atlas_bg = if self.sdf_batches.total_sprites() > 0 {
-                    self.sdf_atlas
-                        .flush_to_gpu(&self.device, &self.queue, sdf.atlas_bgl())
+                    self.sdf_atlas.flush_to_gpu(&self.backend, sdf.atlas_bgl())
                 } else {
                     self.sdf_atlas.bind_group()
                 };
                 let opacity_gpu = if self.sdf_batches.has_opacity()
                     && let Some(req_size) = h.opacity_tex_size
                 {
-                    self.sdf_opacity.ensure_gpu(
-                        &self.device,
-                        self.config.format,
-                        sdf.layer_bgl(),
-                        req_size,
-                    )
+                    self.sdf_opacity
+                        .ensure_gpu(&self.backend, gpu_fmt, sdf.layer_bgl(), req_size)
                 } else {
                     self.sdf_opacity.note_idle_frame();
                     None
                 };
                 let opacity_size = opacity_gpu.map(|(_, _, sz)| sz);
                 sdf.upload_frame(
-                    &self.device,
-                    &self.queue,
-                    target_tex_size,
+                    persistent_tex_size,
                     palette.background,
                     opacity_size,
                     true,
@@ -906,7 +956,7 @@ impl GpuRenderer {
                 );
                 if let Some((op_view, _, _)) = opacity_gpu {
                     sdf.encode_opacity_pass(
-                        encoder,
+                        recorder,
                         op_view,
                         &self.sdf_batches.opacity_runs,
                         atlas_bg,
@@ -923,8 +973,9 @@ impl GpuRenderer {
                     })
                     .collect();
                 sdf.encode_runs_scissored(
-                    encoder,
-                    target_view,
+                    recorder,
+                    persistent_view_id,
+                    TargetOpacityClass::OpaqueScanout,
                     &clear_rects,
                     &self.sdf_batches.pre_runs,
                     &self.sdf_batches.post_runs,
@@ -936,7 +987,9 @@ impl GpuRenderer {
                 return Ok(stats);
             }
 
-            let (_, scratch_view) = persistent.ensure_scratch(&self.device);
+            let (_scratch_id, scratch_view_id, scratch_raw_ref) =
+                persistent.ensure_scratch(&self.backend);
+            let scratch_raw = scratch_raw_ref.clone();
             let ops_encoded = self.execute_hybrid_target(
                 frame,
                 scale,
@@ -947,45 +1000,38 @@ impl GpuRenderer {
                 Some(&plan),
                 Some(hybrid),
                 &bindings,
-                scratch_view,
+                scratch_view_id,
+                &scratch_raw,
+                persistent_tex_size,
+                TargetOpacityClass::AlphaBearing,
                 false,
-                encoder,
+                recorder,
                 &mut glyph_fallbacks,
                 &mut tile_budget,
             )?;
             stats.set_glyph_fallbacks(glyph_fallbacks);
             stats.set_ops_encoded(ops_encoded, true);
 
-            if let Some((scratch_tex, target_tex)) = persistent.scratch_and_target() {
+            if let Some((scratch_tex_id, target_tex_id)) = persistent.scratch_and_target_ids() {
                 for rect in &plan.clear_rects {
                     let w = u32::from(rect.x1.saturating_sub(rect.x0));
                     let h = u32::from(rect.y1.saturating_sub(rect.y0));
                     if w == 0 || h == 0 {
                         continue;
                     }
-                    let origin = wgpu::Origin3d {
-                        x: u32::from(rect.x0),
-                        y: u32::from(rect.y0),
-                        z: 0,
-                    };
-                    encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: scratch_tex,
+                    let origin = Origin3d::d2(u32::from(rect.x0), u32::from(rect.y0));
+                    recorder.copy_texture_region(
+                        TextureCopyOrigin {
+                            texture: scratch_tex_id,
                             mip_level: 0,
                             origin,
-                            aspect: wgpu::TextureAspect::All,
                         },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: target_tex,
+                        TextureCopyOrigin {
+                            texture: target_tex_id,
                             mip_level: 0,
                             origin,
-                            aspect: wgpu::TextureAspect::All,
                         },
-                        wgpu::Extent3d {
-                            width: w,
-                            height: h,
-                            depth_or_array_layers: 1,
-                        },
+                        Extent3d::d2(w, h),
                     );
                 }
             }
@@ -993,28 +1039,30 @@ impl GpuRenderer {
         }
 
         // 任一局部编码前置条件未满足：全帧重建写入持久目标。
+        let target_raw = persistent
+            .view()
+            .expect("ensure_compatible initialized view")
+            .clone();
         if filter_graph::frame_has_active_backdrops(frame) {
             self.last_sdf_stats = (0, 0);
             self.last_sdf_sprites = 0;
             self.sdf_opacity.note_idle_frame();
-            let vello = self.vello.get_or_insert_with(|| {
-                vello_state::VelloState::new(&self.device, &self.queue, self.config)
-            });
-            let persistent_depth = persistent.ensure_depth_view(&self.device).clone();
-            let target_view = persistent
-                .view()
-                .expect("ensure_compatible initialized view");
+            let vello = self
+                .vello
+                .get_or_insert_with(|| vello_state::VelloState::new(&self.backend, self.config));
+            let persistent_depth = persistent.ensure_depth_view(&self.backend).clone();
             let encoded = backdrop_graph::render_frame_with_backdrops(
-                &self.device,
-                &self.queue,
-                self.config.format,
+                &self.backend,
+                gpu_fmt,
                 (self.config.width, self.config.height),
                 (max_filter_w, max_filter_h),
                 scale,
                 frame,
-                target_view,
+                persistent_view_id,
+                persistent.texture_id(),
+                &target_raw,
                 Some(&persistent_depth),
-                encoder,
+                recorder,
                 &mut vello.renderer,
                 &mut vello.resources,
                 &mut self.filter_pipelines,
@@ -1026,18 +1074,13 @@ impl GpuRenderer {
             return Ok(stats);
         }
 
-        let target_view = persistent
-            .view()
-            .expect("ensure_compatible initialized view");
-
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
-            let vello = self.vello.get_or_insert_with(|| {
-                vello_state::VelloState::new(&self.device, &self.queue, self.config)
-            });
+            let vello = self
+                .vello
+                .get_or_insert_with(|| vello_state::VelloState::new(&self.backend, self.config));
             filter_graph::execute_filter_graph(
-                &self.device,
-                &self.queue,
-                self.config.format,
+                &self.backend,
+                gpu_fmt,
                 (self.config.width, self.config.height),
                 (max_filter_w, max_filter_h),
                 scale,
@@ -1067,9 +1110,12 @@ impl GpuRenderer {
             None,
             None,
             &bindings,
-            target_view,
+            persistent_view_id,
+            &target_raw,
+            persistent_tex_size,
+            TargetOpacityClass::OpaqueScanout,
             true,
-            encoder,
+            recorder,
             &mut glyph_fallbacks,
             &mut tile_budget,
         )?;
@@ -1189,7 +1235,7 @@ impl GpuRenderer {
             && cached.epoch == self.epoch
         {
             cached.last_used_frame = cur_seq;
-            return Ok(cached.view.clone());
+            return Ok(cached.raw_view.clone());
         }
         // 代际过期或从未上传：旧条目属于已废弃的设备对象，先移除再重建。
         self.images.remove(&handle.id());
@@ -1202,7 +1248,7 @@ impl GpuRenderer {
         asset: &ImageAsset,
         cur_seq: u64,
     ) -> Result<TextureView, RenderError> {
-        let limit = self.device.limits().max_texture_dimension_2d;
+        let limit = self.backend.capabilities().max_texture_dimension_2d;
         if handle.width() > limit || handle.height() > limit {
             return Err(RenderError::ImageTooLarge {
                 width: handle.width(),
@@ -1210,43 +1256,67 @@ impl GpuRenderer {
                 limit,
             });
         }
-        let size = wgpu::Extent3d {
-            width: handle.width(),
-            height: handle.height(),
-            depth_or_array_layers: 1,
-        };
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("zenui image texture"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        // 规范化像素是行紧凑的 RGBA8；`write_texture` 不要求 256 字节行对齐。
-        self.queue.write_texture(
-            texture.as_image_copy(),
+        let texture = self
+            .backend
+            .create_texture(&GpuTextureDescriptor::d2(
+                Some("zenui image texture"),
+                handle.width(),
+                handle.height(),
+                GpuTextureFormat::Rgba8Unorm,
+                GpuTextureUsages::TEXTURE_BINDING | GpuTextureUsages::COPY_DST,
+            ))
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
+        // 规范化像素是行紧凑的 RGBA8；`write_texture_region` 不要求 256 字节行对齐。
+        if let Err(error) = self.backend.write_texture_region(
+            TextureCopyOrigin {
+                texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+            },
             asset.pixels(),
-            wgpu::TexelCopyBufferLayout {
+            TextureDataLayout {
                 offset: 0,
-                bytes_per_row: Some(handle.width() * 4),
+                bytes_per_row: handle.width() * 4,
                 rows_per_image: Some(handle.height()),
             },
-            size,
-        );
-        let view = texture.create_view(&Default::default());
+            Extent3d::d2(handle.width(), handle.height()),
+        ) {
+            self.backend.destroy_texture(texture);
+            return Err(RenderError::Render {
+                message: error.to_string(),
+            });
+        }
+        let view_id = match self
+            .backend
+            .create_texture_view(texture, &GpuTextureViewDescriptor::default())
+        {
+            Ok(v) => v,
+            Err(error) => {
+                self.backend.destroy_texture(texture);
+                return Err(RenderError::Render {
+                    message: error.to_string(),
+                });
+            }
+        };
+        let raw_view = self
+            .backend
+            .raw_texture_view(view_id)
+            .expect("image texture raw view");
         self.images.insert(
             handle.id(),
             CachedImageTexture {
+                device: self.backend.clone(),
                 epoch: self.epoch,
                 last_used_frame: cur_seq,
-                view: view.clone(),
+                texture,
+                view_id,
+                raw_view: raw_view.clone(),
             },
         );
         self.image_uploads += 1;
-        Ok(view)
+        Ok(raw_view)
     }
 }
 
@@ -1261,73 +1331,6 @@ pub(super) fn reset_vello_scene(scene: &mut vello_gpu::Scene, width: u16, height
         scene.reset_and_resize(w, h);
     }
 }
-
-/// GPU 渲染失败；没有 panics。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RenderError {
-    /// 没有可用的 wgpu 适配器。
-    NoAdapter,
-    /// 适配器拒绝创建设备。
-    NoDevice {
-        /// 底层错误描述。
-        message: String,
-    },
-    /// 目标格式不是受支持的 BGRA 格式。
-    UnsupportedFormat {
-        /// 被拒绝的格式。
-        format: TextureFormat,
-    },
-    /// 目标尺寸为零。
-    InvalidTargetSize {
-        /// 请求的物理宽度。
-        width: u16,
-        /// 请求的物理高度。
-        height: u16,
-    },
-    /// 图像超出设备允许的 2D 纹理尺寸。
-    ImageTooLarge {
-        /// 图像像素宽度。
-        width: u32,
-        /// 图像像素高度。
-        height: u32,
-        /// 当前设备的最大 2D 纹理边长。
-        limit: u32,
-    },
-    /// vello 或 glifo 渲染失败。
-    Render {
-        /// 底层错误描述。
-        message: String,
-    },
-}
-
-impl fmt::Display for RenderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoAdapter => f.write_str("no usable wgpu adapter"),
-            Self::NoDevice { message } => write!(f, "wgpu device creation failed: {message}"),
-            Self::UnsupportedFormat { format } => {
-                write!(f, "unsupported render target format {format:?}")
-            }
-            Self::InvalidTargetSize { width, height } => {
-                write!(
-                    f,
-                    "render target size must be non-zero, got {width}x{height}"
-                )
-            }
-            Self::ImageTooLarge {
-                width,
-                height,
-                limit,
-            } => write!(
-                f,
-                "image {width}x{height} exceeds the maximum texture size {limit}"
-            ),
-            Self::Render { message } => write!(f, "GPU rendering failed: {message}"),
-        }
-    }
-}
-
-impl Error for RenderError {}
 
 /// 场景解析后的颜色字面值到 RGBA 字节。
 ///

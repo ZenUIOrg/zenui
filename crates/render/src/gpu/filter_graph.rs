@@ -18,7 +18,7 @@ use vello_gpu::peniko::ImageQuality;
 use vello_gpu::{
     ClearSettings, RenderOptions, RenderTarget, TargetInit, TextureBindings, TextureId,
 };
-use wgpu::{CommandEncoderDescriptor, Device, Queue, TextureFormat};
+use zenui_gpu::{RenderDevice, TextureFormat};
 use zenui_style::cascade::FilterOp;
 
 use crate::gpu::RenderError;
@@ -34,6 +34,8 @@ use super::filter_schedule::schedule_gaussian_blur;
 pub(super) use super::filter_schedule::{
     PoolSizes, coalesce_independent_slot_passes, schedule_slot_passes_with_edge,
 };
+use super::wgpu_backend::WgpuDevice;
+use super::wgpu_recorder::WgpuVelloBridge;
 
 /// 滤镜离屏图集专用 `TextureId` 高位保留段，与用户图像 `ImageHandle` 单调递增编号永久隔离。
 pub(super) const FILTER_ATLAS_TEXTURE_ID_BASE: u64 = 1_u64 << 63;
@@ -300,8 +302,7 @@ pub(crate) fn planned_resolved_filter_spans(
 /// 为当前帧中全部（或 `allowed_spans` 指定的）活跃 CSS `filter` / `mask` 效果组执行自底向上 WGSL Render-Graph 合成。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_filter_graph(
-    device: &Device,
-    queue: &Queue,
+    device: &WgpuDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
     max_filter_dims: (u32, u32),
@@ -320,7 +321,6 @@ pub(super) fn execute_filter_graph(
     let mut output_page_idx = 0usize;
     let ran = execute_filter_graph_into(
         device,
-        queue,
         format,
         viewport_phys,
         max_filter_dims,
@@ -355,8 +355,7 @@ pub(super) fn execute_filter_graph(
 /// 供 `execute_filter_graph` 与 `backdrop_graph` 共用的作用域离屏滤波/蒙版执行器。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_filter_graph_into(
-    device: &Device,
-    queue: &Queue,
+    device: &WgpuDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
     max_filter_dims: (u32, u32),
@@ -375,7 +374,7 @@ pub(super) fn execute_filter_graph_into(
     tile_budget: &mut usize,
 ) -> Result<bool, RenderError> {
     let max_dim = device
-        .limits()
+        .capabilities()
         .max_texture_dimension_2d
         .min(u32::from(u16::MAX))
         .min(max_filter_dims.0.max(max_filter_dims.1))
@@ -396,7 +395,7 @@ pub(super) fn execute_filter_graph_into(
     let pipes = pipelines.get_or_insert_with(|| FilterPipelines::new(device, format));
     pipes.note_active_frame();
 
-    // 3. 按深度从叶到根执行；每张图集页独立 `sub_encoder -> queue.submit()`，杜绝字形图集竞态。
+    // 3. 按深度从叶到根执行；每张图集页独立 `recorder -> submit()`，杜绝字形图集竞态。
     for tasks in by_depth {
         if tasks.is_empty() {
             continue;
@@ -408,16 +407,16 @@ pub(super) fn execute_filter_graph_into(
             let needs_c = packed_tasks.iter().any(|p| task_needs_scratch_c(&p.task));
             let any_mask = packed_tasks.iter().any(|p| p.task.has_mask);
 
-            pipes.ensure_scratch_a(device, atlas_w, atlas_h);
-            pipes.ensure_scratch_b(device, atlas_w, atlas_h);
+            pipes.ensure_scratch_a(atlas_w, atlas_h);
+            pipes.ensure_scratch_b(atlas_w, atlas_h);
             if needs_c {
-                pipes.ensure_scratch_c(device, atlas_w, atlas_h);
+                pipes.ensure_scratch_c(atlas_w, atlas_h);
             }
-            pipes.ensure_level_output(device, page_idx, atlas_w, atlas_h);
+            pipes.ensure_level_output(page_idx, atlas_w, atlas_h);
 
-            let (tex_a_w, tex_a_h) = {
+            let (tex_a_w, tex_a_h, scratch_a_view_id) = {
                 let a = pipes.scratch_a.as_ref().expect("scratch A allocated");
-                (a.width, a.height)
+                (a.width, a.height, a.view)
             };
 
             // 3a. 将本页全部 slot 编码进复用的 `vello_gpu::Scene` 并光栅化到 `scratch_a`。
@@ -431,6 +430,8 @@ pub(super) fn execute_filter_graph_into(
                     f64::from(pt.slot.x1()),
                     f64::from(pt.slot.y1()),
                 );
+                let mut sink =
+                    crate::paint::VelloPaintSink::new(&mut pipes.offscreen_scene, resources);
                 let fallbacks = crate::paint::encode_filtered_span_offscreen(
                     frame,
                     &child_spans,
@@ -443,28 +444,28 @@ pub(super) fn execute_filter_graph_into(
                     resolved,
                     resolved_backdrops,
                     tile_budget,
-                    &mut pipes.offscreen_scene,
-                    resources,
+                    &mut sink,
                 )?;
                 *glyph_fallbacks += fallbacks;
             }
 
-            let mut sub_encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("zenui filter depth encoder"),
-            });
+            let mut sub_recorder =
+                device.create_command_recorder(Some("zenui filter depth encoder"));
             {
                 let mut options = RenderOptions::default();
                 options.target_init = TargetInit::Clear(ClearSettings::Viewport {
                     color: AlphaColor::TRANSPARENT,
                 });
-                let scratch_a_view = &pipes.scratch_a.as_ref().expect("scratch A").view;
+                let scratch_a_raw = device
+                    .raw_texture_view(scratch_a_view_id)
+                    .expect("scratch A raw view");
                 vello
                     .render(
                         &pipes.offscreen_scene,
                         resources,
-                        &mut sub_encoder,
+                        sub_recorder.raw_encoder_mut(),
                         RenderTarget {
-                            view: scratch_a_view,
+                            view: &scratch_a_raw,
                             depth_view: None,
                         },
                         bindings,
@@ -526,13 +527,12 @@ pub(super) fn execute_filter_graph_into(
             let scheduled = coalesce_independent_slot_passes(&slot_queues);
 
             // 3c. Phase B：在任何 render pass 录制前一次性上传 Uniform。
-            pipes.upload_staged_uniforms(device, queue);
+            pipes.upload_staged_uniforms();
 
             // 3d. Phase C：按同目标合并 `RenderPass` 并复用持久化 `BindGroup` 录制全部 WGSL 滤镜 pass。
             let mut cleared_output = false;
             pipes.encode_scheduled_passes(
-                device,
-                &mut sub_encoder,
+                &mut sub_recorder,
                 &scheduled,
                 false,
                 page_idx,
@@ -540,13 +540,15 @@ pub(super) fn execute_filter_graph_into(
             );
 
             // 3e. 立即提交本深度页，使离屏内容与字形图集均已落盘。
-            queue.submit(Some(sub_encoder.finish()));
+            let cmd = device.finish_recorder(sub_recorder);
+            device.submit(cmd).map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
 
             // 3f. 若本页存在 CSS `mask-*` 任务，按 W3C 顺序在滤镜之后执行多层蒙版合成并写入 `LevelOutput`。
             if any_mask {
                 super::backdrop_graph::execute_mask_page(
                     device,
-                    queue,
                     scale,
                     frame,
                     &packed_tasks,
@@ -563,7 +565,10 @@ pub(super) fn execute_filter_graph_into(
                 )?;
             }
 
-            bindings.insert(tex_id, pipes.level_outputs[page_idx].view.clone());
+            let out_raw = device
+                .raw_texture_view(pipes.level_outputs[page_idx].view)
+                .expect("level output raw view");
+            bindings.insert(tex_id, out_raw);
 
             for pt in packed_tasks {
                 let region = vello_gpu::RectU16::new(
@@ -575,7 +580,7 @@ pub(super) fn execute_filter_graph_into(
                 resolved.insert(
                     pt.task.span_idx,
                     ResolvedFilterSlot {
-                        texture_id: tex_id,
+                        texture_id: tex_id.0,
                         region,
                         composite_transform: pt.task.composite_transform,
                         width: pt.task.slot_w,

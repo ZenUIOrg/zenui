@@ -5,12 +5,13 @@
 //! 经单次 `LoadOp::Clear(TRANSPARENT)` `RenderPass` 光栅化后，在主目标上按精确 Z-order
 //! 以 1:1 最近邻采样乘以 `eff.opacity` 贴回——彻底遵循 CSS Compositing 1 隔离语义且零 Vello 唤醒。
 
-use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindingResource,
-    Device, Extent3d, FilterMode, MipmapFilterMode, Sampler, SamplerDescriptor, Texture,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-    TextureViewDescriptor,
+use zenui_gpu::{
+    AddressMode, BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId,
+    BindSlotResource, FilterMode, RenderDevice, SamplerDescriptor, SamplerId, TextureDescriptor,
+    TextureFormat, TextureId, TextureUsages, TextureViewId, TransientResourceRole,
 };
+
+use super::wgpu_backend::WgpuDevice;
 
 const BUCKET_PX: u32 = 256;
 const MAX_OPACITY_ATLAS_DIM: u32 = 2048;
@@ -33,13 +34,23 @@ pub(super) struct OpacitySlotAlloc {
 }
 
 struct OpacityGpuTexture {
-    texture: Texture,
-    view: TextureView,
-    _sampler: Sampler,
-    bind_group: BindGroup,
+    device: WgpuDevice,
+    texture: TextureId,
+    view: TextureViewId,
+    sampler: SamplerId,
+    bind_group: BindGroupId,
     width: u32,
     height: u32,
     format: TextureFormat,
+}
+
+impl Drop for OpacityGpuTexture {
+    fn drop(&mut self) {
+        self.device.destroy_bind_group(self.bind_group);
+        self.device.destroy_sampler(self.sampler);
+        self.device
+            .release_transient_texture(self.texture, self.view);
+    }
 }
 
 /// 跨帧复用的纯 SDF 不透明度离屏纹理池与货架规划器。
@@ -164,11 +175,11 @@ impl SdfOpacityScratch {
     /// 增量规划快路径再次命中不透明度组时也能立即按原槽位尺寸无损重建 GPU 纹理与绑定组。
     pub(super) fn ensure_gpu(
         &mut self,
-        device: &Device,
+        device: &WgpuDevice,
         format: TextureFormat,
-        bgl: &BindGroupLayout,
+        bgl: BindSlotLayoutId,
         req_size: (u32, u32),
-    ) -> Option<(&TextureView, &BindGroup, (u32, u32))> {
+    ) -> Option<(TextureViewId, BindGroupId, (u32, u32))> {
         let (tw, th) = req_size;
         if tw == 0 || th == 0 {
             return None;
@@ -179,49 +190,51 @@ impl SdfOpacityScratch {
             .as_ref()
             .is_some_and(|g| g.width == tw && g.height == th && g.format == format);
         if !reuse {
-            let texture = device.create_texture(&TextureDescriptor {
-                label: Some("zenui sdf opacity scratch"),
-                size: Extent3d {
-                    width: tw,
-                    height: th,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&TextureViewDescriptor::default());
-            let sampler = device.create_sampler(&SamplerDescriptor {
-                label: Some("zenui sdf opacity nearest"),
-                address_mode_u: AddressMode::ClampToEdge,
-                address_mode_v: AddressMode::ClampToEdge,
-                address_mode_w: AddressMode::ClampToEdge,
-                mag_filter: FilterMode::Nearest,
-                min_filter: FilterMode::Nearest,
-                mipmap_filter: MipmapFilterMode::Nearest,
-                ..Default::default()
-            });
-            let bind_group = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("zenui sdf opacity bg"),
-                layout: bgl,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(&view),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Sampler(&sampler),
-                    },
-                ],
-            });
+            self.gpu = None;
+            let (texture, view) = device
+                .acquire_transient_texture(
+                    TransientResourceRole::IsolationLayer,
+                    &TextureDescriptor::d2(
+                        Some("zenui sdf opacity scratch"),
+                        tw,
+                        th,
+                        format,
+                        TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    ),
+                )
+                .expect("opacity scratch texture");
+            let sampler = device
+                .create_sampler(&SamplerDescriptor {
+                    label: Some("zenui sdf opacity nearest"),
+                    address_mode_u: AddressMode::ClampToEdge,
+                    address_mode_v: AddressMode::ClampToEdge,
+                    address_mode_w: AddressMode::ClampToEdge,
+                    mag_filter: FilterMode::Nearest,
+                    min_filter: FilterMode::Nearest,
+                    mipmap_filter: FilterMode::Nearest,
+                })
+                .expect("opacity sampler");
+            let bind_group = device
+                .create_bind_group(&BindGroupDescriptor {
+                    label: Some("zenui sdf opacity bg"),
+                    layout: bgl,
+                    entries: &[
+                        BindSlotEntry {
+                            binding: 0,
+                            resource: BindSlotResource::TextureView(view),
+                        },
+                        BindSlotEntry {
+                            binding: 1,
+                            resource: BindSlotResource::Sampler(sampler),
+                        },
+                    ],
+                })
+                .expect("opacity bind group");
             self.gpu = Some(OpacityGpuTexture {
+                device: device.clone(),
                 texture,
                 view,
-                _sampler: sampler,
+                sampler,
                 bind_group,
                 width: tw,
                 height: th,
@@ -229,8 +242,7 @@ impl SdfOpacityScratch {
             });
         }
         let g = self.gpu.as_ref().expect("opacity gpu initialized");
-        let _ = &g.texture;
-        Some((&g.view, &g.bind_group, (g.width, g.height)))
+        Some((g.view, g.bind_group, (g.width, g.height)))
     }
 
     /// 连续 60 帧无隔离不透明度组时自动回收离屏纹理，零稳态显存残留。

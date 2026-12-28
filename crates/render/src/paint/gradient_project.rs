@@ -9,9 +9,9 @@
 
 use std::f64::consts::PI;
 
-use vello_gpu::color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Srgb};
-use vello_gpu::kurbo::{Point as KurboPoint, Rect as KurboRect};
-use vello_gpu::peniko::{ColorStop, ColorStops, Extend};
+use vello_common::color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Srgb};
+use vello_common::kurbo::{Point as KurboPoint, Rect as KurboRect};
+use vello_common::peniko::{ColorStop, ColorStops, Extend};
 use zenui_style::cascade::{BackgroundRepeatAxis, BackgroundRepeatLayer};
 
 use super::PaintScale;

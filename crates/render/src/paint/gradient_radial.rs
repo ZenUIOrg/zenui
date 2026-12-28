@@ -7,9 +7,11 @@
 
 use std::collections::VecDeque;
 
-use vello_gpu::color::{ColorSpaceTag, HueDirection, Srgb};
-use vello_gpu::kurbo::{Affine, BezPath, Ellipse, Point as KurboPoint, Rect as KurboRect, Shape};
-use vello_gpu::peniko::{
+use vello_common::color::{ColorSpaceTag, HueDirection, Srgb};
+use vello_common::kurbo::{
+    Affine, BezPath, Ellipse, Point as KurboPoint, Rect as KurboRect, Shape,
+};
+use vello_common::peniko::{
     BlendMode, ColorStops, Compose, Extend, Fill, Gradient, GradientKind, Mix,
 };
 use zenui_style::cascade::{ObjectPositionVal, RadialExtent, RadialShape, RadialSize};
@@ -32,6 +34,7 @@ use super::gradient_subdiv::{
     push_split_y,
 };
 use super::shape::append_path;
+use super::sink::PaintSink;
 
 /// 单个居中同心椭圆环带瓦片组允许推送的最大串行 `Compose::Plus` 混合批次上限。
 pub(super) const MAX_RADIAL_RING_BATCHES: usize = 32;
@@ -647,8 +650,8 @@ pub(super) fn collect_radial_ring_leaves(
 
 /// 将 `AdaptivePlan::RadialRings` 按模瓦片分批 + 物理分离同心椭圆环带 + `Compose::Plus` 零接缝绘制。
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_radial_rings(
-    target: &mut vello_gpu::Scene,
+pub(super) fn emit_radial_rings<S: PaintSink>(
+    target: &mut S,
     repeating: bool,
     shape: RadialShape,
     size: RadialSize,
@@ -686,40 +689,38 @@ pub(super) fn emit_radial_rings(
     let curve_tol = (0.1 / paint_scale.max_scale().max(1.0)).clamp(1e-6, 0.1);
     let (s_x, s_y) = strides;
 
-    let draw_paint_rect =
-        |target: &mut vello_gpu::Scene, paint: &OverlayPaint, r: KurboRect| match paint {
-            OverlayPaint::Solid(c) => {
-                target.set_paint(*c);
-                target.fill_rect(&r);
+    let draw_paint_rect = |target: &mut S, paint: &OverlayPaint, r: KurboRect| match paint {
+        OverlayPaint::Solid(c) => {
+            target.set_paint(*c);
+            target.fill_rect(&r);
+        }
+        OverlayPaint::Gradient(g, xf) => {
+            if *xf != Affine::IDENTITY {
+                target.set_paint_transform(*xf);
             }
-            OverlayPaint::Gradient(g, xf) => {
-                if *xf != Affine::IDENTITY {
-                    target.set_paint_transform(*xf);
-                }
-                target.set_paint((**g).clone());
-                target.fill_rect(&r);
-                if *xf != Affine::IDENTITY {
-                    target.reset_paint_transform();
-                }
+            target.set_paint((**g).clone());
+            target.fill_rect(&r);
+            if *xf != Affine::IDENTITY {
+                target.reset_paint_transform();
             }
-        };
-    let draw_paint_path =
-        |target: &mut vello_gpu::Scene, paint: &OverlayPaint, path: &BezPath| match paint {
-            OverlayPaint::Solid(c) => {
-                target.set_paint(*c);
-                target.fill_path(path);
+        }
+    };
+    let draw_paint_path = |target: &mut S, paint: &OverlayPaint, path: &BezPath| match paint {
+        OverlayPaint::Solid(c) => {
+            target.set_paint(*c);
+            target.fill_path(path);
+        }
+        OverlayPaint::Gradient(g, xf) => {
+            if *xf != Affine::IDENTITY {
+                target.set_paint_transform(*xf);
             }
-            OverlayPaint::Gradient(g, xf) => {
-                if *xf != Affine::IDENTITY {
-                    target.set_paint_transform(*xf);
-                }
-                target.set_paint((**g).clone());
-                target.fill_path(path);
-                if *xf != Affine::IDENTITY {
-                    target.reset_paint_transform();
-                }
+            target.set_paint((**g).clone());
+            target.fill_path(path);
+            if *xf != Affine::IDENTITY {
+                target.reset_paint_transform();
             }
-        };
+        }
+    };
 
     let mut emitted = 0usize;
     let mut done_tiles = 0usize;
@@ -818,7 +819,7 @@ pub(super) fn emit_radial_rings(
                 continue;
             }
             if !opened_iso && (s_x > 1 || s_y > 1 || max_rb > 1) {
-                target.push_layer(None, None, None, None, None);
+                target.push_layer(None, None, None);
                 opened_iso = true;
             }
             for rb in 0..max_rb {

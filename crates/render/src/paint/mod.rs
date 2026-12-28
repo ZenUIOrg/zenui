@@ -1,4 +1,4 @@
-//! 场景绘制入口：把保留的绘制记录编码进 `vello_gpu::Scene`。
+//! 场景绘制入口：把保留的绘制记录编码进后端无关 [`PaintSink`]（过渡期经 [`VelloPaintSink`] 桥接底层矢量场景编码器）。
 //!
 //! 编码始终产出完整帧：记录保存未平移内容坐标，这里按每条记录的平移与
 //! 有效裁剪编码一次（ADR-0010 / ADR-0048）。记录重建与 damage 的产出在
@@ -24,6 +24,7 @@ mod scale;
 mod scrollbar;
 mod shadow;
 mod shape;
+mod sink;
 mod text_effects;
 
 pub(crate) use mask::encode_mask_layer_offscreen;
@@ -34,15 +35,15 @@ pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
 pub use scrollbar::Scrollbar;
 pub(crate) use scrollbar::{INSET as SCROLLBAR_INSET, RADIUS as SCROLLBAR_RADIUS};
+pub(crate) use sink::{VelloPaintSink, VelloSceneSink};
 
 use std::collections::HashMap;
 
-use vello_gpu::color::{AlphaColor, Srgb};
-use vello_gpu::kurbo::{
+use vello_common::color::{AlphaColor, Srgb};
+use vello_common::kurbo::{
     Affine, BezPath, Cap, Join, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
 };
-use vello_gpu::peniko::{Fill, ImageBrush, ImageQuality, ImageSampler};
-use vello_gpu::{ImageSource, TextureId, TextureRegion};
+use vello_common::peniko::{Fill, ImageQuality};
 
 use zenui_style::cascade::{FontSmoothingVal, ImageRenderingVal, TextDecorationStyleVal};
 
@@ -65,6 +66,9 @@ pub(crate) use self::records::PaintFrame;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 pub(crate) use self::shape::{CornerRadii, build_rounded_rect_path};
+use self::sink::{
+    GlyphDrawError, PaintExternalImage, PaintGlyphRun, PaintSink, PaintTextureRegion,
+};
 pub(crate) use self::text_effects::disjoint_rect_union;
 use self::text_effects::{
     TextShadowMask, build_cutout_path, build_union_path, paint_text_decorations_and_selection,
@@ -88,8 +92,7 @@ pub(crate) fn encode(
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     hybrid_actions: Option<&[crate::gpu::HybridVelloAction]>,
     tile_budget: &mut usize,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
 ) -> Result<EncodeStats, RenderError> {
     let dl = &frame.display_list;
     if dl.effect_spans.is_empty() {
@@ -140,7 +143,6 @@ pub(crate) fn encode(
         resolved_backdrops,
         &mut clip_stack,
         target,
-        resources,
         &mut glyph_fallbacks,
         &mut ops_encoded,
         tile_budget,
@@ -168,8 +170,7 @@ pub(crate) fn encode_filtered_span_offscreen(
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     tile_budget: &mut usize,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
 ) -> Result<u64, RenderError> {
     let dl = &frame.display_list;
     let span = dl.effect_spans[span_idx as usize];
@@ -211,7 +212,6 @@ pub(crate) fn encode_filtered_span_offscreen(
         resolved_backdrops,
         &mut clip_stack,
         target,
-        resources,
         &mut glyph_fallbacks,
         &mut ops_encoded,
         tile_budget,
@@ -242,8 +242,7 @@ pub(super) fn encode_span(
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
     glyph_fallbacks: &mut u64,
     ops_encoded: &mut u64,
     tile_budget: &mut usize,
@@ -283,11 +282,11 @@ pub(super) fn encode_span(
                     let phys = base_transform * Affine::scale(f64::from(scale)) * world.to_kurbo();
                     target.set_transform(phys);
                     target.set_fill_rule(cp.fill_rule);
-                    target.push_layer(Some(&cp.path), blend, alpha, None, None);
+                    target.push_layer(Some(&cp.path), blend, alpha);
                     target.reset_transform();
                     target.set_fill_rule(Fill::NonZero);
                 } else {
-                    target.push_layer(None, blend, alpha, None, None);
+                    target.push_layer(None, blend, alpha);
                 }
             } else if let Some(cp) = &eff.clip_path {
                 let world = pt
@@ -304,17 +303,12 @@ pub(super) fn encode_span(
 
             target.set_transform(base_transform * slot.composite_transform);
             target.reset_paint_transform();
-            target.set_paint(ImageBrush {
-                image: ImageSource::external_texture(
-                    slot.texture_id,
-                    TextureRegion::Rect(slot.region),
-                    true,
-                ),
-                sampler: ImageSampler {
-                    alpha: 1.0,
-                    quality: slot.quality,
-                    ..Default::default()
-                },
+            target.set_paint(PaintExternalImage {
+                texture_id: slot.texture_id,
+                region: PaintTextureRegion::Rect(slot.region),
+                has_transparency: true,
+                alpha: 1.0,
+                quality: slot.quality,
             });
             target.fill_rect(&KurboRect::new(
                 0.0,
@@ -353,11 +347,11 @@ pub(super) fn encode_span(
             let phys = base_transform * Affine::scale(f64::from(scale)) * world.to_kurbo();
             target.set_transform(phys);
             target.set_fill_rule(cp.fill_rule);
-            target.push_layer(Some(&cp.path), blend, alpha, None, None);
+            target.push_layer(Some(&cp.path), blend, alpha);
             target.reset_transform();
             target.set_fill_rule(Fill::NonZero);
         } else {
-            target.push_layer(None, blend, alpha, None, None);
+            target.push_layer(None, blend, alpha);
         }
         if baked_clip {
             clip_stack.push_baked_effect(span.effect_id);
@@ -381,7 +375,6 @@ pub(super) fn encode_span(
         resolved_backdrops,
         clip_stack,
         target,
-        resources,
         glyph_fallbacks,
         ops_encoded,
         tile_budget,
@@ -414,8 +407,7 @@ fn encode_span_body(
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
     glyph_fallbacks: &mut u64,
     ops_encoded: &mut u64,
     tile_budget: &mut usize,
@@ -446,7 +438,6 @@ fn encode_span_body(
             resolved_backdrops,
             clip_stack,
             target,
-            resources,
             glyph_fallbacks,
             ops_encoded,
             tile_budget,
@@ -468,7 +459,6 @@ fn encode_span_body(
             resolved_backdrops,
             clip_stack,
             target,
-            resources,
             glyph_fallbacks,
             ops_encoded,
             tile_budget,
@@ -491,7 +481,6 @@ fn encode_span_body(
         resolved_backdrops,
         clip_stack,
         target,
-        resources,
         glyph_fallbacks,
         ops_encoded,
         tile_budget,
@@ -512,8 +501,7 @@ pub(super) fn encode_item(
     offscreen_slot_clip: Option<KurboRect>,
     resolved_backdrops: &HashMap<EffectId, ResolvedFilterSlot>,
     clip_stack: &mut ActiveClipStack,
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
     glyph_fallbacks: &mut u64,
     tile_budget: &mut usize,
 ) -> Result<(), RenderError> {
@@ -576,7 +564,6 @@ pub(super) fn encode_item(
                 effective_part,
                 frame.caret_visible,
                 palette,
-                resources,
                 glyph_fallbacks,
                 glyph_scale_from_affine(item_transform),
                 blur_ctx,
@@ -660,7 +647,7 @@ fn self_overflow_clip_kind(
 
 /// 供 `gradient.rs`（`background-clip: text`）直接压入元素自身内边距盒裁剪。
 pub(super) fn push_self_overflow_clip(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     rect: KurboRect,
     border_widths: [f32; 4],
     corners: CornerRadii,
@@ -677,12 +664,11 @@ pub(super) fn push_self_overflow_clip(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_item(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     element: &PaintElement,
     part: ElementPart,
     caret_visible: bool,
     palette: RenderPalette,
-    resources: &mut vello_gpu::Resources,
     glyph_fallbacks: &mut u64,
     glyph_scale: f32,
     blur_ctx: FilterBlurCtx,
@@ -751,7 +737,6 @@ fn paint_item(
                 for run in element.text.iter() {
                     glyphs_offset(
                         mask_scene,
-                        resources,
                         run,
                         0.0,
                         0.0,
@@ -980,7 +965,6 @@ fn paint_item(
             };
             paint_text_shadows(
                 target,
-                resources,
                 &element.text,
                 active_shadows,
                 base_shadow_mask,
@@ -997,7 +981,6 @@ fn paint_item(
             {
                 paint_text_shadows(
                     target,
-                    resources,
                     &element.text,
                     Some(sel_shadows),
                     TextShadowMask::Include(&selection_rects),
@@ -1024,7 +1007,6 @@ fn paint_item(
                 for run in element.text.iter() {
                     glyphs_offset(
                         target,
-                        resources,
                         run,
                         0.0,
                         0.0,
@@ -1047,7 +1029,6 @@ fn paint_item(
                     for run in element.text.iter() {
                         glyphs_offset(
                             target,
-                            resources,
                             run,
                             0.0,
                             0.0,
@@ -1149,7 +1130,7 @@ fn world_physical_transform(world: PaintMatrix, scale: f32) -> Affine {
     Affine::new([a * s, b * s, c * s, d * s, tx * s, ty * s])
 }
 
-fn paint_scrollbar_local(target: &mut vello_gpu::Scene, bar: Scrollbar, palette: RenderPalette) {
+fn paint_scrollbar_local(target: &mut impl PaintSink, bar: Scrollbar, palette: RenderPalette) {
     let (thumb_rgba, track_rgba) = bar
         .colors()
         .unwrap_or((palette.scrollbar_thumb, palette.scrollbar_track));
@@ -1177,7 +1158,7 @@ fn resolve_background_color(
 
 /// 绘制一个图标叶节点：路径按内容盒等比放置，支持显式 `fill`/`stroke` 覆盖，默认继承文本色。
 fn paint_icon(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     item_transform: Affine,
     icon: &IconElement,
     _element: &PaintElement,
@@ -1243,7 +1224,7 @@ fn paint_icon(
 
 /// 绘制一个图像叶节点：裁剪到内容盒与逐角/椭圆圆角，并遵循 `image-rendering` 采样策略。
 fn paint_image(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     image: &ImageElement,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
@@ -1274,19 +1255,13 @@ fn paint_image(
                 ImageRenderingVal::Pixelated | ImageRenderingVal::CrispEdges => ImageQuality::Low,
                 ImageRenderingVal::Auto => ImageQuality::Medium,
             };
-            let sampler = ImageSampler {
+            target.set_paint_transform(transform);
+            target.set_paint(PaintExternalImage {
+                texture_id: handle.id(),
+                region: PaintTextureRegion::Full,
+                has_transparency: asset.has_transparency(),
                 alpha: 1.0,
                 quality,
-                ..Default::default()
-            };
-            target.set_paint_transform(transform);
-            target.set_paint(ImageBrush {
-                image: ImageSource::external_texture(
-                    TextureId(handle.id()),
-                    TextureRegion::Full,
-                    asset.has_transparency(),
-                ),
-                sampler,
             });
             target.fill_rect(&logical_rect(geometry));
             target.reset_paint_transform();
@@ -1331,42 +1306,62 @@ fn is_atlas_safe_transform(xf: Affine) -> bool {
         && (a - d).abs() <= 1e-4
 }
 
-/// 在批量 `fill_glyphs` 报 `GlyphRenderError` 时仅对跳过字形补确定性占位标记，避免重绘正常字形产生二次叠加。
+fn glyph_run_params(run: &TextRun, atlas_cache: bool) -> PaintGlyphRun<'_> {
+    let (hint, aliased) = match run.font_smoothing() {
+        FontSmoothingVal::Auto | FontSmoothingVal::SubpixelAntialiased => (true, false),
+        FontSmoothingVal::Antialiased => (false, false),
+        FontSmoothingVal::None => (false, true),
+    };
+    let raw_skew = run.skew_degrees();
+    let skew_tan = if raw_skew.is_finite() && raw_skew != 0.0 {
+        let clamped = raw_skew.clamp(-MAX_SYNTHETIC_OBLIQUE_DEG, MAX_SYNTHETIC_OBLIQUE_DEG);
+        let tan = f64::from(clamped).to_radians().tan();
+        tan.is_finite().then_some(tan)
+    } else {
+        None
+    };
+    PaintGlyphRun {
+        font: run.font(),
+        font_size: run.font_size(),
+        normalized_coords: run.normalized_coords(),
+        hint,
+        atlas_cache,
+        skew_tan,
+        aliased,
+    }
+}
+
+/// 在批量 `fill_glyphs` 报 [`GlyphDrawError`] 时仅对跳过字形补确定性占位标记，避免重绘正常字形产生二次叠加。
 #[allow(clippy::too_many_arguments)]
 fn paint_skipped_glyph_fallbacks(
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
     run: &TextRun,
     slice: &[crate::scene::PositionedGlyph],
+    positioned: &[glifo::Glyph],
     offset_x: f32,
     offset_y: f32,
     item_transform: Affine,
-    atlas_cache: bool,
-    error: glifo::GlyphRenderError,
+    params: &PaintGlyphRun<'_>,
+    error: GlyphDrawError,
     glyph_fallbacks: &mut u64,
 ) {
-    let first = error.first_skipped.index;
+    let first = error.first_skipped_index;
     if let Some(glyph) = slice.get(first) {
         paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
     }
-    if error.skipped_count > 1 && first + 1 < slice.len() {
-        let mut probe = vello_gpu::Scene::new(1, 1);
-        let mut remaining = error.skipped_count - 1;
-        for glyph in &slice[first + 1..] {
-            probe.set_transform(item_transform);
-            let single = std::iter::once(glifo::Glyph {
-                id: glyph.id,
-                x: glyph.x + offset_x,
-                y: glyph.y + offset_y,
-            });
-            if fill_glyphs(&mut probe, resources, run, single, atlas_cache).is_err() {
+    if error.skipped_count > 1 && first + 1 < positioned.len() {
+        let mut skipped_rel = Vec::new();
+        target.probe_skipped_glyphs(
+            item_transform,
+            params,
+            &positioned[first + 1..],
+            error.skipped_count - 1,
+            &mut skipped_rel,
+        );
+        for rel in skipped_rel {
+            if let Some(glyph) = slice.get(first + 1 + rel) {
                 paint_glyph_fallback(target, run, *glyph, offset_x, offset_y);
-                remaining -= 1;
-                if remaining == 0 {
-                    break;
-                }
             }
-            probe.reset();
         }
     }
     *glyph_fallbacks += error.skipped_count as u64;
@@ -1375,8 +1370,7 @@ fn paint_skipped_glyph_fallbacks(
 /// 绘制一个字形 run（可附加阴影偏移），并把无法绘制的字形替换成确定性标记。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn glyphs_offset(
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
+    target: &mut impl PaintSink,
     run: &TextRun,
     offset_x: f32,
     offset_y: f32,
@@ -1387,29 +1381,30 @@ pub(super) fn glyphs_offset(
     if run.font_size() <= 0.0 {
         return;
     }
-    let positioned = |glyph: &crate::scene::PositionedGlyph| glifo::Glyph {
+    let to_glifo = |glyph: &crate::scene::PositionedGlyph| glifo::Glyph {
         id: glyph.id,
         x: glyph.x + offset_x,
         y: glyph.y + offset_y,
     };
     let format = run.color_glyph_format();
     if format == crate::ColorGlyphFormat::Monochrome {
-        let glyphs = run.glyphs().iter().map(positioned);
+        let glyphs: Vec<glifo::Glyph> = run.glyphs().iter().map(to_glifo).collect();
         // 仅在各向同性正缩放+平移、无合成倾斜且非锯齿模式下走 glifo GPU 图集；其余走直接轮廓确保变换保真。
         let has_skew = run.skew_degrees().is_finite() && run.skew_degrees() != 0.0;
         let use_atlas = is_atlas_safe_transform(item_transform)
             && !matches!(run.font_smoothing(), FontSmoothingVal::None)
             && !has_skew;
-        if let Err(error) = fill_glyphs(target, resources, run, glyphs, use_atlas) {
+        let params = glyph_run_params(run, use_atlas);
+        if let Err(error) = target.fill_glyphs(&params, &glyphs) {
             paint_skipped_glyph_fallbacks(
                 target,
-                resources,
                 run,
                 run.glyphs(),
+                &glyphs,
                 offset_x,
                 offset_y,
                 item_transform,
-                use_atlas,
+                &params,
                 error,
                 glyph_fallbacks,
             );
@@ -1419,6 +1414,7 @@ pub(super) fn glyphs_offset(
     let capabilities =
         crate::text::ColorGlyphCapabilities::new(run.font(), run.font_size() * glyph_scale);
     let slice = run.glyphs();
+    let params = glyph_run_params(run, true);
     let mut start = 0usize;
     while start < slice.len() {
         if let Some(capabilities) = capabilities.as_ref()
@@ -1437,17 +1433,17 @@ pub(super) fn glyphs_offset(
         } else {
             end = slice.len();
         }
-        let batch = slice[start..end].iter().map(positioned);
-        if let Err(error) = fill_glyphs(target, resources, run, batch, true) {
+        let batch: Vec<glifo::Glyph> = slice[start..end].iter().map(to_glifo).collect();
+        if let Err(error) = target.fill_glyphs(&params, &batch) {
             paint_skipped_glyph_fallbacks(
                 target,
-                resources,
                 run,
                 &slice[start..end],
+                &batch,
                 offset_x,
                 offset_y,
                 item_transform,
-                true,
+                &params,
                 error,
                 glyph_fallbacks,
             );
@@ -1456,52 +1452,8 @@ pub(super) fn glyphs_offset(
     }
 }
 
-fn fill_glyphs<Glyphs>(
-    target: &mut vello_gpu::Scene,
-    resources: &mut vello_gpu::Resources,
-    run: &TextRun,
-    glyphs: Glyphs,
-    atlas_cache: bool,
-) -> Result<(), glifo::GlyphRenderError>
-where
-    Glyphs: Iterator<Item = glifo::Glyph> + Clone,
-{
-    let (hint, aliased) = match run.font_smoothing() {
-        FontSmoothingVal::Auto | FontSmoothingVal::SubpixelAntialiased => (true, false),
-        FontSmoothingVal::Antialiased => (false, false),
-        FontSmoothingVal::None => (false, true),
-    };
-    if aliased {
-        target.set_aliasing_threshold(Some(128));
-    }
-    let builder = target
-        .glyph_run(resources, run.font())
-        .font_size(run.font_size())
-        .normalized_coords(run.normalized_coords())
-        .hint(hint)
-        .atlas_cache(atlas_cache);
-    let raw_skew = run.skew_degrees();
-    let result = if raw_skew.is_finite() && raw_skew != 0.0 {
-        let clamped = raw_skew.clamp(-MAX_SYNTHETIC_OBLIQUE_DEG, MAX_SYNTHETIC_OBLIQUE_DEG);
-        let tan = f64::from(clamped).to_radians().tan();
-        if tan.is_finite() {
-            builder
-                .glyph_transform(Affine::skew(-tan, 0.0))
-                .fill_glyphs(glyphs)
-        } else {
-            builder.fill_glyphs(glyphs)
-        }
-    } else {
-        builder.fill_glyphs(glyphs)
-    };
-    if aliased {
-        target.set_aliasing_threshold(None);
-    }
-    result
-}
-
 fn paint_glyph_fallback(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     run: &TextRun,
     glyph: crate::scene::PositionedGlyph,
     offset_x: f32,
@@ -1531,7 +1483,7 @@ fn paint_glyph_fallback(
     target.stroke_path(&diagonal);
 }
 
-pub(super) fn fill(target: &mut vello_gpu::Scene, rect: KurboRect, paint: [u8; 4]) {
+pub(super) fn fill(target: &mut impl PaintSink, rect: KurboRect, paint: [u8; 4]) {
     target.set_paint(color(paint));
     target.fill_rect(&rect);
 }

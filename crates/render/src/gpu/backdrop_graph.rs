@@ -19,7 +19,11 @@ use vello_gpu::kurbo::{Affine, Rect as KurboRect};
 use vello_gpu::{
     ClearSettings, RenderOptions, RenderTarget, TargetInit, TextureBindings, TextureId,
 };
-use wgpu::{CommandEncoder, CommandEncoderDescriptor, Device, Queue, TextureFormat, TextureView};
+use wgpu::TextureView;
+use zenui_gpu::{
+    Extent3d, Origin3d, RenderDevice, TextureCopyOrigin, TextureFormat, TextureId as GpuTextureId,
+    TextureViewId,
+};
 
 use crate::gpu::RenderError;
 use crate::layout::geometry::Rect;
@@ -37,6 +41,8 @@ use super::filter_graph::{
 };
 use super::filter_pipeline::{AtlasSlot, EdgeMode, FilterPipelines};
 use super::mask_pipeline::{MaskCompositeOp, S09PassKind};
+use super::wgpu_backend::WgpuDevice;
+use super::wgpu_recorder::WgpuVelloBridge;
 
 /// `backdrop-filter` 离屏图集输出页专用 `TextureId` 高位保留段。
 const BACKDROP_ATLAS_TEXTURE_ID_BASE: u64 = (1_u64 << 63) | (1_u64 << 62);
@@ -47,8 +53,7 @@ const BACKDROP_SEED_TEXTURE_ID_BASE: u64 = (1_u64 << 63) | (1_u64 << 61);
 /// 对单张离屏图集页中所有带 CSS `mask-*` 的槽位执行自底向上多层蒙版合成，并写入 `LevelOutput`。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_mask_page(
-    device: &Device,
-    queue: &Queue,
+    device: &WgpuDevice,
     scale: f32,
     frame: &PaintFrame,
     packed_tasks: &[PackedTask],
@@ -84,19 +89,19 @@ pub(super) fn execute_mask_page(
 
     pipes
         .s09
-        .ensure_mask_layer_tex(device, &mut pipes.bg_cache, atlas_w, atlas_h);
+        .ensure_mask_layer_tex(&mut pipes.bg_cache, atlas_w, atlas_h);
     pipes
         .s09
-        .ensure_mask_accum_a(device, &mut pipes.bg_cache, atlas_w, atlas_h);
+        .ensure_mask_accum_a(&mut pipes.bg_cache, atlas_w, atlas_h);
     if max_layers > 1 {
         pipes
             .s09
-            .ensure_mask_accum_b(device, &mut pipes.bg_cache, atlas_w, atlas_h);
+            .ensure_mask_accum_b(&mut pipes.bg_cache, atlas_w, atlas_h);
     }
 
-    let (ml_w, ml_h) = {
+    let (ml_w, ml_h, ml_view_id) = {
         let t = pipes.s09.mask_layer_tex.as_ref().expect("mask layer tex");
-        (t.width, t.height)
+        (t.width, t.height, t.view)
     };
     let accum_a_size = {
         let t = pipes.s09.mask_accum_a.as_ref().expect("mask accum A");
@@ -151,6 +156,7 @@ pub(super) fn execute_mask_page(
                 f64::from(pt_task.slot.x1()),
                 f64::from(pt_task.slot.y1()),
             );
+            let mut sink = crate::paint::VelloSceneSink::new(&mut pipes.offscreen_scene);
             crate::paint::encode_mask_layer_offscreen(
                 mask,
                 layer_idx,
@@ -159,33 +165,28 @@ pub(super) fn execute_mask_page(
                 slot_base,
                 slot_clip,
                 tile_budget,
-                &mut pipes.offscreen_scene,
+                &mut sink,
             );
             active_indices.push((ti, layer_idx));
             final_accum_is_a[ti] = dst_is_a;
         }
 
-        let mut sub_encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("zenui mask layer encoder"),
-        });
+        let mut sub_recorder = device.create_command_recorder(Some("zenui mask layer encoder"));
         {
             let mut options = RenderOptions::default();
             options.target_init = TargetInit::Clear(ClearSettings::Viewport {
                 color: AlphaColor::TRANSPARENT,
             });
-            let ml_view = &pipes
-                .s09
-                .mask_layer_tex
-                .as_ref()
-                .expect("mask layer tex")
-                .view;
+            let ml_raw = device
+                .raw_texture_view(ml_view_id)
+                .expect("mask layer raw view");
             vello
                 .render(
                     &pipes.offscreen_scene,
                     resources,
-                    &mut sub_encoder,
+                    sub_recorder.raw_encoder_mut(),
                     RenderTarget {
-                        view: ml_view,
+                        view: &ml_raw,
                         depth_view: None,
                     },
                     bindings,
@@ -245,7 +246,7 @@ pub(super) fn execute_mask_page(
         }
 
         // 3. Phase B：上传本步 Uniform。
-        pipes.upload_staged_uniforms(device, queue);
+        pipes.upload_staged_uniforms();
 
         // 4. Phase C：合并单次 `RenderPass` 录制全部 `MaskComposite` 与末步 `ApplyMask`（复用 `bg_cache`）。
         {
@@ -255,18 +256,17 @@ pub(super) fn execute_mask_page(
             } else {
                 pipes.s09.mask_accum_a.as_ref().expect("mask accum A")
             };
-            let comp_key =
-                pipes
-                    .bg_cache
-                    .ensure_tex2(device, &pipes.tex2_bgl, ml_tex, src_accum_tex);
+            let comp_key = pipes
+                .bg_cache
+                .ensure_tex2(pipes.tex2_bgl, ml_tex, src_accum_tex);
             let dst_accum_view = if dst_is_a {
-                &pipes.s09.mask_accum_a.as_ref().expect("mask accum A").view
+                pipes.s09.mask_accum_a.as_ref().expect("mask accum A").view
             } else {
-                &pipes.s09.mask_accum_b.as_ref().expect("mask accum B").view
+                pipes.s09.mask_accum_b.as_ref().expect("mask accum B").view
             };
             let comp_bg = pipes.bg_cache.get_tex2(comp_key);
             pipes.s09.encode_pass_batch(
-                &mut sub_encoder,
+                &mut sub_recorder,
                 dst_accum_view,
                 false,
                 comp_offsets
@@ -289,19 +289,18 @@ pub(super) fn execute_mask_page(
                 } else {
                     pipes.s09.mask_accum_b.as_ref().expect("mask accum B")
                 };
-                let key =
-                    pipes
-                        .bg_cache
-                        .ensure_tex2(device, &pipes.tex2_bgl, content_tex, mask_tex);
+                let key = pipes
+                    .bg_cache
+                    .ensure_tex2(pipes.tex2_bgl, content_tex, mask_tex);
                 apply_keys.push((key, u_off));
             }
-            let out_view = &pipes.level_outputs[output_page_idx].view;
+            let out_view = pipes.level_outputs[output_page_idx].view;
             let clear_dst = !*cleared_output;
             if clear_dst {
                 *cleared_output = true;
             }
             pipes.s09.encode_pass_batch(
-                &mut sub_encoder,
+                &mut sub_recorder,
                 out_view,
                 clear_dst,
                 apply_keys.iter().map(|&(key, u_off)| {
@@ -310,7 +309,10 @@ pub(super) fn execute_mask_page(
             );
         }
 
-        queue.submit(Some(sub_encoder.finish()));
+        let cmd = device.finish_recorder(sub_recorder);
+        device.submit(cmd).map_err(|error| RenderError::Render {
+            message: error.to_string(),
+        })?;
     }
 
     Ok(())
@@ -320,16 +322,17 @@ pub(super) fn execute_mask_page(
 /// + 隔离透传表面 + 依赖波次合批 + 离屏滤镜/蒙版 + 最终 1:1 拷屏到调用方 `target`）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_frame_with_backdrops(
-    device: &Device,
-    queue: &Queue,
+    device: &WgpuDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
     max_filter_dims: (u32, u32),
     scale: f32,
     frame: &PaintFrame,
-    target: &TextureView,
+    target_view_id: TextureViewId,
+    target_tex_id: Option<GpuTextureId>,
+    raw_target: &TextureView,
     depth_view: Option<&TextureView>,
-    encoder: &mut CommandEncoder,
+    recorder: &mut impl WgpuVelloBridge,
     vello: &mut vello_gpu::Renderer,
     resources: &mut vello_gpu::Resources,
     pipelines: &mut Option<FilterPipelines>,
@@ -337,7 +340,7 @@ pub(super) fn render_frame_with_backdrops(
     tile_budget: &mut usize,
 ) -> Result<EncodeStats, RenderError> {
     let max_dim = device
-        .limits()
+        .capabilities()
         .max_texture_dimension_2d
         .min(u32::from(u16::MAX))
         .min(max_filter_dims.0.max(max_filter_dims.1))
@@ -348,7 +351,6 @@ pub(super) fn render_frame_with_backdrops(
 
     let mut ctx = BackdropGraphCtx {
         device,
-        queue,
         format,
         viewport_phys,
         max_filter_dims,
@@ -377,18 +379,20 @@ pub(super) fn render_frame_with_backdrops(
 
         let root_scene = &mut ctx.pipelines.as_mut().expect("pipelines").offscreen_scene;
         super::reset_vello_scene(root_scene, viewport_phys.0, viewport_phys.1);
-        let encoded = crate::paint::encode(
-            frame,
-            scale,
-            frame.palette,
-            max_filter_dims,
-            &ctx.resolved_filters,
-            &ctx.resolved_backdrops,
-            None,
-            ctx.tile_budget,
-            root_scene,
-            ctx.resources,
-        )?;
+        let encoded = {
+            let mut sink = crate::paint::VelloPaintSink::new(root_scene, ctx.resources);
+            crate::paint::encode(
+                frame,
+                scale,
+                frame.palette,
+                max_filter_dims,
+                &ctx.resolved_filters,
+                &ctx.resolved_backdrops,
+                None,
+                ctx.tile_budget,
+                &mut sink,
+            )?
+        };
         ctx.glyph_fallbacks += encoded.glyph_fallbacks;
 
         let mut options = RenderOptions::default();
@@ -399,9 +403,9 @@ pub(super) fn render_frame_with_backdrops(
             .render(
                 root_scene,
                 ctx.resources,
-                encoder,
+                recorder.raw_encoder_mut(),
                 RenderTarget {
-                    view: target,
+                    view: raw_target,
                     depth_view,
                 },
                 ctx.bindings,
@@ -445,34 +449,47 @@ pub(super) fn render_frame_with_backdrops(
     let max_surfs = ctx.max_surfaces_used;
     let gf = ctx.glyph_fallbacks;
     let pipes = ctx.pipelines.as_mut().expect("pipelines initialized");
-    let dst_tex = target.texture();
-    let can_direct_copy = {
-        let src_tex = pipes.s09.backdrop_surfaces[final_surf_idx].view.texture();
-        dst_tex.usage().contains(wgpu::TextureUsages::COPY_DST)
-            && src_tex.format() == dst_tex.format()
-    };
+    let dst_tex = raw_target.texture();
+    let src_tex_id = pipes.s09.backdrop_surfaces[final_surf_idx].texture;
+    let src_raw = device
+        .raw_texture(src_tex_id)
+        .expect("backdrop final surface raw texture");
+    let can_direct_copy = dst_tex.usage().contains(wgpu::TextureUsages::COPY_DST)
+        && src_raw.format() == dst_tex.format();
     if can_direct_copy {
-        let src_tex = pipes.s09.backdrop_surfaces[final_surf_idx].view.texture();
-        encoder.copy_texture_to_texture(
-            src_tex.as_image_copy(),
-            dst_tex.as_image_copy(),
-            wgpu::Extent3d {
-                width: u32::from(viewport_phys.0),
-                height: u32::from(viewport_phys.1),
-                depth_or_array_layers: 1,
-            },
-        );
+        if let Some(dst_id) = target_tex_id {
+            recorder.copy_texture_region(
+                TextureCopyOrigin {
+                    texture: src_tex_id,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                },
+                TextureCopyOrigin {
+                    texture: dst_id,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                },
+                Extent3d::d2(u32::from(viewport_phys.0), u32::from(viewport_phys.1)),
+            );
+        } else {
+            recorder.raw_encoder_mut().copy_texture_to_texture(
+                src_raw.as_image_copy(),
+                dst_tex.as_image_copy(),
+                wgpu::Extent3d {
+                    width: u32::from(viewport_phys.0),
+                    height: u32::from(viewport_phys.1),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     } else {
-        let src_id = pipes.bg_cache.ensure_tex1(
-            device,
-            &pipes.tex1_bgl,
-            &pipes.s09.backdrop_surfaces[final_surf_idx],
-        );
+        let src_id = pipes
+            .bg_cache
+            .ensure_tex1(pipes.tex1_bgl, &pipes.s09.backdrop_surfaces[final_surf_idx]);
         let src_bg = pipes.bg_cache.get_tex1(src_id);
         pipes.s09.encode_final_blit(
-            queue,
-            encoder,
-            target,
+            recorder,
+            target_view_id,
             src_bg,
             u32::from(viewport_phys.0),
             u32::from(viewport_phys.1),
@@ -491,8 +508,7 @@ pub(super) fn render_frame_with_backdrops(
 }
 
 struct BackdropGraphCtx<'a> {
-    device: &'a Device,
-    queue: &'a Queue,
+    device: &'a WgpuDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
     max_filter_dims: (u32, u32),
@@ -540,13 +556,9 @@ impl BackdropGraphCtx<'_> {
         let snap_surf = depth * 3 + 2;
         {
             let pipes = self.pipelines.as_mut().expect("pipelines");
-            pipes.s09.ensure_backdrop_surface(
-                self.device,
-                &mut pipes.bg_cache,
-                surf_a,
-                surface_w,
-                surface_h,
-            );
+            pipes
+                .s09
+                .ensure_backdrop_surface(&mut pipes.bg_cache, surf_a, surface_w, surface_h);
         }
         self.max_surfaces_used = self.max_surfaces_used.max(surf_a + 1);
         let mut cur_surf = surf_a;
@@ -583,7 +595,7 @@ impl BackdropGraphCtx<'_> {
                         snap_surf,
                         surface_w,
                         surface_h,
-                    );
+                    )?;
                     self.execute_backdrop_wave(
                         &wave.span_indices,
                         snapshot_surf,
@@ -619,7 +631,7 @@ impl BackdropGraphCtx<'_> {
                         snap_surf,
                         surface_w,
                         surface_h,
-                    );
+                    )?;
                     let (p_ops, p_surf) = self.render_backdrop_scope(
                         *p_span_idx,
                         depth + 1,
@@ -635,7 +647,7 @@ impl BackdropGraphCtx<'_> {
                     total_ops += p_ops;
 
                     // 将已独立隔离合成完成的 `p_surf` 一次性预乘 `SrcOver` 回贴到当前作用域表面。
-                    self.composite_surface_src_over(p_surf, cur_surf, surface_w, surface_h);
+                    self.composite_surface_src_over(p_surf, cur_surf, surface_w, surface_h)?;
                     cursor = p_span.item_end;
                 }
             }
@@ -701,13 +713,9 @@ impl BackdropGraphCtx<'_> {
         let target_surf = if needs_blend_pingpong {
             let other = if *cur_surf == surf_a { surf_b } else { surf_a };
             let pipes = self.pipelines.as_mut().expect("pipelines");
-            pipes.s09.ensure_backdrop_surface(
-                self.device,
-                &mut pipes.bg_cache,
-                other,
-                surface_w,
-                surface_h,
-            );
+            pipes
+                .s09
+                .ensure_backdrop_surface(&mut pipes.bg_cache, other, surface_w, surface_h);
             self.max_surfaces_used = self.max_surfaces_used.max(other + 1);
             other
         } else {
@@ -723,11 +731,12 @@ impl BackdropGraphCtx<'_> {
         let seed_tex_id = TextureId(BACKDROP_SEED_TEXTURE_ID_BASE | (depth as u64));
         let seed_info = if needs_blend_pingpong {
             let pipes = self.pipelines.as_ref().expect("pipelines");
-            self.bindings.insert(
-                seed_tex_id,
-                pipes.s09.backdrop_surfaces[*cur_surf].view.clone(),
-            );
-            Some((seed_tex_id, surface_w, surface_h))
+            let cur_raw = self
+                .device
+                .raw_texture_view(pipes.s09.backdrop_surfaces[*cur_surf].view)
+                .expect("backdrop seed raw view");
+            self.bindings.insert(seed_tex_id, cur_raw);
+            Some((seed_tex_id.0, surface_w, surface_h))
         } else {
             None
         };
@@ -743,34 +752,34 @@ impl BackdropGraphCtx<'_> {
 
         let chunk_scene = &mut self.pipelines.as_mut().expect("pipelines").offscreen_scene;
         super::reset_vello_scene(chunk_scene, tex_w as u16, tex_h as u16);
-        let encoded = crate::paint::encode_span_range(
-            root_span_idx,
-            chunk_start,
-            chunk_end,
-            self.frame,
-            &self.tree.child_spans,
-            self.scale,
-            self.frame.palette,
-            self.max_filter_dims,
-            root_base_transform,
-            offscreen_slot_clip,
-            offscreen_root_clip_ignore,
-            baked_effect_id,
-            seed_info,
-            fill_root_bg,
-            &self.resolved_filters,
-            &self.resolved_backdrops,
-            self.tile_budget,
-            chunk_scene,
-            self.resources,
-        )?;
+        let encoded = {
+            let mut sink = crate::paint::VelloPaintSink::new(chunk_scene, self.resources);
+            crate::paint::encode_span_range(
+                root_span_idx,
+                chunk_start,
+                chunk_end,
+                self.frame,
+                &self.tree.child_spans,
+                self.scale,
+                self.frame.palette,
+                self.max_filter_dims,
+                root_base_transform,
+                offscreen_slot_clip,
+                offscreen_root_clip_ignore,
+                baked_effect_id,
+                seed_info,
+                fill_root_bg,
+                &self.resolved_filters,
+                &self.resolved_backdrops,
+                self.tile_budget,
+                &mut sink,
+            )?
+        };
         self.glyph_fallbacks += encoded.glyph_fallbacks;
 
-        let mut sub_encoder = self
+        let mut sub_recorder = self
             .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("zenui backdrop chunk encoder"),
-            });
+            .create_command_recorder(Some("zenui backdrop chunk encoder"));
         {
             let mut options = RenderOptions::default();
             options.target_init = if is_first {
@@ -783,14 +792,17 @@ impl BackdropGraphCtx<'_> {
                 TargetInit::SrcOver
             };
             let pipes = self.pipelines.as_ref().expect("pipelines");
-            let dst_view = &pipes.s09.backdrop_surfaces[target_surf].view;
+            let dst_raw = self
+                .device
+                .raw_texture_view(pipes.s09.backdrop_surfaces[target_surf].view)
+                .expect("backdrop target raw view");
             self.vello
                 .render(
                     &pipes.offscreen_scene,
                     self.resources,
-                    &mut sub_encoder,
+                    sub_recorder.raw_encoder_mut(),
                     RenderTarget {
-                        view: dst_view,
+                        view: &dst_raw,
                         depth_view: None,
                     },
                     self.bindings,
@@ -800,7 +812,12 @@ impl BackdropGraphCtx<'_> {
                     message: error.to_string(),
                 })?;
         }
-        self.queue.submit(Some(sub_encoder.finish()));
+        let cmd = self.device.finish_recorder(sub_recorder);
+        self.device
+            .submit(cmd)
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
 
         if needs_blend_pingpong {
             self.bindings.remove(seed_tex_id);
@@ -819,18 +836,14 @@ impl BackdropGraphCtx<'_> {
         snap_surf: usize,
         surface_w: u32,
         surface_h: u32,
-    ) -> usize {
+    ) -> Result<usize, RenderError> {
         let Some(outer_surf) = outer_backdrop_surf else {
-            return cur_surf;
+            return Ok(cur_surf);
         };
         let pipes = self.pipelines.as_mut().expect("pipelines");
-        pipes.s09.ensure_backdrop_surface(
-            self.device,
-            &mut pipes.bg_cache,
-            snap_surf,
-            surface_w,
-            surface_h,
-        );
+        pipes
+            .s09
+            .ensure_backdrop_surface(&mut pipes.bg_cache, snap_surf, surface_w, surface_h);
         self.max_surfaces_used = self.max_surfaces_used.max(snap_surf + 1);
 
         let dst_size = {
@@ -858,26 +871,20 @@ impl BackdropGraphCtx<'_> {
             Affine::IDENTITY,
             EdgeMode::Clamp,
         );
-        pipes.upload_staged_uniforms(self.device, self.queue);
+        pipes.upload_staged_uniforms();
 
-        let outer_id = pipes.bg_cache.ensure_tex1(
-            self.device,
-            &pipes.tex1_bgl,
-            &pipes.s09.backdrop_surfaces[outer_surf],
-        );
-        let cur_id = pipes.bg_cache.ensure_tex1(
-            self.device,
-            &pipes.tex1_bgl,
-            &pipes.s09.backdrop_surfaces[cur_surf],
-        );
-        let mut sub_encoder = self
+        let outer_id = pipes
+            .bg_cache
+            .ensure_tex1(pipes.tex1_bgl, &pipes.s09.backdrop_surfaces[outer_surf]);
+        let cur_id = pipes
+            .bg_cache
+            .ensure_tex1(pipes.tex1_bgl, &pipes.s09.backdrop_surfaces[cur_surf]);
+        let mut sub_recorder = self
             .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("zenui backdrop passthrough snapshot encoder"),
-            });
-        let dst_view = &pipes.s09.backdrop_surfaces[snap_surf].view;
+            .create_command_recorder(Some("zenui backdrop passthrough snapshot encoder"));
+        let dst_view = pipes.s09.backdrop_surfaces[snap_surf].view;
         pipes.s09.encode_pass_batch(
-            &mut sub_encoder,
+            &mut sub_recorder,
             dst_view,
             true,
             [
@@ -893,8 +900,13 @@ impl BackdropGraphCtx<'_> {
                 ),
             ],
         );
-        self.queue.submit(Some(sub_encoder.finish()));
-        snap_surf
+        let cmd = self.device.finish_recorder(sub_recorder);
+        self.device
+            .submit(cmd)
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
+        Ok(snap_surf)
     }
 
     /// 将 `src_surf` 的 `[0..surface_w, 0..surface_h)` 区域以预乘 `SrcOver` 合成到 `dst_surf`。
@@ -904,7 +916,7 @@ impl BackdropGraphCtx<'_> {
         dst_surf: usize,
         surface_w: u32,
         surface_h: u32,
-    ) {
+    ) -> Result<(), RenderError> {
         let pipes = self.pipelines.as_mut().expect("pipelines");
         let dst_size = {
             let t = &pipes.s09.backdrop_surfaces[dst_surf];
@@ -924,28 +936,29 @@ impl BackdropGraphCtx<'_> {
             Affine::IDENTITY,
             EdgeMode::Clamp,
         );
-        pipes.upload_staged_uniforms(self.device, self.queue);
+        pipes.upload_staged_uniforms();
 
-        let src_id = pipes.bg_cache.ensure_tex1(
-            self.device,
-            &pipes.tex1_bgl,
-            &pipes.s09.backdrop_surfaces[src_surf],
-        );
-        let mut sub_encoder = self
+        let src_id = pipes
+            .bg_cache
+            .ensure_tex1(pipes.tex1_bgl, &pipes.s09.backdrop_surfaces[src_surf]);
+        let mut sub_recorder = self
             .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("zenui backdrop passthrough composite encoder"),
-            });
-        let dst_view = &pipes.s09.backdrop_surfaces[dst_surf].view;
+            .create_command_recorder(Some("zenui backdrop passthrough composite encoder"));
+        let dst_view = pipes.s09.backdrop_surfaces[dst_surf].view;
         pipes.s09.encode_pass(
-            &mut sub_encoder,
+            &mut sub_recorder,
             S09PassKind::AffineSampleSrcOver,
             dst_view,
             false,
             pipes.bg_cache.get_tex1(src_id),
             over_off,
         );
-        self.queue.submit(Some(sub_encoder.finish()));
+        let cmd = self.device.finish_recorder(sub_recorder);
+        self.device
+            .submit(cmd)
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })
     }
 
     /// 解析严格落在 `[range_start, range_end)` 内的所有 `needs_offscreen_slot()` 后代 span。
@@ -1015,7 +1028,6 @@ impl BackdropGraphCtx<'_> {
         if !regular_offscreen.is_empty() {
             execute_filter_graph_into(
                 self.device,
-                self.queue,
                 self.format,
                 self.viewport_phys,
                 self.max_filter_dims,
@@ -1097,7 +1109,7 @@ impl BackdropGraphCtx<'_> {
             // 纯隔离 Backdrop Root（如 `opacity < 1` / `clip-path` / `mix-blend-mode` / 外层 `backdrop-filter`）：
             // 直接 1:1 拷入 `level_outputs[page_idx]`。
             let pipes = self.pipelines.as_mut().expect("pipelines");
-            pipes.ensure_level_output(self.device, page_idx, task.slot_w, task.slot_h);
+            pipes.ensure_level_output(page_idx, task.slot_w, task.slot_h);
             let out_size = {
                 let t = &pipes.level_outputs[page_idx];
                 (t.width, t.height)
@@ -1110,39 +1122,43 @@ impl BackdropGraphCtx<'_> {
                 Affine::IDENTITY,
                 EdgeMode::Transparent,
             );
-            pipes.upload_staged_uniforms(self.device, self.queue);
-            let src_id = pipes.bg_cache.ensure_tex1(
-                self.device,
-                &pipes.tex1_bgl,
-                &pipes.s09.backdrop_surfaces[surf_idx],
-            );
-            let mut sub_encoder = self
+            pipes.upload_staged_uniforms();
+            let src_id = pipes
+                .bg_cache
+                .ensure_tex1(pipes.tex1_bgl, &pipes.s09.backdrop_surfaces[surf_idx]);
+            let mut sub_recorder = self
                 .device
-                .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("zenui nested backdrop copy encoder"),
-                });
+                .create_command_recorder(Some("zenui nested backdrop copy encoder"));
             pipes.s09.encode_pass(
-                &mut sub_encoder,
+                &mut sub_recorder,
                 S09PassKind::AffineSample,
-                &pipes.level_outputs[page_idx].view,
+                pipes.level_outputs[page_idx].view,
                 true,
                 pipes.bg_cache.get_tex1(src_id),
                 u_off,
             );
-            self.queue.submit(Some(sub_encoder.finish()));
-            self.bindings
-                .insert(tex_id, pipes.level_outputs[page_idx].view.clone());
+            let cmd = self.device.finish_recorder(sub_recorder);
+            self.device
+                .submit(cmd)
+                .map_err(|error| RenderError::Render {
+                    message: error.to_string(),
+                })?;
+            let out_raw = self
+                .device
+                .raw_texture_view(pipes.level_outputs[page_idx].view)
+                .expect("nested backdrop level output raw view");
+            self.bindings.insert(tex_id, out_raw);
         } else {
             // 嵌套 Backdrop Root 自身还带有 `filter` 和/或 `mask`：先拷入 `ScratchA`，再按 W3C 顺序执行 `filter -> mask`。
             let mut cleared_output = false;
             let content_role = {
                 let pipes = self.pipelines.as_mut().expect("pipelines");
-                pipes.ensure_scratch_a(self.device, task.slot_w, task.slot_h);
-                pipes.ensure_scratch_b(self.device, task.slot_w, task.slot_h);
+                pipes.ensure_scratch_a(task.slot_w, task.slot_h);
+                pipes.ensure_scratch_b(task.slot_w, task.slot_h);
                 if needs_c {
-                    pipes.ensure_scratch_c(self.device, task.slot_w, task.slot_h);
+                    pipes.ensure_scratch_c(task.slot_w, task.slot_h);
                 }
-                pipes.ensure_level_output(self.device, page_idx, task.slot_w, task.slot_h);
+                pipes.ensure_level_output(page_idx, task.slot_w, task.slot_h);
 
                 let tex_sizes = pool_sizes_for(pipes, page_idx, needs_c);
                 pipes.staging.clear();
@@ -1187,34 +1203,34 @@ impl BackdropGraphCtx<'_> {
                         &mut scheduled,
                     )
                 };
-                pipes.upload_staged_uniforms(self.device, self.queue);
-                let copy_id = pipes.bg_cache.ensure_tex1(
-                    self.device,
-                    &pipes.tex1_bgl,
-                    &pipes.s09.backdrop_surfaces[surf_idx],
-                );
-                let mut sub_encoder =
-                    self.device
-                        .create_command_encoder(&CommandEncoderDescriptor {
-                            label: Some("zenui nested backdrop filter encoder"),
-                        });
+                pipes.upload_staged_uniforms();
+                let copy_id = pipes
+                    .bg_cache
+                    .ensure_tex1(pipes.tex1_bgl, &pipes.s09.backdrop_surfaces[surf_idx]);
+                let mut sub_recorder = self
+                    .device
+                    .create_command_recorder(Some("zenui nested backdrop filter encoder"));
                 pipes.s09.encode_pass(
-                    &mut sub_encoder,
+                    &mut sub_recorder,
                     S09PassKind::AffineSample,
-                    &pipes.scratch_a.as_ref().expect("scratch A").view,
+                    pipes.scratch_a.as_ref().expect("scratch A").view,
                     true,
                     pipes.bg_cache.get_tex1(copy_id),
                     copy_off,
                 );
                 pipes.encode_scheduled_passes(
-                    self.device,
-                    &mut sub_encoder,
+                    &mut sub_recorder,
                     &scheduled,
                     false,
                     page_idx,
                     &mut cleared_output,
                 );
-                self.queue.submit(Some(sub_encoder.finish()));
+                let cmd = self.device.finish_recorder(sub_recorder);
+                self.device
+                    .submit(cmd)
+                    .map_err(|error| RenderError::Render {
+                        message: error.to_string(),
+                    })?;
                 role
             };
 
@@ -1229,7 +1245,6 @@ impl BackdropGraphCtx<'_> {
                 let pipes = self.pipelines.as_mut().expect("pipelines");
                 execute_mask_page(
                     self.device,
-                    self.queue,
                     self.scale,
                     self.frame,
                     &packed,
@@ -1246,12 +1261,15 @@ impl BackdropGraphCtx<'_> {
                 )?;
             }
             let pipes = self.pipelines.as_ref().expect("pipelines");
-            self.bindings
-                .insert(tex_id, pipes.level_outputs[page_idx].view.clone());
+            let out_raw = self
+                .device
+                .raw_texture_view(pipes.level_outputs[page_idx].view)
+                .expect("nested backdrop level output raw view");
+            self.bindings.insert(tex_id, out_raw);
             self.resolved_filters.insert(
                 span_idx,
                 ResolvedFilterSlot {
-                    texture_id: tex_id,
+                    texture_id: tex_id.0,
                     region: vello_gpu::RectU16::new(0, 0, slot_w as u16, slot_h as u16),
                     composite_transform,
                     width: slot_w,
@@ -1266,7 +1284,7 @@ impl BackdropGraphCtx<'_> {
         self.resolved_filters.insert(
             span_idx,
             ResolvedFilterSlot {
-                texture_id: tex_id,
+                texture_id: tex_id.0,
                 region: vello_gpu::RectU16::new(0, 0, task.slot_w as u16, task.slot_h as u16),
                 composite_transform: task.composite_transform,
                 width: task.slot_w,
@@ -1321,18 +1339,14 @@ impl BackdropGraphCtx<'_> {
             let needs_c = packed_tasks.iter().any(|p| task_needs_scratch_c(&p.task));
 
             let pipes = self.pipelines.as_mut().expect("pipelines");
-            pipes.ensure_scratch_a(self.device, atlas_w, atlas_h);
-            pipes.ensure_scratch_b(self.device, atlas_w, atlas_h);
+            pipes.ensure_scratch_a(atlas_w, atlas_h);
+            pipes.ensure_scratch_b(atlas_w, atlas_h);
             if needs_c {
-                pipes.ensure_scratch_c(self.device, atlas_w, atlas_h);
+                pipes.ensure_scratch_c(atlas_w, atlas_h);
             }
-            pipes.s09.ensure_backdrop_output(
-                self.device,
-                &mut pipes.bg_cache,
-                bd_page,
-                atlas_w,
-                atlas_h,
-            );
+            pipes
+                .s09
+                .ensure_backdrop_output(&mut pipes.bg_cache, bd_page, atlas_w, atlas_h);
 
             let tex_sizes = {
                 let a = pipes.scratch_a.as_ref().expect("scratch A");
@@ -1386,24 +1400,20 @@ impl BackdropGraphCtx<'_> {
             }
             let scheduled = coalesce_independent_slot_passes(&slot_queues);
 
-            pipes.upload_staged_uniforms(self.device, self.queue);
-            let mut sub_encoder = self
+            pipes.upload_staged_uniforms();
+            let mut sub_recorder = self
                 .device
-                .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("zenui backdrop wave encoder"),
-                });
+                .create_command_recorder(Some("zenui backdrop wave encoder"));
 
             // 1. 单次 `RenderPass` 从当前 Backdrop 表面按 `EdgeMode::Clamp` 批量抽取全部槽位至 `ScratchA`。
             {
-                let extract_id = pipes.bg_cache.ensure_tex1(
-                    self.device,
-                    &pipes.tex1_bgl,
-                    &pipes.s09.backdrop_surfaces[src_surf_idx],
-                );
-                let scratch_a_view = &pipes.scratch_a.as_ref().expect("scratch A").view;
+                let extract_id = pipes
+                    .bg_cache
+                    .ensure_tex1(pipes.tex1_bgl, &pipes.s09.backdrop_surfaces[src_surf_idx]);
+                let scratch_a_view = pipes.scratch_a.as_ref().expect("scratch A").view;
                 let extract_bg = pipes.bg_cache.get_tex1(extract_id);
                 pipes.s09.encode_pass_batch(
-                    &mut sub_encoder,
+                    &mut sub_recorder,
                     scratch_a_view,
                     true,
                     extract_offsets
@@ -1415,17 +1425,24 @@ impl BackdropGraphCtx<'_> {
             // 2. 按同目标合批执行全部 `EdgeMode::Clamp` WGSL 滤波链并写入 `backdrop_outputs[bd_page]`。
             let mut cleared_output = false;
             pipes.encode_scheduled_passes(
-                self.device,
-                &mut sub_encoder,
+                &mut sub_recorder,
                 &scheduled,
                 true,
                 bd_page,
                 &mut cleared_output,
             );
 
-            self.queue.submit(Some(sub_encoder.finish()));
-            self.bindings
-                .insert(tex_id, pipes.s09.backdrop_outputs[bd_page].view.clone());
+            let cmd = self.device.finish_recorder(sub_recorder);
+            self.device
+                .submit(cmd)
+                .map_err(|error| RenderError::Render {
+                    message: error.to_string(),
+                })?;
+            let bd_out_raw = self
+                .device
+                .raw_texture_view(pipes.s09.backdrop_outputs[bd_page].view)
+                .expect("backdrop output raw view");
+            self.bindings.insert(tex_id, bd_out_raw);
 
             for pt in packed_tasks {
                 let eff_id =
@@ -1439,7 +1456,7 @@ impl BackdropGraphCtx<'_> {
                 self.resolved_backdrops.insert(
                     eff_id,
                     ResolvedFilterSlot {
-                        texture_id: tex_id,
+                        texture_id: tex_id.0,
                         region,
                         composite_transform: pt.task.composite_transform,
                         width: pt.task.slot_w,

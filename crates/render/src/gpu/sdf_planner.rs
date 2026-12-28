@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use wgpu::TextureFormat;
+use zenui_gpu::TextureFormat;
 use zenui_style::cascade::{BlendModeVal, BorderStyleVal};
 
 use crate::layout::geometry::Rect;

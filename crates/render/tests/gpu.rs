@@ -10014,3 +10014,5 @@ mod s09_mask_and_backdrop_filter;
 mod scroll_extensions;
 #[path = "gpu_suites/shadcn_batch3a.rs"]
 mod shadcn_batch3a;
+#[path = "gpu_suites/stage3b1_backend_and_filters.rs"]
+mod stage3b1_backend_and_filters;

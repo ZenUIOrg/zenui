@@ -8,9 +8,9 @@
 
 use std::collections::VecDeque;
 
-use vello_gpu::color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Srgb};
-use vello_gpu::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
-use vello_gpu::peniko::{
+use vello_common::color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Srgb};
+use vello_common::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
+use vello_common::peniko::{
     BlendMode, ColorStop, ColorStops, Compose, Extend, Gradient, GradientKind, Mix,
 };
 use zenui_style::cascade::{BackgroundRepeatAxis, BackgroundRepeatLayer};
@@ -27,6 +27,7 @@ use super::gradient_subdiv::{LeafPaint, LeafShape, SubdivLeaf, emit_seamless_lea
 use super::shape::{
     clip_poly_by_halfplane, poly_area_and_centroid, poly_bbox, poly_to_bezpath, rect_corners,
 };
+use super::sink::PaintSink;
 
 const MAX_LUT_COLOR_STEP: f64 = 0.01;
 
@@ -695,8 +696,8 @@ pub(super) fn collect_linear_band_leaves(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_1d_repeat_strips(
-    target: &mut vello_gpu::Scene,
+pub(super) fn emit_1d_repeat_strips<S: PaintSink>(
+    target: &mut S,
     rep_grad: &Gradient,
     rep_xf: Affine,
     cull_rect: KurboRect,
@@ -739,7 +740,7 @@ pub(super) fn emit_1d_repeat_strips(
         return;
     };
     let stride = if horizontal_strips { s_y } else { s_x };
-    let draw_strip = |target: &mut vello_gpu::Scene, pos: f64, len: f64| {
+    let draw_strip = |target: &mut S, pos: f64, len: f64| {
         if rep_xf != Affine::IDENTITY {
             target.set_paint_transform(rep_xf);
         }
@@ -758,7 +759,7 @@ pub(super) fn emit_1d_repeat_strips(
             draw_strip(target, pos, len);
         }
     } else {
-        target.push_layer(None, None, None, None, None);
+        target.push_layer(None, None, None);
         for batch in 0..stride {
             if batch > 0 {
                 target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::Plus));
@@ -776,8 +777,8 @@ pub(super) fn emit_1d_repeat_strips(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_gradient_tiles(
-    target: &mut vello_gpu::Scene,
+pub(super) fn emit_gradient_tiles<S: PaintSink>(
+    target: &mut S,
     cull_rect: KurboRect,
     gradient: &Gradient,
     paint_transform: Affine,
@@ -789,7 +790,7 @@ pub(super) fn emit_gradient_tiles(
 ) {
     let limit = (*tile_budget).clamp(1, MAX_LAYER_BG_TILES);
     let mut emitted = 0usize;
-    let draw_tile = |target: &mut vello_gpu::Scene, tx: f64, tw: f64, ty: f64, th: f64| {
+    let draw_tile = |target: &mut S, tx: f64, tw: f64, ty: f64, th: f64| {
         let tile = KurboRect::new(tx, ty, tx + tw, ty + th);
         let dx = tx - primary_tile.x0;
         let dy = ty - primary_tile.y0;
@@ -854,7 +855,7 @@ pub(super) fn emit_gradient_tiles(
             }
         }
     } else {
-        target.push_layer(None, None, None, None, None);
+        target.push_layer(None, None, None);
         let mut first_batch = true;
         'batches: for bx in 0..s_x {
             for by in 0..s_y {
@@ -1372,7 +1373,7 @@ pub(super) fn tile_positions(
 /// 为 `BuiltGradient::Bands1D` 按公平瓦片预算与 `Compose::Plus` 零接缝合成全部可见瓦片。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_stops_1d_tiles(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     primary_tile: KurboRect,
     axis: LinearAxis,
     p0: KurboPoint,

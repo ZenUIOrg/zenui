@@ -26,14 +26,15 @@ use vello_common::kurbo::{Affine, BezPath, Cap, Join, Shape, Stroke};
 use vello_common::peniko::Fill;
 use vello_common::strip::{StripAlphaFillSegment, StripFillSegment, visit_strip_fill_segments};
 use vello_common::strip_generator::{StripGenerator, StripStorage};
-use wgpu::{
-    AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
-    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Device,
-    Extent3d, FilterMode, MipmapFilterMode, Origin3d, Queue, Sampler, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
-    TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
-    TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension,
+use zenui_gpu::{
+    AddressMode, BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId,
+    BindSlotResource, BindingSlotKind, Extent3d, FilterMode, Origin3d, RenderDevice,
+    SamplerDescriptor, SamplerId, ShaderStageFlags, StaticBindLayoutDescriptor,
+    StaticBindSlotEntry, TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureFormat,
+    TextureId, TextureUsages, TextureViewDescriptor, TextureViewId,
 };
+
+use super::wgpu_backend::WgpuDevice;
 use zenui_style::cascade::FontSmoothingVal;
 
 use crate::icon::{ICON_DESIGN_SIZE, IconElement, IconShape};
@@ -58,11 +59,22 @@ const HINTING_OPTIONS: HintingOptions = HintingOptions {
 
 /// 图集纹理与采样器所在的 GPU 绑定资源（首次有精灵上传时惰性创建）。
 struct AtlasGpuResources {
-    texture: Texture,
-    _view: TextureView,
-    _nearest: Sampler,
-    _linear: Sampler,
-    bind_group: BindGroup,
+    device: WgpuDevice,
+    texture: TextureId,
+    view: TextureViewId,
+    nearest: SamplerId,
+    linear: SamplerId,
+    bind_group: BindGroupId,
+}
+
+impl Drop for AtlasGpuResources {
+    fn drop(&mut self) {
+        self.device.destroy_bind_group(self.bind_group);
+        self.device.destroy_sampler(self.linear);
+        self.device.destroy_sampler(self.nearest);
+        self.device.destroy_texture_view(self.view);
+        self.device.destroy_texture(self.texture);
+    }
 }
 
 /// 单行货架分配记录。
@@ -317,34 +329,29 @@ impl SdfMaskAtlas {
     }
 
     /// 创建供 `sdf_sprite.wgsl` 管线布局与图集实例共享的 `@group(1)` 布局。
-    pub(super) fn create_bind_group_layout(device: &Device) -> BindGroupLayout {
-        device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("zenui sdf atlas bgl"),
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
+    pub(super) fn create_bind_group_layout(device: &impl RenderDevice) -> BindSlotLayoutId {
+        device
+            .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+                label: Some("zenui sdf atlas bgl"),
+                entries: &[
+                    StaticBindSlotEntry {
+                        binding: 0,
+                        visibility: ShaderStageFlags::FRAGMENT,
+                        kind: BindingSlotKind::Texture2d { filterable: true },
                     },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        })
+                    StaticBindSlotEntry {
+                        binding: 1,
+                        visibility: ShaderStageFlags::FRAGMENT,
+                        kind: BindingSlotKind::Sampler,
+                    },
+                    StaticBindSlotEntry {
+                        binding: 2,
+                        visibility: ShaderStageFlags::FRAGMENT,
+                        kind: BindingSlotKind::Sampler,
+                    },
+                ],
+            })
+            .expect("sdf atlas bind slot layout")
     }
 
     /// 图集代数（复位时单调递增），供增量规划缓存核验 UV 有效性。
@@ -373,72 +380,73 @@ impl SdfMaskAtlas {
     /// 首次使用时惰性分配 GPU `R8Unorm` 纹理与采样器，并将本帧合并脏矩形一次性上传。
     pub(super) fn flush_to_gpu(
         &mut self,
-        device: &Device,
-        queue: &Queue,
-        bgl: &BindGroupLayout,
-    ) -> Option<&BindGroup> {
+        device: &WgpuDevice,
+        bgl: BindSlotLayoutId,
+    ) -> Option<BindGroupId> {
         if self.cpu_pixels.is_empty() {
-            return self.gpu.as_ref().map(|g| &g.bind_group);
+            return self.gpu.as_ref().map(|g| g.bind_group);
         }
         if self.gpu.is_none() {
-            let texture = device.create_texture(&TextureDescriptor {
-                label: Some("zenui sdf mask atlas r8"),
-                size: Extent3d {
-                    width: ATLAS_DIM,
-                    height: ATLAS_DIM,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R8Unorm,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&TextureViewDescriptor::default());
-            let nearest = device.create_sampler(&SamplerDescriptor {
-                label: Some("zenui sdf atlas nearest"),
-                address_mode_u: AddressMode::ClampToEdge,
-                address_mode_v: AddressMode::ClampToEdge,
-                address_mode_w: AddressMode::ClampToEdge,
-                mag_filter: FilterMode::Nearest,
-                min_filter: FilterMode::Nearest,
-                mipmap_filter: MipmapFilterMode::Nearest,
-                ..Default::default()
-            });
-            let linear = device.create_sampler(&SamplerDescriptor {
-                label: Some("zenui sdf atlas linear"),
-                address_mode_u: AddressMode::ClampToEdge,
-                address_mode_v: AddressMode::ClampToEdge,
-                address_mode_w: AddressMode::ClampToEdge,
-                mag_filter: FilterMode::Linear,
-                min_filter: FilterMode::Linear,
-                mipmap_filter: MipmapFilterMode::Nearest,
-                ..Default::default()
-            });
-            let bind_group = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("zenui sdf atlas bg"),
-                layout: bgl,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(&view),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Sampler(&nearest),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: BindingResource::Sampler(&linear),
-                    },
-                ],
-            });
+            let texture = device
+                .create_texture(&TextureDescriptor::d2(
+                    Some("zenui sdf mask atlas r8"),
+                    ATLAS_DIM,
+                    ATLAS_DIM,
+                    TextureFormat::R8Unorm,
+                    TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                ))
+                .expect("sdf atlas texture");
+            let view = device
+                .create_texture_view(texture, &TextureViewDescriptor::default())
+                .expect("sdf atlas view");
+            let nearest = device
+                .create_sampler(&SamplerDescriptor {
+                    label: Some("zenui sdf atlas nearest"),
+                    address_mode_u: AddressMode::ClampToEdge,
+                    address_mode_v: AddressMode::ClampToEdge,
+                    address_mode_w: AddressMode::ClampToEdge,
+                    mag_filter: FilterMode::Nearest,
+                    min_filter: FilterMode::Nearest,
+                    mipmap_filter: FilterMode::Nearest,
+                })
+                .expect("sdf atlas nearest sampler");
+            let linear = device
+                .create_sampler(&SamplerDescriptor {
+                    label: Some("zenui sdf atlas linear"),
+                    address_mode_u: AddressMode::ClampToEdge,
+                    address_mode_v: AddressMode::ClampToEdge,
+                    address_mode_w: AddressMode::ClampToEdge,
+                    mag_filter: FilterMode::Linear,
+                    min_filter: FilterMode::Linear,
+                    mipmap_filter: FilterMode::Nearest,
+                })
+                .expect("sdf atlas linear sampler");
+            let bind_group = device
+                .create_bind_group(&BindGroupDescriptor {
+                    label: Some("zenui sdf atlas bg"),
+                    layout: bgl,
+                    entries: &[
+                        BindSlotEntry {
+                            binding: 0,
+                            resource: BindSlotResource::TextureView(view),
+                        },
+                        BindSlotEntry {
+                            binding: 1,
+                            resource: BindSlotResource::Sampler(nearest),
+                        },
+                        BindSlotEntry {
+                            binding: 2,
+                            resource: BindSlotResource::Sampler(linear),
+                        },
+                    ],
+                })
+                .expect("sdf atlas bind group");
             self.gpu = Some(AtlasGpuResources {
+                device: device.clone(),
                 texture,
-                _view: view,
-                _nearest: nearest,
-                _linear: linear,
+                view,
+                nearest,
+                linear,
                 bind_group,
             });
         }
@@ -449,33 +457,37 @@ impl SdfMaskAtlas {
             let h = y1 - y0;
             if w > 0 && h > 0 {
                 let start = (y0 * ATLAS_DIM + x0) as usize;
-                queue.write_texture(
-                    TexelCopyTextureInfo {
-                        texture: &gpu.texture,
-                        mip_level: 0,
-                        origin: Origin3d { x: x0, y: y0, z: 0 },
-                        aspect: TextureAspect::All,
-                    },
-                    &self.cpu_pixels[start..],
-                    TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(ATLAS_DIM),
-                        rows_per_image: Some(h),
-                    },
-                    Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
+                device
+                    .write_texture_region(
+                        TextureCopyOrigin {
+                            texture: gpu.texture,
+                            mip_level: 0,
+                            origin: Origin3d::d2(x0, y0),
+                        },
+                        &self.cpu_pixels[start..],
+                        TextureDataLayout {
+                            offset: 0,
+                            bytes_per_row: ATLAS_DIM,
+                            rows_per_image: Some(h),
+                        },
+                        Extent3d::d2(w, h),
+                    )
+                    .expect("sdf atlas upload");
             }
         }
-        Some(&gpu.bind_group)
+        Some(gpu.bind_group)
     }
 
     #[inline]
-    pub(super) fn bind_group(&self) -> Option<&BindGroup> {
-        self.gpu.as_ref().map(|g| &g.bind_group)
+    pub(super) fn bind_group(&self) -> Option<BindGroupId> {
+        self.gpu.as_ref().map(|g| g.bind_group)
+    }
+
+    /// 当 `SdfPipelines` 因格式变化被重建前释放引用旧 `atlas_bgl` 的 GPU 绑定组与纹理，并在下次冲刷时整页重传。
+    pub(super) fn clear_gpu_for_layout_change(&mut self) {
+        if self.gpu.take().is_some() && !self.cpu_pixels.is_empty() {
+            self.dirty_rect = Some([0, 0, ATLAS_DIM, ATLAS_DIM]);
+        }
     }
 
     /// 查找或光栅化单个单色轮廓字形。

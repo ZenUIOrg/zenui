@@ -21,7 +21,7 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
     assert_eq!(spaced.spans.len(), 2);
     assert!((spaced.spans[1].0 - 1001.0).abs() < 1e-6);
 
-    let mut scene = vello_gpu::Scene::new(100, 100);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(100, 100);
     let mut budget = 1000usize;
     let full_y = AxisTiles::full(0.0, 100.0);
     fill_solid_bands(
@@ -83,7 +83,7 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
 
     // `anchor_tile_repeat_xf` translates huge negative origin into O(1) distance from cull_center.
     let anchored_id = anchor_tile_repeat_xf(Affine::IDENTITY, -33_554_432.0, 10.0, 400.0, true);
-    let mapped = anchored_id.inverse() * vello_gpu::kurbo::Point::new(400.0, 0.0);
+    let mapped = anchored_id.inverse() * vello_common::kurbo::Point::new(400.0, 0.0);
     assert!(
         (mapped.x - (-33_554_432.0)).abs() <= 10.0,
         "identity tile_repeat_gradient must anchor within 1 period of cull center, got {}",
@@ -91,7 +91,7 @@ fn axis_tiles_seamless_preserves_space_gaps_and_collapses_truncated_x_with_seaml
     );
     let rescaled_xf = Affine::translate((-33_554_432.0, 0.0)) * Affine::scale(1e-4);
     let anchored_rs = anchor_tile_repeat_xf(rescaled_xf, -33_554_432.0, 1e-4, 400.0, true);
-    let local_u = (anchored_rs.inverse() * vello_gpu::kurbo::Point::new(400.0, 0.0)).x;
+    let local_u = (anchored_rs.inverse() * vello_common::kurbo::Point::new(400.0, 0.0)).x;
     assert!(
         (0.0..=1.0).contains(&local_u),
         "rescaled tile_repeat_gradient must land in [0, 1] at cull center, got {local_u}"
@@ -163,7 +163,7 @@ fn emit_adaptive_conic_subdivs_exact_quad_count_and_strict_budget_invariant() {
         ]
         .into(),
     };
-    let mut scene = vello_gpu::Scene::new(800, 800);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(800, 800);
     let mut budget = 10_000usize;
     emit_adaptive_tiles(
         &mut scene,
@@ -246,7 +246,7 @@ fn far_radial_tangential_splits_and_conic_seam_leaves() {
         color: GradientStopColor::srgb(ColorRgba(rgba)),
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
-    let mut scene = vello_gpu::Scene::new(800, 800);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(800, 800);
 
     // 1. All 4 far-radial repros converge in 2..=4 leaves via tangential Y-splits.
     let cases = [
@@ -416,7 +416,7 @@ fn cost_budget_fan_wide_seam_and_skew_subdiv() {
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
 
-    let mut scene = vello_gpu::Scene::new(4000, 4000);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(4000, 4000);
     let repeat_both = BackgroundRepeatLayer {
         x: BackgroundRepeatAxis::Repeat,
         y: BackgroundRepeatAxis::Repeat,
@@ -617,7 +617,7 @@ fn linear_bands_emission_and_solid_space_collapse() {
         position: Some(GradientStopPos::Angle(FixedDeg::from_f64_deg(deg))),
     };
 
-    let mut scene = vello_gpu::Scene::new(800, 100);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(800, 100);
 
     // 1. 2M px tile at pos 100px 0 on 800x100: clamps per visible tile -> exact 2 leaves!
     let huge_2m = BackgroundImageLayer::LinearGradient {
@@ -776,7 +776,7 @@ fn singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
         ResolvedEntry, materialize_stops_for_range, resolve_author_entries,
     };
     use super::super::gradient_subdiv::{LeafPaint, LeafShape};
-    use vello_gpu::kurbo::PathEl;
+    use vello_common::kurbo::PathEl;
     use zenui_style::cascade::{
         BackgroundLayers, ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation,
         GradientStopColor, GradientStopItem, GradientStopPos, LinearGradientDirection,
@@ -815,7 +815,7 @@ fn singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
         })),
         ..PaintVisuals::default()
     };
-    let mut scene = vello_gpu::Scene::new(200, 200);
+    let mut scene = crate::paint::sink::RecordingPaintSink::new(200, 200);
     for xf in singular_affines {
         let ps = PaintScale::from_affine(xf);
         assert!(!ps.is_invertible());
@@ -877,8 +877,8 @@ fn singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
             10_000.0,
             0.0,
             &tiny_entries,
-            vello_gpu::color::ColorSpaceTag::Srgb,
-            vello_gpu::color::HueDirection::Shorter,
+            vello_common::color::ColorSpaceTag::Srgb,
+            vello_common::color::HueDirection::Shorter,
             PaintScale::IDENTITY,
             cap,
         );
@@ -905,8 +905,8 @@ fn singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
         1000.0,
         0.0,
         &tiny_entries,
-        vello_gpu::color::ColorSpaceTag::Srgb,
-        vello_gpu::color::HueDirection::Shorter,
+        vello_common::color::ColorSpaceTag::Srgb,
+        vello_common::color::HueDirection::Shorter,
         PaintScale::from_affine(Affine::scale(100.0)),
         64,
     );
@@ -1041,11 +1041,11 @@ fn singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
     for i in 0..=500 {
         let pos = i as f64 / 500.0;
         let color = if i % 2 == 0 {
-            vello_gpu::color::DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([
+            vello_common::color::DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([
                 1.0, 0.0, 0.0, 1.0,
             ]))
         } else {
-            vello_gpu::color::DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([
+            vello_common::color::DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([
                 0.0, 0.0, 1.0, 1.0,
             ]))
         };
@@ -1060,8 +1060,8 @@ fn singular_guard_strict_wedge_budget_subpixel_folding_and_hint_cap() {
         &hinted,
         0.0,
         1.0,
-        vello_gpu::color::ColorSpaceTag::Srgb,
-        vello_gpu::color::HueDirection::Shorter,
+        vello_common::color::ColorSpaceTag::Srgb,
+        vello_common::color::HueDirection::Shorter,
         false,
         false,
     );
@@ -1080,8 +1080,8 @@ fn projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
     use super::super::gradient_subdiv::{
         AdaptivePlan, LeafPaint, collect_repeating_conic_leaves, emit_adaptive_tiles,
     };
-    use vello_gpu::color::{ColorSpaceTag, HueDirection};
-    use vello_gpu::peniko::GradientKind;
+    use vello_common::color::{ColorSpaceTag, HueDirection};
+    use vello_common::peniko::GradientKind;
     use zenui_style::cascade::{
         ColorRgba, FixedDeg, FixedPx, GradientColorInterpolation, GradientStopColor,
         GradientStopItem, GradientStopPos, LinearGradientDirection,
@@ -1158,7 +1158,7 @@ fn projected_linear_primary_tile_far_radial_period_and_conic_wrap() {
             ),
             "{label} must route to ProjectedLinear1D(Horizontal)"
         );
-        let mut scene = vello_gpu::Scene::new(200, 100);
+        let mut scene = crate::paint::sink::RecordingPaintSink::new(200, 100);
         let mut budget = 1000usize;
         emit_adaptive_tiles(
             &mut scene,

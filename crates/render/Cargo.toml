@@ -31,6 +31,7 @@ taffy.workspace = true
 vello_common.workspace = true
 vello_gpu.workspace = true
 wgpu.workspace = true
+zenui-gpu.workspace = true
 zenui-presentation.workspace = true
 zenui-style.workspace = true
 

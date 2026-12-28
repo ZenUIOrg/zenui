@@ -9,9 +9,9 @@
 use std::collections::VecDeque;
 use std::f64::consts::PI;
 
-use vello_gpu::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
-use vello_gpu::kurbo::{Affine, BezPath, Point as KurboPoint, Rect as KurboRect};
-use vello_gpu::peniko::{BlendMode, ColorStops, Compose, Extend, Gradient, Mix};
+use vello_common::color::{AlphaColor, ColorSpaceTag, HueDirection, Srgb};
+use vello_common::kurbo::{Affine, BezPath, Point as KurboPoint, Rect as KurboRect};
+use vello_common::peniko::{BlendMode, ColorStops, Compose, Extend, Gradient, Mix};
 use zenui_style::cascade::BackgroundImageLayer;
 
 use super::PaintScale;
@@ -35,6 +35,7 @@ use super::gradient_stops::{
     materialize_stops_for_range, resolve_author_entries,
 };
 use super::shape::{clip_poly_by_halfplane, poly_area_and_centroid, poly_to_bezpath, rect_corners};
+use super::sink::PaintSink;
 
 pub(super) const MAX_SUBDIV_DEPTH: u8 = 12;
 pub(super) const TINY_CONIC_MAX_PHASE_ERR: f64 = 0.01;
@@ -410,7 +411,7 @@ pub(super) fn linearize_non_repeating_conic(
     ))
 }
 
-fn draw_leaf(target: &mut vello_gpu::Scene, leaf: &SubdivLeaf) {
+fn draw_leaf(target: &mut impl PaintSink, leaf: &SubdivLeaf) {
     let mut has_xf = false;
     match &leaf.paint {
         LeafPaint::Solid(c) => target.set_paint(*c),
@@ -433,7 +434,7 @@ fn draw_leaf(target: &mut vello_gpu::Scene, leaf: &SubdivLeaf) {
 
 /// 通过隔离图层 + 局部垂直像素分离（`1.5 / perp_scale`）的分批 `Compose::Plus` 无缝输出全部叶子。
 pub(super) fn emit_seamless_leaves(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     leaves: &[SubdivLeaf],
     paint_scale: PaintScale,
 ) {
@@ -485,7 +486,7 @@ pub(super) fn emit_seamless_leaves(
         }
     }
 
-    target.push_layer(None, None, None, None, None);
+    target.push_layer(None, None, None);
     for &idx in &batches[0] {
         draw_leaf(target, &leaves[idx]);
     }
@@ -1053,7 +1054,7 @@ pub(super) fn collect_non_repeating_conic_leaves(
 /// 统一执行自适应细分瓦片绘制，按剩余瓦片数公平分配预算并以 `Compose::Plus` 消除任意变换下的接缝。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_adaptive_tiles(
-    target: &mut vello_gpu::Scene,
+    target: &mut impl PaintSink,
     plan: AdaptivePlan,
     image: &BackgroundImageLayer,
     primary_tile: KurboRect,

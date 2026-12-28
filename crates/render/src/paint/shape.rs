@@ -1,7 +1,7 @@
 //! 圆角矩形几何原语：支持四角独立与椭圆半径、叠角等比缩减、
 //! 内盒半径扣减、阴影扩散半径调整与 `EvenOdd` 复合路径构造。
 
-use vello_gpu::kurbo::{
+use vello_common::kurbo::{
     BezPath, PathEl, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape,
 };
 use zenui_style::cascade::LengthPercentage;
