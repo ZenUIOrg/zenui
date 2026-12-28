@@ -3,10 +3,58 @@
 use std::num::NonZeroU64;
 
 use zenui_gpu::{
-    AcquireStatus, AddressMode, BindingSlotKind, BlendComponent, BlendFactor, BlendOperation,
-    BlendState, BufferUsages, ColorWrites, CompareFunction, DepthStencilState, FilterMode,
-    Origin3d, ShaderStageFlags, TextureDimension, TextureFormat, TextureUsages, VertexFormat,
+    AcquireStatus, AddressMode, BackendCapabilities, BindingSlotKind, BlendComponent, BlendFactor,
+    BlendOperation, BlendState, BufferUsages, ColorSpaceSupportFlags, ColorTargetState,
+    ColorWrites, CompareFunction, DepthStencilState, FilterMode, GpuAdapterInfo, GpuError,
+    Origin3d, PrimitiveTopology, ShaderStageFlags, TextureDimension, TextureFormat, TextureUsages,
+    VertexBufferLayout, VertexFormat,
 };
+
+/// 从 `wgpu::Device` 派生后端无关的能力矩阵。
+pub(super) fn capabilities_from_wgpu(device: &wgpu::Device) -> BackendCapabilities {
+    let limits = device.limits();
+    let features = device.features();
+    BackendCapabilities {
+        max_texture_dimension_2d: limits.max_texture_dimension_2d,
+        max_texture_dimension_3d: limits.max_texture_dimension_3d,
+        min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
+        min_storage_buffer_offset_alignment: limits.min_storage_buffer_offset_alignment,
+        max_root_constants_bytes: if features.contains(wgpu::Features::IMMEDIATES) {
+            limits.max_immediate_size
+        } else {
+            0
+        },
+        // `R16Float` 在 DX12/Metal/Vulkan/WebGPU 均原生保证线性滤波（`FLOAT32_FILTERABLE` 仅针对 32-bit 浮点纹理）。
+        r16_float_linear_filtering: true,
+        dual_source_blending: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
+        compute_shaders: true,
+        placed_heap_aliasing: false,
+        color_space_support: ColorSpaceSupportFlags::LEGACY_SRGB8,
+    }
+}
+
+/// 从 `wgpu::Adapter` 构造后端无关的 [`GpuAdapterInfo`]。
+#[must_use]
+pub fn adapter_info_from_wgpu(adapter: &wgpu::Adapter) -> GpuAdapterInfo {
+    let info = adapter.get_info();
+    GpuAdapterInfo {
+        name: info.name,
+        backend: format!("{:?}", info.backend),
+        device_type: format!("{:?}", info.device_type),
+        driver: info.driver,
+        driver_info: info.driver_info,
+        fallback: info.device_type == wgpu::DeviceType::Cpu,
+    }
+}
+
+pub(super) const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
 
 /// 将 `wgpu::CurrentSurfaceTexture` 归一化为后端无关的 [`AcquireStatus`]。
 #[must_use]
@@ -280,5 +328,56 @@ pub(super) fn to_wgpu_depth_stencil(ds: DepthStencilState) -> wgpu::DepthStencil
         }),
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
+    }
+}
+
+pub(super) fn to_wgpu_vertex_attributes(
+    vertex_buffers: &[VertexBufferLayout<'_>],
+) -> Result<Vec<Vec<wgpu::VertexAttribute>>, GpuError> {
+    let mut attr_vecs = Vec::with_capacity(vertex_buffers.len());
+    for vb in vertex_buffers {
+        let mut attrs = Vec::with_capacity(vb.attributes.len());
+        for a in vb.attributes {
+            let format = to_wgpu_vertex_format(a.format);
+            // 守卫 `wgpu-core` 校验中 `attribute.offset + attribute.format.size()` 的无检查 `u64` 加法溢出 panic。
+            if a.offset.checked_add(format.size()).is_none() {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!(
+                        "vertex attribute offset {} + format size {} overflows u64",
+                        a.offset,
+                        format.size()
+                    ),
+                });
+            }
+            attrs.push(wgpu::VertexAttribute {
+                format,
+                offset: a.offset,
+                shader_location: a.shader_location,
+            });
+        }
+        attr_vecs.push(attrs);
+    }
+    Ok(attr_vecs)
+}
+
+pub(super) fn to_wgpu_color_targets(
+    color_targets: &[ColorTargetState],
+) -> Vec<Option<wgpu::ColorTargetState>> {
+    color_targets
+        .iter()
+        .map(|t| {
+            Some(wgpu::ColorTargetState {
+                format: to_wgpu_format(t.format),
+                blend: t.blend.to_blend_state().map(to_wgpu_blend_state),
+                write_mask: to_wgpu_color_writes(t.write_mask),
+            })
+        })
+        .collect()
+}
+
+pub(super) fn to_wgpu_topology(topology: PrimitiveTopology) -> wgpu::PrimitiveTopology {
+    match topology {
+        PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
+        PrimitiveTopology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
     }
 }

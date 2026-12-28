@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use zenui_gpu::{
     AcquireOutcome, BackendCapabilities, BindGroupDescriptor, BindGroupId, BindSlotLayoutId,
-    BindSlotResource, BufferDescriptor, BufferId, BufferUsages, ColorSpace, ColorSpaceSupportFlags,
+    BindSlotResource, BufferDescriptor, BufferId, BufferUsages, ColorSpace,
     ComputePipelineDescriptor, ComputePipelineId, DeviceEpoch, DeviceRequest, Extent3d,
     ExternalTextureDesc, ExternalTextureHandle, GpuAdapterInfo, GpuError, LiveResourceCounts,
-    PowerPreference, PresentParams, PrimitiveTopology, ReadbackPixels, RenderBackend, RenderDevice,
+    PowerPreference, PresentParams, ReadbackPixels, RenderBackend, RenderDevice,
     RenderPipelineDescriptor, RenderPipelineId, RenderSurface, SamplerDescriptor, SamplerId,
     ShaderSourcePayload, StaticBindLayoutDescriptor, SurfaceAlphaMode, SurfaceConfig,
     TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureFormat, TextureId,
@@ -22,11 +22,12 @@ use zenui_gpu::{
     UploadRingSlice, VertexStepMode,
 };
 
+pub use super::wgpu_conv::adapter_info_from_wgpu;
 use super::wgpu_conv::{
-    to_wgpu_address, to_wgpu_binding_type, to_wgpu_blend_state, to_wgpu_buffer_usages,
-    to_wgpu_color_writes, to_wgpu_depth_stencil, to_wgpu_dimension, to_wgpu_filter, to_wgpu_format,
-    to_wgpu_mipmap_filter, to_wgpu_stages, to_wgpu_texture_usages, to_wgpu_vertex_format,
-    to_wgpu_view_dimension,
+    capabilities_from_wgpu, gcd_u64, to_wgpu_address, to_wgpu_binding_type, to_wgpu_buffer_usages,
+    to_wgpu_color_targets, to_wgpu_depth_stencil, to_wgpu_dimension, to_wgpu_filter,
+    to_wgpu_format, to_wgpu_mipmap_filter, to_wgpu_stages, to_wgpu_texture_usages,
+    to_wgpu_topology, to_wgpu_vertex_attributes, to_wgpu_view_dimension,
 };
 use super::wgpu_recorder::{
     PassBuffer, WgpuBorrowedRecorder, WgpuCommandBuffer, WgpuCommandRecorder,
@@ -84,9 +85,10 @@ impl RenderBackend for WgpuBackend {
                         .min(request.max_non_sampler_bindings),
                     ..Default::default()
                 };
+                let required_features = adapter.features() & wgpu::Features::DUAL_SOURCE_BLENDING;
                 let desc = wgpu::DeviceDescriptor {
                     label: Some(label),
-                    required_features: wgpu::Features::empty(),
+                    required_features,
                     required_limits,
                     memory_hints: wgpu::MemoryHints::Manual {
                         suballocated_device_memory_block_size: block_min..block_max,
@@ -111,20 +113,6 @@ impl RenderBackend for WgpuBackend {
     }
 }
 
-/// 从 `wgpu::Adapter` 构造后端无关的 [`GpuAdapterInfo`]。
-#[must_use]
-pub fn adapter_info_from_wgpu(adapter: &wgpu::Adapter) -> GpuAdapterInfo {
-    let info = adapter.get_info();
-    GpuAdapterInfo {
-        name: info.name,
-        backend: format!("{:?}", info.backend),
-        device_type: format!("{:?}", info.device_type),
-        driver: info.driver,
-        driver_info: info.driver_info,
-        fallback: info.device_type == wgpu::DeviceType::Cpu,
-    }
-}
-
 #[derive(Default)]
 pub(super) struct ResourceTables {
     pub(super) buffers: HashMap<u64, wgpu::Buffer>,
@@ -135,7 +123,14 @@ pub(super) struct ResourceTables {
     pub(super) bind_groups: HashMap<u64, wgpu::BindGroup>,
     pub(super) render_pipelines: HashMap<u64, (wgpu::RenderPipeline, u32)>,
     pub(super) compute_pipelines: HashMap<u64, (wgpu::ComputePipeline, u32)>,
-    pub(super) external_textures: HashMap<u64, (ExternalTextureHandle, ExternalTextureDesc)>,
+    pub(super) external_textures: HashMap<
+        u64,
+        (
+            ExternalTextureHandle,
+            ExternalTextureDesc,
+            Option<TextureViewId>,
+        ),
+    >,
     pub(super) transient_textures: HashMap<u64, (TransientResourceRole, u64)>,
     pub(super) aliasing_barriers_issued: u64,
 }
@@ -174,25 +169,7 @@ impl WgpuDevice {
         queue: wgpu::Queue,
         adapter_info: Option<GpuAdapterInfo>,
     ) -> Self {
-        let limits = device.limits();
-        let features = device.features();
-        let capabilities = BackendCapabilities {
-            max_texture_dimension_2d: limits.max_texture_dimension_2d,
-            max_texture_dimension_3d: limits.max_texture_dimension_3d,
-            min_uniform_buffer_offset_alignment: limits.min_uniform_buffer_offset_alignment,
-            min_storage_buffer_offset_alignment: limits.min_storage_buffer_offset_alignment,
-            max_root_constants_bytes: if features.contains(wgpu::Features::IMMEDIATES) {
-                limits.max_immediate_size
-            } else {
-                0
-            },
-            // `R16Float` 在 DX12/Metal/Vulkan/WebGPU 均原生保证线性滤波（`FLOAT32_FILTERABLE` 仅针对 32-bit 浮点纹理）。
-            r16_float_linear_filtering: true,
-            dual_source_blending: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
-            compute_shaders: true,
-            placed_heap_aliasing: false,
-            color_space_support: ColorSpaceSupportFlags::LEGACY_SRGB8,
-        };
+        let capabilities = capabilities_from_wgpu(&device);
         let info = adapter_info.unwrap_or_else(|| GpuAdapterInfo {
             name: String::from("external wgpu device"),
             backend: String::from("wgpu"),
@@ -236,6 +213,57 @@ impl WgpuDevice {
             let mut tables = self.inner.tables.write().expect("wgpu tables lock");
             tables.aliasing_barriers_issued = tables.aliasing_barriers_issued.saturating_add(count);
         }
+    }
+
+    /// 登记外部纹理并绑定当前设备内的 [`TextureViewId`]（供 `sdf_image` 与 [`zenui_gpu::SurfaceLease`] 直接采样）。
+    pub fn register_external_texture_view(
+        &self,
+        desc: ExternalTextureDesc,
+        view: TextureViewId,
+    ) -> Result<ExternalTextureHandle, GpuError> {
+        if desc.width == 0 || desc.height == 0 {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: String::from("external texture dimensions must be non-zero"),
+            });
+        }
+        let raw = self.alloc_raw_id();
+        let handle =
+            ExternalTextureHandle::new(raw, 1, self.inner.epoch).expect("non-zero external id");
+        self.with_tables_write(|t| {
+            if !t.texture_views.contains_key(&view.raw()) {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("unknown texture view id {}", view.raw()),
+                });
+            }
+            t.external_textures.insert(raw, (handle, desc, Some(view)));
+            Ok(handle)
+        })
+    }
+
+    /// 校验外部纹理句柄仍属于当前设备纪元且底层视图存活，返回 `(TextureViewId, ExternalTextureDesc)`。
+    pub fn external_texture_view(
+        &self,
+        handle: ExternalTextureHandle,
+    ) -> Result<(TextureViewId, ExternalTextureDesc), GpuError> {
+        if handle.epoch() != self.inner.epoch {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: format!("external texture epoch mismatch ({})", handle.epoch().get()),
+            });
+        }
+        self.with_tables_read(|t| {
+            let (_, desc, view) = t
+                .external_textures
+                .get(&handle.id())
+                .filter(|(stored, _, _)| *stored == handle)?;
+            let v = (*view).filter(|v| t.texture_views.contains_key(&v.raw()))?;
+            Some((v, *desc))
+        })
+        .ok_or_else(|| GpuError::ExternalSurfaceInvalid {
+            message: format!(
+                "external texture {} is unregistered or unbound",
+                handle.id()
+            ),
+        })
     }
 
     /// 过渡期内部访问：底层 `wgpu::Device`。
@@ -844,30 +872,7 @@ impl RenderDevice for WgpuDevice {
         }
         let owned_bgls = self.resolve_bind_group_layouts(desc.bind_slot_layouts)?;
         let bgls: Vec<Option<&wgpu::BindGroupLayout>> = owned_bgls.iter().map(Some).collect();
-        let mut attr_vecs: Vec<Vec<wgpu::VertexAttribute>> =
-            Vec::with_capacity(desc.vertex_buffers.len());
-        for vb in desc.vertex_buffers {
-            let mut attrs = Vec::with_capacity(vb.attributes.len());
-            for a in vb.attributes {
-                let format = to_wgpu_vertex_format(a.format);
-                // 守卫 `wgpu-core` 校验中 `attribute.offset + attribute.format.size()` 的无检查 `u64` 加法溢出 panic。
-                if a.offset.checked_add(format.size()).is_none() {
-                    return Err(GpuError::InvalidDescriptor {
-                        message: format!(
-                            "vertex attribute offset {} + format size {} overflows u64",
-                            a.offset,
-                            format.size()
-                        ),
-                    });
-                }
-                attrs.push(wgpu::VertexAttribute {
-                    format,
-                    offset: a.offset,
-                    shader_location: a.shader_location,
-                });
-            }
-            attr_vecs.push(attrs);
-        }
+        let attr_vecs = to_wgpu_vertex_attributes(desc.vertex_buffers)?;
         let vb_layouts: Vec<Option<wgpu::VertexBufferLayout<'_>>> = desc
             .vertex_buffers
             .iter()
@@ -883,17 +888,7 @@ impl RenderDevice for WgpuDevice {
                 })
             })
             .collect();
-        let targets: Vec<Option<wgpu::ColorTargetState>> = desc
-            .color_targets
-            .iter()
-            .map(|t| {
-                Some(wgpu::ColorTargetState {
-                    format: to_wgpu_format(t.format),
-                    blend: t.blend.to_blend_state().map(to_wgpu_blend_state),
-                    write_mask: to_wgpu_color_writes(t.write_mask),
-                })
-            })
-            .collect();
+        let targets = to_wgpu_color_targets(desc.color_targets);
         let depth_stencil = desc.depth_stencil.map(to_wgpu_depth_stencil);
         let pipeline = self.with_error_scope(|| {
             let module = self
@@ -930,14 +925,7 @@ impl RenderDevice for WgpuDevice {
                     },
                     fragment,
                     primitive: wgpu::PrimitiveState {
-                        topology: match desc.topology {
-                            PrimitiveTopology::TriangleList => {
-                                wgpu::PrimitiveTopology::TriangleList
-                            }
-                            PrimitiveTopology::TriangleStrip => {
-                                wgpu::PrimitiveTopology::TriangleStrip
-                            }
-                        },
+                        topology: to_wgpu_topology(desc.topology),
                         ..Default::default()
                     },
                     depth_stencil,
@@ -1064,7 +1052,7 @@ impl RenderDevice for WgpuDevice {
         let raw = self.alloc_raw_id();
         let handle =
             ExternalTextureHandle::new(raw, 1, self.inner.epoch).expect("non-zero external id");
-        self.with_tables_write(|t| t.external_textures.insert(raw, (handle, desc)));
+        self.with_tables_write(|t| t.external_textures.insert(raw, (handle, desc, None)));
         Ok(handle)
     }
 
@@ -1073,7 +1061,7 @@ impl RenderDevice for WgpuDevice {
         if tables
             .external_textures
             .get(&handle.id())
-            .is_some_and(|(stored, _)| *stored == handle)
+            .is_some_and(|(stored, _, _)| *stored == handle)
         {
             tables.external_textures.remove(&handle.id());
         }
@@ -1087,7 +1075,7 @@ impl RenderDevice for WgpuDevice {
             tables
                 .external_textures
                 .get(&handle.id())
-                .is_some_and(|(stored, _)| *stored == handle)
+                .is_some_and(|(stored, _, _)| *stored == handle)
         })
     }
 
@@ -1455,13 +1443,4 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
     fn supports_color_space(&self, color_space: ColorSpace) -> bool {
         color_space == ColorSpace::LegacySrgb8
     }
-}
-
-const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
 }

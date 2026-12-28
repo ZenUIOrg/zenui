@@ -10018,3 +10018,5 @@ mod shadcn_batch3a;
 mod stage3b1_backend_and_filters;
 #[path = "gpu_suites/stage3b2a_spandrel_cmdc_cdbr.rs"]
 mod stage3b2a_spandrel_cmdc_cdbr;
+#[path = "gpu_suites/stage3b2b_atlas_images_color_glyphs.rs"]
+mod stage3b2b_atlas_images_color_glyphs;

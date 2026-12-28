@@ -5,8 +5,10 @@
 //! 颜色来自场景携带的主题派生调色板（[`Scene::palette`]），渲染器不保存
 //! 第二份调色板。
 
+mod atlas_pool;
 mod backdrop_graph;
 mod backdrop_plan;
+mod color_glyph;
 mod context;
 pub(crate) mod filter_graph;
 mod filter_pipeline;
@@ -18,6 +20,7 @@ pub(crate) mod sdf_atlas;
 mod sdf_backdrop;
 mod sdf_culling;
 pub(crate) mod sdf_foreground;
+mod sdf_image;
 mod sdf_opacity;
 mod sdf_pipeline;
 mod sdf_planner;
@@ -38,60 +41,40 @@ pub use wgpu_backend::{
 pub use wgpu_conv::acquire_status_from_wgpu;
 pub use wgpu_recorder::{WgpuCommandBuffer, WgpuCommandRecorder};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vello_gpu::{
-    ClearSettings, RenderOptions, RenderSize, RenderTarget, TargetInit, TextureBindings, TextureId,
+    ClearSettings, RenderOptions, RenderSize, RenderTarget, TargetInit, TextureBindings,
 };
 use wgpu::{CommandEncoder, Device, Queue, TextureView};
 use zenui_gpu::{
-    Extent3d, Origin3d, RenderDevice, TargetOpacityClass, TextureCopyOrigin, TextureDataLayout,
-    TextureDescriptor as GpuTextureDescriptor, TextureFormat as GpuTextureFormat,
-    TextureId as GpuTextureId, TextureUsages as GpuTextureUsages,
-    TextureViewDescriptor as GpuTextureViewDescriptor, TextureViewId,
+    BindGroupId, ClearColor, Extent3d, Origin3d, RenderDevice, SurfaceLease, TargetOpacityClass,
+    TextureCopyOrigin, TextureFormat as GpuTextureFormat, TextureViewId,
 };
 use zenui_style::Color;
 pub use zenui_style::theme::HighContrastColors;
 
-use crate::image::{ImageAsset, ImageHandle};
 use crate::paint::PaintFrame;
 use crate::paint::{PaintCache, PaintStats};
 use crate::scene::Scene;
 
 use self::wgpu_recorder::WgpuVelloBridge;
 
-/// 图像纹理常驻缓存上限；超出时按最近最少使用驱逐非本帧纹理，避免长生命周期图片流泄漏显存。
-const MAX_RESIDENT_IMAGE_TEXTURES: usize = 512;
-
-/// 一份图像内容上传到当前设备后的纹理（析构时自动经 [`RenderDevice`] 释放句柄）。
-///
-/// 纹理与 `epoch` 绑定：渲染器实例拥有唯一的设备代际，条目只在同一代际内
-/// 复用；设备丢失后宿主重建渲染器与 device，旧纹理随之失效。
-struct CachedImageTexture {
-    device: WgpuDevice,
-    epoch: u64,
-    last_used_frame: u64,
-    texture: GpuTextureId,
-    view_id: TextureViewId,
-    raw_view: TextureView,
-}
-
-impl Drop for CachedImageTexture {
-    fn drop(&mut self) {
-        self.device.destroy_texture_view(self.view_id);
-        self.device.destroy_texture(self.texture);
-    }
-}
+type PreparedSdfGpuResources = (
+    HashMap<u64, BindGroupId>,
+    Option<(TextureViewId, BindGroupId, (u32, u32))>,
+);
 
 /// 进程内的设备代际计数器；每个 [`GpuRenderer`] 实例拿到唯一代际。
 static NEXT_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// 持有原生 GPU SDF 管线与按需惰性初始化 `vello_gpu` 状态的渲染器；每次渲染完整重放 [`Scene`]。
 ///
-/// 常规桌面 UI（矩形、圆角、边框、线性渐变、外阴影、单色字形、旋转矢量图标、非嵌套不透明度组与滚动条）
-/// 完全由原生 SDF + `R8Unorm` 图集完成，永不触发 `vello_gpu` 着色器编译与资源分配；仅在命中图像、
-/// 彩色字形、CSS `filter`/`backdrop-filter`/`mask`/`clip-path` 等复杂回退特性时按需初始化 `vello_gpu`。
+/// 常规桌面 UI（矩形、圆角、边框、线性渐变、内外阴影、单色与 COLR/CBDT/sbix 彩色字形、2D 图像、
+/// 旋转矢量图标、非嵌套不透明度组与滚动条）完全由原生 SDF + 多页格式分离图集完成，永不触发
+/// `vello_gpu` 着色器编译与资源分配；仅在命中 CSS `filter`/`backdrop-filter`/`mask`/`clip-path`
+/// 等复杂回退特性时按需初始化 `vello_gpu`。
 pub struct GpuRenderer {
     /// 惰性初始化的 `vello_gpu` 渲染器、资源与场景编码缓冲（纯 SDF 应用保持 `None`）。
     vello: Option<vello_state::VelloState>,
@@ -101,22 +84,21 @@ pub struct GpuRenderer {
     backend: WgpuDevice,
     /// 本实例的设备代际；纹理缓存条目必须与它相同才可复用。
     epoch: u64,
-    images: HashMap<u64, CachedImageTexture>,
-    seen_images: HashSet<u64>,
-    image_frame_seq: u64,
-    image_uploads: u64,
+    /// 常驻 2D 图像缓存（声明在 `sdf_atlas` 与 `sdf_pipelines` 之前，确保图像绑定组先于共享采样器与父布局销毁）。
+    images: sdf_image::ImageTextureCache,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
-    /// 共享 `R8Unorm` 掩码图集与隔离不透明度离屏池（声明在 `sdf_pipelines` 之前，确保析构时子 `BindGroupId` 先于父 `BindSlotLayoutId` 销毁）。
+    /// 多页格式分离图集与隔离不透明度离屏池（声明在 `sdf_pipelines` 之前，确保析构时子 `BindGroupId` 先于父 `BindSlotLayoutId` 销毁）。
     sdf_atlas: sdf_atlas::SdfMaskAtlas,
     sdf_opacity: sdf_opacity::SdfOpacityScratch,
     /// 原生 GPU 实例化 SDF 管线与复用规划缓冲。
     sdf_pipelines: Option<sdf_pipeline::SdfPipelines>,
     sdf_batches: sdf_pipeline::SdfBatchBuffers,
     sdf_scratch: sdf_planner::SdfPlannerScratch,
-    /// 最近一帧通过原生 SDF 管线绘制的实例统计 `(quads, shadows)`、精灵数、合批绘制段数与过绘剔除计数（用于诊断与测试验证）。
+    /// 最近一帧通过原生 SDF 管线绘制的实例统计 `(quads, shadows)`、精灵/图像数、合批绘制段数与过绘剔除计数。
     last_sdf_stats: (u32, u32),
     last_sdf_sprites: u32,
+    last_sdf_images: u32,
     last_sdf_draw_runs: u32,
     last_cmdc_culled: u32,
     last_shadow_ring_skipped: u32,
@@ -132,16 +114,14 @@ impl GpuRenderer {
     ///
     /// 构造期不初始化 `vello_gpu`，纯 SDF 页面冷启动零 Vello 着色器编译与零 4 MiB+ 图集分配。
     pub fn from_backend_device(backend: WgpuDevice, config: RenderTargetConfig) -> Self {
+        let epoch = NEXT_DEVICE_EPOCH.fetch_add(1, Ordering::Relaxed);
         Self {
             vello: None,
             depth: None,
             config,
             backend,
-            epoch: NEXT_DEVICE_EPOCH.fetch_add(1, Ordering::Relaxed),
-            images: HashMap::new(),
-            seen_images: HashSet::new(),
-            image_frame_seq: 0,
-            image_uploads: 0,
+            epoch,
+            images: sdf_image::ImageTextureCache::new(epoch),
             filter_pipelines: None,
             sdf_pipelines: None,
             sdf_atlas: sdf_atlas::SdfMaskAtlas::new(),
@@ -150,6 +130,7 @@ impl GpuRenderer {
             sdf_scratch: sdf_planner::SdfPlannerScratch::default(),
             last_sdf_stats: (0, 0),
             last_sdf_sprites: 0,
+            last_sdf_images: 0,
             last_sdf_draw_runs: 0,
             last_cmdc_culled: 0,
             last_shadow_ring_skipped: 0,
@@ -193,17 +174,23 @@ impl GpuRenderer {
         if let Some(sdf) = self.sdf_pipelines.as_mut()
             && sdf.format() != next_gpu_fmt
         {
-            // 先释放引用旧 `atlas_bgl` / `layer_bgl` 的子绑定组，再销毁 `SdfPipelines`。
+            // 先释放引用旧 `atlas_bgl` / `layer_bgl` 的子绑定组（保留已上传图像纹理避免重复上传），再销毁 `SdfPipelines`。
+            self.images.clear_bind_groups(&self.backend);
             self.sdf_atlas.clear_gpu_for_layout_change();
             self.sdf_opacity.clear_for_format_change();
             self.sdf_pipelines = None;
         }
+        self.reset_last_sdf_stats();
+        self.config = config;
+    }
+
+    fn reset_last_sdf_stats(&mut self) {
         self.last_sdf_stats = (0, 0);
         self.last_sdf_sprites = 0;
+        self.last_sdf_images = 0;
         self.last_sdf_draw_runs = 0;
         self.last_cmdc_culled = 0;
         self.last_shadow_ring_skipped = 0;
-        self.config = config;
     }
 
     /// 返回最近一帧原生 GPU SDF 管线发出的 `(quads, shadows)` 实例数（诊断与回归验证用）。
@@ -211,9 +198,24 @@ impl GpuRenderer {
         self.last_sdf_stats
     }
 
-    /// 返回最近一帧原生 GPU SDF `R8Unorm` 精灵管线发出的字形/图标实例数（诊断与回归验证用）。
+    /// 返回最近一帧原生 GPU SDF 多页精灵管线发出的字形/图标实例数（诊断与回归验证用）。
     pub const fn last_sdf_sprite_count(&self) -> u32 {
         self.last_sdf_sprites
+    }
+
+    /// 返回最近一帧原生 GPU `sdf_image` 管线发出的 2D 图像实例数（诊断与回归验证用）。
+    pub const fn last_sdf_image_count(&self) -> u32 {
+        self.last_sdf_images
+    }
+
+    /// 返回三类格式分离图集当前页数 `(mask_r8, lcd_rgba8, color_rgba8)`（诊断与回归验证用）。
+    pub fn atlas_page_counts(&self) -> (usize, usize, usize) {
+        self.sdf_atlas.page_counts()
+    }
+
+    /// 返回三类格式分离图集累计 LRU 驱逐次数 `(mask_r8, lcd_rgba8, color_rgba8)`（诊断与回归验证用）。
+    pub fn atlas_eviction_counts(&self) -> (u64, u64, u64) {
+        self.sdf_atlas.eviction_counts()
     }
 
     /// 返回最近一帧原生 GPU SDF 经 CDBR 合批后的 `SdfDrawRun` 总段数（诊断与回归验证用）。
@@ -229,6 +231,125 @@ impl GpuRenderer {
     /// 返回最近一帧主目标局部更新中由阴影环脏区谓词跳过的外阴影数（诊断与回归验证用）。
     pub const fn last_shadow_ring_skipped(&self) -> u32 {
         self.last_shadow_ring_skipped
+    }
+
+    /// 校验并将外部 [`SurfaceLease`]（视频帧、WebView 或 D3D11/DX12 共享纹理）经原生 `sdf_image`
+    /// 管线合成至目标视图；租约失效、纪元不匹配或裁剪越界时返回 [`RenderError`]。
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_external_surface_lease(
+        &mut self,
+        lease: &SurfaceLease,
+        dst_rect: [f32; 4],
+        radii: [f32; 4],
+        opacity: f32,
+        use_linear: bool,
+        target_view: TextureViewId,
+        clear_color: Option<ClearColor>,
+    ) -> Result<(), RenderError> {
+        let raw_target =
+            self.backend
+                .raw_texture_view(target_view)
+                .ok_or_else(|| RenderError::Render {
+                    message: format!("unknown target texture view id {}", target_view.raw()),
+                })?;
+        let target_tex = raw_target.texture();
+        let expected_fmt = self.config.format();
+        if target_tex.format() != expected_fmt {
+            return Err(RenderError::Render {
+                message: format!(
+                    "target texture format {:?} does not match renderer config format {:?}",
+                    target_tex.format(),
+                    expected_fmt
+                ),
+            });
+        }
+        let target_size = (target_tex.width(), target_tex.height());
+        let gpu_fmt = self.config.gpu_format();
+        let (vp_bg, atlas_bgl, img_pipe) = {
+            let sdf = self
+                .sdf_pipelines
+                .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
+            sdf.upload_viewport_for_size(target_size, [0, 0, 0, 0]);
+            (
+                sdf.viewport_bg(),
+                sdf.atlas_bgl(),
+                sdf.ensure_image_pipeline(),
+            )
+        };
+        let samplers = self.sdf_atlas.ensure_shared_samplers(&self.backend);
+        let mut rec = self
+            .backend
+            .create_command_recorder(Some("zenui external lease composite"));
+        let (ext_bg, inst_buf) = sdf_image::encode_external_surface_lease_draw(
+            &self.backend,
+            vp_bg,
+            atlas_bgl,
+            samplers,
+            img_pipe,
+            lease,
+            dst_rect,
+            radii,
+            opacity,
+            use_linear,
+            target_view,
+            target_size,
+            clear_color,
+            &mut rec,
+        )?;
+        let cmd = self.backend.finish_recorder(rec);
+        let res = self.backend.submit(cmd).map_err(|e| RenderError::Render {
+            message: e.to_string(),
+        });
+        self.backend.destroy_bind_group(ext_bg);
+        self.backend.destroy_buffer(inst_buf);
+        res
+    }
+
+    fn prepare_sdf_gpu_resources(
+        &mut self,
+        gpu_fmt: GpuTextureFormat,
+        opacity_req: Option<(u32, u32)>,
+        target_tex_size: (u32, u32),
+        clear_rgba: [u8; 4],
+        need_scissor_clear: bool,
+    ) -> PreparedSdfGpuResources {
+        let (atlas_bgl, layer_bgl) = {
+            let sdf = self
+                .sdf_pipelines
+                .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
+            (sdf.atlas_bgl(), sdf.layer_bgl())
+        };
+        if self.sdf_batches.total_sprites() > 0 {
+            self.sdf_atlas.flush_to_gpu(&self.backend, atlas_bgl);
+        }
+        let image_bgs = if self.sdf_batches.total_images() > 0 {
+            let samplers = self.sdf_atlas.ensure_shared_samplers(&self.backend);
+            self.images
+                .prepare_bind_groups(&self.backend, atlas_bgl, samplers)
+        } else {
+            HashMap::new()
+        };
+        let opacity_gpu = if self.sdf_batches.has_opacity()
+            && let Some(req_size) = opacity_req
+        {
+            self.sdf_opacity
+                .ensure_gpu(&self.backend, gpu_fmt, layer_bgl, req_size)
+        } else {
+            self.sdf_opacity.note_idle_frame();
+            None
+        };
+        let opacity_size = opacity_gpu.map(|(_, _, sz)| sz);
+        self.sdf_pipelines
+            .as_mut()
+            .expect("sdf initialized")
+            .upload_frame(
+                target_tex_size,
+                clear_rgba,
+                opacity_size,
+                need_scissor_clear,
+                &self.sdf_batches,
+            );
+        (image_bgs, opacity_gpu)
     }
 
     /// 执行统一三阶段混合绘制（`Pre-SDF -> Optional Single Vello -> Post-SDF`），供全帧与非纯 SDF 局部编码共用。
@@ -259,6 +380,15 @@ impl GpuRenderer {
     ) -> Result<u64, RenderError> {
         let empty_backdrops = HashMap::new();
         let gpu_fmt = self.config.gpu_format();
+        let lcd_is_bgr = (palette.background[3] == 255)
+            .then(|| {
+                sdf_image::subpixel_lcd_is_bgr(
+                    opacity_class,
+                    self.backend.capabilities().dual_source_blending,
+                    self.config.subpixel_layout(),
+                )
+            })
+            .flatten();
         let hybrid = match preplanned {
             Some(existing) => existing,
             None => {
@@ -270,6 +400,7 @@ impl GpuRenderer {
                     (self.config.width, self.config.height),
                     device_max,
                     gpu_fmt,
+                    lcd_is_bgr,
                     resolved_filters,
                     partial,
                     false,
@@ -285,11 +416,7 @@ impl GpuRenderer {
             !p.any_vello_work || self.sdf_batches.has_pre() || self.sdf_batches.has_post()
         });
         let Some(plan) = hybrid.filter(|_| use_sdf_path) else {
-            self.last_sdf_stats = (0, 0);
-            self.last_sdf_sprites = 0;
-            self.last_sdf_draw_runs = 0;
-            self.last_cmdc_culled = 0;
-            self.last_shadow_ring_skipped = 0;
+            self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
             let vello = self
                 .vello
@@ -365,57 +492,49 @@ impl GpuRenderer {
             self.sdf_batches.total_shadows(),
         );
         self.last_sdf_sprites = self.sdf_batches.total_sprites();
+        self.last_sdf_images = self.sdf_batches.total_images();
         self.last_sdf_draw_runs = self.sdf_batches.draw_run_count();
         self.last_cmdc_culled = plan.culling_stats.cmdc_culled_draws;
         self.last_shadow_ring_skipped = plan.culling_stats.shadow_ring_skipped;
-        let sdf = self
-            .sdf_pipelines
-            .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
-        let atlas_bg = if self.sdf_batches.total_sprites() > 0 {
-            self.sdf_atlas.flush_to_gpu(&self.backend, sdf.atlas_bgl())
-        } else {
-            self.sdf_atlas.bind_group()
-        };
-        let opacity_gpu = if self.sdf_batches.has_opacity()
-            && let Some(req_size) = plan.opacity_tex_size
-        {
-            self.sdf_opacity
-                .ensure_gpu(&self.backend, gpu_fmt, sdf.layer_bgl(), req_size)
-        } else {
-            self.sdf_opacity.note_idle_frame();
-            None
-        };
-        let opacity_size = opacity_gpu.map(|(_, _, sz)| sz);
-        sdf.upload_frame(
+        *glyph_fallbacks += plan.pure_sdf_glyph_fallbacks;
+
+        let (image_bgs, opacity_gpu) = self.prepare_sdf_gpu_resources(
+            gpu_fmt,
+            plan.opacity_tex_size,
             target_tex_size,
             palette.background,
-            opacity_size,
             false,
-            &self.sdf_batches,
         );
-
-        // Phase 0: 离屏纯 SDF 隔离不透明度预渲染（单次透明清屏 RenderPass）。
-        if let Some((op_view, _, _)) = opacity_gpu {
-            sdf.encode_opacity_pass(recorder, op_view, &self.sdf_batches.opacity_runs, atlas_bg);
-        }
         let layer_bg = opacity_gpu.map(|(_, bg, _)| bg);
-
         let bg_clear = sdf_pipeline::premul_clear_color(palette.background);
         let has_pre = self.sdf_batches.has_pre();
         let has_post = self.sdf_batches.has_post();
-
-        // Phase 1: Pre-SDF（若存在，或空纯 SDF 帧仅清屏，均随本 Pass 完成清屏，零额外 Vello 唤醒）。
         let pre_handles_clear = has_pre || (!has_post && !plan.any_vello_work);
-        if pre_handles_clear {
-            sdf.encode_runs(
-                recorder,
-                target_view_id,
-                opacity_class,
-                Some(bg_clear),
-                &self.sdf_batches.pre_runs,
-                atlas_bg,
-                layer_bg,
-            );
+
+        // Phase 0 & 1: 离屏纯 SDF 隔离不透明度预渲染 + Pre-SDF。
+        {
+            let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
+            if let Some((op_view, _, _)) = opacity_gpu {
+                sdf.encode_opacity_pass(
+                    recorder,
+                    op_view,
+                    &self.sdf_batches.opacity_runs,
+                    &self.sdf_atlas,
+                    &image_bgs,
+                );
+            }
+            if pre_handles_clear {
+                sdf.encode_runs(
+                    recorder,
+                    target_view_id,
+                    opacity_class,
+                    Some(bg_clear),
+                    &self.sdf_batches.pre_runs,
+                    &self.sdf_atlas,
+                    &image_bgs,
+                    layer_bg,
+                );
+            }
         }
 
         // Phase 2: 唯一一次 Vello 编码与渲染（若整帧纯 SDF 则完全不初始化、不调用 Vello）。
@@ -487,23 +606,14 @@ impl GpuRenderer {
         if has_post {
             let post_clear = (!pre_handles_clear && !plan.any_vello_work).then_some(bg_clear);
             let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
-            let atlas_bg = self.sdf_atlas.bind_group();
-            let layer_bg = if self.sdf_batches.has_opacity()
-                && let Some(req_size) = plan.opacity_tex_size
-            {
-                self.sdf_opacity
-                    .ensure_gpu(&self.backend, gpu_fmt, sdf.layer_bgl(), req_size)
-                    .map(|(_, bg, _)| bg)
-            } else {
-                None
-            };
             sdf.encode_runs(
                 recorder,
                 target_view_id,
                 opacity_class,
                 post_clear,
                 &self.sdf_batches.post_runs,
-                atlas_bg,
+                &self.sdf_atlas,
+                &image_bgs,
                 layer_bg,
             );
         }
@@ -667,11 +777,7 @@ impl GpuRenderer {
         let mut glyph_fallbacks = 0_u64;
         let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
         if filter_graph::frame_has_active_backdrops(frame) {
-            self.last_sdf_stats = (0, 0);
-            self.last_sdf_sprites = 0;
-            self.last_sdf_draw_runs = 0;
-            self.last_cmdc_culled = 0;
-            self.last_shadow_ring_skipped = 0;
+            self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
             let vello = self
                 .vello
@@ -868,11 +974,7 @@ impl GpuRenderer {
             }
             self.sdf_opacity.note_idle_frame();
             persistent.note_scratch_unused();
-            self.last_sdf_stats = (0, 0);
-            self.last_sdf_sprites = 0;
-            self.last_sdf_draw_runs = 0;
-            self.last_cmdc_culled = 0;
-            self.last_shadow_ring_skipped = 0;
+            self.reset_last_sdf_stats();
             stats.set_ops_encoded(0, true);
             return Ok(stats);
         }
@@ -942,6 +1044,15 @@ impl GpuRenderer {
 
             // 先执行混合规划再决定是否分配 `scratch_texture`：纯 SDF 局部帧直接在 `persistent`
             // 纹理上执行硬件裁剪清屏 + SDF 重放，零暂存纹理、零拷贝、零 Vello 唤醒。
+            let partial_lcd_is_bgr = (palette.background[3] == 255 && resolved_filters.is_empty())
+                .then(|| {
+                    sdf_image::subpixel_lcd_is_bgr(
+                        TargetOpacityClass::OpaqueScanout,
+                        self.backend.capabilities().dual_source_blending,
+                        self.config.subpixel_layout(),
+                    )
+                })
+                .flatten();
             self.sdf_atlas.begin_frame();
             let hybrid = sdf_planner::plan_hybrid_frame(
                 frame,
@@ -950,6 +1061,7 @@ impl GpuRenderer {
                 (self.config.width, self.config.height),
                 device_max,
                 gpu_fmt,
+                partial_lcd_is_bgr,
                 &resolved_filters,
                 Some(&plan),
                 resolved_filters.is_empty(),
@@ -968,41 +1080,26 @@ impl GpuRenderer {
                     self.sdf_batches.total_shadows(),
                 );
                 self.last_sdf_sprites = self.sdf_batches.total_sprites();
+                self.last_sdf_images = self.sdf_batches.total_images();
                 self.last_sdf_draw_runs = self.sdf_batches.draw_run_count();
                 self.last_cmdc_culled = h.culling_stats.cmdc_culled_draws;
                 self.last_shadow_ring_skipped = h.culling_stats.shadow_ring_skipped;
                 persistent.note_scratch_unused();
-                let sdf = self
-                    .sdf_pipelines
-                    .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
-                let atlas_bg = if self.sdf_batches.total_sprites() > 0 {
-                    self.sdf_atlas.flush_to_gpu(&self.backend, sdf.atlas_bgl())
-                } else {
-                    self.sdf_atlas.bind_group()
-                };
-                let opacity_gpu = if self.sdf_batches.has_opacity()
-                    && let Some(req_size) = h.opacity_tex_size
-                {
-                    self.sdf_opacity
-                        .ensure_gpu(&self.backend, gpu_fmt, sdf.layer_bgl(), req_size)
-                } else {
-                    self.sdf_opacity.note_idle_frame();
-                    None
-                };
-                let opacity_size = opacity_gpu.map(|(_, _, sz)| sz);
-                sdf.upload_frame(
+                let (image_bgs, opacity_gpu) = self.prepare_sdf_gpu_resources(
+                    gpu_fmt,
+                    h.opacity_tex_size,
                     persistent_tex_size,
                     palette.background,
-                    opacity_size,
                     true,
-                    &self.sdf_batches,
                 );
+                let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
                 if let Some((op_view, _, _)) = opacity_gpu {
                     sdf.encode_opacity_pass(
                         recorder,
                         op_view,
                         &self.sdf_batches.opacity_runs,
-                        atlas_bg,
+                        &self.sdf_atlas,
+                        &image_bgs,
                     );
                 }
                 let layer_bg = opacity_gpu.map(|(_, bg, _)| bg);
@@ -1022,10 +1119,11 @@ impl GpuRenderer {
                     &clear_rects,
                     &self.sdf_batches.pre_runs,
                     &self.sdf_batches.post_runs,
-                    atlas_bg,
+                    &self.sdf_atlas,
+                    &image_bgs,
                     layer_bg,
                 );
-                stats.set_glyph_fallbacks(0);
+                stats.set_glyph_fallbacks(h.pure_sdf_glyph_fallbacks);
                 stats.set_ops_encoded(h.pure_sdf_ops_count, true);
                 return Ok(stats);
             }
@@ -1033,6 +1131,12 @@ impl GpuRenderer {
             let (_scratch_id, scratch_view_id, scratch_raw_ref) =
                 persistent.ensure_scratch(&self.backend);
             let scratch_raw = scratch_raw_ref.clone();
+            // 若预规划启用了主目标 LCD 亚像素，但最终落入 `AlphaBearing` 暂存目标，则由下层按 `AlphaBearing` 重规划。
+            let preplanned_for_scratch = if partial_lcd_is_bgr.is_some() {
+                None
+            } else {
+                Some(hybrid)
+            };
             let ops_encoded = self.execute_hybrid_target(
                 frame,
                 scale,
@@ -1041,7 +1145,7 @@ impl GpuRenderer {
                 (max_filter_w, max_filter_h),
                 &resolved_filters,
                 Some(&plan),
-                Some(hybrid),
+                preplanned_for_scratch,
                 &bindings,
                 scratch_view_id,
                 &scratch_raw,
@@ -1087,11 +1191,7 @@ impl GpuRenderer {
             .expect("ensure_compatible initialized view")
             .clone();
         if filter_graph::frame_has_active_backdrops(frame) {
-            self.last_sdf_stats = (0, 0);
-            self.last_sdf_sprites = 0;
-            self.last_sdf_draw_runs = 0;
-            self.last_cmdc_culled = 0;
-            self.last_shadow_ring_skipped = 0;
+            self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
             let vello = self
                 .vello
@@ -1200,169 +1300,12 @@ impl GpuRenderer {
 
     /// 本渲染器的图像纹理缓存计数。
     pub fn image_texture_stats(&self) -> ImageTextureStats {
-        ImageTextureStats {
-            epoch: self.epoch,
-            uploads: self.image_uploads,
-            resident: self.images.len(),
-        }
+        self.images.stats()
     }
 
-    /// 为这一帧绘制到的图像准备纹理，并返回 vello 的运行时绑定。
-    ///
-    /// 内容身份相同的多个元素共享一次上传；跨帧复用同一代际的纹理。条目
-    /// 代际与渲染器不一致时丢弃并重新上传——这是设备重建后的正常路径。
+    /// 为这一帧绘制到的图像准备纹理，并返回运行时绑定。
     fn sync_image_textures(&mut self, frame: &PaintFrame) -> Result<TextureBindings, RenderError> {
-        let mut bindings = TextureBindings::new();
-        if frame.display_list.image_item_indices.is_empty() {
-            if self.images.len() > MAX_RESIDENT_IMAGE_TEXTURES {
-                self.image_frame_seq = self.image_frame_seq.saturating_add(1);
-                let cur_seq = self.image_frame_seq;
-                self.evict_stale_images(cur_seq);
-            }
-            return Ok(bindings);
-        }
-        self.image_frame_seq = self.image_frame_seq.saturating_add(1);
-        let cur_seq = self.image_frame_seq;
-        self.seen_images.clear();
-        for &item_idx in frame.display_list.image_item_indices.iter() {
-            let item = &frame.display_list.items[item_idx as usize];
-            let crate::scene::DisplayPayload::Element { element, .. } = &item.payload else {
-                continue;
-            };
-            let Some(image) = &element.image else {
-                continue;
-            };
-            if image.is_placeholder() {
-                continue;
-            }
-            let Some(asset) = image.asset() else {
-                continue;
-            };
-            let handle = asset.handle();
-            if !self.seen_images.insert(handle.id()) {
-                continue;
-            }
-            let view = self.image_view(handle, asset, cur_seq)?;
-            bindings.insert(TextureId(handle.id()), view);
-        }
-        self.evict_stale_images(cur_seq);
-        Ok(bindings)
-    }
-
-    /// 驱逐超过常驻上限且本帧未被引用的最旧图像纹理，绝不驱逐本帧活跃纹理。
-    fn evict_stale_images(&mut self, cur_seq: u64) {
-        if self.images.len() <= MAX_RESIDENT_IMAGE_TEXTURES {
-            return;
-        }
-        let excess = self.images.len() - MAX_RESIDENT_IMAGE_TEXTURES;
-        let mut candidates: Vec<(u64, u64)> = self
-            .images
-            .iter()
-            .filter(|(_, entry)| entry.last_used_frame < cur_seq)
-            .map(|(&id, entry)| (entry.last_used_frame, id))
-            .collect();
-        if candidates.is_empty() {
-            return;
-        }
-        candidates.sort_unstable();
-        for &(_, id) in candidates.iter().take(excess) {
-            self.images.remove(&id);
-        }
-    }
-
-    /// 取当前代际内的图像纹理；缺失或代际过期时上传。
-    fn image_view(
-        &mut self,
-        handle: ImageHandle,
-        asset: &ImageAsset,
-        cur_seq: u64,
-    ) -> Result<TextureView, RenderError> {
-        if let Some(cached) = self.images.get_mut(&handle.id())
-            && cached.epoch == self.epoch
-        {
-            cached.last_used_frame = cur_seq;
-            return Ok(cached.raw_view.clone());
-        }
-        // 代际过期或从未上传：旧条目属于已废弃的设备对象，先移除再重建。
-        self.images.remove(&handle.id());
-        self.upload_image(handle, asset, cur_seq)
-    }
-
-    fn upload_image(
-        &mut self,
-        handle: ImageHandle,
-        asset: &ImageAsset,
-        cur_seq: u64,
-    ) -> Result<TextureView, RenderError> {
-        let limit = self.backend.capabilities().max_texture_dimension_2d;
-        if handle.width() > limit || handle.height() > limit {
-            return Err(RenderError::ImageTooLarge {
-                width: handle.width(),
-                height: handle.height(),
-                limit,
-            });
-        }
-        let texture = self
-            .backend
-            .create_texture(&GpuTextureDescriptor::d2(
-                Some("zenui image texture"),
-                handle.width(),
-                handle.height(),
-                GpuTextureFormat::Rgba8Unorm,
-                GpuTextureUsages::TEXTURE_BINDING | GpuTextureUsages::COPY_DST,
-            ))
-            .map_err(|error| RenderError::Render {
-                message: error.to_string(),
-            })?;
-        // 规范化像素是行紧凑的 RGBA8；`write_texture_region` 不要求 256 字节行对齐。
-        if let Err(error) = self.backend.write_texture_region(
-            TextureCopyOrigin {
-                texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-            },
-            asset.pixels(),
-            TextureDataLayout {
-                offset: 0,
-                bytes_per_row: handle.width() * 4,
-                rows_per_image: Some(handle.height()),
-            },
-            Extent3d::d2(handle.width(), handle.height()),
-        ) {
-            self.backend.destroy_texture(texture);
-            return Err(RenderError::Render {
-                message: error.to_string(),
-            });
-        }
-        let view_id = match self
-            .backend
-            .create_texture_view(texture, &GpuTextureViewDescriptor::default())
-        {
-            Ok(v) => v,
-            Err(error) => {
-                self.backend.destroy_texture(texture);
-                return Err(RenderError::Render {
-                    message: error.to_string(),
-                });
-            }
-        };
-        let raw_view = self
-            .backend
-            .raw_texture_view(view_id)
-            .expect("image texture raw view");
-        self.images.insert(
-            handle.id(),
-            CachedImageTexture {
-                device: self.backend.clone(),
-                epoch: self.epoch,
-                last_used_frame: cur_seq,
-                texture,
-                view_id,
-                raw_view: raw_view.clone(),
-            },
-        );
-        self.image_uploads += 1;
-        Ok(raw_view)
+        self.images.sync_frame(&self.backend, frame)
     }
 }
 

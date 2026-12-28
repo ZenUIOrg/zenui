@@ -25,6 +25,7 @@ system-fonts = ["parley/system"]
 glifo = { workspace = true, features = ["png"] }
 icu_properties.workspace = true
 parley.workspace = true
+png.workspace = true
 skrifa.workspace = true
 pollster.workspace = true
 taffy.workspace = true

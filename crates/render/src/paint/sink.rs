@@ -81,6 +81,7 @@ pub(crate) struct PaintGlyphRun<'a> {
     pub(crate) hint: bool,
     pub(crate) atlas_cache: bool,
     pub(crate) skew_tan: Option<f64>,
+    pub(crate) embolden: bool,
     pub(crate) aliased: bool,
 }
 
@@ -253,10 +254,17 @@ fn run_vello_glyphs(
         scene.set_aliasing_threshold(Some(128));
     }
     let iter = glyphs.iter().copied();
+    let embolden = if params.embolden {
+        let amt = (f64::from(params.font_size) * 0.02).clamp(0.25, 2.0);
+        glifo::FontEmbolden::new(vello_common::kurbo::Diagonal2::new(amt, amt))
+    } else {
+        glifo::FontEmbolden::default()
+    };
     let builder = scene
         .glyph_run(resources, params.font)
         .font_size(params.font_size)
         .normalized_coords(params.normalized_coords)
+        .font_embolden(embolden)
         .hint(params.hint)
         .atlas_cache(params.atlas_cache);
     let result = if let Some(tan) = params.skew_tan {

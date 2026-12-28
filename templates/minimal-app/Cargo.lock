@@ -2327,6 +2327,7 @@ dependencies = [
  "glifo",
  "icu_properties",
  "parley",
+ "png",
  "pollster",
  "skrifa",
  "taffy",

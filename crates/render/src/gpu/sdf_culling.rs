@@ -13,6 +13,7 @@
 use std::collections::VecDeque;
 
 use super::sdf_backdrop::rounded_rect_contains;
+use super::sdf_image::ImageInstance;
 use super::sdf_pipeline::{
     LayerBlitInstance, QuadInstance, SdfBatchBuffers, SdfPassTarget, ShadowInstance, ShadowKind,
     SpriteInstance,
@@ -496,7 +497,7 @@ pub(super) fn should_skip_outer_shadow_for_clear_rects(
     saw_non_empty
 }
 
-/// CDBR 画家序管线亲和类别（按阴影 -> 矩形 -> 图层贴回 -> 精灵排序，自然解锁后续同管线合批）。
+/// CDBR 画家序管线亲和类别（按阴影 -> 矩形 -> 图层贴回 -> 图像 -> 精灵排序，自然解锁后续同管线合批）。
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CdbrBatchKey {
@@ -506,10 +507,11 @@ pub(super) enum CdbrBatchKey {
     QuadBasic = 3,
     QuadDashed = 4,
     LayerBlit = 5,
-    Sprite = 6,
+    Image = 6,
+    Sprite = 7,
 }
 
-const CDBR_KEY_COUNT: usize = 7;
+const CDBR_KEY_COUNT: usize = 8;
 
 /// 进入 CMDC + CDBR 调度流水线的单个 SDF 原始绘制原语（或显式屏障）。
 #[derive(Clone, Copy, Debug)]
@@ -517,6 +519,7 @@ pub(super) enum StagedSdfDraw {
     Quad(QuadInstance),
     Shadow(ShadowInstance),
     Sprite(SpriteInstance),
+    Image(ImageInstance),
     LayerBlit(LayerBlitInstance),
     /// 显式冲突屏障（如回读域 / 跨效应边界）：禁止任意原语跨屏障重排或跨屏障剔除。
     Barrier {
@@ -531,6 +534,7 @@ impl StagedSdfDraw {
             Self::Quad(q) => pad_1px(intersect_rect4(q.bounds, q.clip_rect)),
             Self::Shadow(s) => pad_1px(split_shadow_bounds(s).shadow_ring_bounds),
             Self::Sprite(sp) => pad_1px(intersect_rect4(sprite_aabb(sp), sp.clip_rect)),
+            Self::Image(img) => pad_1px(intersect_rect4(img.bounds, img.clip_rect)),
             Self::LayerBlit(lb) => pad_1px(intersect_rect4(lb.dst_rect, lb.clip_rect)),
             Self::Barrier { readback_domain } => pad_1px(*readback_domain),
         }
@@ -550,6 +554,7 @@ impl StagedSdfDraw {
                 ShadowKind::SharpOffset => CdbrBatchKey::ShadowSharpOffset,
             }),
             Self::Sprite(_) => Some(CdbrBatchKey::Sprite),
+            Self::Image(_) => Some(CdbrBatchKey::Image),
             Self::LayerBlit(_) => Some(CdbrBatchKey::LayerBlit),
             Self::Barrier { .. } => None,
         }
@@ -694,6 +699,7 @@ impl CdbrScheduler {
                     }
                     StagedSdfDraw::Shadow(_)
                     | StagedSdfDraw::Sprite(_)
+                    | StagedSdfDraw::Image(_)
                     | StagedSdfDraw::LayerBlit(_) => {
                         let b = draw.influence_bounds();
                         if self.dominance.is_fully_occluded(b, vp_w, vp_h) {
@@ -867,6 +873,7 @@ fn emit_single_staged(draw: &StagedSdfDraw, target: SdfPassTarget, batches: &mut
         StagedSdfDraw::Quad(q) => batches.push_quad_to(target, q),
         StagedSdfDraw::Shadow(s) => batches.push_shadow_to(target, s),
         StagedSdfDraw::Sprite(sp) => batches.push_sprite_to(target, sp),
+        StagedSdfDraw::Image(img) => batches.push_image_to(target, img),
         StagedSdfDraw::LayerBlit(lb) => batches.push_layer_blit_to(target, lb),
         StagedSdfDraw::Barrier { .. } => {}
     }
@@ -875,6 +882,7 @@ fn emit_single_staged(draw: &StagedSdfDraw, target: SdfPassTarget, batches: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::atlas_pool::AtlasPageKind;
     use crate::gpu::sdf_pipeline::{QuadKind, SdfDrawRun};
 
     fn make_solid_quad(bounds: [f32; 4], alpha: f32) -> QuadInstance {
@@ -909,6 +917,8 @@ mod tests {
 
     fn make_sprite(x: f32, y: f32, w: f32, h: f32) -> SpriteInstance {
         SpriteInstance {
+            page_kind: AtlasPageKind::MaskR8,
+            page: 0,
             origin_axis_x: [x, y, w, 0.0],
             axis_y_flags: [0.0, h, 0.0, 0.0],
             uv_rect: [0.0, 0.0, 0.1, 0.1],
@@ -1027,7 +1037,11 @@ mod tests {
                     kind: QuadKind::Basic,
                     range: 0..20,
                 },
-                SdfDrawRun::Sprites(0..20),
+                SdfDrawRun::Sprites {
+                    page_kind: AtlasPageKind::MaskR8,
+                    page: 0,
+                    range: 0..20,
+                },
             ]
         );
 
@@ -1052,7 +1066,11 @@ mod tests {
                     kind: QuadKind::Basic,
                     range: 0..1,
                 },
-                SdfDrawRun::Sprites(0..1),
+                SdfDrawRun::Sprites {
+                    page_kind: AtlasPageKind::MaskR8,
+                    page: 0,
+                    range: 0..1,
+                },
                 SdfDrawRun::Quads {
                     kind: QuadKind::Basic,
                     range: 1..2,
@@ -1127,7 +1145,11 @@ mod tests {
         assert_eq!(
             batches.pre_runs,
             vec![
-                SdfDrawRun::Sprites(0..1),
+                SdfDrawRun::Sprites {
+                    page_kind: AtlasPageKind::MaskR8,
+                    page: 0,
+                    range: 0..1,
+                },
                 SdfDrawRun::Quads {
                     kind: QuadKind::Basic,
                     range: 0..1,

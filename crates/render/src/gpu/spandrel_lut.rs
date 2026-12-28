@@ -933,6 +933,8 @@ mod tests {
                 .expect("target view");
             let mut pipes = SdfPipelines::new_with_spandrel_mode(&device, fmt, use_lut);
             pipes.upload_frame((w, h), [255, 255, 255, 255], None, false, &batches);
+            let empty_atlas = crate::gpu::sdf_atlas::SdfMaskAtlas::new();
+            let empty_images = std::collections::HashMap::new();
             let mut rec = device.create_command_recorder(Some("spandrel parity"));
             pipes.encode_runs(
                 &mut rec,
@@ -940,7 +942,8 @@ mod tests {
                 TargetOpacityClass::OpaqueScanout,
                 Some(ClearColor::from_premul_rgba8([255, 255, 255, 255])),
                 &batches.pre_runs,
-                None,
+                &empty_atlas,
+                &empty_images,
                 None,
             );
             let cmd = device.finish_recorder(rec);

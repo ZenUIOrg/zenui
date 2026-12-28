@@ -1327,6 +1327,7 @@ fn glyph_run_params(run: &TextRun, atlas_cache: bool) -> PaintGlyphRun<'_> {
         hint,
         atlas_cache,
         skew_tan,
+        embolden: run.embolden(),
         aliased,
     }
 }

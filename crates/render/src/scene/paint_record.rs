@@ -139,6 +139,7 @@ pub struct TextRun {
     baseline: f32,
     glyphs: Arc<[PositionedGlyph]>,
     skew_degrees: f32,
+    embolden: bool,
     underline_thickness: f32,
     font_smoothing: FontSmoothingVal,
     color_format: crate::text::ColorGlyphFormat,
@@ -164,6 +165,7 @@ impl TextRun {
             baseline,
             Arc::from(glyphs),
             skew_degrees,
+            false,
             underline_thickness,
             font_smoothing,
         )
@@ -177,6 +179,7 @@ impl TextRun {
         baseline: f32,
         glyphs: Arc<[PositionedGlyph]>,
         skew_degrees: f32,
+        embolden: bool,
         underline_thickness: f32,
         font_smoothing: FontSmoothingVal,
     ) -> Self {
@@ -205,6 +208,7 @@ impl TextRun {
             baseline,
             glyphs,
             skew_degrees,
+            embolden,
             underline_thickness,
             font_smoothing,
             color_format,
@@ -233,6 +237,7 @@ impl TextRun {
             baseline: self.baseline + translation.y,
             glyphs,
             skew_degrees: self.skew_degrees,
+            embolden: self.embolden,
             underline_thickness: self.underline_thickness,
             font_smoothing: self.font_smoothing,
             color_format: self.color_format,
@@ -242,6 +247,11 @@ impl TextRun {
     /// 该 run 的 `-webkit-font-smoothing` 渲染提示。
     pub const fn font_smoothing(&self) -> FontSmoothingVal {
         self.font_smoothing
+    }
+
+    /// 字体合成加粗标记（由 Parley `synthesis().embolden()` 传入）。
+    pub const fn embolden(&self) -> bool {
+        self.embolden
     }
 
     /// 字体合成倾斜角度（度，`0.0` 表示无合成倾斜，由 Parley `synthesis().skew()` 传入）。
