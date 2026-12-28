@@ -9,6 +9,23 @@ use super::*;
 use super::super::dialog::service_file_dialogs;
 use crate::host::menu_tray::{ContextMenuWork, context_menu_presenter_call, handle_tray_callback};
 
+/// 统一转发 `DefWindowProcW`；测试构建同步记录转发的消息编号，生产构建零开销直通。
+///
+/// # Safety
+///
+/// 调用方必须提供来自窗口过程的有效 `hwnd` 与消息参数。
+#[inline]
+unsafe fn call_def_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    record_def_wndproc_message(message);
+    // 安全：由调用方保证参数来自当前窗口过程回调。
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
 /// 在窗口过程里取回宿主并执行一次动作；未安装指针时什么也不做。
 ///
 /// # Safety
@@ -117,8 +134,14 @@ pub(super) unsafe fn settle_idle(host: *mut Host) -> Result<bool, HostError> {
     Ok(!unsafe { &*host }.session_running())
 }
 
-/// 单轮批处理最多连续排空的 Win32 消息数，防止高频指针流无限饿死绘制结算。
-const MAX_MESSAGE_BATCH: usize = 64;
+/// 单次派发前最多连续合并的同类型相邻流式消息数（纯数值合并，每条约数十纳秒）。
+const MAX_COALESCE_PER_DISPATCH: usize = 256;
+
+/// 单轮批处理最多连续派发的流式消息次数，防止交替流式输入无限推迟呈现。
+const MAX_STREAM_DISPATCHES_PER_BATCH: usize = 8;
+
+/// 单轮批处理墙钟预算：超过即刻结束批次交由 `after_dispatch` 上屏，确保高刷下持续出帧。
+const MAX_MESSAGE_BATCH_DURATION: Duration = Duration::from_millis(2);
 
 /// 异常安全的批处理标志守卫：在 `run_loop` 排空一批输入消息期间抑制每条消息内的
 /// 同步呈现，统一在批次结束由 `after_dispatch` 呈现一次。
@@ -154,7 +177,12 @@ impl Drop for MessageBatchGuard {
 const fn is_coalescable_message(message: u32) -> bool {
     matches!(
         message,
-        WM_MOUSEMOVE | WM_POINTERUPDATE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+        WM_MOUSEMOVE
+            | WM_POINTERUPDATE
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_POINTERWHEEL
+            | WM_POINTERHWHEEL
     )
 }
 
@@ -195,10 +223,10 @@ pub(crate) fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
                 false
             }
         }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let pending_keys = pending.wParam.0 & 0xFFFF;
-            let incoming_keys = incoming.wParam.0 & 0xFFFF;
-            if pending_keys != incoming_keys || pending.lParam != incoming.lParam {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_POINTERWHEEL | WM_POINTERHWHEEL => {
+            let pending_low = pending.wParam.0 & 0xFFFF;
+            let incoming_low = incoming.wParam.0 & 0xFFFF;
+            if pending_low != incoming_low || pending.lParam != incoming.lParam {
                 return false;
             }
             let d1 = ((pending.wParam.0 >> 16) as u16) as i16;
@@ -209,7 +237,7 @@ pub(crate) fn try_coalesce_message(pending: &mut MSG, incoming: &MSG) -> bool {
             let Some(sum) = d1.checked_add(d2) else {
                 return false;
             };
-            pending.wParam = WPARAM((usize::from(sum as u16) << 16) | pending_keys);
+            pending.wParam = WPARAM((usize::from(sum as u16) << 16) | pending_low);
             pending.time = incoming.time;
             pending.pt = incoming.pt;
             true
@@ -302,12 +330,13 @@ pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
         {
             // 安全：仅包裹高频流式输入批处理，守卫析构时复位标志。
             let _batch = unsafe { MessageBatchGuard::enter(host) };
+            let batch_start = Instant::now();
             let mut dispatched = 0usize;
             loop {
                 let mut deferred_next: Option<MSG> = None;
                 if is_coalescable_message(current.message) {
                     let mut coalesced = 0usize;
-                    while coalesced < MAX_MESSAGE_BATCH {
+                    while coalesced < MAX_COALESCE_PER_DISPATCH {
                         let mut peek = MSG::default();
                         // 安全：PM_NOREMOVE 仅预览本线程队列首条消息，不越序移除其它消息。
                         if unsafe { PeekMessageW(&mut peek, None, 0, 0, PM_NOREMOVE).0 == 0 } {
@@ -332,8 +361,17 @@ pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
                             break;
                         }
                         if !try_coalesce_message(&mut current, &removed) {
-                            // 若 `PM_REMOVE` 期间嵌套重入改变了队首消息使之不再可合并，保留并顺次派发。
-                            deferred_next = Some(removed);
+                            if current.message == WM_POINTERUPDATE
+                                && removed.message == WM_POINTERUPDATE
+                                && (current.wParam.0 & 0xFFFF) == (removed.wParam.0 & 0xFFFF)
+                            {
+                                // `PM_REMOVE` 已把该 `pointer_id` 的线程指针帧推进到 `removed`：
+                                // 直接以最新帧覆盖 `current`，避免先派发陈旧消息时误读新帧并重复触发跃迁。
+                                current = removed;
+                            } else {
+                                // 其余消息所有载荷均在 `(wParam, lParam)` 内，保序派发不丢弃。
+                                deferred_next = Some(removed);
+                            }
                             break;
                         }
                         coalesced += 1;
@@ -348,7 +386,10 @@ pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
                     dispatched += 1;
                 }
                 // 安全：dispatch_message 已返回，短暂只读宿主状态决定是否继续排空同批流式输入。
-                let can_continue = dispatched < MAX_MESSAGE_BATCH
+                // 滚动条拖动已在内层合并完当前队列全部最新位置，一旦产生新偏移立即结束批次上屏；
+                // 其余流式输入受派发上限与 2ms 墙钟预算双约束，杜绝高频输入饿死呈现。
+                let can_continue = dispatched < MAX_STREAM_DISPATCHES_PER_BATCH
+                    && batch_start.elapsed() < MAX_MESSAGE_BATCH_DURATION
                     && unsafe {
                         let h = &*host;
                         h.in_message_batch
@@ -356,6 +397,7 @@ pub(super) unsafe fn run_loop(host: *mut Host) -> Result<(), HostError> {
                             && h.session_running()
                             && !h.focus_after_sync
                             && h.runtime.window_revision() == h.revision
+                            && !h.has_dirty_scrollbar_drag()
                     };
                 if !can_continue {
                     break;
@@ -498,13 +540,30 @@ pub(super) unsafe extern "system" fn wndproc(
             // 安全：默认窗口过程管理原生缩放/拖动模态循环。
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
-        WM_EXITSIZEMOVE | WM_CANCELMODE => {
-            // 安全：派发期间不持有宿主引用，退出模态缩放或系统取消模式时复位标志并补发无障碍树。
+        WM_EXITSIZEMOVE => {
+            // 安全：派发期间不持有宿主引用，退出模态缩放时复位标志并补发无障碍树。
             unsafe {
                 with_host(hwnd, |host| host.set_in_size_move(hwnd, false));
             }
-            // 安全：默认窗口过程完成模式退出或取消。
+            // 安全：默认窗口过程完成模式退出。
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_CANCELMODE => {
+            // 安全：派发期间不持有宿主引用，系统取消模式时一并退出模态缩放与滚动条拖动并补发无障碍树。
+            unsafe {
+                with_host(hwnd, |host| host.cancel_mode(hwnd));
+            }
+            // 安全：默认窗口过程完成模式取消并释放捕获。
+            let result = unsafe { call_def_window_proc(hwnd, message, wparam, lparam) };
+            // 若当前并未持有 OS 捕获（例如触控拖动或系统已提前收回捕获），`DefWindowProcW`
+            // 不会补发 `WM_CAPTURECHANGED`；必须在这里排空延迟捕获释放标志，杜绝泄漏到下一次按下。
+            if unsafe { take_capture_release(hwnd) } {
+                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            result
         }
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
@@ -764,9 +823,37 @@ pub(super) unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_POINTERDOWN
+        | WM_POINTERUPDATE
+        | WM_POINTERUP
+        | WM_POINTERENTER
+        | WM_POINTERLEAVE
+        | WM_POINTERCAPTURECHANGED
+        | WM_POINTERWHEEL
+        | WM_POINTERHWHEEL => {
+            // 客户区统一指针消息由宿主完整消费并返回 0（不转发 `DefWindowProcW`）：
+            // 在 `EnableMouseInPointer(true)` 下跳过默认过程可防止系统把指针消息升格为传统
+            // `WM_LBUTTON*` / `WM_MOUSEMOVE` / `WM_MOUSEWHEEL` 造成重复派发与批处理合并失灵，
+            // 同时保证 `GetPointerInfo` 在当前指针帧有效期内读取；非客户区 `WM_NCPOINTER*`
+            // 与激活仲裁 `WM_POINTERACTIVATE` 仍落入默认分支由系统处理。
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+            unsafe {
+                with_host(hwnd, |host| {
+                    host.handle_message(hwnd, message, wparam, lparam)
+                })
+            };
+            // 捕获释放在借出结束后进行；`ReleaseCapture` 同步送出 `WM_CAPTURECHANGED`。
+            if unsafe { take_capture_release(hwnd) } {
+                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            LRESULT(0)
+        }
         _ => {
             // 安全：默认窗口过程。
-            let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            let result = unsafe { call_def_window_proc(hwnd, message, wparam, lparam) };
             // 安全：默认过程已返回；窗口过程借出宿主处理这条消息。
             unsafe {
                 with_host(hwnd, |host| {
@@ -784,4 +871,26 @@ pub(super) unsafe extern "system" fn wndproc(
             result
         }
     }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn record_def_wndproc_message(_message: u32) {}
+
+#[cfg(test)]
+thread_local! {
+    /// 测试期记录转发到 `DefWindowProcW` 的消息编号，供回归测试直接验证客户区 `WM_POINTER*`
+    /// 未落入默认窗口过程，而 `WM_POINTERACTIVATE` / `WM_NCPOINTER*` 仍交由系统处理。
+    static DEF_WNDPROC_MESSAGES: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+#[inline]
+fn record_def_wndproc_message(message: u32) {
+    DEF_WNDPROC_MESSAGES.with(|log| log.borrow_mut().push(message));
+}
+
+#[cfg(test)]
+pub(crate) fn take_def_wndproc_messages() -> Vec<u32> {
+    DEF_WNDPROC_MESSAGES.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }

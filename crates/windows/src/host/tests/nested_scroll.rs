@@ -218,7 +218,7 @@ fn scrollbar_thumb_drag_and_track_paging_move_the_container() {
     let grab_point = Point::new(thumb.x + thumb.width / 2.0, thumb.y + thumb.height / 2.0);
 
     with_main(&mut host, |host, window| {
-        host.scrollbar_pressed(window, bar, grab_point)
+        host.scrollbar_pressed(window, bar, grab_point, 1)
     });
     assert!(
         host.windows[MAIN].scrollbar_drag.is_some(),
@@ -254,7 +254,7 @@ fn scrollbar_thumb_drag_and_track_paging_move_the_container() {
         .y();
     let track_point = Point::new(bar.track().x + 2.0, bar.track().y + 2.0);
     with_main(&mut host, |host, window| {
-        host.scrollbar_pressed(window, bar, track_point)
+        host.scrollbar_pressed(window, bar, track_point, 1)
     });
     host.render().expect("render the track page");
     let after = container_offset(&host, inner).y();
@@ -468,7 +468,7 @@ fn rtl_horizontal_track_paging_and_drag_follow_the_mirrored_thumb() {
     );
     let track_point = Point::new(bar.track().x + 2.0, bar.track().y + 2.0);
     with_main(&mut host, |host, window| {
-        host.scrollbar_pressed(window, bar, track_point)
+        host.scrollbar_pressed(window, bar, track_point, 1)
     });
     host.render().expect("render the paged offset");
     let paged = container_offset(&host, container);
@@ -487,7 +487,7 @@ fn rtl_horizontal_track_paging_and_drag_follow_the_mirrored_thumb() {
     let thumb = bar.thumb();
     let grab = Point::new(thumb.x + thumb.width / 2.0, thumb.y + thumb.height / 2.0);
     with_main(&mut host, |host, window| {
-        host.scrollbar_pressed(window, bar, grab)
+        host.scrollbar_pressed(window, bar, grab, 1)
     });
     with_main(&mut host, |host, window| {
         host.drag_scrollbar(window, Point::new(grab.x - 40.0, grab.y))

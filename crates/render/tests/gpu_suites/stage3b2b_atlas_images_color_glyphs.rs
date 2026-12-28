@@ -738,8 +738,8 @@ fn stage3b2b_color_glyphs_colr_cbdt_sbix_colrv1_tofu_and_embolden_all_zero_vello
         avg_cyan_y < avg_magenta_y,
         "sbix Origin::BottomLeft must place top cyan half ({avg_cyan_y}) above bottom magenta half ({avg_magenta_y})"
     );
-    // `sbix` `Origin::BottomLeft` 将位图底边对齐基线（`padding-top: 24px` + 48px 字号基线约 72px，
-    // 若误用 `Origin::TopLeft` 则底边会下移至 ~120px）。
+    // `sbix` `Origin::BottomLeft` 将位图底边对齐基线（`padding: 16px` + 48px 字号基线约 64px，
+    // 若误用 `Origin::TopLeft` 则底边会下移至 ~112px）。
     assert!(
         max_magenta_y <= 82,
         "sbix Origin::BottomLeft must anchor bottom above baseline, got max_magenta_y={max_magenta_y}"
@@ -1300,6 +1300,10 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
             if st_k.partial_encode() {
                 saw_partial = true;
             }
+            assert!(
+                !renderer.vello_initialized(),
+                "patched icon frame {step} must remain 100% Zero-Vello"
+            );
             ctx.backend_device()
                 .finish_and_submit_encoder(enc_k)
                 .expect("submit patched");

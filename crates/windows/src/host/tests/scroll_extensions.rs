@@ -206,7 +206,7 @@ fn scroll_snap_wheel_stop_always_keys_and_drag_release() {
     let drag_travel = bar.track().height - bar.thumb().height;
     let mid_y = thumb_start.y + drag_travel * (150.0 / 400.0);
     with_main(&mut host, |host, window| {
-        host.scrollbar_pressed(window, bar, thumb_start)?;
+        host.scrollbar_pressed(window, bar, thumb_start, 1)?;
         host.drag_scrollbar(window, Point::new(thumb_start.x, mid_y))
     });
     host.render().expect("during drag");

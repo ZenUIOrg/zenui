@@ -336,7 +336,7 @@ pub(super) fn rasterize_tofu_mask_tile(
     let mut padded = vec![0_u8; pw * ph];
     let w_f = f64::from(content_w);
     let h_f = f64::from(content_h);
-    let sw = f64::from(stroke_w.max(1.0));
+    let sw = f64::from(stroke_w.max(0.5));
     let half = (sw * 0.5).min(w_f * 0.45).min(h_f * 0.45);
     let rect = Rect::new(half, half, (w_f - half).max(half), (h_f - half).max(half));
     let mut path = BezPath::new();

@@ -119,19 +119,27 @@ fn clamp_box_radii(w: f32, h: f32, r: [f32; 4]) -> [f32; 4] {
     if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
         return [0.0; 4];
     }
-    let mut f = 1.0_f32;
+    let w64 = f64::from(w);
+    let h64 = f64::from(h);
+    let r64 = r.map(f64::from);
+    let mut f = 1.0_f64;
     let pairs = [
-        (r[0] + r[1], w),
-        (r[3] + r[2], w),
-        (r[0] + r[3], h),
-        (r[1] + r[2], h),
+        (r64[0] + r64[1], w64),
+        (r64[3] + r64[2], w64),
+        (r64[0] + r64[3], h64),
+        (r64[1] + r64[2], h64),
     ];
     for (sum, side) in pairs {
         if sum > side && sum > 0.0 {
             f = f.min(side / sum);
         }
     }
-    [r[0] * f, r[1] * f, r[2] * f, r[3] * f]
+    [
+        (r64[0] * f) as f32,
+        (r64[1] * f) as f32,
+        (r64[2] * f) as f32,
+        (r64[3] * f) as f32,
+    ]
 }
 
 #[inline]

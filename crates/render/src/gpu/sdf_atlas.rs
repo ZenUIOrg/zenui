@@ -711,14 +711,6 @@ impl SdfMaskAtlas {
             return Err(MonoGlyphMiss::OversizedOrFull);
         }
 
-        let Some(alloc) = self
-            .lcd_pool
-            .alloc_tile_with_guard(lcd_w, h, self.frame_seq)
-        else {
-            return Err(MonoGlyphMiss::OversizedOrFull);
-        };
-        self.handle_eviction(AtlasPageKind::LcdRgba8, alloc.evicted_page);
-
         let subpixel_offset = f64::from(subpixel_x.min(3)) * 0.25;
         let Some(padded) = rasterize_lcd_spatial_tile(
             &self.outline_scratch.path,
@@ -732,6 +724,13 @@ impl SdfMaskAtlas {
         ) else {
             return Err(MonoGlyphMiss::OversizedOrFull);
         };
+        let Some(alloc) = self
+            .lcd_pool
+            .alloc_tile_with_guard(lcd_w, h, self.frame_seq)
+        else {
+            return Err(MonoGlyphMiss::OversizedOrFull);
+        };
+        self.handle_eviction(AtlasPageKind::LcdRgba8, alloc.evicted_page);
         self.lcd_pool.enqueue_tile_upload(
             alloc.page,
             alloc.outer_x,

@@ -258,8 +258,13 @@ impl Host {
     /// 先隐藏所有不再可见的原生窗口，再为待显示窗口预渲染首帧。
     pub(super) fn sync_hidden_visibility(&mut self) {
         let mut to_hide: Vec<&'static str> = Vec::new();
-        for (&key, window) in &self.windows {
-            let show = self.show_windows && self.runtime.window_visible(window.ctx);
+        for (&key, window) in &mut self.windows {
+            let runtime_visible = self.runtime.window_visible(window.ctx);
+            if !runtime_visible {
+                window.scrollbar_drag = None;
+                window.pending_scroll_events.clear();
+            }
+            let show = self.show_windows && runtime_visible;
             if window.native.shown && !show {
                 to_hide.push(key);
             }
@@ -498,6 +503,7 @@ impl Host {
             window.last_presented_geom = None;
             window.vblank_active = false;
             window.in_size_move = false;
+            window.pending_scroll_events.clear();
             window.clear_pointer_transients();
             self.sync_vblank_state();
         } else if preserved_surface {

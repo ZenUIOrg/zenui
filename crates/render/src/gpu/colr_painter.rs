@@ -538,11 +538,15 @@ impl ColorPainter for ZenColrPainter<'_, '_> {
 
     fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
         self.pen.path.truncate(0);
-        if let Some(outline) = self.outlines.get(glyph_id) {
-            let _ = outline.draw(
-                DrawSettings::unhinted(Size::unscaled(), self.location),
-                &mut self.pen,
-            );
+        if let Some(outline) = self.outlines.get(glyph_id)
+            && outline
+                .draw(
+                    DrawSettings::unhinted(Size::unscaled(), self.location),
+                    &mut self.pen,
+                )
+                .is_err()
+        {
+            self.pen.path.truncate(0);
         }
         let path = self.pen.path.clone();
         let xf = self.cur_transform();
