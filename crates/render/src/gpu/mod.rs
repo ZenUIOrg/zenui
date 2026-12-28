@@ -16,10 +16,12 @@ mod palette;
 mod persistent;
 pub(crate) mod sdf_atlas;
 mod sdf_backdrop;
+mod sdf_culling;
 pub(crate) mod sdf_foreground;
 mod sdf_opacity;
 mod sdf_pipeline;
 mod sdf_planner;
+mod spandrel_lut;
 mod vello_state;
 mod wgpu_backend;
 mod wgpu_conv;
@@ -112,9 +114,12 @@ pub struct GpuRenderer {
     sdf_pipelines: Option<sdf_pipeline::SdfPipelines>,
     sdf_batches: sdf_pipeline::SdfBatchBuffers,
     sdf_scratch: sdf_planner::SdfPlannerScratch,
-    /// 最近一帧通过原生 SDF 管线绘制的实例统计 `(quads, shadows)` 与精灵数（用于诊断与测试验证）。
+    /// 最近一帧通过原生 SDF 管线绘制的实例统计 `(quads, shadows)`、精灵数、合批绘制段数与过绘剔除计数（用于诊断与测试验证）。
     last_sdf_stats: (u32, u32),
     last_sdf_sprites: u32,
+    last_sdf_draw_runs: u32,
+    last_cmdc_culled: u32,
+    last_shadow_ring_skipped: u32,
 }
 
 impl GpuRenderer {
@@ -145,6 +150,9 @@ impl GpuRenderer {
             sdf_scratch: sdf_planner::SdfPlannerScratch::default(),
             last_sdf_stats: (0, 0),
             last_sdf_sprites: 0,
+            last_sdf_draw_runs: 0,
+            last_cmdc_culled: 0,
+            last_shadow_ring_skipped: 0,
         }
     }
 
@@ -192,6 +200,9 @@ impl GpuRenderer {
         }
         self.last_sdf_stats = (0, 0);
         self.last_sdf_sprites = 0;
+        self.last_sdf_draw_runs = 0;
+        self.last_cmdc_culled = 0;
+        self.last_shadow_ring_skipped = 0;
         self.config = config;
     }
 
@@ -203,6 +214,21 @@ impl GpuRenderer {
     /// 返回最近一帧原生 GPU SDF `R8Unorm` 精灵管线发出的字形/图标实例数（诊断与回归验证用）。
     pub const fn last_sdf_sprite_count(&self) -> u32 {
         self.last_sdf_sprites
+    }
+
+    /// 返回最近一帧原生 GPU SDF 经 CDBR 合批后的 `SdfDrawRun` 总段数（诊断与回归验证用）。
+    pub const fn last_sdf_draw_run_count(&self) -> u32 {
+        self.last_sdf_draw_runs
+    }
+
+    /// 返回最近一帧 CMDC（512 B 不透明支配剔除）剔除的被遮挡原语数（诊断与回归验证用）。
+    pub const fn last_cmdc_culled_draws(&self) -> u32 {
+        self.last_cmdc_culled
+    }
+
+    /// 返回最近一帧主目标局部更新中由阴影环脏区谓词跳过的外阴影数（诊断与回归验证用）。
+    pub const fn last_shadow_ring_skipped(&self) -> u32 {
+        self.last_shadow_ring_skipped
     }
 
     /// 执行统一三阶段混合绘制（`Pre-SDF -> Optional Single Vello -> Post-SDF`），供全帧与非纯 SDF 局部编码共用。
@@ -246,6 +272,7 @@ impl GpuRenderer {
                     gpu_fmt,
                     resolved_filters,
                     partial,
+                    false,
                     &mut self.sdf_atlas,
                     &mut self.sdf_opacity,
                     &mut self.sdf_scratch,
@@ -260,6 +287,9 @@ impl GpuRenderer {
         let Some(plan) = hybrid.filter(|_| use_sdf_path) else {
             self.last_sdf_stats = (0, 0);
             self.last_sdf_sprites = 0;
+            self.last_sdf_draw_runs = 0;
+            self.last_cmdc_culled = 0;
+            self.last_shadow_ring_skipped = 0;
             self.sdf_opacity.note_idle_frame();
             let vello = self
                 .vello
@@ -335,6 +365,9 @@ impl GpuRenderer {
             self.sdf_batches.total_shadows(),
         );
         self.last_sdf_sprites = self.sdf_batches.total_sprites();
+        self.last_sdf_draw_runs = self.sdf_batches.draw_run_count();
+        self.last_cmdc_culled = plan.culling_stats.cmdc_culled_draws;
+        self.last_shadow_ring_skipped = plan.culling_stats.shadow_ring_skipped;
         let sdf = self
             .sdf_pipelines
             .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
@@ -636,6 +669,9 @@ impl GpuRenderer {
         if filter_graph::frame_has_active_backdrops(frame) {
             self.last_sdf_stats = (0, 0);
             self.last_sdf_sprites = 0;
+            self.last_sdf_draw_runs = 0;
+            self.last_cmdc_culled = 0;
+            self.last_shadow_ring_skipped = 0;
             self.sdf_opacity.note_idle_frame();
             let vello = self
                 .vello
@@ -834,6 +870,9 @@ impl GpuRenderer {
             persistent.note_scratch_unused();
             self.last_sdf_stats = (0, 0);
             self.last_sdf_sprites = 0;
+            self.last_sdf_draw_runs = 0;
+            self.last_cmdc_culled = 0;
+            self.last_shadow_ring_skipped = 0;
             stats.set_ops_encoded(0, true);
             return Ok(stats);
         }
@@ -913,6 +952,7 @@ impl GpuRenderer {
                 gpu_fmt,
                 &resolved_filters,
                 Some(&plan),
+                resolved_filters.is_empty(),
                 &mut self.sdf_atlas,
                 &mut self.sdf_opacity,
                 &mut self.sdf_scratch,
@@ -928,6 +968,9 @@ impl GpuRenderer {
                     self.sdf_batches.total_shadows(),
                 );
                 self.last_sdf_sprites = self.sdf_batches.total_sprites();
+                self.last_sdf_draw_runs = self.sdf_batches.draw_run_count();
+                self.last_cmdc_culled = h.culling_stats.cmdc_culled_draws;
+                self.last_shadow_ring_skipped = h.culling_stats.shadow_ring_skipped;
                 persistent.note_scratch_unused();
                 let sdf = self
                     .sdf_pipelines
@@ -1046,6 +1089,9 @@ impl GpuRenderer {
         if filter_graph::frame_has_active_backdrops(frame) {
             self.last_sdf_stats = (0, 0);
             self.last_sdf_sprites = 0;
+            self.last_sdf_draw_runs = 0;
+            self.last_cmdc_culled = 0;
+            self.last_shadow_ring_skipped = 0;
             self.sdf_opacity.note_idle_frame();
             let vello = self
                 .vello

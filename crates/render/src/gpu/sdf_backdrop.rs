@@ -1,6 +1,8 @@
-//! 元素背景/圆角/边框/2-stop sRGB 线性渐变与解析高斯外阴影的原生 GPU SDF 降级构建器。
+//! 元素背景/圆角/边框/2-stop sRGB 线性渐变与 Spandrel 卷积分解内外阴影的原生 GPU SDF 降级构建器。
 
-use vello_gpu::kurbo::Rect as KurboRect;
+use std::ops::Range;
+
+use vello_common::kurbo::Rect as KurboRect;
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundImageLayer, BackgroundRepeatAxis, BackgroundRepeatLayer,
     BackgroundSizeLayer, BlendModeVal, BorderStyleVal, FixedPercent, GradientColorSpace,
@@ -14,6 +16,13 @@ use crate::scene::{DisplayItem, PaintElement, PropertyTrees};
 use super::sdf_pipeline::{QuadInstance, ShadowInstance, ShadowKind};
 use super::sdf_planner::{circular_phys_radii, intersect_rect4, rgba_to_f32, union_rect4};
 use super::{RenderPalette, resolve_color};
+
+/// 单个有序背景阶段原语索引（严格按 CSS 顺序：外阴影 -> 背景/渐变 -> `inset` 内阴影 -> 边框）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackdropPrim {
+    Quad(usize),
+    Shadow(usize),
+}
 
 /// 虚线边框与虚线外轮廓共享的单一真源准入校验（严格匹配 `sdf_quad.wgsl::dashed_border_coverage` 前置条件）：
 /// - 各向同性缩放、非亚像素周期（`5w >= 1.5`）、对边条带严格互不相交（`ow, oh >= 2w`）；
@@ -80,7 +89,7 @@ pub(super) fn can_lower_sdf_dashed_ring(
     total_perim.is_finite() && total_perim <= 4096.0 * 5.0 * w0
 }
 
-/// 尝试将元素的背景/圆角/边框/外阴影降级为原生 GPU SDF 实例列表并追加至复用暂存缓冲；
+/// 尝试将元素的背景/圆角/边框/内外阴影降级为原生 GPU SDF 原语序列并追加至复用暂存缓冲；
 /// 不支持的特性或超出祖先圆角裁剪时返回 `None` 并无损回滚追加内容，交由 Vello 处理。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_build_element_sdf_backdrop(
@@ -96,9 +105,11 @@ pub(super) fn try_build_element_sdf_backdrop(
     item: &DisplayItem,
     shadows_arena: &mut Vec<ShadowInstance>,
     quads_arena: &mut Vec<QuadInstance>,
-) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>, [f32; 4])> {
+    prims_arena: &mut Vec<BackdropPrim>,
+) -> Option<(Range<usize>, [f32; 4])> {
     let shadow_start = shadows_arena.len();
     let quad_start = quads_arena.len();
+    let prim_start = prims_arena.len();
     let Some(overall_bounds) = try_build_element_sdf_backdrop_inner(
         element,
         sx,
@@ -111,9 +122,11 @@ pub(super) fn try_build_element_sdf_backdrop(
         item,
         shadows_arena,
         quads_arena,
+        prims_arena,
     ) else {
         shadows_arena.truncate(shadow_start);
         quads_arena.truncate(quad_start);
+        prims_arena.truncate(prim_start);
         return None;
     };
     if !rounded_clips.is_empty() {
@@ -121,37 +134,40 @@ pub(super) fn try_build_element_sdf_backdrop(
             if !all_rounded_clips_contain(rounded_clips, q.bounds, q.radii) {
                 shadows_arena.truncate(shadow_start);
                 quads_arena.truncate(quad_start);
+                prims_arena.truncate(prim_start);
                 return None;
             }
         }
         for s in &shadows_arena[shadow_start..] {
-            let pad = s.params[2];
-            let sb = [
-                s.shadow_bounds[0] - pad,
-                s.shadow_bounds[1] - pad,
-                s.shadow_bounds[2] + pad,
-                s.shadow_bounds[3] + pad,
-            ];
-            let sr = if s.params[1] > 1e-4 {
-                [0.0; 4]
+            let (check_bounds, check_radii) = if s.is_inset {
+                if s.kind == ShadowKind::Blur {
+                    (s.cutout_bounds, s.cutout_radii)
+                } else {
+                    (s.shadow_bounds, s.shadow_radii)
+                }
+            } else if s.kind == ShadowKind::Blur {
+                let pad = s.params[1];
+                (
+                    [
+                        s.shadow_bounds[0] - pad,
+                        s.shadow_bounds[1] - pad,
+                        s.shadow_bounds[2] + pad,
+                        s.shadow_bounds[3] + pad,
+                    ],
+                    [0.0; 4],
+                )
             } else {
-                [s.params[0]; 4]
+                (s.shadow_bounds, s.shadow_radii)
             };
-            let check_bounds = if s.params[1] > 1e-4 {
-                sb
-            } else {
-                s.shadow_bounds
-            };
-            if !all_rounded_clips_contain(rounded_clips, check_bounds, sr) {
+            if !all_rounded_clips_contain(rounded_clips, check_bounds, check_radii) {
                 shadows_arena.truncate(shadow_start);
                 quads_arena.truncate(quad_start);
+                prims_arena.truncate(prim_start);
                 return None;
             }
         }
     }
-    let shadows = shadow_start..shadows_arena.len();
-    let quads = quad_start..quads_arena.len();
-    Some((shadows, quads, overall_bounds))
+    Some((prim_start..prims_arena.len(), overall_bounds))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -167,6 +183,7 @@ fn try_build_element_sdf_backdrop_inner(
     item: &DisplayItem,
     shadows: &mut Vec<ShadowInstance>,
     quads: &mut Vec<QuadInstance>,
+    prims: &mut Vec<BackdropPrim>,
 ) -> Option<[f32; 4]> {
     // 带 `backdrop-filter` 的元素回退到 Vello 路径。
     if pt.effects.get(item.effect_id).has_active_backdrop_filter() {
@@ -191,7 +208,7 @@ fn try_build_element_sdf_backdrop_inner(
     let by1 = element.rect.bottom() * sy + ty;
     let border_bounds = [bx0, by0, bx1, by1];
 
-    // 1. 解析外阴影（拒绝 `inset` 阴影及非等径模糊阴影）。
+    // 1. 解析外阴影（支持四角独立圆形圆角与 Spandrel 3D LUT / GL10；椭圆或非等比缩放模糊阴影回退）。
     let mut overall_bounds = [
         f32::INFINITY,
         f32::INFINITY,
@@ -199,11 +216,20 @@ fn try_build_element_sdf_backdrop_inner(
         f32::NEG_INFINITY,
     ];
     let uniform_scale = (sx - sy).abs() < 1e-4;
+    let mut has_inset_shadows = false;
 
     if let Some(layers) = visuals.and_then(|v| v.box_shadows.as_deref()) {
         for layer in layers.iter().rev() {
             if layer.inset {
-                return None;
+                if layer.color.0[3] > 0
+                    && (layer.offset_x.to_f32_px() != 0.0
+                        || layer.offset_y.to_f32_px() != 0.0
+                        || layer.spread_radius.to_f32_px() != 0.0
+                        || layer.blur_radius.to_f32_px() > 0.0)
+                {
+                    has_inset_shadows = true;
+                }
+                continue;
             }
             let ox = f64::from(layer.offset_x.to_f32_px());
             let oy = f64::from(layer.offset_y.to_f32_px());
@@ -227,6 +253,7 @@ fn try_build_element_sdf_backdrop_inner(
                 uniform_scale,
                 clip_phys,
                 shadows,
+                prims,
                 &mut overall_bounds,
             )?;
         }
@@ -248,6 +275,7 @@ fn try_build_element_sdf_backdrop_inner(
             uniform_scale,
             clip_phys,
             shadows,
+            prims,
             &mut overall_bounds,
         )?;
     }
@@ -408,6 +436,18 @@ fn try_build_element_sdf_backdrop_inner(
 
     let bg_rgba = style.background().map(resolve_color).filter(|c| c[3] > 0);
 
+    let emit_quad = |quads: &mut Vec<QuadInstance>,
+                     prims: &mut Vec<BackdropPrim>,
+                     overall: &mut [f32; 4],
+                     q: QuadInstance| {
+        *overall = union_rect4(*overall, intersect_rect4(q.bounds, clip_phys));
+        let qi = quads.len();
+        quads.push(q);
+        prims.push(BackdropPrim::Quad(qi));
+    };
+
+    let mut deferred_border_quad: Option<QuadInstance> = None;
+
     if let Some(imgs) = images {
         if imgs.len() != 1 {
             return None;
@@ -443,25 +483,28 @@ fn try_build_element_sdf_backdrop_inner(
                     (bg_r.x1 as f32) * sx + tx,
                     (bg_r.y1 as f32) * sy + ty,
                 ];
-                quads.push(QuadInstance {
-                    bounds: b,
-                    clip_rect: clip_phys,
-                    radii: bg_phys_r,
-                    border_widths: [0.0; 4],
-                    bg_color: rgba_to_f32(bg),
-                    border_or_bg2: [0.0; 4],
-                    extra: [0.0; 4],
-                });
-                overall_bounds = union_rect4(overall_bounds, intersect_rect4(b, clip_phys));
+                emit_quad(
+                    quads,
+                    prims,
+                    &mut overall_bounds,
+                    QuadInstance {
+                        bounds: b,
+                        clip_rect: clip_phys,
+                        radii: bg_phys_r,
+                        border_widths: [0.0; 4],
+                        bg_color: rgba_to_f32(bg),
+                        border_or_bg2: [0.0; 4],
+                        extra: [0.0; 4],
+                    },
+                );
             }
         }
-        overall_bounds = union_rect4(overall_bounds, intersect_rect4(grad_quad.bounds, clip_phys));
-        quads.push(grad_quad);
+        emit_quad(quads, prims, &mut overall_bounds, grad_quad);
         if border_rgba[3] > 0
             && border_bounds[2] > border_bounds[0]
             && border_bounds[3] > border_bounds[1]
         {
-            quads.push(QuadInstance {
+            deferred_border_quad = Some(QuadInstance {
                 bounds: border_bounds,
                 clip_rect: clip_phys,
                 radii: phys_radii,
@@ -470,42 +513,47 @@ fn try_build_element_sdf_backdrop_inner(
                 border_or_bg2: rgba_to_f32(border_rgba),
                 extra: [if border_is_dashed { 3.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             });
-            overall_bounds = union_rect4(overall_bounds, intersect_rect4(border_bounds, clip_phys));
         }
-    } else if let Some(bg) = bg_rgba
-        && bottom_clip == BackgroundBoxVal::ContentBox
+    } else if has_inset_shadows
+        || (bg_rgba.is_some() && bottom_clip == BackgroundBoxVal::ContentBox)
     {
-        let (bg_r, bg_c) = resolve_bg_box(
-            local_rect,
-            border_widths,
-            element.padding,
-            corners,
-            BackgroundBoxVal::ContentBox,
-        );
-        if bg_r.width() > 0.0 && bg_r.height() > 0.0 {
-            let bg_phys_r = circular_phys_radii(bg_c, sx, sy)?;
-            let b = [
-                (bg_r.x0 as f32) * sx + tx,
-                (bg_r.y0 as f32) * sy + ty,
-                (bg_r.x1 as f32) * sx + tx,
-                (bg_r.y1 as f32) * sy + ty,
-            ];
-            quads.push(QuadInstance {
-                bounds: b,
-                clip_rect: clip_phys,
-                radii: bg_phys_r,
-                border_widths: [0.0; 4],
-                bg_color: rgba_to_f32(bg),
-                border_or_bg2: [0.0; 4],
-                extra: [0.0; 4],
-            });
-            overall_bounds = union_rect4(overall_bounds, intersect_rect4(b, clip_phys));
+        if let Some(bg) = bg_rgba {
+            let (bg_r, bg_c) = resolve_bg_box(
+                local_rect,
+                border_widths,
+                element.padding,
+                corners,
+                bottom_clip,
+            );
+            if bg_r.width() > 0.0 && bg_r.height() > 0.0 {
+                let bg_phys_r = circular_phys_radii(bg_c, sx, sy)?;
+                let b = [
+                    (bg_r.x0 as f32) * sx + tx,
+                    (bg_r.y0 as f32) * sy + ty,
+                    (bg_r.x1 as f32) * sx + tx,
+                    (bg_r.y1 as f32) * sy + ty,
+                ];
+                emit_quad(
+                    quads,
+                    prims,
+                    &mut overall_bounds,
+                    QuadInstance {
+                        bounds: b,
+                        clip_rect: clip_phys,
+                        radii: bg_phys_r,
+                        border_widths: [0.0; 4],
+                        bg_color: rgba_to_f32(bg),
+                        border_or_bg2: [0.0; 4],
+                        extra: [0.0; 4],
+                    },
+                );
+            }
         }
         if border_rgba[3] > 0
             && border_bounds[2] > border_bounds[0]
             && border_bounds[3] > border_bounds[1]
         {
-            quads.push(QuadInstance {
+            deferred_border_quad = Some(QuadInstance {
                 bounds: border_bounds,
                 clip_rect: clip_phys,
                 radii: phys_radii,
@@ -514,7 +562,6 @@ fn try_build_element_sdf_backdrop_inner(
                 border_or_bg2: rgba_to_f32(border_rgba),
                 extra: [if border_is_dashed { 3.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             });
-            overall_bounds = union_rect4(overall_bounds, intersect_rect4(border_bounds, clip_phys));
         }
     } else if (bg_rgba.is_some() || border_rgba[3] > 0)
         && border_bounds[2] > border_bounds[0]
@@ -545,33 +592,101 @@ fn try_build_element_sdf_backdrop_inner(
                     (bg_r.x1 as f32) * sx + tx,
                     (bg_r.y1 as f32) * sy + ty,
                 ];
-                quads.push(QuadInstance {
-                    bounds: b,
-                    clip_rect: clip_phys,
-                    radii: bg_phys_r,
-                    border_widths: [0.0; 4],
-                    bg_color: rgba_to_f32(bg_rgba.expect("bg present")),
-                    border_or_bg2: [0.0; 4],
-                    extra: [0.0; 4],
-                });
-                overall_bounds = union_rect4(overall_bounds, intersect_rect4(b, clip_phys));
+                emit_quad(
+                    quads,
+                    prims,
+                    &mut overall_bounds,
+                    QuadInstance {
+                        bounds: b,
+                        clip_rect: clip_phys,
+                        radii: bg_phys_r,
+                        border_widths: [0.0; 4],
+                        bg_color: rgba_to_f32(bg_rgba.expect("bg present")),
+                        border_or_bg2: [0.0; 4],
+                        extra: [0.0; 4],
+                    },
+                );
             }
         } else {
-            quads.push(QuadInstance {
-                bounds: border_bounds,
-                clip_rect: clip_phys,
-                radii: phys_radii,
-                border_widths: if border_rgba[3] > 0 {
-                    phys_bw
-                } else {
-                    [0.0; 4]
+            emit_quad(
+                quads,
+                prims,
+                &mut overall_bounds,
+                QuadInstance {
+                    bounds: border_bounds,
+                    clip_rect: clip_phys,
+                    radii: phys_radii,
+                    border_widths: if border_rgba[3] > 0 {
+                        phys_bw
+                    } else {
+                        [0.0; 4]
+                    },
+                    bg_color: bg_rgba.map_or([0.0; 4], rgba_to_f32),
+                    border_or_bg2: rgba_to_f32(border_rgba),
+                    extra: [mode, 0.0, 0.0, 0.0],
                 },
-                bg_color: bg_rgba.map_or([0.0; 4], rgba_to_f32),
-                border_or_bg2: rgba_to_f32(border_rgba),
-                extra: [mode, 0.0, 0.0, 0.0],
-            });
-            overall_bounds = union_rect4(overall_bounds, intersect_rect4(border_bounds, clip_phys));
+            );
         }
+    }
+
+    // 4. `inset` 内阴影（位于背景之后、边框之前，严格裁剪至内边距盒；塌缩洞短路为实心 `padding_box`）。
+    if has_inset_shadows && let Some(layers) = visuals.and_then(|v| v.box_shadows.as_deref()) {
+        let pad_rect = KurboRect::new(
+            local_rect.x0 + f64::from(border_widths[3]),
+            local_rect.y0 + f64::from(border_widths[0]),
+            local_rect.x1 - f64::from(border_widths[1]),
+            local_rect.y1 - f64::from(border_widths[2]),
+        );
+        if pad_rect.width() > 0.0 && pad_rect.height() > 0.0 {
+            let pad_corners = corners
+                .inset(
+                    f64::from(border_widths[0]),
+                    f64::from(border_widths[1]),
+                    f64::from(border_widths[2]),
+                    f64::from(border_widths[3]),
+                )
+                .clamp_overlap(pad_rect.width(), pad_rect.height());
+            let pad_phys_radii = circular_phys_radii(pad_corners, sx, sy)?;
+            let pad_bounds = [
+                (pad_rect.x0 as f32) * sx + tx,
+                (pad_rect.y0 as f32) * sy + ty,
+                (pad_rect.x1 as f32) * sx + tx,
+                (pad_rect.y1 as f32) * sy + ty,
+            ];
+            for layer in layers.iter().rev().filter(|l| l.inset) {
+                let ox = f64::from(layer.offset_x.to_f32_px());
+                let oy = f64::from(layer.offset_y.to_f32_px());
+                let blur = layer.blur_radius.to_f32_px().max(0.0);
+                let spread = f64::from(layer.spread_radius.to_f32_px());
+                let rgba = layer.color.0;
+                push_inset_shadow_instance(
+                    pad_rect,
+                    pad_corners,
+                    pad_bounds,
+                    pad_phys_radii,
+                    ox,
+                    oy,
+                    blur,
+                    spread,
+                    rgba,
+                    sx,
+                    sy,
+                    tx,
+                    ty,
+                    uniform_scale,
+                    clip_phys,
+                    shadows,
+                    quads,
+                    prims,
+                    &mut overall_bounds,
+                )?;
+            }
+        }
+    }
+
+    // 5. 延迟边框（位于全部 `inset` 内阴影之上，严格对齐 CSS 2.2 / Backgrounds 3）。
+    if let Some(bq) = deferred_border_quad {
+        emit_quad(quads, prims, &mut overall_bounds, bq);
     }
 
     if overall_bounds[2] <= overall_bounds[0] || overall_bounds[3] <= overall_bounds[1] {
@@ -598,6 +713,7 @@ fn push_outer_shadow_instance(
     uniform_scale: bool,
     clip_phys: [f32; 4],
     shadows: &mut Vec<ShadowInstance>,
+    prims: &mut Vec<BackdropPrim>,
     overall_bounds: &mut [f32; 4],
 ) -> Option<()> {
     if ox == 0.0 && oy == 0.0 && spread == 0.0 && blur == 0.0 {
@@ -618,18 +734,10 @@ fn push_outer_shadow_instance(
     let shadow_corners = corners
         .adjust_for_shadow(spread)
         .clamp_overlap(shadow_rect.width(), shadow_rect.height());
-    let uniform_r = shadow_corners.uniform_circular()?;
     if blur > 0.0 && !uniform_scale {
         return None;
     }
-    let phys_r = if uniform_r > 0.0 {
-        if !uniform_scale {
-            return None;
-        }
-        (uniform_r as f32) * sx
-    } else {
-        0.0
-    };
+    let phys_radii = circular_phys_radii(shadow_corners, sx, sy)?;
     let sigma_phys = (blur * 0.5) * sx;
     let pad_px = if sigma_phys > 0.0 {
         (sigma_phys * 3.5).ceil() + 2.0
@@ -648,27 +756,167 @@ fn push_outer_shadow_instance(
         sb[2] + pad_px,
         sb[3] + pad_px,
     ];
-    let (kind, ring_mode) = if sigma_phys > 1e-4 {
+    let (kind, flags) = if sigma_phys > 1e-4 {
         (ShadowKind::Blur, 0.0_f32)
-    } else if phys_r <= 1e-6 && cutout_radii.iter().all(|&r| r <= 1e-6) {
+    } else if phys_radii.iter().all(|&r| r <= 1e-6) && cutout_radii.iter().all(|&r| r <= 1e-6) {
         (ShadowKind::Ring, 1.0_f32)
-    } else if rounded_rect_contains(sb, [phys_r; 4], border_bounds, cutout_radii)
-        || rounded_rect_contains(border_bounds, cutout_radii, sb, [phys_r; 4])
+    } else if rounded_rect_contains(sb, phys_radii, border_bounds, cutout_radii)
+        || rounded_rect_contains(border_bounds, cutout_radii, sb, phys_radii)
     {
         (ShadowKind::Ring, 0.0_f32)
     } else {
         (ShadowKind::SharpOffset, 0.0_f32)
     };
     *overall_bounds = union_rect4(*overall_bounds, intersect_rect4(padded, clip_phys));
+    let si = shadows.len();
     shadows.push(ShadowInstance {
         kind,
+        is_inset: false,
         shadow_bounds: sb,
         clip_rect: clip_phys,
         cutout_bounds: border_bounds,
         cutout_radii,
         color: rgba_to_f32(rgba),
-        params: [phys_r, sigma_phys, pad_px, ring_mode],
+        params: [sigma_phys, pad_px, flags, 0.0],
+        shadow_radii: phys_radii,
     });
+    prims.push(BackdropPrim::Shadow(si));
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_inset_shadow_instance(
+    pad_rect: KurboRect,
+    pad_corners: CornerRadii,
+    pad_bounds: [f32; 4],
+    pad_phys_radii: [f32; 4],
+    ox: f64,
+    oy: f64,
+    blur: f32,
+    spread: f64,
+    rgba: [u8; 4],
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+    uniform_scale: bool,
+    clip_phys: [f32; 4],
+    shadows: &mut Vec<ShadowInstance>,
+    quads: &mut Vec<QuadInstance>,
+    prims: &mut Vec<BackdropPrim>,
+    overall_bounds: &mut [f32; 4],
+) -> Option<()> {
+    if ox == 0.0 && oy == 0.0 && spread == 0.0 && blur == 0.0 {
+        return Some(());
+    }
+    if rgba[3] == 0 {
+        return Some(());
+    }
+    let hole_rect = KurboRect::new(
+        pad_rect.x0 + ox + spread,
+        pad_rect.y0 + oy + spread,
+        pad_rect.x1 + ox - spread,
+        pad_rect.y1 + oy - spread,
+    );
+    let push_solid_pad = |quads: &mut Vec<QuadInstance>,
+                          prims: &mut Vec<BackdropPrim>,
+                          overall_bounds: &mut [f32; 4]| {
+        *overall_bounds = union_rect4(*overall_bounds, intersect_rect4(pad_bounds, clip_phys));
+        let qi = quads.len();
+        quads.push(QuadInstance {
+            bounds: pad_bounds,
+            clip_rect: clip_phys,
+            radii: pad_phys_radii,
+            border_widths: [0.0; 4],
+            bg_color: rgba_to_f32(rgba),
+            border_or_bg2: [0.0; 4],
+            extra: [0.0; 4],
+        });
+        prims.push(BackdropPrim::Quad(qi));
+    };
+
+    // 塌缩 `inset` 孔直接短路为 `padding_box` 实色填充，零阴影求积开销。
+    if hole_rect.width() <= 0.0 || hole_rect.height() <= 0.0 {
+        push_solid_pad(quads, prims, overall_bounds);
+        return Some(());
+    }
+
+    let hole_corners = pad_corners
+        .adjust_for_shadow(-spread)
+        .clamp_overlap(hole_rect.width(), hole_rect.height());
+    if blur > 0.0 && !uniform_scale {
+        return None;
+    }
+    let hole_phys_radii = circular_phys_radii(hole_corners, sx, sy)?;
+    let hole_bounds = [
+        (hole_rect.x0 as f32) * sx + tx,
+        (hole_rect.y0 as f32) * sy + ty,
+        (hole_rect.x1 as f32) * sx + tx,
+        (hole_rect.y1 as f32) * sy + ty,
+    ];
+    let sigma_phys = (blur * 0.5) * sx;
+
+    if sigma_phys > 1e-4 {
+        let reach = sigma_phys * 3.5 + 2.0;
+        if hole_bounds[2] <= pad_bounds[0] - reach
+            || hole_bounds[0] >= pad_bounds[2] + reach
+            || hole_bounds[3] <= pad_bounds[1] - reach
+            || hole_bounds[1] >= pad_bounds[3] + reach
+        {
+            push_solid_pad(quads, prims, overall_bounds);
+            return Some(());
+        }
+        *overall_bounds = union_rect4(*overall_bounds, intersect_rect4(pad_bounds, clip_phys));
+        let si = shadows.len();
+        shadows.push(ShadowInstance {
+            kind: ShadowKind::Blur,
+            is_inset: true,
+            shadow_bounds: hole_bounds,
+            clip_rect: clip_phys,
+            cutout_bounds: pad_bounds,
+            cutout_radii: pad_phys_radii,
+            color: rgba_to_f32(rgba),
+            params: [sigma_phys, 0.0, 1.0, 0.0],
+            shadow_radii: hole_phys_radii,
+        });
+        prims.push(BackdropPrim::Shadow(si));
+        return Some(());
+    }
+
+    // 锐利 `inset` 内阴影：`Area((pad_rect \ hole_rect) ∩ clip)` 直接复用 `Ring` / `SharpOffset`。
+    if hole_bounds[2] <= pad_bounds[0]
+        || hole_bounds[0] >= pad_bounds[2]
+        || hole_bounds[3] <= pad_bounds[1]
+        || hole_bounds[1] >= pad_bounds[3]
+    {
+        push_solid_pad(quads, prims, overall_bounds);
+        return Some(());
+    }
+    let (kind, flags) = if pad_phys_radii.iter().all(|&r| r <= 1e-6)
+        && hole_phys_radii.iter().all(|&r| r <= 1e-6)
+    {
+        (ShadowKind::Ring, 1.0_f32)
+    } else if rounded_rect_contains(pad_bounds, pad_phys_radii, hole_bounds, hole_phys_radii)
+        || rounded_rect_contains(hole_bounds, hole_phys_radii, pad_bounds, pad_phys_radii)
+    {
+        (ShadowKind::Ring, 0.0_f32)
+    } else {
+        (ShadowKind::SharpOffset, 0.0_f32)
+    };
+    *overall_bounds = union_rect4(*overall_bounds, intersect_rect4(pad_bounds, clip_phys));
+    let si = shadows.len();
+    shadows.push(ShadowInstance {
+        kind,
+        is_inset: true,
+        shadow_bounds: pad_bounds,
+        clip_rect: clip_phys,
+        cutout_bounds: hole_bounds,
+        cutout_radii: hole_phys_radii,
+        color: rgba_to_f32(rgba),
+        params: [0.0, 1.0, flags, 0.0],
+        shadow_radii: pad_phys_radii,
+    });
+    prims.push(BackdropPrim::Shadow(si));
     Some(())
 }
 

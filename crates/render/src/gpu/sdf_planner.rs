@@ -30,7 +30,10 @@ use crate::scene::{
 
 use super::RenderPalette;
 use super::sdf_atlas::SdfMaskAtlas;
-use super::sdf_backdrop::{all_rounded_clips_contain, try_build_element_sdf_backdrop};
+use super::sdf_backdrop::{
+    BackdropPrim, all_rounded_clips_contain, try_build_element_sdf_backdrop,
+};
+use super::sdf_culling::{CdbrScheduler, CullingStats, ExactRectMask, StagedSdfDraw};
 use super::sdf_foreground::{ForegroundPrim, try_build_element_sdf_foreground};
 use super::sdf_opacity::{OpacitySlotAlloc, SdfOpacityScratch};
 use super::sdf_pipeline::{
@@ -41,7 +44,7 @@ use super::sdf_pipeline::{
 mod incremental;
 
 use incremental::{
-    emit_opacity_group, emit_payload, try_collect_opacity_group, try_plan_partial_incremental,
+    stage_opacity_group, stage_payload, try_collect_opacity_group, try_plan_partial_incremental,
 };
 
 /// 单条展示项交给 `vello_gpu` 编码阶段的行为指令。
@@ -56,119 +59,11 @@ pub(crate) enum HybridVelloAction {
     Skip,
 }
 
-/// 精确 2D 碰撞集合：64×64 瓦片位图做 O(1) 负过滤，命中时在 16 条水平分带中执行精确 AABB 求交，
-/// 既保持微秒级规划开销，又彻底杜绝粗粒度瓦片误碰撞导致无关邻居在 SDF 与 Vello 间切换。
-struct ExactRectMask {
-    tiles: [u64; 64],
-    bands: [Vec<[f32; 4]>; 16],
-}
-
-impl Default for ExactRectMask {
-    fn default() -> Self {
-        Self {
-            tiles: [0_u64; 64],
-            bands: std::array::from_fn(|_| Vec::new()),
-        }
-    }
-}
-
-impl ExactRectMask {
-    #[inline]
-    fn clear(&mut self) {
-        self.tiles = [0_u64; 64];
-        for band in &mut self.bands {
-            band.clear();
-        }
-    }
-
-    #[inline]
-    fn rect_to_tiles(rect: [f32; 4], inv_w: f32, inv_h: f32) -> Option<(u64, usize, usize)> {
-        if !(rect[0].is_finite()
-            && rect[1].is_finite()
-            && rect[2].is_finite()
-            && rect[3].is_finite())
-            || rect[2] <= rect[0]
-            || rect[3] <= rect[1]
-        {
-            return None;
-        }
-        let fx0 = (rect[0] - 1.0) * inv_w;
-        let fx1 = (rect[2] + 1.0) * inv_w;
-        let fy0 = (rect[1] - 1.0) * inv_h;
-        let fy1 = (rect[3] + 1.0) * inv_h;
-        if fx1 < 0.0 || fx0 >= 64.0 || fy1 < 0.0 || fy0 >= 64.0 {
-            return None;
-        }
-        let x0 = fx0.floor().clamp(0.0, 63.0) as u32;
-        let x1 = fx1.floor().clamp(0.0, 63.0) as u32;
-        let y0 = fy0.floor().clamp(0.0, 63.0) as usize;
-        let y1 = fy1.floor().clamp(0.0, 63.0) as usize;
-        if x1 < x0 || y1 < y0 {
-            return None;
-        }
-        let span = x1 - x0;
-        let mask = if span >= 63 {
-            u64::MAX
-        } else {
-            ((1_u64 << (span + 1)) - 1) << x0
-        };
-        Some((mask, y0, y1))
-    }
-
-    #[inline]
-    fn intersects(&self, rect: [f32; 4], inv_w: f32, inv_h: f32) -> bool {
-        let Some((mask, y0, y1)) = Self::rect_to_tiles(rect, inv_w, inv_h) else {
-            return false;
-        };
-        let mut tile_hit = false;
-        for &row in &self.tiles[y0..=y1] {
-            if (row & mask) != 0 {
-                tile_hit = true;
-                break;
-            }
-        }
-        if !tile_hit {
-            return false;
-        }
-        let q0 = rect[0] - 1.0;
-        let q1 = rect[1] - 1.0;
-        let q2 = rect[2] + 1.0;
-        let q3 = rect[3] + 1.0;
-        let b0 = y0 >> 2;
-        let b1 = y1 >> 2;
-        for band in &self.bands[b0..=b1] {
-            for r in band {
-                if q0 < r[2] && q2 > r[0] && q1 < r[3] && q3 > r[1] {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn mark(&mut self, rect: [f32; 4], inv_w: f32, inv_h: f32) {
-        let Some((mask, y0, y1)) = Self::rect_to_tiles(rect, inv_w, inv_h) else {
-            return;
-        };
-        for row in &mut self.tiles[y0..=y1] {
-            *row |= mask;
-        }
-        let padded = [rect[0] - 1.0, rect[1] - 1.0, rect[2] + 1.0, rect[3] + 1.0];
-        let b0 = y0 >> 2;
-        let b1 = y1 >> 2;
-        for band in &mut self.bands[b0..=b1] {
-            band.push(padded);
-        }
-    }
-}
-
 /// 单个可走 SDF 原生管线的元素/滚动条载荷（切片索引指向复用暂存缓冲，零逐元素堆分配）。
 #[derive(Clone)]
 pub(super) enum SdfPayload {
     Element {
-        shadows: Range<usize>,
-        backdrop_quads: Range<usize>,
+        backdrop_prims: Range<usize>,
         fg_prims: Range<usize>,
     },
     Scrollbar {
@@ -243,8 +138,13 @@ pub(super) struct SdfPlannerScratch {
     shadows_arena: Vec<ShadowInstance>,
     quads_arena: Vec<QuadInstance>,
     sprites_arena: Vec<SpriteInstance>,
+    backdrop_prims_arena: Vec<BackdropPrim>,
     fg_prims_arena: Vec<ForegroundPrim>,
     opacity_children_arena: Vec<OpacityChildItem>,
+    pre_staged: Vec<StagedSdfDraw>,
+    post_staged: Vec<StagedSdfDraw>,
+    opacity_staged: Vec<StagedSdfDraw>,
+    cdbr: CdbrScheduler,
     ops: Vec<PlannedOpKind>,
     phases: Vec<OpPhase>,
     /// `item_idx -> ops` 下标映射（`u32::MAX` 表示空裁剪未入表），供局部增量规划 O(1) 定位。
@@ -271,16 +171,18 @@ pub(super) struct SdfPlannerScratch {
     pub(super) vello_actions: Vec<HybridVelloAction>,
 }
 
-/// 混合规划输出：纯 SDF 短路精准操作计数、离屏不透明度纹理尺寸与本帧是否需要启动 `vello_gpu`。
+/// 混合规划输出：纯 SDF 短路精准操作计数、离屏不透明度纹理尺寸、剔除统计与本帧是否需要启动 `vello_gpu`。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HybridPlan {
     pub(super) any_vello_work: bool,
     pub(super) pure_sdf_ops_count: u64,
     pub(super) opacity_tex_size: Option<(u32, u32)>,
+    pub(super) culling_stats: CullingStats,
 }
 
 /// 规划整帧或局部编码的 `Pre-SDF -> Single Vello -> Post-SDF` 三阶段绘制方案并填充 `batches` 与 `scratch.vello_actions`。
 ///
+/// `allow_shadow_ring_skip` 仅在主目标 `PersistentTarget` 的局部剪裁更新（无活跃离屏滤镜）时允许传 `true`。
 /// 返回 `None` 表示当前帧存在根级未隔离 `mix-blend-mode` 或活跃 `backdrop-filter` 等必须直通 Vello 的条件。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_hybrid_frame(
@@ -292,6 +194,7 @@ pub(super) fn plan_hybrid_frame(
     format: TextureFormat,
     resolved_filters: &HashMap<u32, ResolvedFilterSlot>,
     partial: Option<&PartialEncodePlan>,
+    allow_shadow_ring_skip: bool,
     atlas: &mut SdfMaskAtlas,
     opacity_scratch: &mut SdfOpacityScratch,
     scratch: &mut SdfPlannerScratch,
@@ -340,6 +243,7 @@ pub(super) fn plan_hybrid_frame(
             palette,
             vp_rect,
             meta.opacity_tex_size,
+            allow_shadow_ring_skip,
             atlas,
             scratch,
             batches,
@@ -383,8 +287,12 @@ pub(super) fn plan_hybrid_frame(
     scratch.shadows_arena.clear();
     scratch.quads_arena.clear();
     scratch.sprites_arena.clear();
+    scratch.backdrop_prims_arena.clear();
     scratch.fg_prims_arena.clear();
     scratch.opacity_children_arena.clear();
+    scratch.pre_staged.clear();
+    scratch.post_staged.clear();
+    scratch.opacity_staged.clear();
     scratch.ops.clear();
     let mut pure_sdf_ops_count = 0_u64;
 
@@ -405,6 +313,7 @@ pub(super) fn plan_hybrid_frame(
         shadows_arena: &mut scratch.shadows_arena,
         quads_arena: &mut scratch.quads_arena,
         sprites_arena: &mut scratch.sprites_arena,
+        backdrop_prims_arena: &mut scratch.backdrop_prims_arena,
         fg_prims_arena: &mut scratch.fg_prims_arena,
         opacity_children_arena: &mut scratch.opacity_children_arena,
         ops: &mut scratch.ops,
@@ -511,100 +420,40 @@ pub(super) fn plan_hybrid_frame(
         }
     };
 
+    // 先判定 `any_vello_work` 与 `vello_actions`，再决定是否启用主目标 `PersistentTarget` 外阴影环跳过谓词。
     for (op, &phase) in scratch.ops.iter().zip(scratch.phases.iter()) {
         match op {
-            PlannedOpKind::PureSdf {
-                item_idx, payload, ..
-            } => {
-                let selected = item_selected(*item_idx);
-                match phase {
-                    OpPhase::PreSdf => {
-                        scratch.vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
-                        if selected {
-                            emit_payload(
-                                batches,
-                                SdfPassTarget::Pre,
-                                payload,
-                                &scratch.shadows_arena,
-                                &scratch.quads_arena,
-                                &scratch.sprites_arena,
-                                &scratch.fg_prims_arena,
-                            );
-                        }
-                    }
-                    OpPhase::PostSdf => {
-                        scratch.vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
-                    }
-                    OpPhase::Vello => {
-                        if selected {
-                            any_vello_work = true;
-                        }
+            PlannedOpKind::PureSdf { item_idx, .. } => match phase {
+                OpPhase::PreSdf | OpPhase::PostSdf => {
+                    scratch.vello_actions[*item_idx as usize] = HybridVelloAction::Skip;
+                }
+                OpPhase::Vello => {
+                    if item_selected(*item_idx) {
+                        any_vello_work = true;
                     }
                 }
-            }
+            },
             PlannedOpKind::PureSdfOpacityGroup {
                 item_start,
                 item_end,
-                dst_rect,
-                slot,
-                opacity,
-                children,
                 ..
-            } => {
-                let selected = range_selected(*item_start, *item_end);
-                match phase {
-                    OpPhase::PreSdf => {
-                        for idx in *item_start..*item_end {
-                            scratch.vello_actions[idx as usize] = HybridVelloAction::Skip;
-                        }
-                        if selected && let (Some(slot), Some(tex_size)) = (*slot, opacity_tex_size)
-                        {
-                            emit_opacity_group(
-                                batches,
-                                SdfPassTarget::Pre,
-                                *dst_rect,
-                                slot,
-                                *opacity,
-                                tex_size,
-                                &scratch.opacity_children_arena[children.clone()],
-                                &scratch.shadows_arena,
-                                &scratch.quads_arena,
-                                &scratch.sprites_arena,
-                                &scratch.fg_prims_arena,
-                            );
-                        }
-                    }
-                    OpPhase::PostSdf => {
-                        for idx in *item_start..*item_end {
-                            scratch.vello_actions[idx as usize] = HybridVelloAction::Skip;
-                        }
-                    }
-                    OpPhase::Vello => {
-                        if selected {
-                            any_vello_work = true;
-                        }
+            } => match phase {
+                OpPhase::PreSdf | OpPhase::PostSdf => {
+                    for idx in *item_start..*item_end {
+                        scratch.vello_actions[idx as usize] = HybridVelloAction::Skip;
                     }
                 }
-            }
-            PlannedOpKind::SplitSdfAndVello {
-                item_idx, payload, ..
-            } => {
-                let selected = item_selected(*item_idx);
-                if phase == OpPhase::PreSdf {
-                    scratch.vello_actions[*item_idx as usize] = HybridVelloAction::ForegroundOnly;
-                    if selected {
-                        emit_payload(
-                            batches,
-                            SdfPassTarget::Pre,
-                            payload,
-                            &scratch.shadows_arena,
-                            &scratch.quads_arena,
-                            &scratch.sprites_arena,
-                            &scratch.fg_prims_arena,
-                        );
+                OpPhase::Vello => {
+                    if range_selected(*item_start, *item_end) {
                         any_vello_work = true;
                     }
-                } else if selected {
+                }
+            },
+            PlannedOpKind::SplitSdfAndVello { item_idx, .. } => {
+                if phase == OpPhase::PreSdf {
+                    scratch.vello_actions[*item_idx as usize] = HybridVelloAction::ForegroundOnly;
+                }
+                if item_selected(*item_idx) {
                     any_vello_work = true;
                 }
             }
@@ -618,6 +467,103 @@ pub(super) fn plan_hybrid_frame(
         }
     }
 
+    let shadow_skip_rects: Vec<[u32; 4]> = if allow_shadow_ring_skip
+        && !any_vello_work
+        && resolved_filters.is_empty()
+        && let Some(plan) = partial
+    {
+        plan.clear_rects
+            .iter()
+            .filter_map(|r| {
+                let w = u32::from(r.x1.saturating_sub(r.x0));
+                let h = u32::from(r.y1.saturating_sub(r.y0));
+                (w > 0 && h > 0).then_some([u32::from(r.x0), u32::from(r.y0), w, h])
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let active_skip_rects = (!shadow_skip_rects.is_empty()).then_some(shadow_skip_rects.as_slice());
+    let patched_items = frame
+        .patch_manifest
+        .as_deref()
+        .map(|m| m.patched_items.as_slice());
+    let mut culling_stats = CullingStats::default();
+
+    for (op, &phase) in scratch.ops.iter().zip(scratch.phases.iter()) {
+        match op {
+            PlannedOpKind::PureSdf {
+                item_idx, payload, ..
+            } if phase == OpPhase::PreSdf && item_selected(*item_idx) => {
+                let item_patched = patched_items
+                    .is_some_and(|items| items.iter().any(|p| p.item_idx == *item_idx));
+                let rects = (!item_patched).then_some(active_skip_rects).flatten();
+                stage_payload(
+                    &mut scratch.pre_staged,
+                    payload,
+                    rects,
+                    &mut culling_stats.shadow_ring_skipped,
+                    &scratch.shadows_arena,
+                    &scratch.quads_arena,
+                    &scratch.sprites_arena,
+                    &scratch.backdrop_prims_arena,
+                    &scratch.fg_prims_arena,
+                );
+            }
+            PlannedOpKind::PureSdfOpacityGroup {
+                item_start,
+                item_end,
+                dst_rect,
+                slot,
+                opacity,
+                children,
+                ..
+            } if phase == OpPhase::PreSdf && range_selected(*item_start, *item_end) => {
+                if let (Some(slot), Some(tex_size)) = (*slot, opacity_tex_size) {
+                    stage_opacity_group(
+                        &mut scratch.pre_staged,
+                        &mut scratch.opacity_staged,
+                        *dst_rect,
+                        slot,
+                        *opacity,
+                        tex_size,
+                        &scratch.opacity_children_arena[children.clone()],
+                        &scratch.shadows_arena,
+                        &scratch.quads_arena,
+                        &scratch.sprites_arena,
+                        &scratch.backdrop_prims_arena,
+                        &scratch.fg_prims_arena,
+                    );
+                }
+            }
+            PlannedOpKind::SplitSdfAndVello {
+                item_idx, payload, ..
+            } if phase == OpPhase::PreSdf && item_selected(*item_idx) => {
+                stage_payload(
+                    &mut scratch.pre_staged,
+                    payload,
+                    None,
+                    &mut culling_stats.shadow_ring_skipped,
+                    &scratch.shadows_arena,
+                    &scratch.quads_arena,
+                    &scratch.sprites_arena,
+                    &scratch.backdrop_prims_arena,
+                    &scratch.fg_prims_arena,
+                );
+            }
+            PlannedOpKind::VelloOnly {
+                item_idx,
+                active,
+                bounds,
+            } if item_idx.map_or(*active, item_selected) => {
+                scratch.pre_staged.push(StagedSdfDraw::Barrier {
+                    readback_domain: *bounds,
+                });
+            }
+            _ => {}
+        }
+    }
+
     for (op, &phase) in scratch.ops.iter().zip(scratch.phases.iter()) {
         if phase != OpPhase::PostSdf {
             continue;
@@ -626,13 +572,18 @@ pub(super) fn plan_hybrid_frame(
             PlannedOpKind::PureSdf {
                 item_idx, payload, ..
             } if item_selected(*item_idx) => {
-                emit_payload(
-                    batches,
-                    SdfPassTarget::Post,
+                let item_patched = patched_items
+                    .is_some_and(|items| items.iter().any(|p| p.item_idx == *item_idx));
+                let rects = (!item_patched).then_some(active_skip_rects).flatten();
+                stage_payload(
+                    &mut scratch.post_staged,
                     payload,
+                    rects,
+                    &mut culling_stats.shadow_ring_skipped,
                     &scratch.shadows_arena,
                     &scratch.quads_arena,
                     &scratch.sprites_arena,
+                    &scratch.backdrop_prims_arena,
                     &scratch.fg_prims_arena,
                 );
             }
@@ -646,9 +597,9 @@ pub(super) fn plan_hybrid_frame(
                 ..
             } if range_selected(*item_start, *item_end) => {
                 if let (Some(slot), Some(tex_size)) = (*slot, opacity_tex_size) {
-                    emit_opacity_group(
-                        batches,
-                        SdfPassTarget::Post,
+                    stage_opacity_group(
+                        &mut scratch.post_staged,
+                        &mut scratch.opacity_staged,
                         *dst_rect,
                         slot,
                         *opacity,
@@ -657,12 +608,41 @@ pub(super) fn plan_hybrid_frame(
                         &scratch.shadows_arena,
                         &scratch.quads_arena,
                         &scratch.sprites_arena,
+                        &scratch.backdrop_prims_arena,
                         &scratch.fg_prims_arena,
                     );
                 }
             }
             _ => {}
         }
+    }
+
+    // 经 CMDC（512 B 不透明支配剔除）与全影响域 CDBR 拓扑重排编译全部波次。
+    culling_stats.cmdc_culled_draws += scratch.cdbr.compile_wave(
+        &scratch.pre_staged,
+        SdfPassTarget::Pre,
+        (phys_w, phys_h),
+        true,
+        batches,
+    );
+    culling_stats.cmdc_culled_draws += scratch.cdbr.compile_wave(
+        &scratch.post_staged,
+        SdfPassTarget::Post,
+        (phys_w, phys_h),
+        true,
+        batches,
+    );
+    if !scratch.opacity_staged.is_empty()
+        && batches.total_layer_blits() > 0
+        && let Some((ow, oh)) = opacity_tex_size
+    {
+        scratch.cdbr.compile_wave(
+            &scratch.opacity_staged,
+            SdfPassTarget::Opacity,
+            (ow.max(1) as f32, oh.max(1) as f32),
+            false,
+            batches,
+        );
     }
 
     // 重建 `item_to_op` 映射与 `max_sdf_overhang_phys`（涵盖 `PureSdfOpacityGroup` 内所有子项）。
@@ -760,6 +740,7 @@ pub(super) fn plan_hybrid_frame(
         any_vello_work,
         pure_sdf_ops_count,
         opacity_tex_size: final_opacity_size,
+        culling_stats,
     })
 }
 
@@ -780,6 +761,7 @@ struct CollectCtx<'a> {
     shadows_arena: &'a mut Vec<ShadowInstance>,
     quads_arena: &'a mut Vec<QuadInstance>,
     sprites_arena: &'a mut Vec<SpriteInstance>,
+    backdrop_prims_arena: &'a mut Vec<BackdropPrim>,
     fg_prims_arena: &'a mut Vec<ForegroundPrim>,
     opacity_children_arena: &'a mut Vec<OpacityChildItem>,
     ops: &'a mut Vec<PlannedOpKind>,
@@ -1093,8 +1075,7 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 return ItemLowerResult::PureSdf {
                     bounds: fg_bounds,
                     payload: SdfPayload::Element {
-                        shadows: 0..0,
-                        backdrop_quads: 0..0,
+                        backdrop_prims: 0..0,
                         fg_prims,
                     },
                 };
@@ -1119,8 +1100,7 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 return ItemLowerResult::PureSdf {
                     bounds: fg_bounds,
                     payload: SdfPayload::Element {
-                        shadows: 0..0,
-                        backdrop_quads: 0..0,
+                        backdrop_prims: 0..0,
                         fg_prims,
                     },
                 };
@@ -1130,7 +1110,7 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
             let sy = world_phys[3];
             let tx = world_phys[4];
             let ty = world_phys[5];
-            let Some((shadows, backdrop_quads, backdrop_bounds)) = try_build_element_sdf_backdrop(
+            let Some((backdrop_prims, backdrop_bounds)) = try_build_element_sdf_backdrop(
                 element,
                 sx,
                 sy,
@@ -1143,6 +1123,7 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 item,
                 ctx.shadows_arena,
                 ctx.quads_arena,
+                ctx.backdrop_prims_arena,
             ) else {
                 return ItemLowerResult::VelloOnly;
             };
@@ -1152,8 +1133,7 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 return ItemLowerResult::PureSdf {
                     bounds: backdrop_bounds,
                     payload: SdfPayload::Element {
-                        shadows,
-                        backdrop_quads,
+                        backdrop_prims,
                         fg_prims: 0..0,
                     },
                 };
@@ -1176,8 +1156,7 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 ItemLowerResult::PureSdf {
                     bounds: combined,
                     payload: SdfPayload::Element {
-                        shadows,
-                        backdrop_quads,
+                        backdrop_prims,
                         fg_prims,
                     },
                 }
@@ -1185,8 +1164,7 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 ItemLowerResult::SplitSdfAndVello {
                     backdrop_bounds,
                     payload: SdfPayload::Element {
-                        shadows,
-                        backdrop_quads,
+                        backdrop_prims,
                         fg_prims: 0..0,
                     },
                 }

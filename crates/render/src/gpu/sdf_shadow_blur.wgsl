@@ -1,16 +1,21 @@
 // ============================================================================
-// Pipeline 3: 解析高斯误差函数模糊圆角外阴影（含元素自身边框盒闭式精确挖空）
+// Pipeline 3: Spandrel 卷积分解模糊圆角阴影（96×96×32 R16Float 3D LUT + 八分象限交换 GL10）
+// 支持四角独立圆形圆角与外阴影 / `inset` 内阴影单遍精确求值（零局部数组、零非一致 textureSample）。
 // ============================================================================
 
 struct ShadowVsIn {
     @builtin(vertex_index) vi: u32,
+    // 外阴影为模糊盒 `shadow_rect`；`inset` 内阴影为透空洞 `hole_rect`。
     @location(0) shadow_bounds: vec4<f32>,
     @location(1) clip_rect: vec4<f32>,
+    // 外阴影为挖空边框盒 `border_rect`；`inset` 内阴影为裁剪内边距盒 `padding_rect`。
     @location(2) cutout_bounds: vec4<f32>,
     @location(3) cutout_radii: vec4<f32>,
     @location(4) color: vec4<f32>,
-    // [shadow_radius, sigma, pad_px, 0.0]
+    // [sigma, pad_px, flags (0.0 = 外阴影, 1.0 = inset 内阴影), 0.0]
     @location(5) params: vec4<f32>,
+    // 四角独立圆形阴影半径 [tl, tr, br, bl]（外阴影对应 shadow_corners，inset 对应 hole_corners）。
+    @location(6) shadow_radii: vec4<f32>,
 };
 
 struct ShadowVsOut {
@@ -21,15 +26,18 @@ struct ShadowVsOut {
     @location(3) cutout_radii: vec4<f32>,
     @location(4) color: vec4<f32>,
     @location(5) params: vec4<f32>,
+    @location(6) shadow_radii: vec4<f32>,
 };
 
 @vertex
 fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
-    let pad = in.params.z;
-    let x0 = max(floor(in.shadow_bounds.x - pad), floor(in.clip_rect.x)) - 1.0;
-    let y0 = max(floor(in.shadow_bounds.y - pad), floor(in.clip_rect.y)) - 1.0;
-    let x1 = min(ceil(in.shadow_bounds.z + pad), ceil(in.clip_rect.z)) + 1.0;
-    let y1 = min(ceil(in.shadow_bounds.w + pad), ceil(in.clip_rect.w)) + 1.0;
+    let is_inset = in.params.z > 0.5;
+    let base_rect = select(in.shadow_bounds, in.cutout_bounds, is_inset);
+    let pad = select(in.params.y, 0.0, is_inset);
+    let x0 = max(floor(base_rect.x - pad), floor(in.clip_rect.x)) - 1.0;
+    let y0 = max(floor(base_rect.y - pad), floor(in.clip_rect.y)) - 1.0;
+    let x1 = min(ceil(base_rect.z + pad), ceil(in.clip_rect.z)) + 1.0;
+    let y1 = min(ceil(base_rect.w + pad), ceil(in.clip_rect.w)) + 1.0;
 
     var out: ShadowVsOut;
     if x1 <= x0 || y1 <= y0 {
@@ -46,130 +54,180 @@ fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
     out.cutout_radii = in.cutout_radii;
     out.color = in.color;
     out.params = in.params;
+    out.shadow_radii = in.shadow_radii;
     return out;
 }
 
-// Abramowitz & Stegun 7.1.26 高精度 `erf(x)` 近似（最大绝对误差 < 1.5e-7）。
-fn erf_vec2(x: vec2<f32>) -> vec2<f32> {
-    let s = sign(x);
-    let a = abs(x);
+// Abramowitz & Stegun 7.1.26 `erfc(x)` 近似（`x >= 0`，最大绝对误差 < 1.5e-7），
+// 直接求 `erfc` 避免尾域 `1.0 - 1.0` 有效位抵消。
+fn erfc_pos(x: f32) -> f32 {
+    let a = max(x, 0.0);
     let t = 1.0 / (1.0 + 0.3275911 * a);
     let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-    return s * (1.0 - poly * exp(-(a * a)));
+    return max(poly * exp(-(a * a)), 0.0);
 }
 
-fn erf_f32(x: f32) -> f32 {
-    let s = sign(x);
-    let a = abs(x);
-    let t = 1.0 / (1.0 + 0.3275911 * a);
-    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
-    return s * (1.0 - poly * exp(-(a * a)));
+// 无抵消计算 `0.5 * (erf(a) - erf(b))`（`a >= b`）。
+fn gauss_cdf_diff(a: f32, b: f32) -> f32 {
+    if a <= b {
+        return 0.0;
+    }
+    if a >= 0.0 && b >= 0.0 {
+        return 0.5 * (erfc_pos(b) - erfc_pos(a));
+    }
+    if a <= 0.0 && b <= 0.0 {
+        return 0.5 * (erfc_pos(-a) - erfc_pos(-b));
+    }
+    return 1.0 - 0.5 * (erfc_pos(a) + erfc_pos(-b));
 }
 
-fn gauss_1d_interval(p: f32, half_extent: f32, inv_sqrt2_sigma: f32) -> f32 {
-    let e = erf_vec2(vec2<f32>(p + half_extent, p - half_extent) * inv_sqrt2_sigma);
-    return 0.5 * (e.x - e.y);
+fn spandrel_gl10_sample(t: f32, su: f32, su_s2: f32, sv: f32, rn: f32) -> f32 {
+    let d = rn - t;
+    let rad = sqrt(max(t, 0.0)) * sqrt(max(2.0 * rn - t, 0.0));
+    let x_max = (d / max(rn + rad, 1e-6)) * d;
+    let dv = sv - t;
+    let gy = 0.39894228 * exp(-0.5 * dv * dv);
+    let ix = gauss_cdf_diff(su_s2, (su - x_max) * 0.70710678);
+    return gy * ix;
 }
 
-// 采用 `u = sqrt(r - dy)` 变量代换消除圆角尖端 `sqrt(r^2 - dy^2)` 导数奇点，
-// 迭代段数从 uniform `u_vp.params.x`（默认 16）读取，保持全 `(r, sigma)` 域 < 1 LSB 精度
-// 同时阻止 FXC 将循环静态展开为 96 份内联 `erf` 链。
-fn integrate_rounded_cap(
-    py: f32,
-    px: f32,
-    hx: f32,
-    hy: f32,
-    r: f32,
-    y_lo: f32,
-    y_hi: f32,
-    is_bottom: bool,
-    inv_sqrt2_sigma: f32,
+fn spandrel_gl10_pair_direct(
+    mid: f32,
+    half: f32,
+    node: f32,
+    weight: f32,
+    su: f32,
+    su_s2: f32,
+    sv: f32,
+    rn: f32,
 ) -> f32 {
-    if y_hi <= y_lo {
-        return 0.0;
-    }
-    let flat_x = hx - r;
-    let d_lo = select(max(hy + y_lo, 0.0), max(hy - y_hi, 0.0), is_bottom);
-    let d_hi = select(max(hy + y_hi, 0.0), max(hy - y_lo, 0.0), is_bottom);
-    let u0 = sqrt(d_lo);
-    let u1 = sqrt(d_hi);
-    if u1 <= u0 {
-        return 0.0;
-    }
-    let steps = max(u_vp.params.x, 1u);
-    let step = (u1 - u0) / f32(steps);
-    let y_start = select(-hy + u0 * u0, hy - u0 * u0, is_bottom);
-    var ey_prev = erf_f32((y_start - py) * inv_sqrt2_sigma);
-    var acc = 0.0;
-    for (var i: u32 = 0u; i < steps; i = i + 1u) {
-        let ua = u0 + f32(i) * step;
-        let ub = u0 + f32(i + 1u) * step;
-        let um = 0.5 * (ua + ub);
-        let y_cur = select(-hy + ub * ub, hy - ub * ub, is_bottom);
-        let ey_cur = erf_f32((y_cur - py) * inv_sqrt2_sigma);
-        let wy = 0.5 * abs(ey_cur - ey_prev);
-        ey_prev = ey_cur;
-        let half_w = flat_x + um * sqrt(max(2.0 * r - um * um, 0.0));
-        let ix = gauss_1d_interval(px, half_w, inv_sqrt2_sigma);
-        acc = acc + ix * wy;
-    }
-    return acc;
+    let dx = half * node;
+    let a = spandrel_gl10_sample(mid - dx, su, su_s2, sv, rn);
+    let b = spandrel_gl10_sample(mid + dx, su, su_s2, sv, rn);
+    return weight * (a + b);
 }
 
-fn blurred_rounded_box_alpha(p: vec2<f32>, half_size: vec2<f32>, r_raw: f32, sigma: f32) -> f32 {
-    let hx = half_size.x;
-    let hy = half_size.y;
-    let r = clamp(r_raw, 0.0, min(hx, hy));
-    let inv_sqrt2_sigma = 0.70710678 / max(sigma, 1e-4);
+fn spandrel_gl10_pair_sqrt(
+    mid: f32,
+    half: f32,
+    node: f32,
+    weight: f32,
+    su: f32,
+    su_s2: f32,
+    sv: f32,
+    rn: f32,
+) -> f32 {
+    let dx = half * node;
+    let sa = mid - dx;
+    let sb = mid + dx;
+    let a = 2.0 * sa * spandrel_gl10_sample(sa * sa, su, su_s2, sv, rn);
+    let b = 2.0 * sb * spandrel_gl10_sample(sb * sb, su, su_s2, sv, rn);
+    return weight * (a + b);
+}
 
-    if r <= 1e-4 {
-        let ax = gauss_1d_interval(p.x, hx, inv_sqrt2_sigma);
-        let ay = gauss_1d_interval(p.y, hy, inv_sqrt2_sigma);
-        return ax * ay;
+// 八分象限对称交换局部 10 点 Gauss-Legendre 求积（`r / σ > 4.0`；`use_sqrt_sub = true` 用于无 LUT 时 `r / σ <= 4.0` 回退）。
+fn spandrel_phi_gl10(un: f32, vn: f32, rn: f32, use_sqrt_sub: bool) -> f32 {
+    if rn <= 0.0 || un <= -3.5 || un >= rn + 3.5 || vn <= -3.5 || vn >= rn + 3.5 {
+        return 0.0;
     }
-
-    let reach = 3.5 * sigma;
-    let low = max(-hy, p.y - reach);
-    let high = min(hy, p.y + reach);
-    if high <= low {
+    let swap_uv = un > vn;
+    let su = select(un, vn, swap_uv);
+    let sv = select(vn, un, swap_uv);
+    let t_lo = max(0.0, sv - 3.5);
+    let t_hi = min(rn, sv + 3.5);
+    if t_hi <= t_lo {
         return 0.0;
     }
 
-    let flat_y = hy - r;
-    var acc = 0.0;
+    let su_s2 = su * 0.70710678;
 
-    // 1. 中段平直带：水平半宽恒为 `hx`，直接闭式乘积无任何求积误差。
-    let mid_lo = max(low, -flat_y);
-    let mid_hi = min(high, flat_y);
-    if mid_hi > mid_lo {
-        let ix = gauss_1d_interval(p.x, hx, inv_sqrt2_sigma);
-        let ey = erf_vec2(vec2<f32>(mid_hi - p.y, mid_lo - p.y) * inv_sqrt2_sigma);
-        acc = acc + ix * 0.5 * (ey.x - ey.y);
+    if use_sqrt_sub {
+        let s_lo = sqrt(t_lo);
+        let s_hi = sqrt(t_hi);
+        let mid = 0.5 * (s_lo + s_hi);
+        let half = 0.5 * (s_hi - s_lo);
+        var acc = spandrel_gl10_pair_sqrt(mid, half, 0.14887434, 0.29552422, su, su_s2, sv, rn);
+        acc = acc + spandrel_gl10_pair_sqrt(mid, half, 0.43339540, 0.26926672, su, su_s2, sv, rn);
+        acc = acc + spandrel_gl10_pair_sqrt(mid, half, 0.67940956, 0.21908636, su, su_s2, sv, rn);
+        acc = acc + spandrel_gl10_pair_sqrt(mid, half, 0.86506337, 0.14945135, su, su_s2, sv, rn);
+        acc = acc + spandrel_gl10_pair_sqrt(mid, half, 0.97390650, 0.06667134, su, su_s2, sv, rn);
+        return clamp(half * acc, 0.0, 1.0);
     }
 
-    // 2. 上下圆角冠：统一一次循环调用避免双份展开。
-    for (var cap: u32 = 0u; cap < 2u; cap = cap + 1u) {
-        let is_bot = cap == 1u;
-        let cap_lo = select(low, max(low, flat_y), is_bot);
-        let cap_hi = select(min(high, -flat_y), high, is_bot);
-        acc = acc + integrate_rounded_cap(
-            p.y,
-            p.x,
-            hx,
-            hy,
-            r,
-            cap_lo,
-            cap_hi,
-            is_bot,
-            inv_sqrt2_sigma,
+    let mid = 0.5 * (t_lo + t_hi);
+    let half = 0.5 * (t_hi - t_lo);
+    var acc = spandrel_gl10_pair_direct(mid, half, 0.14887434, 0.29552422, su, su_s2, sv, rn);
+    acc = acc + spandrel_gl10_pair_direct(mid, half, 0.43339540, 0.26926672, su, su_s2, sv, rn);
+    acc = acc + spandrel_gl10_pair_direct(mid, half, 0.67940956, 0.21908636, su, su_s2, sv, rn);
+    acc = acc + spandrel_gl10_pair_direct(mid, half, 0.86506337, 0.14945135, su, su_s2, sv, rn);
+    acc = acc + spandrel_gl10_pair_direct(mid, half, 0.97390650, 0.06667134, su, su_s2, sv, rn);
+    return clamp(half * acc, 0.0, 1.0);
+}
+
+fn blurred_rounded_box_alpha(
+    pos: vec2<f32>,
+    b: vec4<f32>,
+    radii: vec4<f32>,
+    sigma_raw: f32,
+) -> f32 {
+    if b.z <= b.x || b.w <= b.y {
+        return 0.0;
+    }
+    let sigma = max(sigma_raw, 1e-4);
+    let inv_sigma = 1.0 / sigma;
+    let inv_s2 = 0.70710678 * inv_sigma;
+    let ax = gauss_cdf_diff((pos.x - b.x) * inv_s2, (pos.x - b.z) * inv_s2);
+    let ay = gauss_cdf_diff((pos.y - b.y) * inv_s2, (pos.y - b.w) * inv_s2);
+    var alpha = ax * ay;
+
+    if radii.x > 1e-4 {
+        alpha = alpha - spandrel_phi_eval(
+            (pos.x - b.x) * inv_sigma,
+            (pos.y - b.y) * inv_sigma,
+            radii.x * inv_sigma,
         );
     }
-    return clamp(acc, 0.0, 1.0);
+    if radii.y > 1e-4 {
+        alpha = alpha - spandrel_phi_eval(
+            (b.z - pos.x) * inv_sigma,
+            (pos.y - b.y) * inv_sigma,
+            radii.y * inv_sigma,
+        );
+    }
+    if radii.z > 1e-4 {
+        alpha = alpha - spandrel_phi_eval(
+            (b.z - pos.x) * inv_sigma,
+            (b.w - pos.y) * inv_sigma,
+            radii.z * inv_sigma,
+        );
+    }
+    if radii.w > 1e-4 {
+        alpha = alpha - spandrel_phi_eval(
+            (pos.x - b.x) * inv_sigma,
+            (b.w - pos.y) * inv_sigma,
+            radii.w * inv_sigma,
+        );
+    }
+    return clamp(alpha, 0.0, 1.0);
 }
 
 @fragment
 fn fs_shadow_blur(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let pos = in.position.xy;
+    let is_inset = in.params.z > 0.5;
+    if is_inset {
+        let mask_cov = shape_coverage_clipped(pos, in.cutout_bounds, in.clip_rect, in.cutout_radii);
+        if mask_cov <= 0.0 {
+            discard;
+        }
+        let hole_cov = blurred_rounded_box_alpha(pos, in.shadow_bounds, in.shadow_radii, in.params.x);
+        let alpha = clamp(1.0 - hole_cov, 0.0, 1.0) * mask_cov * in.color.a;
+        if alpha <= 0.0 {
+            discard;
+        }
+        return vec4<f32>(in.color.rgb * alpha, alpha);
+    }
+
     let clip_cov = box_pixel_coverage(pos, in.clip_rect);
     if clip_cov <= 0.0 {
         discard;
@@ -179,9 +237,7 @@ fn fs_shadow_blur(in: ShadowVsOut) -> @location(0) vec4<f32> {
     if unmasked_clip_cov <= 0.0 {
         discard;
     }
-    let center = 0.5 * (in.shadow_bounds.xy + in.shadow_bounds.zw);
-    let half_size = 0.5 * (in.shadow_bounds.zw - in.shadow_bounds.xy);
-    let cov = blurred_rounded_box_alpha(pos - center, half_size, in.params.x, in.params.y);
+    let cov = blurred_rounded_box_alpha(pos, in.shadow_bounds, in.shadow_radii, in.params.x);
     let alpha = cov * unmasked_clip_cov * in.color.a;
     if alpha <= 0.0 {
         discard;
