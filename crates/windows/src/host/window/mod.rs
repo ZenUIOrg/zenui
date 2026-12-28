@@ -871,13 +871,6 @@ impl Host {
                 // 输入必须命中当前滚动偏移的场景；surface 被遮挡时渲染可能没有
                 // 更新 `window.scene`，这里先补一次只重建、不呈现的同步。
                 self.refresh_input_scene(window)?;
-                if let Some(drag) = window.scrollbar_drag.as_mut()
-                    && window.scene.as_ref().is_some_and(|scene| {
-                        scene.cache_key().env_generation() == window.env_generation
-                    })
-                {
-                    drag.drag_env_generation = window.env_generation;
-                }
             }
         }
         if matches!(
@@ -1095,15 +1088,19 @@ impl Host {
         let Some(key) = self.key_for(hwnd) else {
             return;
         };
-        let _ = self.with_window(key, |host, window| {
+        let result = self.with_window(key, |host, window| {
             if host.abort_scrollbar_drag(window) {
                 window.release_capture = true;
+                window.pointer_buttons = zenui_runtime::PointerButtons::NONE;
                 window.paint_requested = true;
                 crate::host::gpu::request_repaint(window);
                 host.refresh_cursor(window);
             }
             Ok(())
         });
+        if let Err(error) = result {
+            self.deferred_error.get_or_insert(error);
+        }
     }
 
     /// `WM_PAINT` 的宿主处理；错误留给消息循环返回。

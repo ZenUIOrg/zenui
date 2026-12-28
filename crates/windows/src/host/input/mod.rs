@@ -436,6 +436,7 @@ impl Host {
                 self.end_scrollbar_drag(window);
             } else {
                 self.abort_scrollbar_drag(window);
+                window.pointer_buttons = PointerButtons::NONE;
                 window.release_capture = true;
             }
             window.hovered = window
@@ -562,6 +563,11 @@ impl Host {
             {
                 self.abort_scrollbar_drag(window);
                 window.release_capture = true;
+                window.tracking_leave = false;
+                window.pointer = None;
+                window.pointer_buttons = PointerButtons::NONE;
+                window.hover_convergence.reset();
+                window.hovered = None;
                 window.paint_requested = true;
                 self.refresh_cursor(window);
                 return Ok(());

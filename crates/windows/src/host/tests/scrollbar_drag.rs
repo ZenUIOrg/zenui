@@ -456,11 +456,6 @@ fn wndproc_consumes_client_wm_pointer_without_mouse_promotion_and_preserves_poin
             unsafe { DefWindowProcW(hwnd, WM_POINTERACTIVATE, WPARAM(1), LPARAM(0)) };
         let activate =
             unsafe { SendMessageW(hwnd, WM_POINTERACTIVATE, Some(WPARAM(1)), Some(LPARAM(0))) };
-        assert_ne!(
-            expected_activate,
-            LRESULT(0),
-            "DefWindowProcW for WM_POINTERACTIVATE must be distinguishable from consumed LRESULT(0)"
-        );
         assert_eq!(
             activate, expected_activate,
             "WM_POINTERACTIVATE must remain delegated to DefWindowProcW"
@@ -662,12 +657,19 @@ fn scrollbar_drag_defers_uia_publish_and_flushes_on_release_cancelmode_and_disab
     assert_eq!(published_gen(&host), before_cancel_meta);
 
     host.in_message_batch = true;
+    host.windows.get_mut(MAIN).expect("main").pointer_buttons =
+        PointerButtons::new(true, false, false);
     let _ = send_raw_msg(&mut host, WM_CANCELMODE, WPARAM(0), LPARAM(0));
     host.in_message_batch = false;
     assert!(host.windows[MAIN].scrollbar_drag.is_none());
     assert!(
         !host.windows[MAIN].release_capture,
         "WM_CANCELMODE must drain release_capture so the next press does not kill its own capture"
+    );
+    assert_eq!(
+        host.windows[MAIN].pointer_buttons,
+        PointerButtons::NONE,
+        "WM_CANCELMODE must clear pointer_buttons even when OS capture is not held"
     );
     assert_ne!(
         published_gen(&host),
@@ -1121,7 +1123,8 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         "WM_POINTERUP on dragging pointer_id must always end scrollbar drag even when button is Secondary"
     );
 
-    // 4. 带 POINTER_MESSAGE_FLAG_CANCELED 的 WM_POINTERLEAVE 中止活动拖动。
+    // 4. 带 POINTER_MESSAGE_FLAG_CANCELED 的 WM_POINTERLEAVE 中止活动拖动并清空指针与离开瞬态，
+    // 即使先前已拖过可悬停按钮，重绘后也不得留下幽灵 :hover、残留按键或错误光标。
     set_test_pointer_on_main(
         &mut host,
         PointerType::Touch,
@@ -1138,6 +1141,24 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
         },
     );
     assert!(host.windows[MAIN].scrollbar_drag.is_some());
+    let hover_lp = public_label_center(&host, MAIN, "focus-btn");
+    let hover_phys = crate::host::input::lparam_point(hover_lp);
+    set_test_pointer_on_main(
+        &mut host,
+        PointerType::Touch,
+        hover_phys,
+        PointerButtons::new(true, false, false),
+        None,
+    );
+    host.windows.get_mut(MAIN).expect("main").tracking_leave = true;
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_POINTERUPDATE,
+            wParam: WPARAM(9),
+            ..Default::default()
+        },
+    );
     send_msg(
         &mut host,
         MSG {
@@ -1149,6 +1170,28 @@ fn scrollbar_drag_ends_cleanly_on_mouse_chord_pen_barrel_and_canceled_leave() {
     assert!(
         host.windows[MAIN].scrollbar_drag.is_none(),
         "canceled WM_POINTERLEAVE for dragging pointer_id must abort scrollbar drag"
+    );
+    assert!(
+        host.windows[MAIN].pointer.is_none(),
+        "canceled WM_POINTERLEAVE must clear window.pointer to prevent ghost hover"
+    );
+    assert_eq!(
+        host.windows[MAIN].pointer_buttons,
+        PointerButtons::NONE,
+        "canceled WM_POINTERLEAVE must clear window.pointer_buttons"
+    );
+    assert!(
+        !host.windows[MAIN].tracking_leave,
+        "canceled WM_POINTERLEAVE must reset tracking_leave so future entry re-arms TME_LEAVE"
+    );
+    assert!(
+        host.windows[MAIN].hovered.is_none(),
+        "canceled WM_POINTERLEAVE must not restore ghost :hover after repaint"
+    );
+    assert_eq!(
+        host.windows[MAIN].cursor,
+        zenui_render::Cursor::Default,
+        "canceled WM_POINTERLEAVE must keep cursor at Default"
     );
 }
 

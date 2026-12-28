@@ -9,18 +9,6 @@ use super::*;
 use super::super::dialog::service_file_dialogs;
 use crate::host::menu_tray::{ContextMenuWork, context_menu_presenter_call, handle_tray_callback};
 
-#[cfg(test)]
-thread_local! {
-    /// 测试期记录转发到 `DefWindowProcW` 的消息编号，供回归测试直接验证客户区 `WM_POINTER*`
-    /// 未落入默认窗口过程，而 `WM_POINTERACTIVATE` / `WM_NCPOINTER*` 仍交由系统处理。
-    static DEF_WNDPROC_MESSAGES: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-pub(crate) fn take_def_wndproc_messages() -> Vec<u32> {
-    DEF_WNDPROC_MESSAGES.with(|log| std::mem::take(&mut *log.borrow_mut()))
-}
-
 /// 统一转发 `DefWindowProcW`；测试构建同步记录转发的消息编号，生产构建零开销直通。
 ///
 /// # Safety
@@ -33,8 +21,7 @@ unsafe fn call_def_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    #[cfg(test)]
-    DEF_WNDPROC_MESSAGES.with(|log| log.borrow_mut().push(message));
+    record_def_wndproc_message(message);
     // 安全：由调用方保证参数来自当前窗口过程回调。
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
@@ -884,4 +871,26 @@ pub(super) unsafe extern "system" fn wndproc(
             result
         }
     }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn record_def_wndproc_message(_message: u32) {}
+
+#[cfg(test)]
+thread_local! {
+    /// 测试期记录转发到 `DefWindowProcW` 的消息编号，供回归测试直接验证客户区 `WM_POINTER*`
+    /// 未落入默认窗口过程，而 `WM_POINTERACTIVATE` / `WM_NCPOINTER*` 仍交由系统处理。
+    static DEF_WNDPROC_MESSAGES: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+#[inline]
+fn record_def_wndproc_message(message: u32) {
+    DEF_WNDPROC_MESSAGES.with(|log| log.borrow_mut().push(message));
+}
+
+#[cfg(test)]
+pub(crate) fn take_def_wndproc_messages() -> Vec<u32> {
+    DEF_WNDPROC_MESSAGES.with(|log| std::mem::take(&mut *log.borrow_mut()))
 }
