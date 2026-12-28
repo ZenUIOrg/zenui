@@ -347,3 +347,257 @@ fn even_odd_fill_and_root_mix_blend_mode_execute_natively() {
     }
     assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
 }
+
+#[test]
+fn vertical_only_blur_and_rotated_anisotropic_blur_use_row_norms_without_hazard() {
+    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        return;
+    };
+    let run_blur = |xf: Affine, std_dev: f32, draw_rect: Rect| -> zenui_gpu::ReadbackPixels {
+        let mut sdf = SdfPipelines::new(&device, TextureFormat::Rgba8Unorm);
+        let sprite_pipe = sdf.ensure_sprite_pipeline();
+        let mut engine = NativeVectorEngine::new(
+            &device,
+            TextureFormat::Rgba8Unorm,
+            sdf.viewport_bg_layout(),
+            sdf.atlas_bgl(),
+        );
+        let mut atlas = SdfMaskAtlas::new();
+        let mut images = ImageTextureCache::new(1);
+        let empty_ext = HashMap::new();
+        {
+            let mut sink = NativeGpuPaintSink::new(
+                &mut engine.plan,
+                &mut atlas,
+                &images,
+                &empty_ext,
+                64,
+                64,
+                2048,
+            );
+            sink.set_transform(xf);
+            sink.push_filter_layer(crate::paint::PaintFilter::GaussianBlur {
+                std_deviation: std_dev,
+            });
+            sink.set_paint(AlphaColor::<Srgb>::WHITE);
+            sink.fill_rect(&draw_rect);
+            sink.pop_layer();
+        }
+        let dst_tex = device
+            .create_texture(&TextureDescriptor::d2(
+                Some("aniso blur dst"),
+                64,
+                64,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .expect("dst");
+        let dst_view = device
+            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
+            .expect("view");
+        let mut rec = device.create_command_recorder(Some("aniso blur"));
+        engine.execute_layered_plan(
+            &mut rec,
+            dst_view,
+            (64, 64),
+            TargetOpacityClass::OpaqueScanout,
+            Some(ClearColor::BLACK),
+            [0, 0, 0, 255],
+            2048,
+            sprite_pipe,
+            &mut atlas,
+            &mut images,
+            &empty_ext,
+            sdf.atlas_bgl(),
+        );
+        let cmd = device.finish_recorder(rec);
+        device.submit(cmd).expect("submit");
+        let rb = device
+            .readback_texture(dst_tex, Extent3d::d2(64, 64), TextureFormat::Rgba8Unorm)
+            .expect("readback");
+        device.destroy_texture_view(dst_view);
+        device.destroy_texture(dst_tex);
+        drop(engine);
+        drop(atlas);
+        drop(images);
+        drop(sdf);
+        rb
+    };
+
+    // 1. 仅纵向模糊（eff_sx = 0.015 <= 0.05 < eff_sy = 3.0 <= 8.0，levels == 0）：
+    //    必须避免自采样/自写入附件冲突，并沿 Y 轴向外模糊扩散。
+    let rb_vert = run_blur(
+        Affine::scale_non_uniform(0.005, 1.0),
+        3.0,
+        Rect::new(0.0, 28.0, 12800.0, 36.0),
+    );
+    let spread_y = rb_vert.pixel_4(32, 24).expect("spread y");
+    assert!(
+        spread_y[0] > 20,
+        "vertical-only blur must visibly blur along Y without attachment hazard, got {spread_y:?}"
+    );
+
+    // 2. 旋转 90° + 各向异性缩放 `translate(32, 32) * rotate(90deg) * scale(1, 5)`：
+    //    本地 Y 轴（5× 放大）旋转至屏幕 X 轴，因此行范数给出 screen sigma_x = 7.5, sigma_y = 1.5，
+    //    水平方向 (40, 32) 应明显亮于垂直方向 (32, 40)。
+    let rot_aniso = Affine::translate((32.0, 32.0))
+        * Affine::rotate(std::f64::consts::FRAC_PI_2)
+        * Affine::scale_non_uniform(1.0, 5.0);
+    let rb_rot = run_blur(rot_aniso, 1.5, Rect::new(-4.0, -0.8, 4.0, 0.8));
+    let horiz = rb_rot.pixel_4(40, 32).expect("horiz");
+    let vert = rb_rot.pixel_4(32, 40).expect("vert");
+    assert!(
+        horiz[0] >= 40 && vert[0] <= 2,
+        "rotated anisotropic blur must follow row norms (sigma_x=7.5 >> sigma_y=1.5): horiz={horiz:?}, vert={vert:?}"
+    );
+    assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn multipage_clip_atlas_and_axis_aligned_rect_clip_fast_path() {
+    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        return;
+    };
+    {
+        let mut sdf = SdfPipelines::new(&device, TextureFormat::Rgba8Unorm);
+        let sprite_pipe = sdf.ensure_sprite_pipeline();
+        let mut engine = NativeVectorEngine::new(
+            &device,
+            TextureFormat::Rgba8Unorm,
+            sdf.viewport_bg_layout(),
+            sdf.atlas_bgl(),
+        );
+        let mut atlas = SdfMaskAtlas::new();
+        let mut images = ImageTextureCache::new(1);
+        let empty_ext = HashMap::new();
+
+        // 1. max_tex_dim = 256 下推送 3 个 200×200 圆形裁剪层 -> 强制跨越 3 个独立 R8Unorm 图集页。
+        {
+            let mut sink = NativeGpuPaintSink::new(
+                &mut engine.plan,
+                &mut atlas,
+                &images,
+                &empty_ext,
+                256,
+                256,
+                256,
+            );
+            let specs = [
+                (
+                    (100.0, 100.0),
+                    AlphaColor::<Srgb>::from_rgba8(255, 0, 0, 255),
+                    Rect::new(0.0, 0.0, 90.0, 256.0),
+                ),
+                (
+                    (128.0, 128.0),
+                    AlphaColor::<Srgb>::from_rgba8(0, 255, 0, 255),
+                    Rect::new(90.0, 0.0, 170.0, 256.0),
+                ),
+                (
+                    (156.0, 156.0),
+                    AlphaColor::<Srgb>::from_rgba8(0, 0, 255, 255),
+                    Rect::new(170.0, 0.0, 256.0, 256.0),
+                ),
+            ];
+            for (center, color, fill_r) in specs {
+                let circle = Circle::new(center, 96.0).to_path(0.1);
+                sink.push_clip_layer(&circle);
+                sink.set_paint(color);
+                sink.fill_rect(&fill_r);
+                sink.pop_layer();
+            }
+        }
+        assert_eq!(engine.plan.clip_planner.page_atlas_sizes(256).len(), 3);
+
+        let dst_tex = device
+            .create_texture(&TextureDescriptor::d2(
+                Some("multipage clip dst"),
+                256,
+                256,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .expect("dst");
+        let dst_view = device
+            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
+            .expect("view");
+        let mut rec = device.create_command_recorder(Some("multipage clip"));
+        engine.execute_layered_plan(
+            &mut rec,
+            dst_view,
+            (256, 256),
+            TargetOpacityClass::OpaqueScanout,
+            Some(ClearColor::WHITE),
+            [255, 255, 255, 255],
+            256,
+            sprite_pipe,
+            &mut atlas,
+            &mut images,
+            &empty_ext,
+            sdf.atlas_bgl(),
+        );
+        let cmd = device.finish_recorder(rec);
+        device.submit(cmd).expect("submit");
+        let rb = device
+            .readback_texture(dst_tex, Extent3d::d2(256, 256), TextureFormat::Rgba8Unorm)
+            .expect("readback");
+        assert_eq!(rb.pixel_4(50, 100), Some([255, 0, 0, 255]));
+        assert_eq!(rb.pixel_4(128, 128), Some([0, 255, 0, 255]));
+        assert_eq!(rb.pixel_4(200, 156), Some([0, 0, 255, 255]));
+        assert_eq!(rb.pixel_4(4, 4), Some([255, 255, 255, 255]));
+
+        // 2. 整数轴对齐矩形 `push_clip_layer` 直通：零 `R8Unorm` 图集槽位占用且像素精确裁剪。
+        {
+            let mut sink = NativeGpuPaintSink::new(
+                &mut engine.plan,
+                &mut atlas,
+                &images,
+                &empty_ext,
+                256,
+                256,
+                256,
+            );
+            let rect_clip = Rect::new(20.0, 20.0, 100.0, 100.0).to_path(0.1);
+            sink.push_clip_layer(&rect_clip);
+            sink.set_paint(AlphaColor::<Srgb>::from_rgba8(220, 40, 40, 255));
+            sink.fill_rect(&Rect::new(0.0, 0.0, 256.0, 256.0));
+            sink.pop_layer();
+        }
+        assert_eq!(
+            engine.plan.clip_slot_count(),
+            0,
+            "integer axis-aligned rect clip layer must bypass R8Unorm clip atlas"
+        );
+        let mut rec2 = device.create_command_recorder(Some("fast rect clip"));
+        engine.execute_layered_plan(
+            &mut rec2,
+            dst_view,
+            (256, 256),
+            TargetOpacityClass::OpaqueScanout,
+            Some(ClearColor::WHITE),
+            [255, 255, 255, 255],
+            256,
+            sprite_pipe,
+            &mut atlas,
+            &mut images,
+            &empty_ext,
+            sdf.atlas_bgl(),
+        );
+        let cmd2 = device.finish_recorder(rec2);
+        device.submit(cmd2).expect("submit2");
+        let rb2 = device
+            .readback_texture(dst_tex, Extent3d::d2(256, 256), TextureFormat::Rgba8Unorm)
+            .expect("readback2");
+        assert_eq!(rb2.pixel_4(60, 60), Some([220, 40, 40, 255]));
+        assert_eq!(rb2.pixel_4(10, 10), Some([255, 255, 255, 255]));
+        assert_eq!(rb2.pixel_4(120, 120), Some([255, 255, 255, 255]));
+
+        device.destroy_texture_view(dst_view);
+        device.destroy_texture(dst_tex);
+        drop(engine);
+        drop(atlas);
+        drop(images);
+        drop(sdf);
+    }
+    assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}

@@ -40,7 +40,8 @@ use crate::paint::PaintSink;
 pub(super) struct PreparedInlineNative {
     uploaded: Option<UploadedSparseStrips>,
     sprite_vb: Option<BufferId>,
-    vp_bg: BindGroupId,
+    base_vp_bg: BindGroupId,
+    page_vp_bgs: Vec<BindGroupId>,
     base_vp_off: u32,
     image_bgs: HashMap<u64, BindGroupId>,
 }
@@ -50,9 +51,11 @@ pub(super) struct NativeVectorEngine {
     device: WgpuDevice,
     format: TextureFormat,
     vp_bgl: BindSlotLayoutId,
-    strips: SparseStripPipelines,
-    clips: ClipMaskPool,
+    // 字段顺序严格子先父后：`iso`（其临时绑定组可引用 `clips.pages`）先于 `clips`
+    // （其临时绑定组引用 `strips.alphas_sb`），`clips` 先于 `strips`。
     iso: IsolationLayerEngine,
+    clips: ClipMaskPool,
+    strips: SparseStripPipelines,
     // 录制前定容单调动态 `ViewportUniform` 缓冲与每帧临时绑定组/精灵实例缓冲。
     ubo_align: u64,
     vp_ubo_buffer: Option<BufferId>,
@@ -66,14 +69,14 @@ pub(super) struct NativeVectorEngine {
 
 impl Drop for NativeVectorEngine {
     fn drop(&mut self) {
-        self.clear_ephemeral_vp_bgs();
+        self.clear_frame_ephemeral_bgs();
         if let Some(b) = self.vp_ubo_buffer.take() {
             self.device.destroy_buffer(b);
         }
         if let Some(b) = self.sprite_vb.take() {
             self.device.destroy_buffer(b);
         }
-        // `strips`、`clips`、`iso` 各自在字段析构时按子先父后释放自有管线、纹理与布局。
+        // 字段按声明顺序析构：`iso` -> `clips` -> `strips`，各自先释子管线/绑定组再释父资源。
     }
 }
 
@@ -94,9 +97,9 @@ impl NativeVectorEngine {
             device: device.clone(),
             format,
             vp_bgl,
-            strips: SparseStripPipelines::new(device, format, vp_bgl, atlas_bgl),
-            clips: ClipMaskPool::new(device),
             iso: IsolationLayerEngine::new(device, format),
+            clips: ClipMaskPool::new(device),
+            strips: SparseStripPipelines::new(device, format, vp_bgl, atlas_bgl),
             ubo_align,
             vp_ubo_buffer: None,
             vp_ubo_cap: 0,
@@ -112,10 +115,17 @@ impl NativeVectorEngine {
         self.format
     }
 
-    pub(super) fn note_idle_frame(&mut self) {
+    /// 统一销毁本引擎及其子模块上帧留存的全部临时绑定组，确保父视图/父缓冲重建或销毁前无悬空引用。
+    pub(super) fn clear_frame_ephemeral_bgs(&mut self) {
         self.clear_ephemeral_vp_bgs();
-        self.clips.note_idle_frame();
+        self.iso.clear_ephemeral_bgs();
+        self.clips.clear_ephemeral_bgs();
+    }
+
+    pub(super) fn note_idle_frame(&mut self) {
+        self.clear_frame_ephemeral_bgs();
         self.iso.note_idle_frame();
+        self.clips.note_idle_frame();
     }
 
     fn clear_ephemeral_vp_bgs(&mut self) {
@@ -248,10 +258,14 @@ impl NativeVectorEngine {
         max_tex_dim: u32,
     ) -> Option<PreparedInlineNative> {
         if self.plan.is_empty() {
+            self.note_idle_frame();
             return None;
         }
         let (vp_ops, _, _) = self.plan.estimate_budgets();
-        // 必须先清上帧临时绑定组，再创建本帧外置滤镜纹理绑定组与视口绑定组，避免刚建即被清理。
+        // 先清全部子模块上帧临时绑定组（含 `clips.ephemeral_bgs` 对 `strips.alphas_sb` 的引用），
+        // 再执行 `iso` 空闲回收、`vp_ubo` 扩容与 `strips.upload_batch`，严格维持子先父后生命周期顺序。
+        self.clear_frame_ephemeral_bgs();
+        self.iso.note_idle_frame();
         self.prepare_vp_ubo_capacity(vp_ops);
 
         if !self.plan.clip_planner.is_empty() {
@@ -300,29 +314,35 @@ impl NativeVectorEngine {
             }
         }
 
-        let clip_atlas_view = if !self.plan.clip_draws.is_empty()
+        let clip_page_views = if !self.plan.clip_draws.is_empty()
             && let Some(up) = uploaded
-            && let Some(req_sz) = self.plan.clip_planner.required_atlas_size(max_tex_dim)
         {
-            self.clips.encode_atlas_slots(
+            let page_sizes = self.plan.clip_planner.page_atlas_sizes(max_tex_dim);
+            self.clips.encode_atlas_pages(
                 recorder,
-                req_sz,
+                &page_sizes,
                 up.strip_vb,
                 up.alphas_sb,
                 &self.plan.clip_draws,
             )
         } else {
-            self.clips.dummy_white_view()
+            self.clips.note_idle_frame();
+            Vec::new()
         };
 
         let lut_bits = uploaded.map_or(self.strips.lut_width_bits(), |u| u.lut_width_bits);
         let base_vp_off = self.push_vp_entry(target_tex_size, clear_rgba, lut_bits, None);
-        let vp_bg = self.create_vp_bg(clip_atlas_view);
+        let base_vp_bg = self.create_vp_bg(self.clips.dummy_white_view());
+        let page_vp_bgs = clip_page_views
+            .iter()
+            .map(|&v| self.create_vp_bg(v))
+            .collect();
 
         Some(PreparedInlineNative {
             uploaded,
             sprite_vb,
-            vp_bg,
+            base_vp_bg,
+            page_vp_bgs,
             base_vp_off,
             image_bgs,
         })
@@ -341,7 +361,8 @@ impl NativeVectorEngine {
     ) {
         let uploaded = prepared.uploaded;
         let sprite_vb = prepared.sprite_vb;
-        let vp_bg = prepared.vp_bg;
+        let base_vp_bg = prepared.base_vp_bg;
+        let page_vp_bgs = &prepared.page_vp_bgs;
         let base_vp_off = prepared.base_vp_off;
         let image_bgs = &prepared.image_bgs;
         let lut_bits = uploaded.map_or(self.strips.lut_width_bits(), |u| u.lut_width_bits);
@@ -357,11 +378,10 @@ impl NativeVectorEngine {
                         self.strips.record_run_in_open_pass(
                             recorder,
                             up,
-                            vp_bg,
+                            base_vp_bg,
                             base_vp_off,
                             range.clone(),
                             img_bg,
-                            false,
                         );
                     }
                 }
@@ -374,14 +394,20 @@ impl NativeVectorEngine {
                     if let Some(svb) = sprite_vb
                         && let Some(page_bg) = atlas.page_bind_group(*page_kind, *page)
                     {
-                        let vp_off = match clip_slot {
-                            Some(slot) => self.push_vp_entry(
-                                target_tex_size,
-                                clear_rgba,
-                                lut_bits,
-                                Some(slot.to_viewport_clip_params([0.0, 0.0])),
+                        let (vp_bg, vp_off) = match clip_slot {
+                            Some(slot) => (
+                                page_vp_bgs
+                                    .get(usize::from(slot.page))
+                                    .copied()
+                                    .unwrap_or(base_vp_bg),
+                                self.push_vp_entry(
+                                    target_tex_size,
+                                    clear_rgba,
+                                    lut_bits,
+                                    Some(slot.to_viewport_clip_params([0.0, 0.0])),
+                                ),
                             ),
-                            None => base_vp_off,
+                            None => (base_vp_bg, base_vp_off),
                         };
                         recorder.set_pipeline(sprite_pipeline);
                         recorder.set_bind_slots(0, vp_bg, &[vp_off]);
@@ -417,6 +443,8 @@ impl NativeVectorEngine {
         atlas_bgl: BindSlotLayoutId,
     ) {
         let (vp_ops, blend_ops, blur_passes) = self.plan.estimate_budgets();
+        // 先销毁全部子模块上帧临时绑定组，再扩容 `vp_ubo`、`iso` 缓冲与 `strips` 存储缓冲。
+        self.clear_frame_ephemeral_bgs();
         self.prepare_vp_ubo_capacity(vp_ops + 4);
         self.iso.begin_frame_with_budget(blend_ops + 2, blur_passes);
 
@@ -465,22 +493,27 @@ impl NativeVectorEngine {
             }
         }
 
-        let clip_atlas_view = if !self.plan.clip_draws.is_empty()
+        let clip_page_views = if !self.plan.clip_draws.is_empty()
             && let Some(up) = uploaded
-            && let Some(req_sz) = self.plan.clip_planner.required_atlas_size(max_tex_dim)
         {
-            self.clips.encode_atlas_slots(
+            let page_sizes = self.plan.clip_planner.page_atlas_sizes(max_tex_dim);
+            self.clips.encode_atlas_pages(
                 recorder,
-                req_sz,
+                &page_sizes,
                 up.strip_vb,
                 up.alphas_sb,
                 &self.plan.clip_draws,
             )
         } else {
-            self.clips.dummy_white_view()
+            self.clips.note_idle_frame();
+            Vec::new()
         };
 
-        let vp_bg = self.create_vp_bg(clip_atlas_view);
+        let base_vp_bg = self.create_vp_bg(self.clips.dummy_white_view());
+        let page_vp_bgs: Vec<BindGroupId> = clip_page_views
+            .iter()
+            .map(|&v| self.create_vp_bg(v))
+            .collect();
         let lut_bits = uploaded.map_or(self.strips.lut_width_bits(), |u| u.lut_width_bits);
 
         let needs_root_offscreen = self.plan.needs_root_backdrop_readback(self.format);
@@ -576,11 +609,10 @@ impl NativeVectorEngine {
                     self.strips.record_run_in_open_pass(
                         recorder,
                         up,
-                        vp_bg,
+                        base_vp_bg,
                         cur_vp_off,
                         range.clone(),
                         img_bg,
-                        false,
                     );
                 }
                 NativeCmd::DrawSprites {
@@ -619,14 +651,20 @@ impl NativeVectorEngine {
                         pass_open = true;
                     }
                     let top_tex_size = stack.last().expect("active layer").tex_size;
-                    let vp_off = match clip_slot {
-                        Some(slot) => self.push_vp_entry(
-                            top_tex_size,
-                            clear_rgba,
-                            lut_bits,
-                            Some(slot.to_viewport_clip_params([0.0, 0.0])),
+                    let (vp_bg, vp_off) = match clip_slot {
+                        Some(slot) => (
+                            page_vp_bgs
+                                .get(usize::from(slot.page))
+                                .copied()
+                                .unwrap_or(base_vp_bg),
+                            self.push_vp_entry(
+                                top_tex_size,
+                                clear_rgba,
+                                lut_bits,
+                                Some(slot.to_viewport_clip_params([0.0, 0.0])),
+                            ),
                         ),
-                        None => cur_vp_off,
+                        None => (base_vp_bg, cur_vp_off),
                     };
                     recorder.set_pipeline(sprite_pipeline);
                     recorder.set_bind_slots(0, vp_bg, &[vp_off]);
@@ -637,7 +675,7 @@ impl NativeVectorEngine {
                 NativeCmd::PushLayer(layer_id) => {
                     close_pass(recorder, &mut pass_open);
                     let layer = &self.plan.layers[*layer_id];
-                    let pool_slot_idx = stack.len();
+                    let pool_slot_idx = stack.len() - usize::from(!needs_root_offscreen);
                     let (tex, view, tex_size) = self.iso.ensure_layer_slot(
                         pool_slot_idx,
                         layer.layer_size.0,
@@ -751,6 +789,14 @@ impl NativeVectorEngine {
                         layer.dirty_bbox.unwrap_or(full_parent)
                     };
 
+                    if let Some(cr) = layer.clip_rect {
+                        dst_rect = [
+                            dst_rect[0].max(cr[0]),
+                            dst_rect[1].max(cr[1]),
+                            dst_rect[2].min(cr[2]),
+                            dst_rect[3].min(cr[3]),
+                        ];
+                    }
                     let clip_mask = layer.clip_slot.map(|slot| {
                         let sx0 = u32::from(slot.screen_x);
                         let sy0 = u32::from(slot.screen_y);
@@ -763,8 +809,20 @@ impl NativeVectorEngine {
                             dst_rect[3].min(sy1),
                         ];
                         let params = slot.to_viewport_clip_params([0.0, 0.0]);
-                        (clip_atlas_view, params.screen_rect, params.slot_offset)
+                        let clip_view = clip_page_views
+                            .get(usize::from(slot.page))
+                            .copied()
+                            .unwrap_or_else(|| self.clips.dummy_white_view());
+                        (clip_view, params.screen_rect, params.slot_offset)
                     });
+                    if let Some(sc) = parent.scissor {
+                        dst_rect = [
+                            dst_rect[0].max(sc.x),
+                            dst_rect[1].max(sc.y),
+                            dst_rect[2].min(sc.x.saturating_add(sc.width)),
+                            dst_rect[3].min(sc.y.saturating_add(sc.height)),
+                        ];
+                    }
 
                     let comp = LayerCompositeDesc {
                         parent_texture: parent.texture,
@@ -868,6 +926,7 @@ impl GpuRenderer {
         max_filter_dims: (u32, u32),
         resolved_filters: &HashMap<u32, crate::paint::ResolvedFilterSlot>,
         partial: Option<&crate::paint::PartialEncodePlan>,
+        begin_atlas_frame: bool,
         target_view_id: TextureViewId,
         target_tex_size: (u32, u32),
         opacity_class: TargetOpacityClass,
@@ -879,7 +938,9 @@ impl GpuRenderer {
         let external_textures = collect_external_filter_textures(resolved_filters);
         let gpu_fmt = self.config.gpu_format();
         let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
-        self.sdf_atlas.begin_frame();
+        if begin_atlas_frame {
+            self.sdf_atlas.begin_frame();
+        }
         let encoded = {
             let native = self.native_vector.as_mut().expect("native vector ready");
             let mut sink = NativeGpuPaintSink::new(
@@ -1071,6 +1132,7 @@ impl GpuRenderer {
                 max_filter_dims,
                 resolved_filters,
                 partial,
+                false,
                 target_view_id,
                 target_tex_size,
                 opacity_class,

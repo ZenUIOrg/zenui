@@ -3,8 +3,9 @@
 //!    锥形/重复渐变、旋转元素与波浪装饰线，零 `vello_gpu` 初始化且逐点像素准确；
 //! 2. 全部 16 种 W3C `<blend-mode>` + `plus-lighter` + `background-clip: text`（`SrcIn`）：
 //!    用独立 CPU W3C 解析参考值逐模式比对像素，零 `vello_gpu` 初始化；
-//! 3. 嵌套 `clip-path`（`R8Unorm` 裁剪掩码）、4 层嵌套隔离层、原生离屏模糊 `text-shadow`（含 `overflow: hidden`
-//!    裁剪屏障）以及格式切换 `resize()`（`Bgra8Unorm` <-> `Rgba16Float`）与 `LiveResourceCounts::ZERO`。
+//! 3. 嵌套 `clip-path`（含 `R8Unorm` 裁剪掩码槽位）、4 层嵌套隔离层、原生离屏模糊 `text-shadow`（含 `overflow: hidden`
+//!    裁剪屏障）、半透明 `COLR` 彩色字形 Tier-0/Tier-1 像素一致性以及格式切换 `resize()`（`Bgra8Unorm` <-> `Bgra8UnormSrgb`）
+//!    与 `LiveResourceCounts::ZERO`。
 
 use super::*;
 use zenui_render::PersistentTarget;
@@ -527,10 +528,11 @@ fn stage3b2c_nested_clip_path_deep_isolation_blurred_text_shadow_and_format_swit
     app.mount(|| {
         view! {
             <view style="width: 320px; height: 200px; background-color: #ffffff; position: relative">
-                // 1. 嵌套 clip-path（外层圆形 ∩ 内层菱形，检验 R8Unorm 裁剪掩码精确交集）
+                // 1. 嵌套 clip-path（外层圆形 ∩ 内层菱形，检验 CPU 裁剪交集）与圆形 clip-path + opacity（分配 R8Unorm 裁剪掩码槽位）
                 <view style="position: absolute; left: 10px; top: 10px; width: 80px; height: 80px; clip-path: circle(36px at 40px 40px)">
                     <view style="width: 80px; height: 80px; background-color: #ef4444; clip-path: polygon(40px 4px, 76px 40px, 40px 76px, 4px 40px)" />
                 </view>
+                <view style="position: absolute; left: 200px; top: 10px; width: 64px; height: 64px; clip-path: circle(28px at 32px 32px); opacity: 0.7; background-color: #16a34a" />
 
                 // 2. 4 层嵌套隔离不透明度组（0.8^4 ≈ 0.41）
                 <view style="position: absolute; left: 110px; top: 10px; width: 64px; height: 64px; opacity: 0.8">
@@ -570,6 +572,10 @@ fn stage3b2c_nested_clip_path_deep_isolation_blurred_text_shadow_and_format_swit
         renderer.last_isolation_layer_count() >= 4,
         "expected >= 4 isolation layers, got {}",
         renderer.last_isolation_layer_count()
+    );
+    assert!(
+        renderer.last_clip_mask_slot_count() > 0,
+        "curved clip-path + opacity layer must allocate at least one R8Unorm clip mask slot"
     );
 
     // 嵌套 clip-path：中心 (50, 50) 在圆与菱形内为红；(26, 26) 在圆内但菱形外应保持纯白；(12, 12) 在圆外为白。
@@ -626,6 +632,109 @@ fn stage3b2c_nested_clip_path_deep_isolation_blurred_text_shadow_and_format_swit
     );
 
     drop(renderer);
+    assert_eq!(
+        ctx.backend_device().live_resource_counts(),
+        LiveResourceCounts::ZERO
+    );
+}
+
+#[test]
+fn stage3b2c_translucent_colr_glyph_matches_tier0_sdf_without_double_alpha() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let env = stage3b2c_env();
+    let assets = TextAssets::new("ZenUI Color Colr").with_font(FontAsset::new(COLOR_EMOJI_COLR));
+
+    // A: Tier-0 纯 SDF 彩色字形路径（半透明文字色 + 非整数 X 坐标 + 多字形）
+    let mut cache_tier0 = SceneCache::with_text_assets(assets.clone()).expect("colr t0");
+    let mut app_tier0 = Runtime::new();
+    app_tier0
+        .mount(|| {
+            view! {
+                <view style="width: 140px; height: 80px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10.4px; top: 10px; width: 120px; height: 60px">
+                        <text style="font-family: 'ZenUI Color Colr'; font-size: 40px; color: rgba(0, 0, 0, 0.5)">
+                            {"\u{1F600}\u{1F600}"}
+                        </text>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount colr tier0");
+    let sc_t0 = Scene::build_cached(
+        &app_tier0.presentation().expect("snap t0"),
+        Viewport::new(140.0, 80.0, 1.0).expect("vp"),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache_tier0,
+    )
+    .expect("scene t0");
+    let (rgba_t0, renderer_t0) = render_rgba_persistent(&ctx, &sc_t0, 140, 80);
+
+    // B: 强制落入 Tier-1 `NativeGpuPaintSink` 路径（超大圆形 `clip-path` 全包含文本区域，覆盖率恒为 1.0）
+    let mut cache_tier1 = SceneCache::with_text_assets(assets).expect("colr t1");
+    let mut app_tier1 = Runtime::new();
+    app_tier1
+        .mount(|| {
+            view! {
+                <view style="width: 140px; height: 80px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10.4px; top: 10px; width: 120px; height: 60px; clip-path: circle(90px at 60px 30px)">
+                        <text style="font-family: 'ZenUI Color Colr'; font-size: 40px; color: rgba(0, 0, 0, 0.5)">
+                            {"\u{1F600}\u{1F600}"}
+                        </text>
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount colr tier1");
+    let sc_t1 = Scene::build_cached(
+        &app_tier1.presentation().expect("snap t1"),
+        Viewport::new(140.0, 80.0, 1.0).expect("vp"),
+        &env,
+        &InteractionPaths::default(),
+        &mut cache_tier1,
+    )
+    .expect("scene t1");
+    let (rgba_t1, renderer_t1) = render_rgba_persistent(&ctx, &sc_t1, 140, 80);
+
+    assert!(
+        !renderer_t0.vello_initialized() && !renderer_t1.vello_initialized(),
+        "both Tier-0 and Tier-1 COLR glyph paths must be Zero-Vello"
+    );
+    assert!(
+        renderer_t0.last_sdf_sprite_count() >= 2,
+        "reference frame must render via Tier-0 SDF sprites"
+    );
+    assert!(
+        renderer_t1.last_clip_mask_slot_count() > 0,
+        "clipped Tier-1 COLR frame must allocate an R8Unorm clip mask slot"
+    );
+
+    let mut non_white_pixels = 0usize;
+    let mut max_diff = 0u8;
+    for y in 0..80u16 {
+        for x in 0..140u16 {
+            let p0 = px_rgba(&rgba_t0, 140, x, y);
+            let p1 = px_rgba(&rgba_t1, 140, x, y);
+            if p0 != [255, 255, 255, 255] {
+                non_white_pixels += 1;
+            }
+            for ch in 0..4 {
+                max_diff = max_diff.max(p0[ch].abs_diff(p1[ch]));
+            }
+        }
+    }
+    assert!(
+        non_white_pixels > 200,
+        "COLR glyphs must paint visible colored pixels (got {non_white_pixels})"
+    );
+    assert!(
+        max_diff <= 1,
+        "Tier-1 NativeGpuPaintSink translucent/fractional COLR glyph must match Tier-0 SDF within 1 LSB (got max_diff={max_diff})"
+    );
+
+    drop((renderer_t0, renderer_t1));
     assert_eq!(
         ctx.backend_device().live_resource_counts(),
         LiveResourceCounts::ZERO

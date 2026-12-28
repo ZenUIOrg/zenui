@@ -18,7 +18,7 @@ struct IsoBlendUniform {
     backdrop_clip_offset: vec4<f32>,
     // 裁剪掩码在父目标坐标系中的有效矩形 [cx0, cy0, cx1, cy1]
     clip_rect: vec4<f32>,
-    // [compose_mode, mix_mode, bitcast<u32>(opacity), flags (bit 0 = has_clip_mask, bit 1 = child_offset_1px_gutter)]
+    // [compose_mode, mix_mode, bitcast<u32>(opacity), flags (bit 0 = has_clip_mask, bit 1 = child_offset_1px_gutter, bit 2 = has_backdrop)]
     params: vec4<u32>,
 };
 
@@ -356,8 +356,11 @@ fn iso_load_clip_cov(parent_xy: vec2<f32>) -> f32 {
 @fragment
 fn fs_iso_blend_snapshot(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let parent_xy = frag_pos.xy;
-    let bd_xy = vec2<i32>(floor(parent_xy + u_iso.backdrop_clip_offset.xy));
-    let backdrop = textureLoad(t_backdrop, bd_xy, 0);
+    var backdrop = vec4<f32>(0.0);
+    if (u_iso.params.w & 4u) != 0u {
+        let bd_xy = vec2<i32>(floor(parent_xy + u_iso.backdrop_clip_offset.xy));
+        backdrop = textureLoad(t_backdrop, bd_xy, 0);
+    }
     let child = iso_load_child(parent_xy);
     let clip_cov = iso_load_clip_cov(parent_xy);
     if clip_cov <= 0.0 {

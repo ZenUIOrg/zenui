@@ -88,11 +88,12 @@ pub struct GpuRenderer {
     epoch: u64,
     /// 常驻 2D 图像缓存（声明在 `sdf_atlas` 与 `sdf_pipelines` 之前，确保图像绑定组先于共享采样器与父布局销毁）。
     images: sdf_image::ImageTextureCache,
+    /// 按需初始化的原生 Tier-1 `SparseStrips`、嵌套 `R8Unorm` 裁剪栈与任意深度隔离/混合/模糊层引擎
+    /// （声明在 `filter_pipelines`、`sdf_atlas` 与 `sdf_pipelines` 之前，确保外部滤镜视图绑定组、
+    /// 子管线与子绑定组均先于父视图、共享采样器与父布局销毁）。
+    native_vector: Option<native_vector_engine::NativeVectorEngine>,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
-    /// 按需初始化的原生 Tier-1 `SparseStrips`、嵌套 `R8Unorm` 裁剪栈与任意深度隔离/混合/模糊层引擎
-    /// （声明在 `sdf_atlas` 与 `sdf_pipelines` 之前，确保子管线与子绑定组先于共享父布局销毁）。
-    native_vector: Option<native_vector_engine::NativeVectorEngine>,
     /// 多页格式分离图集与隔离不透明度离屏池（声明在 `sdf_pipelines` 之前，确保析构时子 `BindGroupId` 先于父 `BindSlotLayoutId` 销毁）。
     sdf_atlas: sdf_atlas::SdfMaskAtlas,
     sdf_opacity: sdf_opacity::SdfOpacityScratch,
@@ -130,8 +131,8 @@ impl GpuRenderer {
             backend,
             epoch,
             images: sdf_image::ImageTextureCache::new(epoch),
-            filter_pipelines: None,
             native_vector: None,
+            filter_pipelines: None,
             sdf_pipelines: None,
             sdf_atlas: sdf_atlas::SdfMaskAtlas::new(),
             sdf_opacity: sdf_opacity::SdfOpacityScratch::new(),
@@ -172,12 +173,21 @@ impl GpuRenderer {
     /// 调整目标尺寸或格式；格式不变时复用已有的渲染管线与离屏纹理池，
     /// 仅在格式变更时释放受格式影响的管线对象（惰性等待下次实际需要再重建）。
     pub fn resize(&mut self, config: RenderTargetConfig) {
+        if let Some(nv) = self.native_vector.as_mut() {
+            // 任何格式或尺寸变更前先释放引用外部滤镜视图的临时绑定组。
+            nv.clear_frame_ephemeral_bgs();
+        }
         if self.config.format != config.format {
             self.vello = None;
             self.depth = None;
             self.sdf_opacity.clear_for_format_change();
         }
         let next_gpu_fmt = config.gpu_format();
+        if let Some(nv) = self.native_vector.as_ref()
+            && nv.format() != next_gpu_fmt
+        {
+            self.native_vector = None;
+        }
         if let Some(pipes) = self.filter_pipelines.as_mut()
             && pipes.format() != next_gpu_fmt
         {
@@ -192,10 +202,6 @@ impl GpuRenderer {
             self.sdf_atlas.clear_gpu_for_layout_change();
             self.sdf_opacity.clear_for_format_change();
             self.sdf_pipelines = None;
-        } else if let Some(nv) = self.native_vector.as_ref()
-            && nv.format() != next_gpu_fmt
-        {
-            self.native_vector = None;
         }
         self.reset_last_sdf_stats();
         self.config = config;
@@ -470,6 +476,7 @@ impl GpuRenderer {
                 max_filter_dims,
                 resolved_filters,
                 partial,
+                false,
                 target_view_id,
                 target_tex_size,
                 opacity_class,
@@ -728,6 +735,9 @@ impl GpuRenderer {
         let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
+            if let Some(nv) = self.native_vector.as_mut() {
+                nv.note_idle_frame();
+            }
             self.sdf_opacity.note_idle_frame();
             let vello = self
                 .vello
@@ -759,6 +769,10 @@ impl GpuRenderer {
             return Ok(stats);
         }
 
+        if let Some(nv) = self.native_vector.as_mut() {
+            // 先释放可能引用 `filter_pipelines` 上帧输出视图的临时绑定组，再允许其重建或空闲回收。
+            nv.clear_frame_ephemeral_bgs();
+        }
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
             let vello = self
                 .vello
@@ -917,6 +931,9 @@ impl GpuRenderer {
 
         let can_try_partial = persistent.is_valid() && !stats.full_rebuild();
         if can_try_partial && effective_damage.is_empty() {
+            if let Some(nv) = self.native_vector.as_mut() {
+                nv.note_idle_frame();
+            }
             if let Some(pipes) = self.filter_pipelines.as_mut() {
                 pipes.note_idle_frame();
             }
@@ -964,6 +981,9 @@ impl GpuRenderer {
         let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
 
         if let Some(plan) = partial_plan {
+            if let Some(nv) = self.native_vector.as_mut() {
+                nv.clear_frame_ephemeral_bgs();
+            }
             let resolved_filters = if !plan.active_filter_spans.is_empty() {
                 let vello = self.vello.get_or_insert_with(|| {
                     vello_state::VelloState::new(&self.backend, self.config)
@@ -1028,6 +1048,12 @@ impl GpuRenderer {
                 self.last_sdf_draw_runs = self.sdf_batches.draw_run_count();
                 self.last_cmdc_culled = h.culling_stats.cmdc_culled_draws;
                 self.last_shadow_ring_skipped = h.culling_stats.shadow_ring_skipped;
+                self.last_sparse_strips = 0;
+                self.last_isolation_layers = 0;
+                self.last_clip_mask_slots = 0;
+                if let Some(nv) = self.native_vector.as_mut() {
+                    nv.note_idle_frame();
+                }
                 persistent.note_scratch_unused();
                 let (image_bgs, opacity_gpu) = self.prepare_sdf_gpu_resources(
                     gpu_fmt,
@@ -1132,6 +1158,9 @@ impl GpuRenderer {
             .clone();
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
+            if let Some(nv) = self.native_vector.as_mut() {
+                nv.note_idle_frame();
+            }
             self.sdf_opacity.note_idle_frame();
             let vello = self
                 .vello
@@ -1160,6 +1189,10 @@ impl GpuRenderer {
             return Ok(stats);
         }
 
+        if let Some(nv) = self.native_vector.as_mut() {
+            // 先释放可能引用 `filter_pipelines` 上帧输出视图的临时绑定组，再允许其重建或空闲回收。
+            nv.clear_frame_ephemeral_bgs();
+        }
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
             let vello = self
                 .vello

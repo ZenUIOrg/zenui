@@ -27,13 +27,12 @@ use vello_common::strip_generator::StripStorage;
 use vello_common::tile::Tile;
 use zenui_gpu::{
     BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource,
-    BindingSlotKind, BlendComponent, BlendFactor, BlendMode, BlendOperation, BlendState,
-    BufferDescriptor, BufferId, BufferUsages, ColorTargetState, ColorWrites, CommandRecorder,
-    Extent3d, ExternalAlphaMode, Origin3d, PrimitiveTopology, RenderDevice,
-    RenderPipelineDescriptor, RenderPipelineId, ShaderModuleDescriptor, ShaderSourcePayload,
-    ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry, TextureCopyOrigin,
-    TextureDataLayout, TextureDescriptor, TextureFormat, TextureId, TextureUsages,
-    TextureViewDescriptor, TextureViewId, VertexBufferLayout, VertexStepMode,
+    BindingSlotKind, BlendMode, BufferDescriptor, BufferId, BufferUsages, ColorTargetState,
+    ColorWrites, CommandRecorder, Extent3d, ExternalAlphaMode, Origin3d, PrimitiveTopology,
+    RenderDevice, RenderPipelineDescriptor, RenderPipelineId, ShaderModuleDescriptor,
+    ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry,
+    TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureFormat, TextureId,
+    TextureUsages, TextureViewDescriptor, TextureViewId, VertexBufferLayout, VertexStepMode,
 };
 
 use super::clip_mask::{ClipMaskSlot, GPU_STRIP_ATTRS, GPU_STRIP_STRIDE};
@@ -827,7 +826,6 @@ pub(super) struct SparseStripPipelines {
     res_bgl: BindSlotLayoutId,
     main_pipeline: Option<RenderPipelineId>,
     image_pipeline: Option<RenderPipelineId>,
-    unorm_plus_pipeline: Option<RenderPipelineId>,
     strip_vb: Option<BufferId>,
     strip_vb_cap: u64,
     alphas_sb: Option<BufferId>,
@@ -846,13 +844,9 @@ pub(super) struct SparseStripPipelines {
 
 impl Drop for SparseStripPipelines {
     fn drop(&mut self) {
-        for p in [
-            self.main_pipeline,
-            self.image_pipeline,
-            self.unorm_plus_pipeline,
-        ]
-        .into_iter()
-        .flatten()
+        for p in [self.main_pipeline, self.image_pipeline]
+            .into_iter()
+            .flatten()
         {
             self.device.destroy_render_pipeline(p);
         }
@@ -943,7 +937,6 @@ impl SparseStripPipelines {
             res_bgl,
             main_pipeline: None,
             image_pipeline: None,
-            unorm_plus_pipeline: None,
             strip_vb: None,
             strip_vb_cap: 0,
             alphas_sb: None,
@@ -1027,54 +1020,6 @@ impl SparseStripPipelines {
                 })
                 .expect("sparse strips image pipeline")
         })
-    }
-
-    /// 仅限 UNORM 目标的硬件 `One / One / Add` 管线；在 `Rgba16Float` 上恒返回 `None`（强制走乒乓着色器夹紧）。
-    pub(super) fn ensure_unorm_plus_pipeline(&mut self) -> Option<RenderPipelineId> {
-        if !self.format.is_unorm_color() {
-            return None;
-        }
-        Some(*self.unorm_plus_pipeline.get_or_insert_with(|| {
-            let plus_state = BlendState {
-                color: BlendComponent {
-                    src_factor: BlendFactor::One,
-                    dst_factor: BlendFactor::One,
-                    operation: BlendOperation::Add,
-                },
-                alpha: BlendComponent {
-                    src_factor: BlendFactor::One,
-                    dst_factor: BlendFactor::One,
-                    operation: BlendOperation::Add,
-                },
-            };
-            self.device
-                .create_render_pipeline(&RenderPipelineDescriptor {
-                    label: Some("zenui sparse strips unorm plus pipeline"),
-                    bind_slot_layouts: &[self.vp_bgl, self.res_bgl],
-                    root_constants_bytes: 0,
-                    shader: ShaderModuleDescriptor {
-                        label: Some("zenui sparse strips shader"),
-                        source: ShaderSourcePayload::Wgsl(WGSL_SPARSE_STRIPS_MAIN),
-                        vertex_entry: Some("vs_sparse_strip"),
-                        fragment_entry: Some("fs_sparse_strip"),
-                        compute_entry: None,
-                        sha256: None,
-                    },
-                    vertex_buffers: &[VertexBufferLayout {
-                        array_stride: GPU_STRIP_STRIDE,
-                        step_mode: VertexStepMode::Instance,
-                        attributes: &GPU_STRIP_ATTRS,
-                    }],
-                    topology: PrimitiveTopology::TriangleStrip,
-                    color_targets: &[ColorTargetState {
-                        format: self.format,
-                        blend: BlendMode::Custom(plus_state),
-                        write_mask: ColorWrites::ALL,
-                    }],
-                    depth_stencil: None,
-                })
-                .expect("sparse strips unorm plus pipeline")
-        }))
     }
 
     /// 将单帧全部稀疏条带、alpha 存储缓冲、画刷表、裁剪槽位表与 1D FP16 梯度 LUT 一次性上传至 GPU。
@@ -1314,31 +1259,22 @@ impl SparseStripPipelines {
         vp_offset: u32,
         range: Range<u32>,
         image_bg: Option<BindGroupId>,
-        use_unorm_plus: bool,
     ) {
         if range.start >= range.end {
             return;
         }
-        let pipe = if let Some(img_bg) = image_bg {
+        if let Some(img_bg) = image_bg {
             let p = self.ensure_image_pipeline();
             recorder.set_pipeline(p);
             recorder.set_bind_slots(0, vp_bg, &[vp_offset]);
             recorder.set_bind_slots(1, uploaded.res_bg, &[]);
             recorder.set_bind_slots(2, img_bg, &[]);
-            p
-        } else if use_unorm_plus && let Some(p) = self.ensure_unorm_plus_pipeline() {
-            recorder.set_pipeline(p);
-            recorder.set_bind_slots(0, vp_bg, &[vp_offset]);
-            recorder.set_bind_slots(1, uploaded.res_bg, &[]);
-            p
         } else {
             let p = self.ensure_main_pipeline();
             recorder.set_pipeline(p);
             recorder.set_bind_slots(0, vp_bg, &[vp_offset]);
             recorder.set_bind_slots(1, uploaded.res_bg, &[]);
-            p
-        };
-        let _ = pipe;
+        }
         recorder.set_vertex_buffer(0, uploaded.strip_vb, 0, None);
         recorder.draw(0..4, range);
     }

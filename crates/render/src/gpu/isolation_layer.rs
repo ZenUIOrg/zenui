@@ -385,7 +385,7 @@ impl IsolationLayerEngine {
         }
     }
 
-    fn clear_ephemeral_bgs(&mut self) {
+    pub(crate) fn clear_ephemeral_bgs(&mut self) {
         // 严格子先父后：先销毁所有引用帧内临时视图的绑定组，再释放帧内扩容退役的旧纹理/视图。
         for bg in self.ephemeral_bgs.drain(..) {
             self.device.destroy_bind_group(bg);
@@ -801,6 +801,7 @@ impl IsolationLayerEngine {
         clip_rect: [f32; 4],
         clip_offset: [f32; 2],
         has_clip: bool,
+        has_backdrop: bool,
     ) -> u32 {
         let cur = self.iso_ubo_staging.len() as u64;
         let aligned = cur.next_multiple_of(self.ubo_align);
@@ -831,7 +832,9 @@ impl IsolationLayerEngine {
         ] {
             self.iso_ubo_staging.extend_from_slice(&f.to_le_bytes());
         }
-        let flags = u32::from(has_clip) | (u32::from(desc.child_has_1px_gutter) << 1);
+        let flags = u32::from(has_clip)
+            | (u32::from(desc.child_has_1px_gutter) << 1)
+            | (u32::from(has_backdrop) << 2);
         for u in [
             encode_compose_mode(desc.blend.compose),
             encode_mix_mode(desc.blend.mix),
@@ -893,12 +896,14 @@ impl IsolationLayerEngine {
             None => (self.dummy_white.view(), [0.0; 4], [0.0, 0.0]),
         };
 
+        let has_backdrop = strategy == LayerCompositeStrategy::SnapshotShaderBlend;
         let ubo_off = self.push_iso_ubo(
             &clamped_desc,
             backdrop_offset,
             clip_rect,
             clip_offset,
             has_clip,
+            has_backdrop,
         );
         let pipeline = match strategy {
             LayerCompositeStrategy::HardwareSrcOver => self.ensure_hw_src_over_pipeline(),
@@ -1001,7 +1006,7 @@ impl IsolationLayerEngine {
             blend: PenikoBlendMode::new(Mix::Normal, Compose::Copy),
         };
         let dummy = self.dummy_white.view();
-        let ubo_off = self.push_iso_ubo(&desc, [0.0, 0.0], [0.0; 4], [0.0, 0.0], false);
+        let ubo_off = self.push_iso_ubo(&desc, [0.0, 0.0], [0.0; 4], [0.0, 0.0], false, false);
         let pipeline = self.ensure_snapshot_blend_pipeline();
         let tex_bg = self
             .device
@@ -1212,8 +1217,9 @@ impl IsolationLayerEngine {
             ping_is_a = !ping_is_a;
         }
         if eff_sy > 0.05 {
-            // 若无金字塔升采样，垂直 Pass 直接写回 `layer_view` 省去一次拷贝。
-            let (dst_view, dst_size) = if levels == 0 {
+            // 仅当水平 Pass 已将输入切离 `layer_view` 且无金字塔升采样时才直接写回 `layer_view`，
+            // 严禁 `cur_view == layer_view`（仅垂直模糊）时把同一纹理同时绑为采样源与清屏颜色附件。
+            let (dst_view, dst_size) = if levels == 0 && cur_view != layer_view {
                 (layer_view, layer_tex_size)
             } else if ping_is_a {
                 (view_a, size_a)

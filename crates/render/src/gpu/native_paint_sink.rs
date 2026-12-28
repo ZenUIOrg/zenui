@@ -18,7 +18,7 @@ use vello_common::clip::{ClipShape, ClipState};
 use vello_common::color::{AlphaColor, Srgb};
 use vello_common::fearless_simd::Level;
 use vello_common::geometry::RectU16;
-use vello_common::kurbo::{Affine, BezPath, Rect as KurboRect, Shape, Stroke};
+use vello_common::kurbo::{Affine, BezPath, PathEl, Point, Rect as KurboRect, Shape, Stroke};
 use vello_common::peniko::{BlendMode, Fill, ImageQuality};
 use vello_common::strip_generator::{StripGenerator, StripStorage};
 use vello_common::tile::Tile;
@@ -57,10 +57,17 @@ pub(super) struct PlannedLayer {
     pub(super) blend: BlendMode,
     pub(super) opacity: f32,
     pub(super) clip_slot: Option<ClipMaskSlot>,
+    /// 整数像素对齐轴对齐矩形裁剪直通框（或图集溢出退化包围盒），零 `R8Unorm` 图集占用。
+    pub(super) clip_rect: Option<[u32; 4]>,
     pub(super) empty_clip: bool,
     pub(super) blur: Option<BlurLayerSpec>,
     pub(super) dirty_bbox: Option<[u32; 4]>,
-    pub(super) has_draws: bool,
+}
+
+enum ClipSlotAlloc {
+    Empty,
+    Slot(ClipMaskSlot),
+    Overflow([u32; 4]),
 }
 
 /// 原生矢量引擎单帧有序命令流（录制前即完整锁定，支持录制前定容单调 Uniform 分配）。
@@ -284,7 +291,6 @@ impl<'a> NativeGpuPaintSink<'a> {
         }
         if let Some(&(layer_id, _, _)) = self.open_layers.last() {
             let layer = &mut self.plan.layers[layer_id];
-            layer.has_draws = true;
             layer.dirty_bbox = Some(match layer.dirty_bbox {
                 Some(old) => [
                     old[0].min(bbox[0]),
@@ -376,12 +382,14 @@ impl<'a> NativeGpuPaintSink<'a> {
         }
     }
 
-    /// 将任意已生成的裁剪条带分配为 `R8Unorm` 裁剪图集槽位；空裁剪返回 `None`。
-    fn allocate_clip_slot_from_tmp(&mut self, canvas_size: (u16, u16)) -> Option<ClipMaskSlot> {
+    /// 将任意已生成的裁剪条带分配为 `R8Unorm` 裁剪图集槽位；区分空裁剪与图集容量溢出，绝不将溢出误判为空裁剪。
+    fn allocate_clip_slot_from_tmp(&mut self, canvas_size: (u16, u16)) -> ClipSlotAlloc {
         if self.tmp_storage.strips.len() < 2 {
-            return None;
+            return ClipSlotAlloc::Empty;
         }
-        let bbox = strip_bbox(&self.tmp_storage.strips)?;
+        let Some(bbox) = strip_bbox(&self.tmp_storage.strips) else {
+            return ClipSlotAlloc::Empty;
+        };
         let x0 = bbox.x0.min(canvas_size.0);
         let y0 = bbox.y0.min(canvas_size.1);
         let x1 = bbox.x1.min(canvas_size.0);
@@ -389,12 +397,20 @@ impl<'a> NativeGpuPaintSink<'a> {
         let w = x1.saturating_sub(x0);
         let h = y1.saturating_sub(y0);
         if w == 0 || h == 0 {
-            return None;
+            return ClipSlotAlloc::Empty;
         }
-        let slot = self
+        let Some(slot) = self
             .plan
             .clip_planner
-            .alloc_slot(x0, y0, w, h, self.max_tex_dim)?;
+            .alloc_slot(x0, y0, w, h, self.max_tex_dim)
+        else {
+            return ClipSlotAlloc::Overflow([
+                u32::from(x0),
+                u32::from(y0),
+                u32::from(x1),
+                u32::from(y1),
+            ]);
+        };
         let tile_bounds = RectU16::new(
             x0 / Tile::WIDTH,
             y0 / Tile::HEIGHT,
@@ -411,7 +427,7 @@ impl<'a> NativeGpuPaintSink<'a> {
             strip_start: range.start,
             strip_end: range.end,
         });
-        Some(slot)
+        ClipSlotAlloc::Slot(slot)
     }
 
     fn resolve_sprite_clip(&mut self) -> ([f32; 4], Option<ClipMaskSlot>, bool) {
@@ -449,11 +465,21 @@ impl<'a> NativeGpuPaintSink<'a> {
                     .alphas
                     .extend_from_slice(clip_ref.path.alphas);
                 match self.allocate_clip_slot_from_tmp((cw, ch)) {
-                    Some(slot) => {
+                    ClipSlotAlloc::Slot(slot) => {
                         self.cached_sprite_clip_slot = Some((self.clip_revision, slot));
                         (full, Some(slot), false)
                     }
-                    None => ([0.0; 4], None, true),
+                    ClipSlotAlloc::Empty => ([0.0; 4], None, true),
+                    ClipSlotAlloc::Overflow(bbox) => (
+                        [
+                            bbox[0] as f32,
+                            bbox[1] as f32,
+                            bbox[2] as f32,
+                            bbox[3] as f32,
+                        ],
+                        None,
+                        false,
+                    ),
                 }
             }
         }
@@ -513,10 +539,11 @@ impl<'a> NativeGpuPaintSink<'a> {
         let layer_transform = self.effective_path_transform();
 
         // 计算可选高斯模糊层的物理标准差与源平移余量（含 1px 零值 gutter，防边缘裁切变暗）。
+        // 矩阵行范数 `hypot(a, c)` / `hypot(b, d)` 给出各向同性高斯核经线性变换 `M * M^T` 后在屏幕 X/Y 轴的标准差。
         let blur = filter.map(|PaintFilter::GaussianBlur { std_deviation }| {
             let [a, b, c, d, _, _] = layer_transform.as_coeffs();
-            let sx = a.hypot(b) as f32;
-            let sy = c.hypot(d) as f32;
+            let sx = a.hypot(c) as f32;
+            let sy = b.hypot(d) as f32;
             let sigma_x = if std_deviation.is_finite() && sx.is_finite() {
                 (std_deviation * sx).max(0.0)
             } else {
@@ -544,23 +571,64 @@ impl<'a> NativeGpuPaintSink<'a> {
             }
         });
 
-        let (clip_slot, empty_clip) = if let Some(path) = clip_path {
-            self.tmp_storage.clear();
+        let (clip_slot, clip_rect, empty_clip) = if let Some(path) = clip_path {
             let existing = self.clip_state.get();
-            self.strip_gen.generate_filled_path(
-                path.elements().iter().copied(),
-                self.fill_rule,
-                layer_transform,
-                None,
-                &mut self.tmp_storage,
-                existing.map(|c| c.path),
-            );
-            match self.allocate_clip_slot_from_tmp(parent_size_u16) {
-                Some(slot) => (Some(slot), false),
-                None => (None, true),
+            let fast_integer_rect = path_as_axis_aligned_rect(path)
+                .and_then(|r| is_fast_axis_rect(r, layer_transform))
+                .and_then(|screen_r| {
+                    let canvas = KurboRect::new(
+                        0.0,
+                        0.0,
+                        f64::from(parent_size_u16.0),
+                        f64::from(parent_size_u16.1),
+                    );
+                    let mut clipped = screen_r.intersect(canvas);
+                    if let Some(clip) = existing {
+                        match clip.shape {
+                            ClipShape::AxisAlignedRect(cr) => clipped = clipped.intersect(cr),
+                            ClipShape::Path => return None,
+                        }
+                    }
+                    let is_int = |v: f64| (v - v.round()).abs() <= 1e-5;
+                    if is_int(clipped.x0)
+                        && is_int(clipped.y0)
+                        && is_int(clipped.x1)
+                        && is_int(clipped.y1)
+                    {
+                        let x0 = clipped.x0.round().clamp(0.0, f64::from(parent_size_u16.0)) as u32;
+                        let y0 = clipped.y0.round().clamp(0.0, f64::from(parent_size_u16.1)) as u32;
+                        let x1 = clipped.x1.round().clamp(0.0, f64::from(parent_size_u16.0)) as u32;
+                        let y1 = clipped.y1.round().clamp(0.0, f64::from(parent_size_u16.1)) as u32;
+                        Some([x0, y0, x1, y1])
+                    } else {
+                        None
+                    }
+                });
+
+            if let Some(cr) = fast_integer_rect {
+                if cr[2] <= cr[0] || cr[3] <= cr[1] {
+                    (None, None, true)
+                } else {
+                    (None, Some(cr), false)
+                }
+            } else {
+                self.tmp_storage.clear();
+                self.strip_gen.generate_filled_path(
+                    path.elements().iter().copied(),
+                    self.fill_rule,
+                    layer_transform,
+                    None,
+                    &mut self.tmp_storage,
+                    existing.map(|c| c.path),
+                );
+                match self.allocate_clip_slot_from_tmp(parent_size_u16) {
+                    ClipSlotAlloc::Slot(slot) => (Some(slot), None, false),
+                    ClipSlotAlloc::Empty => (None, None, true),
+                    ClipSlotAlloc::Overflow(bbox) => (None, Some(bbox), false),
+                }
             }
         } else {
-            (None, false)
+            (None, None, false)
         };
 
         let (layer_size, child_canvas_u16, is_filter) = if let Some(b) = blur {
@@ -575,6 +643,8 @@ impl<'a> NativeGpuPaintSink<'a> {
             self.strip_gen.reset(cw, ch);
             self.clip_state
                 .push_root_viewport((shift_x, shift_y), &mut self.strip_gen);
+            self.clip_revision = self.clip_revision.wrapping_add(1);
+            self.cached_sprite_clip_slot = None;
             ((tex_w, tex_h), (cw, ch), true)
         } else {
             self.root_transforms.push_root(Affine::IDENTITY);
@@ -587,15 +657,80 @@ impl<'a> NativeGpuPaintSink<'a> {
             blend: blend_mode.unwrap_or_default(),
             opacity: opacity.unwrap_or(1.0).clamp(0.0, 1.0),
             clip_slot,
+            clip_rect,
             empty_clip,
             blur,
             dirty_bbox: None,
-            has_draws: false,
         });
         self.open_layers
             .push((layer_id, child_canvas_u16, is_filter));
         self.plan.commands.push(NativeCmd::PushLayer(layer_id));
     }
+}
+
+fn path_as_axis_aligned_rect(path: &BezPath) -> Option<KurboRect> {
+    let mut pts: [Point; 4] = [Point::ZERO; 4];
+    let mut len = 0usize;
+    let mut closed = false;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                if len != 0 || !(p.x.is_finite() && p.y.is_finite()) {
+                    return None;
+                }
+                pts[0] = p;
+                len = 1;
+            }
+            PathEl::LineTo(p) => {
+                if closed || len == 0 || !(p.x.is_finite() && p.y.is_finite()) {
+                    return None;
+                }
+                let prev = pts[len - 1];
+                if (p.x - prev.x).abs() <= 1e-6 && (p.y - prev.y).abs() <= 1e-6 {
+                    continue;
+                }
+                if len == 4 {
+                    if (p.x - pts[0].x).abs() <= 1e-6 && (p.y - pts[0].y).abs() <= 1e-6 {
+                        closed = true;
+                        continue;
+                    }
+                    return None;
+                }
+                pts[len] = p;
+                len += 1;
+            }
+            PathEl::ClosePath => {
+                closed = true;
+            }
+            PathEl::QuadTo(..) | PathEl::CurveTo(..) => return None,
+        }
+    }
+    if len != 4 {
+        return None;
+    }
+    let mut prev_horizontal: Option<bool> = None;
+    for i in 0..4 {
+        let a = pts[i];
+        let b = pts[(i + 1) % 4];
+        let dx = (b.x - a.x).abs();
+        let dy = (b.y - a.y).abs();
+        let is_h = dy <= 1e-6 && dx > 1e-6;
+        let is_v = dx <= 1e-6 && dy > 1e-6;
+        if is_h == is_v {
+            return None;
+        }
+        if let Some(ph) = prev_horizontal
+            && ph == is_h
+        {
+            return None;
+        }
+        prev_horizontal = Some(is_h);
+    }
+    let min_x = pts[0].x.min(pts[1].x).min(pts[2].x).min(pts[3].x);
+    let max_x = pts[0].x.max(pts[1].x).max(pts[2].x).max(pts[3].x);
+    let min_y = pts[0].y.min(pts[1].y).min(pts[2].y).min(pts[3].y);
+    let max_y = pts[0].y.max(pts[1].y).max(pts[2].y).max(pts[3].y);
+    Some(KurboRect::new(min_x, min_y, max_x, max_y))
 }
 
 fn is_fast_axis_rect(rect: KurboRect, xf: Affine) -> Option<KurboRect> {
@@ -724,6 +859,8 @@ impl PaintSink for NativeGpuPaintSink<'_> {
         if is_filter {
             self.strip_gen.reset(pw, ph);
             self.clip_state.pop_root_viewport(&mut self.strip_gen);
+            self.clip_revision = self.clip_revision.wrapping_add(1);
+            self.cached_sprite_clip_slot = None;
         }
 
         // 将子图层的有效影响域向上传播到父图层，便于外层混合精准收紧拷贝包围盒。
@@ -738,6 +875,8 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                     u32::from(slot.screen_x) + u32::from(slot.width),
                     u32::from(slot.screen_y) + u32::from(slot.height),
                 ])
+            } else if let Some(cr) = layer.clip_rect {
+                Some(cr)
             } else if let Some(b) = layer.blur {
                 layer.dirty_bbox.map(|db| {
                     let px = u32::from(b.pad_x).saturating_add(1);
@@ -973,9 +1112,9 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                 let gx_phys = eff_path
                     * vello_common::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y));
                 let subpixel_x = if uniform_axis_scale.is_some() {
-                    ((gx_phys.x - gx_phys.x.floor()) * 4.0)
-                        .floor()
-                        .clamp(0.0, 3.0) as u8
+                    let px_q = (gx_phys.x * 4.0).round();
+                    let px_floor = (px_q * 0.25).floor();
+                    ((px_q - px_floor * 4.0) as u8).min(3)
                 } else {
                     0
                 };
@@ -1001,38 +1140,91 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                             rect,
                             dest_rel_bounds,
                             use_linear,
-                            is_bitmap: _,
+                            is_bitmap,
                         } => {
+                            let gw = dest_rel_bounds[2] - dest_rel_bounds[0];
+                            let gh = dest_rel_bounds[3] - dest_rel_bounds[1];
+                            if !(gw.is_finite() && gh.is_finite() && gw > 0.0 && gh > 0.0) {
+                                continue;
+                            }
                             let (sprite_clip, clip_slot, is_empty) = self.resolve_sprite_clip();
                             if !is_empty {
                                 let gx = gx_phys.x as f32;
                                 let gy = gx_phys.y as f32;
-                                let (ox, oy, ax_x, ax_y, ay_x, ay_y, lin) =
+                                let has_bitmap_skew = is_bitmap && skew_tan != 0.0;
+                                let (ox, oy, ax_x, ax_y, ay_x, ay_y, lin, uv_rect) =
                                     if uniform_axis_scale.is_some() {
-                                        let x0 = gx + dest_rel_bounds[0];
-                                        let y0 = gy + dest_rel_bounds[1];
-                                        let w = dest_rel_bounds[2] - dest_rel_bounds[0];
-                                        let h = dest_rel_bounds[3] - dest_rel_bounds[1];
-                                        (x0, y0, w, 0.0, 0.0, h, use_linear)
+                                        let gx0 = gx + dest_rel_bounds[0];
+                                        let gy0 = gy + dest_rel_bounds[1];
+                                        let is_fractional = (gx0 - gx0.round()).abs() > 1e-3
+                                            || (gy0 - gy0.round()).abs() > 1e-3;
+                                        let lin = use_linear || is_fractional || has_bitmap_skew;
+                                        if lin {
+                                            // 向外各扩 1 个源纹素以对齐 `uv_padded()` 的透明保护环，与 Tier-0 SDF 路径保持像素一致。
+                                            let pad_x = gw / f32::from(rect.w.max(1));
+                                            let pad_y = gh / f32::from(rect.h.max(1));
+                                            let aw = gw + 2.0 * pad_x;
+                                            let ah = gh + 2.0 * pad_y;
+                                            if has_bitmap_skew {
+                                                let rx0 = dest_rel_bounds[0] - pad_x;
+                                                let ry0 = dest_rel_bounds[1] - pad_y;
+                                                let ox = gx + rx0 - skew_tan * ry0;
+                                                let oy = gy + ry0;
+                                                let ay_x = -skew_tan * ah;
+                                                (ox, oy, aw, 0.0, ay_x, ah, true, rect.uv_padded())
+                                            } else {
+                                                (
+                                                    gx0 - pad_x,
+                                                    gy0 - pad_y,
+                                                    aw,
+                                                    0.0,
+                                                    0.0,
+                                                    ah,
+                                                    true,
+                                                    rect.uv_padded(),
+                                                )
+                                            }
+                                        } else {
+                                            (
+                                                gx0.round(),
+                                                gy0.round(),
+                                                gw,
+                                                0.0,
+                                                0.0,
+                                                gh,
+                                                false,
+                                                rect.uv_tight(),
+                                            )
+                                        }
                                     } else {
-                                        // 仿射旋转/非等比缩放：将物理相对框经无平移归一化矩阵映射到目标。
+                                        // 仿射旋转/非等比缩放：先外扩 1 个源纹素以对齐 `uv_padded()` 保护环，再经归一化矩阵映射。
                                         let inv_s = 1.0 / f64::from(phys_scale);
                                         let ma = (a * inv_s) as f32;
                                         let mb = (b * inv_s) as f32;
                                         let mc = (c * inv_s) as f32;
                                         let md = (d * inv_s) as f32;
-                                        let lx0 = dest_rel_bounds[0];
-                                        let ly0 = dest_rel_bounds[1];
-                                        let lw = dest_rel_bounds[2] - lx0;
-                                        let lh = dest_rel_bounds[3] - ly0;
+                                        let pad_x = gw / f32::from(rect.w.max(1));
+                                        let pad_y = gh / f32::from(rect.h.max(1));
+                                        let lx0 = dest_rel_bounds[0] - pad_x;
+                                        let ly0 = dest_rel_bounds[1] - pad_y;
+                                        let lw = gw + 2.0 * pad_x;
+                                        let lh = gh + 2.0 * pad_y;
+                                        let local_ox = if has_bitmap_skew {
+                                            lx0 - skew_tan * ly0
+                                        } else {
+                                            lx0
+                                        };
+                                        let local_ay_x =
+                                            if has_bitmap_skew { -skew_tan * lh } else { 0.0 };
                                         (
-                                            gx + ma * lx0 + mc * ly0,
-                                            gy + mb * lx0 + md * ly0,
+                                            gx + ma * local_ox + mc * ly0,
+                                            gy + mb * local_ox + md * ly0,
                                             ma * lw,
                                             mb * lw,
-                                            mc * lh,
-                                            md * lh,
+                                            ma * local_ay_x + mc * lh,
+                                            mb * local_ay_x + md * lh,
                                             true,
+                                            rect.uv_padded(),
                                         )
                                     };
                                 let corners_x = [ox, ox + ax_x, ox + ay_x, ox + ax_x + ay_x];
@@ -1057,14 +1249,16 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                                     .fold(f32::NEG_INFINITY, f32::max)
                                     .ceil()
                                     .max(0.0) as u32;
+                                // `get_or_rasterize_color_glyph` 已把 `fg_rgba`（含 Alpha）预乘烘焙进 COLR `0xFFFF` 图层，
+                                // 固定调色板与位图表情不受文字前景色二次衰减，因此精灵乘色恒为 `[1, 1, 1, 1]`。
                                 let sprite = SpriteInstance {
                                     page_kind: AtlasPageKind::ColorRgba8,
                                     page: rect.page,
                                     origin_axis_x: [ox, oy, ax_x, ax_y],
                                     axis_y_flags: [ay_x, ay_y, if lin { 1.0 } else { 0.0 }, 1.0],
-                                    uv_rect: rect.uv_tight(),
+                                    uv_rect,
                                     clip_rect: sprite_clip,
-                                    color: [1.0, 1.0, 1.0, f32::from(fg_rgba[3]) / 255.0],
+                                    color: [1.0, 1.0, 1.0, 1.0],
                                 };
                                 self.push_color_sprite(sprite, [bx0, by0, bx1, by1], clip_slot);
                             }

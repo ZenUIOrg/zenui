@@ -726,7 +726,7 @@ impl ImageTextureCache {
         Some((entry.lease.desc().width, entry.lease.desc().height))
     }
 
-    /// 按需为单个指定图像准备或复用 `@group(1)`/`@group(2)` 绑定组。
+    /// 按需为单个指定图像准备或复用 `@group(1)`/`@group(2)` 绑定组（同步校验设备纪元与租约有效性）。
     pub(super) fn prepare_single_bind_group(
         &mut self,
         backend: &WgpuDevice,
@@ -734,7 +734,11 @@ impl ImageTextureCache {
         samplers: &SharedAtlasSamplers,
         texture_id: u64,
     ) -> Option<BindGroupId> {
+        let dev_epoch = backend.epoch();
         let entry = self.images.get_mut(&texture_id)?;
+        if entry.epoch != self.epoch || entry.lease.validate_for_consume(dev_epoch, None).is_err() {
+            return None;
+        }
         let bg = *entry.bind_group.get_or_insert_with(|| {
             backend
                 .create_bind_group(&BindGroupDescriptor {

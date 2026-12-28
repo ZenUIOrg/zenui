@@ -221,9 +221,10 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
             .expect("dst view");
 
         let mut rec = device.create_command_recorder(Some("ss clip test"));
-        let clip_atlas_view = clip_pool.encode_atlas_slots(
+        let page_sizes = clip_planner.page_atlas_sizes(1024);
+        let clip_atlas_views = clip_pool.encode_atlas_pages(
             &mut rec,
-            clip_planner.required_atlas_size(1024).expect("size"),
+            &page_sizes,
             uploaded.strip_vb,
             uploaded.alphas_sb,
             &[PendingClipSlotDraw {
@@ -232,6 +233,7 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
                 strip_end: clip_range.end,
             }],
         );
+        let clip_atlas_view = clip_atlas_views[usize::from(clip_slot.page)];
         let vp_bg = device
             .create_bind_group(&BindGroupDescriptor {
                 label: Some("ss test vp bg"),
@@ -264,7 +266,7 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
             depth_stencil_attachment: None,
             opacity_class: TargetOpacityClass::OpaqueScanout,
         });
-        ss_pipes.record_run_in_open_pass(&mut rec, uploaded, vp_bg, 0, draw_range, None, false);
+        ss_pipes.record_run_in_open_pass(&mut rec, uploaded, vp_bg, 0, draw_range, None);
         rec.end_render_pass();
         let cmd = device.finish_recorder(rec);
         device.submit(cmd).expect("submit");
@@ -275,6 +277,179 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
         // 圆内中心 (32, 32) 应为红色描边，圆外 (8, 32) 应被 R8Unorm 裁剪掩码精确裁成纯黑。
         assert_eq!(pixels.pixel_4(32, 32), Some([255, 0, 0, 255]));
         assert_eq!(pixels.pixel_4(8, 32), Some([0, 0, 0, 255]));
+
+        device.destroy_bind_group(vp_bg);
+        device.destroy_buffer(vp_buf);
+        device.destroy_texture_view(dst_view);
+        device.destroy_texture(dst_tex);
+        drop(clip_pool);
+        drop(ss_pipes);
+        device.destroy_bind_slot_layout(atlas_bgl);
+        device.destroy_bind_slot_layout(vp_bgl);
+    }
+    assert_eq!(
+        device.live_resource_counts(),
+        zenui_gpu::LiveResourceCounts::ZERO
+    );
+}
+
+#[test]
+fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
+    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        return;
+    };
+    {
+        let vp_bgl = create_viewport_bgl(&device);
+        let atlas_bgl = SdfMaskAtlas::create_bind_group_layout(&device);
+        let mut ss_pipes =
+            SparseStripPipelines::new(&device, TextureFormat::Rgba8Unorm, vp_bgl, atlas_bgl);
+        let mut clip_pool = ClipMaskPool::new(&device);
+        let mut clip_planner = ClipMaskShelfPlanner::default();
+        let mut batch = SparseStripBatch::new();
+
+        // 槽位 1（65×65，非 4px 对齐）：光栅化覆盖至 x=70 的矩形，使 4×4 瓦片对齐条带向右溢出至 x=68；
+        // 槽位 2（65×65，紧邻槽位 1 同货架右侧，atlas_x = 68）：仅在中心有小圆，左边缘 x=100 应保持为 0。
+        // 若缺少每槽 `set_scissor_rect`，槽位 1 溢出条带会击穿保护环直接污染槽位 2 左边缘！
+        let slot1 = clip_planner.alloc_slot(0, 0, 65, 65, 1024).expect("slot1");
+        let slot2 = clip_planner
+            .alloc_slot(100, 0, 65, 65, 1024)
+            .expect("slot2");
+        assert_eq!(slot1.page, 0);
+        assert_eq!(slot2.page, 0);
+        assert_eq!(slot1.atlas_x, 1);
+        assert_eq!(slot2.atlas_x, 68);
+
+        let dummy_paint = batch.encode_solid(AlphaColor::<Srgb>::WHITE);
+        let mut gen1 = StripGenerator::new(65, 65, Level::new());
+        let mut storage = StripStorage::default();
+        gen1.generate_filled_path(
+            Rect::new(0.0, 0.0, 70.0, 65.0).to_path(0.1),
+            Fill::NonZero,
+            Affine::IDENTITY,
+            None,
+            &mut storage,
+            None,
+        );
+        let r1 = batch.push_strip_storage(&storage, RectU16::new(0, 0, 17, 17), dummy_paint, 0);
+
+        let mut gen2 = StripGenerator::new(165, 65, Level::new());
+        storage.clear();
+        gen2.generate_filled_path(
+            Rect::new(124.0, 24.0, 140.0, 40.0).to_path(0.1),
+            Fill::NonZero,
+            Affine::IDENTITY,
+            None,
+            &mut storage,
+            None,
+        );
+        let r2 = batch.push_strip_storage(&storage, RectU16::new(25, 0, 42, 17), dummy_paint, 0);
+
+        // 用槽位 2 裁切一块横跨 [100..165, 0..65] 的纯红矩形，检查左边缘 (100, 32) 与中心 (132, 32)。
+        batch.set_clip_slots(clip_planner.slots());
+        let red = batch.encode_solid(AlphaColor::<Srgb>::from_rgba8(255, 0, 0, 255));
+        let draw_range = batch.push_dense_rect_strip(100, 0, 65, 65, red, slot2.slot_id);
+
+        let uploaded = ss_pipes.upload_batch(&batch).expect("uploaded");
+        let vp_buf = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("ss scissor test vp"),
+                size: 80,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            })
+            .expect("vp buf");
+        let vp_bytes = pack_viewport_uniform_full(
+            180,
+            68,
+            [0, 0, 0, 255],
+            [0.0, 0.0],
+            uploaded.lut_width_bits,
+            None,
+        );
+        device.write_buffer(vp_buf, 0, &vp_bytes).expect("write vp");
+
+        let dst_tex = device
+            .create_texture(&TextureDescriptor::d2(
+                Some("ss scissor dst"),
+                180,
+                68,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .expect("dst tex");
+        let dst_view = device
+            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
+            .expect("dst view");
+
+        let mut rec = device.create_command_recorder(Some("ss scissor test"));
+        let page_sizes = clip_planner.page_atlas_sizes(1024);
+        let views = clip_pool.encode_atlas_pages(
+            &mut rec,
+            &page_sizes,
+            uploaded.strip_vb,
+            uploaded.alphas_sb,
+            &[
+                PendingClipSlotDraw {
+                    slot: slot1,
+                    strip_start: r1.start,
+                    strip_end: r1.end,
+                },
+                PendingClipSlotDraw {
+                    slot: slot2,
+                    strip_start: r2.start,
+                    strip_end: r2.end,
+                },
+            ],
+        );
+        let vp_bg = device
+            .create_bind_group(&BindGroupDescriptor {
+                label: Some("ss scissor vp bg"),
+                layout: vp_bgl,
+                entries: &[
+                    BindSlotEntry {
+                        binding: 0,
+                        resource: BindSlotResource::Buffer {
+                            buffer: vp_buf,
+                            offset: 0,
+                            size: Some(80),
+                        },
+                    },
+                    BindSlotEntry {
+                        binding: 1,
+                        resource: BindSlotResource::TextureView(views[0]),
+                    },
+                ],
+            })
+            .expect("vp bg");
+
+        let att = ColorAttachment {
+            view: dst_view,
+            load_op: LoadOp::Clear(ClearColor::BLACK),
+            store_op: StoreOp::Store,
+        };
+        rec.begin_render_pass(&RenderPassDescriptor {
+            label: Some("ss scissor main"),
+            color_attachments: &[att],
+            depth_stencil_attachment: None,
+            opacity_class: TargetOpacityClass::OpaqueScanout,
+        });
+        ss_pipes.record_run_in_open_pass(&mut rec, uploaded, vp_bg, 0, draw_range, None);
+        rec.end_render_pass();
+        let cmd = device.finish_recorder(rec);
+        device.submit(cmd).expect("submit");
+
+        let pixels = device
+            .readback_texture(dst_tex, Extent3d::d2(180, 68), TextureFormat::Rgba8Unorm)
+            .expect("readback");
+        assert_eq!(
+            pixels.pixel_4(100, 32),
+            Some([0, 0, 0, 255]),
+            "slot 1 overhang must be scissored and never bleed into adjacent slot 2 edge"
+        );
+        assert_eq!(
+            pixels.pixel_4(132, 32),
+            Some([255, 0, 0, 255]),
+            "slot 2 interior must remain fully uncovered red"
+        );
 
         device.destroy_bind_group(vp_bg);
         device.destroy_buffer(vp_buf);

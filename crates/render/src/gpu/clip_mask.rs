@@ -11,7 +11,7 @@ use zenui_gpu::{
     BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource,
     BindingSlotKind, BlendMode, BufferDescriptor, BufferId, BufferUsages, ClearColor,
     ColorAttachment, ColorTargetState, ColorWrites, CommandRecorder, Extent3d, LoadOp, Origin3d,
-    PrimitiveTopology, RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor,
+    PrimitiveTopology, RectU32, RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor,
     RenderPipelineId, ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags,
     StaticBindLayoutDescriptor, StaticBindSlotEntry, StoreOp, TargetOpacityClass,
     TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureFormat, TextureId,
@@ -28,7 +28,6 @@ pub(super) const INTEGRAL_CAP_STEPS: u32 = 16;
 
 const CLIP_MASK_UBO_SIZE: u64 = 32;
 const CLIP_ATLAS_BUCKET_PX: u32 = 256;
-const MAX_CLIP_ATLAS_DIM: u32 = 4096;
 const IDLE_RECLAIM_FRAMES: u32 = 60;
 
 const WGSL_CLIP_MASK: &str = include_str!("clip_mask.wgsl");
@@ -197,6 +196,8 @@ pub(crate) struct ClipMaskSlot {
     pub(crate) width: u16,
     /// 掩码物理高度。
     pub(crate) height: u16,
+    /// 所在多页 `R8Unorm` 裁剪图集的 0-based 页索引。
+    pub(crate) page: u16,
     /// 掩码内容在 `clip_atlas` 中的左上角 X（已避开 1px 零值保护环）。
     pub(crate) atlas_x: u16,
     /// 掩码内容在 `clip_atlas` 中的左上角 Y（已避开 1px 零值保护环）。
@@ -241,44 +242,16 @@ struct ClipShelf {
     cursor_x: u32,
 }
 
-/// CPU 侧帧内 `R8Unorm` 裁剪掩码货架规划器（零 GPU 依赖，可直接单测）。
 #[derive(Default)]
-pub(crate) struct ClipMaskShelfPlanner {
+struct ClipAtlasPageShelf {
     shelves: Vec<ClipShelf>,
     next_y: u32,
     used_w: u32,
     used_h: u32,
-    slots: Vec<ClipMaskSlot>,
 }
 
-impl ClipMaskShelfPlanner {
-    pub(crate) fn clear(&mut self) {
-        self.shelves.clear();
-        self.next_y = 0;
-        self.used_w = 0;
-        self.used_h = 0;
-        self.slots.clear();
-    }
-
-    /// 为场景物理矩形 `(screen_x, screen_y, width, height)` 分配含 1px 零值保护环的图集槽位。
-    pub(crate) fn alloc_slot(
-        &mut self,
-        screen_x: u16,
-        screen_y: u16,
-        width: u16,
-        height: u16,
-        max_dim: u32,
-    ) -> Option<ClipMaskSlot> {
-        if width == 0 || height == 0 || self.slots.len() >= usize::from(u16::MAX) {
-            return None;
-        }
-        let cap_dim = max_dim.min(MAX_CLIP_ATLAS_DIM);
-        let alloc_w = u32::from(width).checked_add(2)?;
-        let alloc_h = u32::from(height).checked_add(2)?;
-        if alloc_w > cap_dim || alloc_h > cap_dim {
-            return None;
-        }
-
+impl ClipAtlasPageShelf {
+    fn try_alloc(&mut self, alloc_w: u32, alloc_h: u32, cap_dim: u32) -> Option<(u32, u32)> {
         let mut best_idx: Option<usize> = None;
         let mut best_waste = u32::MAX;
         for (i, shelf) in self.shelves.iter().enumerate() {
@@ -296,7 +269,6 @@ impl ClipMaskShelfPlanner {
                 }
             }
         }
-
         let (sx, sy) = if let Some(i) = best_idx {
             let shelf = &mut self.shelves[i];
             let x = shelf.cursor_x;
@@ -316,15 +288,72 @@ impl ClipMaskShelfPlanner {
             });
             (0, y)
         };
-
         self.used_w = self.used_w.max(sx + alloc_w);
         self.used_h = self.used_h.max(sy + alloc_h);
+        Some((sx, sy))
+    }
+}
+
+/// CPU 侧帧内多页 `R8Unorm` 裁剪掩码货架规划器（零 GPU 依赖，单页满时自动扩页，不因 4096 静态上限误丢图层）。
+#[derive(Default)]
+pub(crate) struct ClipMaskShelfPlanner {
+    pages: Vec<ClipAtlasPageShelf>,
+    slots: Vec<ClipMaskSlot>,
+}
+
+impl ClipMaskShelfPlanner {
+    pub(crate) fn clear(&mut self) {
+        self.pages.clear();
+        self.slots.clear();
+    }
+
+    /// 为场景物理矩形 `(screen_x, screen_y, width, height)` 分配含 1px 零值保护环的图集槽位（按需自动开新页）。
+    pub(crate) fn alloc_slot(
+        &mut self,
+        screen_x: u16,
+        screen_y: u16,
+        width: u16,
+        height: u16,
+        max_dim: u32,
+    ) -> Option<ClipMaskSlot> {
+        if width == 0 || height == 0 || self.slots.len() >= usize::from(u16::MAX) {
+            return None;
+        }
+        let cap_dim = max_dim.clamp(256, u32::from(u16::MAX));
+        let alloc_w = u32::from(width).checked_add(2)?;
+        let alloc_h = u32::from(height).checked_add(2)?;
+        if alloc_w > cap_dim || alloc_h > cap_dim {
+            return None;
+        }
+
+        let mut chosen: Option<(u16, u32, u32)> = None;
+        for (page_idx, page) in self.pages.iter_mut().enumerate() {
+            if let Some((sx, sy)) = page.try_alloc(alloc_w, alloc_h, cap_dim) {
+                chosen = Some((page_idx as u16, sx, sy));
+                break;
+            }
+        }
+        let (page, sx, sy) = match chosen {
+            Some(c) => c,
+            None => {
+                if self.pages.len() >= usize::from(u16::MAX) {
+                    return None;
+                }
+                let page_idx = self.pages.len() as u16;
+                let mut new_page = ClipAtlasPageShelf::default();
+                let (sx, sy) = new_page.try_alloc(alloc_w, alloc_h, cap_dim)?;
+                self.pages.push(new_page);
+                (page_idx, sx, sy)
+            }
+        };
+
         let slot = ClipMaskSlot {
             slot_id: (self.slots.len() as u16) + 1,
             screen_x,
             screen_y,
             width,
             height,
+            page,
             atlas_x: (sx + 1) as u16,
             atlas_y: (sy + 1) as u16,
         };
@@ -340,18 +369,18 @@ impl ClipMaskShelfPlanner {
         self.slots.is_empty()
     }
 
-    pub(crate) fn required_atlas_size(&self, max_dim: u32) -> Option<(u32, u32)> {
-        if self.used_w == 0 || self.used_h == 0 {
-            return None;
-        }
-        let cap = max_dim.min(MAX_CLIP_ATLAS_DIM);
+    pub(crate) fn page_atlas_sizes(&self, max_dim: u32) -> Vec<(u32, u32)> {
+        let cap = max_dim.clamp(256, u32::from(u16::MAX));
         let bucket = |v: u32| {
             v.max(1)
                 .next_multiple_of(CLIP_ATLAS_BUCKET_PX)
                 .min(cap)
                 .max(v)
         };
-        Some((bucket(self.used_w), bucket(self.used_h)))
+        self.pages
+            .iter()
+            .map(|p| (bucket(p.used_w), bucket(p.used_h)))
+            .collect()
     }
 }
 
@@ -426,7 +455,7 @@ pub(super) struct ClipMaskPool {
     ubo_align: u64,
     ubo_staging: Vec<u8>,
     ephemeral_bgs: Vec<BindGroupId>,
-    atlas: Option<PooledR8Texture>,
+    pages: Vec<PooledR8Texture>,
     idle_frames: u32,
 }
 
@@ -440,7 +469,7 @@ impl Drop for ClipMaskPool {
         if let Some(buf) = self.ubo_buffer.take() {
             self.device.destroy_buffer(buf);
         }
-        self.atlas = None;
+        self.pages.clear();
         self.device.destroy_bind_slot_layout(self.ubo_bgl);
         self.device.destroy_bind_slot_layout(self.res_bgl);
     }
@@ -517,12 +546,12 @@ impl ClipMaskPool {
             ubo_align,
             ubo_staging: Vec::with_capacity(1024),
             ephemeral_bgs: Vec::new(),
-            atlas: None,
+            pages: Vec::new(),
             idle_frames: 0,
         }
     }
 
-    fn clear_ephemeral_bgs(&mut self) {
+    pub(super) fn clear_ephemeral_bgs(&mut self) {
         for bg in self.ephemeral_bgs.drain(..) {
             self.device.destroy_bind_group(bg);
         }
@@ -535,10 +564,10 @@ impl ClipMaskPool {
 
     pub(super) fn note_idle_frame(&mut self) {
         self.clear_ephemeral_bgs();
-        if self.atlas.is_some() {
+        if !self.pages.is_empty() {
             self.idle_frames = self.idle_frames.saturating_add(1);
             if self.idle_frames >= IDLE_RECLAIM_FRAMES {
-                self.atlas = None;
+                self.pages.clear();
                 self.idle_frames = 0;
             }
         }
@@ -610,42 +639,49 @@ impl ClipMaskPool {
         aligned as u32
     }
 
-    /// 将单帧全部货架打包的裁剪掩码槽位一次性光栅化进 `R8Unorm` 裁剪图集，返回图集视图 ID。
+    /// 将单帧全部货架打包的裁剪掩码槽位按页光栅化进多页 `R8Unorm` 裁剪图集，返回各页视图 ID。
     ///
-    /// 返回的视图可安全在整个主渲染通道内只读绑定至 `@group(0) @binding(1)`；临时资源绑定组保活至下帧或析构。
-    pub(super) fn encode_atlas_slots(
+    /// 每个槽位绘制前均设置精确硬件裁剪矩形 `RectU32(atlas_x, atlas_y, width, height)`，杜绝 4×4
+    /// 瓦片对齐条带在非 4 倍数视口/槽位边界溢出覆写 1px 保护环或相邻槽位内容。
+    pub(super) fn encode_atlas_pages(
         &mut self,
         recorder: &mut impl CommandRecorder,
-        req_size: (u32, u32),
+        page_sizes: &[(u32, u32)],
         strip_vb: BufferId,
         alphas_sb: BufferId,
         draws: &[PendingClipSlotDraw],
-    ) -> TextureViewId {
+    ) -> Vec<TextureViewId> {
         self.clear_ephemeral_bgs();
-        if draws.is_empty() {
-            return self.dummy_white.view();
+        if draws.is_empty() || page_sizes.is_empty() {
+            return Vec::new();
         }
         self.idle_frames = 0;
-        let reuse = self
-            .atlas
-            .as_ref()
-            .is_some_and(|a| a.matches_at_least(req_size.0, req_size.1));
-        if !reuse {
-            self.atlas = Some(PooledR8Texture::create(
-                &self.device,
-                req_size.0,
-                req_size.1,
-                "zenui r8 clip mask atlas",
-            ));
-        }
-        let (atlas_view, atlas_size) = {
-            let a = self.atlas.as_ref().expect("clip atlas ready");
-            (a.view, (a.width, a.height))
-        };
 
+        let mut views = Vec::with_capacity(page_sizes.len());
+        let mut actual_sizes = Vec::with_capacity(page_sizes.len());
+        for (idx, &(req_w, req_h)) in page_sizes.iter().enumerate() {
+            if idx >= self.pages.len() {
+                self.pages.push(PooledR8Texture::create(
+                    &self.device,
+                    req_w,
+                    req_h,
+                    "zenui r8 clip mask atlas",
+                ));
+            } else if !self.pages[idx].matches_at_least(req_w, req_h) {
+                self.pages[idx] =
+                    PooledR8Texture::create(&self.device, req_w, req_h, "zenui r8 clip mask atlas");
+            }
+            let p = &self.pages[idx];
+            views.push(p.view);
+            actual_sizes.push((p.width, p.height));
+        }
+
+        // 先一次性打包全部页的动态 UBO 并完成上传，确保跨页录制期绝不重分配 UBO 缓冲。
         self.ubo_staging.clear();
         let mut offsets = Vec::with_capacity(draws.len());
         for d in draws {
+            let p_idx = usize::from(d.slot.page);
+            let atlas_size = actual_sizes.get(p_idx).copied().unwrap_or((1, 1));
             let off_x = f32::from(d.slot.atlas_x) - f32::from(d.slot.screen_x);
             let off_y = f32::from(d.slot.atlas_y) - f32::from(d.slot.screen_y);
             let off = self.push_ubo_entry(atlas_size, [off_x, off_y]);
@@ -670,29 +706,41 @@ impl ClipMaskPool {
             .expect("clip mask res bg");
         self.ephemeral_bgs.push(res_bg);
 
-        let att = ColorAttachment {
-            view: atlas_view,
-            load_op: LoadOp::Clear(ClearColor::TRANSPARENT),
-            store_op: StoreOp::Store,
-        };
-        recorder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("zenui r8 clip mask atlas pass"),
-            color_attachments: &[att],
-            depth_stencil_attachment: None,
-            opacity_class: TargetOpacityClass::AlphaBearing,
-        });
-        recorder.set_pipeline(self.pipeline);
-        recorder.set_bind_slots(1, res_bg, &[]);
-        recorder.set_vertex_buffer(0, strip_vb, 0, None);
-        for (d, ubo_off) in draws.iter().zip(offsets.iter().copied()) {
-            if d.strip_start < d.strip_end {
-                recorder.set_bind_slots(0, ubo_bg, &[ubo_off]);
-                recorder.draw(0..4, d.strip_start..d.strip_end);
+        for (page_idx, &atlas_view) in views.iter().enumerate() {
+            let att = ColorAttachment {
+                view: atlas_view,
+                load_op: LoadOp::Clear(ClearColor::TRANSPARENT),
+                store_op: StoreOp::Store,
+            };
+            recorder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("zenui r8 clip mask atlas pass"),
+                color_attachments: &[att],
+                depth_stencil_attachment: None,
+                opacity_class: TargetOpacityClass::AlphaBearing,
+            });
+            recorder.set_pipeline(self.pipeline);
+            recorder.set_bind_slots(1, res_bg, &[]);
+            recorder.set_vertex_buffer(0, strip_vb, 0, None);
+            for (d, ubo_off) in draws.iter().zip(offsets.iter().copied()) {
+                if usize::from(d.slot.page) == page_idx
+                    && d.strip_start < d.strip_end
+                    && d.slot.width > 0
+                    && d.slot.height > 0
+                {
+                    recorder.set_scissor_rect(RectU32::new(
+                        u32::from(d.slot.atlas_x),
+                        u32::from(d.slot.atlas_y),
+                        u32::from(d.slot.width),
+                        u32::from(d.slot.height),
+                    ));
+                    recorder.set_bind_slots(0, ubo_bg, &[ubo_off]);
+                    recorder.draw(0..4, d.strip_start..d.strip_end);
+                }
             }
+            recorder.end_render_pass();
         }
-        recorder.end_render_pass();
 
-        atlas_view
+        views
     }
 }
 
@@ -701,12 +749,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clip_mask_shelf_planner_packs_distinct_slots_with_1px_guard_rings() {
+    fn clip_mask_shelf_planner_packs_distinct_slots_and_spills_to_multiple_pages() {
         let mut planner = ClipMaskShelfPlanner::default();
         let s1 = planner.alloc_slot(10, 20, 64, 48, 4096).expect("s1");
         let s2 = planner.alloc_slot(100, 30, 80, 48, 4096).expect("s2");
         assert_eq!(s1.slot_id, 1);
         assert_eq!(s2.slot_id, 2);
+        assert_eq!(s1.page, 0);
+        assert_eq!(s2.page, 0);
         assert_eq!(s1.atlas_x, 1);
         assert_eq!(s1.atlas_y, 1);
         assert!(
@@ -716,7 +766,16 @@ mod tests {
         let vp_clip = s1.to_viewport_clip_params([0.0, 0.0]);
         assert_eq!(vp_clip.screen_rect, [10.0, 20.0, 74.0, 68.0]);
         assert_eq!(vp_clip.slot_offset, [-9.0, -19.0]);
-        let (aw, ah) = planner.required_atlas_size(4096).expect("atlas size");
-        assert!(aw >= 256 && ah >= 256);
+        let sizes = planner.page_atlas_sizes(4096);
+        assert_eq!(sizes.len(), 1);
+        assert!(sizes[0].0 >= 256 && sizes[0].1 >= 256);
+
+        // 验证 4K 大槽位在单页满后自动分页，绝不返回 None 导致图层被静默丢弃。
+        let mut p4k = ClipMaskShelfPlanner::default();
+        let a = p4k.alloc_slot(0, 0, 3840, 2160, 4096).expect("4k slot 1");
+        let b = p4k.alloc_slot(0, 0, 3840, 2160, 4096).expect("4k slot 2");
+        assert_eq!(a.page, 0);
+        assert_eq!(b.page, 1);
+        assert_eq!(p4k.page_atlas_sizes(4096).len(), 2);
     }
 }
