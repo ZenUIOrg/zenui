@@ -404,6 +404,7 @@ impl Host {
             window.cursor = Cursor::Default;
             window.offload.clear(window.dcomp.as_ref());
             super::caret::deactivate_window_focus_state(window);
+            window.clear_pointer_transients();
         } else if !activate {
             // 非激活显示（`SW_SHOWNA`）绝不抢占原生焦点，保持未激活态且不启闪烁定时器。
             super::caret::deactivate_window_focus_state(window);

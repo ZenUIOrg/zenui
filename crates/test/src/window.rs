@@ -212,15 +212,16 @@ impl<'a> TestWindow<'a> {
         } else {
             modifiers
         };
-        let press_report = self
-            .app
-            .runtime_mut()
-            .dispatch_intent(Intent::press_with_pointer(
-                node,
-                hint,
-                press_modifiers,
-                Some(zenui::view::PointerType::Mouse),
-            ))?;
+        let press_report =
+            self.app
+                .runtime_mut()
+                .dispatch_intent(Intent::press_with_pointer_id(
+                    node,
+                    hint,
+                    press_modifiers,
+                    Some(zenui::view::PointerType::Mouse),
+                    Some(1),
+                ))?;
         combined.merge(press_report);
         if visual == Visual::TextInput && user_select == UserSelectVal::All && !modifiers.shift() {
             let select_report = self.app.runtime_mut().select_all_node(node)?;

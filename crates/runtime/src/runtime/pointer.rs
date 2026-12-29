@@ -879,8 +879,8 @@ impl Runtime {
                                     seq.suppress_click = true;
                                     state.pointer.last_click = None;
                                 }
-                                None => state.pointer.last_click = None,
-                                Some(_) => {}
+                                None if primary_click => state.pointer.last_click = None,
+                                None | Some(_) => {}
                             });
                         }
                     } else {

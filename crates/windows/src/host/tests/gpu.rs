@@ -2845,6 +2845,125 @@ fn text_drag_clears_across_focus_capture_menu_cancel_disable_and_buttonless_hove
     );
     host.handle_message(hwnd, WM_LBUTTONUP, WPARAM(0), pt_end);
     assert!(host.windows[MAIN].text_drag.is_none());
+
+    // 8. 并发另一设备的 primary 触控（pointer_id = 2, primary = true）在鼠标拖选期间按下/移动/抬起
+    //    （分别命中输入框内与输入框外空白区）绝不得造成 Host/Runtime 分裂或取消输入焦点。
+    for outside in [false, true] {
+        host.handle_message(hwnd, WM_LBUTTONDOWN, WPARAM(1), pt0);
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_mid);
+        let mid = selection_of(&host).expect("mid drag selection");
+        assert!(mid.1 > mid.0);
+        let (px, py) = if outside {
+            (280, 150)
+        } else {
+            (
+                (pt_mid.0 & 0xFFFF) as i16 as i32,
+                ((pt_mid.0 >> 16) & 0xFFFF) as i16 as i32,
+            )
+        };
+        host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
+            pointer_type: zenui_runtime::PointerType::Touch,
+            primary: true,
+            physical_x: px,
+            physical_y: py,
+            buttons: zenui_runtime::PointerButtons::NONE,
+            button: None,
+            pressure: 0.8,
+        });
+        host.handle_message(hwnd, WM_POINTERDOWN, WPARAM(2), LPARAM(0));
+        host.handle_message(hwnd, WM_POINTERUPDATE, WPARAM(2), LPARAM(0));
+        host.handle_message(hwnd, WM_POINTERUP, WPARAM(2), LPARAM(0));
+        host.handle_message(hwnd, WM_POINTERLEAVE, WPARAM(2), LPARAM(0));
+        host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+        assert_eq!(
+            host.windows[MAIN].text_drag.map(|d| d.pointer_id),
+            Some(1),
+            "concurrent primary touch (outside={outside}) must not overwrite pointer 1's TextDrag"
+        );
+        assert!(
+            host.windows[MAIN].pointer_buttons.primary(),
+            "concurrent primary touch leave (outside={outside}) must not clear pointer 1's buttons"
+        );
+        assert!(
+            !host.windows[MAIN].release_capture,
+            "concurrent primary touch up (outside={outside}) must not schedule ReleaseCapture"
+        );
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_end);
+        let extended = selection_of(&host).expect("extended drag selection");
+        assert_eq!(extended.0, mid.0);
+        assert!(
+            extended.1 > mid.1,
+            "pointer 1 drag must still extend after concurrent primary touch (outside={outside}): mid={mid:?}, end={extended:?}"
+        );
+        host.handle_message(hwnd, WM_LBUTTONUP, WPARAM(0), pt_end);
+    }
+
+    // 9. 并发异指针收到 `POINTER_MESSAGE_FLAG_CANCELED` 取消消息（含 primary = false / true）
+    //    绝不得设置 `release_capture = true` 经 `ReleaseCapture -> WM_CAPTURECHANGED` 杀掉第一指针拖选。
+    const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
+    for primary in [false, true] {
+        host.handle_message(hwnd, WM_LBUTTONDOWN, WPARAM(1), pt0);
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_mid);
+        let mid = selection_of(&host).expect("mid drag selection");
+        host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
+            pointer_type: zenui_runtime::PointerType::Touch,
+            primary,
+            physical_x: (pt_mid.0 & 0xFFFF) as i16 as i32,
+            physical_y: ((pt_mid.0 >> 16) & 0xFFFF) as i16 as i32,
+            buttons: zenui_runtime::PointerButtons::NONE,
+            button: None,
+            pressure: 0.0,
+        });
+        host.handle_message(
+            hwnd,
+            WM_POINTERUP,
+            WPARAM(POINTER_MSG_FLAG_CANCELED | 2),
+            LPARAM(0),
+        );
+        host.handle_message(
+            hwnd,
+            WM_POINTERLEAVE,
+            WPARAM(POINTER_MSG_FLAG_CANCELED | 2),
+            LPARAM(0),
+        );
+        host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+        assert!(
+            !host.windows[MAIN].release_capture,
+            "cancelled non-owner pointer (primary={primary}) must never request ReleaseCapture"
+        );
+        assert_eq!(
+            host.windows[MAIN].text_drag.map(|d| d.pointer_id),
+            Some(1),
+            "cancelled non-owner pointer (primary={primary}) must preserve pointer 1's TextDrag"
+        );
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_end);
+        let extended = selection_of(&host).expect("extended after cancel");
+        assert!(
+            extended.1 > mid.1,
+            "pointer 1 drag must still extend after pointer 2 cancel (primary={primary})"
+        );
+        host.handle_message(hwnd, WM_LBUTTONUP, WPARAM(0), pt_end);
+    }
+
+    // 10. 孤立非主触点（`primary = false`）按下后抬起不得建立或滞留捕获。
+    assert!(host.windows[MAIN].text_drag.is_none());
+    host.windows.get_mut(MAIN).unwrap().release_capture = false;
+    host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
+        pointer_type: zenui_runtime::PointerType::Touch,
+        primary: false,
+        physical_x: 20,
+        physical_y: 20,
+        buttons: zenui_runtime::PointerButtons::NONE,
+        button: None,
+        pressure: 0.5,
+    });
+    host.handle_message(hwnd, WM_POINTERDOWN, WPARAM(2), LPARAM(0));
+    host.handle_message(hwnd, WM_POINTERUP, WPARAM(2), LPARAM(0));
+    host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+    assert!(
+        !host.windows[MAIN].release_capture,
+        "lone non-primary touch must never trigger asymmetric capture acquisition/release"
+    );
 }
 
 #[test]

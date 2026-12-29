@@ -69,6 +69,7 @@ impl Host {
                 }
                 window.caret_visible = window.window_focused;
                 crate::host::preferences::note_preference_change(window);
+                crate::host::gpu::request_repaint(window);
             }
         }
     }
