@@ -759,9 +759,10 @@ struct WindowHost {
     pointer: Option<Point>,
     /// 当前指针按键状态；只用于把抓取光标投影为抓取中。
     pointer_buttons: zenui_runtime::PointerButtons,
-    /// 当前按压的指针身份；捕获丢失时按同一 id 派发 pointercancel。
-    pointer_id: u32,
-    pointer_type: zenui_runtime::PointerType,
+    /// 当前悬停指针的身份（`pointer_id` + `PointerType`）；离开/隐藏/进入菜单时清回 `None`。
+    hover_pointer: Option<PointerIdentity>,
+    /// 窗口当前活动按压/捕获会话的唯一归属者；与 `SetCapture` 生命周期严格一一对应。
+    active_pointer: Option<ActivePointer>,
     hovered: Option<NodeId>,
     /// OLE 拖放悬停命中的元素；`drag-over:` 条件只对它与命中路径解析。
     drag_over: Option<NodeId>,
@@ -899,6 +900,29 @@ struct WindowHost {
     /// 测试期代替 `GetPointerInfo`；合成指针消息没有真实设备状态。
     #[cfg(test)]
     test_pointer: Option<TestPointer>,
+}
+
+/// 指针设备身份（`pointer_id` 与 `PointerType`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PointerIdentity {
+    pub(super) id: u32,
+    pub(super) pointer_type: zenui_runtime::PointerType,
+}
+
+impl PointerIdentity {
+    pub(super) const MOUSE: Self = Self {
+        id: 1,
+        pointer_type: zenui_runtime::PointerType::Mouse,
+    };
+}
+
+/// 窗口当前活动按压/捕获会话的唯一归属者。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ActivePointer {
+    pub(super) id: u32,
+    pub(super) pointer_type: zenui_runtime::PointerType,
+    /// 是否向 Runtime 派发过 `Down`（滚动条 thumb 拖动为 `false`，其余内容按压为 `true`）。
+    pub(super) routed_to_runtime: bool,
 }
 
 /// 进行中的文本拖选会话：绑定目标 `<text-input>` 与发起指针 ID，防止异指针串扰。

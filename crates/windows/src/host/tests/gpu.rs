@@ -2945,9 +2945,21 @@ fn text_drag_clears_across_focus_capture_menu_cancel_disable_and_buttonless_hove
         host.handle_message(hwnd, WM_LBUTTONUP, WPARAM(0), pt_end);
     }
 
-    // 10. 孤立非主触点（`primary = false`）按下后抬起不得建立或滞留捕获。
+    // 10. 孤立非主触点（`primary = false`）按下后抬起不得建立或滞留 OS 捕获。
     assert!(host.windows[MAIN].text_drag.is_none());
+    host.without_routing(None, |_| {
+        // 安全：清空先前 `handle_message` 直调遗留的测试线程捕获，验证孤立非主触点自身不建立捕获。
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    });
     host.windows.get_mut(MAIN).unwrap().release_capture = false;
+    assert_ne!(
+        // 安全：只读查询测试线程当前捕获窗口。
+        unsafe { GetCapture() },
+        hwnd,
+        "precondition: OS capture must not be held before lone non-primary touch"
+    );
     host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
         pointer_type: zenui_runtime::PointerType::Touch,
         primary: false,
@@ -2957,9 +2969,39 @@ fn text_drag_clears_across_focus_capture_menu_cancel_disable_and_buttonless_hove
         button: None,
         pressure: 0.5,
     });
-    host.handle_message(hwnd, WM_POINTERDOWN, WPARAM(2), LPARAM(0));
-    host.handle_message(hwnd, WM_POINTERUP, WPARAM(2), LPARAM(0));
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_POINTERDOWN,
+            wParam: WPARAM(2),
+            ..Default::default()
+        },
+    );
+    assert_ne!(
+        // 安全：只读查询测试线程当前捕获窗口。
+        unsafe { GetCapture() },
+        hwnd,
+        "lone non-primary touch down must not acquire Win32 SetCapture"
+    );
+    assert!(
+        host.windows[MAIN].active_pointer.is_none(),
+        "lone non-primary touch down must not take active_pointer"
+    );
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_POINTERUP,
+            wParam: WPARAM(2),
+            ..Default::default()
+        },
+    );
     host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+    assert_ne!(
+        // 安全：只读查询测试线程当前捕获窗口。
+        unsafe { GetCapture() },
+        hwnd,
+        "lone non-primary touch up must keep OS capture unheld"
+    );
     assert!(
         !host.windows[MAIN].release_capture,
         "lone non-primary touch must never trigger asymmetric capture acquisition/release"

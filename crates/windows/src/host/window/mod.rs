@@ -780,27 +780,13 @@ impl Host {
             // 窗口级路径丢弃结果。
             return Ok(());
         }
-        // 仅真实键盘编辑/导航与主键按下重置光标常亮并重设闪烁相位（`WM_POINTERDOWN` 在
-        // `pointer_down` 按主指针/主键条件执行）；鼠标移动与松键绝不打断闪烁节律。
-        if matches!(
-            message,
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN
-        ) && window.window_focused
-        {
+        // 仅真实键盘编辑/导航在此重置光标常亮并重设闪烁相位（鼠标与 `WM_POINTERDOWN` 统一在
+        // `pointer_down` 按主指针/主键归属条件执行）；鼠标移动与松键绝不打断闪烁节律。
+        if matches!(message, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN) && window.window_focused {
             self.reset_caret_blink(window);
         }
-        if matches!(message, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN) {
-            if !window.keyboard_modality {
-                window.keyboard_modality = true;
-                window.paint_requested = true;
-                bump_env_generation(window);
-            }
-        } else if matches!(
-            message,
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_POINTERDOWN
-        ) && window.keyboard_modality
-        {
-            window.keyboard_modality = false;
+        if matches!(message, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN) && !window.keyboard_modality {
+            window.keyboard_modality = true;
             window.paint_requested = true;
             bump_env_generation(window);
         }
@@ -1067,10 +1053,11 @@ impl Host {
             return;
         };
         let result = self.with_window(key, |host, window| {
+            let active = window.active_pointer.take().is_some();
             let scrollbar = host.abort_scrollbar_drag(window);
             let text_drag = window.text_drag.take().is_some();
             let pressed = window.pressed.take().is_some();
-            if scrollbar || text_drag || pressed {
+            if active || scrollbar || text_drag || pressed {
                 window.release_capture = true;
                 window.pointer_buttons = zenui_runtime::PointerButtons::NONE;
                 let _ = host.runtime.release_pointer_capture_of(window.ctx);
@@ -1241,10 +1228,12 @@ impl Host {
             if *other_key == key {
                 continue;
             }
+            let active = other.active_pointer.take().is_some();
             let pressed = other.pressed.take().is_some();
             let text_drag = other.text_drag.take().is_some();
             let drag = crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, other);
-            if pressed || text_drag || drag {
+            if active || pressed || text_drag || drag {
+                other.pointer_buttons = zenui_runtime::PointerButtons::NONE;
                 other.paint_requested = true;
             }
         }
@@ -1559,8 +1548,10 @@ impl Host {
             }
             let was_vblank = std::mem::replace(&mut window.vblank_active, false);
             let had_offload = !window.offload.realized_ids().is_empty();
+            let ctx = window.ctx;
             window.motion_clock = None;
             window.clear_pointer_transients();
+            let _ = self.runtime.release_pointer_capture_of(ctx);
             if visible && was_size_move && !was_scrollbar_drag {
                 crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
             }
@@ -1820,8 +1811,8 @@ impl WindowHost {
             last_paint_region: None,
             pointer: None,
             pointer_buttons: zenui_runtime::PointerButtons::NONE,
-            pointer_id: 1,
-            pointer_type: zenui_runtime::PointerType::Mouse,
+            hover_pointer: None,
+            active_pointer: None,
             hovered: None,
             drag_over: None,
             pressed: None,
@@ -1899,12 +1890,29 @@ impl WindowHost {
         }
     }
 
+    /// 窗口是否存在活动按压、捕获或拖动会话。
+    pub(super) fn has_active_pointer(&self) -> bool {
+        self.active_pointer.is_some()
+            || self.scrollbar_drag.is_some()
+            || self.text_drag.is_some()
+            || self.pressed.is_some()
+    }
+
+    /// 窗口当前活动按压/拖动会话的归属 `pointer_id`；空闲时返回 `None`。
+    pub(super) fn active_pointer_id(&self) -> Option<u32> {
+        self.active_pointer
+            .map(|active| active.id)
+            .or_else(|| self.scrollbar_drag.map(|drag| drag.pointer_id))
+            .or_else(|| self.text_drag.map(|drag| drag.pointer_id))
+            .or_else(|| self.pressed.map(|_| PointerIdentity::MOUSE.id))
+    }
+
     /// 指针瞬态在隐藏、禁用或销毁后不能残留。
     pub(super) fn clear_pointer_transients(&mut self) {
         self.pointer = None;
         self.pointer_buttons = zenui_runtime::PointerButtons::NONE;
-        self.pointer_id = 1;
-        self.pointer_type = zenui_runtime::PointerType::Mouse;
+        self.hover_pointer = None;
+        self.active_pointer = None;
         self.hovered = None;
         self.pressed = None;
         self.text_drag = None;

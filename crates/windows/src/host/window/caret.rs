@@ -108,9 +108,11 @@ impl Host {
             window.paint_requested = true;
             crate::host::preferences::bump_env_generation(window);
         }
+        let was_active = window.active_pointer.take().is_some();
+        let was_scrollbar = window.scrollbar_drag.take().is_some();
         let was_pressed = window.pressed.take().is_some();
         let was_text_drag = window.text_drag.take().is_some();
-        if was_pressed || was_text_drag {
+        if was_active || was_scrollbar || was_pressed || was_text_drag {
             window.release_capture = true;
             window.paint_requested = true;
         }

@@ -558,6 +558,10 @@ impl GestureState {
                 return outcome;
             }
         }
+        if !sample.primary {
+            // 非主触点只能加入已有触控会话构成 pinch，不得单独开启新的单指 tap/longpress/pan 会话。
+            return outcome;
+        }
         let track = Track::new(sample, node, hit_path, target_rect);
         let touch_like = is_touch_like(track.pointer_type);
         // 新交互丢弃上一次未被宿主取走的菜单锚点；旧长按不能借用新按下的
@@ -703,6 +707,15 @@ impl GestureState {
 
     fn cancel(&mut self, tree: TreeSlot, sample: &GestureSample<'_>) -> GestureOutcome {
         let mut outcome = GestureOutcome::default();
+        let belongs = self.sessions.get(&tree).is_some_and(|session| {
+            session
+                .tracks
+                .iter()
+                .any(|track| track.id == sample.pointer_id)
+        });
+        if !belongs {
+            return outcome;
+        }
         let Some(mut session) = self.sessions.remove(&tree) else {
             return outcome;
         };

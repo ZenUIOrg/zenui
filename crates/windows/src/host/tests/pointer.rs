@@ -328,3 +328,672 @@ fn a_secondary_pointer_release_opens_the_node_context_menu_and_skips_click() {
         "a secondary release never synthesizes click"
     );
 }
+
+fn set_test_pointer_full(
+    host: &mut Host,
+    pointer_type: PointerType,
+    primary: bool,
+    physical: (i32, i32),
+    buttons: PointerButtons,
+    button: Option<MouseButton>,
+    pressure: f32,
+) {
+    host.windows
+        .get_mut(MAIN)
+        .expect("main window")
+        .test_pointer = Some(TestPointer {
+        pointer_type,
+        primary,
+        physical_x: physical.0,
+        physical_y: physical.1,
+        buttons,
+        button,
+        pressure,
+    });
+}
+
+fn mouse_msg(host: &mut Host, message: u32, wparam: usize, lparam: LPARAM) {
+    send_msg(
+        host,
+        MSG {
+            message,
+            wParam: WPARAM(wparam),
+            lParam: lparam,
+            ..Default::default()
+        },
+    );
+}
+
+fn pointer_msg_wparam(host: &mut Host, message: u32, wparam: usize) {
+    send_msg(
+        host,
+        MSG {
+            message,
+            wParam: WPARAM(wparam),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn active_non_drag_and_pressed_none_capture_isolates_concurrent_primary_touch() {
+    const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
+    let leaves = Rc::new(Cell::new(0usize));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows({
+            let leaves = Rc::clone(&leaves);
+            move |catalog| {
+                let leaves = Rc::clone(&leaves);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(360, 320), move |_| {
+                    let leaves = Rc::clone(&leaves);
+                    let capture_ref = element_ref();
+                    let down_capture = capture_ref;
+                    let leaves_btn = Rc::clone(&leaves);
+                    view! {
+                        <view style:padding={once(px(8.0))} style:gap={once(px(6.0))}>
+                            <text-input
+                                aria:label="sel-all"
+                                value={once("alpha beta".to_string())}
+                                style="user-select: all; height: 28px; width: 240px;"
+                            />
+                            <text-input
+                                aria:label="sel-none"
+                                value={once("gamma delta".to_string())}
+                                style="user-select: none; height: 28px; width: 240px;"
+                            />
+                            <view
+                                ref={capture_ref}
+                                aria:label="cap-box"
+                                style="height: 28px; width: 240px;"
+                                on:pointerdown={move |_event: &mut PointerEvent| {
+                                    let _ = down_capture.capture_pointer();
+                                }}
+                                on:pointerleave={move |_event: &mut PointerEvent| {
+                                    leaves.set(leaves.get() + 1);
+                                }}
+                            >"Capture"</view>
+                            <button
+                                aria:label="slide-btn"
+                                style="height: 28px; width: 140px; cursor: pointer;"
+                                on:click={|| {}}
+                                on:pointerleave={move |_event: &mut PointerEvent| {
+                                    leaves_btn.set(leaves_btn.get() + 1);
+                                }}
+                            >"Slide"</button>
+                            <view aria:label="blank" style="height: 40px; width: 240px;">""</view>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let blank_lp = public_label_center(&host, MAIN, "blank");
+    let blank_phys = lparam_point(blank_lp);
+
+    for (label, slide_off) in [
+        ("sel-all", false),
+        ("sel-none", false),
+        ("cap-box", false),
+        ("slide-btn", true),
+    ] {
+        leaves.set(0);
+        let target_lp = public_label_center(&host, MAIN, label);
+        mouse_msg(&mut host, WM_LBUTTONDOWN, 1, target_lp);
+        if slide_off {
+            mouse_msg(&mut host, WM_MOUSEMOVE, 1, blank_lp);
+            assert!(
+                host.windows[MAIN].pressed.is_none(),
+                "sliding off button clears pressed while keeping active_pointer"
+            );
+        }
+        assert_eq!(
+            // 安全：只读查询测试线程当前捕获窗口。
+            unsafe { GetCapture() },
+            hwnd,
+            "{label}: owner press must hold Win32 capture"
+        );
+        assert_eq!(host.windows[MAIN].active_pointer_id(), Some(1));
+        let hovered_before = host.windows[MAIN].hovered;
+        let cursor_before = host.windows[MAIN].cursor;
+        let capture_before = host.runtime.pointer_capture_of(host.windows[MAIN].ctx);
+        let leaves_before = leaves.get();
+
+        // 并发第二设备 primary=true 触控执行完整 Down/Update/CaptureChanged/Up/Leave/Leave(CANCELED)。
+        set_test_pointer_full(
+            &mut host,
+            PointerType::Touch,
+            true,
+            blank_phys,
+            PointerButtons::NONE,
+            None,
+            0.8,
+        );
+        pointer_message(&mut host, WM_POINTERDOWN, 2);
+        pointer_message(&mut host, WM_POINTERUPDATE, 2);
+        pointer_message(&mut host, WM_POINTERCAPTURECHANGED, 2);
+        pointer_message(&mut host, WM_POINTERUP, 2);
+        pointer_message(&mut host, WM_POINTERLEAVE, 2);
+        pointer_msg_wparam(&mut host, WM_POINTERLEAVE, POINTER_MSG_FLAG_CANCELED | 2);
+        host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+
+        assert_eq!(
+            // 安全：只读查询测试线程当前捕获窗口。
+            unsafe { GetCapture() },
+            hwnd,
+            "{label}: foreign primary touch must never release owner Win32 capture"
+        );
+        assert!(!host.windows[MAIN].release_capture);
+        assert_eq!(host.windows[MAIN].active_pointer_id(), Some(1));
+        assert_eq!(host.windows[MAIN].hovered, hovered_before);
+        assert_eq!(host.windows[MAIN].cursor, cursor_before);
+        assert!(host.windows[MAIN].pointer_buttons.primary());
+        assert_eq!(
+            host.runtime.pointer_capture_of(host.windows[MAIN].ctx),
+            capture_before
+        );
+        assert_eq!(
+            leaves.get(),
+            leaves_before,
+            "{label}: foreign touch must not fire pointerleave on owner target"
+        );
+
+        mouse_msg(&mut host, WM_LBUTTONUP, 0, target_lp);
+        assert_ne!(
+            // 安全：只读查询测试线程当前捕获窗口。
+            unsafe { GetCapture() },
+            hwnd,
+            "{label}: owner release must drop Win32 capture"
+        );
+        assert!(host.windows[MAIN].active_pointer.is_none());
+    }
+}
+
+#[test]
+fn stale_recycled_pointer_id_and_idle_non_primary_touch_preserve_mouse_hover_and_capture() {
+    const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
+    let leaves = Rc::new(Cell::new(0usize));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows({
+            let leaves = Rc::clone(&leaves);
+            move |catalog| {
+                let leaves = Rc::clone(&leaves);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), move |_| {
+                    let leaves = Rc::clone(&leaves);
+                    view! {
+                        <view style:padding={once(px(12.0))} style:gap={once(px(10.0))}>
+                            <button
+                                aria:label="hover-btn"
+                                style="height: 36px; width: 160px; cursor: pointer;"
+                                on:click={|| {}}
+                                on:pointerleave={move |_event: &mut PointerEvent| {
+                                    leaves.set(leaves.get() + 1);
+                                }}
+                            >"Hover"</button>
+                            <view aria:label="other" style="height: 36px; width: 160px;">"Other"</view>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let btn_lp = public_label_center(&host, MAIN, "hover-btn");
+    let other_lp = public_label_center(&host, MAIN, "other");
+    let other_phys = lparam_point(other_lp);
+
+    // 1. Touch id=2 (primary=true) 按下并抬起释放捕获。
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Touch,
+        true,
+        other_phys,
+        PointerButtons::NONE,
+        None,
+        0.8,
+    );
+    pointer_message(&mut host, WM_POINTERDOWN, 2);
+    pointer_message(&mut host, WM_POINTERUP, 2);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+    assert_ne!(unsafe { GetCapture() }, hwnd);
+    assert!(host.windows[MAIN].active_pointer.is_none());
+
+    // 2. 鼠标悬停到 hover-btn。
+    mouse_msg(&mut host, WM_MOUSEMOVE, 0, btn_lp);
+    let btn_id = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("hover-btn")
+        .expect("hover-btn")
+        .id();
+    assert_eq!(host.windows[MAIN].hovered, Some(btn_id));
+    assert_eq!(host.windows[MAIN].cursor, zenui_render::Cursor::Pointer);
+    leaves.set(0);
+
+    // 3. 复用旧 id=2 的非主触点（primary=false）发送 Update/Down/Up/Leave/Leave(CANCELED)：
+    //    不得建立或释放捕获，也不得破坏鼠标的 hover 与光标。
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Touch,
+        false,
+        other_phys,
+        PointerButtons::NONE,
+        None,
+        0.5,
+    );
+    pointer_message(&mut host, WM_POINTERUPDATE, 2);
+    pointer_message(&mut host, WM_POINTERDOWN, 2);
+    assert_ne!(unsafe { GetCapture() }, hwnd);
+    pointer_message(&mut host, WM_POINTERUP, 2);
+    pointer_message(&mut host, WM_POINTERLEAVE, 2);
+    pointer_msg_wparam(&mut host, WM_POINTERLEAVE, POINTER_MSG_FLAG_CANCELED | 2);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+
+    assert_ne!(unsafe { GetCapture() }, hwnd);
+    assert!(!host.windows[MAIN].release_capture);
+    assert_eq!(host.windows[MAIN].hovered, Some(btn_id));
+    assert_eq!(host.windows[MAIN].cursor, zenui_render::Cursor::Pointer);
+    assert_eq!(
+        leaves.get(),
+        0,
+        "idle non-primary touch must not fire pointerleave on mouse hover"
+    );
+}
+
+#[test]
+fn contactless_pen_hover_recovers_missed_up_without_locking_out_mouse() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(360, 260), |_| {
+                view! {
+                    <view style:padding={once(px(10.0))} style:gap={once(px(8.0))}>
+                        <text-input
+                            aria:label="edit"
+                            value={once("alpha beta gamma".to_string())}
+                            style="height: 32px; width: 280px;"
+                        />
+                        <text-input
+                            aria:label="all-edit"
+                            value={once("delta epsilon".to_string())}
+                            style="user-select: all; height: 32px; width: 280px;"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let scale = host.scene(MAIN).expect("scene").viewport().scale();
+    let edit_id = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("edit")
+        .expect("edit")
+        .id();
+    let edit_rect = host
+        .scene(MAIN)
+        .expect("scene")
+        .node(edit_id)
+        .expect("rect")
+        .rect();
+    let p_start = (
+        ((edit_rect.x + 8.0) * scale).round() as i32,
+        ((edit_rect.y + edit_rect.height * 0.5) * scale).round() as i32,
+    );
+    let p_mid = (
+        ((edit_rect.x + 68.0) * scale).round() as i32,
+        ((edit_rect.y + edit_rect.height * 0.5) * scale).round() as i32,
+    );
+    let p_end = (
+        ((edit_rect.x + 150.0) * scale).round() as i32,
+        ((edit_rect.y + edit_rect.height * 0.5) * scale).round() as i32,
+    );
+    let selection_of = |h: &Host| {
+        h.presentation(MAIN)
+            .expect("snapshot")
+            .find_label("edit")
+            .expect("edit")
+            .edit()
+            .expect("edit state")
+            .selection()
+    };
+
+    // 1. Pen id=2 按下并拖选，随后漏收 WM_POINTERUP，收到无压悬停 WM_POINTERUPDATE(pressure=0.0)。
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Pen,
+        true,
+        p_start,
+        PointerButtons::new(true, false, false),
+        Some(MouseButton::Primary),
+        0.8,
+    );
+    pointer_message(&mut host, WM_POINTERDOWN, 2);
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Pen,
+        true,
+        p_mid,
+        PointerButtons::new(true, false, false),
+        None,
+        0.8,
+    );
+    pointer_message(&mut host, WM_POINTERUPDATE, 2);
+    let pen_sel = selection_of(&host).expect("pen drag selection");
+    assert!(pen_sel.1 > pen_sel.0);
+
+    // 无接触悬停移动必须自愈结束 text_drag 与 active_pointer 并释放 OS 捕获。
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Pen,
+        true,
+        p_end,
+        PointerButtons::NONE,
+        None,
+        0.0,
+    );
+    pointer_message(&mut host, WM_POINTERUPDATE, 2);
+    pointer_message(&mut host, WM_POINTERLEAVE, 2);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+
+    assert!(host.windows[MAIN].text_drag.is_none());
+    assert!(host.windows[MAIN].active_pointer.is_none());
+    assert_ne!(unsafe { GetCapture() }, hwnd);
+    assert_eq!(
+        selection_of(&host),
+        Some(pen_sel),
+        "contactless pen hover must not extend selection"
+    );
+
+    // 后续鼠标按下并拖选必须立刻生效，证明绝无跨设备永久锁死。
+    let l_start = LPARAM(((p_start.1 as u16 as isize) << 16) | (p_start.0 as u16 as isize));
+    let l_end = LPARAM(((p_end.1 as u16 as isize) << 16) | (p_end.0 as u16 as isize));
+    mouse_msg(&mut host, WM_LBUTTONDOWN, 1, l_start);
+    assert_eq!(unsafe { GetCapture() }, hwnd);
+    mouse_msg(&mut host, WM_MOUSEMOVE, 1, l_end);
+    let mouse_sel = selection_of(&host).expect("mouse drag selection");
+    assert!(
+        mouse_sel.1 > pen_sel.1,
+        "mouse drag after pen contactless hover must work"
+    );
+    mouse_msg(&mut host, WM_LBUTTONUP, 0, l_end);
+
+    // 2. 同样验证非 text_drag 的 `user-select: all` 按压在无接触 Pen 悬停后自愈。
+    let all_phys = lparam_point(public_label_center(&host, MAIN, "all-edit"));
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Pen,
+        true,
+        all_phys,
+        PointerButtons::new(true, false, false),
+        Some(MouseButton::Primary),
+        0.7,
+    );
+    pointer_message(&mut host, WM_POINTERDOWN, 3);
+    assert_eq!(host.windows[MAIN].active_pointer_id(), Some(3));
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Pen,
+        true,
+        all_phys,
+        PointerButtons::NONE,
+        None,
+        0.0,
+    );
+    pointer_message(&mut host, WM_POINTERUPDATE, 3);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+    assert!(host.windows[MAIN].active_pointer.is_none());
+    assert_ne!(unsafe { GetCapture() }, hwnd);
+}
+
+#[test]
+fn same_pointer_secondary_down_during_text_drag_clears_text_drag_without_split_brain() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(360, 180), |_| {
+                view! {
+                    <view style:padding={once(px(10.0))}>
+                        <text-input
+                            aria:label="edit"
+                            value={once("alpha beta gamma".to_string())}
+                            style="height: 32px; width: 280px;"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let scale = host.scene(MAIN).expect("scene").viewport().scale();
+    let edit_id = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("edit")
+        .expect("edit")
+        .id();
+    let rect = host
+        .scene(MAIN)
+        .expect("scene")
+        .node(edit_id)
+        .expect("rect")
+        .rect();
+    let l_at = |dx: f32| {
+        let px = ((rect.x + dx) * scale).round() as i32;
+        let py = ((rect.y + rect.height * 0.5) * scale).round() as i32;
+        LPARAM(((py as u16 as isize) << 16) | (px as u16 as isize))
+    };
+    let selection_of = |h: &Host| {
+        h.presentation(MAIN)
+            .expect("snapshot")
+            .find_label("edit")
+            .expect("edit")
+            .edit()
+            .expect("edit state")
+            .selection()
+    };
+
+    mouse_msg(&mut host, WM_LBUTTONDOWN, 1, l_at(8.0));
+    mouse_msg(&mut host, WM_MOUSEMOVE, 1, l_at(64.0));
+    let before = selection_of(&host).expect("drag sel");
+    assert!(before.1 > before.0);
+    assert!(host.windows[MAIN].text_drag.is_some());
+
+    // 同指针右键按下：宿主 text_drag 必须与 Runtime text_press 同步清空。
+    mouse_msg(&mut host, WM_RBUTTONDOWN, 3, l_at(64.0));
+    assert!(
+        host.windows[MAIN].text_drag.is_none(),
+        "same-pointer WM_RBUTTONDOWN must clear host text_drag in lockstep with runtime"
+    );
+    mouse_msg(&mut host, WM_MOUSEMOVE, 1, l_at(150.0));
+    assert_eq!(selection_of(&host), Some(before));
+    mouse_msg(&mut host, WM_RBUTTONUP, 0, l_at(150.0));
+    assert_ne!(unsafe { GetCapture() }, hwnd);
+    assert!(host.windows[MAIN].active_pointer.is_none());
+}
+
+#[test]
+fn canceled_pointer_leave_on_non_drag_owner_cancels_owner_and_drops_capture() {
+    const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
+    let cancels: Rc<RefCell<Vec<(u32, PointerType)>>> = Rc::new(RefCell::new(Vec::new()));
+    let leaves = Rc::new(Cell::new(0usize));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows({
+            let cancels = Rc::clone(&cancels);
+            let leaves = Rc::clone(&leaves);
+            move |catalog| {
+                let cancels = Rc::clone(&cancels);
+                let leaves = Rc::clone(&leaves);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 220), move |_| {
+                    let cancels = Rc::clone(&cancels);
+                    let leaves = Rc::clone(&leaves);
+                    let cap_ref = element_ref();
+                    let down_cap = cap_ref;
+                    view! {
+                        <view style:padding={once(px(12.0))}>
+                            <view
+                                ref={cap_ref}
+                                aria:label="cap-btn"
+                                style="height: 44px; width: 160px; cursor: pointer;"
+                                on:click={|| {}}
+                                on:pointerdown={move |_event: &mut PointerEvent| {
+                                    let _ = down_cap.capture_pointer();
+                                }}
+                                on:pointercancel={move |event: &mut PointerEvent| {
+                                    cancels.borrow_mut().push((event.pointer_id(), event.pointer_type()));
+                                }}
+                                on:pointerleave={move |_event: &mut PointerEvent| {
+                                    leaves.set(leaves.get() + 1);
+                                }}
+                            >"Press"</view>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let btn_phys = lparam_point(public_label_center(&host, MAIN, "cap-btn"));
+
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Touch,
+        true,
+        btn_phys,
+        PointerButtons::NONE,
+        None,
+        0.9,
+    );
+    pointer_message(&mut host, WM_POINTERDOWN, 2);
+    assert!(host.windows[MAIN].pressed.is_some());
+    assert_eq!(host.windows[MAIN].active_pointer_id(), Some(2));
+    assert_eq!(unsafe { GetCapture() }, hwnd);
+
+    pointer_msg_wparam(&mut host, WM_POINTERLEAVE, POINTER_MSG_FLAG_CANCELED | 2);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+
+    assert_eq!(
+        cancels.borrow().as_slice(),
+        [(2, PointerType::Touch)],
+        "canceled WM_POINTERLEAVE on non-drag owner must route pointercancel with real id/type"
+    );
+    assert_eq!(
+        leaves.get(),
+        1,
+        "canceled owner leave must also emit pointerleave once"
+    );
+    assert!(host.windows[MAIN].pressed.is_none());
+    assert!(host.windows[MAIN].active_pointer.is_none());
+    assert!(host.windows[MAIN].hovered.is_none());
+    assert_ne!(unsafe { GetCapture() }, hwnd);
+    assert!(!host.windows[MAIN].release_capture);
+}
+
+#[test]
+fn non_owner_mouse_down_during_touch_text_drag_does_not_reset_caret_blink() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(360, 180), |_| {
+                view! {
+                    <view style:padding={once(px(10.0))}>
+                        <text-input
+                            aria:label="edit"
+                            value={once("alpha beta gamma".to_string())}
+                            style="height: 32px; width: 280px;"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render");
+    let scale = host.scene(MAIN).expect("scene").viewport().scale();
+    let edit_id = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("edit")
+        .expect("edit")
+        .id();
+    let rect = host
+        .scene(MAIN)
+        .expect("scene")
+        .node(edit_id)
+        .expect("rect")
+        .rect();
+    let p_start = (
+        ((rect.x + 8.0) * scale).round() as i32,
+        ((rect.y + rect.height * 0.5) * scale).round() as i32,
+    );
+    let p_end = (
+        ((rect.x + 120.0) * scale).round() as i32,
+        ((rect.y + rect.height * 0.5) * scale).round() as i32,
+    );
+
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Touch,
+        true,
+        p_start,
+        PointerButtons::NONE,
+        None,
+        0.9,
+    );
+    pointer_message(&mut host, WM_POINTERDOWN, 2);
+    assert_eq!(host.windows[MAIN].text_drag.map(|d| d.pointer_id), Some(2));
+
+    // 模拟光标闪烁到熄灭相位，再由异指针鼠标发 WM_LBUTTONDOWN：绝不得提前点亮光标或打断触控拖选。
+    host.windows.get_mut(MAIN).expect("main").caret_visible = false;
+    let l_start = LPARAM(((p_start.1 as u16 as isize) << 16) | (p_start.0 as u16 as isize));
+    mouse_msg(&mut host, WM_LBUTTONDOWN, 1, l_start);
+    assert!(
+        !host.windows[MAIN].caret_visible,
+        "non-owner WM_LBUTTONDOWN during touch text drag must not reset caret blink"
+    );
+    assert_eq!(host.windows[MAIN].text_drag.map(|d| d.pointer_id), Some(2));
+
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Touch,
+        true,
+        p_end,
+        PointerButtons::NONE,
+        None,
+        0.9,
+    );
+    pointer_message(&mut host, WM_POINTERUPDATE, 2);
+    pointer_message(&mut host, WM_POINTERUP, 2);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+    let snap = host.presentation(MAIN).expect("snapshot");
+    let sel = snap
+        .find_label("edit")
+        .expect("edit")
+        .edit()
+        .expect("edit state")
+        .selection();
+    assert!(
+        sel.is_some_and(|(a, b)| b > a),
+        "touch text drag must still complete selection after rejected foreign mouse down"
+    );
+}

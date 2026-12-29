@@ -576,3 +576,128 @@ fn hiding_the_window_releases_capture_and_hover() {
         "hiding cleared the hover path and the empty move adds no enter"
     );
 }
+
+#[test]
+fn foreign_pointer_move_preserves_capture_hover_and_foreign_cancel_preserves_pan_gesture() {
+    let leaves_a = Rc::new(Cell::new(0usize));
+    let enters_b = Rc::new(Cell::new(0usize));
+    let pan_cancels = Rc::new(Cell::new(0usize));
+    let pan_moves = Rc::new(Cell::new(0usize));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let leaves_a = Rc::clone(&leaves_a);
+        let enters_b = Rc::clone(&enters_b);
+        let pan_cancels = Rc::clone(&pan_cancels);
+        let pan_moves = Rc::clone(&pan_moves);
+        move || {
+            let leaves_a = Rc::clone(&leaves_a);
+            let enters_b = Rc::clone(&enters_b);
+            let pan_cancels = Rc::clone(&pan_cancels);
+            let pan_moves = Rc::clone(&pan_moves);
+            let target_a = element_ref();
+            let down_cap = target_a;
+            view! {
+                <view>
+                    <view
+                        ref={target_a}
+                        aria:label="box-a"
+                        on:pointerdown={move |_event: &mut PointerEvent| {
+                            let _ = down_cap.capture_pointer();
+                        }}
+                        on:pointerleave={move |_event: &mut PointerEvent| {
+                            leaves_a.set(leaves_a.get() + 1);
+                        }}
+                        on:panmove={move |_event: &mut GestureEvent| {
+                            pan_moves.set(pan_moves.get() + 1);
+                        }}
+                        on:pancancel={move |_event: &mut GestureEvent| {
+                            pan_cancels.set(pan_cancels.get() + 1);
+                        }}
+                    >"A"</view>
+                    <view
+                        aria:label="box-b"
+                        on:pointerenter={move |_event: &mut PointerEvent| {
+                            enters_b.set(enters_b.get() + 1);
+                        }}
+                    >"B"</view>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+    let a = labelled(&app, "box-a");
+    let b = labelled(&app, "box-b");
+    let rect_a = Rect::new(0.0, 0.0, 100.0, 60.0);
+    let rect_b = Rect::new(0.0, 80.0, 100.0, 60.0);
+
+    // 指针 1 按下 box-a 并捕获，同时拖过阈值激活 pan 手势。
+    down(&mut app, a, rect_a, PointerType::Mouse, 1);
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            1,
+            PointerType::Mouse,
+            Point::new(40.0, 20.0),
+        )
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+    )
+    .expect("pan start");
+
+    // 异指针 2（哪怕 primary=true）移动到 box-b：捕获期间不得触发 box-a leave 或 box-b enter。
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            2,
+            PointerType::Touch,
+            Point::new(20.0, 100.0),
+        )
+        .with_primary(true)
+        .with_hit_path(Some(HitPath::new(vec![level(b, rect_b)]))),
+    )
+    .expect("foreign move");
+    assert_eq!(
+        leaves_a.get(),
+        0,
+        "foreign move must not fire leave during tree capture"
+    );
+    assert_eq!(
+        enters_b.get(),
+        0,
+        "foreign move must not fire enter during tree capture"
+    );
+
+    // 异指针 2 取消不得打断指针 1 正在进行的 pan 会话。
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Cancel,
+            2,
+            PointerType::Touch,
+            Point::new(20.0, 100.0),
+        )
+        .with_primary(false)
+        .with_hit_path(Some(HitPath::new(vec![level(b, rect_b)]))),
+    )
+    .expect("foreign cancel");
+    assert_eq!(
+        pan_cancels.get(),
+        0,
+        "foreign pointer cancel must not emit PanCancel"
+    );
+
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            1,
+            PointerType::Mouse,
+            Point::new(60.0, 20.0),
+        )
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+    )
+    .expect("pan continues");
+    assert!(
+        pan_moves.get() >= 1,
+        "pointer 1 pan gesture must continue after foreign cancel"
+    );
+}

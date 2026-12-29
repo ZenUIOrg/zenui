@@ -690,21 +690,18 @@ impl Runtime {
             // 路径按空处理，保证禁用元素仍会收到离开事件。
             let target_element = hit_element.filter(|_| !disabled_or_inert);
             let kind = input.kind();
-            // 捕获只匹配同一指针；目标在 turn 之间可能被卸载或复用，失效时释放。
-            let capture = with_state(|state| {
-                state.pointer.capture.as_ref().and_then(|capture| {
-                    if capture.pointer_id != input.pointer_id() {
-                        return None;
-                    }
-                    if state.element_is_current(capture.element, capture.node)
-                        && !state.element_effectively_disabled(capture.element)
-                        && !state.element_is_inert_for_pointer(capture.element)
-                    {
-                        Some((capture.element, capture.node, capture.rect, capture.level))
-                    } else {
-                        None
-                    }
-                })
+            // 捕获只匹配同一指针，同时记录同树是否存在其他指针的有效捕获以冻结 hover。
+            let (capture, tree_captured) = with_state(|state| {
+                let Some(c) = state.pointer.capture.as_ref().filter(|c| {
+                    state.element_is_current(c.element, c.node)
+                        && !state.element_effectively_disabled(c.element)
+                        && !state.element_is_inert_for_pointer(c.element)
+                }) else {
+                    return (None, false);
+                };
+                let owned = (c.pointer_id == input.pointer_id())
+                    .then_some((c.element, c.node, c.rect, c.level));
+                (owned, c.tree == tree)
             });
             let stale_capture = if capture.is_none()
                 && with_state(|state| {
@@ -779,6 +776,7 @@ impl Runtime {
 
             // hover 只在非捕获时更新；捕获期间边界事件冻结在捕获目标上。
             if capture.is_none()
+                && !tree_captured
                 && (input.primary() || kind == PointerEventKind::Leave)
                 && matches!(
                     kind,
@@ -802,7 +800,9 @@ impl Runtime {
                 | PointerEventKind::Leave
                 | PointerEventKind::LostCapture => {}
                 PointerEventKind::Down => {
-                    with_state(|state| state.set_focus_visible_in(tree, false));
+                    if input.primary() {
+                        with_state(|state| state.set_focus_visible_in(tree, false));
+                    }
                     // 仅取代同一指针（或无归属）的旧文本拖选提示，避免并发第二触点打断第一指针拖选。
                     with_state(|state| state.pointer.clear_text_press_for(input.pointer_id()));
                     if let (Some(node), Some(element)) = (hit_node, target_element) {
@@ -857,7 +857,7 @@ impl Runtime {
                                     suppress_click: false,
                                 });
                             });
-                        } else if !is_primary_click_input(&input) {
+                        } else if input.primary() && !is_primary_click_input(&input) {
                             // 右键/中键按下打断主键连击链，防止「左-右-左」误判为双击。
                             with_state(|state| state.pointer.last_click = None);
                         }
@@ -883,7 +883,7 @@ impl Runtime {
                                 None | Some(_) => {}
                             });
                         }
-                    } else {
+                    } else if input.primary() {
                         // 点击空白区域打断连击链。
                         with_state(|state| state.pointer.last_click = None);
                     }
