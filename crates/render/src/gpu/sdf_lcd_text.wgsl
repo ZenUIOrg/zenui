@@ -25,6 +25,8 @@ struct LcdVsIn {
     // 非预乘前景色 RGBA（LegacySrgb8 为 sRGB [0..1]；LinearExtendedFP16 为扩展线性色域，支持 P3 负通道与 HDR >1；
     // BGR 屏下严格保持 (R, G, B) 色道顺序不变）
     @location(4) color: vec4<f32>,
+    // [clip_chain_start, clip_chain_count, 0, 0]
+    @location(5) clip_chain: vec4<u32>,
 };
 
 struct LcdVsOut {
@@ -33,6 +35,8 @@ struct LcdVsOut {
     @location(1) clip_rect: vec4<f32>,
     @location(2) color: vec4<f32>,
     @location(3) flags: vec2<f32>,
+    @interpolate(flat)
+    @location(4) clip_chain: vec4<u32>,
 };
 
 struct LcdFragOut {
@@ -81,6 +85,7 @@ fn vs_lcd_text(in: LcdVsIn) -> LcdVsOut {
     out.clip_rect = in.clip_rect;
     out.color = in.color;
     out.flags = in.axis_y_flags.zw;
+    out.clip_chain = in.clip_chain;
     return out;
 }
 
@@ -105,8 +110,12 @@ fn fs_lcd_text(in: LcdVsOut) -> LcdFragOut {
         c_adj = lcd_contrast_adjust(cov_rgb, f_srgb, is_linear_fp16);
     }
 
-    let clip_cov = box_pixel_coverage(in.position.xy, in.clip_rect)
-        * active_clip_mask_coverage(in.position.xy);
+    let clip_cov = clip_chain_only_coverage(
+        in.position.xy,
+        in.clip_rect,
+        in.clip_chain.x,
+        in.clip_chain.y,
+    ) * active_clip_mask_coverage(in.position.xy);
     let fg_alpha = clamp(in.color.a, 0.0, 1.0);
     let alpha_rgb = clamp(c_adj * (fg_alpha * clip_cov), vec3<f32>(0.0), vec3<f32>(1.0));
     if max(alpha_rgb.r, max(alpha_rgb.g, alpha_rgb.b)) <= 0.0 {

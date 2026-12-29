@@ -381,6 +381,18 @@ fn logical_matches_physical(
         P::BorderEndEndRadius => {
             physical == inline_end(P::BorderBottomLeftRadius, P::BorderBottomRightRadius)
         }
+        P::CornerStartStartShape => {
+            physical == inline_start(P::CornerTopLeftShape, P::CornerTopRightShape)
+        }
+        P::CornerStartEndShape => {
+            physical == inline_end(P::CornerTopLeftShape, P::CornerTopRightShape)
+        }
+        P::CornerEndStartShape => {
+            physical == inline_start(P::CornerBottomLeftShape, P::CornerBottomRightShape)
+        }
+        P::CornerEndEndShape => {
+            physical == inline_end(P::CornerBottomLeftShape, P::CornerBottomRightShape)
+        }
         _ => false,
     }
 }

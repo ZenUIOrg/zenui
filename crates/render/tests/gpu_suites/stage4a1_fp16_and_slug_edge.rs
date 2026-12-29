@@ -247,6 +247,11 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
                         visibility: ShaderStageFlags::FRAGMENT,
                         kind: BindingSlotKind::Texture2d { filterable: false },
                     },
+                    StaticBindSlotEntry {
+                        binding: 2,
+                        visibility: ShaderStageFlags::FRAGMENT,
+                        kind: BindingSlotKind::ReadOnlyStorageBuffer { min_size: 64 },
+                    },
                 ],
             })
             .expect("vp bgl");
@@ -461,6 +466,14 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
         let mask_view = dev
             .create_texture_view(mask_tex, &TextureViewDescriptor::default())
             .expect("mv");
+        let cc_buf = dev
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size: 64,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            })
+            .expect("cc");
+        dev.write_buffer(cc_buf, 0, &[0_u8; 64]).expect("wcc");
         let vp_bg = dev
             .create_bind_group(&BindGroupDescriptor {
                 label: None,
@@ -477,6 +490,14 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
                     BindSlotEntry {
                         binding: 1,
                         resource: BindSlotResource::TextureView(mask_view),
+                    },
+                    BindSlotEntry {
+                        binding: 2,
+                        resource: BindSlotResource::Buffer {
+                            buffer: cc_buf,
+                            offset: 0,
+                            size: None,
+                        },
                     },
                 ],
             })
@@ -561,6 +582,7 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
         dev.destroy_buffer(vb);
         dev.destroy_buffer(b_buf);
         dev.destroy_buffer(c_buf);
+        dev.destroy_buffer(cc_buf);
         dev.destroy_buffer(vp_buf);
         dev.destroy_bind_slot_layout(slug_bgl);
         dev.destroy_bind_slot_layout(vp_bgl);

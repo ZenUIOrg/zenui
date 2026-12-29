@@ -156,6 +156,10 @@ const ANIMATABLE_STANDARD_PROPS: &[StandardProperty] = &[
     StandardProperty::BorderTopRightRadius,
     StandardProperty::BorderBottomRightRadius,
     StandardProperty::BorderBottomLeftRadius,
+    StandardProperty::CornerTopLeftShape,
+    StandardProperty::CornerTopRightShape,
+    StandardProperty::CornerBottomRightShape,
+    StandardProperty::CornerBottomLeftShape,
     StandardProperty::OutlineWidth,
     StandardProperty::OutlineOffset,
     StandardProperty::BoxShadow,
@@ -370,6 +374,10 @@ pub const fn anim_category(prop: AnimatableProp) -> AnimCategoryFlags {
         | P::BorderTopRightRadius
         | P::BorderBottomRightRadius
         | P::BorderBottomLeftRadius
+        | P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape
         | P::OutlineWidth
         | P::OutlineOffset
         | P::BoxShadow

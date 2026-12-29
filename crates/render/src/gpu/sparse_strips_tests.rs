@@ -17,6 +17,7 @@ use zenui_gpu::{
 
 use super::*;
 use crate::gpu::PlatformBackend;
+use crate::gpu::clip_chain::DummyClipChainBuffer;
 use crate::gpu::clip_mask::{
     ClipMaskPool, ClipMaskShelfPlanner, PendingClipSlotDraw, create_viewport_bgl,
     pack_viewport_uniform_full,
@@ -236,6 +237,7 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
             }],
         );
         let clip_atlas_view = clip_atlas_views[usize::from(clip_slot.page)];
+        let dummy_cc = DummyClipChainBuffer::new(&device);
         let vp_bg = device
             .create_bind_group(&BindGroupDescriptor {
                 label: Some("ss test vp bg"),
@@ -252,6 +254,14 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
                     BindSlotEntry {
                         binding: 1,
                         resource: BindSlotResource::TextureView(clip_atlas_view),
+                    },
+                    BindSlotEntry {
+                        binding: 2,
+                        resource: BindSlotResource::Buffer {
+                            buffer: dummy_cc.buffer(),
+                            offset: 0,
+                            size: None,
+                        },
                     },
                 ],
             })
@@ -281,6 +291,7 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
         assert_eq!(pixels.pixel_4(8, 32), Some([0, 0, 0, 255]));
 
         device.destroy_bind_group(vp_bg);
+        drop(dummy_cc);
         device.destroy_buffer(vp_buf);
         device.destroy_texture_view(dst_view);
         device.destroy_texture(dst_tex);
@@ -404,6 +415,7 @@ fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
                 },
             ],
         );
+        let dummy_cc = DummyClipChainBuffer::new(&device);
         let vp_bg = device
             .create_bind_group(&BindGroupDescriptor {
                 label: Some("ss scissor vp bg"),
@@ -420,6 +432,14 @@ fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
                     BindSlotEntry {
                         binding: 1,
                         resource: BindSlotResource::TextureView(views[0]),
+                    },
+                    BindSlotEntry {
+                        binding: 2,
+                        resource: BindSlotResource::Buffer {
+                            buffer: dummy_cc.buffer(),
+                            offset: 0,
+                            size: None,
+                        },
                     },
                 ],
             })
@@ -456,6 +476,7 @@ fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
         );
 
         device.destroy_bind_group(vp_bg);
+        drop(dummy_cc);
         device.destroy_buffer(vp_buf);
         device.destroy_texture_view(dst_view);
         device.destroy_texture(dst_tex);

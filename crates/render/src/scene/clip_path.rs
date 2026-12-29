@@ -114,7 +114,9 @@ pub(crate) fn rect_contains(rect: Rect, pt: Point) -> bool {
         && pt.y < rect.bottom()
 }
 
-/// 精确四角椭圆圆角矩形点内判定（供 `ClipShape::RoundedRect` 与 `inset(... round ...)` 共用）。
+/// 精确四角椭圆圆角与 W3C `corner-shape` / `superellipse(K)` 点内判定（供 `ClipShape::RoundedRect` 与 `inset(... round ...)` 共用）。
+///
+/// 逐一核验四角（绝不命中首个角盒即早退），保证对角叶形与大凹角重叠盒下命中测试精确无漏判。
 pub(crate) fn rounded_rect_contains(rect: Rect, corners: CornerRadii, pt: Point) -> bool {
     if !rect_contains(rect, pt) {
         return false;
@@ -130,24 +132,52 @@ pub(crate) fn rounded_rect_contains(rect: Rect, corners: CornerRadii, pt: Point)
     let x1 = f64::from(rect.right());
     let y1 = f64::from(rect.bottom());
 
-    let in_corner = |cx: f64, cy: f64, rx: f64, ry: f64| -> bool {
-        let nx = (x - cx) / rx;
-        let ny = (y - cy) / ry;
-        nx * nx + ny * ny <= 1.0
-    };
     if c.tl.0 > 0.0 && c.tl.1 > 0.0 && x < x0 + c.tl.0 && y < y0 + c.tl.1 {
-        return in_corner(x0 + c.tl.0, y0 + c.tl.1, c.tl.0, c.tl.1);
+        let s = (x - x0) / c.tl.0;
+        let t = (y - y0) / c.tl.1;
+        if !crate::paint::superellipse::point_in_corner_shape(s, t, c.shapes.top_left) {
+            return false;
+        }
     }
     if c.tr.0 > 0.0 && c.tr.1 > 0.0 && x > x1 - c.tr.0 && y < y0 + c.tr.1 {
-        return in_corner(x1 - c.tr.0, y0 + c.tr.1, c.tr.0, c.tr.1);
+        let s = (x1 - x) / c.tr.0;
+        let t = (y - y0) / c.tr.1;
+        if !crate::paint::superellipse::point_in_corner_shape(s, t, c.shapes.top_right) {
+            return false;
+        }
     }
     if c.br.0 > 0.0 && c.br.1 > 0.0 && x > x1 - c.br.0 && y > y1 - c.br.1 {
-        return in_corner(x1 - c.br.0, y1 - c.br.1, c.br.0, c.br.1);
+        let s = (x1 - x) / c.br.0;
+        let t = (y1 - y) / c.br.1;
+        if !crate::paint::superellipse::point_in_corner_shape(s, t, c.shapes.bottom_right) {
+            return false;
+        }
     }
     if c.bl.0 > 0.0 && c.bl.1 > 0.0 && x < x0 + c.bl.0 && y > y1 - c.bl.1 {
-        return in_corner(x0 + c.bl.0, y1 - c.bl.1, c.bl.0, c.bl.1);
+        let s = (x - x0) / c.bl.0;
+        let t = (y1 - y) / c.bl.1;
+        if !crate::paint::superellipse::point_in_corner_shape(s, t, c.shapes.bottom_left) {
+            return false;
+        }
     }
     true
+}
+
+/// 元素边框盒命中判定：声明了非默认 `corner-shape` 时精确裁除凹/凸角外侧缺口，否则保持轴对齐矩形命中。
+pub(crate) fn border_box_hit_contains(
+    local_box: Rect,
+    resolved: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+    local_pt: Point,
+) -> bool {
+    if !rect_contains(local_box, local_pt) {
+        return false;
+    }
+    if visuals.and_then(|v| v.corner_shapes).is_none() {
+        return true;
+    }
+    let corners = CornerRadii::resolve(resolved, visuals, kurbo_rect(local_box));
+    rounded_rect_contains(local_box, corners, local_pt)
 }
 
 fn fill_rule_to_peniko(rule: ClipFillRule) -> Fill {
@@ -201,6 +231,7 @@ fn outset_corner_radii(base: CornerRadii, margin: [f32; 4]) -> CornerRadii {
         tr: (adjust(base.tr.0, mr), adjust(base.tr.1, mt)),
         br: (adjust(base.br.0, mr), adjust(base.br.1, mb)),
         bl: (adjust(base.bl.0, ml), adjust(base.bl.1, mb)),
+        shapes: base.shapes,
     }
 }
 
@@ -280,6 +311,7 @@ fn eval_round_radii(round: Option<ClipRoundRadii>, box_w: f64, box_h: f64) -> Co
         tr: corner(r.top_right),
         br: corner(r.bottom_right),
         bl: corner(r.bottom_left),
+        shapes: zenui_style::cascade::CornerShapes::ROUND,
     }
     .clamp_overlap(box_w, box_h)
 }

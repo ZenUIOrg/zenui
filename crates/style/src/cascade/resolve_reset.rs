@@ -484,6 +484,31 @@ pub(crate) fn reset_property_to_initial(
                 }
             }
         }
+        P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape => {
+            if let Some(ref mut shapes) = style.paint.corner_shapes {
+                match prop {
+                    P::CornerTopLeftShape => {
+                        shapes.top_left = super::corner_shape::CornerShapeVal::ROUND
+                    }
+                    P::CornerTopRightShape => {
+                        shapes.top_right = super::corner_shape::CornerShapeVal::ROUND
+                    }
+                    P::CornerBottomRightShape => {
+                        shapes.bottom_right = super::corner_shape::CornerShapeVal::ROUND
+                    }
+                    P::CornerBottomLeftShape => {
+                        shapes.bottom_left = super::corner_shape::CornerShapeVal::ROUND
+                    }
+                    _ => {}
+                }
+                if shapes.is_all_round() {
+                    style.paint.corner_shapes = None;
+                }
+            }
+        }
         P::OutlineColor => {
             style.paint.outline_color = cur;
             exact_colors.insert(prop, current_color);
@@ -722,6 +747,11 @@ pub(crate) fn reset_property_to_initial(
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius
         | P::BorderEndStartRadius
+        | P::CornerShape
+        | P::CornerStartStartShape
+        | P::CornerStartEndShape
+        | P::CornerEndEndShape
+        | P::CornerEndStartShape
         | P::Border
         | P::BorderInline
         | P::BorderBlock

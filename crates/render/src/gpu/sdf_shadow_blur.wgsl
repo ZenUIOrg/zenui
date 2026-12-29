@@ -16,6 +16,8 @@ struct ShadowVsIn {
     @location(5) params: vec4<f32>,
     // 四角独立圆形阴影半径 [tl, tr, br, bl]（外阴影对应 shadow_corners，inset 对应 hole_corners）。
     @location(6) shadow_radii: vec4<f32>,
+    // [clip_chain_start, clip_chain_count, 0, 0]
+    @location(7) clip_chain: vec4<u32>,
 };
 
 struct ShadowVsOut {
@@ -27,6 +29,8 @@ struct ShadowVsOut {
     @location(4) color: vec4<f32>,
     @location(5) params: vec4<f32>,
     @location(6) shadow_radii: vec4<f32>,
+    @interpolate(flat)
+    @location(7) clip_chain: vec4<u32>,
 };
 
 @vertex
@@ -55,6 +59,7 @@ fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
     out.color = in.color;
     out.params = in.params;
     out.shadow_radii = in.shadow_radii;
+    out.clip_chain = in.clip_chain;
     return out;
 }
 
@@ -214,9 +219,20 @@ fn blurred_rounded_box_alpha(
 @fragment
 fn fs_shadow_blur(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let pos = in.position.xy;
+    let cc_start = in.clip_chain.x;
+    let cc_count = in.clip_chain.y;
     let is_inset = in.params.z > 0.5;
     if is_inset {
-        let mask_cov = shape_coverage_clipped(pos, in.cutout_bounds, in.clip_rect, in.cutout_radii);
+        let mask_cov = shape_coverage_with_clip_chain(
+            pos,
+            in.cutout_bounds,
+            in.clip_rect,
+            in.cutout_radii,
+            in.cutout_radii,
+            vec4<f32>(2.0),
+            cc_start,
+            cc_count,
+        );
         if mask_cov <= 0.0 {
             discard;
         }
@@ -228,11 +244,20 @@ fn fs_shadow_blur(in: ShadowVsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb * alpha, alpha);
     }
 
-    let clip_cov = box_pixel_coverage(pos, in.clip_rect);
+    let clip_cov = clip_chain_only_coverage(pos, in.clip_rect, cc_start, cc_count);
     if clip_cov <= 0.0 {
         discard;
     }
-    let cutout_cov = shape_coverage_clipped(pos, in.cutout_bounds, in.clip_rect, in.cutout_radii);
+    let cutout_cov = shape_coverage_with_clip_chain(
+        pos,
+        in.cutout_bounds,
+        in.clip_rect,
+        in.cutout_radii,
+        in.cutout_radii,
+        vec4<f32>(2.0),
+        cc_start,
+        cc_count,
+    );
     let unmasked_clip_cov = max(clip_cov - cutout_cov, 0.0);
     if unmasked_clip_cov <= 0.0 {
         discard;

@@ -1,7 +1,7 @@
 //! Stage 3C-1 离线多后端 AOT 着色器管线完整性与运行期消费回归测试。
 //!
 //! 覆盖：
-//! - 全部 23 份离线 AOT 生产着色器（47 份 DXIL 入口 + 23 份 MSL 2.3 + 23 份 SPIR-V 1.3）
+//! - 全部 24 份离线 AOT 生产着色器（49 份 DXIL 入口 + 24 份 MSL 2.3 + 24 份 SPIR-V 1.3）
 //!   的清单一致性、`BUNDLE_SHA256`、逐文件 SHA-256、DXBC 零售校验和（拒收 `BYPASS`/`PREVIEW_BYPASS`）、
 //!   `PSV0` 采样器空间与 `ByteAddressBuffer` RAW SRV 约束、MSL 2.3 入口名以及 SPIR-V 1.3 魔数；
 //! - 多片元入口着色器（`isolation_blend`）`payload_for_entries` 精确分流；
@@ -89,11 +89,11 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 }
 
 #[test]
-fn stage3c1_all_23_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
+fn stage3c1_all_24_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     assert_eq!(
         aot_shaders::ALL_SHADERS.len(),
-        23,
-        "expected all 23 production AOT shaders"
+        24,
+        "expected all 24 production AOT shaders"
     );
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -245,8 +245,8 @@ fn stage3c1_all_23_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     }
 
     assert_eq!(
-        total_dxil, 47,
-        "23 shaders have 47 total VS+FS DXIL entries"
+        total_dxil, 49,
+        "24 shaders have 49 total VS+FS DXIL entries"
     );
     assert!(
         total_sampler_heaps >= 10,
@@ -375,6 +375,11 @@ fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejec
                     binding: 1,
                     visibility: ShaderStageFlags::FRAGMENT,
                     kind: BindingSlotKind::Texture2d { filterable: false },
+                },
+                StaticBindSlotEntry {
+                    binding: 2,
+                    visibility: ShaderStageFlags::FRAGMENT,
+                    kind: BindingSlotKind::ReadOnlyStorageBuffer { min_size: 64 },
                 },
             ],
         })
@@ -559,6 +564,15 @@ fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejec
     }
     dev.write_buffer(ubo, 0, &ubo_bytes).expect("write ubo");
 
+    let cc_buf = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("stage3c1 clip chain"),
+            size: 64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        })
+        .expect("cc buf");
+    dev.write_buffer(cc_buf, 0, &[0_u8; 64]).expect("write cc");
+
     let vp_bg = dev
         .create_bind_group(&BindGroupDescriptor {
             label: Some("stage3c1 vp bg"),
@@ -575,6 +589,14 @@ fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejec
                 BindSlotEntry {
                     binding: 1,
                     resource: BindSlotResource::TextureView(dummy_mask_view),
+                },
+                BindSlotEntry {
+                    binding: 2,
+                    resource: BindSlotResource::Buffer {
+                        buffer: cc_buf,
+                        offset: 0,
+                        size: None,
+                    },
                 },
             ],
         })
@@ -612,6 +634,7 @@ fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejec
 
     // Strict child-before-parent cleanup & leak check.
     dev.destroy_bind_group(vp_bg);
+    dev.destroy_buffer(cc_buf);
     dev.destroy_buffer(ubo);
     dev.destroy_texture_view(dummy_mask_view);
     dev.destroy_texture(dummy_mask);

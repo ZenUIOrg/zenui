@@ -23,6 +23,15 @@
       "samplers": []
     },
     {
+      "name": "sdf_quad_affine",
+      "parts": ["sdf_common.wgsl", "sdf_quad_affine.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_quad_affine" },
+        { "stage": "fragment", "name": "fs_quad_affine" }
+      ],
+      "samplers": []
+    },
+    {
       "name": "sdf_shadow_ring",
       "parts": ["sdf_common.wgsl", "sdf_shadow_ring.wgsl"],
       "entry_points": [

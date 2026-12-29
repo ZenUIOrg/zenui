@@ -18,6 +18,7 @@ use zenui_gpu::{
 };
 
 use super::PlatformDevice;
+use super::clip_chain::DummyClipChainBuffer;
 use super::clip_mask::{
     ClipMaskPool, ClipMaskSlot, VIEWPORT_UNIFORM_SIZE, ViewportClipParams,
     pack_viewport_uniform_full,
@@ -54,6 +55,7 @@ pub(super) struct NativeVectorEngine {
     iso: IsolationLayerEngine,
     clips: ClipMaskPool,
     strips: SparseStripPipelines,
+    dummy_clip_chain: DummyClipChainBuffer,
     // 同帧单调增量上传 `ViewportUniform` 与精灵实例缓冲，超容时延迟退役旧块至下帧初再释放。
     ubo_align: u64,
     vp_ubo_buffer: Option<BufferId>,
@@ -103,6 +105,7 @@ impl NativeVectorEngine {
             iso: IsolationLayerEngine::new(device, format),
             clips: ClipMaskPool::new(device),
             strips: SparseStripPipelines::new(device, format, vp_bgl, atlas_bgl),
+            dummy_clip_chain: DummyClipChainBuffer::new(device),
             ubo_align,
             vp_ubo_buffer: None,
             vp_ubo_cap: 0,
@@ -233,6 +236,14 @@ impl NativeVectorEngine {
                     BindSlotEntry {
                         binding: 1,
                         resource: BindSlotResource::TextureView(clip_mask_view),
+                    },
+                    BindSlotEntry {
+                        binding: 2,
+                        resource: BindSlotResource::Buffer {
+                            buffer: self.dummy_clip_chain.buffer(),
+                            offset: 0,
+                            size: None,
+                        },
                     },
                 ],
             })

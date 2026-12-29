@@ -3177,17 +3177,24 @@ fn s03_per_corner_elliptical_radius_per_side_inset_borders_and_outline_styles() 
     let yellow = bgra([255, 255, 0, 255]);
 
     // 1. Elliptical asymmetric corner radius: rx=32, ry=14 on top-left; sharp 0 on top-right.
-    //    At (x+15, y+1): dx=16.5, dy=12.5 => (16.5/32)^2 + (12.5/14)^2 = 1.063 > 1 (outside 32/14 ellipse,
-    //    yet strictly past x=14 so a circular 14px radius would be red!).
+    //    At (x+15, y+0): pixel [15..16, 0..1] has closest corner (16, 1) => (16/32)^2 + (13/14)^2 = 1.112 > 1
+    //    (100% strictly outside the 32/14 ellipse, yet strictly past x=14 so a circular 14px radius would be solid red).
+    //    At (x+15, y+1): pixel [15..16, 1..2] has bottom-right corner (16, 2) => (16/32)^2 + (12/14)^2 = 0.985 < 1
+    //    (exact analytic coverage ~3.0%, so B/G >= 245 vs 0 for a circular 14px radius).
     let el = sc
         .node(snap.find_label("Elliptical").unwrap().id())
         .unwrap()
         .rect();
     assert_eq!(px.at((el.x + 2.0) as u32, (el.y + 2.0) as u32), white);
     assert_eq!(
-        px.at((el.x + 15.0) as u32, (el.y + 1.0) as u32),
+        px.at((el.x + 15.0) as u32, el.y as u32),
         white,
-        "horizontal ellipse radius 32 cuts at x+15"
+        "horizontal ellipse radius 32 cuts cleanly outside at (x+15, y)"
+    );
+    let edge_px = px.at((el.x + 15.0) as u32, (el.y + 1.0) as u32);
+    assert!(
+        edge_px[0] >= 245 && edge_px[1] >= 245 && edge_px[2] == 255,
+        "horizontal ellipse radius 32 leaves ~3% analytic AA tip at (x+15, y+1), got {edge_px:?}"
     );
     assert_eq!(
         px.at((el.x + 2.0) as u32, (el.y + 18.0) as u32),
@@ -9914,3 +9921,5 @@ mod stage3b2d_render_graph_v3_zero_vello;
 mod stage3c1_aot_shader_pipeline;
 #[path = "gpu_suites/stage4a1_dual_path_text_and_dithering.rs"]
 mod stage4a1_dual_path_text_and_dithering;
+#[path = "gpu_suites/stage4a2_extended_analytic_geometry.rs"]
+mod stage4a2_extended_analytic_geometry;

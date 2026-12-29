@@ -176,8 +176,8 @@ fn destroy_before_submit_preserves_descriptors_fixup_barriers_and_uploads() {
     assert!(dev.signal_and_wait_fence(5_000).expect("idle fence"));
 
     let (w, h) = (16u32, 16u32);
-    let (vp_layout, vp_ubo, clip_tex, clip_view, vp_bg) =
-        create_vp_group0(&dev, true, &make_vp_uniform_bytes(w, h, [0.0; 4]));
+    let vp = create_vp_group0(&dev, true, &make_vp_uniform_bytes(w, h, [0.0; 4]));
+    let (vp_layout, vp_bg) = (vp.layout, vp.bg);
 
     let sprite_layout = dev
         .create_bind_slot_layout(&StaticBindLayoutDescriptor {
@@ -243,7 +243,7 @@ fn destroy_before_submit_preserves_descriptors_fixup_barriers_and_uploads() {
                 sha256: None,
             },
             vertex_buffers: &[VertexBufferLayout {
-                array_stride: 80,
+                array_stride: 96,
                 step_mode: VertexStepMode::Instance,
                 attributes: &[
                     VertexAttribute {
@@ -270,6 +270,11 @@ fn destroy_before_submit_preserves_descriptors_fixup_barriers_and_uploads() {
                         format: VertexFormat::Float32x4,
                         offset: 64,
                         shader_location: 4,
+                    },
+                    VertexAttribute {
+                        format: VertexFormat::Uint32x4,
+                        offset: 80,
+                        shader_location: 5,
                     },
                 ],
             }],
@@ -341,17 +346,18 @@ fn destroy_before_submit_preserves_descriptors_fixup_barriers_and_uploads() {
     let inst_buf = dev
         .create_buffer(&BufferDescriptor {
             label: Some("sprite inst"),
-            size: 80,
+            size: 96,
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
         })
         .expect("inst");
-    let inst_bytes = f32s_to_bytes(&[
+    let mut inst_bytes = f32s_to_bytes(&[
         0.0, 0.0, 16.0, 0.0, // origin_axis_x
         0.0, 16.0, 0.0, 1.0, // axis_y, nearest, is_color=1.0
         0.0, 0.0, 1.0, 1.0, // uv_rect
         0.0, 0.0, 16.0, 16.0, // clip_rect
         1.0, 1.0, 1.0, 1.0, // color
     ]);
+    inst_bytes.extend_from_slice(&[0u8; 16]);
     dev.write_buffer(inst_buf, 0, &inst_bytes)
         .expect("write inst");
 
@@ -436,11 +442,7 @@ fn destroy_before_submit_preserves_descriptors_fixup_barriers_and_uploads() {
     dev.destroy_sampler(lin);
     dev.destroy_sampler(near);
     dev.destroy_bind_slot_layout(sprite_layout);
-    dev.destroy_bind_group(vp_bg);
-    dev.destroy_texture_view(clip_view);
-    dev.destroy_texture(clip_tex);
-    dev.destroy_buffer(vp_ubo);
-    dev.destroy_bind_slot_layout(vp_layout);
+    vp.destroy(&dev);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }
 
@@ -617,8 +619,8 @@ fn placed_heap_partial_copy_and_re_aliasing_still_enforce_clear_or_discard() {
 fn sparse_strips_raw_srv_offset16_and_shadow_blur_3d_lut_draw_exact_pixels() {
     let dev = warp_device();
     let (w, h) = (32u32, 32u32);
-    let (vp_layout, vp_ubo, clip_tex, clip_view, vp_bg) =
-        create_vp_group0(&dev, true, &make_vp_uniform_bytes(w, h, [0.0; 4]));
+    let vp = create_vp_group0(&dev, true, &make_vp_uniform_bytes(w, h, [0.0; 4]));
+    let (vp_layout, vp_bg) = (vp.layout, vp.bg);
 
     // 1. `sparse_strips_main` 使用 offset=16 的 `ByteAddressBuffer` RAW SRV 绘制纯色条带并验证像素。
     let ss_layout = dev
@@ -945,7 +947,7 @@ fn sparse_strips_raw_srv_offset16_and_shadow_blur_3d_lut_draw_exact_pixels() {
                 sha256: None,
             },
             vertex_buffers: &[VertexBufferLayout {
-                array_stride: 112,
+                array_stride: 128,
                 step_mode: VertexStepMode::Instance,
                 attributes: &[
                     VertexAttribute {
@@ -983,6 +985,11 @@ fn sparse_strips_raw_srv_offset16_and_shadow_blur_3d_lut_draw_exact_pixels() {
                         offset: 96,
                         shader_location: 6,
                     },
+                    VertexAttribute {
+                        format: VertexFormat::Uint32x4,
+                        offset: 112,
+                        shader_location: 7,
+                    },
                 ],
             }],
             topology: PrimitiveTopology::TriangleStrip,
@@ -998,11 +1005,11 @@ fn sparse_strips_raw_srv_offset16_and_shadow_blur_3d_lut_draw_exact_pixels() {
     let sh_vb = dev
         .create_buffer(&BufferDescriptor {
             label: Some("shadow vb"),
-            size: 112,
+            size: 128,
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
         })
         .expect("sh vb");
-    let sh_bytes = f32s_to_bytes(&[
+    let mut sh_bytes = f32s_to_bytes(&[
         6.0, 6.0, 26.0, 26.0, // shadow_bounds
         0.0, 0.0, 32.0, 32.0, // clip_rect
         0.0, 0.0, 0.0, 0.0, // cutout_bounds (empty so full shadow visible)
@@ -1011,6 +1018,7 @@ fn sparse_strips_raw_srv_offset16_and_shadow_blur_3d_lut_draw_exact_pixels() {
         2.0, 6.0, 0.0, 0.0, // sigma=2.0, pad=6.0, outer
         4.0, 0.0, 0.0, 0.0, // 仅左上角 r/sigma = 2.0 <= 4.0 采样 3D R16Float LUT
     ]);
+    sh_bytes.extend_from_slice(&[0u8; 16]);
     dev.write_buffer(sh_vb, 0, &sh_bytes).expect("write sh vb");
 
     let render_shadow_sample = || -> [u8; 4] {
@@ -1065,11 +1073,7 @@ fn sparse_strips_raw_srv_offset16_and_shadow_blur_3d_lut_draw_exact_pixels() {
     dev.destroy_buffer(paints_buf);
     dev.destroy_buffer(alphas_buf);
     dev.destroy_bind_slot_layout(ss_layout);
-    dev.destroy_bind_group(vp_bg);
-    dev.destroy_texture_view(clip_view);
-    dev.destroy_texture(clip_tex);
-    dev.destroy_buffer(vp_ubo);
-    dev.destroy_bind_slot_layout(vp_layout);
+    vp.destroy(&dev);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }
 

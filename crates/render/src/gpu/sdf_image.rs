@@ -24,21 +24,26 @@ use zenui_style::cascade::ImageRenderingVal;
 use super::PlatformDevice;
 use super::aot_shaders;
 use super::atlas_pool::SharedAtlasSamplers;
-use super::sdf_backdrop::all_rounded_clips_contain;
+use super::clip_chain::{
+    ClipChainArena, ClipChainNode, build_pruned_clip_chain, tier0_phys_radii_and_p,
+};
+use super::sdf_atlas::{AtlasSlot, SdfMaskAtlas};
 use super::sdf_foreground::ForegroundPrim;
-use super::sdf_pipeline::{QuadInstance, rgba_to_target_f32};
-use super::sdf_planner::{circular_phys_radii, intersect_rect4};
-use super::{ImageTextureStats, RenderError, RenderPalette};
+use super::sdf_pipeline::{QuadInstance, SpriteInstance, rgba_to_target_f32};
+use super::sdf_planner::intersect_rect4;
+use super::{ImageTextureStats, RenderError, RenderPalette, resolve_color};
+use crate::icon::{ICON_DESIGN_SIZE, IconElement};
 use crate::image::{ImageAsset, ImageElement, ImageHandle};
+use crate::paint::superellipse::pack_corner_p_pair;
 use crate::paint::{CornerRadii, PaintFrame};
-use crate::scene::{PaintVisuals, ResolvedStyle};
+use crate::scene::{IconPaint, PaintVisuals, ResolvedStyle};
 
 /// 图像纹理常驻缓存上限；超出时按最近最少使用驱逐非本帧纹理，避免长生命周期图片流泄漏显存。
 const MAX_RESIDENT_IMAGE_TEXTURES: usize = 512;
 
-pub(super) const IMAGE_STRIDE: u64 = 112;
+pub(super) const IMAGE_STRIDE: u64 = 144;
 
-const IMAGE_ATTRS: [VertexAttribute; 7] = [
+const IMAGE_ATTRS: [VertexAttribute; 9] = [
     VertexAttribute {
         format: VertexFormat::Float32x4,
         offset: 0,
@@ -74,9 +79,19 @@ const IMAGE_ATTRS: [VertexAttribute; 7] = [
         offset: 96,
         shader_location: 6,
     },
+    VertexAttribute {
+        format: VertexFormat::Float32x4,
+        offset: 112,
+        shader_location: 7,
+    },
+    VertexAttribute {
+        format: VertexFormat::Uint32x4,
+        offset: 128,
+        shader_location: 8,
+    },
 ];
 
-/// 单个原生 2D 图像 / 外部纹理实例（112 B 顶点数据 + 图像资源键）。
+/// 单个原生 2D 图像 / 外部纹理实例（144 B 顶点数据 + 图像资源键）。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ImageInstance {
     /// 指向 `GpuRenderer::images` 中的图像内容身份 ID（用于绑定 `@group(1)`）。
@@ -87,7 +102,7 @@ pub(super) struct ImageInstance {
     pub(super) clip_rect: [f32; 4],
     /// 内容盒物理边界 `[bx0, by0, bx1, by1]`（四角精确解析圆角裁剪框）。
     pub(super) content_bounds: [f32; 4],
-    /// 四角圆形物理圆角半径 `[tl, tr, br, bl]`。
+    /// 四角水平物理圆角半径 `[tl, tr, br, bl]`。
     pub(super) radii: [f32; 4],
     /// 映射至 `bounds` 的归一化源 UV `[u0, v0, u1, v1]`。
     pub(super) uv_rect: [f32; 4],
@@ -95,6 +110,10 @@ pub(super) struct ImageInstance {
     pub(super) params: [f32; 4],
     /// 半纹素 UV 夹紧边界 `[min_u, min_v, max_u, max_v]`。
     pub(super) uv_clamp: [f32; 4],
+    /// 四角垂直物理圆角半径 `[tl, tr, br, bl]`。
+    pub(super) radii_y: [f32; 4],
+    /// `[clip_chain_start, clip_chain_count, pack_p(tl, tr), pack_p(br, bl)]`。
+    pub(super) shape_clip: [u32; 4],
 }
 
 /// 按 CSS Borders 3 规则对四角圆角做等比防重叠夹紧，满足 `sdf_common.wgsl::shape_box_area` 互不相交前提。
@@ -177,10 +196,14 @@ pub(super) fn pack_image(out: &mut Vec<u8>, img: ImageInstance) {
         img.uv_rect,
         img.params,
         img.uv_clamp,
+        img.radii_y,
     ] {
         for f in v {
             out.extend_from_slice(&f.to_le_bytes());
         }
+    }
+    for u in img.shape_clip {
+        out.extend_from_slice(&u.to_le_bytes());
     }
 }
 
@@ -353,6 +376,7 @@ pub(super) fn encode_external_surface_lease_draw(
     let h = (dst_rect[3] - dst_rect[1]).max(0.0);
     let clamped_radii = clamp_box_radii(w, h, radii);
     let (uv_rect, uv_clamp) = external_uv_and_clamp(desc.width, desc.height, desc.source_crop);
+    let p_arr = clamped_radii.map(|r| if r > 1e-6 { 2.0_f32 } else { 0.0_f32 });
     let inst = ImageInstance {
         texture_id: lease.handle().id(),
         bounds: dst_rect,
@@ -377,6 +401,13 @@ pub(super) fn encode_external_surface_lease_draw(
             opacity.clamp(0.0, 1.0),
         ],
         uv_clamp,
+        radii_y: clamped_radii,
+        shape_clip: [
+            0,
+            0,
+            pack_corner_p_pair(p_arr[0], p_arr[1]),
+            pack_corner_p_pair(p_arr[2], p_arr[3]),
+        ],
     };
     let mut bytes = Vec::with_capacity(IMAGE_STRIDE as usize);
     pack_image(&mut bytes, inst);
@@ -447,7 +478,7 @@ pub(super) fn encode_external_surface_lease_draw(
     Ok((ext_bg, inst_buf))
 }
 
-/// 将 2D 图像叶节点（含 `object-fit`、圆形四角解析圆角裁剪与占位框）降级为原生 SDF 实例。
+/// 将 2D 图像叶节点（含 `object-fit`、椭圆/凸超椭圆四角解析圆角裁剪、共享 `ClipChain` 与占位框）降级为原生 SDF 实例。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_image_foreground(
     image: &ImageElement,
@@ -457,7 +488,9 @@ pub(super) fn emit_image_foreground(
     ty: f32,
     target_is_linear_fp16: bool,
     clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
+    ancestor_clips: &[ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     palette: RenderPalette,
@@ -483,13 +516,15 @@ pub(super) fn emit_image_foreground(
         f64::from(content.bottom()),
     );
     let corners = CornerRadii::resolve(style, visuals, clip);
-    let phys_radii = circular_phys_radii(corners, sx, sy)?;
+    let (rx, ry, cp) = tier0_phys_radii_and_p(corners, sx, sy)?;
     let content_phys = [
         (clip.x0 as f32) * sx + tx,
         (clip.y0 as f32) * sy + ty,
         (clip.x1 as f32) * sx + tx,
         (clip.y1 as f32) * sy + ty,
     ];
+    let p_lo = pack_corner_p_pair(cp[0], cp[1]);
+    let p_hi = pack_corner_p_pair(cp[2], cp[3]);
 
     if let Some(asset) = image.asset()
         && !image.is_placeholder()
@@ -518,20 +553,24 @@ pub(super) fn emit_image_foreground(
         if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
             return Some([0.0; 4]);
         }
-        if !rounded_clips.is_empty() {
-            let check_radii = if (geom_phys[0] - content_phys[0]).abs() <= 1e-3
-                && (geom_phys[1] - content_phys[1]).abs() <= 1e-3
-                && (geom_phys[2] - content_phys[2]).abs() <= 1e-3
-                && (geom_phys[3] - content_phys[3]).abs() <= 1e-3
-            {
-                phys_radii
-            } else {
-                [0.0; 4]
-            };
-            if !all_rounded_clips_contain(rounded_clips, geom_phys, check_radii) {
-                return None;
-            }
-        }
+        let same_box = (geom_phys[0] - content_phys[0]).abs() <= 1e-3
+            && (geom_phys[1] - content_phys[1]).abs() <= 1e-3
+            && (geom_phys[2] - content_phys[2]).abs() <= 1e-3
+            && (geom_phys[3] - content_phys[3]).abs() <= 1e-3;
+        let (check_rx, check_ry, check_cp) = if same_box {
+            (rx, ry, cp)
+        } else {
+            ([0.0; 4], [0.0; 4], [0.0; 4])
+        };
+        let cc_ref = build_pruned_clip_chain(
+            ancestor_clips,
+            geom_phys,
+            check_rx,
+            check_ry,
+            check_cp,
+            clip_dedup_floor,
+            clip_arena,
+        )?;
         let u0 = (gx0 - dest.x) / dest.width;
         let v0 = (gy0 - dest.y) / dest.height;
         let u1 = (gx1 - dest.x) / dest.width;
@@ -549,7 +588,7 @@ pub(super) fn emit_image_foreground(
             bounds: geom_phys,
             clip_rect: clip_phys,
             content_bounds: content_phys,
-            radii: phys_radii,
+            radii: rx,
             uv_rect: [u0, v0, u1, v1],
             params: [
                 use_linear,
@@ -558,36 +597,257 @@ pub(super) fn emit_image_foreground(
                 1.0,
             ],
             uv_clamp: [0.0, 0.0, 1.0, 1.0],
+            radii_y: ry,
+            shape_clip: [cc_ref.start, cc_ref.count, p_lo, p_hi],
         });
         prims.push(ForegroundPrim::Image(ii));
         return Some(clipped);
     }
 
     // 占位图像：与 `paint::paint_image` 一致，绘制 `palette.control` 底色 + 内裁 `0.5px` `palette.border` 边框。
-    let has_radius = phys_radii.iter().any(|&r| r > 0.0);
-    if has_radius && (sx - sy).abs() > 1e-4 {
-        return None;
-    }
-    if !rounded_clips.is_empty()
-        && !all_rounded_clips_contain(rounded_clips, content_phys, phys_radii)
-    {
-        return None;
-    }
     let clipped = intersect_rect4(content_phys, clip_phys);
     if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
         return Some([0.0; 4]);
     }
+    let cc_ref = build_pruned_clip_chain(
+        ancestor_clips,
+        content_phys,
+        rx,
+        ry,
+        cp,
+        clip_dedup_floor,
+        clip_arena,
+    )?;
     let qi = quads.len();
     quads.push(QuadInstance {
         bounds: content_phys,
         clip_rect: clip_phys,
-        radii: phys_radii,
+        radii: rx,
         border_widths: [0.5 * sy, 0.5 * sx, 0.5 * sy, 0.5 * sx],
         bg_color: rgba_to_target_f32(palette.control, target_is_linear_fp16),
         border_or_bg2: rgba_to_target_f32(palette.border, target_is_linear_fp16),
         extra: [0.0; 4],
+        radii_y: ry,
+        shape_clip: [cc_ref.start, cc_ref.count, p_lo, p_hi],
     });
     prims.push(ForegroundPrim::Quad(qi));
+    Some(clipped)
+}
+
+/// 经单源图标着色规则解析后的单色矢量图标绘制参数（`emit_icon_sprite` 与合成器离载共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedIconSpritePaint {
+    pub(crate) rgba: [u8; 4],
+    pub(crate) fill_explicit: bool,
+    pub(crate) stroke_explicit: bool,
+    pub(crate) has_fill: bool,
+    pub(crate) has_stroke: bool,
+}
+
+/// 解析图标的单色精灵着色参数：
+/// - `Ok(Some(paint))`：可作为单色矢量精灵光栅化；
+/// - `Ok(None)`：全透明无可见像素；
+/// - `Err(())`：多色或半透明多路径重叠，须回退 Tier-1。
+pub(crate) fn resolve_icon_sprite_paint(
+    icon: &IconElement,
+    style: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+    palette: RenderPalette,
+) -> Result<Option<ResolvedIconSpritePaint>, ()> {
+    let base_color = style.text_color().map_or(palette.text, resolve_color);
+    let fill_override = visuals.map_or(&IconPaint::Unset, |v| &v.fill);
+    let stroke_override = visuals.map_or(&IconPaint::Unset, |v| &v.stroke);
+    let fill_paint = fill_override.resolve_with_current(base_color, resolve_color);
+    let stroke_paint = stroke_override.resolve_with_current(base_color, resolve_color);
+    let fill_explicit = !matches!(fill_override, IconPaint::Unset);
+    let stroke_explicit = !matches!(stroke_override, IconPaint::Unset);
+
+    let mut active_color: Option<[u8; 4]> = None;
+    let mut draw_ops = 0_u32;
+    let mut has_fill = false;
+    let mut has_stroke = false;
+    for path in icon.shape().paths() {
+        let should_fill = path.is_filled() || fill_explicit;
+        let should_stroke = !path.is_filled() || stroke_explicit;
+        if should_fill
+            && let Some(fp) = fill_paint
+            && fp[3] > 0
+        {
+            if let Some(prev) = active_color
+                && prev != fp
+            {
+                return Err(());
+            }
+            active_color = Some(fp);
+            has_fill = true;
+            draw_ops += 1;
+        }
+        if should_stroke
+            && icon.stroke() > 0.0
+            && let Some(sp) = stroke_paint
+            && sp[3] > 0
+        {
+            if let Some(prev) = active_color
+                && prev != sp
+            {
+                return Err(());
+            }
+            active_color = Some(sp);
+            has_stroke = true;
+            draw_ops += 1;
+        }
+    }
+    let Some(icon_rgba) = active_color else {
+        return Ok(None);
+    };
+    if draw_ops > 1 && icon_rgba[3] < 255 {
+        return Err(());
+    }
+    Ok(Some(ResolvedIconSpritePaint {
+        rgba: icon_rgba,
+        fill_explicit,
+        stroke_explicit,
+        has_fill,
+        has_stroke,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_icon_sprite(
+    icon: &IconElement,
+    world_phys: [f32; 6],
+    is_axis_aligned_positive: bool,
+    target_is_linear_fp16: bool,
+    clip_phys: [f32; 4],
+    ancestor_clips: &[ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
+    style: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+    palette: RenderPalette,
+    atlas: &mut SdfMaskAtlas,
+    sprites: &mut Vec<SpriteInstance>,
+    prims: &mut Vec<ForegroundPrim>,
+) -> Option<[f32; 4]> {
+    let icon_scale = icon.scale();
+    if !(icon_scale.is_finite() && icon_scale > 0.0) {
+        return Some([0.0; 4]);
+    }
+    let [a, b, c, d, tx, ty] = world_phys;
+    let scale_x_sq = a * a + b * b;
+    let scale_y_sq = c * c + d * d;
+    let dot_xy = a * c + b * d;
+    if !(scale_x_sq.is_finite()
+        && scale_y_sq.is_finite()
+        && dot_xy.is_finite()
+        && scale_x_sq > 1e-8
+        && scale_y_sq > 1e-8)
+    {
+        return None;
+    }
+    let phys_s = scale_x_sq.sqrt();
+    let phys_sy = scale_y_sq.sqrt();
+    if (phys_s - phys_sy).abs() > 1e-3 * phys_s.max(1.0) || dot_xy.abs() > 1e-3 * scale_x_sq {
+        return None;
+    }
+
+    let paint = match resolve_icon_sprite_paint(icon, style, visuals, palette) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Some([0.0; 4]),
+        Err(()) => return None,
+    };
+    let icon_rgba = paint.rgba;
+
+    let slot = atlas.get_or_rasterize_icon(
+        icon,
+        phys_s,
+        paint.fill_explicit,
+        paint.stroke_explicit,
+        paint.has_fill,
+        paint.has_stroke,
+    )?;
+    let AtlasSlot::Occupied(ar) = slot else {
+        return Some([0.0; 4]);
+    };
+
+    let rect = icon.rect();
+    let side = ICON_DESIGN_SIZE * icon_scale;
+    let origin_x = rect.x + (rect.width - side) * 0.5;
+    let origin_y = rect.y + (rect.height - side) * 0.5;
+    let p_orig_x = a * origin_x + c * origin_y + tx;
+    let p_orig_y = b * origin_x + d * origin_y + ty;
+
+    let int_aligned = is_axis_aligned_positive
+        && (p_orig_x - p_orig_x.round()).abs() < 1e-3
+        && (p_orig_y - p_orig_y.round()).abs() < 1e-3;
+
+    let (origin, axis_x, axis_y, uv_rect, use_linear) = if int_aligned {
+        let ox = p_orig_x.round() + f32::from(ar.bearing_x);
+        let oy = p_orig_y.round() + f32::from(ar.bearing_y);
+        (
+            [ox, oy],
+            [f32::from(ar.w), 0.0],
+            [0.0, f32::from(ar.h)],
+            ar.uv_tight(),
+            0.0_f32,
+        )
+    } else {
+        let ux = [a / phys_s, b / phys_s];
+        let uy = [c / phys_s, d / phys_s];
+        let lx0 = f32::from(ar.bearing_x) - 1.0;
+        let ly0 = f32::from(ar.bearing_y) - 1.0;
+        let ew = f32::from(ar.w) + 2.0;
+        let eh = f32::from(ar.h) + 2.0;
+        let ox = p_orig_x + lx0 * ux[0] + ly0 * uy[0];
+        let oy = p_orig_y + lx0 * ux[1] + ly0 * uy[1];
+        (
+            [ox, oy],
+            [ew * ux[0], ew * ux[1]],
+            [eh * uy[0], eh * uy[1]],
+            ar.uv_padded(),
+            1.0_f32,
+        )
+    };
+
+    let c0 = origin;
+    let c1 = [origin[0] + axis_x[0], origin[1] + axis_x[1]];
+    let c2 = [origin[0] + axis_y[0], origin[1] + axis_y[1]];
+    let c3 = [
+        origin[0] + axis_x[0] + axis_y[0],
+        origin[1] + axis_x[1] + axis_y[1],
+    ];
+    let sprite_aabb = [
+        c0[0].min(c1[0]).min(c2[0]).min(c3[0]),
+        c0[1].min(c1[1]).min(c2[1]).min(c3[1]),
+        c0[0].max(c1[0]).max(c2[0]).max(c3[0]),
+        c0[1].max(c1[1]).max(c2[1]).max(c3[1]),
+    ];
+    let clipped = intersect_rect4(sprite_aabb, clip_phys);
+    if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
+        return Some([0.0; 4]);
+    }
+    let cc_ref = build_pruned_clip_chain(
+        ancestor_clips,
+        sprite_aabb,
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+        clip_dedup_floor,
+        clip_arena,
+    )?;
+
+    let si = sprites.len();
+    sprites.push(SpriteInstance {
+        page_kind: ar.kind,
+        page: ar.page,
+        origin_axis_x: [origin[0], origin[1], axis_x[0], axis_x[1]],
+        axis_y_flags: [axis_y[0], axis_y[1], use_linear, 0.0],
+        uv_rect,
+        clip_rect: clip_phys,
+        color: rgba_to_target_f32(icon_rgba, target_is_linear_fp16),
+        clip_chain: [cc_ref.start, cc_ref.count, 0, 0],
+    });
+    prims.push(ForegroundPrim::Sprite(si));
     Some(clipped)
 }
 

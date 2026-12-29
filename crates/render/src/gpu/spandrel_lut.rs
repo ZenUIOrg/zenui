@@ -878,6 +878,7 @@ mod tests {
                 color: [0.0, 0.0, 0.0, 0.65],
                 params: [6.0, 23.0, 0.0, 0.0],
                 shadow_radii: [12.0; 4],
+                clip_chain: [0; 4],
             },
             // 精确接缝 `r/σ = 4.0` (r=16, sigma=4)
             ShadowInstance {
@@ -890,6 +891,7 @@ mod tests {
                 color: [0.1, 0.2, 0.8, 0.75],
                 params: [4.0, 16.0, 0.0, 0.0],
                 shadow_radii: [16.0; 4],
+                clip_chain: [0; 4],
             },
             // 大半径 `r/σ = 10.0` (r=30, sigma=3 -> GL10 路径) + 非对称四角
             ShadowInstance {
@@ -902,6 +904,7 @@ mod tests {
                 color: [0.8, 0.1, 0.1, 0.7],
                 params: [3.0, 13.0, 0.0, 0.0],
                 shadow_radii: [30.0, 6.0, 18.0, 0.0],
+                clip_chain: [0; 4],
             },
             // 模糊 `inset` 内阴影（四角非对称）
             ShadowInstance {
@@ -914,6 +917,7 @@ mod tests {
                 color: [0.9, 0.0, 0.2, 0.8],
                 params: [5.0, 0.0, 1.0, 0.0],
                 shadow_radii: [10.0, 2.0, 6.0, 0.0],
+                clip_chain: [0; 4],
             },
         ];
         for sh in cases {

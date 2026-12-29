@@ -25,6 +25,7 @@ mod scrollbar;
 mod shadow;
 mod shape;
 mod sink;
+pub(crate) mod superellipse;
 mod text_effects;
 
 pub(crate) use mask::encode_mask_layer_offscreen;

@@ -10,9 +10,10 @@ use taffy::prelude::{Layout as TaffyLayout, LengthPercentage as TaffyLP, Style};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundLayers, BackgroundRepeatVal, BlendModeVal, BorderRadii,
     BorderStyleVal, BoxShadowLayer, ClipPathVal, ColorRgba, CompiledCurrentColorExpr,
-    ComputedStyle, FilterOp, FixedPercent, FixedPx, ImageRenderingVal, LengthPercentage,
-    LengthPercentageOrAuto, MaskLayers, ResolveOutput, StandardProperty, TextDecorationLineFlags,
-    TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer, TransformBoxVal,
+    ComputedStyle, CornerShapes, FilterOp, FixedPercent, FixedPx, ImageRenderingVal,
+    LengthPercentage, LengthPercentageOrAuto, MaskLayers, ResolveOutput, StandardProperty,
+    TextDecorationLineFlags, TextDecorationStyleVal, TextDecorationThicknessVal, TextShadowLayer,
+    TransformBoxVal,
 };
 use zenui_style::{BorderStyle, Color};
 
@@ -185,6 +186,8 @@ pub(crate) struct PaintVisuals {
     pub(crate) corner_radii_x: Option<BorderRadii>,
     /// 椭圆垂直半径（仅在显式声明 `/` 纵轴半径时有值）。
     pub(crate) corner_radii_y: Option<BorderRadii>,
+    /// W3C CSS Borders 4 四角 `corner-shape`（仅存在非默认 `round` 时有值）。
+    pub(crate) corner_shapes: Option<CornerShapes>,
     /// 逐边边框颜色 `[top, right, bottom, left]`；`None` 项表示保留内建控件边框色 `palette.border`（不经由标量 `ResolvedStyle.border_color`）。
     pub(crate) border_colors: Option<[Option<Color>; 4]>,
     /// 逐边边框样式 `[top, right, bottom, left]`（存在非实线或混合样式时有值）。
@@ -257,6 +260,7 @@ impl Default for PaintVisuals {
         Self {
             corner_radii_x: None,
             corner_radii_y: None,
+            corner_shapes: None,
             border_colors: None,
             border_styles: None,
             outline_style: BorderStyleVal::Solid,
@@ -298,6 +302,7 @@ impl PaintVisuals {
     pub(crate) fn is_default(&self) -> bool {
         self.corner_radii_x.is_none()
             && self.corner_radii_y.is_none()
+            && self.corner_shapes.is_none()
             && self.border_colors.is_none()
             && self.border_styles.is_none()
             && self.outline_style == BorderStyleVal::Solid
@@ -523,6 +528,35 @@ pub(super) fn overlay_borders_and_radii(
             resolved.radius_full = false;
             resolved.radius_lp = None;
         }
+    }
+
+    // 3b. W3C CSS Borders 4 四角 `corner-shape` / `superellipse(K)`。
+    let cs_tl = should_apply(out, P::CornerTopLeftShape);
+    let cs_tr = should_apply(out, P::CornerTopRightShape);
+    let cs_br = should_apply(out, P::CornerBottomRightShape);
+    let cs_bl = should_apply(out, P::CornerBottomLeftShape);
+    if cs_tl || cs_tr || cs_br || cs_bl {
+        let src = p.corner_shapes_or_default();
+        let prev = if is_animation_overlay {
+            vis.corner_shapes.unwrap_or(CornerShapes::ROUND)
+        } else {
+            CornerShapes::ROUND
+        };
+        let merged = CornerShapes {
+            top_left: if cs_tl { src.top_left } else { prev.top_left },
+            top_right: if cs_tr { src.top_right } else { prev.top_right },
+            bottom_right: if cs_br {
+                src.bottom_right
+            } else {
+                prev.bottom_right
+            },
+            bottom_left: if cs_bl {
+                src.bottom_left
+            } else {
+                prev.bottom_left
+            },
+        };
+        vis.corner_shapes = (!merged.is_all_round()).then_some(merged);
     }
 }
 

@@ -154,6 +154,10 @@ pub fn property_differs(a: &ComputedStyle, b: &ComputedStyle, prop: AnimatablePr
         | P::BorderTopRightRadius
         | P::BorderBottomRightRadius
         | P::BorderBottomLeftRadius => border_radius_pair(a, p) != border_radius_pair(b, p),
+        P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape => super::super::corner_shape::corner_shape_differs(a, b, p),
         P::OutlineWidth => a.paint.outline_width != b.paint.outline_width,
         P::OutlineOffset => a.paint.outline_offset != b.paint.outline_offset,
         P::BoxShadow => a.paint.box_shadow != b.paint.box_shadow,
@@ -449,6 +453,12 @@ pub fn copy_property_value(src: &ComputedStyle, prop: AnimatableProp, dst: &mut 
         | P::BorderBottomLeftRadius => {
             let (x, y) = border_radius_pair(src, p);
             write_border_radius_pair(dst, p, x, y);
+        }
+        P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape => {
+            super::super::corner_shape::copy_corner_shape_prop(src, dst, p)
         }
         P::OutlineWidth => dst.paint.outline_width = src.paint.outline_width,
         P::OutlineOffset => dst.paint.outline_offset = src.paint.outline_offset,
@@ -883,6 +893,12 @@ pub(super) fn try_interpolate_continuous(
             };
             write_border_radius_pair(dst, p, x, y);
             true
+        }
+        P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape => {
+            super::super::corner_shape::interpolate_corner_shape_prop(from, to, t, dst, p)
         }
         P::OutlineWidth => {
             dst.paint.outline_width =
@@ -1429,37 +1445,29 @@ pub(super) fn try_interpolate_continuous(
             dst.layout.order = v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
             true
         }
-        P::GridTemplateColumns => {
-            let Some(v) = interpolate_grid_tracks_cont(
-                from.grid
-                    .as_deref()
-                    .and_then(|g| g.template_columns_typed.as_deref()),
-                to.grid
-                    .as_deref()
-                    .and_then(|g| g.template_columns_typed.as_deref()),
-                t,
-            ) else {
+        P::GridTemplateColumns | P::GridTemplateRows => {
+            let is_col = p == P::GridTemplateColumns;
+            let (gf, gt) = (from.grid.as_deref(), to.grid.as_deref());
+            let (a, b) = if is_col {
+                (
+                    gf.and_then(|g| g.template_columns_typed.as_deref()),
+                    gt.and_then(|g| g.template_columns_typed.as_deref()),
+                )
+            } else {
+                (
+                    gf.and_then(|g| g.template_rows_typed.as_deref()),
+                    gt.and_then(|g| g.template_rows_typed.as_deref()),
+                )
+            };
+            let Some(v) = interpolate_grid_tracks_cont(a, b, t) else {
                 return false;
             };
             if v.is_some() || dst.grid.is_some() {
-                grid_mut(dst).template_columns_typed = v;
-            }
-            true
-        }
-        P::GridTemplateRows => {
-            let Some(v) = interpolate_grid_tracks_cont(
-                from.grid
-                    .as_deref()
-                    .and_then(|g| g.template_rows_typed.as_deref()),
-                to.grid
-                    .as_deref()
-                    .and_then(|g| g.template_rows_typed.as_deref()),
-                t,
-            ) else {
-                return false;
-            };
-            if v.is_some() || dst.grid.is_some() {
-                grid_mut(dst).template_rows_typed = v;
+                if is_col {
+                    grid_mut(dst).template_columns_typed = v;
+                } else {
+                    grid_mut(dst).template_rows_typed = v;
+                }
             }
             true
         }

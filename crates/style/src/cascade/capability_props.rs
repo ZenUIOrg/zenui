@@ -432,6 +432,15 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::BorderTopRightRadius
         | P::BorderBottomRightRadius
         | P::BorderBottomLeftRadius
+        | P::CornerShape
+        | P::CornerStartStartShape
+        | P::CornerStartEndShape
+        | P::CornerEndEndShape
+        | P::CornerEndStartShape
+        | P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape
         | P::BorderInline
         | P::BorderBlock
         | P::BorderInlineStart

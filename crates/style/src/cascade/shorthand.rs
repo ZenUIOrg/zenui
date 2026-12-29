@@ -202,6 +202,34 @@ pub(crate) fn map_logical_longhand(
                 P::BorderBottomRightRadius
             }
         }
+        P::CornerStartStartShape => {
+            if is_rtl {
+                P::CornerTopRightShape
+            } else {
+                P::CornerTopLeftShape
+            }
+        }
+        P::CornerStartEndShape => {
+            if is_rtl {
+                P::CornerTopLeftShape
+            } else {
+                P::CornerTopRightShape
+            }
+        }
+        P::CornerEndStartShape => {
+            if is_rtl {
+                P::CornerBottomRightShape
+            } else {
+                P::CornerBottomLeftShape
+            }
+        }
+        P::CornerEndEndShape => {
+            if is_rtl {
+                P::CornerBottomLeftShape
+            } else {
+                P::CornerBottomRightShape
+            }
+        }
 
         P::ScrollMarginInlineStart => {
             if is_rtl {
@@ -600,6 +628,24 @@ fn try_expand_borrowed_sides_into(
                 );
             }
         }
+        P::CornerShape => {
+            if !items.is_empty()
+                && items.len() <= 4
+                && items
+                    .iter()
+                    .all(|v| super::corner_shape::is_valid_corner_shape_item(v, true))
+            {
+                expand4(
+                    out,
+                    [
+                        P::CornerTopLeftShape,
+                        P::CornerTopRightShape,
+                        P::CornerBottomRightShape,
+                        P::CornerBottomLeftShape,
+                    ],
+                );
+            }
+        }
         P::Gap => expand2(out, P::RowGap, P::ColumnGap),
         P::Overflow => expand2(out, P::OverflowX, P::OverflowY),
         P::OverscrollBehavior => expand2(out, P::OverscrollBehaviorX, P::OverscrollBehaviorY),
@@ -949,6 +995,12 @@ pub(crate) fn shorthand_targets_for(
             P::BorderTopRightRadius,
             P::BorderBottomRightRadius,
             P::BorderBottomLeftRadius,
+        ],
+        P::CornerShape => vec![
+            P::CornerTopLeftShape,
+            P::CornerTopRightShape,
+            P::CornerBottomRightShape,
+            P::CornerBottomLeftShape,
         ],
 
         P::Gap => vec![P::RowGap, P::ColumnGap],
@@ -1352,6 +1404,25 @@ pub(crate) fn expand_concrete_shorthand(
                 }
                 expand_four_sides(&items, corners)
             }
+        }
+        P::CornerShape => {
+            if items.is_empty()
+                || items.len() > 4
+                || !items
+                    .iter()
+                    .all(|v| super::corner_shape::is_valid_corner_shape_item(v, true))
+            {
+                return None;
+            }
+            expand_four_sides(
+                &items,
+                [
+                    P::CornerTopLeftShape,
+                    P::CornerTopRightShape,
+                    P::CornerBottomRightShape,
+                    P::CornerBottomLeftShape,
+                ],
+            )
         }
 
         P::Gap => expand_two_sides(&items, P::RowGap, P::ColumnGap),

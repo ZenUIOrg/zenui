@@ -9,6 +9,7 @@ use crate::scene::{
 };
 
 use super::super::RenderPalette;
+use super::super::clip_chain::{ClipChainArena, ClipChainNode};
 use super::super::sdf_atlas::SdfMaskAtlas;
 use super::super::sdf_backdrop::BackdropPrim;
 use super::super::sdf_culling::{
@@ -20,6 +21,7 @@ use super::super::sdf_opacity::OpacitySlotAlloc;
 use super::super::sdf_pipeline::{
     LayerBlitInstance, QuadInstance, SdfBatchBuffers, SdfPassTarget, ShadowInstance, SpriteInstance,
 };
+use super::super::sdf_quad_affine::AffineQuadInstance;
 use super::super::slug_text::{SlugGlyphCache, SlugGlyphInstance};
 use super::{
     CollectCtx, HybridPlan, ItemLowerResult, OpPhase, OpacityChildItem, PlannedOpKind, SdfPayload,
@@ -95,9 +97,11 @@ pub(super) fn try_collect_opacity_group(
     let span = dl.effect_spans[span_idx as usize];
     let sh_start = ctx.shadows_arena.len();
     let q_start = ctx.quads_arena.len();
+    let aq_start = ctx.affine_quads_arena.len();
     let sp_start = ctx.sprites_arena.len();
     let img_start = ctx.images_arena.len();
     let sl_start = ctx.slugs_arena.len();
+    let cc_start = ctx.clip_chain_arena.len();
     let bp_start = ctx.backdrop_prims_arena.len();
     let fg_start = ctx.fg_prims_arena.len();
     let child_start = ctx.opacity_children_arena.len();
@@ -110,16 +114,22 @@ pub(super) fn try_collect_opacity_group(
         f32::NEG_INFINITY,
     ];
     let mut all_pure = true;
-    // `SdfOpacityScratch` 是带透明通道的 `AlphaBearing` 离屏目标，静态禁止 LCD 双源混合并路由单通道灰阶文本。
+    // `SdfOpacityScratch` 是带透明通道的 `AlphaBearing` 离屏目标，静态禁止 LCD 双源混合并路由单通道灰阶文本；
+    // 同时抬高 `clip_dedup_floor = cc_start` 确保离屏不透明度组与主场景的 `ClipChain` 节点严格隔离无串扰。
     let saved_lcd = ctx.lcd_is_bgr.take();
+    let saved_cc_floor = ctx.clip_dedup_floor;
+    ctx.clip_dedup_floor = cc_start;
     collect_opacity_group_items(span_idx, ctx, &mut group_bounds, &mut all_pure);
+    ctx.clip_dedup_floor = saved_cc_floor;
     ctx.lcd_is_bgr = saved_lcd;
     if !all_pure {
         ctx.shadows_arena.truncate(sh_start);
         ctx.quads_arena.truncate(q_start);
+        ctx.affine_quads_arena.truncate(aq_start);
         ctx.sprites_arena.truncate(sp_start);
         ctx.images_arena.truncate(img_start);
         ctx.slugs_arena.truncate(sl_start);
+        ctx.clip_chain_arena.truncate(cc_start);
         ctx.backdrop_prims_arena.truncate(bp_start);
         ctx.fg_prims_arena.truncate(fg_start);
         ctx.opacity_children_arena.truncate(child_start);
@@ -162,9 +172,11 @@ pub(super) fn try_collect_opacity_group(
     let Some(slot) = ctx.opacity_scratch.alloc_slot(w, h, ctx.max_tex_dim) else {
         ctx.shadows_arena.truncate(sh_start);
         ctx.quads_arena.truncate(q_start);
+        ctx.affine_quads_arena.truncate(aq_start);
         ctx.sprites_arena.truncate(sp_start);
         ctx.images_arena.truncate(img_start);
         ctx.slugs_arena.truncate(sl_start);
+        ctx.clip_chain_arena.truncate(cc_start);
         ctx.backdrop_prims_arena.truncate(bp_start);
         ctx.fg_prims_arena.truncate(fg_start);
         ctx.opacity_children_arena.truncate(child_start);
@@ -172,7 +184,7 @@ pub(super) fn try_collect_opacity_group(
         return false;
     };
 
-    // 将本组全部原语按精确整数像素偏移平移进离屏槽位 `[slot.x..slot.x+w, slot.y..slot.y+h]`。
+    // 将本组全部原语与隔离 `ClipChain` 节点按精确整数像素偏移平移进离屏槽位 `[slot.x..slot.x+w, slot.y..slot.y+h]`。
     let dx = (slot.x as f32) - (px0 as f32);
     let dy = (slot.y as f32) - (py0 as f32);
     let slot_clip = [
@@ -181,6 +193,12 @@ pub(super) fn try_collect_opacity_group(
         (slot.x + w) as f32,
         (slot.y + h) as f32,
     ];
+    for cnode in &mut ctx.clip_chain_arena.nodes[cc_start..] {
+        cnode.shift(dx, dy);
+    }
+    for aq in &mut ctx.affine_quads_arena[aq_start..] {
+        aq.shift(dx, dy, slot_clip);
+    }
     for s in &mut ctx.shadows_arena[sh_start..] {
         shift_rect4(&mut s.shadow_bounds, dx, dy);
         shift_rect4(&mut s.cutout_bounds, dx, dy);
@@ -216,15 +234,6 @@ pub(super) fn try_collect_opacity_group(
         sl.origin_axis_x[1] += dy;
         shift_rect4(&mut sl.clip_rect, dx, dy);
         sl.clip_rect = intersect_rect4(sl.clip_rect, slot_clip);
-    }
-    for child in &mut ctx.opacity_children_arena[child_start..] {
-        if let SdfPayload::Scrollbar { quads } = &mut child.payload {
-            for q in quads.iter_mut().flatten() {
-                shift_rect4(&mut q.bounds, dx, dy);
-                shift_rect4(&mut q.clip_rect, dx, dy);
-                q.clip_rect = intersect_rect4(q.clip_rect, slot_clip);
-            }
-        }
     }
 
     ctx.ops.push(PlannedOpKind::PureSdfOpacityGroup {
@@ -363,14 +372,36 @@ pub(super) fn item_forces_vello_direct(pt: &PropertyTrees, item: &DisplayItem) -
         && ma > 1e-5
         && md > 1e-5;
     if !is_axis_pos {
-        // 非轴对齐（旋转/镜像）元素不走局部增量修补，强制触发完整规划（单色文本与纯图标在完整规划中分别走 Slug / 精灵）。
         match &item.payload {
-            DisplayPayload::Element { element, part } => {
-                if matches!(part, ElementPart::BackdropOnly)
-                    || (element.icon.is_none() && element.text.is_empty())
-                    || (matches!(part, ElementPart::Full)
-                        && element_has_visible_backdrop(element, pt, item))
-                {
+            DisplayPayload::Element { element, .. } => {
+                // 旋转/斜切卡片现已由 `sdf_quad_affine` 原生降级；仅当携带明确不可降级特性
+                // （如多图层/多色标渐变、阴影或奇异矩阵）时才保证恒留在 `VelloOnly`。
+                let det = f64::from(ma) * f64::from(md) - f64::from(mb) * f64::from(mc);
+                if !det.is_finite() || det.abs() <= 1e-8 {
+                    return true;
+                }
+                let visuals = element.paint_visuals.as_deref();
+                let has_shadow = element.resolved.shadow().is_some()
+                    || visuals
+                        .and_then(|v| v.box_shadows.as_deref())
+                        .is_some_and(|s| s.iter().any(|l| l.color.0[3] > 0));
+                let has_complex_bg = visuals
+                    .and_then(|v| v.bg_layers.as_deref())
+                    .and_then(|l| l.images.as_deref())
+                    .is_some_and(|imgs| {
+                        imgs.len() > 1
+                            || imgs.iter().any(|img| {
+                                !matches!(
+                                    img,
+                                    zenui_style::cascade::BackgroundImageLayer::LinearGradient {
+                                        repeating: false,
+                                        stops,
+                                        ..
+                                    } if stops.len() == 2
+                                )
+                            })
+                    });
+                if has_shadow || has_complex_bg {
                     return true;
                 }
             }
@@ -506,7 +537,7 @@ pub(super) fn try_plan_partial_incremental(
                     atlas,
                     slug_cache,
                     &mut scratch.clip_rect_cache,
-                    &mut scratch.rounded_clips_tmp,
+                    &mut scratch.ancestor_clips_tmp,
                     &mut scratch.incremental_tmp_quads,
                     &mut scratch.incremental_tmp_sprites,
                     &mut scratch.incremental_tmp_images,
@@ -591,7 +622,7 @@ pub(super) fn try_plan_partial_incremental(
                     atlas,
                     slug_cache,
                     &mut scratch.clip_rect_cache,
-                    &mut scratch.rounded_clips_tmp,
+                    &mut scratch.ancestor_clips_tmp,
                     &mut scratch.incremental_tmp_quads,
                     &mut scratch.incremental_tmp_sprites,
                     &mut scratch.incremental_tmp_images,
@@ -880,6 +911,7 @@ pub(super) fn try_plan_partial_incremental(
                     &mut culling_stats.shadow_ring_skipped,
                     &scratch.shadows_arena,
                     &scratch.quads_arena,
+                    &scratch.affine_quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
                     &scratch.slugs_arena,
@@ -916,6 +948,7 @@ pub(super) fn try_plan_partial_incremental(
                         &scratch.opacity_children_arena[children.clone()],
                         &scratch.shadows_arena,
                         &scratch.quads_arena,
+                        &scratch.affine_quads_arena,
                         &scratch.sprites_arena,
                         &scratch.images_arena,
                         &scratch.slugs_arena,
@@ -933,6 +966,7 @@ pub(super) fn try_plan_partial_incremental(
                     &mut culling_stats.shadow_ring_skipped,
                     &scratch.shadows_arena,
                     &scratch.quads_arena,
+                    &scratch.affine_quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
                     &scratch.slugs_arena,
@@ -975,6 +1009,7 @@ pub(super) fn try_plan_partial_incremental(
                     &mut culling_stats.shadow_ring_skipped,
                     &scratch.shadows_arena,
                     &scratch.quads_arena,
+                    &scratch.affine_quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
                     &scratch.slugs_arena,
@@ -1011,6 +1046,7 @@ pub(super) fn try_plan_partial_incremental(
                         &scratch.opacity_children_arena[children.clone()],
                         &scratch.shadows_arena,
                         &scratch.quads_arena,
+                        &scratch.affine_quads_arena,
                         &scratch.sprites_arena,
                         &scratch.images_arena,
                         &scratch.slugs_arena,
@@ -1024,6 +1060,9 @@ pub(super) fn try_plan_partial_incremental(
         }
     }
 
+    scratch
+        .clip_chain_arena
+        .pack_bytes(&mut batches.clip_chain_bytes);
     let vp_size = (vp_rect[2].max(1.0), vp_rect[3].max(1.0));
     culling_stats.cmdc_culled_draws += scratch.cdbr.compile_wave(
         &scratch.pre_staged,
@@ -1072,7 +1111,7 @@ fn rebuild_single_icon_sprite(
     atlas: &mut SdfMaskAtlas,
     slug_cache: &mut SlugGlyphCache,
     clip_rect_cache: &mut [u8],
-    rounded_clips_tmp: &mut Vec<([f32; 4], [f32; 4])>,
+    ancestor_clips_tmp: &mut Vec<ClipChainNode>,
     tmp_quads: &mut Vec<QuadInstance>,
     tmp_sprites: &mut Vec<SpriteInstance>,
     tmp_images: &mut Vec<ImageInstance>,
@@ -1089,19 +1128,19 @@ fn rebuild_single_icon_sprite(
     {
         return None;
     }
-    rounded_clips_tmp.clear();
+    ancestor_clips_tmp.clear();
     if !collect_ancestor_clips(
         &pt.clips,
         &pt.transforms,
         item.clip_id,
         scale,
         clip_rect_cache,
-        rounded_clips_tmp,
+        ancestor_clips_tmp,
     ) {
         return None;
     }
     let clip_node = pt.clips.get(item.clip_id);
-    let clip_phys = intersect_rect4(
+    let mut clip_phys = intersect_rect4(
         [
             clip_node.world_aabb.x * scale,
             clip_node.world_aabb.y * scale,
@@ -1110,6 +1149,9 @@ fn rebuild_single_icon_sprite(
         ],
         vp_rect,
     );
+    for node in ancestor_clips_tmp.iter() {
+        clip_phys = intersect_rect4(clip_phys, node.rect);
+    }
     if clip_phys[2] <= clip_phys[0] || clip_phys[3] <= clip_phys[1] {
         return None;
     }
@@ -1140,6 +1182,7 @@ fn rebuild_single_icon_sprite(
     tmp_images.clear();
     tmp_slugs.clear();
     tmp_prims.clear();
+    let mut tmp_cc = ClipChainArena::default();
     let mut tmp_gf = 0_u64;
     let (range, bounds) = try_build_element_sdf_foreground(
         element,
@@ -1149,7 +1192,9 @@ fn rebuild_single_icon_sprite(
         world_phys,
         is_axis_pos,
         clip_phys,
-        rounded_clips_tmp,
+        ancestor_clips_tmp,
+        0,
+        &mut tmp_cc,
         palette,
         atlas,
         slug_cache,
@@ -1160,7 +1205,9 @@ fn rebuild_single_icon_sprite(
         tmp_prims,
         &mut tmp_gf,
     )?;
-    if range.len() != 1
+    // 若动画补丁精灵命中活跃 `ClipChain` 角区，回退完整规划以避免跨帧无界追加裁剪节点。
+    if !tmp_cc.nodes.is_empty()
+        || range.len() != 1
         || tmp_sprites.len() != 1
         || !tmp_quads.is_empty()
         || !tmp_images.is_empty()
@@ -1253,6 +1300,7 @@ pub(super) fn stage_payload(
     shadow_ring_skipped: &mut u32,
     shadows_arena: &[ShadowInstance],
     quads_arena: &[QuadInstance],
+    affine_quads_arena: &[AffineQuadInstance],
     sprites_arena: &[SpriteInstance],
     images_arena: &[ImageInstance],
     slugs_arena: &[SlugGlyphInstance],
@@ -1278,6 +1326,9 @@ pub(super) fn stage_payload(
                         out.push(StagedSdfDraw::Shadow(s));
                     }
                     BackdropPrim::Quad(qi) => out.push(StagedSdfDraw::Quad(quads_arena[qi])),
+                    BackdropPrim::AffineQuad(ai) => {
+                        out.push(StagedSdfDraw::AffineQuad(affine_quads_arena[ai]));
+                    }
                 }
             }
             for &prim in &fg_prims_arena[fg_prims.clone()] {
@@ -1296,8 +1347,8 @@ pub(super) fn stage_payload(
             }
         }
         SdfPayload::Scrollbar { quads } => {
-            for q in quads.iter().flatten() {
-                out.push(StagedSdfDraw::Quad(*q));
+            for &q in &quads_arena[quads.clone()] {
+                out.push(StagedSdfDraw::Quad(q));
             }
         }
     }
@@ -1314,6 +1365,7 @@ pub(super) fn stage_opacity_group(
     children: &[OpacityChildItem],
     shadows_arena: &[ShadowInstance],
     quads_arena: &[QuadInstance],
+    affine_quads_arena: &[AffineQuadInstance],
     sprites_arena: &[SpriteInstance],
     images_arena: &[ImageInstance],
     slugs_arena: &[SlugGlyphInstance],
@@ -1331,6 +1383,7 @@ pub(super) fn stage_opacity_group(
             &mut ignored_skips,
             shadows_arena,
             quads_arena,
+            affine_quads_arena,
             sprites_arena,
             images_arena,
             slugs_arena,

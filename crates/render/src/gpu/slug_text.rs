@@ -24,8 +24,8 @@ use zenui_gpu::{
 
 use super::PlatformDevice;
 use super::aot_shaders;
+use super::clip_chain::{ClipChainArena, ClipChainNode, build_pruned_clip_chain};
 use super::sdf_atlas::{GlyphSmoothingMode, SmallCoords};
-use super::sdf_backdrop::all_rounded_clips_contain;
 use super::sdf_foreground::ForegroundPrim;
 use super::sdf_pipeline::rgba_to_target_f32;
 use super::sdf_planner::{intersect_rect4, union_rect4};
@@ -720,7 +720,7 @@ pub(super) enum AxisSlugEmit {
     FallbackElement,
 }
 
-/// 尝试将单个轴对齐单色字形发射进 `slugs` / `prims` 暂存缓冲。
+/// 尝试将单个轴对齐单色字形发射进 `slugs` / `prims` 暂存缓冲（自动接入共享 `ClipChain`）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_emit_axis_aligned_slug_glyph(
     run: &TextRun,
@@ -730,7 +730,9 @@ pub(super) fn try_emit_axis_aligned_slug_glyph(
     embolden_em: f32,
     coords: &[i16],
     text_clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
+    ancestor_clips: &[ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
     color_f32: [f32; 4],
     slug_cache: &mut SlugGlyphCache,
     slugs: &mut Vec<SlugGlyphInstance>,
@@ -741,7 +743,7 @@ pub(super) fn try_emit_axis_aligned_slug_glyph(
     match slug_cache.get_or_compile_glyph(run.font(), glyph.id, skew_tan, embolden_em, coords) {
         SlugLookup::Empty => AxisSlugEmit::Handled,
         SlugLookup::Ready(entry) => {
-            let Some((inst, gb)) = build_slug_glyph_instance(
+            let Some((mut inst, gb)) = build_slug_glyph_instance(
                 entry,
                 world_phys,
                 glyph.x,
@@ -756,10 +758,19 @@ pub(super) fn try_emit_axis_aligned_slug_glyph(
             if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
                 return AxisSlugEmit::Handled;
             }
-            if !rounded_clips.is_empty() && !all_rounded_clips_contain(rounded_clips, gb, [0.0; 4])
-            {
+            let Some(cc_ref) = build_pruned_clip_chain(
+                ancestor_clips,
+                gb,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                clip_dedup_floor,
+                clip_arena,
+            ) else {
                 return AxisSlugEmit::FallbackElement;
-            }
+            };
+            inst.band_meta[2] = cc_ref.start;
+            inst.band_meta[3] = cc_ref.count;
             *text_stage_bounds = union_rect4(*text_stage_bounds, gb);
             *overall = union_rect4(*overall, clipped);
             let sli = slugs.len();
@@ -781,7 +792,9 @@ pub(super) fn emit_rotated_slug_text(
     world_phys: [f32; 6],
     target_is_linear_fp16: bool,
     clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
+    ancestor_clips: &[ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
     palette: RenderPalette,
     slug_cache: &mut SlugGlyphCache,
     slugs: &mut Vec<SlugGlyphInstance>,
@@ -861,7 +874,7 @@ pub(super) fn emit_rotated_slug_text(
             ) {
                 SlugLookup::Empty => continue,
                 SlugLookup::Ready(entry) => {
-                    let (inst, gb) = build_slug_glyph_instance(
+                    let (mut inst, gb) = build_slug_glyph_instance(
                         entry,
                         world_phys,
                         glyph.x,
@@ -874,11 +887,17 @@ pub(super) fn emit_rotated_slug_text(
                     if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
                         continue;
                     }
-                    if !rounded_clips.is_empty()
-                        && !all_rounded_clips_contain(rounded_clips, gb, [0.0; 4])
-                    {
-                        return None;
-                    }
+                    let cc_ref = build_pruned_clip_chain(
+                        ancestor_clips,
+                        gb,
+                        [0.0; 4],
+                        [0.0; 4],
+                        [0.0; 4],
+                        clip_dedup_floor,
+                        clip_arena,
+                    )?;
+                    inst.band_meta[2] = cc_ref.start;
+                    inst.band_meta[3] = cc_ref.count;
                     overall = union_rect4(overall, clipped);
                     let sli = slugs.len();
                     slugs.push(inst);

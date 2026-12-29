@@ -34,6 +34,7 @@ pub use super::computed_typed::{
     TransitionPropertyMask, WebkitBoxOrientVal,
 };
 pub use super::containment_types::{ContainFlags, WillChangeFlags};
+pub use super::corner_shape::{CornerShapeVal, CornerShapes};
 use super::facts::Environment;
 pub use super::filter_ir::{FilterOp, filter_ops_has_active};
 use super::property::{CustomPropId, StandardProperty};
@@ -317,6 +318,8 @@ pub struct PaintStyle {
     pub border_radius: BorderRadii,
     /// 四角垂直圆角半径（仅存在椭圆角 `x / y` 或 `x y` 且任一角 `y != x` 时装箱分配）。
     pub(crate) border_radius_y: Option<Box<BorderRadii>>,
+    /// 四角 `corner-shape`（仅存在非默认 `round` 时装箱分配，保持常态零堆分配与 `ComputedStyle <= 1024 B`）。
+    pub(crate) corner_shapes: Option<Box<CornerShapes>>,
     /// `outline-color`（RGBA8）
     pub outline_color: ColorRgba,
     /// `outline-style`
@@ -368,6 +371,7 @@ impl Default for PaintStyle {
             border_style: BoxEdges::all(BorderStyleVal::None),
             border_radius: BorderRadii::default(),
             border_radius_y: None,
+            corner_shapes: None,
             outline_color: ColorRgba::BLACK,
             outline_style: BorderStyleVal::None,
             outline_width: FixedPx::from_px_i32(3),

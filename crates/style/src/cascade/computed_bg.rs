@@ -1126,6 +1126,21 @@ impl super::computed::PaintStyle {
         self.border_radius_y.as_deref()
     }
 
+    /// 四角 `corner-shape`（仅存在非默认 `round` 时返回 `Some`；全默认时返回 `None` 零堆分配）。
+    #[must_use]
+    pub fn corner_shapes(&self) -> Option<&super::corner_shape::CornerShapes> {
+        self.corner_shapes.as_deref()
+    }
+
+    /// 返回生效的四角 `corner-shape`（未声明时返回默认四角 `round`）。
+    #[must_use]
+    pub fn corner_shapes_or_default(&self) -> super::corner_shape::CornerShapes {
+        self.corner_shapes
+            .as_deref()
+            .copied()
+            .unwrap_or(super::corner_shape::CornerShapes::ROUND)
+    }
+
     /// 完整稀疏多图层背景块（常态未声明多层或渐变时为 `None`）。
     #[must_use]
     pub fn background_layers(&self) -> Option<&Arc<BackgroundLayers>> {

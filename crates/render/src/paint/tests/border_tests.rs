@@ -185,6 +185,7 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
         tr: (0.0, 0.0),
         br: (0.0, 0.0),
         bl: (0.0, 0.0),
+        shapes: zenui_style::cascade::CornerShapes::ROUND,
     };
     let tl_cb = corner_cubic(huge_rect, huge_elliptical, 0).expect("tl cubic");
     let arc_clipped = clip_center_pieces_with_phase(
@@ -207,6 +208,7 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
         tr: (0.0, 0.0),
         br: (0.0, 0.0),
         bl: (0.0, 0.0),
+        shapes: zenui_style::cascade::CornerShapes::ROUND,
     };
     let circ_cb = corner_cubic(huge_rect, huge_circle, 0).expect("circle cubic");
     let miss = clip_center_pieces_with_phase(

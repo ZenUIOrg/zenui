@@ -242,6 +242,11 @@ fn run_direct_lcd_probe(
                     visibility: ShaderStageFlags::FRAGMENT,
                     kind: BindingSlotKind::Texture2d { filterable: false },
                 },
+                StaticBindSlotEntry {
+                    binding: 2,
+                    visibility: ShaderStageFlags::FRAGMENT,
+                    kind: BindingSlotKind::ReadOnlyStorageBuffer { min_size: 64 },
+                },
             ],
         })
         .expect("vp bgl");
@@ -268,7 +273,7 @@ fn run_direct_lcd_probe(
         })
         .expect("atlas bgl");
 
-    const ATTRS: [VertexAttribute; 5] = [
+    const ATTRS: [VertexAttribute; 6] = [
         VertexAttribute {
             format: VertexFormat::Float32x4,
             offset: 0,
@@ -294,6 +299,11 @@ fn run_direct_lcd_probe(
             offset: 64,
             shader_location: 4,
         },
+        VertexAttribute {
+            format: VertexFormat::Uint32x4,
+            offset: 80,
+            shader_location: 5,
+        },
     ];
     let pipe = dev
         .create_render_pipeline(&RenderPipelineDescriptor {
@@ -309,7 +319,7 @@ fn run_direct_lcd_probe(
                 sha256: Some(aot_shaders::SDF_LCD_TEXT.artifact_sha256),
             },
             vertex_buffers: &[VertexBufferLayout {
-                array_stride: 80,
+                array_stride: 96,
                 step_mode: VertexStepMode::Instance,
                 attributes: &ATTRS,
             }],
@@ -431,11 +441,11 @@ fn run_direct_lcd_probe(
     let vb = dev
         .create_buffer(&BufferDescriptor {
             label: Some("stage4a1 lcd vb"),
-            size: 80,
+            size: 96,
             usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
         })
         .expect("vb");
-    let mut inst_bytes = Vec::with_capacity(80);
+    let mut inst_bytes = Vec::with_capacity(96);
     for v in [
         [0.0f32, 0.0, 8.0, 0.0],
         [0.0, 8.0, 0.0, mode_bits],
@@ -447,7 +457,17 @@ fn run_direct_lcd_probe(
             inst_bytes.extend_from_slice(&f.to_le_bytes());
         }
     }
+    inst_bytes.extend_from_slice(&[0_u8; 16]);
     dev.write_buffer(vb, 0, &inst_bytes).expect("write vb");
+
+    let cc_buf = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("stage4a1 lcd cc"),
+            size: 64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        })
+        .expect("cc");
+    dev.write_buffer(cc_buf, 0, &[0_u8; 64]).expect("write cc");
 
     let vp_bg = dev
         .create_bind_group(&BindGroupDescriptor {
@@ -465,6 +485,14 @@ fn run_direct_lcd_probe(
                 BindSlotEntry {
                     binding: 1,
                     resource: BindSlotResource::TextureView(mask_view),
+                },
+                BindSlotEntry {
+                    binding: 2,
+                    resource: BindSlotResource::Buffer {
+                        buffer: cc_buf,
+                        offset: 0,
+                        size: None,
+                    },
                 },
             ],
         })
@@ -528,6 +556,7 @@ fn run_direct_lcd_probe(
     dev.destroy_bind_group(atlas_bg);
     dev.destroy_bind_group(vp_bg);
     dev.destroy_buffer(vb);
+    dev.destroy_buffer(cc_buf);
     dev.destroy_buffer(ubo);
     dev.destroy_sampler(s_lin);
     dev.destroy_sampler(s_near);

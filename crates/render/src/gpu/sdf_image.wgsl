@@ -27,6 +27,10 @@ struct ImageVsIn {
     @location(5) params: vec4<f32>,
     // 半纹素 UV 夹紧边界 [min_u, min_v, max_u, max_v]，防止双线性采样越出 `source_crop`
     @location(6) uv_clamp: vec4<f32>,
+    // 四角垂直圆角半径 [tl, tr, br, bl]
+    @location(7) radii_y: vec4<f32>,
+    // [clip_chain_start, clip_chain_count, pack_p(tl, tr), pack_p(br, bl)]
+    @location(8) shape_clip: vec4<u32>,
 };
 
 struct ImageVsOut {
@@ -39,6 +43,9 @@ struct ImageVsOut {
     @location(5) uv_rect: vec4<f32>,
     @location(6) params: vec4<f32>,
     @location(7) uv_clamp: vec4<f32>,
+    @location(8) radii_y: vec4<f32>,
+    @interpolate(flat)
+    @location(9) shape_clip: vec4<u32>,
 };
 
 @vertex
@@ -65,6 +72,8 @@ fn vs_image(in: ImageVsIn) -> ImageVsOut {
     out.uv_rect = in.uv_rect;
     out.params = in.params;
     out.uv_clamp = in.uv_clamp;
+    out.radii_y = in.radii_y;
+    out.shape_clip = in.shape_clip;
     return out;
 }
 
@@ -96,7 +105,17 @@ fn fs_image(in: ImageVsOut) -> @location(0) vec4<f32> {
         min(in.bounds.z, in.clip_rect.z),
         min(in.bounds.w, in.clip_rect.w),
     );
-    let cov = shape_coverage_clipped(in.position.xy, in.content_bounds, eff_clip, in.radii)
+    let corner_p = unpack_corner_p(in.shape_clip.zw);
+    let cov = shape_coverage_with_clip_chain(
+        in.position.xy,
+        in.content_bounds,
+        eff_clip,
+        in.radii,
+        in.radii_y,
+        corner_p,
+        in.shape_clip.x,
+        in.shape_clip.y,
+    )
         * clamp(in.params.w, 0.0, 1.0)
         * active_clip_mask_coverage(in.position.xy);
 

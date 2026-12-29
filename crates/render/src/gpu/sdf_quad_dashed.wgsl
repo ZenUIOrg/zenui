@@ -11,6 +11,8 @@ struct QuadVsIn {
     @location(4) bg_color: vec4<f32>,
     @location(5) border_or_bg2: vec4<f32>,
     @location(6) extra: vec4<f32>,
+    @location(7) radii_y: vec4<f32>,
+    @location(8) shape_clip: vec4<u32>,
 };
 
 struct QuadVsOut {
@@ -22,6 +24,9 @@ struct QuadVsOut {
     @location(4) bg_color: vec4<f32>,
     @location(5) border_or_bg2: vec4<f32>,
     @location(6) extra: vec4<f32>,
+    @location(7) radii_y: vec4<f32>,
+    @interpolate(flat)
+    @location(8) shape_clip: vec4<u32>,
 };
 
 @vertex
@@ -48,6 +53,8 @@ fn vs_quad(in: QuadVsIn) -> QuadVsOut {
     out.bg_color = in.bg_color;
     out.border_or_bg2 = in.border_or_bg2;
     out.extra = in.extra;
+    out.radii_y = in.radii_y;
+    out.shape_clip = in.shape_clip;
     return out;
 }
 
@@ -508,11 +515,22 @@ fn dashed_border_coverage(
 @fragment
 fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let pos = in.position.xy;
+    let cc_start = in.shape_clip.x;
+    let cc_count = in.shape_clip.y;
     let clip_m = active_clip_mask_coverage(pos);
     if clip_m <= 0.0 {
         discard;
     }
-    let cov_outer = shape_coverage_clipped(pos, in.bounds, in.clip_rect, in.radii);
+    let cov_outer = shape_coverage_with_clip_chain(
+        pos,
+        in.bounds,
+        in.clip_rect,
+        in.radii,
+        in.radii,
+        vec4<f32>(2.0),
+        cc_start,
+        cc_count,
+    );
     if cov_outer <= 0.0 {
         discard;
     }
@@ -546,16 +564,18 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     let f_lft = select(1.0, ih / sum_lft, sum_lft > 0.0);
     let f_rgt = select(1.0, ih / sum_rgt, sum_rgt > 0.0);
     inner_radii = inner_radii * clamp(min(min(f_top, f_bot), min(f_lft, f_rgt)), 0.0, 1.0);
-    let inner_clip = vec4<f32>(
-        max(in.clip_rect.x, inner_rect.x),
-        max(in.clip_rect.y, inner_rect.y),
-        min(in.clip_rect.z, inner_rect.z),
-        min(in.clip_rect.w, inner_rect.w),
-    );
-    let cov_outer_in_inner = shape_coverage_clipped(pos, in.bounds, inner_clip, in.radii);
-    let cov_inner = min(
-        shape_coverage_clipped(pos, inner_rect, in.clip_rect, inner_radii),
-        cov_outer_in_inner,
+    let cov_inner = inner_coverage_with_clip_chain(
+        pos,
+        in.bounds,
+        inner_rect,
+        in.clip_rect,
+        in.radii,
+        in.radii,
+        inner_radii,
+        inner_radii,
+        vec4<f32>(2.0),
+        cc_start,
+        cc_count,
     );
     let cov_ring = clamp(cov_outer - cov_inner, 0.0, 1.0);
 

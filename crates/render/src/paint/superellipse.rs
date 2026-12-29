@@ -1,0 +1,1043 @@
+//! W3C CSS Borders 4 `corner-shape` / `superellipse(K)` 几何规范核心：
+//! - W3C 对角内凸包防重叠缩放（防止大凹角 `scoop`/`notch` 对角交叉反转）；
+//! - 逐角命中判定（覆盖全部凸角与凹角超椭圆，供 `ClipShape::RoundedRect` 与 `Scene::hit_test` 复用）；
+//! - 平滑八段 Hermite 三次贝塞尔路径构造（供 Tier-1 `SparseStrips` 精确渲染凹角、`p > 8` 与复杂边框/阴影）；
+//! - 与 `sdf_common.wgsl` 同源的 Tier-0 凸角准入谓词、边框内缩系数及离线精度误差表门禁。
+
+use std::f64::consts::FRAC_1_SQRT_2;
+
+use vello_common::kurbo::{BezPath, Point as KurboPoint};
+use zenui_style::cascade::CornerShapeVal;
+
+use super::shape::CornerRadii;
+
+const KAPPA: f64 = 0.552_284_749_830_793_6;
+
+/// 计算单角曲线在归一化角坐标系 `(s, t) ∈ [0, 1]²` 中给定横坐标 `s` 对应的纵坐标 `t = φ_K(s)`：
+/// `(0, 0)` 为盒外角顶点，`(1, 0)` 与 `(0, 1)` 为两条盒边切点。
+#[inline]
+pub(crate) fn superellipse_phi(s: f64, shape: CornerShapeVal) -> f64 {
+    if s <= 0.0 {
+        return 1.0;
+    }
+    if s >= 1.0 {
+        return 0.0;
+    }
+    if shape.is_square() {
+        return 0.0;
+    }
+    if shape.is_notch() {
+        return 1.0;
+    }
+    let k = shape.k_f64();
+    if k == 0.0 {
+        return (1.0 - s).clamp(0.0, 1.0);
+    }
+    let p = 2.0_f64.powf(k.abs());
+    if k > 0.0 {
+        let one_minus_s = (1.0 - s).clamp(0.0, 1.0);
+        let inner = (1.0 - one_minus_s.powf(p)).max(0.0);
+        (1.0 - inner.powf(1.0 / p)).clamp(0.0, 1.0)
+    } else {
+        (1.0 - s.powf(p)).max(0.0).powf(1.0 / p).clamp(0.0, 1.0)
+    }
+}
+
+/// W3C CSS Borders 4 对角防重叠缩放因子（归一化盒 `[0, 1]²` 内的单个对角对 `(TL, BR)` 或 `(TR, BL)`）。
+///
+/// 若两角均为凸角（`K >= 0`），经邻边缩减后数学上永不交叉，直接零开销返回 `1.0`；
+/// 仅当至少一角为凹角（`K < 0`）且对角包围盒重叠（`a1 + a2 > 1 && b1 + b2 > 1`）时，
+/// 求解精确最小统一缩放系数 `λ ∈ (0, 1]` 使缩放后两角内曲线恰好相切而不交叉。
+pub(crate) fn opposite_corner_scale_factor(
+    a1: f64,
+    b1: f64,
+    s1: CornerShapeVal,
+    a2: f64,
+    b2: f64,
+    s2: CornerShapeVal,
+) -> f64 {
+    if a1 <= 0.0 || b1 <= 0.0 || a2 <= 0.0 || b2 <= 0.0 {
+        return 1.0;
+    }
+    if (s1.is_convex() && s2.is_convex()) || a1 + a2 <= 1.0 || b1 + b2 <= 1.0 {
+        return 1.0;
+    }
+    // 给定角 1 的归一化横坐标 `u1 ∈ [0, 1]`，求 `max_{u2 ∈ [0, 1]} min(a1*u1 + a2*u2, b1*φ1(u1) + b2*φ2(u2))`：
+    // 因为前项随 `u2` 严格单增、后项随 `u2` 严格单减，唯一极大值落在两者交点处。
+    let best_for_u1 = |u1: f64| -> f64 {
+        let y1 = b1
+            * if s1.is_notch() {
+                1.0
+            } else {
+                superellipse_phi(u1, s1)
+            };
+        let x1 = a1 * u1;
+        if s2.is_notch() {
+            return (x1 + a2).min(y1 + b2);
+        }
+        if x1 >= y1 + b2 {
+            return y1 + b2;
+        }
+        if x1 + a2 <= y1 {
+            return x1 + a2;
+        }
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            let lhs = x1 + a2 * mid;
+            let rhs = y1 + b2 * superellipse_phi(mid, s2);
+            if lhs < rhs {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        x1 + a2 * 0.5 * (lo + hi)
+    };
+
+    let alpha = if s1.is_notch() {
+        best_for_u1(1.0)
+    } else {
+        const GRID: usize = 32;
+        let mut best_idx = 0usize;
+        let mut best_val = f64::NEG_INFINITY;
+        for i in 0..=GRID {
+            let u1 = (i as f64) / (GRID as f64);
+            let v = best_for_u1(u1);
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        let mut lo = (best_idx.saturating_sub(1) as f64) / (GRID as f64);
+        let mut hi = ((best_idx + 1).min(GRID) as f64) / (GRID as f64);
+        for _ in 0..32 {
+            let m1 = lo + 0.381_966_011_25 * (hi - lo);
+            let m2 = lo + 0.618_033_988_75 * (hi - lo);
+            if best_for_u1(m1) < best_for_u1(m2) {
+                lo = m1;
+            } else {
+                hi = m2;
+            }
+        }
+        best_val.max(best_for_u1(0.5 * (lo + hi)))
+    };
+
+    if alpha > 1.0 && alpha.is_finite() {
+        (1.0 / alpha).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// 对已完成邻边缩减的 [`CornerRadii`] 施加 W3C CSS Borders 4 对角内凸包防重叠缩放。
+pub(crate) fn clamp_opposite_corner_overlap(
+    corners: CornerRadii,
+    width: f64,
+    height: f64,
+) -> CornerRadii {
+    if !corners.shapes.has_concave() || width <= 0.0 || height <= 0.0 {
+        return corners;
+    }
+    let scale_a = opposite_corner_scale_factor(
+        corners.tl.0 / width,
+        corners.tl.1 / height,
+        corners.shapes.top_left,
+        corners.br.0 / width,
+        corners.br.1 / height,
+        corners.shapes.bottom_right,
+    );
+    let scale_b = opposite_corner_scale_factor(
+        corners.tr.0 / width,
+        corners.tr.1 / height,
+        corners.shapes.top_right,
+        corners.bl.0 / width,
+        corners.bl.1 / height,
+        corners.shapes.bottom_left,
+    );
+    let f = scale_a.min(scale_b).clamp(0.0, 1.0);
+    if f >= 1.0 - 1e-12 {
+        return corners;
+    }
+    let scale_pair = |(rx, ry): (f64, f64)| -> (f64, f64) {
+        let sx = rx * f;
+        let sy = ry * f;
+        if sx > 0.0 && sy > 0.0 && sx.is_finite() && sy.is_finite() {
+            (sx, sy)
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    CornerRadii {
+        tl: scale_pair(corners.tl),
+        tr: scale_pair(corners.tr),
+        br: scale_pair(corners.br),
+        bl: scale_pair(corners.bl),
+        shapes: corners.shapes,
+    }
+}
+
+/// 计算单角 `corner-shape` 在垂直于 45° 对角法向做边框内缩或外扩时的半径调节系数：
+/// - `round` (`K = 1`): 精确 `1.0`（与 CSS Backgrounds 3 完全等价）；
+/// - `bevel` (`K = 0`): `2 - √2 ≈ 0.5858`（保证 45° 斜边垂直厚度等于边宽）；
+/// - `scoop` (`K = -1`): `√2 - 1 ≈ 0.4142`；
+/// - `squircle` (`K = 2`): `(1 - 1/√2) / (1 - 2^(-1/4)) ≈ 1.8409`；
+/// - `square` / `notch`: `0.0`（`square` 保持直角，`notch` 内切缺口沿内边距盒保持等厚双臂）。
+#[inline]
+pub(crate) fn corner_inset_radius_factor(shape: CornerShapeVal) -> f64 {
+    if shape.is_round() {
+        return 1.0;
+    }
+    if shape.is_square() || shape.is_notch() {
+        return 0.0;
+    }
+    let h = shape.half_corner_progress();
+    if h <= 1e-6 {
+        return 0.0;
+    }
+    ((1.0 - FRAC_1_SQRT_2) / h).clamp(0.0, 2.5)
+}
+
+/// 判定归一化角坐标 `(s, t) ∈ [0, 1]²`（距该角两条外边的相对距离）是否落在 `shape` 形状内部。
+#[inline]
+pub(crate) fn point_in_corner_shape(s: f64, t: f64, shape: CornerShapeVal) -> bool {
+    if shape.is_square() {
+        return true;
+    }
+    if shape.is_notch() {
+        return s >= 1.0 || t >= 1.0;
+    }
+    let k = shape.k_f64();
+    if k == 0.0 {
+        return s + t >= 1.0;
+    }
+    if shape.is_round() {
+        let u = 1.0 - s;
+        let v = 1.0 - t;
+        return u * u + v * v <= 1.0;
+    }
+    if shape == CornerShapeVal::SCOOP {
+        return s * s + t * t >= 1.0;
+    }
+    let p = 2.0_f64.powf(k.abs());
+    if k > 0.0 {
+        let u = (1.0 - s).max(0.0);
+        let v = (1.0 - t).max(0.0);
+        u.powf(p) + v.powf(p) <= 1.0
+    } else {
+        s.max(0.0).powf(p) + t.max(0.0).powf(p) >= 1.0
+    }
+}
+
+/// 校验单角 `(rx, ry, shape)` 是否满足 Tier-0 GPU 解析 SDF 精确域，并返回着色器使用的凸超椭圆幂次 `p`：
+/// - 返回 `Some(0.0)`：零半径或 `square`（直角，零弓形裁切）；
+/// - 返回 `Some(p)`（`p ∈ [1.0, 8.0]`）：凸超椭圆（`r > 4096` 时仅允许无相消解析幂次 `p ∈ {1, 2, 4}`）；
+/// - 返回 `None`：凹角（`K < 0`）、`p > 8` 或 `r > 4096` 的一般幂次，统一交由 Tier-1 `SparseStrips` 精确渲染。
+#[inline]
+pub(crate) fn tier0_corner_exponent(rx: f32, ry: f32, shape: CornerShapeVal) -> Option<f32> {
+    if !(rx.is_finite() && ry.is_finite()) {
+        return None;
+    }
+    if rx <= 1e-6 || ry <= 1e-6 || shape.is_square() {
+        return Some(0.0);
+    }
+    if shape.is_concave() {
+        return None;
+    }
+    let p = shape.exponent_p();
+    if !p.is_finite() || p < 1.0 - 1e-5 || p > 8.0 + 1e-4 {
+        return None;
+    }
+    let r_max = rx.max(ry);
+    let is_special_exact =
+        (p - 1.0).abs() < 1e-4 || (p - 2.0).abs() < 1e-4 || (p - 4.0).abs() < 1e-4;
+    if r_max > 4096.0 && !is_special_exact {
+        return None;
+    }
+    Some(p as f32)
+}
+
+/// 将 4 个角的凸超椭圆指数 `p`（`0.0` 或 `[1.0, 8.0]`）按 4.12 定点无损打包进 2 个 `u32`：
+/// `1.0` / `2.0` / `4.0` / `8.0` 全部比特精确编码（`p * 4096`），零 NaN 风险。
+#[inline]
+pub(crate) fn pack_corner_p_pair(p0: f32, p1: f32) -> u32 {
+    let enc = |p: f32| -> u32 {
+        if !p.is_finite() || p <= 0.0 {
+            0
+        } else {
+            (p * 4096.0).round().clamp(0.0, 65535.0) as u32
+        }
+    };
+    (enc(p0) << 16) | enc(p1)
+}
+
+/// 解包由 [`pack_corner_p_pair`] 打包的两个超椭圆幂次（供 CPU 校验与离线测试复用）。
+#[inline]
+pub(crate) fn unpack_corner_p_pair(packed: u32) -> (f32, f32) {
+    let hi = ((packed >> 16) & 0xffff) as f32 / 4096.0;
+    let lo = (packed & 0xffff) as f32 / 4096.0;
+    (hi, lo)
+}
+
+/// 按顺时针方向向 `path` 追加单个超椭圆角弧（`corner`: `0=TL, 1=TR, 2=BR, 3=BL`）。
+///
+/// 假定当前路径点已位于该角的入边切点：
+/// - `TL`: `(x0, y0 + ry) -> (x0 + rx, y0)`
+/// - `TR`: `(x1 - rx, y0) -> (x1, y0 + ry)`
+/// - `BR`: `(x1, y1 - ry) -> (x1 - rx, y1)`
+/// - `BL`: `(x0 + rx, y1) -> (x0, y1 - ry)`
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_superellipse_corner(
+    path: &mut BezPath,
+    corner: usize,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    rx: f64,
+    ry: f64,
+    shape: CornerShapeVal,
+) {
+    // 将归一化角坐标 `(s, t) ∈ [0, 1]²`（`(0, 0)` 为盒外角顶点，`(1, 0)` 沿水平边，`(0, 1)` 沿垂直边）
+    // 映射至实际盒坐标。
+    let map_st = |s: f64, t: f64| -> KurboPoint {
+        match corner {
+            0 => KurboPoint::new(x0 + s * rx, y0 + t * ry), // TL
+            1 => KurboPoint::new(x1 - s * rx, y0 + t * ry), // TR
+            2 => KurboPoint::new(x1 - s * rx, y1 - t * ry), // BR
+            _ => KurboPoint::new(x0 + s * rx, y1 - t * ry), // BL
+        }
+    };
+    // 顺时针行走顺序：TL/BR 从 `(0, 1) -> (1, 0)`；TR/BL 从 `(1, 0) -> (0, 1)`。
+    let forward_to_horizontal = corner == 0 || corner == 2;
+    let end_st = if forward_to_horizontal {
+        (1.0, 0.0)
+    } else {
+        (0.0, 1.0)
+    };
+
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    if shape.is_square() {
+        path.line_to(map_st(0.0, 0.0));
+        path.line_to(map_st(end_st.0, end_st.1));
+        return;
+    }
+    if shape == CornerShapeVal::BEVEL {
+        path.line_to(map_st(end_st.0, end_st.1));
+        return;
+    }
+    if shape.is_notch() {
+        path.line_to(map_st(1.0, 1.0));
+        path.line_to(map_st(end_st.0, end_st.1));
+        return;
+    }
+    if shape.is_round() {
+        if forward_to_horizontal {
+            path.curve_to(
+                map_st(0.0, 1.0 - KAPPA),
+                map_st(1.0 - KAPPA, 0.0),
+                map_st(1.0, 0.0),
+            );
+        } else {
+            path.curve_to(
+                map_st(1.0 - KAPPA, 0.0),
+                map_st(0.0, 1.0 - KAPPA),
+                map_st(0.0, 1.0),
+            );
+        }
+        return;
+    }
+    if shape == CornerShapeVal::SCOOP {
+        if forward_to_horizontal {
+            path.curve_to(map_st(KAPPA, 1.0), map_st(1.0, KAPPA), map_st(1.0, 0.0));
+        } else {
+            path.curve_to(map_st(1.0, KAPPA), map_st(KAPPA, 1.0), map_st(0.0, 1.0));
+        }
+        return;
+    }
+
+    // 一般有限超椭圆（凸 `K > 0` 如 `squircle` 或凹 `K < 0` 如 `superellipse(-2)`）：
+    // 在两个斜率严格有界（`|dt/du| <= 1`）的对称八分象限各取 4 段 Hermite 三次贝塞尔曲线，
+    // 端点位置与解析切线完全精确，全幂次误差 `< 1e-5 * r`（在 `r = 4096` 下 `< 0.02 LSB`）。
+    let k = shape.k_f64();
+    let p = 2.0_f64.powf(k.abs()).clamp(1.0, 1024.0);
+    let is_convex = k > 0.0;
+    let ud = 2.0_f64.powf(-1.0 / p);
+    const SEGS_PER_OCTANT: usize = 4;
+
+    // 评估标准第一象限超椭圆 `u^p + v^p = 1` 在 `u ∈ [0, ud]` 处的 `(v, dv/du)`（`|dv/du| <= 1`）。
+    let eval_octant = |u: f64| -> (f64, f64) {
+        if u <= 0.0 {
+            return (1.0, 0.0);
+        }
+        let w = u.powf(p);
+        let v = (1.0 - w).max(0.0).powf(1.0 / p);
+        let dv_du = if v <= 1e-12 {
+            -1.0
+        } else {
+            -(u / v).powf(p - 1.0)
+        };
+        (v, dv_du)
+    };
+
+    // 将 `(u, v)` 与切向 `(du, dv)` 映射到 `(s, t)` 空间：
+    // 凸角 `s = 1 - u, t = 1 - v`；凹角 `s = u, t = v`。
+    let to_st = |u: f64, v: f64| -> (f64, f64) {
+        if is_convex {
+            (1.0 - u, 1.0 - v)
+        } else {
+            (u, v)
+        }
+    };
+    let to_dst = |du: f64, dv: f64| -> (f64, f64) { if is_convex { (-du, -dv) } else { (du, dv) } };
+
+    // 构造从 `(1, 0)` 走向 `(0, 1)` 的 8 段三次贝塞尔（若需反走则精确倒序）。
+    // 凸角：`(s=1, t=0)` 对应 `(u=0, v=1)`，沿 `u: 0 -> ud` 再 `v: ud -> 0` 抵达 `(u=1, v=0) = (s=0, t=1)`；
+    // 凹角：`(s=1, t=0)` 对应 `(u=1, v=0)`，沿 `v: 0 -> ud` 再 `u: ud -> 0` 抵达 `(u=0, v=1) = (s=0, t=1)`。
+    let mut cubics: [(KurboPoint, KurboPoint, KurboPoint); SEGS_PER_OCTANT * 2] =
+        [(KurboPoint::ZERO, KurboPoint::ZERO, KurboPoint::ZERO); SEGS_PER_OCTANT * 2];
+    let mut idx = 0usize;
+
+    let emit_seg = |cubics: &mut [(KurboPoint, KurboPoint, KurboPoint)],
+                    idx: &mut usize,
+                    p0: (f64, f64),
+                    t0: (f64, f64),
+                    p1: (f64, f64),
+                    t1: (f64, f64),
+                    h: f64| {
+        let c1 = (p0.0 + t0.0 * (h / 3.0), p0.1 + t0.1 * (h / 3.0));
+        let c2 = (p1.0 - t1.0 * (h / 3.0), p1.1 - t1.1 * (h / 3.0));
+        cubics[*idx] = (map_st(c1.0, c1.1), map_st(c2.0, c2.1), map_st(p1.0, p1.1));
+        *idx += 1;
+    };
+
+    if is_convex {
+        let step = ud / (SEGS_PER_OCTANT as f64);
+        // 八分象限 1：`u: 0 -> ud`
+        for i in 0..SEGS_PER_OCTANT {
+            let ua = (i as f64) * step;
+            let ub = ((i + 1) as f64) * step;
+            let (va, dva) = eval_octant(ua);
+            let (vb, dvb) = eval_octant(ub);
+            emit_seg(
+                &mut cubics,
+                &mut idx,
+                to_st(ua, va),
+                to_dst(1.0, dva),
+                to_st(ub, vb),
+                to_dst(1.0, dvb),
+                step,
+            );
+        }
+        // 八分象限 2：`v: ud -> 0`（利用 `u(v)` 对称性，`du/dv = dv_du(v)`，方向取 `-dv`）
+        for i in 0..SEGS_PER_OCTANT {
+            let va = ud - (i as f64) * step;
+            let vb = ud - ((i + 1) as f64) * step;
+            let (ua, dua) = eval_octant(va);
+            let (ub, dub) = eval_octant(vb);
+            emit_seg(
+                &mut cubics,
+                &mut idx,
+                to_st(ua, va),
+                to_dst(-dua, -1.0),
+                to_st(ub, vb),
+                to_dst(-dub, -1.0),
+                step,
+            );
+        }
+    } else {
+        // 凹角从 `(s=1, t=0) = (u=1, v=0)` 出发，先走 `v: 0 -> ud`，再走 `u: ud -> 0` 至 `(s=0, t=1)`。
+        let step = ud / (SEGS_PER_OCTANT as f64);
+        for i in 0..SEGS_PER_OCTANT {
+            let va = (i as f64) * step;
+            let vb = ((i + 1) as f64) * step;
+            let (ua, dua) = eval_octant(va);
+            let (ub, dub) = eval_octant(vb);
+            emit_seg(
+                &mut cubics,
+                &mut idx,
+                to_st(ua, va),
+                to_dst(dua, 1.0),
+                to_st(ub, vb),
+                to_dst(dub, 1.0),
+                step,
+            );
+        }
+        for i in 0..SEGS_PER_OCTANT {
+            let ua = ud - (i as f64) * step;
+            let ub = ud - ((i + 1) as f64) * step;
+            let (va, dva) = eval_octant(ua);
+            let (vb, dvb) = eval_octant(ub);
+            emit_seg(
+                &mut cubics,
+                &mut idx,
+                to_st(ua, va),
+                to_dst(-1.0, -dva),
+                to_st(ub, vb),
+                to_dst(-1.0, -dvb),
+                step,
+            );
+        }
+    }
+
+    if !forward_to_horizontal {
+        // TR/BL：`cubics` 恰好是从 `(1, 0)` 到 `(0, 1)`，直接顺序发射。
+        for (c1, c2, end) in cubics {
+            path.curve_to(c1, c2, end);
+        }
+    } else {
+        // TL/BR：需从 `(0, 1)` 走向 `(1, 0)`，将三次贝塞尔序列严格逆向。
+        let start_pt = map_st(1.0, 0.0);
+        for i in (0..cubics.len()).rev() {
+            let (c1, c2, _) = cubics[i];
+            let prev_pt = if i == 0 { start_pt } else { cubics[i - 1].2 };
+            path.curve_to(c2, c1, prev_pt);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vello_common::kurbo::{Rect as KurboRect, Shape};
+    use zenui_style::cascade::CornerShapes;
+
+    use super::super::shape::build_rounded_rect_path;
+
+    // -------------------------------------------------------------------------
+    // 离线数值误差表门禁（与 `sdf_common.wgsl` 1:1 同构的 `f32` 求值器 vs `f64` GL16 参考）：
+    //   1. 椭圆雅可比约化（含 `50,000 : 0.1` 偏心率）< 0.01 LSB；
+    //   2. 凸超椭圆 `r <= 4096` 全八分象限（`p ∈ [1, 8]`）< 0.1 LSB；
+    //   3. 凸超椭圆 `r = 50,000` 可见切线带（`p ∈ {1, 2, 4}` 及 Horner 域）< 0.25 LSB；
+    //   4. W3C CSS Borders 4 对角重叠缩放精确性及 `BezPath` 绕数一致性。
+    // -------------------------------------------------------------------------
+
+    const GL4_X: [f32; 2] = [0.339_981_04, 0.861_136_3];
+    const GL4_W: [f32; 2] = [0.652_145_15, 0.347_854_85];
+
+    const GL16_X: [f64; 8] = [
+        0.095_012_509_837_637_44,
+        0.281_603_550_779_258_9,
+        0.458_016_777_657_227_37,
+        0.617_876_244_402_643_8,
+        0.755_404_408_355_003,
+        0.865_631_202_387_831_8,
+        0.944_575_023_073_232_6,
+        0.989_400_934_991_649_9,
+    ];
+    const GL16_W: [f64; 8] = [
+        0.189_450_610_455_068_5,
+        0.182_603_415_044_923_58,
+        0.169_156_519_395_002_54,
+        0.149_595_988_816_576_74,
+        0.124_628_971_255_533_87,
+        0.095_158_511_682_492_78,
+        0.062_253_523_938_647_89,
+        0.027_152_459_411_754_095,
+    ];
+
+    fn se_t_of_u_f64(u: f64, r: f64, p: f64) -> f64 {
+        if (p - 1.0).abs() < 1e-12 {
+            return u;
+        }
+        let un = (u / r).clamp(0.0, 1.0);
+        let w = un.powf(p);
+        if w < 1e-4 {
+            let a = 1.0 / p;
+            return r
+                * (a * w)
+                * (1.0
+                    + w * ((1.0 - a) * 0.5
+                        + w * ((1.0 - a) * (2.0 - a) / 6.0
+                            + w * ((1.0 - a) * (2.0 - a) * (3.0 - a) / 24.0))));
+        }
+        r * (1.0 - (1.0 - w).max(0.0).powf(1.0 / p))
+    }
+
+    fn se_u_of_t_f64(t: f64, r: f64, p: f64) -> f64 {
+        if (p - 1.0).abs() < 1e-12 {
+            return t;
+        }
+        let tn = (t / r).clamp(0.0, 1.0);
+        if tn < 1e-4 {
+            let poly = p
+                * tn
+                * (1.0
+                    + tn * ((1.0 - p) * 0.5
+                        + tn * ((p - 1.0) * (p - 2.0) / 6.0
+                            - tn * (p - 1.0) * (p - 2.0) * (p - 3.0) / 24.0)));
+            return r * poly.max(0.0).powf(1.0 / p);
+        }
+        r * (1.0 - (1.0 - tn).powf(p)).max(0.0).powf(1.0 / p)
+    }
+
+    fn ref_se_spandrel_f64(s0: f64, s1: f64, t0: f64, t1: f64, rx: f64, ry: f64, p: f64) -> f64 {
+        if rx <= 1e-9 || ry <= 1e-9 || s1 <= s0 || t1 <= t0 {
+            return 0.0;
+        }
+        let k = rx / ry;
+        let r = rx;
+        let u0 = (rx - s1).max(0.0);
+        let u1 = (rx - s0).min(rx);
+        let kt0 = (t0 * k).min(r);
+        let kt1 = (t1 * k).min(r);
+        if u1 <= u0 || kt1 <= kt0 {
+            return 0.0;
+        }
+        let a_raw = se_u_of_t_f64(kt0, r, p);
+        if u1 <= a_raw {
+            return 0.0;
+        }
+        let b_raw = se_u_of_t_f64(kt1, r, p);
+        let sub = (u1 - u0) * (kt1 - kt0);
+        if u0 >= b_raw {
+            return sub * (ry / rx);
+        }
+        let a = a_raw.clamp(u0, u1);
+        let b = b_raw.clamp(u0, u1);
+        let mut area = (u1 - b) * (kt1 - kt0);
+        if b > a {
+            let ud = r * 2.0_f64.powf(-1.0 / p);
+            let intervals: &[(f64, f64)] = if a < ud && ud < b {
+                &[(a, ud), (ud, b)]
+            } else {
+                &[(a, b)]
+            };
+            for &(lo, hi) in intervals {
+                let mid = 0.5 * (lo + hi);
+                let half = 0.5 * (hi - lo);
+                let mut acc = 0.0;
+                for i in 0..8 {
+                    let hm =
+                        (se_t_of_u_f64(mid - half * GL16_X[i], r, p) - kt0).clamp(0.0, kt1 - kt0);
+                    let hp =
+                        (se_t_of_u_f64(mid + half * GL16_X[i], r, p) - kt0).clamp(0.0, kt1 - kt0);
+                    acc += GL16_W[i] * (hm + hp);
+                }
+                area += half * acc;
+            }
+        }
+        area * (ry / rx)
+    }
+
+    fn wgsl_se_t_of_u_f32(u: f32, r: f32, p: f32) -> f32 {
+        if (p - 1.0).abs() < 1e-4 {
+            return u;
+        }
+        if (p - 2.0).abs() < 1e-4 {
+            let root = ((r - u) * (r + u)).max(0.0).sqrt();
+            return (u * u) / (r + root).max(1e-6);
+        }
+        let un = (u / r).clamp(0.0, 1.0);
+        if (p - 4.0).abs() < 1e-4 {
+            let u2 = un * un;
+            let w = u2 * u2;
+            let omw = (1.0 - w).max(0.0);
+            let s2 = omw.sqrt();
+            let s4 = s2.sqrt();
+            return r * w / ((1.0 + s2) * (1.0 + s4));
+        }
+        let w = if un > 0.0 { un.powf(p) } else { 0.0 };
+        let inv_p = 1.0 / p;
+        if w < 1e-2 {
+            let c1 = (1.0 - inv_p) * 0.5;
+            let c2 = (1.0 - inv_p) * (2.0 - inv_p) * (1.0 / 6.0);
+            let c3 = (1.0 - inv_p) * (2.0 - inv_p) * (3.0 - inv_p) * (1.0 / 24.0);
+            return r * (inv_p * w) * (1.0 + w * (c1 + w * (c2 + w * c3)));
+        }
+        r * (1.0 - (1.0 - w).max(0.0).powf(inv_p))
+    }
+
+    fn wgsl_se_u_of_t_f32(t: f32, r: f32, p: f32) -> f32 {
+        if (p - 1.0).abs() < 1e-4 {
+            return t;
+        }
+        if (p - 2.0).abs() < 1e-4 {
+            return (t * (2.0 * r - t)).max(0.0).sqrt();
+        }
+        let tn = (t / r).clamp(0.0, 1.0);
+        if (p - 4.0).abs() < 1e-4 {
+            let poly = tn * (4.0 + tn * (-6.0 + tn * (4.0 - tn)));
+            return r * poly.max(0.0).sqrt().sqrt();
+        }
+        let inv_p = 1.0 / p;
+        if tn < 1e-2 {
+            let c1 = (1.0 - p) * 0.5;
+            let c2 = (p - 1.0) * (p - 2.0) * (1.0 / 6.0);
+            let c3 = -(p - 1.0) * (p - 2.0) * (p - 3.0) * (1.0 / 24.0);
+            let poly = p * tn * (1.0 + tn * (c1 + tn * (c2 + tn * c3)));
+            return r * poly.max(0.0).powf(inv_p);
+        }
+        let om = (1.0 - tn).max(0.0);
+        r * (1.0 - om.powf(p)).max(0.0).powf(inv_p)
+    }
+
+    fn wgsl_circle_spandrel_f32(
+        s0: f32,
+        s1: f32,
+        u0: f32,
+        t0: f32,
+        t1: f32,
+        v0: f32,
+        r: f32,
+    ) -> f32 {
+        if r <= 1e-6 || s1 <= s0 || t1 <= t0 {
+            return 0.0;
+        }
+        let u1 = (u0 + (s1 - s0)).min(r);
+        let v1 = (v0 + (t1 - t0)).min(r);
+        let swap = (s0 + s1) < (t0 + t1);
+        let (cu0, cu1, ct0, ct1) = if swap {
+            (v0, v1, s0, s1)
+        } else {
+            (u0, u1, t0, t1)
+        };
+        if cu1 <= cu0 || ct1 <= ct0 {
+            return 0.0;
+        }
+        let a_raw = (ct0 * (2.0 * r - ct0)).max(0.0).sqrt();
+        if cu1 <= a_raw {
+            return 0.0;
+        }
+        let b_raw = (ct1 * (2.0 * r - ct1)).max(0.0).sqrt();
+        let sub_area = (cu1 - cu0) * (ct1 - ct0);
+        if cu0 >= b_raw {
+            return sub_area;
+        }
+        let a = a_raw.clamp(cu0, cu1);
+        let b = b_raw.clamp(cu0, cu1);
+        let mut area = (cu1 - b) * (ct1 - ct0);
+        if b > a {
+            let ta =
+                ((a * a) / (r + ((r - a) * (r + a)).max(0.0).sqrt()).max(1e-6)).clamp(ct0, ct1);
+            let tb =
+                ((b * b) / (r + ((r - b) * (r + b)).max(0.0).sqrt()).max(1e-6)).clamp(ct0, ct1);
+            let du = b - a;
+            let dt = tb - ta;
+            let trap = du * 0.5 * ((ta - ct0) + (tb - ct0));
+            let chord = (du * du + dt * dt).sqrt();
+            let w = chord / (2.0 * r);
+            let seg = if w < 0.25 {
+                let w2 = w * w;
+                ((chord * chord * chord) / (8.0 * r))
+                    * (0.666_666_7 + w2 * (0.2 + w2 * (0.107_142_86 + 0.069_444_45 * w2)))
+            } else {
+                let wc = w.min(1.0);
+                r * r * (wc.asin() - wc * (1.0 - wc * wc).max(0.0).sqrt())
+            };
+            area += (trap - seg).max(0.0);
+        }
+        area.clamp(0.0, sub_area)
+    }
+
+    fn wgsl_se_octant_area_f32(cu0: f32, cu1: f32, ct0: f32, ct1: f32, r: f32, p: f32) -> f32 {
+        if cu1 <= cu0 || ct1 <= ct0 {
+            return 0.0;
+        }
+        let a_raw = wgsl_se_u_of_t_f32(ct0, r, p);
+        if cu1 <= a_raw {
+            return 0.0;
+        }
+        let b_raw = wgsl_se_u_of_t_f32(ct1, r, p);
+        let sub = (cu1 - cu0) * (ct1 - ct0);
+        if cu0 >= b_raw {
+            return sub;
+        }
+        let a = a_raw.clamp(cu0, cu1);
+        let b = b_raw.clamp(cu0, cu1);
+        let mut area = (cu1 - b) * (ct1 - ct0);
+        if b > a {
+            let dt = ct1 - ct0;
+            if (p - 1.0).abs() < 1e-4 {
+                let ha = (a - ct0).clamp(0.0, dt);
+                let hb = (b - ct0).clamp(0.0, dt);
+                area += 0.5 * (b - a) * (ha + hb);
+            } else {
+                let mid = 0.5 * (a + b);
+                let half = 0.5 * (b - a);
+                let mut acc = 0.0_f32;
+                for i in 0..2 {
+                    let hm = (wgsl_se_t_of_u_f32(mid - half * GL4_X[i], r, p) - ct0).clamp(0.0, dt);
+                    let hp = (wgsl_se_t_of_u_f32(mid + half * GL4_X[i], r, p) - ct0).clamp(0.0, dt);
+                    acc += GL4_W[i] * (hm + hp);
+                }
+                area += half * acc;
+            }
+        }
+        area.clamp(0.0, sub)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wgsl_corner_se_spandrel_f32(
+        s0: f32,
+        s1: f32,
+        u0: f32,
+        t0: f32,
+        t1: f32,
+        v0: f32,
+        rx: f32,
+        ry: f32,
+        p: f32,
+    ) -> f32 {
+        if rx <= 1e-6 || ry <= 1e-6 || s1 <= s0 || t1 <= t0 || p <= 0.0 {
+            return 0.0;
+        }
+        let (r, jac, es0, es1, eu0, et0, et1, ev0) = if rx >= ry {
+            let k = rx / ry;
+            (
+                rx,
+                ry / rx,
+                s0,
+                s1,
+                u0,
+                (t0 * k).min(rx),
+                (t1 * k).min(rx),
+                (v0 * k).min(rx),
+            )
+        } else {
+            let k = ry / rx;
+            (
+                ry,
+                rx / ry,
+                (s0 * k).min(ry),
+                (s1 * k).min(ry),
+                (u0 * k).min(ry),
+                t0,
+                t1,
+                v0,
+            )
+        };
+        if (p - 2.0).abs() < 1e-4 {
+            return jac * wgsl_circle_spandrel_f32(es0, es1, eu0, et0, et1, ev0, r);
+        }
+        let u1 = (eu0 + (es1 - es0)).min(r);
+        let v1 = (ev0 + (et1 - et0)).min(r);
+        let ud = r * 2.0_f32.powf(-1.0 / p);
+        if u1 <= ud {
+            return jac * wgsl_se_octant_area_f32(eu0, u1, et0, et1, r, p);
+        }
+        if v1 <= ud {
+            return jac * wgsl_se_octant_area_f32(ev0, v1, es0, es1, r, p);
+        }
+        let td = r - ud;
+        let q2_du = (u1 - eu0.max(ud)).max(0.0);
+        let q2_dv = (v1 - ev0.max(ud)).max(0.0);
+        let mut area = q2_du * q2_dv;
+        if eu0 < ud && et0 < td {
+            area += wgsl_se_octant_area_f32(eu0, u1.min(ud), et0, et1.min(td), r, p);
+        }
+        if ev0 < ud && es0 < td {
+            area += wgsl_se_octant_area_f32(ev0, v1.min(ud), es0, es1.min(td), r, p);
+        }
+        jac * area
+    }
+
+    #[test]
+    fn offline_error_table_elliptical_jacobian_and_superellipse_precision_gates() {
+        // 1. Elliptical Jacobian reduction up to 50,000 : 0.1 eccentricity -> < 0.01 LSB
+        let mut max_ell_lsb = 0.0_f64;
+        for (rx, ry) in [
+            (50_000.0_f64, 0.1_f64),
+            (0.1, 50_000.0),
+            (50_000.0, 12.0),
+            (120.0, 8.0),
+            (3.0, 19.0),
+        ] {
+            for x_idx in 0..32 {
+                let px = (x_idx as f64) * rx.min(48.0) / 31.0;
+                for y_idx in 0..32 {
+                    let py = (y_idx as f64) * ry.min(48.0) / 31.0;
+                    let s0 = (px - 0.5).max(0.0);
+                    let s1 = (px + 0.5).min(rx);
+                    let t0 = (py - 0.5).max(0.0);
+                    let t1 = (py + 0.5).min(ry);
+                    if s1 <= s0 || t1 <= t0 {
+                        continue;
+                    }
+                    let u0 = (rx - s1).max(0.0);
+                    let v0 = (ry - t1).max(0.0);
+                    let got = f64::from(wgsl_corner_se_spandrel_f32(
+                        s0 as f32, s1 as f32, u0 as f32, t0 as f32, t1 as f32, v0 as f32,
+                        rx as f32, ry as f32, 2.0,
+                    ));
+                    let ref_v = ref_se_spandrel_f64(s0, s1, t0, t1, rx, ry, 2.0);
+                    max_ell_lsb = max_ell_lsb.max((got - ref_v).abs() * 255.0);
+                }
+            }
+        }
+        assert!(
+            max_ell_lsb < 0.01,
+            "elliptical Jacobian error {max_ell_lsb:.6} LSB exceeded 0.01 LSB gate"
+        );
+
+        // 2. Convex superellipse r <= 4096 ALL octants (p in [1, 8]) -> < 0.1 LSB
+        for p in [1.0_f64, 1.5, 2.0, 2.5, 3.0, 4.0, 6.0, 8.0] {
+            let mut max_lsb = 0.0_f64;
+            for r in [0.5_f64, 1.0, 2.0, 4.0, 12.0, 64.0, 512.0, 4096.0] {
+                for step in 0..=80 {
+                    let u_c = r * (step as f64) / 80.0;
+                    let t_c = se_t_of_u_f64(u_c, r, p);
+                    let s_c = r - u_c;
+                    for d in [-0.25_f64, 0.0, 0.25] {
+                        let s0 = (s_c + d - 0.5).max(0.0);
+                        let s1 = (s_c + d + 0.5).min(r);
+                        let t0 = (t_c + d - 0.5).max(0.0);
+                        let t1 = (t_c + d + 0.5).min(r);
+                        if s1 <= s0 || t1 <= t0 {
+                            continue;
+                        }
+                        let u0 = (r - s1).max(0.0);
+                        let v0 = (r - t1).max(0.0);
+                        let got = f64::from(wgsl_corner_se_spandrel_f32(
+                            s0 as f32, s1 as f32, u0 as f32, t0 as f32, t1 as f32, v0 as f32,
+                            r as f32, r as f32, p as f32,
+                        ));
+                        let ref_v = ref_se_spandrel_f64(s0, s1, t0, t1, r, r, p);
+                        max_lsb = max_lsb.max((got - ref_v).abs() * 255.0);
+                    }
+                }
+            }
+            assert!(
+                max_lsb < 0.1,
+                "superellipse p={p} r<=4096 error {max_lsb:.6} LSB exceeded 0.1 LSB gate"
+            );
+        }
+
+        // 3. Convex superellipse r = 50,000 visible tangent band -> < 0.25 LSB
+        let r_big = 50_000.0_f64;
+        for p in [1.0_f64, 2.0, 4.0] {
+            let mut max_lsb = 0.0_f64;
+            let u_lim = se_u_of_t_f64(1000.0, r_big, p).min(r_big * 0.25);
+            for step in 0..=120 {
+                let u_c = u_lim * (step as f64) / 120.0;
+                let t_c = se_t_of_u_f64(u_c, r_big, p);
+                let u0 = (u_c - 0.5).max(0.0);
+                let u1 = (u_c + 0.5).min(r_big);
+                let s0 = r_big - u1;
+                let s1 = r_big - u0;
+                let t0 = (t_c - 0.5).max(0.0);
+                let t1 = (t_c + 0.5).min(r_big);
+                if s1 <= s0 || t1 <= t0 {
+                    continue;
+                }
+                let v0 = (r_big - t1).max(0.0);
+                let got = f64::from(wgsl_corner_se_spandrel_f32(
+                    s0 as f32,
+                    s1 as f32,
+                    u0 as f32,
+                    t0 as f32,
+                    t1 as f32,
+                    v0 as f32,
+                    r_big as f32,
+                    r_big as f32,
+                    p as f32,
+                ));
+                let ref_v = ref_se_spandrel_f64(s0, s1, t0, t1, r_big, r_big, p);
+                max_lsb = max_lsb.max((got - ref_v).abs() * 255.0);
+            }
+            assert!(
+                max_lsb < 0.25,
+                "superellipse p={p} r=50000 tangent band error {max_lsb:.6} LSB exceeded 0.25 LSB gate"
+            );
+        }
+    }
+
+    #[test]
+    fn w3c_opposite_corner_overlap_scaling_and_bezpath_winding_parity() {
+        // Opposite scoop + scoop (100x100, r=100) must scale by exact 1/sqrt(2) so arcs kiss at (50, 50).
+        let scoop_pair = opposite_corner_scale_factor(
+            1.0,
+            1.0,
+            CornerShapeVal::SCOOP,
+            1.0,
+            1.0,
+            CornerShapeVal::SCOOP,
+        );
+        assert!(
+            (scoop_pair - FRAC_1_SQRT_2).abs() < 1e-8,
+            "scoop+scoop expected 1/sqrt(2), got {scoop_pair}"
+        );
+
+        let notch_pair = opposite_corner_scale_factor(
+            0.8,
+            0.8,
+            CornerShapeVal::NOTCH,
+            0.8,
+            0.8,
+            CornerShapeVal::NOTCH,
+        );
+        assert!(
+            (notch_pair - 0.625).abs() < 1e-8,
+            "notch+notch expected 0.625, got {notch_pair}"
+        );
+
+        let scoop_round = opposite_corner_scale_factor(
+            1.0,
+            1.0,
+            CornerShapeVal::SCOOP,
+            1.0,
+            1.0,
+            CornerShapeVal::ROUND,
+        );
+        assert!((scoop_round - 1.0).abs() < 1e-8);
+
+        let scoop_bevel = opposite_corner_scale_factor(
+            1.0,
+            1.0,
+            CornerShapeVal::SCOOP,
+            1.0,
+            1.0,
+            CornerShapeVal::BEVEL,
+        );
+        assert!((scoop_bevel - 2.0 * (2.0_f64.sqrt() - 1.0)).abs() < 1e-8);
+
+        // Verify BezPath winding matches point_in_corner_shape for every corner shape
+        let rect = KurboRect::new(0.0, 0.0, 100.0, 100.0);
+        for shape in [
+            CornerShapeVal::BEVEL,
+            CornerShapeVal::ROUND,
+            CornerShapeVal::SQUIRCLE,
+            CornerShapeVal::SQUARE,
+            CornerShapeVal::SCOOP,
+            CornerShapeVal::NOTCH,
+            CornerShapeVal::from_f64(1.5),
+            CornerShapeVal::from_f64(-2.0),
+        ] {
+            let c = CornerRadii::uniform(40.0, 30.0)
+                .with_shapes(CornerShapes::all(shape))
+                .clamp_overlap(100.0, 100.0);
+            let path = build_rounded_rect_path(rect, c);
+            // Sample interior & exterior points cleanly away from boundary
+            for &(px, py) in &[
+                (50.0_f64, 50.0_f64),
+                (5.0, 5.0),
+                (95.0, 5.0),
+                (95.0, 95.0),
+                (5.0, 95.0),
+                (20.0, 15.0),
+                (35.0, 26.0),
+            ] {
+                let s = (px.min(100.0 - px)) / 40.0;
+                let t = (py.min(100.0 - py)) / 30.0;
+                let analytic = if s >= 1.0 || t >= 1.0 {
+                    true
+                } else {
+                    point_in_corner_shape(s, t, shape)
+                };
+                // Skip points within 0.02 of boundary to avoid tie differences
+                let dist_to_curve = (t - superellipse_phi(s, shape)).abs();
+                if s < 1.0 && t < 1.0 && dist_to_curve < 0.02 {
+                    continue;
+                }
+                let winding = path.winding(KurboPoint::new(px, py)) != 0;
+                assert_eq!(
+                    winding, analytic,
+                    "BezPath winding mismatch for {shape:?} at ({px}, {py})"
+                );
+            }
+        }
+    }
+}
