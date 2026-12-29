@@ -1042,18 +1042,24 @@ fn linear_hyphen_break_search_shift_helpers_and_negative_letter_spacing() {
 fn visual_char_spans_linear_scan_matches_parley_visual_offset() {
     let mut shaper = tuffy_shaper();
     let origin = Point::new(13.5, 7.25);
-    let cases: [(&str, TextStyle); 6] = [
-        ("Hello world\nSecond line", TextStyle::DEFAULT),
+    let cases: [(&str, f32, TextStyle); 8] = [
+        ("Hello world\nSecond line", 240.0, TextStyle::DEFAULT),
         (
             "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+            240.0,
             TextStyle {
                 direction: zenui_style::Direction::Rtl,
                 ..TextStyle::DEFAULT
             },
         ),
-        ("abc \u{5e9}\u{5dc}\u{5d5}\u{5dd} def", TextStyle::DEFAULT),
+        (
+            "abc \u{5e9}\u{5dc}\u{5d5}\u{5dd} def",
+            240.0,
+            TextStyle::DEFAULT,
+        ),
         (
             "Centered line\nRight",
+            240.0,
             TextStyle {
                 align: zenui_style::cascade::TextAlignVal::Center,
                 ..TextStyle::DEFAULT
@@ -1061,6 +1067,7 @@ fn visual_char_spans_linear_scan_matches_parley_visual_offset() {
         ),
         (
             "col1\tcol2\tcol3",
+            240.0,
             TextStyle {
                 white_space_collapse: WhiteSpaceCollapseVal::Preserve,
                 tab_size: TabSizeVal::Px(FixedPx::from_px_i32(48)),
@@ -1069,37 +1076,36 @@ fn visual_char_spans_linear_scan_matches_parley_visual_offset() {
         ),
         (
             "indented paragraph text",
+            240.0,
             TextStyle {
                 text_indent: LengthPercentage::Px(FixedPx::from_px_i32(-12)),
                 ..TextStyle::DEFAULT
             },
         ),
+        (
+            "ab\r\ncd\r\nef",
+            240.0,
+            TextStyle {
+                white_space_collapse: WhiteSpaceCollapseVal::Preserve,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "super\u{00AD}cali\u{00AD}fragi\u{00AD}listic overflow suffix",
+            84.0,
+            TextStyle {
+                hyphens: HyphensVal::Manual,
+                line_clamp: Some(2),
+                text_overflow: TextOverflowVal::Ellipsis,
+                ..TextStyle::DEFAULT
+            },
+        ),
     ];
 
-    for (sample, style) in cases {
-        let shaped = shaper.shape(sample, 240.0, style);
+    for (sample, max_width, style) in cases {
+        let shaped = shaper.shape(sample, max_width, style);
         let fast = shaped.visual_char_spans(origin);
-        let mut reference_xs: Vec<(f32, f32)> = Vec::new();
-        for line in shaped.layout().lines() {
-            for run in line.runs() {
-                for cluster in run.visual_clusters() {
-                    let range = cluster.text_range();
-                    if cluster.is_hard_line_break() {
-                        continue;
-                    }
-                    let adv = cluster.advance();
-                    if !adv.is_finite() || adv <= 0.0 {
-                        continue;
-                    }
-                    let Some(vis_x) = cluster.visual_offset() else {
-                        continue;
-                    };
-                    if range.start < shaped.visible_display_byte() {
-                        reference_xs.push((origin.x + vis_x, origin.x + vis_x + adv));
-                    }
-                }
-            }
-        }
+        let reference_xs = shaped.visual_char_spans_reference(origin);
         assert_eq!(
             fast.len(),
             reference_xs.len(),

@@ -830,6 +830,7 @@ impl Emitter<'_> {
         let multiline_input = element.multiline();
         let mut logical_caret = None;
         let mut paint_caret = None;
+        let mut paint_caret_clamp_x = None;
         let mut caret_stops: Option<Vec<CaretStop>> = None;
         let mut char_spans: Option<Vec<CharSpan>> = None;
         let mut word_ranges = None;
@@ -917,6 +918,7 @@ impl Emitter<'_> {
                     &mut local_decorations,
                     &mut logical_caret,
                     &mut paint_caret,
+                    &mut paint_caret_clamp_x,
                 );
                 let visible_source = view.shaped.visible_chars();
                 let mut crlf_interior: Vec<bool> = Vec::new();
@@ -1182,6 +1184,7 @@ impl Emitter<'_> {
                 propagated_decorations: local_propagated,
                 text: Arc::clone(&local_runs),
                 caret: paint_caret,
+                caret_clamp_x: paint_caret_clamp_x,
                 icon: local_icon,
                 image: local_image,
                 foreground_hit_rects: local_foreground_hit_rects,

@@ -117,16 +117,28 @@ impl Host {
             window.release_capture = true;
         }
         let point = logical_point(window, sample.physical);
-        window.pressed = None;
-        window.text_drag = None;
-        // 一次指针按下只属于一个窗口；其它窗口的按压瞬态立即结束。
-        self.clear_pressed_except(window.ctx.key());
+        let other_text_drag = window
+            .text_drag
+            .is_some_and(|drag| drag.pointer_id != sample.id);
+        if focus && window.window_focused {
+            self.reset_caret_blink(window);
+        }
+        if focus {
+            window.pressed = None;
+            window.text_drag = None;
+            // 一次主指针按下只属于一个窗口；其它窗口的按压与拖选瞬态立即结束。
+            self.clear_pressed_except(window.ctx.key());
+            window.pointer_id = sample.id;
+            window.pointer_type = sample.pointer_type;
+        } else if !other_text_drag && sample.primary {
+            window.pressed = None;
+            window.pointer_id = sample.id;
+            window.pointer_type = sample.pointer_type;
+        }
         window.char_suppression = None;
         window.hover_convergence.unlock_if_point_differs(point);
         window.pointer = Some(point);
         window.pointer_buttons = sample.buttons;
-        window.pointer_id = sample.id;
-        window.pointer_type = sample.pointer_type;
         window.paint_requested = true;
 
         // 覆盖层滚动条先于内容获得命中：仅主指针/主键拖动 thumb 或点击轨道，次键/中键
@@ -221,11 +233,12 @@ impl Host {
                 } else {
                     raw_modifiers
                 };
-            let press = self.runtime.dispatch_intent(Intent::press_with_pointer(
+            let press = self.runtime.dispatch_intent(Intent::press_with_pointer_id(
                 node,
                 hint,
                 press_modifiers,
                 Some(sample.pointer_type),
+                Some(sample.id),
             ));
             let press_reveal = press
                 .as_ref()
@@ -481,11 +494,17 @@ impl Host {
         self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
         window.reveal_requested |= reveal;
-        // 捕获释放在窗口过程借出宿主之后进行：`ReleaseCapture` 会同步送达
-        // `WM_CAPTURECHANGED`，嵌套的 `with_host` 不能与外层 `&mut Host` 重叠。
-        window.release_capture = true;
+        let owns_drag = window
+            .text_drag
+            .is_none_or(|drag| drag.pointer_id == sample.id);
+        let owns_press = sample.primary || window.pointer_id == sample.id;
+        if owns_drag && owns_press {
+            // 捕获释放在窗口过程借出宿主之后进行：`ReleaseCapture` 会同步送达
+            // `WM_CAPTURECHANGED`，嵌套的 `with_host` 不能与外层 `&mut Host` 重叠。
+            window.release_capture = true;
+            window.pressed = None;
+        }
         window.paint_requested = true;
-        window.pressed = None;
         if window
             .text_drag
             .is_some_and(|drag| drag.pointer_id == sample.id)
@@ -659,10 +678,11 @@ impl Host {
         let screen = secondary_up.then(|| client_to_screen(window.hwnd(), sample.physical));
         let result = match sample.kind {
             PointerEventKind::Down => {
-                let focus = !matches!(
-                    sample.button,
-                    Some(MouseButton::Secondary | MouseButton::Middle | MouseButton::Other)
-                );
+                let focus = sample.primary
+                    && !matches!(
+                        sample.button,
+                        Some(MouseButton::Secondary | MouseButton::Middle | MouseButton::Other)
+                    );
                 self.pointer_down(window, sample, focus)
             }
             PointerEventKind::Move | PointerEventKind::Enter => self.pointer_move(window, sample),

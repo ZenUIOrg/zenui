@@ -331,8 +331,8 @@ impl Scene {
     /// 包含 `caret` 的视觉行区间（值字符偏移，半开）。
     ///
     /// 行由与绘制、命中、UIA 相同的 caret stops 按完整行框纵向区间分组；软换行与硬换行
-    /// 都产生新的视觉行，不含行尾硬换行与截断隐藏后缀（三击选段请使用
-    /// [`Self::paragraph_range`] / [`Self::paragraph_range_at_point`]）。空值或占位符返回 `None`。
+    /// 都产生新的视觉行，不含行尾硬换行、软换行尾随空白（其停靠位归属下一视觉行首）与截断隐藏后缀
+    /// （三击选段请使用 [`Self::paragraph_range`] / [`Self::paragraph_range_at_point`]）。空值或占位符返回 `None`。
     pub fn line_range(&self, node: NodeId, caret: usize) -> Option<(usize, usize)> {
         let element = self.node(node)?;
         let stops = element.caret_stops.as_ref()?;

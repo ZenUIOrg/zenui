@@ -710,11 +710,16 @@ impl Runtime {
             } => {
                 return self.dispatch_keyup_intent(intent.target(), key, code, modifiers);
             }
-            IntentPayload::Press { hint, pointer_type } => {
+            IntentPayload::Press {
+                hint,
+                pointer_type,
+                pointer_id,
+            } => {
                 return self.dispatch_press_intent(
                     intent.target(),
                     hint,
                     pointer_type,
+                    pointer_id,
                     intent.modifiers(),
                 );
             }

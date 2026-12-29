@@ -790,7 +790,7 @@ pub(super) unsafe extern "system" fn wndproc(
             // 安全：派发期间不持有宿主引用，窗口过程可以借出一次。
             unsafe {
                 with_host(hwnd, |host| {
-                    host.refresh_double_click_settings_for_hwnd(hwnd);
+                    host.refresh_dpi_and_caret_settings_for_hwnd(hwnd);
                     host.handle_wm_size(hwnd);
                 });
             };

@@ -10188,6 +10188,76 @@ fn caret_visibility_selection_states_and_pixel_snapped_caret_pixels() {
         non_solid_diff, 0,
         "1.5x DPI snapped caret must produce zero anti-aliased fringe pixels relative to hidden-caret baseline"
     );
+
+    // 7. 分数 DPI（1.5x）内容盒右缘物理夹取：即使 `overflow: hidden` 且光标贴在 100px 宽盒子右缘，
+    //    设备像素夹取后仍保持完整 2px 宽度且绝不越过 `100 * 1.5 = 150` 物理像素边界。
+    let mut edge_app = Runtime::new();
+    edge_app
+        .mount(|| {
+            let v = signal(String::from("WWWWWWWW"));
+            view! {
+                <view style="width: 120px; height: 60px; background-color: rgb(255, 255, 255)">
+                    <text-input
+                        aria:label="edge_edit"
+                        value={v}
+                        style="width: 100px; height: 32px; padding: 0px; border-width: 0px; overflow: hidden; text-align: right; color: rgb(20, 20, 20); caret-color: rgb(255, 0, 0)"
+                    />
+                </view>
+            }
+        })
+        .expect("mount edge caret");
+    let edge_id = edge_app
+        .presentation()
+        .expect("snap edge")
+        .find_label("edge_edit")
+        .expect("edge_edit")
+        .id();
+    edge_app.focus_node(edge_id).expect("focus edge");
+    edge_app.set_caret_node(edge_id, 8).expect("caret at eof");
+    let snap_edge = edge_app.presentation().expect("snap edge eof");
+    let vp_edge = Viewport::new(120.0, 60.0, 1.5).expect("1.5x edge viewport");
+    let sc_edge = Scene::build_cached(
+        &snap_edge,
+        vp_edge,
+        &test_env().with_caret_width(1.0),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc edge");
+    let px_edge = render(&context, &sc_edge, format, 180, 90);
+    let mut sc_edge_hidden = sc_edge.clone();
+    sc_edge_hidden.set_caret_visible(false);
+    let px_edge_hidden = render(&context, &sc_edge_hidden, format, 180, 90);
+    let mut edge_rows = 0u32;
+    let mut edge_overflow = 0u32;
+    for y in 0..90u32 {
+        let mut row_diff = 0u32;
+        for x in 0..180u32 {
+            let p = px_edge.at(x, y);
+            if p != px_edge_hidden.at(x, y) {
+                assert!(
+                    is_red(p),
+                    "1.5x right-edge caret diff pixel at ({x},{y}) must be solid red, got {p:?}"
+                );
+                if x >= 150 {
+                    edge_overflow += 1;
+                }
+                row_diff += 1;
+            }
+        }
+        if row_diff > 0 {
+            assert_eq!(
+                row_diff, 2,
+                "1.5x right-edge clamped caret must keep full 2 physical pixel width on row {y} (not clipped to 1px), got {row_diff}"
+            );
+            edge_rows += 1;
+        }
+    }
+    assert!(edge_rows >= 12, "right-edge caret must span >= 12 rows");
+    assert_eq!(
+        edge_overflow, 0,
+        "1.5x right-edge clamped caret must never overdraw past content right edge x=150"
+    );
 }
 
 #[path = "gpu_suites/containment_and_will_change.rs"]

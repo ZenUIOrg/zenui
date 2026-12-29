@@ -146,12 +146,14 @@ pub enum IntentPayload {
     /// 激活一个窗口目标或应用自身；runtime 只校验目标仍然可用，原生激活
     /// 由宿主执行。
     Activate,
-    /// 指针按下；宿主已算好 text-input 的字符偏移与词/行区间。
+    /// 指针按下；宿主已算好 text-input 的字符偏移与词/段区间。
     Press {
         /// 按下位置与多击选择提示；不在文本上时各字段为空。
         hint: TextPressHint,
         /// 触发本次按下的指针种类；未知时为 `None`。
         pointer_type: Option<zenui_view::PointerType>,
+        /// 触发本次按下的指针身份；未知或非指针合成时为 `None`。
+        pointer_id: Option<u32>,
     },
     /// 一次键盘按下；目标可以是节点或窗口根。
     ///

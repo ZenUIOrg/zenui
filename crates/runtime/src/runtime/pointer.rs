@@ -84,6 +84,17 @@ pub(crate) struct PointerState {
     pub(crate) gesture: GestureState,
 }
 
+impl PointerState {
+    pub(crate) fn clear_text_press_for(&mut self, pointer_id: u32) {
+        if self
+            .text_press
+            .is_some_and(|p| p.pointer_id.is_none_or(|id| id == pointer_id))
+        {
+            self.text_press = None;
+        }
+    }
+}
+
 /// 键盘 Space 按住原生 `<button>` 期间的瞬态记录；不进入快照。
 #[derive(Clone, Copy)]
 pub(crate) struct KeyboardPress {
@@ -373,10 +384,17 @@ impl State {
         self.pointer.active.is_some()
     }
 
-    /// 若当前按压序列命中（或位于其子树内）`element`，返回 `(click_count, pointer_id)`；
-    /// 序列已被 `PointerDown` 抑制时 `click_count` 降为 `1`，跨元素或无活动序列返回 `None`。
-    pub(crate) fn sequence_for_element(&self, element: usize) -> Option<(u32, u32)> {
+    /// 若当前按压序列命中（或位于其子树内）`element` 且与 `pointer_id` 匹配（`Some` 时要求严格相等），
+    /// 返回 `(click_count, pointer_id)`；序列已被 `PointerDown` 抑制时 `click_count` 降为 `1`。
+    pub(crate) fn sequence_for_element(
+        &self,
+        element: usize,
+        pointer_id: Option<u32>,
+    ) -> Option<(u32, u32)> {
         let sequence = self.pointer.sequence.as_ref()?;
+        if pointer_id.is_some_and(|pid| sequence.pointer_id != pid) {
+            return None;
+        }
         if sequence.element == element || self.element_path(sequence.element).contains(&element) {
             let count = if sequence.suppress_click {
                 1
@@ -786,13 +804,7 @@ impl Runtime {
                 PointerEventKind::Down => {
                     with_state(|state| state.set_focus_visible_in(tree, false));
                     // 仅取代同一指针（或无归属）的旧文本拖选提示，避免并发第二触点打断第一指针拖选。
-                    with_state(|state| {
-                        if state.pointer.text_press.is_some_and(|press| {
-                            press.pointer_id.is_none_or(|id| id == input.pointer_id())
-                        }) {
-                            state.pointer.text_press = None;
-                        }
-                    });
+                    with_state(|state| state.pointer.clear_text_press_for(input.pointer_id()));
                     if let (Some(node), Some(element)) = (hit_node, target_element) {
                         // 新的按下序列只取代同一指针的旧序列与捕获；并发的
                         // 第二个触点保留第一个指针的捕获与 click 合成状态。
@@ -862,11 +874,13 @@ impl Runtime {
                         let suppressed =
                             event.is_consumed() || event.prevents_default() || !report.is_ok();
                         if suppressed {
-                            with_state(|state| {
-                                if let Some(sequence) = state.pointer.sequence.as_mut() {
-                                    sequence.suppress_click = true;
+                            with_state(|state| match state.pointer.sequence.as_mut() {
+                                Some(seq) if seq.pointer_id == input.pointer_id() => {
+                                    seq.suppress_click = true;
+                                    state.pointer.last_click = None;
                                 }
-                                state.pointer.last_click = None;
+                                None => state.pointer.last_click = None,
+                                Some(_) => {}
                             });
                         }
                     } else {
@@ -1001,13 +1015,7 @@ impl Runtime {
             let committed = self.finish_turn_committed(&mut report);
             // 抬起/取消只结束匹配指针的文本交互，避免并发第二触点抬起清掉第一指针的拖选。
             if matches!(kind, PointerEventKind::Up | PointerEventKind::Cancel) {
-                with_state(|state| {
-                    if state.pointer.text_press.is_some_and(|press| {
-                        press.pointer_id.is_none_or(|id| id == input.pointer_id())
-                    }) {
-                        state.pointer.text_press = None;
-                    }
-                });
+                with_state(|state| state.pointer.clear_text_press_for(input.pointer_id()));
             }
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(Some(tree));
@@ -1364,16 +1372,10 @@ impl Runtime {
     ) -> Result<(), DispatchError> {
         let primary = is_primary_click_input(input);
         let Some(sequence) = with_state(|state| {
-            if state
+            state
                 .pointer
                 .sequence
-                .as_ref()
-                .is_some_and(|sequence| sequence.pointer_id == input.pointer_id())
-            {
-                state.pointer.sequence.take()
-            } else {
-                None
-            }
+                .take_if(|seq| seq.pointer_id == input.pointer_id())
         }) else {
             return Ok(());
         };

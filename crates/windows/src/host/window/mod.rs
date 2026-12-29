@@ -196,10 +196,10 @@ impl Host {
             });
         }
 
-        // 系统双击设置按实时 DPI 换算逻辑像素（并保底 >= 4px 防止高 DPI 塌陷）；
-        // 闪烁周期与光标宽度在可见宿主读取系统设置，隐藏宿主保持确定性默认值（ADR-0022）。
-        runtime.set_pointer_settings(system_double_click_settings(hwnd));
+        // 可见宿主按实时 DPI 与系统设置初始化双击容差、闪烁周期与光标宽度；
+        // 隐藏宿主保持调用方注入或确定性默认值（ADR-0022），避免宿主机配置污染测试与无头行为。
         let (caret_blink_ms, caret_width_px) = if config.visible {
+            runtime.set_pointer_settings(system_double_click_settings(hwnd));
             (system_caret_blink_ms(), system_caret_width_px())
         } else {
             (Some(CARET_BLINK_MS), 1)
@@ -396,6 +396,7 @@ impl Host {
             window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
             caret::deactivate_window_focus_state(window);
+            window.clear_pointer_transients();
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -779,16 +780,11 @@ impl Host {
             // 窗口级路径丢弃结果。
             return Ok(());
         }
-        // 仅真实键盘编辑/导航与主键按下重置光标常亮并重设闪烁相位；
-        // 鼠标悬停移动（WM_MOUSEMOVE / WM_POINTERUPDATE）与松键绝不打断闪烁节律。
+        // 仅真实键盘编辑/导航与主键按下重置光标常亮并重设闪烁相位（`WM_POINTERDOWN` 在
+        // `pointer_down` 按主指针/主键条件执行）；鼠标移动与松键绝不打断闪烁节律。
         if matches!(
             message,
-            WM_LBUTTONDOWN
-                | WM_LBUTTONDBLCLK
-                | WM_POINTERDOWN
-                | WM_CHAR
-                | WM_KEYDOWN
-                | WM_SYSKEYDOWN
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN
         ) && window.window_focused
         {
             self.reset_caret_blink(window);

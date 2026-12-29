@@ -402,6 +402,8 @@ pub(crate) struct PaintElement {
     pub(crate) text: Arc<[TextRun]>,
     /// 聚焦且可编辑、选区折叠、非组合态的视觉 caret；元素本地坐标。
     pub(crate) caret: Option<Rect>,
+    /// 光标紧贴内容盒范围时的元素本地水平夹取区间 `(min_x, max_x)`，供物理像素吸附后仍严格留在内容盒内。
+    pub(crate) caret_clamp_x: Option<(f32, f32)>,
     /// 图标字形与放置；元素本地坐标。
     pub(crate) icon: Option<IconElement>,
     /// 图像内容与放置；元素本地坐标。

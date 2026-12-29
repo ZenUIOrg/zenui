@@ -1022,6 +1022,7 @@ pub(super) fn try_incremental_emit(
                     propagated_decorations: prev_pe.propagated_decorations.clone(),
                     text: prev_pe.text.clone(),
                     caret: prev_pe.caret,
+                    caret_clamp_x: prev_pe.caret_clamp_x,
                     icon: patch.new_local_icon.clone(),
                     image: patch.new_local_image.clone(),
                     foreground_hit_rects: prev_pe.foreground_hit_rects.clone(),

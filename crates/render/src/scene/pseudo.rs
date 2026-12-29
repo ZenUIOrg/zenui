@@ -1463,6 +1463,7 @@ pub(super) fn emit_pseudo_node(
             propagated_decorations: local_propagated,
             text: super::paint_record::text_runs_arc(local_runs),
             caret: None,
+            caret_clamp_x: None,
             icon: None,
             image: None,
             foreground_hit_rects: Vec::new(),

@@ -240,6 +240,7 @@ impl Runtime {
         target: EventTarget,
         hint: TextPressHint,
         pointer_type: Option<zenui_view::PointerType>,
+        pointer_id: Option<u32>,
         modifiers: Modifiers,
     ) -> Result<TurnReport, DispatchError> {
         let EventTarget::Node(node) = target else {
@@ -264,7 +265,18 @@ impl Runtime {
                 focusable.map(|element| with_state(|state| state.elements[element].id));
             let tree = with_state(|state| state.tree_for_element(element))
                 .ok_or(DispatchError::StaleNode(node))?;
-            // 新的按下取代上一次按下保存的多击/拖选提示；没有文本输入的
+            // 并发第二指针按下时不得抢夺或清空第一指针正在进行的文本拖选/焦点序列。
+            if let Some(pid) = pointer_id
+                && with_state(|state| {
+                    state
+                        .pointer
+                        .text_press
+                        .is_some_and(|press| press.pointer_id.is_some_and(|owner| owner != pid))
+                })
+            {
+                return Ok(TurnReport::default());
+            }
+            // 新的按下取代同指针（或无归属）的上一次多击/拖选提示；没有文本输入的
             // 按下不会让旧提示残留到后续点击。
             with_state(|state| state.pointer.text_press = None);
             // 收尾 flush 可能发布早先失败 turn 保留的帧；turn 开始时的已提交
@@ -302,11 +314,12 @@ impl Runtime {
                     let extend = modifiers.shift() && already_focused;
                     let word = clamped_range(hint.word(), length);
                     let line = clamped_range(hint.line(), length);
-                    let (click_count, sequence_pointer_id) =
-                        with_state(|state| match state.sequence_for_element(focusable) {
+                    let (click_count, sequence_pointer_id) = with_state(|state| {
+                        match state.sequence_for_element(focusable, pointer_id) {
                             Some((count, pid)) => (count, Some(pid)),
-                            None => (1, None),
-                        });
+                            None => (1, pointer_id),
+                        }
+                    });
                     let cycle = text_multiclick_cycle(click_count);
                     let (
                         changed,
@@ -493,15 +506,7 @@ impl Runtime {
         let active_contact = input.buttons().primary()
             || (input.pointer_type() != zenui_view::PointerType::Mouse && input.pressure() > 0.0);
         if !active_contact {
-            with_state(|state| {
-                if state
-                    .pointer
-                    .text_press
-                    .is_some_and(|press| press.pointer_id.is_none_or(|id| id == input.pointer_id()))
-                {
-                    state.pointer.text_press = None;
-                }
-            });
+            with_state(|state| state.pointer.clear_text_press_for(input.pointer_id()));
             return false;
         }
         let Some(caret) = input.caret() else {

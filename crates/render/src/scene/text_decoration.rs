@@ -882,23 +882,28 @@ pub(super) fn add_edit_decorations(
     out: &mut Vec<(DecorationKind, Rect)>,
     logical_caret: &mut Option<Rect>,
     paint_caret: &mut Option<Rect>,
+    paint_caret_clamp_x: &mut Option<(f32, f32)>,
 ) {
     let width = if caret_width.is_finite() {
         caret_width.clamp(1.0, 20.0)
     } else {
         1.0
     };
-    let build_visual_caret = |raw: Rect| -> Rect {
+    let build_visual_caret = |raw: Rect| -> (Rect, Option<(f32, f32)>) {
         let mut x = raw.x;
-        // 仅当光标紧贴内容盒右缘（而非已滚出视口等待显露）时向内夹取，防止自身 overflow 裁剪吃掉末位光标。
+        let mut clamp_x = None;
+        // 仅当光标位于内容盒水平范围内（而非已滚出视口等待显露）时向内夹取，
+        // 同时将内容盒边界传递给物理像素吸附，防止分数 DPI 取整越界或被自身 overflow 吃掉 1px。
         if content_rect.width >= width
             && x >= content_rect.x - 0.5
             && x <= content_rect.right() + 0.5
-            && x + width > content_rect.right()
         {
-            x = (content_rect.right() - width).max(content_rect.x);
+            clamp_x = Some((content_rect.x, content_rect.right()));
+            if x + width > content_rect.right() {
+                x = (content_rect.right() - width).max(content_rect.x);
+            }
         }
-        Rect::new(x, raw.y, width, raw.height)
+        (Rect::new(x, raw.y, width, raw.height), clamp_x)
     };
 
     // 占位符没有 selection、组合或可编辑位置：caret 只可能停在值 0。
@@ -907,7 +912,9 @@ pub(super) fn add_edit_decorations(
             let raw = shaped.caret(origin, 0);
             *logical_caret = Some(raw);
             if window_active && !disabled && !read_only {
-                *paint_caret = Some(build_visual_caret(raw));
+                let (rect, clamp_x) = build_visual_caret(raw);
+                *paint_caret = Some(rect);
+                *paint_caret_clamp_x = clamp_x;
             }
         }
         return;
@@ -934,7 +941,9 @@ pub(super) fn add_edit_decorations(
         let raw = shaped.caret(origin, edit.caret());
         *logical_caret = Some(raw);
         if window_active && !disabled && !read_only && preedit.is_none() && !has_selection {
-            *paint_caret = Some(build_visual_caret(raw));
+            let (rect, clamp_x) = build_visual_caret(raw);
+            *paint_caret = Some(rect);
+            *paint_caret_clamp_x = clamp_x;
         }
     }
 }

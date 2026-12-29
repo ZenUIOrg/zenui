@@ -48,11 +48,28 @@ impl Host {
         }
     }
 
-    /// 窗口 DPI 变更时同步刷新双击距离容差（防止高 DPI 屏幕容差过小打断双击/三击）。
-    pub(super) fn refresh_double_click_settings_for_hwnd(&mut self, hwnd: HWND) {
-        if self.show_windows {
-            self.runtime
-                .set_pointer_settings(system_double_click_settings(hwnd));
+    /// 窗口 DPI 变更时同步刷新双击距离容差与系统光标宽度/闪烁设置（防止高 DPI 容差塌陷或跨屏光标宽度陈旧）。
+    pub(super) fn refresh_dpi_and_caret_settings_for_hwnd(&mut self, hwnd: HWND) {
+        if !self.show_windows {
+            return;
+        }
+        self.runtime
+            .set_pointer_settings(system_double_click_settings(hwnd));
+        let next_blink = system_caret_blink_ms();
+        let next_width = system_caret_width_px();
+        if self.caret_blink_ms != next_blink || self.caret_width_px != next_width {
+            self.caret_blink_ms = next_blink;
+            self.caret_width_px = next_width;
+            for window in self.windows.values_mut() {
+                if let Some(timer) = window.blink_timer.take() {
+                    // 安全：定时器属于本窗口；重设周期前先撤销旧定时器。
+                    unsafe {
+                        let _ = KillTimer(Some(window.hwnd()), timer);
+                    }
+                }
+                window.caret_visible = window.window_focused;
+                crate::host::preferences::note_preference_change(window);
+            }
         }
     }
 

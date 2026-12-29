@@ -941,7 +941,8 @@ fn try_build_element_sdf_foreground_inner(
         if let Some(caret) = element.caret
             && text_stage_non_empty
         {
-            let caret_bounds = crate::paint::snap_axis_aligned_caret(caret, sx, sy, tx, ty);
+            let caret_bounds =
+                crate::paint::snap_axis_aligned_caret(caret, element.caret_clamp_x, sx, sy, tx, ty);
             if !rounded_clips.is_empty()
                 && !all_rounded_clips_contain(rounded_clips, caret_bounds, [0.0; 4])
             {

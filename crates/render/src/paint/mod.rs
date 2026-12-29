@@ -79,10 +79,24 @@ use self::text_effects::{
 /// 后台失活窗口下聚焦输入的柔化选区底色（中性灰、低对比度，不反转字色）。
 pub(crate) const INACTIVE_WINDOW_SELECTION_BG: [u8; 4] = [128, 128, 128, 56];
 
-/// 将轴对齐光标矩形吸附到物理像素网格（单源供 Tier-0 SDF 与回退绘制管线共享，保证 0-LSB 严格一致）。
-pub(crate) fn snap_axis_aligned_caret(caret: Rect, sx: f32, sy: f32, tx: f32, ty: f32) -> [f32; 4] {
-    let x0 = (caret.x * sx + tx).round();
+/// 将轴对齐光标矩形吸附到物理像素网格并在设备像素空间夹紧内容盒右缘（单源供 Tier-0 SDF 与回退绘制管线共享，保证 0-LSB 严格一致）。
+pub(crate) fn snap_axis_aligned_caret(
+    caret: Rect,
+    clamp_x: Option<(f32, f32)>,
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+) -> [f32; 4] {
+    let mut x0 = (caret.x * sx + tx).round();
     let w = (caret.width * sx).round().max(1.0);
+    if let Some((min_x, max_x)) = clamp_x {
+        let min_phys = (min_x * sx + tx).floor();
+        let max_phys = (max_x * sx + tx).floor();
+        if max_phys - min_phys >= w && x0 + w > max_phys {
+            x0 = (max_phys - w).max(min_phys);
+        }
+    }
     let y0 = (caret.y * sy + ty).round();
     let y1 = (caret.bottom() * sy + ty).round().max(y0 + 1.0);
     [x0, y0, x0 + w, y1]
@@ -1064,8 +1078,14 @@ fn paint_item(
             target.set_paint(color(caret_rgba));
             let [a, b, c, d, tx, ty] = item_transform.as_coeffs();
             if b.abs() <= 1e-5 && c.abs() <= 1e-5 && a > 0.0 && d > 0.0 {
-                let snapped =
-                    snap_axis_aligned_caret(caret, a as f32, d as f32, tx as f32, ty as f32);
+                let snapped = snap_axis_aligned_caret(
+                    caret,
+                    element.caret_clamp_x,
+                    a as f32,
+                    d as f32,
+                    tx as f32,
+                    ty as f32,
+                );
                 let snapped_local = KurboRect::new(
                     (f64::from(snapped[0]) - tx) / a,
                     (f64::from(snapped[1]) - ty) / d,

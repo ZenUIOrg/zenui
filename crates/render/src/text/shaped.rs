@@ -358,6 +358,47 @@ impl ShapedText {
         spans
     }
 
+    /// 测试专用参考实现：直接调用 Parley `Cluster::visual_offset()`，供单测验证 O(N) `visual_char_spans` 精确等价。
+    #[cfg(test)]
+    pub(super) fn visual_char_spans_reference(&self, origin: Point) -> Vec<(f32, f32)> {
+        if self.visible == 0 {
+            return Vec::new();
+        }
+        let identity_b2c = self.identity_visible_byte_to_char();
+        let mut out = Vec::new();
+        for line in self.layout.lines() {
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let range = cluster.text_range();
+                    if range.start >= self.visible_display_byte || cluster.is_hard_line_break() {
+                        continue;
+                    }
+                    if self
+                        .inserted_hyphen_bytes
+                        .binary_search(&range.start)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    let adv = cluster.advance();
+                    if !adv.is_finite() || adv <= 0.0 {
+                        continue;
+                    }
+                    let Some(vis_x) = cluster.visual_offset() else {
+                        continue;
+                    };
+                    let source_index =
+                        self.display_byte_to_source(identity_b2c.as_deref(), range.start);
+                    if source_index >= self.visible {
+                        continue;
+                    }
+                    out.push((origin.x + vis_x, origin.x + vis_x + adv));
+                }
+            }
+        }
+        out
+    }
+
     /// 源文本每个字符边界（含两端）的 caret 与所属行框纵向区间（`Identity` 与 `Mapped` 均严格 O(N)）。
     pub(crate) fn caret_stops_with_lines(&self, origin: Point) -> Vec<ShapedCaretStop> {
         let count = self.source_chars() + 1;

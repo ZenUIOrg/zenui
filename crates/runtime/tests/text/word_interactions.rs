@@ -919,8 +919,9 @@ fn shift_multiclick_inside_anchor_micro_jitter_and_dblclick_handler_mutation_are
         "a click whose pointerup was consumed must reset last_click so the next click starts at count 1"
     );
 
-    // 6. 并发第二触点（pointer_id = 2）的 Down/Up 绝不破坏第一指针（pointer_id = 1）的拖选与点击序列。
+    // 6. 并发第二触点（pointer_id = 2）的 Down/Press/Up 绝不破坏第一指针（pointer_id = 1）的拖选与点击序列。
     let (mut app6, _, ed6) = phrase();
+    let other_btn = node(&app6, "elsewhere");
     app6.focus("editor").expect("focus ed6");
     let h6 = TextPressHint::new(Some(2), Some((0, 5)), Some((0, 11)));
     app6.dispatch_pointer(pointer(
@@ -930,8 +931,16 @@ fn shift_multiclick_inside_anchor_micro_jitter_and_dblclick_handler_mutation_are
         PointerButtons::new(true, false, false),
     ))
     .expect("p1 down");
-    press(&mut app6, ed6, h6, trailing());
-    // 第二指按下并抬起，不应清掉第一指的 text_press 或 sequence。
+    app6.dispatch_intent(Intent::press_with_pointer_id(
+        ed6,
+        h6,
+        trailing(),
+        Some(PointerType::Mouse),
+        Some(1),
+    ))
+    .expect("p1 press");
+    // 第二指按下（连同宿主发送的带 pointer_id=2 的 Press intent，分别命中同一输入与另一元素）并抬起，
+    // 绝不清掉第一指的 text_press 或 sequence。
     let p2_down = PointerInput::new(
         PointerEventKind::Down,
         2,
@@ -942,6 +951,22 @@ fn shift_multiclick_inside_anchor_micro_jitter_and_dblclick_handler_mutation_are
     .with_pressure(0.8)
     .with_hit_path(Some(path(ed6)));
     app6.dispatch_pointer(p2_down).expect("p2 down");
+    app6.dispatch_intent(Intent::press_with_pointer_id(
+        ed6,
+        TextPressHint::new(Some(4), Some((0, 5)), Some((0, 11))),
+        trailing(),
+        Some(PointerType::Touch),
+        Some(2),
+    ))
+    .expect("p2 press on same input");
+    app6.dispatch_intent(Intent::press_with_pointer_id(
+        other_btn,
+        TextPressHint::default(),
+        trailing(),
+        Some(PointerType::Touch),
+        Some(2),
+    ))
+    .expect("p2 press on other element");
     let p2_up = PointerInput::new(
         PointerEventKind::Up,
         2,
@@ -952,18 +977,18 @@ fn shift_multiclick_inside_anchor_micro_jitter_and_dblclick_handler_mutation_are
     .with_pressure(0.0)
     .with_hit_path(Some(path(ed6)));
     app6.dispatch_pointer(p2_up).expect("p2 up");
-    // 第一指继续拖选到 8：仍必须生效！
+    // 第一指继续拖选到 8：仍必须保持锚点 2 扩展到 (2, 8)！
     app6.dispatch_pointer(pointer(
         Some(ed6),
         PointerEventKind::Move,
         Some(8),
         PointerButtons::new(true, false, false),
     ))
-    .expect("p1 move after p2 up");
+    .expect("p1 move after p2 down/press/up");
     assert_eq!(
         selection(&app6, "editor"),
         Some((2, 8)),
-        "concurrent second pointer down/up must not clobber pointer 1's active text drag"
+        "concurrent second pointer down/press/up must not clobber pointer 1's active text drag"
     );
 
     // 7. 无按键悬停 Move（即使宿主误带旧 caret 提示）必须清除 `text_press` 且绝不扩展选区。

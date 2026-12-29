@@ -2704,6 +2704,8 @@ fn caret_blink_timer_lifecycle_mouse_move_isolation_and_window_focus() {
 #[test]
 fn text_drag_clears_across_focus_capture_menu_cancel_disable_and_buttonless_hover() {
     let mut runtime = Runtime::new();
+    let injected_settings = zenui_runtime::PointerSettings::new(Duration::from_secs(30), 8.0);
+    runtime.set_pointer_settings(injected_settings);
     runtime
         .declare_windows(|catalog| {
             catalog.window(WindowSpec::new(MAIN).primary().sized(320, 180), |_| {
@@ -2721,6 +2723,11 @@ fn text_drag_clears_across_focus_capture_menu_cancel_disable_and_buttonless_hove
         })
         .expect("declare plain input window");
     let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    assert_eq!(
+        host.runtime.pointer_settings(),
+        injected_settings,
+        "Host::open(HostConfig::hidden()) must preserve caller-injected PointerSettings instead of overwriting with live OS metrics"
+    );
     host.render().expect("initial render");
     let hwnd = host.windows[MAIN].hwnd();
     let id = host
@@ -2802,6 +2809,42 @@ fn text_drag_clears_across_focus_capture_menu_cancel_disable_and_buttonless_hove
             "case {abort_case}: buttonless hover move after drag abort must not alter selection"
         );
     }
+
+    // 7. 并发非主指针（pointer_id = 2, primary = false）的 WM_POINTERDOWN / WM_POINTERUP
+    //    绝不清除第一指针（pointer_id = 1）的 `TextDrag`，后续主指针拖动继续扩选至末尾。
+    host.handle_message(hwnd, WM_LBUTTONDOWN, WPARAM(1), pt0);
+    host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_mid);
+    let mid_sel = selection_of(&host).expect("mid drag selection");
+    assert!(mid_sel.1 > mid_sel.0);
+    host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
+        pointer_type: zenui_runtime::PointerType::Touch,
+        primary: false,
+        physical_x: (pt_mid.0 & 0xFFFF) as i16 as i32,
+        physical_y: ((pt_mid.0 >> 16) & 0xFFFF) as i16 as i32,
+        buttons: zenui_runtime::PointerButtons::NONE,
+        button: None,
+        pressure: 0.8,
+    });
+    host.handle_message(hwnd, WM_POINTERDOWN, WPARAM(2), LPARAM(0));
+    host.handle_message(hwnd, WM_POINTERUP, WPARAM(2), LPARAM(0));
+    host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+    assert_eq!(
+        host.windows[MAIN].text_drag.map(|d| d.pointer_id),
+        Some(1),
+        "non-primary second pointer down/up must not clear pointer 1's TextDrag"
+    );
+    host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_end);
+    let end_sel = selection_of(&host).expect("end drag selection");
+    assert_eq!(
+        end_sel.0, mid_sel.0,
+        "pointer 1 drag anchor must remain unchanged after second pointer down/up"
+    );
+    assert!(
+        end_sel.1 > mid_sel.1,
+        "pointer 1 drag must still extend after second pointer down/up: mid={mid_sel:?}, end={end_sel:?}"
+    );
+    host.handle_message(hwnd, WM_LBUTTONUP, WPARAM(0), pt_end);
+    assert!(host.windows[MAIN].text_drag.is_none());
 }
 
 #[test]
