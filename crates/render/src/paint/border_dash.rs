@@ -7,8 +7,9 @@
 //!   （完整保留全部 `Join::Miter` 锐角/叠角/斜切、椭圆过渡带、小数 DPI 连续性与超大盒 TL 首尾闭合），
 //!   再为每个 `K > 1` 拐角的活跃虚线段追加两条代数保正顺时针（`+1` 环绕）无自交封闭带（Part B）：
 //!   1. **外弧带 `O* -> M`**：`O*(u,v) = M(u,v) - (w/2)(u,v)` 与中心弧 `M` 按 `Cap::Butt` 法线精切；
-//!   2. **受界内弧带 `M -> B`**：仅在 `lx <= x_lim && ly <= y_lim`（`x_lim <= W - w`、`y_lim <= H - w`）
-//!      单调域内沿受界内曲线 `B(M)` 精切或收敛为凸法线楔形，杜绝跨 0px/1px 窄孔渗入对侧空隙。
+//!   2. **受界内弧带 `M -> B`**：仅在真实内圆角域 `lx >= w && ly >= w`（`x_tan > w && y_tan > w`）
+//!      内构造封闭顺时针内域，并按每条活跃虚线的局部走廊 `[lx_cap, ly_cap]` 与起止 `Cap::Butt` 法线半平面精切，
+//!      杜绝跨 0px/1px 窄孔或跨高阶/椭圆垂直臂渗入对侧空隙。
 //! - 最终仅调用**单次** `target.fill_path(&unified)`（`Fill::NonZero`），零离屏图层、零额外裁剪、
 //!   半透明绝不双倍变暗、小数 DPI 零接缝裂缝。
 
@@ -367,7 +368,7 @@ fn append_corner_superellipse_supplements(
     }
     let outer_star = superellipse::corner_shape_cubics(outer_star_rect, single_outer, k);
 
-    // 构造受界内曲线域 `[s_in_lo, s_in_hi]` 与单调折线 `Q = B(M)`（严格满足 `lx <= x_lim && ly <= y_lim`）。
+    // 构造受界内圆角域（`s_lo..s_hi`，严格限定于 `lx >= w && ly >= w` 内孔象限）。
     let inner_domain =
         build_bounded_inner_domain(outer_rect, k, &mid_cubics, &mid_cum, m_x, m_y, w, pad);
 
@@ -389,7 +390,18 @@ fn append_corner_superellipse_supplements(
                 );
             }
             if let Some(ref dom) = inner_domain {
-                append_inner_ribbon(unified, &mid_cubics, &mid_cum, dom, s_a, s_b, seg_eps);
+                append_inner_ribbon(
+                    unified,
+                    outer_rect,
+                    k,
+                    &mid_cubics,
+                    &mid_cum,
+                    dom,
+                    half,
+                    s_a,
+                    s_b,
+                    seg_eps,
+                );
             }
         }
         base += dash_period;
@@ -399,7 +411,9 @@ fn append_corner_superellipse_supplements(
 struct BoundedInnerDomain {
     s_lo: f64,
     s_hi: f64,
-    /// 完整受界内域封闭顺时针多边形 `[m_pts[0..], q_pts[..rev]]`，严格位于 `[0, x_lim] × [0, y_lim]`。
+    pad_x: f64,
+    pad_y: f64,
+    /// 受界内圆角域封闭顺时针多边形（已裁至 `[w, x_lim] × [w, y_lim]`，零臂部重叠）。
     domain_poly: Vec<Point>,
 }
 
@@ -419,24 +433,17 @@ fn build_bounded_inner_domain(
     let y_tan = m_y + half;
     let hole_w = (outer_rect.width() - 2.0 * w).max(0.0);
     let hole_h = (outer_rect.height() - 2.0 * w).max(0.0);
-    let x_in0 = x_tan.min(w);
-    let y_in0 = y_tan.min(w);
-    let i_x0 = (x_tan - x_in0).clamp(0.0, hole_w);
-    let i_y0 = (y_tan - y_in0).clamp(0.0, hole_h);
-    // 仅在真实内圆角（`i_x0/i_y0 > 0` 且对侧处于内孔域）上向内孔收缩 `pad`，保证 `x_lim = x_in + i_x <= min(x_tan, W - w)`
-    // 严格单调且绝不越过切缝线渗入直边虚线空隙或跨孔渗入对侧边框。
-    let pad_x = if y_tan >= w {
-        pad.min(0.45 * hole_w).min(i_x0)
-    } else {
-        0.0
-    };
-    let pad_y = if x_tan >= w {
-        pad.min(0.45 * hole_h).min(i_y0)
-    } else {
-        0.0
-    };
-    let x_in = x_in0 + pad_x;
-    let y_in = y_in0 + pad_y;
+    // 任意 `lx <= w` 或 `ly <= w` 像素距 `M` 恒不大于 `w / 2`（Part A 精确覆盖）；
+    // 仅当存在真实内孔圆角（`x_tan > w && y_tan > w && hole_w > 0 && hole_h > 0`）时才需要内补齐带。
+    if x_tan <= w || y_tan <= w || hole_w <= 0.0 || hole_h <= 0.0 {
+        return None;
+    }
+    let i_x0 = (x_tan - w).clamp(0.0, hole_w);
+    let i_y0 = (y_tan - w).clamp(0.0, hole_h);
+    let pad_x = pad.min(0.45 * hole_w).min(i_x0);
+    let pad_y = pad.min(0.45 * hole_h).min(i_y0);
+    let x_in = w + pad_x;
+    let y_in = w + pad_y;
     let i_x = (i_x0 - pad_x).max(0.0);
     let i_y = (i_y0 - pad_y).max(0.0);
     let x_lim = x_in + i_x;
@@ -455,8 +462,8 @@ fn build_bounded_inner_domain(
     let mut s_hi = f64::NEG_INFINITY;
     let mut m_pts = Vec::with_capacity(mid_cubics.len() * 4 + 2);
     let mut q_pts = Vec::with_capacity(mid_cubics.len() * 4 + 2);
-    // 中心线折线弦高上界严格远小于 `w / 2`，使中心线侧完全埋入 Part A 实心描边内且零自交。
-    let flatness_limit = (w * 0.05).clamp(1e-3, 0.25);
+    // 中心线折线弦高上界严格远小于 `w / 2`（低至 `1e-6` 兼容极端缩放），使中心线侧埋入 Part A 内且零自交。
+    let flatness_limit = (w * 0.05).clamp(1e-6, 0.25);
 
     for (idx, &cb) in mid_cubics.iter().enumerate() {
         let p0 = to_local_corner(outer_rect, k, cb.p0);
@@ -528,12 +535,19 @@ fn build_bounded_inner_domain(
     {
         domain_poly.pop();
     }
+    // 裁至内孔象限 `lx >= w && ly >= w`，彻底消除 `lx < w` 或 `ly < w` 两直臂上的跨臂空隙渗入。
+    let domain_poly =
+        clip_polygon_halfplane(&domain_poly, |p| to_local_corner(outer_rect, k, p).0 - w);
+    let domain_poly =
+        clip_polygon_halfplane(&domain_poly, |p| to_local_corner(outer_rect, k, p).1 - w);
     if domain_poly.len() < 3 || signed_area_cw(&domain_poly) <= 1e-12 {
         return None;
     }
     Some(BoundedInnerDomain {
         s_lo,
         s_hi,
+        pad_x,
+        pad_y,
         domain_poly,
     })
 }
@@ -633,15 +647,18 @@ fn append_outer_ribbon(
     let _ = m_a;
 }
 
-// 直接用起止 `Cap::Butt` 法线半平面裁剪封闭顺时针受界内域 `dom.domain_poly`：
-// `(p - m) · t` 沿 `M` 单调增、沿 `Q` 反序单调减，每条半平面至多穿越边界两次，
-// 统一覆盖全部 `w`、`pad`、`paint_scale`、高阶 `K > 1`、椭圆角及内法线自交凸楔，零距离阈值丢带与斜切缺口。
+// 用活跃虚线局部走廊 `[lx_cap, ly_cap]`（`M([s_ia, s_ib])` 坐标上界加 `half + pad`，
+// 严格包络 `B(M([s_ia, s_ib]))` 且锁死在当前臂内）与起止 `Cap::Butt` 法线半平面裁剪内孔象限多边形
+// `dom.domain_poly`，兼顾零距离阈值丢带、零斜切缺口与零跨臂/跨孔空隙渗入。
 #[allow(clippy::too_many_arguments)]
 fn append_inner_ribbon(
     unified: &mut BezPath,
+    outer_rect: KurboRect,
+    k: usize,
     mid_cubics: &[CubicBez],
     mid_cum: &[f64],
     dom: &BoundedInnerDomain,
+    half: f64,
     s_a: f64,
     s_b: f64,
     seg_eps: f64,
@@ -651,16 +668,30 @@ fn append_inner_ribbon(
     if s_ib <= s_ia + seg_eps {
         return;
     }
-    let mut poly = dom.domain_poly.clone();
+    let (_, m_a, t_a) = locate_on_cubics(mid_cubics, mid_cum, s_ia);
+    let (_, m_b, t_b) = locate_on_cubics(mid_cubics, mid_cum, s_ib);
+    let (ax, ay) = to_local_corner(outer_rect, k, m_a);
+    let (bx, by) = to_local_corner(outer_rect, k, m_b);
+    let lx_cap = ax.max(bx) + half + dom.pad_x;
+    let ly_cap = ay.max(by) + half + dom.pad_y;
+
+    let mut poly = clip_polygon_halfplane(&dom.domain_poly, |p| {
+        lx_cap - to_local_corner(outer_rect, k, p).0
+    });
+    if poly.len() < 3 {
+        return;
+    }
+    poly = clip_polygon_halfplane(&poly, |p| ly_cap - to_local_corner(outer_rect, k, p).1);
+    if poly.len() < 3 {
+        return;
+    }
     if s_a > dom.s_lo + seg_eps {
-        let (_, m_a, t_a) = locate_on_cubics(mid_cubics, mid_cum, s_ia);
         poly = clip_polygon_halfplane(&poly, |p| (p - m_a).dot(t_a));
         if poly.len() < 3 {
             return;
         }
     }
     if s_b < dom.s_hi - seg_eps {
-        let (_, m_b, t_b) = locate_on_cubics(mid_cubics, mid_cum, s_ib);
         poly = clip_polygon_halfplane(&poly, |p| (m_b - p).dot(t_b));
         if poly.len() < 3 {
             return;
@@ -676,14 +707,16 @@ fn append_inner_ribbon(
     unified.close_path();
 }
 
-/// 屏幕坐标系（`+x` 向右、`+y` 向下）下多边形的两倍顺时针有向面积（顺时针为正）。
+/// 屏幕坐标系（`+x` 向右、`+y` 向下）下多边形的两倍顺时针有向面积（以 `poly[0]` 为原点防大坐标相消）。
 fn signed_area_cw(poly: &[Point]) -> f64 {
     if poly.len() < 3 {
         return 0.0;
     }
+    let origin = poly[0];
     let mut area2 = 0.0_f64;
-    let mut prev = *poly.last().expect("poly >= 3");
-    for &curr in poly {
+    let mut prev = poly[poly.len() - 1] - origin;
+    for &curr_pt in poly {
+        let curr = curr_pt - origin;
         area2 += prev.x * curr.y - curr.x * prev.y;
         prev = curr;
     }

@@ -226,9 +226,7 @@ fn affine_clip_poly_area(
             if abs(a_c) <= 1e-4 {
                 if dot(nj, ni) < 0.0 {
                     if b_c <= 1e-5 {
-                        u_lo = 1.0;
-                        u_hi = -1.0;
-                        break;
+                        return 0.0;
                     }
                 } else if b_c < -1e-4 || (abs(b_c) <= 1e-4 && (dj < di || (dj == di && j < i))) {
                     u_lo = 1.0;

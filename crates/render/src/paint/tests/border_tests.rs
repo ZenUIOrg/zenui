@@ -713,4 +713,26 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     //      * `200x200 w=6 r=30 squircle` (`half + pad == 0.75 * w`): TR inner diagonal `(190.5, 9.5)`;
     let p_w6 = build_unified(200.0, 200.0, 6.0, [(30.0, 30.0); 4], squircle_all, None);
     assert!(p_w6.winding((190.5, 9.5).into()) >= 1);
+
+    //    - Zero cross-arm dash-gap bleed on high-`K` and elliptical corners (negative assertions):
+    //      * `433x400 w=20 r=200 superellipse(10)`: TL vertical-arm gap `(18.5, 125.5)` stays `== 0`;
+    let p_se10_433 = build_unified(433.0, 400.0, 20.0, [(200.0, 200.0); 4], se10, None);
+    assert_eq!(p_se10_433.winding((18.5, 125.5).into()), 0);
+
+    //      * `405x405 w=20 r=200 superellipse(10)`: TR top-arm gaps `(280.5, 17.5)` & `(370.5, 17.5)` stay `== 0`;
+    let p_se10_405 = build_unified(405.0, 405.0, 20.0, [(200.0, 200.0); 4], se10, None);
+    assert_eq!(p_se10_405.winding((280.5, 17.5).into()), 0);
+    assert_eq!(p_se10_405.winding((370.5, 17.5).into()), 0);
+
+    //      * `317x200 w=20 TL=200/15 superellipse(3)`: top-arm gaps `(30.5, 14.5)` & `(125.5, 14.5)` stay `== 0`;
+    let p_ellip_se3 = build_unified(
+        317.0,
+        200.0,
+        20.0,
+        [(200.0, 15.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        se3,
+        None,
+    );
+    assert_eq!(p_ellip_se3.winding((30.5, 14.5).into()), 0);
+    assert_eq!(p_ellip_se3.winding((125.5, 14.5).into()), 0);
 }

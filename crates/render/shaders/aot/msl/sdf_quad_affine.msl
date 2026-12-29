@@ -1918,8 +1918,8 @@ float affine_clip_poly_area(
     bool loop_init_11 = true;
     while(true) {
         if (!loop_init_11) {
-            uint _e141 = i_2;
-            i_2 = _e141 + 1u;
+            uint _e140 = i_2;
+            i_2 = _e140 + 1u;
         }
         loop_init_11 = false;
         uint _e19 = i_2;
@@ -1954,8 +1954,8 @@ float affine_clip_poly_area(
             bool loop_init_12 = true;
             while(true) {
                 if (!loop_init_12) {
-                    uint _e129 = j;
-                    j = _e129 + 1u;
+                    uint _e128 = j;
+                    j = _e128 + 1u;
                 }
                 loop_init_12 = false;
                 uint _e54 = j;
@@ -1986,38 +1986,36 @@ float affine_clip_poly_area(
                     if (metal::abs(a_c) <= 0.0001) {
                         if (metal::dot(nj, ni) < 0.0) {
                             if (b_c <= 0.00001) {
-                                u_lo = 1.0;
-                                u_hi = -1.0;
-                                break;
+                                return 0.0;
                             }
                         } else {
                             if (!((b_c < -0.0001))) {
                                 if (metal::abs(b_c) <= 0.0001) {
                                     if (!((dj < di))) {
                                         if (dj == di) {
-                                            uint _e105 = j;
-                                            uint _e106 = i_2;
-                                            local_62 = _e105 < _e106;
+                                            uint _e104 = j;
+                                            uint _e105 = i_2;
+                                            local_62 = _e104 < _e105;
                                         } else {
                                             local_62 = false;
                                         }
-                                        bool _e109 = local_62;
-                                        local_61 = _e109;
+                                        bool _e108 = local_62;
+                                        local_61 = _e108;
                                     } else {
                                         local_61 = true;
                                     }
-                                    bool _e111 = local_61;
-                                    local_60 = _e111;
+                                    bool _e110 = local_61;
+                                    local_60 = _e110;
                                 } else {
                                     local_60 = false;
                                 }
-                                bool _e113 = local_60;
-                                local_59 = _e113;
+                                bool _e112 = local_60;
+                                local_59 = _e112;
                             } else {
                                 local_59 = true;
                             }
-                            bool _e115 = local_59;
-                            if (_e115) {
+                            bool _e114 = local_59;
+                            if (_e114) {
                                 u_lo = 1.0;
                                 u_hi = -1.0;
                                 break;
@@ -2026,32 +2024,32 @@ float affine_clip_poly_area(
                     } else {
                         float u_cut = -(b_c) / a_c;
                         if (a_c > 0.0) {
-                            float _e122 = u_lo;
-                            u_lo = metal::max(_e122, u_cut);
+                            float _e121 = u_lo;
+                            u_lo = metal::max(_e121, u_cut);
                         } else {
-                            float _e124 = u_hi;
-                            u_hi = metal::min(_e124, u_cut);
+                            float _e123 = u_hi;
+                            u_hi = metal::min(_e123, u_cut);
                         }
-                        float _e126 = u_lo;
-                        float _e127 = u_hi;
-                        if (_e126 >= _e127) {
+                        float _e125 = u_lo;
+                        float _e126 = u_hi;
+                        if (_e125 >= _e126) {
                             break;
                         }
                     }
                 }
             }
-            float _e132 = u_hi;
-            float _e133 = u_lo;
-            if (_e132 > _e133) {
-                float _e135 = area2_;
-                float _e136 = u_hi;
-                float _e137 = u_lo;
-                area2_ = _e135 + (di * (_e136 - _e137));
+            float _e131 = u_hi;
+            float _e132 = u_lo;
+            if (_e131 > _e132) {
+                float _e134 = area2_;
+                float _e135 = u_hi;
+                float _e136 = u_lo;
+                area2_ = _e134 + (di * (_e135 - _e136));
             }
         }
     }
-    float _e144 = area2_;
-    return metal::clamp(_e144 * 0.125, 0.0, 1.0);
+    float _e143 = area2_;
+    return metal::clamp(_e143 * 0.125, 0.0, 1.0);
 }
 
 float affine_corner_eval_f(
