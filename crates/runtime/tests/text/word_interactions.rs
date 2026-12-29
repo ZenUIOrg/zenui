@@ -809,4 +809,81 @@ fn shift_multiclick_inside_anchor_micro_jitter_and_dblclick_handler_mutation_are
         None,
         "prevent_default + shorter replacement must collapse and clamp caret to new length"
     );
+
+    // 3. `Shift`+双击落在原 anchor 外部的词上且发生同词微移：既不错误标记 `dragged` 打断
+    //    `Shift`+三击连击链，也不阻断 `on:dblclick` 的 `prevent_default()` 回滚。
+    #[component]
+    fn ShiftOutsideFixture() -> MountResult<MountPlan> {
+        let text = signal(String::from("alpha beta gamma"));
+        view! {
+            <text-input
+                aria:label="editor"
+                value={text}
+                on:input={move |next: String| text.set(next)}
+            />
+        }
+    }
+    let mut app3 = Runtime::with_clock(FakeClock::new());
+    app3.mount(|| view! { <ShiftOutsideFixture /> })
+        .expect("mount shift outside");
+    let ed3 = node(&app3, "editor");
+    app3.focus("editor").expect("focus ed3");
+    app3.set_caret_node(ed3, 0).expect("anchor at 0");
+    let beta_hint = TextPressHint::new(Some(8), Some((6, 10)), Some((0, 16)));
+    let shift = Modifiers::new(true, false, false, false);
+    // Click 1 at beta with Shift -> extends 0..8 (anchor stays 0).
+    click_sequence(&mut app3, ed3, beta_hint, shift);
+    assert_eq!(selection(&app3, "editor"), Some((0, 8)));
+    // Click 2 (Down+Press) at beta with Shift -> extends 0..10 (anchor_range = (0, 0)).
+    app3.dispatch_pointer(
+        pointer(
+            Some(ed3),
+            PointerEventKind::Down,
+            beta_hint.caret(),
+            PointerButtons::new(true, false, false),
+        )
+        .with_modifiers(shift),
+    )
+    .expect("shift 2nd down");
+    press(&mut app3, ed3, beta_hint, shift);
+    assert_eq!(selection(&app3, "editor"), Some((0, 10)));
+    // 同词微移：选区端点仍是 (0, 10)，绝不置 `dragged = true`。
+    app3.dispatch_pointer(
+        pointer(
+            Some(ed3),
+            PointerEventKind::Move,
+            Some(7),
+            PointerButtons::new(true, false, false),
+        )
+        .with_modifiers(shift)
+        .with_drag_word(Some((6, 10))),
+    )
+    .expect("same-word micro jitter");
+    assert_eq!(selection(&app3, "editor"), Some((0, 10)));
+    app3.dispatch_pointer(
+        pointer(
+            Some(ed3),
+            PointerEventKind::Up,
+            Some(7),
+            PointerButtons::NONE,
+        )
+        .with_modifiers(shift),
+    )
+    .expect("shift 2nd up");
+    // 紧接着第 3 击仍成功触发三击整段扩选 (0, 16)！
+    click_sequence(&mut app3, ed3, beta_hint, shift);
+    assert_eq!(selection(&app3, "editor"), Some((0, 16)));
+
+    // 4. 跨 `u8::MAX`（第 256 击）仍严格按 3 档循环回到单点，抬起阶段不得被截断到 255 的 `Up` 默认覆写为整段。
+    let (mut app4, _, ed4) = phrase();
+    app4.focus("editor").expect("focus ed4");
+    let h4 = TextPressHint::new(Some(8), Some((6, 11)), Some((0, 11)));
+    for _ in 0..256 {
+        click_sequence(&mut app4, ed4, h4, trailing());
+    }
+    assert_eq!(
+        selection(&app4, "editor"),
+        Some((8, 8)),
+        "256th rapid click (cycle 1) must stay collapsed at caret after Up"
+    );
 }

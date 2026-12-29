@@ -9,7 +9,7 @@ use zenui_style::Direction;
 
 use crate::layout::geometry::{Point, Rect};
 
-use super::{CaretStop, Scene};
+use super::{CaretStop, CharSpan, Scene};
 
 /// 垂直优先文本命中的完整结果：最近光标边界与指针物理覆盖的字符索引。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,38 +78,33 @@ impl Line {
         self.stops.iter().map(|(v, _)| *v).max()
     }
 
-    /// 解析本行内物理坐标 `x` 覆盖的字符索引（单源覆盖 LTR、RTL 与空行）。
-    fn hit_char_at_x(&self, x: f32) -> Option<usize> {
-        if self.stops.len() < 2 {
-            return None;
-        }
-        let mut visual: Vec<(usize, f32)> = self.stops.iter().map(|(v, r)| (*v, r.x)).collect();
-        visual.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-        // 相邻停靠位构成一个可见簇区间 `[lx, rx]`，对应逻辑字符索引 `min(lv, rv)`。
-        let mut first_span: Option<(f32, usize)> = None;
-        let mut last_span: Option<(f32, usize)> = None;
-        for pair in visual.windows(2) {
-            let (lv, lx) = pair[0];
-            let (rv, rx) = pair[1];
-            if lv == rv {
+    /// 解析本行内物理坐标 `x` 覆盖的可见字符索引（直接复用 Parley 视觉簇包围盒，精确覆盖 LTR/RTL/BiDi/CRLF）。
+    fn hit_char_at_x(&self, char_spans: Option<&[CharSpan]>, x: f32) -> Option<usize> {
+        let spans = char_spans?;
+        let mut leftmost: Option<(f32, usize)> = None;
+        let mut rightmost: Option<(f32, usize)> = None;
+        for span in spans {
+            if (span.line_top - self.top).abs() > 0.5
+                || (span.line_bottom - self.bottom).abs() > 0.5
+            {
                 continue;
             }
-            let char_idx = lv.min(rv);
-            if first_span.is_none() {
-                first_span = Some((lx, char_idx));
+            if x >= span.x0 && x <= span.x1 {
+                return Some(span.value_index);
             }
-            last_span = Some((rx, char_idx));
-            if x >= lx && x <= rx {
-                return Some(char_idx);
+            if leftmost.is_none_or(|(lx, _)| span.x0 < lx) {
+                leftmost = Some((span.x0, span.value_index));
+            }
+            if rightmost.is_none_or(|(rx, _)| span.x1 > rx) {
+                rightmost = Some((span.x1, span.value_index));
             }
         }
-        if let Some((first_x, first_char)) = first_span
-            && x < first_x
+        if let Some((lx, lchar)) = leftmost
+            && x < lx
         {
-            return Some(first_char);
+            return Some(lchar);
         }
-        last_span.map(|(_, last_char)| last_char)
+        rightmost.map(|(_, rchar)| rchar)
     }
 
     /// 行内在方向上的首端或末端 stop。
@@ -132,6 +127,7 @@ impl Line {
 /// 严格“先行后列”垂直优先命中：绝不跨行按 2D 欧氏距离跳到上方或下方更长行。
 pub(super) fn hit_caret_stop(
     stops: &[CaretStop],
+    char_spans: Option<&[CharSpan]>,
     local_point: Point,
     multiline: bool,
 ) -> Option<CaretHit> {
@@ -139,27 +135,24 @@ pub(super) fn hit_caret_stop(
     let first = lines.first()?;
     let last = lines.last()?;
 
-    // 1. 多行输入点击末行下方空白（含底部留白与下方拖选）：直接落到文档末尾。
+    // 1. 多行输入点击末行下方空白（含底部留白与下方拖选）：直接落到文档末尾，
+    //    `char_index` 置 `None` 由 `word_range_at_point` 按同段逻辑末词解析（LTR/RTL 一致且不误选行尾空格）。
     if multiline && local_point.y >= last.bottom {
         let end = last.max_value()?;
-        let last_char = last
-            .hit_char_at_x(f32::INFINITY)
-            .or_else(|| end.checked_sub(1));
         return Some(CaretHit {
             caret_index: end,
-            char_index: last_char,
+            char_index: None,
         });
     }
-    // 2. 指针拖到元素边框顶边之上：落到文档开头。
-    if local_point.y < 0.0 && local_point.y < first.top {
+    // 2. 多行输入拖到边框顶边且高于首行顶边之上：落到文档开头（单行输入始终按水平 x 跟踪）。
+    if multiline && local_point.y < 0.0 && local_point.y < first.top {
         let start = first.min_value()?;
-        let first_char = first.hit_char_at_x(f32::NEG_INFINITY).or(Some(start));
         return Some(CaretHit {
             caret_index: start,
-            char_index: first_char,
+            char_index: None,
         });
     }
-    // 3. 其余区域（首行上方内边距、任意行内、或单行输入的底部内边距）：
+    // 3. 其余区域（首行上方内边距、任意行内、或单行输入的上下内边距/框外拖选）：
     //    先仅凭 `y` 选出唯一目标行，再在该行内部按 `x` 定位。
     let target_line = if local_point.y < first.top {
         first
@@ -181,7 +174,7 @@ pub(super) fn hit_caret_stop(
             })
     };
     let caret_index = target_line.nearest(local_point.x)?;
-    let char_index = target_line.hit_char_at_x(local_point.x);
+    let char_index = target_line.hit_char_at_x(char_spans, local_point.x);
     Some(CaretHit {
         caret_index,
         char_index,
@@ -265,42 +258,59 @@ impl Scene {
     ///
     /// 与 [`Self::word_range`] 按四舍五入后的光标边界查找不同，本入口直接使用垂直优先命中得到的
     /// 实际物理覆盖字符，消除“点击词尾右半字符误选下一个词”的偏移；当落点位于词间空白时返回
-    /// 同段内的连续空白区间（对齐 Chrome / VS Code）。
+    /// 同段内的连续空白区间（对齐 Chrome / VS Code），空行/空段落直接返回 `None` 绝不跨 `\n` 误选邻行。
     pub fn word_range_at_point(&self, node: NodeId, point: Point) -> Option<(usize, usize)> {
         let element = self.node(node)?;
         let hit = element.caret_hit(point)?;
-        let Some(char_idx) = hit.char_index else {
-            return self.word_range(node, hit.caret_index);
-        };
+        let (para_start, para_end) = self.paragraph_range(node, hit.caret_index)?;
+        if para_start >= para_end {
+            return None;
+        }
         let ranges = element.word_ranges.as_deref()?;
-        if let Some(range) = ranges
-            .iter()
-            .find(|(start, end)| *start <= char_idx && char_idx < *end)
+        if let Some(char_idx) = hit
+            .char_index
+            .filter(|&idx| idx >= para_start && idx < para_end)
         {
-            return Some(*range);
+            if let Some(range) = ranges.iter().find(|(start, end)| {
+                *start >= para_start && *end <= para_end && *start <= char_idx && char_idx < *end
+            }) {
+                return Some(*range);
+            }
+            // 落点位于词间空白（或行尾空格）时选中同段落内的连续空白段，严格受 `[para_start, para_end)` 约束。
+            let gap_start = ranges
+                .iter()
+                .rev()
+                .find(|(start, end)| *start >= para_start && *end <= char_idx)
+                .map_or(para_start, |(_, end)| (*end).max(para_start));
+            let gap_end = ranges
+                .iter()
+                .find(|(start, end)| *end <= para_end && *start > char_idx)
+                .map_or(para_end, |(start, _)| (*start).min(para_end));
+            if gap_start < gap_end {
+                return Some((gap_start, gap_end));
+            }
         }
-        // 落点位于词间空白（或行尾空格）时选中同段落内的连续空白段，不跨越硬换行。
-        let (para_start, para_end) = self
-            .paragraph_range(node, char_idx)
-            .unwrap_or((0, ranges.last().map_or(char_idx + 1, |r| r.1)));
-        let gap_start = ranges
-            .iter()
-            .rev()
-            .find(|(_, end)| *end <= char_idx)
-            .map_or(para_start, |(_, end)| (*end).max(para_start));
-        let gap_end = ranges
-            .iter()
-            .find(|(start, _)| *start > char_idx)
-            .map_or(para_end, |(start, _)| (*start).min(para_end));
-        if gap_start < gap_end {
-            return Some((gap_start, gap_end));
+        // 未覆盖具体可见字符时（如多行末行下方空白或顶边之上拖出），严格在当前段落内按逻辑边界选词。
+        let caret = hit.caret_index.clamp(para_start, para_end);
+        let para_words = || {
+            ranges
+                .iter()
+                .copied()
+                .filter(|(start, end)| *start >= para_start && *end <= para_end)
+        };
+        if let Some(range) = para_words().find(|(start, end)| *start <= caret && caret < *end) {
+            return Some(range);
         }
-        self.word_range(node, hit.caret_index)
+        if let Some(range) = para_words().find(|(start, _)| *start >= caret) {
+            return Some(range);
+        }
+        para_words().next_back().or(Some((para_start, para_end)))
     }
 
     /// 包含 `caret` 的逻辑段落区间（相邻硬换行 `\n` 之间，值字符偏移半开、不含 `\n`）。
     ///
     /// 软换行属于同一段落，三击选中整段（对齐 Chrome `<textarea>`）；空值或占位符返回 `None`。
+    /// 对于 CRLF（`\r\n`）行尾之间的偏移，归属其前一段而非误跳末段。
     pub fn paragraph_range(&self, node: NodeId, caret: usize) -> Option<(usize, usize)> {
         let paragraphs = self.node(node)?.paragraph_ranges.as_deref()?;
         if paragraphs.is_empty() {
@@ -310,9 +320,10 @@ impl Scene {
         let caret = caret.min(max_end);
         paragraphs
             .iter()
-            .find(|(start, end)| *start <= caret && caret <= *end)
+            .rev()
+            .find(|(start, _)| *start <= caret)
             .copied()
-            .or_else(|| paragraphs.last().copied())
+            .or_else(|| paragraphs.first().copied())
     }
 
     /// 场景坐标 `point` 所在的逻辑段落区间（值字符偏移，半开），供三击选段与段粒度拖选使用。

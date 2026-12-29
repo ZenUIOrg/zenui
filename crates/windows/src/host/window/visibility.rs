@@ -356,6 +356,7 @@ impl Host {
             }
             other.paint_requested = true;
         }
+        self.sync_native_window_focus();
     }
 
     /// 每个原生窗口应有的可见性；隐藏的运行时窗口与 CI 隐藏模式都是 false。
@@ -381,6 +382,7 @@ impl Host {
         activate: bool,
     ) {
         self.set_native_visible_inner(key, show, activate, true);
+        self.sync_native_window_focus();
     }
 
     /// 切换原生可见性的内部实现；返回该窗口是否以完全干净的隐藏态预渲染首帧完成揭幕。
@@ -398,9 +400,28 @@ impl Host {
             return false;
         }
         if !show {
-            // 隐藏窗口不保留光标语义、硬件离载视觉与闪烁定时器；重新显示后按新几何重新同步。
+            // 隐藏窗口不保留光标语义、焦点激活态、硬件离载视觉与闪烁定时器；重新显示后按新几何重新同步。
             window.cursor = Cursor::Default;
             window.offload.clear(window.dcomp.as_ref());
+            if window.window_focused {
+                window.window_focused = false;
+                crate::host::preferences::bump_env_generation(window);
+            }
+            window.caret_visible = false;
+            if let Some(timer) = window.blink_timer.take() {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
+        } else if !activate {
+            // 非激活显示（`SW_SHOWNA`）绝不抢占原生焦点，保持未激活态且不启闪烁定时器。
+            if window.window_focused {
+                window.window_focused = false;
+                window.paint_requested = true;
+                crate::host::preferences::bump_env_generation(window);
+            }
+            window.caret_visible = false;
             if let Some(timer) = window.blink_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {

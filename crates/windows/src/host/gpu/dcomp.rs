@@ -828,9 +828,10 @@ impl Host {
                 window.interaction.generation(),
             ));
             host.position_ime(window, &staged.snapshot);
-            host.sync_caret_blink_timer(window, &staged.snapshot);
+            let caret_became_visible = host.sync_caret_blink_timer(window, &staged.snapshot);
             host.adopt_rendered_snapshot(window, staged.snapshot);
-            if facts_changed {
+            if facts_changed || caret_became_visible {
+                window.paint_requested = true;
                 request_repaint(window);
             }
             schedule_motion_frame(host, window);

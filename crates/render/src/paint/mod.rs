@@ -1063,7 +1063,7 @@ fn paint_item(
         if caret_rgba[3] > 0 {
             target.set_paint(color(caret_rgba));
             let [a, b, c, d, tx, ty] = item_transform.as_coeffs();
-            if b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0 {
+            if b.abs() <= 1e-5 && c.abs() <= 1e-5 && a > 0.0 && d > 0.0 {
                 let snapped =
                     snap_axis_aligned_caret(caret, a as f32, d as f32, tx as f32, ty as f32);
                 let snapped_local = KurboRect::new(

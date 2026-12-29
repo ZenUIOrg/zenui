@@ -59,8 +59,8 @@ use super::text_decoration::{
     materialize_propagated_decorations, spec_for_element,
 };
 use super::{
-    CaretStop, Decoration, DecorationKind, DisplayList, LayoutStats, PaintElement, PaintKey, Scene,
-    SceneElement, SceneKey, display_text, next_scene_id, value_index,
+    CaretStop, CharSpan, Decoration, DecorationKind, DisplayList, LayoutStats, PaintElement,
+    PaintKey, Scene, SceneElement, SceneKey, display_text, next_scene_id, value_index,
 };
 
 /// 一个文本输入的已整形显示状态，供 run 与装饰共用。
@@ -831,6 +831,7 @@ impl Emitter<'_> {
         let mut logical_caret = None;
         let mut paint_caret = None;
         let mut caret_stops: Option<Vec<CaretStop>> = None;
+        let mut char_spans: Option<Vec<CharSpan>> = None;
         let mut word_ranges = None;
         let mut paragraph_ranges = None;
         let mut is_placeholder_text = false;
@@ -909,7 +910,7 @@ impl Emitter<'_> {
                     content_box_local_rect,
                     focused,
                     self.env.window_active(),
-                    element.disabled(),
+                    inherited_disabled || element.disabled(),
                     read_only,
                     self.env.caret_width(),
                     &mut local_decorations,
@@ -935,14 +936,36 @@ impl Emitter<'_> {
                 if !view.placeholder {
                     let value_text = element.text_value().unwrap_or_default();
                     let value_chars = value_text.chars().count();
+                    let visible_max =
+                        value_index(view.shaped.visible_chars(), view.preedit, view.composition)
+                            .min(value_chars);
+                    let spans: Vec<CharSpan> = view
+                        .shaped
+                        .visual_char_spans(view.origin)
+                        .into_iter()
+                        .filter_map(|span| {
+                            let idx =
+                                value_index(span.source_index, view.preedit, view.composition);
+                            (idx < visible_max).then_some(CharSpan {
+                                line_top: span.line_top,
+                                line_bottom: span.line_bottom,
+                                x0: span.x0,
+                                x1: span.x1,
+                                value_index: idx,
+                            })
+                        })
+                        .collect();
+                    if !spans.is_empty() {
+                        char_spans = Some(spans);
+                    }
                     let mut ranges: Vec<(usize, usize)> = view
                         .shaped
                         .word_ranges()
                         .into_iter()
                         .map(|(start, end)| {
                             (
-                                value_index(start, view.preedit, view.composition).min(value_chars),
-                                value_index(end, view.preedit, view.composition).min(value_chars),
+                                value_index(start, view.preedit, view.composition).min(visible_max),
+                                value_index(end, view.preedit, view.composition).min(visible_max),
                             )
                         })
                         .filter(|(start, end)| start < end)
@@ -951,12 +974,7 @@ impl Emitter<'_> {
                     ranges.dedup();
                     word_ranges = Some(ranges.into_boxed_slice());
 
-                    if value_chars > 0 {
-                        let visible_max = caret_stops
-                            .as_ref()
-                            .and_then(|stops| stops.iter().map(|s| s.value_index).max())
-                            .unwrap_or(value_chars)
-                            .min(value_chars);
+                    if visible_max > 0 {
                         let mut paragraphs = Vec::new();
                         let mut start = 0usize;
                         let mut prev_was_cr = false;
@@ -1185,6 +1203,7 @@ impl Emitter<'_> {
             text_origin: border_origin,
             translated_text: OnceLock::new(),
             caret_stops: caret_stops.map(Arc::from),
+            char_spans: char_spans.map(Arc::from),
             word_ranges: word_ranges.map(Arc::from),
             paragraph_ranges: paragraph_ranges.map(Arc::from),
             multiline_input,

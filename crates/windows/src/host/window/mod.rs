@@ -373,6 +373,15 @@ impl Host {
         self.drain_runtime_diagnostics(Some(key));
         let window = window?;
         self.sync_windows()?;
+        if !self.show_windows
+            && let Some(win) = self.windows.get_mut(key)
+            && !win.window_focused
+        {
+            win.window_focused = true;
+            win.caret_visible = true;
+            win.paint_requested = true;
+            crate::host::preferences::bump_env_generation(win);
+        }
         self.focus_native_focused_window()?;
         self.repaint_changed_windows()?;
         Ok(window)
@@ -394,6 +403,11 @@ impl Host {
         if let Some(window) = self.windows.get_mut(ctx.key()) {
             window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
+            if window.window_focused {
+                window.window_focused = false;
+                crate::host::preferences::bump_env_generation(window);
+            }
+            window.caret_visible = false;
             if let Some(timer) = window.blink_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -719,6 +733,7 @@ impl Host {
             let _ = SetForegroundWindow(hwnd);
         });
         if previous == hwnd {
+            self.sync_native_window_focus();
             return Ok(());
         }
         let _ = self.with_window(key, |host, window| host.focus_gained(window));
@@ -789,6 +804,11 @@ impl Host {
             return Ok(());
         }
         if window.close_requested || !self.runtime.window_accepts_input(window.ctx) {
+            if message == WM_KILLFOCUS {
+                // 即使窗口已被禁用、隐藏或正在关闭，`WM_KILLFOCUS` 仍必须清除激活态并撤销闪烁定时器。
+                self.clear_window_focus_without_runtime(window);
+                return Ok(());
+            }
             // 禁用、隐藏或关闭中的窗口收到动画定时器时必须主动撤销，避免 `WM_TIMER` 无限空转泄漏。
             if message == WM_TIMER
                 && Some(wparam.0) == window.motion_timer
@@ -1422,6 +1442,11 @@ impl Host {
             blink_timer,
             scene_cache,
         );
+        new_window.window_focused = !self.show_windows
+            || self
+                .runtime
+                .focused_window()
+                .is_none_or(|w| w.key() == info.window.key());
         new_window.last_dark_title_bar = Some(initial_dark);
         let mut backdrop_lost = false;
         if !self.show_windows {
@@ -1568,6 +1593,17 @@ impl Host {
                 false
             };
             window.staged_resize_frame = None;
+            if window.window_focused {
+                window.window_focused = false;
+                crate::host::preferences::bump_env_generation(window);
+            }
+            window.caret_visible = false;
+            if let Some(timer) = window.blink_timer.take() {
+                // 安全：定时器属于本窗口；禁用窗口期间禁止光标定时唤醒。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -1589,6 +1625,7 @@ impl Host {
                 self.sync_vblank_state();
             }
         }
+        self.sync_native_window_focus();
         self.mark_all_windows_dirty();
         Ok(())
     }

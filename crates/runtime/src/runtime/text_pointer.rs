@@ -39,8 +39,17 @@ pub(crate) struct TextPress {
     /// 多击被 `on:dblclick` / `on:click` 消费时恢复的单点 `(anchor, caret)`。
     pub(crate) fallback_anchor: usize,
     pub(crate) fallback_caret: usize,
-    /// 按下阶段编辑器字符数，用于判定事件处理器是否已改写选区或内容。
-    pub(crate) value_len: usize,
+    /// 按下阶段编辑器文本摘要，用于判定事件处理器是否已改写内容（含等长替换）。
+    pub(crate) value_hash: u64,
+}
+
+fn value_digest(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in value.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// 宿主按已提交场景算出的 keydown 文本提示。
@@ -74,7 +83,7 @@ impl TextKeyHint {
 /// 宿主按已提交场景算出的文本指针按下提示。
 ///
 /// `caret` 是按下位置对应的字符偏移；`word` 与 `line` 是该偏移所在词与
-/// 视觉行的区间，供双击/三击选择。宿主可用 [`TextPressHint::new`] 只给
+/// 逻辑段落区间，供双击/三击选择。宿主可用 [`TextPressHint::with_caret`] 只给
 /// caret，缺失的区间让对应多击退化为无选择。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextPressHint {
@@ -84,7 +93,7 @@ pub struct TextPressHint {
 }
 
 impl TextPressHint {
-    /// 以 caret、词区间与视觉行区间构造提示。
+    /// 以 caret、词区间与逻辑段落区间构造提示。
     pub const fn new(
         caret: Option<usize>,
         word: Option<(usize, usize)>,
@@ -112,7 +121,7 @@ impl TextPressHint {
         self.word
     }
 
-    /// 按下位置所在视觉行的值区间。
+    /// 按下位置所在逻辑段落的值区间（软换行属于同一段落，三击整段选中）。
     pub const fn line(self) -> Option<(usize, usize)> {
         self.line
     }
@@ -389,6 +398,12 @@ impl Runtime {
                             fallback_anchor,
                         )
                     });
+                    let value_hash = with_state(|state| {
+                        let LocalState::TextInput(editor) = state.element_local(focusable) else {
+                            return 0;
+                        };
+                        value_digest(&editor.value)
+                    });
                     // 多击与粒度拖选状态随本次按下保存：移动时按对应粒度扩展，
                     // 抬起若被 `on:dblclick` 消费则恢复单点回退位置。
                     with_state(|state| {
@@ -407,7 +422,7 @@ impl Runtime {
                             applied_multiclick,
                             fallback_anchor,
                             fallback_caret: offset,
-                            value_len: length,
+                            value_hash,
                         });
                     });
                     if changed {
@@ -471,19 +486,18 @@ impl Runtime {
         }
         let length = with_state(|state| text_length(state.element_local(press.element)));
         let caret = caret.min(length);
-        let (next_anchor, next_focus, moved) = match press.granularity {
-            TextSelectionGranularity::Character => (press.anchor, caret, caret != press.caret),
+        let (next_anchor, next_focus) = match press.granularity {
+            TextSelectionGranularity::Character => (press.anchor, caret),
             TextSelectionGranularity::Word => {
                 let target = clamped_range(input.drag_word(), length).unwrap_or((caret, caret));
-                let (a, f) = extend_granularity_range(press.anchor_range, target);
-                (a, f, target != press.anchor_range)
+                extend_granularity_range(press.anchor_range, target)
             }
             TextSelectionGranularity::Paragraph => {
                 let target = clamped_range(input.drag_line(), length).unwrap_or((caret, caret));
-                let (a, f) = extend_granularity_range(press.anchor_range, target);
-                (a, f, target != press.anchor_range)
+                extend_granularity_range(press.anchor_range, target)
             }
         };
+        let moved = (next_anchor, next_focus) != (press.anchor, press.caret);
         if moved {
             with_state(|state| {
                 if let Some(press) = state.pointer.text_press.as_mut() {
@@ -522,7 +536,7 @@ impl Runtime {
             };
             editor.anchor == press.anchor
                 && editor.caret == press.caret
-                && editor.value.chars().count() == press.value_len
+                && value_digest(&editor.value) == press.value_hash
         });
         if !still_untouched {
             return false;
@@ -532,8 +546,8 @@ impl Runtime {
         })
     }
 
-    /// 多击点击的文本默认：按下阶段已即时应用多击选区时直接消费提示；
-    /// 直接派发 `Intent::click_detailed`（未经按下阶段）时仍按 Chrome 3 档周期补齐选区。
+    /// 多击点击的文本默认：指针序列已由按下阶段按完整 `u32` 3 档周期即时处理，
+    /// 此处仅在直接派发 `Intent::press_hinted` + `Intent::click_detailed`（无 `pointer_id`）时补齐选区。
     pub(super) fn apply_text_click_default(&mut self, element: usize, click_count: u8) -> bool {
         if click_count < 2 {
             return false;
@@ -551,7 +565,7 @@ impl Runtime {
         let Some(press) = press else {
             return false;
         };
-        if press.applied_multiclick || press.dragged {
+        if press.pointer_id.is_some() || press.applied_multiclick || press.dragged {
             return false;
         }
         if with_state(|state| state.element_effectively_disabled(element)) {

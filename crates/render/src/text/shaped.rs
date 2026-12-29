@@ -18,10 +18,20 @@ pub(crate) struct ShapedCaretStop {
     pub(crate) source_index: usize,
     /// 紧贴字体内容盒（`ascent + descent`）的光标矩形。
     pub(crate) caret: Rect,
-    /// 所在视觉行的完整行框顶边（含 half-leading）。
+    /// 所在视觉行的非重叠 CSS 行框顶边（`block_min_coord`）。
     pub(crate) line_top: f32,
-    /// 所在视觉行的完整行框底边（含 half-leading）。
+    /// 所在视觉行的非重叠 CSS 行框底边（`block_max_coord`）。
     pub(crate) line_bottom: f32,
+}
+
+/// 视觉行内单个可见字符簇的水平区间与源字符偏移（直接派生自 Parley 视觉簇，精确覆盖 LTR/RTL/BiDi/CRLF）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VisualCharSpan {
+    pub(crate) line_top: f32,
+    pub(crate) line_bottom: f32,
+    pub(crate) x0: f32,
+    pub(crate) x1: f32,
+    pub(crate) source_index: usize,
 }
 
 /// 一次已接受的显示文本整形结果。
@@ -106,7 +116,6 @@ impl ShapedText {
     }
 
     /// 源文本中实际显示的字符数；截断前的边界。
-    #[cfg(test)]
     pub(crate) fn visible_chars(&self) -> usize {
         self.visible
     }
@@ -258,6 +267,73 @@ impl ShapedText {
             }
         }
         ranges
+    }
+
+    /// 源文本每个可见字符簇的视觉包围盒与源字符偏移（直接来自 Parley 视觉簇，跳过零宽/硬换行/截断后缀）。
+    pub(crate) fn visual_char_spans(&self, origin: Point) -> Vec<VisualCharSpan> {
+        if self.visible == 0 {
+            return Vec::new();
+        }
+        let identity_b2c = matches!(self.map, SourceMap::Identity { .. }).then(|| {
+            let vis = &self.shaped_text[..self.visible_display_byte];
+            let mut table = vec![0usize; vis.len() + 1];
+            let mut ci = 0usize;
+            for (b, ch) in vis.char_indices() {
+                for slot in &mut table[b..b + ch.len_utf8()] {
+                    *slot = ci;
+                }
+                ci += 1;
+            }
+            table[vis.len()] = ci;
+            table
+        });
+        let disp_to_src = |byte: usize| -> usize {
+            match &identity_b2c {
+                Some(table) => table[byte.min(self.visible_display_byte)].min(self.visible),
+                None => self
+                    .map
+                    .display_byte_to_source_char(&self.shaped_text, byte, self.visible),
+            }
+        };
+
+        let mut spans = Vec::new();
+        for line in self.layout.lines() {
+            let (_, _, line_top, line_bottom) = line_caret_and_band(line.metrics(), origin.y);
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let range = cluster.text_range();
+                    if range.start >= self.visible_display_byte || cluster.is_hard_line_break() {
+                        continue;
+                    }
+                    if self
+                        .inserted_hyphen_bytes
+                        .binary_search(&range.start)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    let adv = cluster.advance();
+                    if !adv.is_finite() || adv <= 0.0 {
+                        continue;
+                    }
+                    let Some(vis_x) = cluster.visual_offset() else {
+                        continue;
+                    };
+                    let source_index = disp_to_src(range.start);
+                    if source_index >= self.visible {
+                        continue;
+                    }
+                    spans.push(VisualCharSpan {
+                        line_top,
+                        line_bottom,
+                        x0: origin.x + vis_x,
+                        x1: origin.x + vis_x + adv,
+                        source_index,
+                    });
+                }
+            }
+        }
+        spans
     }
 
     /// 源文本每个字符边界（含两端）的 caret 与所属行框纵向区间（`Identity` 与 `Mapped` 均严格 O(N)）。
@@ -463,32 +539,55 @@ fn build_runs_arc(
     }
 }
 
-/// 查找包含纵向偏移 `y` 的行（优先命中行框区间，退化取末行）。
-fn line_at_y<'a>(layout: &'a Layout<()>, y: f32) -> Option<parley::Line<'a, ()>> {
-    layout
-        .lines()
-        .find(|line| {
-            let m = line.metrics();
-            let top = f32::min(m.block_min_coord, m.content_block_min_coord);
-            let bottom = f32::max(m.block_max_coord, m.content_block_max_coord);
-            y >= top - 0.5 && y <= bottom + 0.5
-        })
-        .or_else(|| layout.get(layout.len().saturating_sub(1)))
+/// 直接从 Parley `Cursor::visual_clusters` 解析光标精确归属的视觉行，
+/// 与 `Cursor::geometry` 的簇选择完全同源，彻底避免紧致行高（负行距）下按 `y` 误判到上一行。
+fn cursor_line<'a>(cursor: Cursor, layout: &'a Layout<()>) -> Option<parley::Line<'a, ()>> {
+    match cursor.visual_clusters(layout) {
+        [Some(left), Some(right)] => {
+            if left.is_end_of_line() {
+                if left.is_soft_line_break() {
+                    let cluster = if left.is_rtl() && cursor.affinity() == Affinity::Downstream
+                        || !left.is_rtl() && cursor.affinity() == Affinity::Upstream
+                    {
+                        left
+                    } else {
+                        right
+                    };
+                    Some(cluster.line())
+                } else {
+                    Some(right.line())
+                }
+            } else {
+                Some(left.line())
+            }
+        }
+        [Some(left), None] if left.is_hard_line_break() => {
+            layout.get(layout.len().saturating_sub(1))
+        }
+        [Some(left), _] => Some(left.line()),
+        [_, Some(right)] => Some(right.line()),
+        _ => layout.get(layout.len().saturating_sub(1)),
+    }
 }
 
-/// 从行度量派生紧贴字形内容盒（`ascent + descent`）的光标纵坐标区间与完整行框区间。
+/// 从行度量派生紧贴字形内容盒（`ascent + descent`）的光标纵坐标区间与非重叠 CSS 行框区间。
 fn line_caret_and_band(m: &parley::LineMetrics, origin_y: f32) -> (f32, f32, f32, f32) {
-    let line_top = origin_y + f32::min(m.block_min_coord, m.content_block_min_coord);
-    let line_bottom = origin_y
-        + f32::max(m.block_max_coord, m.content_block_max_coord)
-            .max(m.block_min_coord + m.line_height);
+    let block_top = origin_y + m.block_min_coord;
+    let block_bottom = origin_y + m.block_max_coord.max(m.block_min_coord + m.line_height);
     let (caret_y0, caret_y1) = if m.content_block_max_coord > m.content_block_min_coord {
         (
             origin_y + m.content_block_min_coord,
             origin_y + m.content_block_max_coord,
         )
+    } else if block_bottom > block_top {
+        (block_top, block_bottom)
     } else {
-        (line_top, line_bottom)
+        (block_top, block_top + 1.0)
+    };
+    let (line_top, line_bottom) = if block_bottom > block_top {
+        (block_top, block_bottom)
+    } else {
+        (caret_y0, caret_y1)
     };
     (
         caret_y0,
@@ -501,15 +600,14 @@ fn line_caret_and_band(m: &parley::LineMetrics, origin_y: f32) -> (f32, f32, f32
 /// 计算字节边界处的光标矩形与所属行框纵向区间。
 ///
 /// 光标高度贴合字体内容盒（`content_block_min_coord..content_block_max_coord`，即基线上下
-/// `ascent + descent`），避免被较大 `line-height` 的 half-leading 过度拉长；同时返回完整行框
-/// `[line_top, line_bottom]` 供垂直优先命中测试无盲区覆盖整行。
+/// `ascent + descent`），避免被较大 `line-height` 的 half-leading 过度拉长；同时返回非重叠 CSS
+/// 行框 `[line_top, line_bottom]` 供垂直优先命中测试在任意正/负行距下均无盲区且无跨行抢占。
 fn caret_stop_at_byte(layout: &Layout<()>, origin: Point, byte: usize) -> (Rect, f32, f32) {
-    let geometry =
-        Cursor::from_byte_index(layout, byte, Affinity::Downstream).geometry(layout, 1.0);
+    let cursor = Cursor::from_byte_index(layout, byte, Affinity::Downstream);
+    let geometry = cursor.geometry(layout, 1.0);
     let raw = to_rect(geometry, origin);
     if raw.width > 0.0 && raw.height > 0.0 {
-        let mid_y = ((geometry.y0 + geometry.y1) * 0.5) as f32;
-        if let Some(line) = line_at_y(layout, mid_y) {
+        if let Some(line) = cursor_line(cursor, layout) {
             let (caret_y0, caret_y1, line_top, line_bottom) =
                 line_caret_and_band(line.metrics(), origin.y);
             let caret = Rect::new(raw.x, caret_y0, raw.width, caret_y1 - caret_y0);

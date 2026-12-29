@@ -63,7 +63,7 @@ pub use compositor::{
     RasterizedCompositorSprite,
 };
 pub use damage::Damage;
-use element::CaretStop;
+use element::{CaretStop, CharSpan};
 pub use element::{HitChain, HitChainLevel, SceneElement, SceneKey};
 pub use error::SceneError;
 pub use hover_stability::{

@@ -36,13 +36,94 @@ impl Host {
         }
     }
 
+    /// 清除窗口焦点瞬态（隐藏光标、停用闪烁定时器、清除按压与助记符），不要求窗口在 runtime 内可见。
+    pub(in crate::host) fn clear_window_focus_without_runtime(&self, window: &mut WindowHost) {
+        window.char_suppression = None;
+        let was_focused = std::mem::replace(&mut window.window_focused, false);
+        if was_focused {
+            window.paint_requested = true;
+            crate::host::preferences::bump_env_generation(window);
+        }
+        if window.caret_visible {
+            window.caret_visible = false;
+            window.paint_requested = true;
+        }
+        if let Some(timer) = window.blink_timer.take() {
+            // 安全：定时器属于本窗口；重复销毁安全。
+            unsafe {
+                let _ = KillTimer(Some(window.hwnd()), timer);
+            }
+        }
+        if window.access_keys_visible {
+            window.access_keys_visible = false;
+            window.paint_requested = true;
+            crate::host::preferences::bump_env_generation(window);
+        }
+        if window.pressed.take().is_some() {
+            window.release_capture = true;
+            window.paint_requested = true;
+        }
+        window.pointer_buttons = zenui_runtime::PointerButtons::NONE;
+    }
+
+    /// 在 `without_routing` 调用 `ShowWindow` / `EnableWindow` / `SetForegroundWindow` 后，
+    /// 按真实原生前台窗口对账所有已打开窗口的 `window_focused` 状态，防止被抑制的
+    /// `WM_SETFOCUS` / `WM_KILLFOCUS` 留下僵死光标或错误选区态。
+    pub(in crate::host) fn sync_native_window_focus(&mut self) {
+        if !self.show_windows {
+            return;
+        }
+        // 安全：只读取前台窗口句柄用于比较。
+        let fg = unsafe { GetForegroundWindow() };
+        let transitions: Vec<(&'static str, bool)> = self
+            .windows
+            .iter()
+            .filter_map(|(&key, window)| {
+                let active = window.native.shown
+                    && window.enabled
+                    && !window.close_requested
+                    && window.hwnd() == fg;
+                (window.window_focused != active).then_some((key, active))
+            })
+            .collect();
+        for (key, active) in transitions {
+            if active {
+                let _ = self.with_window(key, |host, window| host.focus_gained(window));
+            } else {
+                let visible = self
+                    .windows
+                    .get(key)
+                    .is_some_and(|w| self.runtime.window_visible(w.ctx));
+                if visible {
+                    let _ = self.with_window(key, |host, window| host.focus_lost(window));
+                } else if let Some(window) = self.windows.get_mut(key) {
+                    let was_focused = std::mem::replace(&mut window.window_focused, false);
+                    if was_focused {
+                        window.paint_requested = true;
+                        crate::host::preferences::bump_env_generation(window);
+                    }
+                    window.caret_visible = false;
+                    if let Some(timer) = window.blink_timer.take() {
+                        // 安全：定时器属于本窗口；重复销毁安全。
+                        unsafe {
+                            let _ = KillTimer(Some(window.hwnd()), timer);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 按当前快照聚焦输入状态动态启停系统光标闪烁定时器；
     /// 无聚焦可编辑输入、只读、非空选区、组合中、窗口后台或系统禁用闪烁时保持零定时唤醒。
+    ///
+    /// 返回本次同步是否将 `window.caret_visible` 由 `false` 翻转为 `true`。
     pub(in crate::host) fn sync_caret_blink_timer(
         &mut self,
         window: &mut WindowHost,
         snapshot: &PresentationSnapshot,
-    ) {
+    ) -> bool {
+        let was_visible = window.caret_visible;
         let blink_node = (!window.close_requested
             && window.enabled
             && window.window_focused
@@ -77,9 +158,11 @@ impl Host {
                 let _ = KillTimer(Some(window.hwnd()), timer);
             }
         }
+        !was_visible && window.caret_visible
     }
 
-    /// 闪烁 caret；只有聚焦可编辑折叠输入、非组合且窗口在前台时才翻转，后台窗口隐藏光标。
+    /// 闪烁 caret；只有聚焦可编辑折叠输入、非组合且窗口在前台时才翻转，后台窗口隐藏光标；
+    /// 系统禁用闪烁（`caret_blink_ms == None`）时在可编辑聚焦前景态保持常亮。
     pub(in crate::host) fn blink_caret(
         &mut self,
         window: &mut WindowHost,
@@ -99,7 +182,11 @@ impl Host {
         // 安全：只读取前台窗口句柄用于比较。
         #[cfg(not(test))]
         let foreground = window.window_focused && unsafe { GetForegroundWindow() } == window.hwnd();
-        let visible = blinked(window.caret_visible, blinkable, composing, foreground);
+        let visible = if self.caret_blink_ms.is_none() {
+            blinkable && !composing && foreground
+        } else {
+            blinked(window.caret_visible, blinkable, composing, foreground)
+        };
         if visible == window.caret_visible {
             return Ok(());
         }

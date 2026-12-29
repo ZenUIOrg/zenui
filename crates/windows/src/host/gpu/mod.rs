@@ -571,7 +571,10 @@ impl Host {
             // 场景可能携带不改变像素的更新（例如焦点几何边界）；候选窗口
             // 位置仍按最新场景结算。
             self.position_ime(window, snapshot);
-            self.sync_caret_blink_timer(window, snapshot);
+            if self.sync_caret_blink_timer(window, snapshot) {
+                window.paint_requested = true;
+                request_repaint(window);
+            }
             schedule_motion_frame(self, window);
             return Ok(true);
         }
@@ -954,7 +957,10 @@ impl Host {
                 request_repaint(window);
             }
             self.position_ime(window, snapshot);
-            self.sync_caret_blink_timer(window, snapshot);
+            if self.sync_caret_blink_timer(window, snapshot) {
+                window.paint_requested = true;
+                request_repaint(window);
+            }
             schedule_motion_frame(self, window);
             return Ok(true);
         }
@@ -1811,6 +1817,8 @@ impl Host {
                 diag,
             ));
         }
+        // 场景定稿前先同步闪烁定时器与光标可见性，确保焦点切换/选区折叠/禁闪在当前帧立刻可见。
+        self.sync_caret_blink_timer(window, snapshot);
         // 组合期间与后台失焦窗口均不绘制 caret，闪烁只在激活窗口的非组合折叠编辑态生效。
         let composing = focused_composition(snapshot);
         scene.set_caret_visible(window.caret_visible && window.window_focused && !composing);

@@ -749,3 +749,188 @@ fn tight_caret_metrics_and_word_paragraph_at_point_precision() {
     );
     assert_eq!(crlf_scene.paragraph_range(node(2), 5), Some((4, 6)));
 }
+
+#[test]
+fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
+    // 1. 负行距（`line-height: 0.6` 与 `1.0`）：两行保持独立视觉行，不因内容盒重叠而合并。
+    for lh in ["0.6", "1.0"] {
+        let mut tight = Input::new("Alpha\nBeta")
+            .attr("multiline", SnapshotValue::Bool(true))
+            .attr("rows", SnapshotValue::Text(String::from("2")))
+            .width(240.0)
+            .focused();
+        tight.css.push(String::from("font-size: 20px"));
+        tight.css.push(format!("line-height: {lh}"));
+        let t_snap = snapshot(page(tight.node(2)), Some(node(2)));
+        let t_scene = scene_of(&t_snap);
+        let t_el = editor(&t_scene);
+        let c0 = t_el.caret_at_value(0).expect("line 0 caret");
+        let c1 = t_el.caret_at_value(6).expect("line 1 caret");
+        assert!(
+            c1.y > c0.y + 4.0,
+            "line-height: {lh} must keep distinct visual line y coordinates: c0={c0:?} c1={c1:?}"
+        );
+        assert_eq!(
+            t_scene.caret_motion(node(2), 0, CaretMotion::Down),
+            Some(6),
+            "line-height: {lh} CaretMotion::Down must reach line 1"
+        );
+        // 点击第 1 行下沿（CSS 行框内）必须命中第 1 行而非被第 0 行抢占。
+        let line1_hit = ScenePoint::new(c1.x + 2.0, c1.bottom() - 1.0);
+        assert!(
+            t_el.caret_index(line1_hit).unwrap() >= 6,
+            "line-height: {lh} clicking line 1 must not be stolen by line 0"
+        );
+    }
+
+    // 2. 空中间行与空末行：`word_range_at_point` 必须返回 `None`，绝不跨 `\n` 误选邻行单词。
+    let empty_mid = Input::new("alpha\n\nbeta")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(240.0)
+        .focused()
+        .node(2);
+    let em_snap = snapshot(page(empty_mid), Some(node(2)));
+    let em_scene = scene_of(&em_snap);
+    let em_c = editor(&em_scene)
+        .caret_at_value(6)
+        .expect("empty middle line");
+    assert_eq!(
+        em_scene.word_range_at_point(
+            node(2),
+            ScenePoint::new(em_c.x + 4.0, em_c.y + em_c.height * 0.5)
+        ),
+        None,
+        "double-clicking an empty middle line must not jump across newline to 'beta'"
+    );
+
+    let trailing_nl = Input::new("alpha\n")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(240.0)
+        .focused()
+        .node(2);
+    let tn_snap = snapshot(page(trailing_nl), Some(node(2)));
+    let tn_scene = scene_of(&tn_snap);
+    let tn_r = editor(&tn_scene).rect();
+    assert_eq!(
+        tn_scene.word_range_at_point(node(2), ScenePoint::new(tn_r.x + 20.0, tn_r.bottom() - 4.0)),
+        None,
+        "double-clicking below an empty trailing line must not jump up to 'alpha'"
+    );
+
+    // 3. 单行输入向上拖出边框顶边：必须继续按水平 `x` 跟踪，不得硬折到偏移 0。
+    let mut single = Input::new("abcdefghij").width(240.0).focused();
+    single.css.push(String::from("height: 32px"));
+    single.css.push(String::from("padding: 6px 10px"));
+    let s_snap = snapshot(page(single.node(2)), Some(node(2)));
+    let s_scene = scene_of(&s_snap);
+    let s_el = editor(&s_scene);
+    let c5 = s_el.caret_at_value(5).expect("caret at 5");
+    assert_eq!(
+        s_el.caret_index(ScenePoint::new(c5.x, s_el.rect().y - 3.0)),
+        Some(5),
+        "single-line drag above top border must still resolve horizontally by x"
+    );
+
+    // 4. RTL 多行下方空白与上方拖出：`word_range_at_point` 按逻辑首/末词解析而非视觉极值反向误选。
+    let rtl_text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}";
+    let mut rtl = Input::new(rtl_text)
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(260.0)
+        .focused();
+    rtl.css.push(String::from("height: 110px"));
+    rtl.css.push(String::from("direction: rtl"));
+    let r_snap = snapshot(page(rtl.node(2)), Some(node(2)));
+    let r_scene = Scene::build_with(
+        &r_snap,
+        viewport(),
+        &SceneEnv::default().with_direction(Direction::Rtl),
+        &InteractionPaths::default(),
+    )
+    .expect("rtl scene");
+    let r_el = editor(&r_scene);
+    let r_box = r_el.rect();
+    let below_rtl = ScenePoint::new(r_box.x + 20.0, r_box.bottom() - 6.0);
+    assert_eq!(r_el.caret_index(below_rtl), Some(9));
+    assert_eq!(
+        r_scene.word_range_at_point(node(2), below_rtl),
+        Some((5, 9)),
+        "RTL below-last-line double-click must select the logical last word, not the first"
+    );
+    let above_rtl = ScenePoint::new(r_box.x + 20.0, r_box.y - 10.0);
+    assert_eq!(r_el.caret_index(above_rtl), Some(0));
+    assert_eq!(
+        r_scene.word_range_at_point(node(2), above_rtl),
+        Some((0, 4)),
+        "RTL above-top-border double-click must select the logical first word"
+    );
+
+    // 5. LTR 末行含尾随空格时，点击末行下方空白双击选中逻辑末词而非空格。
+    let mut trail_sp = Input::new("hello ")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(240.0)
+        .focused();
+    trail_sp.css.push(String::from("height: 110px"));
+    let ts_snap = snapshot(page(trail_sp.node(2)), Some(node(2)));
+    let ts_scene = scene_of(&ts_snap);
+    let ts_box = editor(&ts_scene).rect();
+    assert_eq!(
+        ts_scene.word_range_at_point(
+            node(2),
+            ScenePoint::new(ts_box.x + 30.0, ts_box.bottom() - 6.0)
+        ),
+        Some((0, 5)),
+        "below-last-line double-click on trailing space must select 'hello', not the space"
+    );
+
+    // 6. CRLF：第 0 行右侧双击选 `"ab"` 而非 `"cd"`；`\r\n` 缝隙偏移 3 归属首段 `(0, 2)` 而非末段 `(8, 10)`。
+    let crlf3 = Input::new("ab\r\ncd\r\nef")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(240.0)
+        .focused()
+        .node(2);
+    let c3_snap = snapshot(page(crlf3), Some(node(2)));
+    let c3_scene = scene_of(&c3_snap);
+    let c3_el = editor(&c3_scene);
+    let c0_end = c3_el.caret_at_value(2).expect("end of line 0");
+    assert_eq!(
+        c3_scene.word_range_at_point(
+            node(2),
+            ScenePoint::new(c3_el.rect().right() - 8.0, c0_end.y + c0_end.height * 0.5)
+        ),
+        Some((0, 2)),
+        "CRLF right-of-line-0 double-click must select 'ab', not 'cd'"
+    );
+    assert_eq!(
+        c3_scene.paragraph_range(node(2), 3),
+        Some((0, 2)),
+        "CRLF gap index 3 must resolve to paragraph 0 (0..2), not last paragraph"
+    );
+
+    // 7. 混合 BiDi（LTR 基准嵌入 RTL 词）：点在视觉最左希伯来字母 `'ם'` 上必须选中希伯来词 `(4, 8)` 而非空格 `(3, 4)`。
+    let bidi = Input::new("abc \u{5e9}\u{5dc}\u{5d5}\u{5dd} def")
+        .width(300.0)
+        .focused()
+        .node(2);
+    let b_snap = snapshot(page(bidi), Some(node(2)));
+    let b_scene = scene_of(&b_snap);
+    let b_el = editor(&b_scene);
+    let c_space = b_el.caret_at_value(3).expect("space before hebrew");
+    let c_mem_right = b_el.caret_at_value(7).expect("mem right edge");
+    let c_vav_right = b_el.caret_at_value(6).expect("vav right edge");
+    let char_w = (c_vav_right.x - c_mem_right.x).abs().max(4.0);
+    // 视觉最左的 `'ם'` 位于 `c_mem_right.x - char_w * 0.5`。
+    let on_mem = ScenePoint::new(
+        (c_mem_right.x - char_w * 0.5).max(c_space.x + 1.0),
+        c_mem_right.y + c_mem_right.height * 0.5,
+    );
+    assert_eq!(
+        b_scene.word_range_at_point(node(2), on_mem),
+        Some((4, 8)),
+        "double-clicking leftmost RTL glyph in mixed BiDi line must select the RTL word, not preceding space"
+    );
+}

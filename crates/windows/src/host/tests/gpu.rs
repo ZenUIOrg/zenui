@@ -2598,11 +2598,176 @@ fn caret_blink_timer_lifecycle_mouse_move_isolation_and_window_focus() {
     );
     host.caret_blink_ms = Some(CARET_BLINK_MS);
 
-    // 6. 聚焦只读输入：停用闪烁定时器。
+    // 6. 聚焦只读输入：停用闪烁定时器，但仍完整保留 Ctrl+A、Ctrl+C、Ctrl+Right 与多行方向/Home 导航。
+    #[derive(Default)]
+    struct LocalClip {
+        writes: Arc<Mutex<Vec<String>>>,
+    }
+    impl ClipboardProvider for LocalClip {
+        fn read_text(&mut self) -> Result<Option<String>, ClipboardError> {
+            Ok(None)
+        }
+        fn write_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+            self.writes.lock().expect("writes").push(text.to_owned());
+            Ok(())
+        }
+    }
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    host.set_clipboard_provider(LocalClip {
+        writes: Arc::clone(&writes),
+    });
+
     host.runtime.focus_node(ro_id).expect("focus readonly");
     host.render().expect("render readonly");
     assert!(
         host.windows[MAIN].blink_timer.is_none(),
         "read-only focused input must never arm caret blink timer"
+    );
+    host.with_window(MAIN, |host, window| {
+        host.key_down_with(window, VK_A, false, true)?;
+        host.key_down_with(window, VK_C, false, true)
+    })
+    .expect("Ctrl+A and Ctrl+C on read-only input");
+    assert_eq!(
+        host.presentation(MAIN)
+            .unwrap()
+            .node(ro_id)
+            .unwrap()
+            .edit()
+            .unwrap()
+            .selection(),
+        Some((0, 10)),
+        "Ctrl+A must select all inside focused read-only input"
+    );
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        &[String::from("fixed note")],
+        "Ctrl+C must copy selection from focused read-only input"
+    );
+    // 聚焦到另一只读/可编辑或回到 editable：先切到隐藏闪烁态，再验证跨输入切换与 INFINITE 立刻在同一帧可见！
+    host.runtime
+        .focus_node(edit_id)
+        .expect("focus editable again");
+    host.runtime.set_caret_node(edit_id, 1).expect("collapse");
+    host.render().expect("render editable again");
+    host.with_window(MAIN, |host, window| host.blink_caret(window))
+        .expect("blink off before INFINITE");
+    assert!(!host.windows[MAIN].caret_visible);
+    host.caret_blink_ms = None;
+    host.render()
+        .expect("render after switching to INFINITE blink");
+    assert!(
+        host.scene(MAIN).expect("scene").caret_visible(),
+        "switching to INFINITE blink from hidden phase must make caret visible on the very same frame"
+    );
+    host.with_window(MAIN, |host, window| host.blink_caret(window))
+        .expect("blink_caret under INFINITE stays solid");
+    assert!(host.windows[MAIN].caret_visible);
+    host.caret_blink_ms = Some(CARET_BLINK_MS);
+
+    // 7. 禁用窗口与 `!window_accepts_input` 期间到达 `WM_KILLFOCUS`、`SW_SHOWNA` 均必须清焦点与定时器。
+    host.render().expect("re-arm blink timer");
+    assert!(host.windows[MAIN].blink_timer.is_some());
+    host.set_native_enabled(MAIN, false)
+        .expect("disable main window");
+    assert!(!host.windows[MAIN].window_focused);
+    assert!(!host.windows[MAIN].caret_visible);
+    assert!(host.windows[MAIN].blink_timer.is_none());
+    host.set_native_enabled(MAIN, true)
+        .expect("re-enable main window");
+
+    // `close_requested == true`（`!window_accepts_input`）期间 `WM_KILLFOCUS` 仍必须清除激活态。
+    host.windows.get_mut(MAIN).unwrap().window_focused = true;
+    host.windows.get_mut(MAIN).unwrap().caret_visible = true;
+    host.windows.get_mut(MAIN).unwrap().close_requested = true;
+    host.handle_message(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+    assert!(
+        !host.windows[MAIN].window_focused && !host.windows[MAIN].caret_visible,
+        "WM_KILLFOCUS must still clear window_focused while close_requested is set"
+    );
+    host.windows.get_mut(MAIN).unwrap().close_requested = false;
+}
+
+#[test]
+fn read_only_multiline_input_keeps_visual_line_and_word_keyboard_navigation() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), |_| {
+                view! {
+                    <view>
+                        <text-input
+                            aria:label="ro_multi"
+                            multiline={true}
+                            rows={3}
+                            read-only={true}
+                            value="alpha beta\ngamma delta"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare readonly multiline window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open readonly multiline host");
+    host.render().expect("initial render");
+    let ro_id = host
+        .presentation(MAIN)
+        .unwrap()
+        .find_label("ro_multi")
+        .unwrap()
+        .id();
+    host.runtime.focus_node(ro_id).expect("focus ro_multi");
+    host.runtime.set_caret_node(ro_id, 0).expect("caret 0");
+    host.render().expect("render focused ro_multi");
+    assert!(host.windows[MAIN].blink_timer.is_none());
+
+    host.with_window(MAIN, |host, window| {
+        host.key_down_with(window, VK_RIGHT, false, true)
+    })
+    .expect("Ctrl+Right word jump");
+    assert_eq!(
+        host.presentation(MAIN)
+            .unwrap()
+            .node(ro_id)
+            .unwrap()
+            .edit()
+            .unwrap()
+            .caret(),
+        5,
+        "Ctrl+Right must jump to word end in read-only multiline input"
+    );
+
+    host.with_window(MAIN, |host, window| {
+        host.key_down_with(window, VK_DOWN, false, false)
+    })
+    .expect("ArrowDown line move");
+    let after_down = host
+        .presentation(MAIN)
+        .unwrap()
+        .node(ro_id)
+        .unwrap()
+        .edit()
+        .unwrap()
+        .caret();
+    assert!(
+        after_down >= 11,
+        "ArrowDown must move to line 2 in read-only multiline input, got {after_down}"
+    );
+
+    host.with_window(MAIN, |host, window| {
+        host.key_down_with(window, VK_HOME, false, false)
+    })
+    .expect("Home to line 2 start");
+    assert_eq!(
+        host.presentation(MAIN)
+            .unwrap()
+            .node(ro_id)
+            .unwrap()
+            .edit()
+            .unwrap()
+            .caret(),
+        11,
+        "Home must move to visual line 2 start in read-only multiline input"
     );
 }
