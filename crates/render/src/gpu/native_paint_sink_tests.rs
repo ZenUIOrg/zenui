@@ -136,11 +136,27 @@ fn fp16_compose_plus_vs_plus_lighter_enforces_unclamped_rgb_and_clamped_alpha() 
         px
     };
 
-    // 预乘求和：R = 0.8*0.9 + 0.9*0.8 = 1.44 (> 1.0), G = 0.18 + 0.08 = 0.26, A = 0.9 + 0.8 = 1.7 -> clamped 1.0。
+    // `AlphaColor<Srgb>` 在 `Rgba16Float` 线性工作空间按 IEC 61966-2-1 自动解码为线性预乘光强后求和：
+    // R = srgb_to_lin(0.8)*0.9 + srgb_to_lin(0.9)*0.8 ≈ 1.1734 (> 1.0),
+    // G = srgb_to_lin(0.2)*0.9 + srgb_to_lin(0.1)*0.8 ≈ 0.0378, A = min(0.9 + 0.8, 1.0) = 1.0。
+    let srgb_to_lin = |v: f32| -> f32 {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let expected_r = srgb_to_lin(0.8) * 0.9 + srgb_to_lin(0.9) * 0.8;
+    let expected_g = srgb_to_lin(0.2) * 0.9 + srgb_to_lin(0.1) * 0.8;
+
     let plus_px = run_case(Compose::Plus);
     assert!(
-        (plus_px[0] - 1.44).abs() < 0.02,
-        "FP16 Compose::Plus must preserve unclamped RGB > 1.0 (expected ~1.44), got {plus_px:?}"
+        (plus_px[0] - expected_r).abs() < 0.01 && plus_px[0] > 1.1,
+        "FP16 Compose::Plus must preserve unclamped linear RGB > 1.0 (expected ~{expected_r:.4}), got {plus_px:?}"
+    );
+    assert!(
+        (plus_px[1] - expected_g).abs() < 0.005,
+        "FP16 Compose::Plus linear G channel must equal ~{expected_g:.4}, got {plus_px:?}"
     );
     assert!(
         (plus_px[3] - 1.0).abs() < 0.01,
@@ -153,8 +169,8 @@ fn fp16_compose_plus_vs_plus_lighter_enforces_unclamped_rgb_and_clamped_alpha() 
         "FP16 Compose::PlusLighter must clamp BOTH RGB and Alpha to 1.0, got {lighter_px:?}"
     );
     assert!(
-        (lighter_px[1] - 0.26).abs() < 0.02,
-        "FP16 Compose::PlusLighter non-overflowing G channel must equal ~0.26, got {lighter_px:?}"
+        (lighter_px[1] - expected_g).abs() < 0.005,
+        "FP16 Compose::PlusLighter non-overflowing linear G channel must equal ~{expected_g:.4}, got {lighter_px:?}"
     );
 
     assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);

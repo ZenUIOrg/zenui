@@ -41,6 +41,7 @@ use super::sdf_opacity::{OpacitySlotAlloc, SdfOpacityScratch};
 use super::sdf_pipeline::{
     QuadInstance, SdfBatchBuffers, SdfPassTarget, ShadowInstance, SpriteInstance,
 };
+use super::slug_text::{SlugGlyphCache, SlugGlyphInstance};
 
 #[path = "sdf_planner_incremental.rs"]
 mod incremental;
@@ -131,6 +132,7 @@ struct CachedPlanMeta {
     viewport_phys: (u16, u16),
     format: TextureFormat,
     atlas_generation: u64,
+    slug_generation: u64,
     caret_visible: bool,
     lcd_is_bgr: Option<bool>,
     opacity_tex_size: (u32, u32),
@@ -145,6 +147,7 @@ pub(super) struct SdfPlannerScratch {
     quads_arena: Vec<QuadInstance>,
     sprites_arena: Vec<SpriteInstance>,
     images_arena: Vec<ImageInstance>,
+    slugs_arena: Vec<SlugGlyphInstance>,
     backdrop_prims_arena: Vec<BackdropPrim>,
     fg_prims_arena: Vec<ForegroundPrim>,
     opacity_children_arena: Vec<OpacityChildItem>,
@@ -174,6 +177,7 @@ pub(super) struct SdfPlannerScratch {
     incremental_tmp_quads: Vec<QuadInstance>,
     incremental_tmp_sprites: Vec<SpriteInstance>,
     incremental_tmp_images: Vec<ImageInstance>,
+    incremental_tmp_slugs: Vec<SlugGlyphInstance>,
     incremental_tmp_prims: Vec<ForegroundPrim>,
     child_spans: Vec<Vec<u32>>,
     pub(super) vello_actions: Vec<HybridVelloAction>,
@@ -206,6 +210,7 @@ pub(super) fn plan_hybrid_frame(
     partial: Option<&PartialEncodePlan>,
     allow_shadow_ring_skip: bool,
     atlas: &mut SdfMaskAtlas,
+    slug_cache: &mut SlugGlyphCache,
     opacity_scratch: &mut SdfOpacityScratch,
     scratch: &mut SdfPlannerScratch,
     batches: &mut SdfBatchBuffers,
@@ -243,6 +248,7 @@ pub(super) fn plan_hybrid_frame(
         && meta.viewport_phys == viewport_phys
         && meta.format == format
         && meta.atlas_generation == atlas.generation()
+        && meta.slug_generation == slug_cache.generation()
         && meta.caret_visible == frame.caret_visible
         && meta.lcd_is_bgr == lcd_is_bgr
         && scratch.cached_omitted.as_slice() == frame.omitted_items.as_ref()
@@ -254,8 +260,10 @@ pub(super) fn plan_hybrid_frame(
             palette,
             vp_rect,
             meta.opacity_tex_size,
+            format == TextureFormat::Rgba16Float,
             allow_shadow_ring_skip,
             atlas,
+            slug_cache,
             scratch,
             batches,
         )
@@ -263,6 +271,7 @@ pub(super) fn plan_hybrid_frame(
         if let Some(m) = scratch.cached_meta.as_mut() {
             m.scene_id = frame.scene_id;
             m.atlas_generation = atlas.generation();
+            m.slug_generation = slug_cache.generation();
         }
         return Some(fast);
     }
@@ -300,6 +309,7 @@ pub(super) fn plan_hybrid_frame(
     scratch.quads_arena.clear();
     scratch.sprites_arena.clear();
     scratch.images_arena.clear();
+    scratch.slugs_arena.clear();
     scratch.backdrop_prims_arena.clear();
     scratch.fg_prims_arena.clear();
     scratch.opacity_children_arena.clear();
@@ -319,8 +329,10 @@ pub(super) fn plan_hybrid_frame(
         vp_rect,
         max_tex_dim,
         lcd_is_bgr,
+        is_linear_fp16: format == TextureFormat::Rgba16Float,
         resolved_filters,
         atlas,
+        slug_cache,
         opacity_scratch,
         clip_rect_cache: &mut scratch.clip_rect_cache,
         rounded_clips_tmp: &mut scratch.rounded_clips_tmp,
@@ -328,6 +340,7 @@ pub(super) fn plan_hybrid_frame(
         quads_arena: &mut scratch.quads_arena,
         sprites_arena: &mut scratch.sprites_arena,
         images_arena: &mut scratch.images_arena,
+        slugs_arena: &mut scratch.slugs_arena,
         backdrop_prims_arena: &mut scratch.backdrop_prims_arena,
         fg_prims_arena: &mut scratch.fg_prims_arena,
         opacity_children_arena: &mut scratch.opacity_children_arena,
@@ -527,6 +540,7 @@ pub(super) fn plan_hybrid_frame(
                     &scratch.quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
+                    &scratch.slugs_arena,
                     &scratch.backdrop_prims_arena,
                     &scratch.fg_prims_arena,
                     atlas,
@@ -559,6 +573,7 @@ pub(super) fn plan_hybrid_frame(
                         &scratch.quads_arena,
                         &scratch.sprites_arena,
                         &scratch.images_arena,
+                        &scratch.slugs_arena,
                         &scratch.backdrop_prims_arena,
                         &scratch.fg_prims_arena,
                         atlas,
@@ -577,6 +592,7 @@ pub(super) fn plan_hybrid_frame(
                     &scratch.quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
+                    &scratch.slugs_arena,
                     &scratch.backdrop_prims_arena,
                     &scratch.fg_prims_arena,
                     atlas,
@@ -619,6 +635,7 @@ pub(super) fn plan_hybrid_frame(
                     &scratch.quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
+                    &scratch.slugs_arena,
                     &scratch.backdrop_prims_arena,
                     &scratch.fg_prims_arena,
                     atlas,
@@ -651,6 +668,7 @@ pub(super) fn plan_hybrid_frame(
                         &scratch.quads_arena,
                         &scratch.sprites_arena,
                         &scratch.images_arena,
+                        &scratch.slugs_arena,
                         &scratch.backdrop_prims_arena,
                         &scratch.fg_prims_arena,
                         atlas,
@@ -775,6 +793,7 @@ pub(super) fn plan_hybrid_frame(
             viewport_phys,
             format,
             atlas_generation: atlas.generation(),
+            slug_generation: slug_cache.generation(),
             caret_visible: frame.caret_visible,
             lcd_is_bgr,
             opacity_tex_size: opacity_tex_size.unwrap_or((0, 0)),
@@ -800,8 +819,10 @@ struct CollectCtx<'a> {
     vp_rect: [f32; 4],
     max_tex_dim: u32,
     lcd_is_bgr: Option<bool>,
+    is_linear_fp16: bool,
     resolved_filters: &'a HashMap<u32, ResolvedFilterSlot>,
     atlas: &'a mut SdfMaskAtlas,
+    slug_cache: &'a mut SlugGlyphCache,
     opacity_scratch: &'a mut SdfOpacityScratch,
     clip_rect_cache: &'a mut [u8],
     rounded_clips_tmp: &'a mut Vec<([f32; 4], [f32; 4])>,
@@ -809,6 +830,7 @@ struct CollectCtx<'a> {
     quads_arena: &'a mut Vec<QuadInstance>,
     sprites_arena: &'a mut Vec<SpriteInstance>,
     images_arena: &'a mut Vec<ImageInstance>,
+    slugs_arena: &'a mut Vec<SlugGlyphInstance>,
     backdrop_prims_arena: &'a mut Vec<BackdropPrim>,
     fg_prims_arena: &'a mut Vec<ForegroundPrim>,
     opacity_children_arena: &'a mut Vec<OpacityChildItem>,
@@ -1068,7 +1090,7 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                     clip_rect: clip_phys,
                     radii: [clamped_r; 4],
                     border_widths: [0.0; 4],
-                    bg_color: rgba_to_f32(rgba),
+                    bg_color: super::sdf_pipeline::rgba_to_target_f32(rgba, ctx.is_linear_fp16),
                     border_or_bg2: [0.0; 4],
                     extra: [0.0; 4],
                 })
@@ -1104,9 +1126,9 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
         }
         DisplayPayload::Element { element, part } => {
             if !is_axis_aligned_positive {
-                // 旋转或镜像元素：仅在无可见背景/边框/阴影且前景可降级为仿射图标精灵时走 PureSdf。
+                // 旋转/斜切/镜像元素：无可见背景/边框/阴影且前景可降级为仿射图标精灵或 `Slug` 曲线文本时走 PureSdf。
                 if matches!(part, ElementPart::BackdropOnly)
-                    || element.icon.is_none()
+                    || (element.icon.is_none() && element.text.is_empty())
                     || (matches!(part, ElementPart::Full)
                         && element_has_visible_backdrop(element, pt, item))
                 {
@@ -1117,15 +1139,18 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                     element,
                     ctx.frame.caret_visible,
                     ctx.lcd_is_bgr,
+                    ctx.is_linear_fp16,
                     world_phys,
                     false,
                     clip_phys,
                     ctx.rounded_clips_tmp,
                     ctx.palette,
                     ctx.atlas,
+                    ctx.slug_cache,
                     ctx.quads_arena,
                     ctx.sprites_arena,
                     ctx.images_arena,
+                    ctx.slugs_arena,
                     ctx.fg_prims_arena,
                     &mut gf,
                 ) else {
@@ -1147,15 +1172,18 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                     element,
                     ctx.frame.caret_visible,
                     ctx.lcd_is_bgr,
+                    ctx.is_linear_fp16,
                     world_phys,
                     true,
                     clip_phys,
                     ctx.rounded_clips_tmp,
                     ctx.palette,
                     ctx.atlas,
+                    ctx.slug_cache,
                     ctx.quads_arena,
                     ctx.sprites_arena,
                     ctx.images_arena,
+                    ctx.slugs_arena,
                     ctx.fg_prims_arena,
                     &mut gf,
                 ) else {
@@ -1175,6 +1203,8 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
             let sy = world_phys[3];
             let tx = world_phys[4];
             let ty = world_phys[5];
+            let sh_before = ctx.shadows_arena.len();
+            let q_before = ctx.quads_arena.len();
             let Some((backdrop_prims, backdrop_bounds)) = try_build_element_sdf_backdrop(
                 element,
                 sx,
@@ -1192,6 +1222,18 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
             ) else {
                 return ItemLowerResult::VelloOnly;
             };
+            if ctx.is_linear_fp16 {
+                for q in &mut ctx.quads_arena[q_before..] {
+                    // Mode 2.0 2-stop `in srgb` 渐变在着色器内先做预乘 sRGB 插值再解码线性，确保与 Tier-1 严格一致。
+                    if !(q.extra[0] > 1.5 && q.extra[0] < 2.5) {
+                        super::sdf_pipeline::linearize_srgb_rgb_in_place(&mut q.bg_color);
+                        super::sdf_pipeline::linearize_srgb_rgb_in_place(&mut q.border_or_bg2);
+                    }
+                }
+                for sh in &mut ctx.shadows_arena[sh_before..] {
+                    super::sdf_pipeline::linearize_srgb_rgb_in_place(&mut sh.color);
+                }
+            }
 
             let has_fg = matches!(part, ElementPart::Full) && element_has_foreground(element);
             if !has_fg {
@@ -1210,15 +1252,18 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 element,
                 ctx.frame.caret_visible,
                 ctx.lcd_is_bgr,
+                ctx.is_linear_fp16,
                 world_phys,
                 true,
                 clip_phys,
                 ctx.rounded_clips_tmp,
                 ctx.palette,
                 ctx.atlas,
+                ctx.slug_cache,
                 ctx.quads_arena,
                 ctx.sprites_arena,
                 ctx.images_arena,
+                ctx.slugs_arena,
                 ctx.fg_prims_arena,
                 &mut gf,
             ) {

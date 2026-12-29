@@ -4571,8 +4571,9 @@ fn s03_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_radi
     let center_p3_ref = px.at((p3_ref.x + 50.0) as u32, (p3_ref.y + 10.0) as u32);
     let center_p3_sub = px.at((p3_sub.x + 50.0) as u32, (p3_sub.y + 10.0) as u32);
     for ch in 0..4 {
+        // 亚像素 1D 投影 LUT 误差（<= 2 LSB）与场景空间 IGN TPDF 抖动（不同坐标 ±0.5 LSB）叠加允许 <= 3 LSB。
         assert!(
-            center_p3_ref[ch].abs_diff(center_p3_sub[ch]) <= 2,
+            center_p3_ref[ch].abs_diff(center_p3_sub[ch]) <= 3,
             "projected display-p3 diagonal gradient midpoint must match non-projected reference: ref={center_p3_ref:?} sub={center_p3_sub:?}"
         );
     }
@@ -9913,3 +9914,5 @@ mod stage3b2c_sparse_strips_clip_blend_layers;
 mod stage3b2d_render_graph_v3_zero_vello;
 #[path = "gpu_suites/stage3c1_aot_shader_pipeline.rs"]
 mod stage3c1_aot_shader_pipeline;
+#[path = "gpu_suites/stage4a1_dual_path_text_and_dithering.rs"]
+mod stage4a1_dual_path_text_and_dithering;

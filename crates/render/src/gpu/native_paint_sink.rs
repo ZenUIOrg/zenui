@@ -201,6 +201,13 @@ impl NativePaintPlan {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OpenLayerFrame {
+    layer_id: usize,
+    canvas_size: (u16, u16),
+    blur_shift: Option<(u16, u16)>,
+}
+
 /// 面向 [`PaintSink`] 的原生 CPU 稀疏带与隔离层编码器（零 `vello_gpu` 依赖）。
 pub(crate) struct NativeGpuPaintSink<'a> {
     plan: &'a mut NativePaintPlan,
@@ -216,8 +223,12 @@ pub(crate) struct NativeGpuPaintSink<'a> {
     fill_rule: Fill,
     stroke: Stroke,
     brush: PaintBrush,
-    /// 当前打开的图层栈，每个条目记录 `(layer_id, canvas_size, is_filter_layer)`。
-    open_layers: Vec<(usize, (u16, u16), bool)>,
+    /// 当前打开的图层栈。
+    open_layers: Vec<OpenLayerFrame>,
+    /// 离屏槽位相对场景空间的 TPDF 抖动基偏移（由滤镜/蒙版/嵌套 Backdrop Root 传入）。
+    base_dither_origin: [f32; 2],
+    /// 当前嵌套高斯模糊层累积的内部平移补偿。
+    blur_dither_shift: [f32; 2],
     /// 复用字形轮廓缓存（避免每字形堆分配）。
     glyph_path_scratch: BezPath,
     /// 当前活跃的硬件 `R8Unorm` 裁剪槽缓存（当 `ClipState` 含非矩形路径且精灵需要采样时按需生成）。
@@ -253,18 +264,35 @@ impl<'a> NativeGpuPaintSink<'a> {
             stroke: Stroke::default(),
             brush: PaintBrush::Solid(AlphaColor::<Srgb>::BLACK),
             open_layers: Vec::new(),
+            base_dither_origin: [0.0, 0.0],
+            blur_dither_shift: [0.0, 0.0],
             glyph_path_scratch: BezPath::new(),
             cached_sprite_clip_slot: None,
             clip_revision: 0,
         }
     }
 
+    /// 设置离屏渲染槽位还原场景空间像素坐标的 TPDF 抖动偏移 `[scene_origin_x - slot_x, scene_origin_y - slot_y]`。
+    pub(crate) fn set_dither_origin(&mut self, origin: [f32; 2]) {
+        self.base_dither_origin = origin;
+        self.sync_dither_offset();
+    }
+
+    #[inline]
+    fn sync_dither_offset(&mut self) {
+        self.plan.strips.set_dither_offset([
+            self.base_dither_origin[0] + self.blur_dither_shift[0],
+            self.base_dither_origin[1] + self.blur_dither_shift[1],
+        ]);
+    }
+
     #[inline]
     fn current_canvas_size(&self) -> (u16, u16) {
-        self.open_layers.last().map_or(
-            (self.plan.root_width, self.plan.root_height),
-            |&(_, sz, _)| sz,
-        )
+        self.open_layers
+            .last()
+            .map_or((self.plan.root_width, self.plan.root_height), |f| {
+                f.canvas_size
+            })
     }
 
     #[inline]
@@ -289,8 +317,8 @@ impl<'a> NativeGpuPaintSink<'a> {
         if bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
             return;
         }
-        if let Some(&(layer_id, _, _)) = self.open_layers.last() {
-            let layer = &mut self.plan.layers[layer_id];
+        if let Some(frame) = self.open_layers.last() {
+            let layer = &mut self.plan.layers[frame.layer_id];
             layer.dirty_bbox = Some(match layer.dirty_bbox {
                 Some(old) => [
                     old[0].min(bbox[0]),
@@ -317,11 +345,15 @@ impl<'a> NativeGpuPaintSink<'a> {
                 if img.alpha <= 0.0 {
                     return None;
                 }
-                let tex_size = self.images.image_dimensions(img.texture_id).or_else(|| {
-                    self.external_textures
-                        .get(&img.texture_id)
-                        .map(|&(_, sz)| sz)
-                })?;
+                let (tex_size, source_is_srgb) =
+                    if let Some(sz) = self.images.image_dimensions(img.texture_id) {
+                        (sz, true)
+                    } else if let Some(&(_, sz)) = self.external_textures.get(&img.texture_id) {
+                        // 离屏滤镜/背景模糊图集纹理与当前渲染器共享同一工作格式，在 FP16 目标上已是线性空间。
+                        (sz, false)
+                    } else {
+                        return None;
+                    };
                 let use_linear = !matches!(img.quality, ImageQuality::Low);
                 let encoded = self.plan.strips.encode_image_brush(
                     img.texture_id,
@@ -331,6 +363,7 @@ impl<'a> NativeGpuPaintSink<'a> {
                     img.alpha,
                     use_linear,
                     ExternalAlphaMode::Premultiplied,
+                    source_is_srgb,
                 )?;
                 if !self.plan.referenced_images.contains(&img.texture_id) {
                     self.plan.referenced_images.push(img.texture_id);
@@ -631,7 +664,7 @@ impl<'a> NativeGpuPaintSink<'a> {
             (None, None, false)
         };
 
-        let (layer_size, child_canvas_u16, is_filter) = if let Some(b) = blur {
+        let (layer_size, child_canvas_u16, blur_shift) = if let Some(b) = blur {
             let tex_w = (b.content_w + 2).min(self.max_tex_dim);
             let tex_h = (b.content_h + 2).min(self.max_tex_dim);
             let shift_x = b.pad_x.saturating_add(1);
@@ -645,10 +678,13 @@ impl<'a> NativeGpuPaintSink<'a> {
                 .push_root_viewport((shift_x, shift_y), &mut self.strip_gen);
             self.clip_revision = self.clip_revision.wrapping_add(1);
             self.cached_sprite_clip_slot = None;
-            ((tex_w, tex_h), (cw, ch), true)
+            self.blur_dither_shift[0] -= f32::from(shift_x);
+            self.blur_dither_shift[1] -= f32::from(shift_y);
+            self.sync_dither_offset();
+            ((tex_w, tex_h), (cw, ch), Some((shift_x, shift_y)))
         } else {
             self.root_transforms.push_root(Affine::IDENTITY);
-            (parent_size, parent_size_u16, false)
+            (parent_size, parent_size_u16, None)
         };
 
         let layer_id = self.plan.layers.len();
@@ -662,8 +698,11 @@ impl<'a> NativeGpuPaintSink<'a> {
             blur,
             dirty_bbox: None,
         });
-        self.open_layers
-            .push((layer_id, child_canvas_u16, is_filter));
+        self.open_layers.push(OpenLayerFrame {
+            layer_id,
+            canvas_size: child_canvas_u16,
+            blur_shift,
+        });
         self.plan.commands.push(NativeCmd::PushLayer(layer_id));
     }
 }
@@ -850,17 +889,25 @@ impl PaintSink for NativeGpuPaintSink<'_> {
     }
 
     fn pop_layer(&mut self) {
-        let Some((layer_id, _, is_filter)) = self.open_layers.pop() else {
+        let Some(OpenLayerFrame {
+            layer_id,
+            blur_shift,
+            ..
+        }) = self.open_layers.pop()
+        else {
             debug_assert!(false, "NativeGpuPaintSink layer stack underflow");
             return;
         };
         self.root_transforms.pop_root();
         let (pw, ph) = self.current_canvas_size();
-        if is_filter {
+        if let Some((shift_x, shift_y)) = blur_shift {
             self.strip_gen.reset(pw, ph);
             self.clip_state.pop_root_viewport(&mut self.strip_gen);
             self.clip_revision = self.clip_revision.wrapping_add(1);
             self.cached_sprite_clip_slot = None;
+            self.blur_dither_shift[0] += f32::from(shift_x);
+            self.blur_dither_shift[1] += f32::from(shift_y);
+            self.sync_dither_offset();
         }
 
         // 将子图层的有效影响域向上传播到父图层，便于外层混合精准收紧拷贝包围盒。

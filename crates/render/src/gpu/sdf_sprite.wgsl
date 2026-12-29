@@ -60,7 +60,8 @@ fn fs_sprite(in: SpriteVsOut) -> @location(0) vec4<f32> {
     let clip_cov = box_pixel_coverage(in.position.xy, in.clip_rect)
         * active_clip_mask_coverage(in.position.xy);
     if in.flags.y >= 0.5 {
-        let out_rgba = texel * (in.color.a * clip_cov);
+        let color_pm = select(texel, premul_srgb_to_linear(texel), target_is_linear_fp16());
+        let out_rgba = color_pm * (in.color.a * clip_cov);
         if out_rgba.a <= 0.0 && max(out_rgba.r, max(out_rgba.g, out_rgba.b)) <= 0.0 {
             discard;
         }

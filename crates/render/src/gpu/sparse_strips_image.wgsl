@@ -32,13 +32,16 @@ fn fs_sparse_strip_image(in: StripVsOut) -> @location(0) vec4<f32> {
     }
 
     let alpha_mode = (v1.w >> 1u) & 3u;
+    let decode_srgb = target_is_linear_fp16() && (((v1.w >> 3u) & 1u) != 0u);
     var pm: vec4<f32>;
     if alpha_mode == 0u {
-        pm = texel;
+        pm = select(texel, premul_srgb_to_linear(texel), decode_srgb);
     } else if alpha_mode == 1u {
-        pm = vec4<f32>(texel.rgb * texel.a, texel.a);
+        let rgb = select(texel.rgb, srgb_to_linear_vec3(texel.rgb), decode_srgb);
+        pm = vec4<f32>(rgb * texel.a, texel.a);
     } else {
-        pm = vec4<f32>(texel.rgb, 1.0);
+        let rgb = select(texel.rgb, srgb_to_linear_vec3(texel.rgb), decode_srgb);
+        pm = vec4<f32>(rgb, 1.0);
     }
     let opacity = bitcast<f32>(v1.z);
     let out_pm = pm * (opacity * cov);

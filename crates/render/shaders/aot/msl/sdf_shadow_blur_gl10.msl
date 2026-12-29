@@ -252,10 +252,126 @@ float shape_coverage_clipped(
     return _e44;
 }
 
-float erfc_pos(
+bool target_is_linear_fp16_(
+    constant ViewportUniform& u_vp
+) {
+    uint _e3 = u_vp.params.w;
+    return (_e3 & 1u) != 0u;
+}
+
+float srgb_to_linear_channel(
     float x
 ) {
-    float a_2 = metal::max(x, 0.0);
+    float ax = metal::abs(x);
+    float lin = (ax <= 0.04045) ? (ax / 12.92) : metal::pow((ax + 0.055) / 1.055, 2.4);
+    return (x < 0.0) ? -(lin) : lin;
+}
+
+metal::float3 srgb_to_linear_vec3_(
+    metal::float3 v
+) {
+    float _e2 = srgb_to_linear_channel(v.x);
+    float _e4 = srgb_to_linear_channel(v.y);
+    float _e6 = srgb_to_linear_channel(v.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+metal::float4 premul_srgb_to_linear(
+    metal::float4 pm
+) {
+    if (pm.w <= 0.000001) {
+        return metal::float4(0.0, 0.0, 0.0, 0.0);
+    }
+    metal::float3 straight = pm.xyz / metal::float3(pm.w);
+    metal::float3 _e13 = srgb_to_linear_vec3_(straight);
+    return metal::float4(_e13 * pm.w, pm.w);
+}
+
+float linear_to_srgb_channel(
+    float x_1
+) {
+    float c = metal::clamp(x_1, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return (1.055 * metal::pow(c, 0.41666666)) - 0.055;
+}
+
+metal::float3 linear_to_srgb_vec3_(
+    metal::float3 v_1
+) {
+    float _e2 = linear_to_srgb_channel(v_1.x);
+    float _e4 = linear_to_srgb_channel(v_1.y);
+    float _e6 = linear_to_srgb_channel(v_1.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+float tpdf_dither_8bit(
+    metal::float2 scene_px
+) {
+    metal::float2 p = metal::floor(scene_px);
+    float u = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
+    float tri = (u < 0.5) ? (metal::sqrt(metal::max(2.0 * u, 0.0)) - 1.0) : (1.0 - metal::sqrt(metal::max(2.0 * (1.0 - u), 0.0)));
+    return tri * 0.0019607844;
+}
+
+metal::float4 apply_gradient_tpdf_dither(
+    metal::float4 pm_1,
+    metal::float2 scene_px_1,
+    float cov,
+    constant ViewportUniform& u_vp
+) {
+    bool local_9 = {};
+    bool local_10 = {};
+    bool local_11 = {};
+    bool local_12 = {};
+    bool local_13 = {};
+    bool _e3 = target_is_linear_fp16_(u_vp);
+    if (!(_e3)) {
+        local_9 = cov < 0.999;
+    } else {
+        local_9 = true;
+    }
+    bool _e10 = local_9;
+    if (!(_e10)) {
+        local_10 = pm_1.w <= 0.0001;
+    } else {
+        local_10 = true;
+    }
+    bool _e18 = local_10;
+    if (_e18) {
+        return pm_1;
+    }
+    float _e19 = tpdf_dither_8bit(scene_px_1);
+    float hi = pm_1.w - 0.0001;
+    if (pm_1.x > 0.0001) {
+        local_11 = pm_1.x < hi;
+    } else {
+        local_11 = false;
+    }
+    bool _e36 = local_11;
+    float r_6 = _e36 ? metal::clamp(pm_1.x + _e19, 0.0, pm_1.w) : pm_1.x;
+    if (pm_1.y > 0.0001) {
+        local_12 = pm_1.y < hi;
+    } else {
+        local_12 = false;
+    }
+    bool _e51 = local_12;
+    float g = _e51 ? metal::clamp(pm_1.y + _e19, 0.0, pm_1.w) : pm_1.y;
+    if (pm_1.z > 0.0001) {
+        local_13 = pm_1.z < hi;
+    } else {
+        local_13 = false;
+    }
+    bool _e66 = local_13;
+    float b_3 = _e66 ? metal::clamp(pm_1.z + _e19, 0.0, pm_1.w) : pm_1.z;
+    return metal::float4(r_6, g, b_3, pm_1.w);
+}
+
+float erfc_pos(
+    float x_2
+) {
+    float a_2 = metal::max(x_2, 0.0);
     float t_1 = 1.0 / (1.0 + (0.3275911 * a_2));
     float poly = ((((((((1.0614054 * t_1) - 1.4531521) * t_1) + 1.4214138) * t_1) - 0.28449672) * t_1) + 0.2548296) * t_1;
     return metal::max(poly * metal::exp(-((a_2 * a_2))), 0.0);
@@ -265,28 +381,28 @@ float gauss_cdf_diff(
     float a,
     float b
 ) {
-    bool local_9 = {};
-    bool local_10 = {};
+    bool local_14 = {};
+    bool local_15 = {};
     if (a <= b) {
         return 0.0;
     }
     if (a >= 0.0) {
-        local_9 = b >= 0.0;
+        local_14 = b >= 0.0;
     } else {
-        local_9 = false;
+        local_14 = false;
     }
-    bool _e11 = local_9;
+    bool _e11 = local_14;
     if (_e11) {
         float _e12 = erfc_pos(b);
         float _e13 = erfc_pos(a);
         return 0.5 * (_e12 - _e13);
     }
     if (a <= 0.0) {
-        local_10 = b <= 0.0;
+        local_15 = b <= 0.0;
     } else {
-        local_10 = false;
+        local_15 = false;
     }
-    bool _e24 = local_10;
+    bool _e24 = local_15;
     if (_e24) {
         float _e26 = erfc_pos(-(a));
         float _e28 = erfc_pos(-(b));
@@ -329,8 +445,8 @@ float spandrel_gl10_pair_sqrt(
     float _e14 = spandrel_gl10_sample(sa * sa, su_1, su_s2_1, sv_1, rn_1);
     float a_3 = (2.0 * sa) * _e14;
     float _e19 = spandrel_gl10_sample(sb * sb, su_1, su_s2_1, sv_1, rn_1);
-    float b_3 = (2.0 * sb) * _e19;
-    return weight * (a_3 + b_3);
+    float b_4 = (2.0 * sb) * _e19;
+    return weight * (a_3 + b_4);
 }
 
 float spandrel_gl10_pair_direct(
@@ -355,36 +471,36 @@ float spandrel_phi_gl10_(
     float rn_3,
     bool use_sqrt_sub
 ) {
-    bool local_11 = {};
-    bool local_12 = {};
-    bool local_13 = {};
-    bool local_14 = {};
+    bool local_16 = {};
+    bool local_17 = {};
+    bool local_18 = {};
+    bool local_19 = {};
     float acc = {};
     float acc_1 = {};
     if (!((rn_3 <= 0.0))) {
-        local_11 = un <= -3.5;
+        local_16 = un <= -3.5;
     } else {
-        local_11 = true;
+        local_16 = true;
     }
-    bool _e12 = local_11;
+    bool _e12 = local_16;
     if (!(_e12)) {
-        local_12 = un >= (rn_3 + 3.5);
+        local_17 = un >= (rn_3 + 3.5);
     } else {
-        local_12 = true;
+        local_17 = true;
     }
-    bool _e20 = local_12;
+    bool _e20 = local_17;
     if (!(_e20)) {
-        local_13 = vn <= -3.5;
+        local_18 = vn <= -3.5;
     } else {
-        local_13 = true;
+        local_18 = true;
     }
-    bool _e27 = local_13;
+    bool _e27 = local_18;
     if (!(_e27)) {
-        local_14 = vn >= (rn_3 + 3.5);
+        local_19 = vn >= (rn_3 + 3.5);
     } else {
-        local_14 = true;
+        local_19 = true;
     }
-    bool _e35 = local_14;
+    bool _e35 = local_19;
     if (_e35) {
         return 0.0;
     }
@@ -454,14 +570,14 @@ float blurred_rounded_box_alpha(
     metal::float4 radii_2,
     float sigma_raw
 ) {
-    bool local_15 = {};
+    bool local_20 = {};
     float alpha = {};
     if (!((b_1.z <= b_1.x))) {
-        local_15 = b_1.w <= b_1.y;
+        local_20 = b_1.w <= b_1.y;
     } else {
-        local_15 = true;
+        local_20 = true;
     }
-    bool _e14 = local_15;
+    bool _e14 = local_20;
     if (_e14) {
         return 0.0;
     }
@@ -538,9 +654,9 @@ vertex vs_shadowOutput vs_shadow(
     if (_e55) {
         out.position = metal::float4(-2.0, -2.0, 0.0, 1.0);
     } else {
-        float u = static_cast<float>(in.vi & 1u);
-        float v = static_cast<float>((in.vi >> 1u) & 1u);
-        metal::float2 px_1 = metal::float2(metal::mix(x0_, x1_, u), metal::mix(y0_, y1_, v));
+        float u_1 = static_cast<float>(in.vi & 1u);
+        float v_2 = static_cast<float>((in.vi >> 1u) & 1u);
+        metal::float2 px_1 = metal::float2(metal::mix(x0_, x1_, u_1), metal::mix(y0_, y1_, v_2));
         metal::float4 _e76 = px_to_ndc(px_1, u_vp);
         out.position = _e76;
     }

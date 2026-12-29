@@ -209,6 +209,7 @@ impl NativeVectorEngine {
             [0.0, 0.0],
             lut_width_bits,
             clip,
+            self.format,
         );
         self.vp_ubo_staging.extend_from_slice(&bytes);
         aligned as u32

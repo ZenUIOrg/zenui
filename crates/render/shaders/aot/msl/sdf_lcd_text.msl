@@ -253,6 +253,152 @@ float shape_coverage_clipped(
     return _e44;
 }
 
+bool target_is_linear_fp16_(
+    constant ViewportUniform& u_vp
+) {
+    uint _e3 = u_vp.params.w;
+    return (_e3 & 1u) != 0u;
+}
+
+float srgb_to_linear_channel(
+    float x
+) {
+    float ax = metal::abs(x);
+    float lin = (ax <= 0.04045) ? (ax / 12.92) : metal::pow((ax + 0.055) / 1.055, 2.4);
+    return (x < 0.0) ? -(lin) : lin;
+}
+
+metal::float3 srgb_to_linear_vec3_(
+    metal::float3 v
+) {
+    float _e2 = srgb_to_linear_channel(v.x);
+    float _e4 = srgb_to_linear_channel(v.y);
+    float _e6 = srgb_to_linear_channel(v.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+metal::float4 premul_srgb_to_linear(
+    metal::float4 pm
+) {
+    if (pm.w <= 0.000001) {
+        return metal::float4(0.0, 0.0, 0.0, 0.0);
+    }
+    metal::float3 straight = pm.xyz / metal::float3(pm.w);
+    metal::float3 _e13 = srgb_to_linear_vec3_(straight);
+    return metal::float4(_e13 * pm.w, pm.w);
+}
+
+float linear_to_srgb_channel(
+    float x_1
+) {
+    float c = metal::clamp(x_1, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return (1.055 * metal::pow(c, 0.41666666)) - 0.055;
+}
+
+metal::float3 linear_to_srgb_vec3_(
+    metal::float3 v_1
+) {
+    float _e2 = linear_to_srgb_channel(v_1.x);
+    float _e4 = linear_to_srgb_channel(v_1.y);
+    float _e6 = linear_to_srgb_channel(v_1.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+float tpdf_dither_8bit(
+    metal::float2 scene_px
+) {
+    metal::float2 p = metal::floor(scene_px);
+    float u = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
+    float tri = (u < 0.5) ? (metal::sqrt(metal::max(2.0 * u, 0.0)) - 1.0) : (1.0 - metal::sqrt(metal::max(2.0 * (1.0 - u), 0.0)));
+    return tri * 0.0019607844;
+}
+
+metal::float4 apply_gradient_tpdf_dither(
+    metal::float4 pm_1,
+    metal::float2 scene_px_1,
+    float cov,
+    constant ViewportUniform& u_vp
+) {
+    bool local_8 = {};
+    bool local_9 = {};
+    bool local_10 = {};
+    bool local_11 = {};
+    bool local_12 = {};
+    bool _e3 = target_is_linear_fp16_(u_vp);
+    if (!(_e3)) {
+        local_8 = cov < 0.999;
+    } else {
+        local_8 = true;
+    }
+    bool _e10 = local_8;
+    if (!(_e10)) {
+        local_9 = pm_1.w <= 0.0001;
+    } else {
+        local_9 = true;
+    }
+    bool _e18 = local_9;
+    if (_e18) {
+        return pm_1;
+    }
+    float _e19 = tpdf_dither_8bit(scene_px_1);
+    float hi = pm_1.w - 0.0001;
+    if (pm_1.x > 0.0001) {
+        local_10 = pm_1.x < hi;
+    } else {
+        local_10 = false;
+    }
+    bool _e36 = local_10;
+    float r_6 = _e36 ? metal::clamp(pm_1.x + _e19, 0.0, pm_1.w) : pm_1.x;
+    if (pm_1.y > 0.0001) {
+        local_11 = pm_1.y < hi;
+    } else {
+        local_11 = false;
+    }
+    bool _e51 = local_11;
+    float g = _e51 ? metal::clamp(pm_1.y + _e19, 0.0, pm_1.w) : pm_1.y;
+    if (pm_1.z > 0.0001) {
+        local_12 = pm_1.z < hi;
+    } else {
+        local_12 = false;
+    }
+    bool _e66 = local_12;
+    float b_1 = _e66 ? metal::clamp(pm_1.z + _e19, 0.0, pm_1.w) : pm_1.z;
+    return metal::float4(r_6, g, b_1, pm_1.w);
+}
+
+metal::float3 safe_pow_vec3_(
+    metal::float3 base,
+    metal::float3 exp_v
+) {
+    metal::float3 p_1 = metal::pow(metal::max(base, metal::float3(0.0000001)), exp_v);
+    return metal::select(p_1, metal::float3(0.0), base <= metal::float3(0.0));
+}
+
+metal::float3 lcd_contrast_adjust(
+    metal::float3 cov_rgb,
+    metal::float3 f_srgb,
+    bool is_linear_fp16_
+) {
+    metal::float3 c_1 = metal::clamp(cov_rgb, metal::float3(0.0), metal::float3(1.0));
+    metal::float3 f = metal::clamp(f_srgb, metal::float3(0.0), metal::float3(1.0));
+    metal::float3 inv_c = metal::float3(1.0) - c_1;
+    if (is_linear_fp16_) {
+        metal::float3 gamma_lin = metal::float3(1.45);
+        metal::float3 _e20 = safe_pow_vec3_(inv_c, gamma_lin);
+        metal::float3 dark_curve = metal::float3(1.0) - _e20;
+        metal::float3 _e22 = safe_pow_vec3_(c_1, gamma_lin);
+        return metal::clamp(metal::mix(dark_curve, _e22, f), metal::float3(0.0), metal::float3(1.0));
+    }
+    metal::float3 gamma_srgb = metal::float3(1.15);
+    metal::float3 _e31 = safe_pow_vec3_(c_1, gamma_srgb);
+    metal::float3 _e34 = safe_pow_vec3_(inv_c, gamma_srgb);
+    metal::float3 light_curve = metal::float3(1.0) - _e34;
+    return metal::clamp(metal::mix(_e31, light_curve, f), metal::float3(0.0), metal::float3(1.0));
+}
+
 struct vs_lcd_textInput {
     metal::float4 origin_axis_x [[attribute(0)]];
     metal::float4 axis_y_flags [[attribute(1)]];
@@ -274,21 +420,25 @@ vertex vs_lcd_textOutput vs_lcd_text(
 ) {
     const LcdVsIn in = { vi, {}, varyings.origin_axis_x, varyings.axis_y_flags, varyings.uv_rect, varyings.clip_rect_1, varyings.color };
     LcdVsOut out = {};
-    float u = static_cast<float>(in.vi & 1u);
-    float v = static_cast<float>((in.vi >> 1u) & 1u);
+    float u_1 = static_cast<float>(in.vi & 1u);
+    float v_2 = static_cast<float>((in.vi >> 1u) & 1u);
     metal::float2 origin = in.origin_axis_x.xy;
     metal::float2 axis_x = in.origin_axis_x.zw;
     metal::float2 axis_y = in.axis_y_flags.xy;
-    metal::float2 px_1 = (origin + (u * axis_x)) + (v * axis_y);
+    metal::float2 px_1 = (origin + (u_1 * axis_x)) + (v_2 * axis_y);
     metal::float4 _e23 = px_to_ndc(px_1, u_vp);
     out.position = _e23;
-    out.uv = metal::mix(in.uv_rect.xy, in.uv_rect.zw, metal::float2(u, v));
+    out.uv = metal::mix(in.uv_rect.xy, in.uv_rect.zw, metal::float2(u_1, v_2));
     out.clip_rect = in.clip_rect;
     out.color = in.color;
     out.flags = in.axis_y_flags.zw;
     LcdVsOut _e38 = out;
     const auto _tmp = _e38;
     return vs_lcd_textOutput { _tmp.position, _tmp.uv, _tmp.clip_rect, _tmp.color, _tmp.flags };
+}
+
+uint naga_f2u32(float value) {
+    return static_cast<uint>(metal::clamp(value, 0.0, 4294967000.0));
 }
 
 
@@ -312,23 +462,38 @@ fragment fs_lcd_textOutput fs_lcd_text(
 , metal::sampler s_linear [[sampler(1)]]
 ) {
     const LcdVsOut in_1 = { position, varyings_1.uv, {}, varyings_1.clip_rect_1, varyings_1.color, varyings_1.flags };
+    metal::float3 c_adj = {};
     LcdFragOut out_1 = {};
     metal::float4 _e4 = t_atlas.sample(s_nearest, in_1.uv);
     metal::float3 s_near = _e4.xyz;
     metal::float4 _e9 = t_atlas.sample(s_linear, in_1.uv);
     metal::float3 s_lin = _e9.xyz;
     metal::float3 raw_cov = (in_1.flags.x > 0.5) ? s_lin : s_near;
-    metal::float3 cov_rgb = (in_1.flags.y > 0.5) ? raw_cov.zyx : raw_cov;
-    float _e25 = box_pixel_coverage(in_1.position.xy, in_1.clip_rect);
-    float _e28 = active_clip_mask_coverage(in_1.position.xy, u_vp, t_clip_mask);
-    float clip_cov = _e25 * _e28;
-    metal::float3 alpha_rgb = metal::clamp(cov_rgb * (in_1.color.w * clip_cov), metal::float3(0.0), metal::float3(1.0));
+    uint mode_bits = naga_f2u32(metal::max(metal::rint(in_1.flags.y), 0.0));
+    bool is_bgr = (mode_bits & 1u) != 0u;
+    bool is_linear_fp16_1 = (mode_bits & 2u) != 0u;
+    bool contrast_enabled = (mode_bits & 4u) != 0u;
+    metal::float3 cov_rgb_1 = is_bgr ? raw_cov.zyx : raw_cov;
+    c_adj = cov_rgb_1;
+    if (contrast_enabled) {
+        metal::float3 f_clamped = metal::clamp(in_1.color.xyz, metal::float3(0.0), metal::float3(1.0));
+        metal::float3 _e44 = linear_to_srgb_vec3_(f_clamped);
+        metal::float3 f_srgb_1 = is_linear_fp16_1 ? _e44 : f_clamped;
+        metal::float3 _e46 = lcd_contrast_adjust(cov_rgb_1, f_srgb_1, is_linear_fp16_1);
+        c_adj = _e46;
+    }
+    float _e50 = box_pixel_coverage(in_1.position.xy, in_1.clip_rect);
+    float _e53 = active_clip_mask_coverage(in_1.position.xy, u_vp, t_clip_mask);
+    float clip_cov = _e50 * _e53;
+    float fg_alpha = metal::clamp(in_1.color.w, 0.0, 1.0);
+    metal::float3 _e60 = c_adj;
+    metal::float3 alpha_rgb = metal::clamp(_e60 * (fg_alpha * clip_cov), metal::float3(0.0), metal::float3(1.0));
     if (metal::max(alpha_rgb.x, metal::max(alpha_rgb.y, alpha_rgb.z)) <= 0.0) {
         metal::discard_fragment();
     }
     out_1.color0_ = metal::float4(in_1.color.xyz * alpha_rgb, 1.0);
     out_1.color1_ = metal::float4(alpha_rgb, 1.0);
-    LcdFragOut _e56 = out_1;
-    const auto _tmp_1 = _e56;
+    LcdFragOut _e85 = out_1;
+    const auto _tmp_1 = _e85;
     return fs_lcd_textOutput { _tmp_1.color0_, _tmp_1.color1_ };
 }

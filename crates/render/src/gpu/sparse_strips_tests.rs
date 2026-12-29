@@ -205,6 +205,7 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
             [0.0, 0.0],
             uploaded.lut_width_bits,
             None,
+            TextureFormat::Rgba8Unorm,
         );
         device.write_buffer(vp_buf, 0, &vp_bytes).expect("write vp");
 
@@ -366,6 +367,7 @@ fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
             [0.0, 0.0],
             uploaded.lut_width_bits,
             None,
+            TextureFormat::Rgba8Unorm,
         );
         device.write_buffer(vp_buf, 0, &vp_bytes).expect("write vp");
 

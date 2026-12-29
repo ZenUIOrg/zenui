@@ -109,7 +109,7 @@ impl GpuRenderer {
             }
         };
         *glyph_fallbacks += encoded.glyph_fallbacks;
-        let bg_clear = sdf_pipeline::premul_clear_color(palette.background);
+        let bg_clear = sdf_pipeline::premul_clear_color_for_format(palette.background, gpu_fmt);
 
         if let Some(rects) = clear_rects {
             if rects.is_empty() {
@@ -135,6 +135,7 @@ impl GpuRenderer {
                     &[],
                     &self.sdf_atlas,
                     &HashMap::new(),
+                    None,
                     None,
                 );
                 native.execute_layered_plan(
@@ -363,7 +364,8 @@ impl GpuRenderer {
             need_scissor_clear,
         );
         let layer_bg = opacity_gpu.map(|(_, bg, _)| bg);
-        let bg_clear = sdf_pipeline::premul_clear_color(palette.background);
+        let slug_bg = self.slug_cache.bind_group();
+        let bg_clear = sdf_pipeline::premul_clear_color_for_format(palette.background, gpu_fmt);
         if let Some((op_view, _, _)) = opacity_gpu {
             let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
             sdf.encode_opacity_pass(
@@ -372,6 +374,7 @@ impl GpuRenderer {
                 &self.sdf_batches.opacity_runs,
                 &self.sdf_atlas,
                 &image_bgs,
+                slug_bg,
             );
         }
 
@@ -417,6 +420,7 @@ impl GpuRenderer {
                             &self.sdf_batches.pre_runs,
                             &self.sdf_atlas,
                             &image_bgs,
+                            slug_bg,
                             layer_bg,
                         );
                     }
@@ -436,6 +440,7 @@ impl GpuRenderer {
                             &self.sdf_batches.post_runs,
                             &self.sdf_atlas,
                             &image_bgs,
+                            slug_bg,
                             layer_bg,
                         );
                     }
@@ -457,6 +462,7 @@ impl GpuRenderer {
                     &[],
                     &self.sdf_atlas,
                     &image_bgs,
+                    slug_bg,
                     layer_bg,
                 );
             }
@@ -487,6 +493,7 @@ impl GpuRenderer {
                     &self.sdf_batches.post_runs,
                     &self.sdf_atlas,
                     &image_bgs,
+                    slug_bg,
                     layer_bg,
                 );
             }
@@ -525,6 +532,7 @@ impl GpuRenderer {
                     &self.sdf_batches.pre_runs,
                     &self.sdf_atlas,
                     &image_bgs,
+                    slug_bg,
                     layer_bg,
                 );
             }
@@ -539,6 +547,7 @@ impl GpuRenderer {
                     &self.sdf_batches.post_runs,
                     &self.sdf_atlas,
                     &image_bgs,
+                    slug_bg,
                     layer_bg,
                 );
             }
@@ -556,6 +565,7 @@ impl GpuRenderer {
                 &self.sdf_batches.pre_runs,
                 &self.sdf_atlas,
                 &image_bgs,
+                slug_bg,
                 layer_bg,
             );
         }
@@ -586,6 +596,7 @@ impl GpuRenderer {
                 &self.sdf_batches.post_runs,
                 &self.sdf_atlas,
                 &image_bgs,
+                slug_bg,
                 layer_bg,
             );
         }

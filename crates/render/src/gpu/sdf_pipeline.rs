@@ -1,6 +1,6 @@
 //! 原生 GPU 实例化 SDF 渲染管线（`#![forbid(unsafe_code)]`）。
 //!
-//! 按需懒编译十条独立极简实例化管线（零动态数组、零循环展开爆炸）：
+//! 按需懒编译十一条独立极简实例化管线（零动态数组、零循环展开爆炸）：
 //! - `quad_pipeline`：闭式四角独立圆角矩形、实线边框环与 2-stop sRGB 线性渐变；
 //! - `quad_dashed_pipeline`：虚线边框特化管线（仅当帧内存在虚线边框时按需编译，零启动编译开销）；
 //! - `shadow_ring_pipeline`：闭式单调包含锐利内外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
@@ -8,6 +8,7 @@
 //! - `shadow_sharp_offset_pipeline`：偏移圆角锐利外/内阴影（自适应轴无数组求积，仅极罕见场景按需编译）；
 //! - `sprite_pipeline`：多页格式分离 `MaskR8` / `ColorRgba8` 字形与仿射旋转图标精灵管线（最近邻/双线性双采样）；
 //! - `lcd_text_pipeline`：双源混合 `LcdRgba8` 亚像素文本管线（静态门控仅在支持 `dual_source_blending` 且不透明主目标启用）；
+//! - `slug_text_pipeline`：公有领域 `Slug` GPU 二次贝塞尔直接矢量文本管线（大字、旋转/斜切与动态可变字体）；
 //! - `image_pipeline`：原生 2D 图像与外部 [`zenui_gpu::SurfaceLease`] 纹理管线（`object-fit` + 四角精确解析圆角裁剪）；
 //! - `clear_pipeline`：全屏三角形无混合裁剪清屏管线，支撑零 `scratch` 纯 SDF 局部提交；
 //! - `layer_blit_pipeline`：纯 SDF 隔离不透明度组离屏图层贴回管线。
@@ -45,6 +46,10 @@ use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
     IMAGE_STRIDE, ImageInstance, create_image_pipeline, create_lcd_text_pipeline,
     create_sprite_pipeline, pack_image,
+};
+use super::slug_text::{
+    SLUG_STRIDE, SlugGlyphInstance, create_slug_bind_group_layout, create_slug_text_pipeline,
+    pack_slug_instance,
 };
 use super::spandrel_lut::{SPANDREL_LUT_UV_DIM, SpandrelLutGpu};
 
@@ -105,7 +110,7 @@ pub(super) struct SpriteInstance {
     pub(super) page: u16,
     /// `[origin_x, origin_y, axis_x.x, axis_x.y]`（物理像素）。
     pub(super) origin_axis_x: [f32; 4],
-    /// `[axis_y.x, axis_y.y, use_linear (> 0.5 双线性), mode (R8=0 / ColorRgba8=1 / LcdRgba8: 0=RGB, 1=BGR)]`。
+    /// `[axis_y.x, axis_y.y, use_linear (> 0.5 双线性), mode (R8=0 / ColorRgba8=1 / LcdRgba8: 3-bit mode_bits: bit 0=BGR, bit 1=FP16, bit 2=contrast)]`。
     pub(super) axis_y_flags: [f32; 4],
     /// `[u0, v0, u1, v1]`（1024×1024 图集归一化 UV）。
     pub(super) uv_rect: [f32; 4],
@@ -144,6 +149,7 @@ pub(super) enum SdfDrawRun {
         texture_id: u64,
         range: Range<u32>,
     },
+    SlugTexts(Range<u32>),
     LayerBlits(Range<u32>),
 }
 
@@ -162,11 +168,13 @@ pub(super) struct SdfBatchBuffers {
     shadow_bytes: Vec<u8>,
     sprite_bytes: Vec<u8>,
     image_bytes: Vec<u8>,
+    slug_bytes: Vec<u8>,
     layer_blit_bytes: Vec<u8>,
     quad_count: u32,
     shadow_count: u32,
     sprite_count: u32,
     image_count: u32,
+    slug_count: u32,
     layer_blit_count: u32,
     pub(super) pre_runs: Vec<SdfDrawRun>,
     pub(super) post_runs: Vec<SdfDrawRun>,
@@ -179,11 +187,13 @@ impl SdfBatchBuffers {
         self.shadow_bytes.clear();
         self.sprite_bytes.clear();
         self.image_bytes.clear();
+        self.slug_bytes.clear();
         self.layer_blit_bytes.clear();
         self.quad_count = 0;
         self.shadow_count = 0;
         self.sprite_count = 0;
         self.image_count = 0;
+        self.slug_count = 0;
         self.layer_blit_count = 0;
         self.pre_runs.clear();
         self.post_runs.clear();
@@ -296,6 +306,20 @@ impl SdfBatchBuffers {
         }
     }
 
+    pub(super) fn push_slug_to(&mut self, target: SdfPassTarget, inst: SlugGlyphInstance) {
+        let idx = self.slug_count;
+        self.slug_count += 1;
+        pack_slug_instance(&mut self.slug_bytes, inst);
+        let runs = self.runs_mut(target);
+        if let Some(SdfDrawRun::SlugTexts(range)) = runs.last_mut()
+            && range.end == idx
+        {
+            range.end = idx + 1;
+        } else {
+            runs.push(SdfDrawRun::SlugTexts(idx..(idx + 1)));
+        }
+    }
+
     pub(super) fn push_layer_blit_to(&mut self, target: SdfPassTarget, inst: LayerBlitInstance) {
         let idx = self.layer_blit_count;
         self.layer_blit_count += 1;
@@ -324,6 +348,10 @@ impl SdfBatchBuffers {
 
     pub(super) const fn total_images(&self) -> u32 {
         self.image_count
+    }
+
+    pub(super) const fn total_slugs(&self) -> u32 {
+        self.slug_count
     }
 
     pub(super) const fn total_layer_blits(&self) -> u32 {
@@ -377,12 +405,49 @@ fn pack_layer_blit(out: &mut Vec<u8>, b: LayerBlitInstance) {
     push_vec4(out, b.params);
 }
 
-fn pack_viewport_uniform(
-    tw: u32,
-    th: u32,
-    clear_rgba: [u8; 4],
-) -> [u8; VIEWPORT_UNIFORM_SIZE as usize] {
-    pack_viewport_uniform_full(tw, th, clear_rgba, [0.0, 0.0], 0, None)
+/// 精确 IEC 61966-2-1 sRGB `[0..255]` -> 线性 `[0..1]` 转换（供 `Rgba16Float` 扩展线性轨使用）。
+#[inline]
+pub(super) fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// 将 8-bit 直通 sRGB RGBA 转换为目标轨浮点颜色（`Rgba16Float` 执行精确 sRGB -> 线性转换）。
+#[inline]
+pub(super) fn rgba_to_target_f32(rgba: [u8; 4], is_linear_fp16: bool) -> [f32; 4] {
+    let a = f32::from(rgba[3]) / 255.0;
+    if is_linear_fp16 {
+        [
+            srgb_u8_to_linear(rgba[0]),
+            srgb_u8_to_linear(rgba[1]),
+            srgb_u8_to_linear(rgba[2]),
+            a,
+        ]
+    } else {
+        [
+            f32::from(rgba[0]) / 255.0,
+            f32::from(rgba[1]) / 255.0,
+            f32::from(rgba[2]) / 255.0,
+            a,
+        ]
+    }
+}
+
+/// 将直通 sRGB `[f32; 4]` 的 RGB 通道原地转换为精确 IEC 61966-2-1 线性光强（Alpha 不变）。
+#[inline]
+pub(super) fn linearize_srgb_rgb_in_place(rgba: &mut [f32; 4]) {
+    for c in &mut rgba[..3] {
+        let s = c.clamp(0.0, 1.0);
+        *c = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+    }
 }
 
 /// 挂在 [`super::GpuRenderer`] 内的按需懒编译原生 GPU SDF 管线与持久化实例缓冲。
@@ -391,6 +456,7 @@ pub(super) struct SdfPipelines {
     format: TextureFormat,
     vp_bgl: BindSlotLayoutId,
     atlas_bgl: BindSlotLayoutId,
+    slug_bgl: BindSlotLayoutId,
     layer_bgl: BindSlotLayoutId,
     use_spandrel_lut: bool,
     spandrel_bgl: Option<BindSlotLayoutId>,
@@ -403,6 +469,7 @@ pub(super) struct SdfPipelines {
     sprite_pipeline: Option<RenderPipelineId>,
     lcd_text_pipeline: Option<RenderPipelineId>,
     lcd_text_failed: bool,
+    slug_pipeline: Option<RenderPipelineId>,
     image_pipeline: Option<RenderPipelineId>,
     clear_pipeline: Option<RenderPipelineId>,
     layer_blit_pipeline: Option<RenderPipelineId>,
@@ -421,6 +488,8 @@ pub(super) struct SdfPipelines {
     sprite_capacity: u64,
     image_buffer: Option<BufferId>,
     image_capacity: u64,
+    slug_buffer: Option<BufferId>,
+    slug_capacity: u64,
     layer_blit_buffer: Option<BufferId>,
     layer_blit_capacity: u64,
 }
@@ -435,6 +504,7 @@ impl Drop for SdfPipelines {
             self.shadow_sharp_offset_pipeline,
             self.sprite_pipeline,
             self.lcd_text_pipeline,
+            self.slug_pipeline,
             self.image_pipeline,
             self.clear_pipeline,
             self.layer_blit_pipeline,
@@ -453,6 +523,7 @@ impl Drop for SdfPipelines {
             self.shadow_buffer,
             self.sprite_buffer,
             self.image_buffer,
+            self.slug_buffer,
             self.layer_blit_buffer,
         ]
         .into_iter()
@@ -462,6 +533,7 @@ impl Drop for SdfPipelines {
         }
         self.device.destroy_bind_slot_layout(self.vp_bgl);
         self.device.destroy_bind_slot_layout(self.atlas_bgl);
+        self.device.destroy_bind_slot_layout(self.slug_bgl);
         self.device.destroy_bind_slot_layout(self.layer_bgl);
         if let Some(bgl) = self.spandrel_bgl {
             self.device.destroy_bind_slot_layout(bgl);
@@ -485,6 +557,7 @@ impl SdfPipelines {
         let vp_bgl = create_viewport_bgl(device);
         let dummy_clip_mask = DummyWhiteMask::new(device);
         let atlas_bgl = SdfMaskAtlas::create_bind_group_layout(device);
+        let slug_bgl = create_slug_bind_group_layout(device);
         let layer_bgl = device
             .create_bind_slot_layout(&StaticBindLayoutDescriptor {
                 label: Some("zenui sdf layer blit bgl"),
@@ -543,6 +616,7 @@ impl SdfPipelines {
             format,
             vp_bgl,
             atlas_bgl,
+            slug_bgl,
             layer_bgl,
             use_spandrel_lut,
             spandrel_bgl: None,
@@ -555,6 +629,7 @@ impl SdfPipelines {
             sprite_pipeline: None,
             lcd_text_pipeline: None,
             lcd_text_failed: false,
+            slug_pipeline: None,
             image_pipeline: None,
             clear_pipeline: None,
             layer_blit_pipeline: None,
@@ -572,6 +647,8 @@ impl SdfPipelines {
             sprite_capacity: 0,
             image_buffer: None,
             image_capacity: 0,
+            slug_buffer: None,
+            slug_capacity: 0,
             layer_blit_buffer: None,
             layer_blit_capacity: 0,
         }
@@ -606,6 +683,10 @@ impl SdfPipelines {
         self.atlas_bgl
     }
 
+    pub(super) const fn slug_bgl(&self) -> BindSlotLayoutId {
+        self.slug_bgl
+    }
+
     pub(super) const fn layer_bgl(&self) -> BindSlotLayoutId {
         self.layer_bgl
     }
@@ -625,7 +706,8 @@ impl SdfPipelines {
         let th = target_tex_size.1.max(1);
         let vp_key = (tw, th, clear_rgba);
         if self.last_vp_key != vp_key {
-            let vp_bytes = pack_viewport_uniform(tw, th, clear_rgba);
+            let vp_bytes =
+                pack_viewport_uniform_full(tw, th, clear_rgba, [0.0, 0.0], 0, None, self.format);
             self.device
                 .write_buffer(self.viewport_buffer, 0, &vp_bytes)
                 .expect("sdf viewport upload");
@@ -694,6 +776,16 @@ impl SdfPipelines {
                 }
                 SdfDrawRun::Images { range, .. } if range.start < range.end => {
                     let _ = self.ensure_image_pipeline();
+                }
+                SdfDrawRun::SlugTexts(range)
+                    if range.start < range.end && self.slug_pipeline.is_none() =>
+                {
+                    self.slug_pipeline = Some(create_slug_text_pipeline(
+                        &self.device,
+                        self.vp_bgl,
+                        self.slug_bgl,
+                        self.format,
+                    ));
                 }
                 SdfDrawRun::LayerBlits(range)
                     if range.start < range.end && self.layer_blit_pipeline.is_none() =>
@@ -770,7 +862,15 @@ impl SdfPipelines {
             let ow = ow.max(1);
             let oh = oh.max(1);
             if self.last_opacity_size != (ow, oh) {
-                let vp_bytes = pack_viewport_uniform(ow, oh, [0, 0, 0, 0]);
+                let vp_bytes = pack_viewport_uniform_full(
+                    ow,
+                    oh,
+                    [0, 0, 0, 0],
+                    [0.0, 0.0],
+                    0,
+                    None,
+                    self.format,
+                );
                 self.device
                     .write_buffer(
                         self.viewport_buffer,
@@ -816,6 +916,14 @@ impl SdfPipelines {
         );
         upload_instance_buffer(
             &self.device,
+            &mut self.slug_buffer,
+            &mut self.slug_capacity,
+            &batches.slug_bytes,
+            SLUG_STRIDE * 32,
+            "zenui sdf slug instances",
+        );
+        upload_instance_buffer(
+            &self.device,
             &mut self.layer_blit_buffer,
             &mut self.layer_blit_capacity,
             &batches.layer_blit_bytes,
@@ -825,6 +933,7 @@ impl SdfPipelines {
     }
 
     /// 录制纯 SDF 隔离不透明度组的离屏预渲染阶段（单次透明清屏 `RenderPass`）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_opacity_pass(
         &self,
         recorder: &mut impl CommandRecorder,
@@ -832,6 +941,7 @@ impl SdfPipelines {
         runs: &[SdfDrawRun],
         atlas: &SdfMaskAtlas,
         image_bgs: &HashMap<u64, BindGroupId>,
+        slug_bg: Option<BindGroupId>,
     ) {
         if runs.is_empty() {
             return;
@@ -854,6 +964,7 @@ impl SdfPipelines {
             runs,
             atlas,
             image_bgs,
+            slug_bg,
             None,
         );
         recorder.end_render_pass();
@@ -870,6 +981,7 @@ impl SdfPipelines {
         runs: &[SdfDrawRun],
         atlas: &SdfMaskAtlas,
         image_bgs: &HashMap<u64, BindGroupId>,
+        slug_bg: Option<BindGroupId>,
         layer_bg: Option<BindGroupId>,
     ) {
         if runs.is_empty() && clear_color.is_none() {
@@ -898,6 +1010,7 @@ impl SdfPipelines {
                 runs,
                 atlas,
                 image_bgs,
+                slug_bg,
                 layer_bg,
             );
         }
@@ -925,6 +1038,7 @@ impl SdfPipelines {
         post_runs: &[SdfDrawRun],
         atlas: &SdfMaskAtlas,
         image_bgs: &HashMap<u64, BindGroupId>,
+        slug_bg: Option<BindGroupId>,
         layer_bg: Option<BindGroupId>,
     ) {
         if clear_rects.is_empty() {
@@ -955,6 +1069,7 @@ impl SdfPipelines {
                     pre_runs,
                     atlas,
                     image_bgs,
+                    slug_bg,
                     layer_bg,
                 );
             }
@@ -966,6 +1081,7 @@ impl SdfPipelines {
                     post_runs,
                     atlas,
                     image_bgs,
+                    slug_bg,
                     layer_bg,
                 );
             }
@@ -984,6 +1100,7 @@ impl SdfPipelines {
         runs: &[SdfDrawRun],
         atlas: &SdfMaskAtlas,
         image_bgs: &HashMap<u64, BindGroupId>,
+        slug_bg: Option<BindGroupId>,
         layer_bg: Option<BindGroupId>,
     ) {
         if clear_rects.is_empty() || runs.is_empty() {
@@ -1012,6 +1129,7 @@ impl SdfPipelines {
                 runs,
                 atlas,
                 image_bgs,
+                slug_bg,
                 layer_bg,
             );
         }
@@ -1027,10 +1145,11 @@ impl SdfPipelines {
         runs: &[SdfDrawRun],
         atlas: &SdfMaskAtlas,
         image_bgs: &HashMap<u64, BindGroupId>,
+        slug_bg: Option<BindGroupId>,
         layer_bg: Option<BindGroupId>,
     ) {
         recorder.set_bind_slots(0, vp_bg, &[vp_offset]);
-        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText`
+        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText, 10 = SlugText`
         let mut active_pipe = 0_u8;
         let mut active_vb = 0_u8;
         let mut active_bg1: Option<BindGroupId> = None;
@@ -1174,6 +1293,32 @@ impl SdfPipelines {
                     }
                     recorder.draw(0..4, range.clone());
                 }
+                SdfDrawRun::SlugTexts(range) => {
+                    if range.start >= range.end {
+                        continue;
+                    }
+                    let Some(bg) = slug_bg else {
+                        continue;
+                    };
+                    if active_pipe != 10 {
+                        recorder.set_pipeline(self.slug_pipeline.expect("slug pipeline ready"));
+                        active_pipe = 10;
+                    }
+                    if active_bg1 != Some(bg) {
+                        recorder.set_bind_slots(1, bg, &[]);
+                        active_bg1 = Some(bg);
+                    }
+                    if active_vb != 6 {
+                        recorder.set_vertex_buffer(
+                            0,
+                            self.slug_buffer.expect("slug buffer ready"),
+                            0,
+                            None,
+                        );
+                        active_vb = 6;
+                    }
+                    recorder.draw(0..4, range.clone());
+                }
                 SdfDrawRun::LayerBlits(range) => {
                     if range.start >= range.end {
                         continue;
@@ -1240,7 +1385,18 @@ fn upload_instance_buffer(
         .expect("sdf instance upload");
 }
 
-/// 将 8-bit 直通（非预乘）RGBA 字节转换为预乘 [`ClearColor`]。
-pub(super) fn premul_clear_color(rgba: [u8; 4]) -> ClearColor {
-    ClearColor::from_straight_rgba8(rgba)
+/// 将 8-bit 直通（非预乘）RGBA 字节转换为目标格式对应的预乘 [`ClearColor`]。
+pub(super) fn premul_clear_color_for_format(rgba: [u8; 4], format: TextureFormat) -> ClearColor {
+    if format == TextureFormat::Rgba16Float {
+        let lin = rgba_to_target_f32(rgba, true);
+        let a = f64::from(lin[3]);
+        ClearColor {
+            r: f64::from(lin[0]) * a,
+            g: f64::from(lin[1]) * a,
+            b: f64::from(lin[2]) * a,
+            a,
+        }
+    } else {
+        ClearColor::from_straight_rgba8(rgba)
+    }
 }
