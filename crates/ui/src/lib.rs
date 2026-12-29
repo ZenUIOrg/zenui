@@ -36,8 +36,10 @@ mod feedback;
 mod field;
 mod file_picker;
 mod form;
+mod input;
 pub mod listbox;
 pub mod menu;
+mod native_select;
 mod number_input;
 mod overlay_arrow;
 mod overlay_host;
@@ -149,6 +151,7 @@ pub use form::{
     Form, FormCancelHandler, FormController, FormField, FormOptions, FormRejectHandler,
     FormResetHandler, FormSubmitHandler,
 };
+pub use input::{Input, InputController, InputSubmit, InputValue, TextareaSubmitShortcut};
 pub use listbox::{
     ListEntry, ListGroup, ListOption, ListSelection, ListSelectionChange, Listbox, ListboxOptions,
 };
@@ -156,6 +159,10 @@ pub use menu::{
     DropdownMenu, DropdownMenuOptions, Menu, MenuActivate, MenuCheckboxItem, MenuChecked,
     MenuCheckedChange, MenuDismiss, MenuEntry, MenuGroup, MenuHandle, MenuItem, MenuOpen,
     MenuOpenChange, MenuOptions, MenuRadioItem, MenuSelection, MenuSubmenu,
+};
+pub use native_select::{
+    NativeSelect, NativeSelectContext, NativeSelectContextBuilder, NativeSelectController,
+    NativeSelectOpen, NativeSelectOptGroup, NativeSelectOption, NativeSelectValue,
 };
 pub use number_input::{NumberInput, NumberInputHandler, NumberInputInitial, NumberInputOptions};
 pub use overlay_host::{

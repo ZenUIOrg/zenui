@@ -18,6 +18,7 @@ mod dialog;
 mod drag_reorder;
 mod feedback;
 mod file_form;
+mod form_inputs_batch3b;
 mod menu;
 mod navigation;
 mod overlay_host;

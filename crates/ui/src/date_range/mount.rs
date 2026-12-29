@@ -40,7 +40,7 @@ use crate::popover::{
 };
 
 static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-1"));
+    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-2"));
 static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
     ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center gap-1"));
 static LABEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
@@ -50,13 +50,13 @@ static DESCRIPTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade
 static INPUT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
     ::std::sync::LazyLock::new(|| {
         crate::ui_recipe!(
-            "flex-1 min-w-0 px-3 py-2 rounded-sm text-sm bg-surface text-foreground border border-border focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+            "flex-1 min-w-0 px-3 py-2 rounded-sm text-sm bg-surface text-foreground border border-border outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 disabled:text-disabled-foreground"
         )
     });
 static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
     ::std::sync::LazyLock::new(|| {
         crate::ui_recipe!(
-            "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-muted text-foreground hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+            "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-muted text-foreground hover:bg-muted-hover outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 disabled:text-disabled-foreground"
         )
     });
 static ICON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =

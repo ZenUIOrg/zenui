@@ -11,11 +11,15 @@ mod button_group;
 mod card;
 mod checkbox;
 mod empty;
+mod field;
 mod icons;
+mod input;
+mod input_group;
 mod item;
 mod kbd;
 mod label;
 mod marker;
+mod native_select;
 mod progress;
 mod radio_group;
 mod separator;
@@ -23,6 +27,7 @@ mod skeleton;
 mod slider;
 mod spinner;
 mod switch;
+mod textarea;
 mod toggle;
 mod toggle_group;
 
@@ -35,11 +40,15 @@ pub(crate) use button_group::ButtonGroupPage;
 pub(crate) use card::CardPage;
 pub(crate) use checkbox::CheckboxPage;
 pub(crate) use empty::EmptyPage;
+pub(crate) use field::FieldPage;
 pub(crate) use icons::IconsPage;
+pub(crate) use input::InputPage;
+pub(crate) use input_group::InputGroupPage;
 pub(crate) use item::ItemPage;
 pub(crate) use kbd::KbdPage;
 pub(crate) use label::LabelPage;
 pub(crate) use marker::MarkerPage;
+pub(crate) use native_select::NativeSelectPage;
 pub(crate) use progress::ProgressPage;
 pub(crate) use radio_group::RadioGroupPage;
 pub(crate) use separator::SeparatorPage;
@@ -47,6 +56,7 @@ pub(crate) use skeleton::SkeletonPage;
 pub(crate) use slider::SliderPage;
 pub(crate) use spinner::SpinnerPage;
 pub(crate) use switch::SwitchPage;
+pub(crate) use textarea::TextareaPage;
 pub(crate) use toggle::TogglePage;
 pub(crate) use toggle_group::ToggleGroupPage;
 
@@ -109,6 +119,12 @@ pub enum Page {
     Checkbox,
     /// `zenui::shadcn::Empty`（6 部件空状态容器、Icon/Default 媒体槽与操作区）。
     Empty,
+    /// `zenui::shadcn::Field`（10 部件表单结构、`@container/field-group` 响应式排版、整卡选择与动态去重 `FieldError`）。
+    Field,
+    /// `zenui::shadcn::Input`（单行受控输入、响应式密码掩码、字符上限与状态矩阵）。
+    Input,
+    /// `zenui::shadcn::InputGroup`（6 部件组合输入、行内/块级附着槽、`Kbd` 与内嵌按钮）。
+    InputGroup,
     /// `zenui::shadcn::Item`（10 部件列表项、3 变体 × 3 尺寸、3 媒体槽与多态链接）。
     Item,
     /// `zenui::shadcn::Kbd` / `KbdGroup`（按键帽、组合与 tooltip 浮层反色）。
@@ -117,6 +133,8 @@ pub enum Page {
     Label,
     /// `zenui::shadcn::Marker`（Default / Separator 伪元素分割线 / Border 章节标题）。
     Marker,
+    /// `zenui::shadcn::NativeSelect`（Default/Sm 下拉选择、OptGroup 分组、APG 键盘与首字键入）。
+    NativeSelect,
     /// `zenui::shadcn::Progress`（确定值/不确定态、ProgressLabel/Value 与自定义轨道）。
     Progress,
     /// `zenui::shadcn::RadioGroup`（字符串键单选、方向键自动选择与禁用跳过）。
@@ -131,6 +149,8 @@ pub enum Page {
     Spinner,
     /// `zenui::shadcn::Switch`（Default/Sm 尺寸、LTR/RTL GPU 滑块平移动效与错误/禁用态）。
     Switch,
+    /// `zenui::shadcn::Textarea`（多行文本域、`rows` 自动撑高、快捷键提交与状态矩阵）。
+    Textarea,
     /// `zenui::shadcn::Toggle`（Default/Outline 变体 × Sm/Default/Lg 尺寸与软禁用）。
     Toggle,
     /// `zenui::shadcn::ToggleGroup`（单选拼接/多选文档序归整、垂直与 roving 焦点）。
@@ -139,7 +159,7 @@ pub enum Page {
 
 impl Page {
     /// 当前全部页面。
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 28] = [
         Self::Icons,
         Self::Alert,
         Self::AspectRatio,
@@ -150,10 +170,14 @@ impl Page {
         Self::Card,
         Self::Checkbox,
         Self::Empty,
+        Self::Field,
+        Self::Input,
+        Self::InputGroup,
         Self::Item,
         Self::Kbd,
         Self::Label,
         Self::Marker,
+        Self::NativeSelect,
         Self::Progress,
         Self::RadioGroup,
         Self::Separator,
@@ -161,6 +185,7 @@ impl Page {
         Self::Slider,
         Self::Spinner,
         Self::Switch,
+        Self::Textarea,
         Self::Toggle,
         Self::ToggleGroup,
     ];
@@ -179,10 +204,14 @@ impl Page {
             "card" => Some(Self::Card),
             "checkbox" => Some(Self::Checkbox),
             "empty" => Some(Self::Empty),
+            "field" => Some(Self::Field),
+            "input" => Some(Self::Input),
+            "input-group" | "input_group" => Some(Self::InputGroup),
             "item" => Some(Self::Item),
             "kbd" => Some(Self::Kbd),
             "label" => Some(Self::Label),
             "marker" => Some(Self::Marker),
+            "native-select" | "native_select" => Some(Self::NativeSelect),
             "progress" => Some(Self::Progress),
             "radio-group" | "radio_group" | "radio" => Some(Self::RadioGroup),
             "separator" => Some(Self::Separator),
@@ -190,6 +219,7 @@ impl Page {
             "slider" => Some(Self::Slider),
             "spinner" => Some(Self::Spinner),
             "switch" => Some(Self::Switch),
+            "textarea" => Some(Self::Textarea),
             "toggle" => Some(Self::Toggle),
             "toggle-group" | "toggle_group" => Some(Self::ToggleGroup),
             _ => None,
@@ -209,10 +239,14 @@ impl Page {
             | Self::Card
             | Self::Checkbox
             | Self::Empty
+            | Self::Field
+            | Self::Input
+            | Self::InputGroup
             | Self::Item
             | Self::Kbd
             | Self::Label
             | Self::Marker
+            | Self::NativeSelect
             | Self::Progress
             | Self::RadioGroup
             | Self::Separator
@@ -220,6 +254,7 @@ impl Page {
             | Self::Slider
             | Self::Spinner
             | Self::Switch
+            | Self::Textarea
             | Self::Toggle
             | Self::ToggleGroup => PageSection::Components,
         }
@@ -238,10 +273,14 @@ impl Page {
             Self::Card => "card",
             Self::Checkbox => "checkbox",
             Self::Empty => "empty",
+            Self::Field => "field",
+            Self::Input => "input",
+            Self::InputGroup => "input-group",
             Self::Item => "item",
             Self::Kbd => "kbd",
             Self::Label => "label",
             Self::Marker => "marker",
+            Self::NativeSelect => "native-select",
             Self::Progress => "progress",
             Self::RadioGroup => "radio-group",
             Self::Separator => "separator",
@@ -249,6 +288,7 @@ impl Page {
             Self::Slider => "slider",
             Self::Spinner => "spinner",
             Self::Switch => "switch",
+            Self::Textarea => "textarea",
             Self::Toggle => "toggle",
             Self::ToggleGroup => "toggle-group",
         }
@@ -267,10 +307,14 @@ impl Page {
             Self::Card => "Card",
             Self::Checkbox => "Checkbox",
             Self::Empty => "Empty",
+            Self::Field => "Field",
+            Self::Input => "Input",
+            Self::InputGroup => "Input Group",
             Self::Item => "Item",
             Self::Kbd => "Kbd",
             Self::Label => "Label",
             Self::Marker => "Marker",
+            Self::NativeSelect => "Native Select",
             Self::Progress => "Progress",
             Self::RadioGroup => "Radio Group",
             Self::Separator => "Separator",
@@ -278,6 +322,7 @@ impl Page {
             Self::Slider => "Slider",
             Self::Spinner => "Spinner",
             Self::Switch => "Switch",
+            Self::Textarea => "Textarea",
             Self::Toggle => "Toggle",
             Self::ToggleGroup => "Toggle Group",
         }
@@ -296,10 +341,14 @@ impl Page {
             Self::Card => "credit-card",
             Self::Checkbox => "check",
             Self::Empty => "folder",
+            Self::Field => "clipboard-paste",
+            Self::Input => "pencil",
+            Self::InputGroup => "search",
             Self::Item => "menu",
             Self::Kbd => "terminal",
             Self::Label => "file-text",
             Self::Marker => "target",
+            Self::NativeSelect => "chevrons-up-down",
             Self::Progress => "gauge",
             Self::RadioGroup => "circle-check",
             Self::Separator => "minus",
@@ -307,6 +356,7 @@ impl Page {
             Self::Slider => "sliders-horizontal",
             Self::Spinner => "loader-2",
             Self::Switch => "settings",
+            Self::Textarea => "message-square",
             Self::Toggle => "bold",
             Self::ToggleGroup => "layout-dashboard",
         }
@@ -343,6 +393,15 @@ impl Page {
             Self::Empty => {
                 "6-part empty state container with Icon/Default media slots, borders & action layout"
             }
+            Self::Field => {
+                "10-part semantic Field layout with @container/field-group responsiveness, selectable cards & deduped FieldError"
+            }
+            Self::Input => {
+                "Single-line Input with controlled editing, reactive password toggle, max-length & Enter submission"
+            }
+            Self::InputGroup => {
+                "6-part InputGroup with inline/block addons, Kbd hints, compact buttons & single outer focus ring"
+            }
             Self::Item => {
                 "10-part Item & ItemGroup list rows across 3 variants × 3 sizes, 3 media styles & polymorphic links"
             }
@@ -354,6 +413,9 @@ impl Page {
             }
             Self::Marker => {
                 "Default, ::before/::after Separator & Border section markers with MarkerIcon and MarkerContent"
+            }
+            Self::NativeSelect => {
+                "APG select-only NativeSelect across Default/Sm with OptGroups, roving options, typeahead & RTL chevron"
             }
             Self::Progress => {
                 "Determinate & indeterminate Progress with ProgressLabel, ProgressValue, Track & Indicator"
@@ -375,6 +437,9 @@ impl Page {
             }
             Self::Switch => {
                 "Default & Sm Switches with mirrored LTR/RTL GPU thumb translation & forced-colors support"
+            }
+            Self::Textarea => {
+                "Multiline Textarea with min-h-16, rows-driven height, Mod+Enter submit shortcut & state matrix"
             }
             Self::Toggle => {
                 "Native <button> Toggles across Default/Outline × Sm/Default/Lg with aria-pressed & soft disable"
