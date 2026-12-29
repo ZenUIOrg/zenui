@@ -549,7 +549,7 @@ jobs:
               cargo test -p zenui-windows --test '*' --locked -- --test-threads=1
               cargo test -p zenui-windows --doc --locked -- --test-threads=1
               cargo test -p zenui-windows --examples --no-run --locked
-              cargo test -p zenui-render -p zenui-conformance -p zenui-platform-tests --locked -- --test-threads=1
+              cargo test -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --locked -- --test-threads=1
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target

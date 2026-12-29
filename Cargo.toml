@@ -13,6 +13,7 @@ members = [
     "crates/tailwind",
     "crates/view",
     "crates/gpu",
+    "crates/dx12",
     "crates/render",
     "crates/runtime",
     "crates/host",
@@ -50,6 +51,7 @@ zenui-behavior = { path = "crates/behavior" }
 zenui-core = { path = "crates/core" }
 zenui-css = { path = "crates/css" }
 zenui-demo = { path = "crates/demo" }
+zenui-dx12 = { path = "crates/dx12" }
 zenui-gpu = { path = "crates/gpu" }
 zenui-macro = { path = "crates/macro" }
 zenui-host = { path = "crates/host" }
@@ -158,7 +160,7 @@ icu_segmenter = { version = "~2.3.0", default-features = false, features = ["com
 unicode-segmentation = "1"
 
 # 共享 lint 只放所有成员都适用的规则。`unsafe_code` 与 unsafe 块相关规则
-# 不在这里：`zenui-windows` 是唯一允许 unsafe 的 crate，其安全策略由 crate
+# 不在这里：`zenui-windows` 与 `zenui-dx12` 是白名单平台 unsafe crate，其安全策略由 crate
 # 自身属性声明，避免 workspace 继承覆盖本地策略或产生冲突。
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
