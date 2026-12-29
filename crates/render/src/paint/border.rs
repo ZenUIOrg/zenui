@@ -687,6 +687,7 @@ fn paint_styled_ring<S: PaintSink>(
                                 outer_clamped,
                                 mid_rect,
                                 mid_corners,
+                                inner_corners,
                                 &pieces,
                                 &corner_ranges,
                                 &needs_supplement,

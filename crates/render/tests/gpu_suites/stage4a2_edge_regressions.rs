@@ -575,7 +575,12 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
             "180x180 w=20 superellipse(3) TR inner diagonal ({lx},{ly}) missing ink"
         );
     }
-    // `405x405 w=20 r=200 superellipse(10)`: TR top-arm dash gaps must remain pure white (zero cross-arm bleed).
+    // `405x405 w=20 r=200 superellipse(10)`: active border pixel stays black while TR top-arm dash gaps remain pure white.
+    assert_eq!(
+        px_rgba(&rgba_in, 440, 10 + 230, 210 + 10),
+        [0, 0, 0, 255],
+        "405x405 superellipse(10) active top dash must render solid black"
+    );
     for &(lx, ly) in &[(280u16, 17u16), (370, 17)] {
         assert_eq!(
             px_rgba(&rgba_in, 440, 10 + lx, 210 + ly),
@@ -583,17 +588,25 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
             "405x405 superellipse(10) TR top-arm gap ({lx},{ly}) bled from right arm"
         );
     }
-    // Rotated `5e-6`-wide `inner_rect` slit (`#ff0000` bg inside `#0000ff` border, `rotate(4deg)`):
-    // opposite-normal slit guard must return `0.0` symmetrically (zero red phantom spike; every pixel `r <= g + 2`).
+    // Rotated `5e-6`-wide `inner_rect` slit (red background inside blue border, `rotate(4deg)`):
+    // must draw visible blue border pixels while opposite-normal slit guard returns `0.0` symmetrically (zero red spike).
+    let mut slit_saw_blue = false;
     for sy in 16..=124u16 {
         for sx in 390..=412u16 {
             let p = px_rgba(&rgba_in, 440, sx, sy);
+            if p[2] >= 200 && p[0] <= 180 {
+                slit_saw_blue = true;
+            }
             assert!(
                 p[0] <= p[1].saturating_add(2),
                 "rotated 5e-6 inner_rect slit leaked phantom red at ({sx},{sy}): {p:?}"
             );
         }
     }
+    assert!(
+        slit_saw_blue,
+        "rotated 5e-6 inner_rect slit must actually render visible blue border pixels"
+    );
     drop(r_in);
 
     // 7. `SharpOffset` shadow clipped by `squircle` ancestor (`[0..200, 0..200]`, `r=100`, child
@@ -727,7 +740,7 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
             [255, 0, 0, 255],
             "WARP rotated superellipse(3) center must be solid red"
         );
-        let card3_has_green_border = (205..=245u16).any(|x| {
+        let card3_has_green_border = (195..=245u16).any(|x| {
             (15..=50u16).any(|y| {
                 let p = px_rgba(&rgba_w, 300, x, y);
                 p[1] >= 155 && p[0] <= 15 && p[2] <= 15

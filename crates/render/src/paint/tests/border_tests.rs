@@ -507,12 +507,13 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     use zenui_style::cascade::{CornerShapeVal, CornerShapes};
 
     let squircle_all = CornerShapes::all(CornerShapeVal::SQUIRCLE);
-    let build_unified = |w_box: f64,
-                         h_box: f64,
-                         w: f32,
-                         radii: [(f64, f64); 4],
-                         shapes: CornerShapes,
-                         vis: Option<KurboRect>|
+    let build_unified_scaled = |w_box: f64,
+                                h_box: f64,
+                                w: f32,
+                                radii: [(f64, f64); 4],
+                                shapes: CornerShapes,
+                                scale: PaintScale,
+                                vis: Option<KurboRect>|
      -> BezPath {
         let outer = KurboRect::new(0.0, 0.0, w_box, h_box);
         let corners = CornerRadii {
@@ -524,21 +525,28 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         }
         .clamp_overlap(w_box, h_box);
         let half = f64::from(w) * 0.5;
+        let wf = f64::from(w);
         let mid = inset_rect(outer, half, half, half, half);
         let mid_corners = corners
             .inset(half, half, half, half)
             .clamp_overlap(mid.width(), mid.height());
+        let inner = inset_rect(outer, wf, wf, wf, wf);
+        let (inner_corners, _) = if inner.width() > 0.0 && inner.height() > 0.0 {
+            corners.inset_clamped(wf, wf, wf, wf, inner.width(), inner.height())
+        } else {
+            (CornerRadii::ZERO, false)
+        };
         let needs = [0, 1, 2, 3]
             .map(|k| border_dash::corner_needs_superellipse_supplement(corners, mid_corners, k));
         assert!(needs.iter().any(|&v| v));
         let (pieces, ranges) =
             build_uniform_centerline_pieces_with_corners(outer, mid, mid_corners);
-        let wf = f64::from(w);
         border_dash::build_uniform_dashed_superellipse_path(
             outer,
             corners,
             mid,
             mid_corners,
+            inner_corners,
             &pieces,
             &ranges,
             &needs,
@@ -547,10 +555,19 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
             wf * 5.0,
             Cap::Butt,
             Join::Miter,
-            PaintScale::IDENTITY,
+            scale,
             vis,
         )
         .expect("unified superellipse dashed path")
+    };
+    let build_unified = |w_box: f64,
+                         h_box: f64,
+                         w: f32,
+                         radii: [(f64, f64); 4],
+                         shapes: CornerShapes,
+                         vis: Option<KurboRect>|
+     -> BezPath {
+        build_unified_scaled(w_box, h_box, w, radii, shapes, PaintScale::IDENTITY, vis)
     };
 
     // 1. RecordingPaintSink invariants: single `fill_path`, zero `stroke_path`, zero offscreen layers.
@@ -724,7 +741,7 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert_eq!(p_se10_405.winding((280.5, 17.5).into()), 0);
     assert_eq!(p_se10_405.winding((370.5, 17.5).into()), 0);
 
-    //      * `317x200 w=20 TL=200/15 superellipse(3)`: top-arm gaps `(30.5, 14.5)` & `(125.5, 14.5)` stay `== 0`;
+    //      * `317x200 w=20 TL=200/15 superellipse(3)`: active dash `(60.5, 10.5) >= 1` while top-arm gaps stay `== 0`;
     let p_ellip_se3 = build_unified(
         317.0,
         200.0,
@@ -733,6 +750,106 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         se3,
         None,
     );
+    assert!(p_ellip_se3.winding((60.5, 10.5).into()) >= 1);
     assert_eq!(p_ellip_se3.winding((30.5, 14.5).into()), 0);
     assert_eq!(p_ellip_se3.winding((125.5, 14.5).into()), 0);
+
+    //    - Inward-normal ray corridor expansion (1x & 2x HiDPI): no inner-corner knee truncation:
+    //      * `156x156 w=20 r=62 superellipse(3)` at 1x & 2x HiDPI: TL `(22.5, 24.5) >= 1`;
+    let scale_2x = PaintScale::from_affine(Affine::scale(2.0));
+    let p_156_1x = build_unified(156.0, 156.0, 20.0, [(62.0, 62.0); 4], se3, None);
+    let p_156_2x = build_unified_scaled(156.0, 156.0, 20.0, [(62.0, 62.0); 4], se3, scale_2x, None);
+    assert!(p_156_1x.winding((22.5, 24.5).into()) >= 1);
+    assert!(p_156_2x.winding((22.5, 24.5).into()) >= 1);
+
+    //      * `260x260 w=40 r=100 superellipse(3)` TR knee active top-arm Voronoi cell
+    //        `(214.5, 43.5)` & `(214.5, 44.5) >= 1` while inactive right-arm gap `(216.5, 45.5) == 0`;
+    let p_260 = build_unified(260.0, 260.0, 40.0, [(100.0, 100.0); 4], se3, None);
+    assert!(p_260.winding((214.5, 43.5).into()) >= 1);
+    assert!(p_260.winding((214.5, 44.5).into()) >= 1);
+    assert_eq!(p_260.winding((216.5, 45.5).into()), 0);
+
+    //      * `310x310 w=40 r=100 superellipse(3)` TR right-arm knee `(266.5, 44.5) >= 1`;
+    let p_310 = build_unified(310.0, 310.0, 40.0, [(100.0, 100.0); 4], se3, None);
+    assert!(p_310.winding((266.5, 44.5).into()) >= 1);
+
+    //      * `280x280 w=20 r=100 superellipse(4)` at 2x HiDPI: `(256.5, 22.5) >= 1`;
+    let se4 = CornerShapes::all(CornerShapeVal::from_f64(4.0));
+    let p_280_2x =
+        build_unified_scaled(280.0, 280.0, 20.0, [(100.0, 100.0); 4], se4, scale_2x, None);
+    assert!(p_280_2x.winding((256.5, 22.5).into()) >= 1);
+
+    //    - Opposite concave `notch` inner_corners clamp & zero pad overhang:
+    //      * `200x200 w=20 TL=180 squircle + BR=140 notch`: BR dash gap `(46.5, 46.5)` stays `== 0`;
+    let sq_notch = CornerShapes {
+        top_left: CornerShapeVal::SQUIRCLE,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::NOTCH,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_sq_notch = build_unified(
+        200.0,
+        200.0,
+        20.0,
+        [(180.0, 180.0), (0.0, 0.0), (140.0, 140.0), (0.0, 0.0)],
+        sq_notch,
+        None,
+    );
+    assert_eq!(p_sq_notch.winding((46.5, 46.5).into()), 0);
+    assert!(p_sq_notch.winding((35.5, 35.5).into()) >= 1);
+
+    //      * `200x200 w=20 TL=180 superellipse(10) + BR=160 notch`: BR notch gap `(20.5, 110.5)` stays `== 0`.
+    let se10_notch = CornerShapes {
+        top_left: CornerShapeVal::from_f64(10.0),
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::NOTCH,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_se10_notch = build_unified(
+        200.0,
+        200.0,
+        20.0,
+        [(180.0, 180.0), (0.0, 0.0), (160.0, 160.0), (0.0, 0.0)],
+        se10_notch,
+        None,
+    );
+    assert_eq!(p_se10_notch.winding((20.5, 110.5).into()), 0);
+    assert!(p_se10_notch.winding((10.5, 110.5).into()) >= 1);
+
+    //    - Opposite non-concave `bevel` box overlap (`220x220 w=20 TL=200 squircle + BR=200 bevel`):
+    //      BR bevel passes `(21.0, 199.5)` inside its dash gap (`s ≈ 278.7 mod 100 = 78.7`) while TL
+    //      starts active at `s ≈ 306.3`; disabling `pad` overhang keeps BR bevel gap `(21.0, 199.5)`
+    //      at `== 0` while TL active dash `(15.5, 199.5)` stays `>= 1`.
+    let sq_bevel = CornerShapes {
+        top_left: CornerShapeVal::SQUIRCLE,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::BEVEL,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_sq_bevel = build_unified(
+        220.0,
+        220.0,
+        20.0,
+        [(200.0, 200.0), (0.0, 0.0), (200.0, 200.0), (0.0, 0.0)],
+        sq_bevel,
+        None,
+    );
+    assert_eq!(p_sq_bevel.winding((21.0, 199.5).into()), 0);
+    assert!(p_sq_bevel.winding((15.5, 199.5).into()) >= 1);
+
+    //    - Elliptical `K=3` knee-start partition (`460x400 w=40 TL=(160,50) superellipse(3)`):
+    //      mid perimeter before TL = `280 + 360 + 420 + 330 = 1390` (`1390 mod 200 = 190`), so TL
+    //      has a gap on `[0, 10)` and an active dash starting on `[10, 130]` right at `y ≈ 39.5`
+    //      on the left arm before rounding onto the top arm. Top-arm inner sliver `(53.5, 40.5)`
+    //      must stay covered (`>= 1`) while left-arm gap `(20.5, 48.5)` stays `== 0`.
+    let p_ellip_knee = build_unified(
+        460.0,
+        400.0,
+        40.0,
+        [(160.0, 50.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        se3,
+        None,
+    );
+    assert!(p_ellip_knee.winding((53.5, 40.5).into()) >= 1);
+    assert_eq!(p_ellip_knee.winding((20.5, 48.5).into()), 0);
 }
