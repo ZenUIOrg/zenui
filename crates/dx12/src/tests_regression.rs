@@ -1131,96 +1131,97 @@ fn surface_composition_configure_rollback_and_full_then_partial_present() {
         .expect("submit unpresented");
     drop(f_dropped);
 
-    // 4. 经由 `RenderSurface::present(..., dirty_rects: &[])` 推进 3 缓冲全帧预热；
-    // 若运行于无活动 DWM 消费端的无头 CI VM，有界 `DXGI_PRESENT_DO_NOT_WAIT` 会干净延后并保留脏区而不卡死。
-    let mut dwm_stalled = false;
-    for _ in 0..resized.buffer_count {
-        let seq_before = surface.damage_tracker().present_seq();
-        let frame = surface
-            .acquire_next_frame()
-            .into_frame()
-            .expect("acquire warmup frame");
+    // 4. 验证 `sync_interval == 0` 连续非阻塞 `Present1(0, DXGI_PRESENT_DO_NOT_WAIT)`（超过 `BufferCount` 次
+    // 仍绝不阻塞，且每次 `SyncInterval == 0` 后状态机均保持未预热），随后重配复位帧延迟信号量。
+    for _ in 0..=resized.buffer_count {
+        let f = surface.acquire_next_frame().into_frame().expect("sync0");
         surface
             .present(
-                frame,
+                f,
                 PresentParams {
                     dirty_rects: &[],
-                    sync_interval: 1,
+                    sync_interval: 0,
                 },
             )
-            .expect("warmup present");
-        if surface.damage_tracker().present_seq() == seq_before {
-            assert!(!surface.damage_tracker().uncommitted_dirty().is_empty());
-            dwm_stalled = true;
-            break;
-        }
+            .expect("sync0 present");
+        assert!(!surface.damage_tracker().is_fully_warmed());
     }
+    surface.configure(&dev, resized).expect("reconfigure reset");
 
-    if !dwm_stalled {
-        assert!(surface.damage_tracker().is_fully_warmed());
-        let seq_before = surface.damage_tracker().present_seq();
-        let f_next = surface
-            .acquire_next_frame()
-            .into_frame()
-            .expect("acquire post-warmup frame");
-        let d1 = [RectU32::new(8, 8, 16, 16)];
-        assert_eq!(
-            surface.plan_frame_present(&f_next, &d1, 1),
-            PresentPlan::FullFrame
-        );
-        surface
-            .present_with_damage(f_next, &d1, &[], 1)
-            .expect("post-warmup present");
-        if surface.damage_tracker().present_seq() == seq_before {
-            assert!(!surface.damage_tracker().uncommitted_dirty().is_empty());
-            dwm_stalled = true;
-        }
-    }
-
-    if !dwm_stalled {
-        for i in 1..resized.buffer_count {
-            let seq_before = surface.damage_tracker().present_seq();
-            let f = surface
-                .acquire_next_frame()
-                .into_frame()
-                .expect("acquire frame");
-            let d = [RectU32::new(8 + i * 2, 8, 16, 16)];
-            match surface.plan_frame_present(&f, &d, 1) {
-                PresentPlan::FullFrame => {
-                    surface
-                        .present_with_damage(f, &d, &[], 1)
-                        .expect("present full");
-                }
-                PresentPlan::Partial { dirty_rects } => {
-                    surface
-                        .present_with_damage(f, &d, &dirty_rects, 1)
-                        .expect("present partial");
-                }
-                PresentPlan::SkipEmpty => unreachable!("non-empty rect cannot skip"),
+    // 5. 仅在存在硬件显示适配器（具备活跃 DWM VBlank）时执行 `sync_interval == 1` 全帧预热 +
+    // `PresentPlan::Partial` 实机 `Present1(1, 0, pDirtyRects)`；纯无头 WARP CI VM 无显示器 VBlank，
+    // 未绑定视觉的 `Present1(1, 0)` 会在内核等待，状态机逻辑已由 `present_state::tests` 完整覆盖。
+    let has_hardware_display = zenui_gpu::RenderBackend::create_headless_device(
+        &crate::Dx12Backend::default(),
+        &zenui_gpu::DeviceRequest::default(),
+    )
+    .is_ok_and(|hw| !hw.adapter_info().fallback);
+    if has_hardware_display {
+        let step = |surf: &mut Dx12Surface, dmg: &[RectU32], r_cur: &[RectU32]| -> bool {
+            let seq = surf.damage_tracker().present_seq();
+            let f = surf.acquire_next_frame().into_frame().expect("acquire");
+            if dmg.is_empty() && r_cur.is_empty() {
+                surf.present(
+                    f,
+                    PresentParams {
+                        dirty_rects: &[],
+                        sync_interval: 1,
+                    },
+                )
+                .expect("warmup present");
+            } else {
+                surf.present_with_damage(f, dmg, r_cur, 1)
+                    .expect("damage present");
             }
-            if surface.damage_tracker().present_seq() == seq_before {
-                assert!(!surface.damage_tracker().uncommitted_dirty().is_empty());
-                dwm_stalled = true;
+            if surf.damage_tracker().present_seq() == seq {
+                assert!(!surf.damage_tracker().uncommitted_dirty().is_empty());
+                return false;
+            }
+            true
+        };
+        let mut active = (0..resized.buffer_count).all(|_| step(&mut surface, &[], &[]));
+        if active {
+            assert!(surface.damage_tracker().is_fully_warmed());
+            let d1 = [RectU32::new(8, 8, 16, 16)];
+            let probe = surface.acquire_next_frame().into_frame().expect("probe");
+            assert_eq!(
+                surface.plan_frame_present(&probe, &d1, 1),
+                PresentPlan::FullFrame
+            );
+            let seq = surface.damage_tracker().present_seq();
+            surface
+                .present_with_damage(probe, &d1, &[], 1)
+                .expect("post-warmup present");
+            active = surface.damage_tracker().present_seq() > seq;
+        }
+        for i in 1..resized.buffer_count {
+            if !active {
                 break;
             }
+            let d = [RectU32::new(8 + i * 2, 8, 16, 16)];
+            let f = surface.acquire_next_frame().into_frame().expect("acquire");
+            let r_cur = match surface.plan_frame_present(&f, &d, 1) {
+                PresentPlan::FullFrame => Vec::new(),
+                PresentPlan::Partial { dirty_rects } => dirty_rects,
+                PresentPlan::SkipEmpty => unreachable!("non-empty rect cannot skip"),
+            };
+            let seq = surface.damage_tracker().present_seq();
+            surface
+                .present_with_damage(f, &d, &r_cur, 1)
+                .expect("ring fill present");
+            active = surface.damage_tracker().present_seq() > seq;
         }
-    }
-
-    if !dwm_stalled {
-        let f_partial = surface
-            .acquire_next_frame()
-            .into_frame()
-            .expect("acquire partial frame");
-        let d_final = [RectU32::new(32, 32, 12, 12)];
-        match surface.plan_frame_present(&f_partial, &d_final, 1) {
-            PresentPlan::Partial { dirty_rects } => {
-                assert!(!dirty_rects.is_empty());
-                surface
-                    .present_with_damage(f_partial, &d_final, &dirty_rects, 1)
-                    .expect("partial present_with_damage");
-            }
-            other => {
-                panic!("expected PresentPlan::Partial after small-rect ring fill, got {other:?}")
+        if active {
+            let f_partial = surface.acquire_next_frame().into_frame().expect("partial");
+            let d_final = [RectU32::new(32, 32, 12, 12)];
+            match surface.plan_frame_present(&f_partial, &d_final, 1) {
+                PresentPlan::Partial { dirty_rects } => {
+                    assert!(!dirty_rects.is_empty());
+                    surface
+                        .present_with_damage(f_partial, &d_final, &dirty_rects, 1)
+                        .expect("partial present_with_damage");
+                }
+                other => panic!("expected PresentPlan::Partial, got {other:?}"),
             }
         }
     }
