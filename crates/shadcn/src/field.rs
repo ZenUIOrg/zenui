@@ -234,7 +234,7 @@ pub fn field_content_recipe() -> &'static Sheet {
 pub fn field_label_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/field-label peer/field-label flex w-fit gap-2 leading-snug group-data-[disabled=true]/field:opacity-50 group-data-[disabled=]/field:opacity-50 has-[>[data-slot=field]]:w-full has-[>[data-slot=field]]:flex-col has-[>[data-slot=field]]:rounded-lg has-[>[data-slot=field]]:border has-[>[data-slot=field]]:border-border has-[>[data-slot=field]]:not-has-disabled:not-has-data-disabled:hover:bg-muted/50 has-[>[data-slot=field]]:has-[:focus-visible]:border-ring has-[>[data-slot=field]]:has-[:focus-visible]:ring-3 has-[>[data-slot=field]]:has-[:focus-visible]:ring-ring/50 has-data-checked:bg-primary/5 has-data-checked:border-primary/30 dark:has-data-checked:bg-primary/10 dark:has-data-checked:border-primary/20 has-data-selected:bg-primary/5 has-data-selected:border-primary/30 dark:has-data-selected:bg-primary/10 dark:has-data-selected:border-primary/20 *:data-[slot=field]:p-2.5"
+        "group/field-label peer/field-label flex w-fit gap-2 leading-snug border-border group-data-[disabled=true]/field:opacity-50 group-data-[disabled=]/field:opacity-50 has-[>[data-slot=field]]:w-full has-[>[data-slot=field]]:flex-col has-[>[data-slot=field]]:rounded-lg has-[>[data-slot=field]]:border has-[>[data-slot=field]]:not-has-disabled:not-has-data-disabled:hover:bg-muted/50 has-[>[data-slot=field]]:has-[:focus-visible]:border-ring has-[>[data-slot=field]]:has-[:focus-visible]:ring-3 has-[>[data-slot=field]]:has-[:focus-visible]:ring-ring/50 has-data-checked:bg-primary/5 has-data-checked:border-primary/30 dark:has-data-checked:bg-primary/10 dark:has-data-checked:border-primary/20 has-data-selected:bg-primary/5 has-data-selected:border-primary/30 dark:has-data-selected:bg-primary/10 dark:has-data-selected:border-primary/20 *:data-[slot=field]:p-2.5"
     )
 }
 
@@ -773,7 +773,12 @@ mod tests {
         )
         .unwrap();
 
-        let make_card = |hover: bool, focused: bool, disabled: bool, checked: bool| {
+        let make_card = |target_env: &Environment,
+                         hover: bool,
+                         focused: bool,
+                         disabled: bool,
+                         checked: bool,
+                         selected: bool| {
             let mut tree = ElementTree::new();
             let mut lbl_facts = attach(
                 attach(
@@ -804,47 +809,90 @@ mod tests {
             if checked {
                 ctrl = ctrl.with_attr("data-checked", "");
             }
+            if selected {
+                ctrl = ctrl.with_attr("data-selected", "");
+            }
             tree.add_node(Some(inner_field), ctrl).unwrap();
             Resolve::run_with_written(ResolveInput::new(
                 lbl_set,
                 &Facts::in_tree(Arc::new(tree), lbl_id),
-                &Inherited::root(&env),
-                &env,
+                &Inherited::root(target_env),
+                target_env,
                 ThemeGeneration::INITIAL,
             ))
             .expect("card label")
             .style
         };
 
-        let card_idle = make_card(false, false, false, false);
-        let card_hover = make_card(true, false, false, false);
-        let card_disabled_hover = make_card(true, false, true, false);
-        let card_focused = make_card(false, true, false, false);
-        let card_checked = make_card(false, false, false, true);
+        // Plain non-card FieldLabel must keep 0px border width.
+        let plain_label = Resolve::run_with_written(ResolveInput::new(
+            lbl_set,
+            &Facts::standalone(attach(
+                attach(
+                    NodeFacts::new("view").with_attr("data-slot", "field-label"),
+                    lbl_base,
+                ),
+                lbl_field,
+            )),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("plain label")
+        .style;
+        assert!((plain_label.layout.border_width.top.to_f64_px() - 0.0).abs() < 0.05);
 
-        assert!((card_idle.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05);
-        assert_ne!(
-            card_hover.paint.background_color, card_idle.paint.background_color,
-            "enabled selectable FieldLabel must tint on hover"
-        );
-        assert_eq!(
-            card_disabled_hover.paint.background_color, card_idle.paint.background_color,
-            "disabled selectable FieldLabel must NOT tint on hover"
-        );
-        assert_eq!(card_focused.paint.border_color.top.0, ring);
-        assert!(
-            !card_focused
-                .paint
-                .box_shadow
-                .as_deref()
-                .unwrap_or(&[])
-                .is_empty(),
-            "selectable FieldLabel must show 3px ring when inner control has focus-visible"
-        );
-        assert_ne!(
-            card_checked.paint.background_color, card_idle.paint.background_color,
-            "checked selectable FieldLabel must apply primary tint"
-        );
+        let dark_theme = Theme::dark();
+        let dark_ring = dark_theme.color(ColorToken::Ring).expect("dark ring");
+        let dark_env = themed_env(dark_theme);
+
+        for (mode, target_env, expected_ring) in
+            [("light", &env, ring), ("dark", &dark_env, dark_ring)]
+        {
+            let card_idle = make_card(target_env, false, false, false, false, false);
+            let card_hover = make_card(target_env, true, false, false, false, false);
+            let card_disabled_hover = make_card(target_env, true, false, true, false, false);
+            let card_focused = make_card(target_env, false, true, false, false, false);
+            let card_checked = make_card(target_env, false, false, false, true, false);
+            let card_selected = make_card(target_env, false, false, false, false, true);
+            let card_checked_focused = make_card(target_env, false, true, false, true, false);
+
+            assert!((card_idle.layout.border_width.top.to_f64_px() - 1.0).abs() < 0.05);
+            assert_ne!(
+                card_hover.paint.background_color, card_idle.paint.background_color,
+                "{mode}: enabled selectable FieldLabel must tint on hover"
+            );
+            assert_eq!(
+                card_disabled_hover.paint.background_color, card_idle.paint.background_color,
+                "{mode}: disabled selectable FieldLabel must NOT tint on hover"
+            );
+            assert_eq!(card_focused.paint.border_color.top.0, expected_ring);
+            assert!(
+                !card_focused
+                    .paint
+                    .box_shadow
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .is_empty(),
+                "{mode}: selectable FieldLabel must show 3px ring when inner control has focus-visible"
+            );
+            assert_ne!(
+                card_checked.paint.background_color, card_idle.paint.background_color,
+                "{mode}: checked selectable FieldLabel must apply primary tint"
+            );
+            assert_ne!(
+                card_checked.paint.border_color.top.0, card_idle.paint.border_color.top.0,
+                "{mode}: checked selectable FieldLabel must override default border-border with primary border"
+            );
+            assert_ne!(
+                card_selected.paint.border_color.top.0, card_idle.paint.border_color.top.0,
+                "{mode}: selected selectable FieldLabel must override default border-border with primary border"
+            );
+            assert_eq!(
+                card_checked_focused.paint.border_color.top.0, expected_ring,
+                "{mode}: focus-visible border-ring must still beat checked border tint"
+            );
+        }
 
         // 3. FieldDescription uses logical text-start.
         let desc_set =

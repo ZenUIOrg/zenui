@@ -97,14 +97,14 @@ impl InputGroupButtonSize {
 pub fn input_group_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/input-group relative flex w-full min-w-0 items-center outline-none h-8 rounded-lg border border-input bg-transparent dark:bg-input/30 transition-colors has-[>text-input[multiline]]:h-auto has-[[data-slot=input-group-control]:focus-visible]:border-ring has-[[data-slot=input-group-control]:focus-visible]:ring-3 has-[[data-slot=input-group-control]:focus-visible]:ring-ring/50 has-[[data-slot][aria-invalid=true]]:border-destructive dark:has-[[data-slot][aria-invalid=true]]:border-destructive/50 has-[[data-slot][aria-invalid=true]]:ring-3 has-[[data-slot][aria-invalid=true]]:ring-destructive/20 dark:has-[[data-slot][aria-invalid=true]]:ring-destructive/40 has-disabled:bg-input/50 dark:has-disabled:bg-input/80 has-disabled:opacity-50 in-data-[slot=combobox-content]:focus-within:border-inherit in-data-[slot=combobox-content]:focus-within:ring-0 has-[>[data-align=block-end]]:h-auto has-[>[data-align=block-end]]:flex-col has-[>[data-align=block-start]]:h-auto has-[>[data-align=block-start]]:flex-col has-[>[data-align=block-end]]:[&>text-input:not([multiline])]:pt-3 has-[>[data-align=block-start]]:[&>text-input:not([multiline])]:pb-3 has-[>[data-align=inline-end]]:[&>text-input:not([multiline])]:pe-1.5 has-[>[data-align=inline-start]]:[&>text-input:not([multiline])]:ps-1.5 forced-colors:border-border"
+        "group/input-group relative flex w-full min-w-0 items-center outline-none h-8 rounded-lg border border-input bg-transparent dark:bg-input/30 transition-colors has-[>text-input[multiline]]:h-auto has-[[data-slot=input-group-control]:focus-visible]:border-ring has-[[data-slot=input-group-control]:focus-visible]:ring-3 has-[[data-slot=input-group-control]:focus-visible]:ring-ring/50 has-[[data-slot][aria-invalid=true]]:border-destructive dark:has-[[data-slot][aria-invalid=true]]:border-destructive/50 has-[[data-slot][aria-invalid=true]]:ring-3 has-[[data-slot][aria-invalid=true]]:ring-destructive/20 dark:has-[[data-slot][aria-invalid=true]]:ring-destructive/40 has-[[data-slot=input-group-control]:disabled]:bg-input/50 dark:has-[[data-slot=input-group-control]:disabled]:bg-input/80 has-[[data-slot=input-group-control]:disabled]:opacity-50 data-[disabled=true]:bg-input/50 data-[disabled=]:bg-input/50 dark:data-[disabled=true]:bg-input/80 dark:data-[disabled=]:bg-input/80 data-[disabled=true]:opacity-50 data-[disabled=]:opacity-50 in-data-[slot=combobox-content]:focus-within:border-inherit in-data-[slot=combobox-content]:focus-within:ring-0 has-[>[data-align=block-end]]:h-auto has-[>[data-align=block-end]]:flex-col has-[>[data-align=block-start]]:h-auto has-[>[data-align=block-start]]:flex-col has-[>[data-align=block-end]]:[&>text-input:not([multiline])]:pt-3 has-[>[data-align=block-start]]:[&>text-input:not([multiline])]:pb-3 has-[>[data-align=inline-end]]:[&>text-input:not([multiline])]:pe-1.5 has-[>[data-align=inline-start]]:[&>text-input:not([multiline])]:ps-1.5 forced-colors:border-border"
     )
 }
 
 fn input_group_addon_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "flex h-auto shrink-0 cursor-text items-center justify-center gap-2 text-sm font-medium text-muted-foreground select-none group-data-[disabled=true]/input-group:opacity-50 group-data-[disabled=]/input-group:opacity-50 [&>[data-slot=kbd]]:rounded-[calc(var(--radius)-5px)] [&>icon:not([class*='size-'])]:size-4"
+        "flex h-auto shrink-0 cursor-text items-center justify-center gap-2 text-sm font-medium text-muted-foreground select-none [&>[data-slot=kbd]]:rounded-[calc(var(--radius)-5px)] [&>icon:not([class*='size-'])]:size-4"
     )
 }
 
@@ -141,7 +141,7 @@ pub fn input_group_addon_variants(align: InputGroupAddonAlign) -> [&'static Shee
 fn input_group_button_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "flex items-center gap-2 text-sm shadow-none"
+        "flex items-center gap-2 text-sm shadow-none group-has-[[data-slot=input-group-control]:disabled]/input-group:disabled:opacity-100 group-has-[[data-slot=input-group-control]:disabled]/input-group:aria-disabled:opacity-100 group-data-[disabled=true]/input-group:disabled:opacity-100 group-data-[disabled=true]/input-group:aria-disabled:opacity-100 group-data-[disabled=]/input-group:disabled:opacity-100 group-data-[disabled=]/input-group:aria-disabled:opacity-100"
     )
 }
 
@@ -185,7 +185,8 @@ pub fn input_group_text_recipe() -> &'static Sheet {
 }
 
 /// `InputGroupInput` 内嵌单行输入的覆写配方表（剥离边框、背景与焦点环并弹性占满；
-/// 禁用态透明度交由外层 `InputGroup` 的 `has-disabled:opacity-50` 统一承担，避免 0.25 双重淡化与嵌套不透明度组；
+/// 禁用态透明度交由外层 `InputGroup` 的 `has-[[data-slot=input-group-control]:disabled]:opacity-50`
+/// 与 `data-[disabled]:opacity-50` 统一承担，避免 0.25 双重淡化与嵌套不透明度组；
 /// 块级附着纵向排布时切回 `flex-auto`，防止 `flex-basis: 0%` 在 `flex-col h-auto` 容器内导致高度塌陷溢出）。
 #[must_use]
 pub fn input_group_input_recipe() -> &'static Sheet {
@@ -887,6 +888,274 @@ mod tests {
             assert!((size_px(style.layout.height) - exp_h).abs() < 0.05);
             if square {
                 assert!((size_px(style.layout.width) - exp_h).abs() < 0.05);
+            }
+        }
+    }
+
+    #[test]
+    fn input_group_disabled_scoping_and_single_pass_opacity_matrix() {
+        let light_env = themed_env(Theme::light());
+        let dark_env = themed_env(Theme::dark());
+        let group_set =
+            Compose::run(ComposeInput::new().with_recipe(input_group_recipe())).unwrap();
+        let group_desc = group_set.descendant_component_sheets();
+        let ctrl_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(input_recipe())
+                .with_recipe(input_group_input_recipe()),
+        )
+        .unwrap();
+        let [addon_base, addon_align] = input_group_addon_variants(InputGroupAddonAlign::InlineEnd);
+        let addon_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(addon_base)
+                .with_recipe(addon_align),
+        )
+        .unwrap();
+        let [btn_base, btn_var, _] = button_variants(ButtonVariant::Ghost, ButtonSize::Default);
+        let [ig_btn_base, ig_btn_size] = input_group_button_variants(InputGroupButtonSize::Xs);
+        let btn_set = Compose::run(
+            ComposeInput::new()
+                .with_recipe(btn_base)
+                .with_recipe(btn_var)
+                .with_recipe(ig_btn_base)
+                .with_recipe(ig_btn_size),
+        )
+        .unwrap();
+
+        let attach_btn = |mut facts: NodeFacts| {
+            for sheet in [btn_base, btn_var, ig_btn_base, ig_btn_size] {
+                facts = attach(facts, sheet);
+            }
+            facts
+        };
+
+        // Case A: enabled InputGroupInput + disabled InputGroupButton must NOT dim the whole InputGroup
+        // or InputGroupInput; only the disabled button dims to 0.5.
+        {
+            let mut tree = ElementTree::new();
+            let grp = tree
+                .add_node(
+                    None,
+                    attach(
+                        NodeFacts::new("view").with_attr("data-slot", "input-group"),
+                        input_group_recipe(),
+                    ),
+                )
+                .unwrap();
+            let inp = tree
+                .add_node(
+                    Some(grp),
+                    attach(
+                        attach(
+                            NodeFacts::new("text-input")
+                                .with_attr("data-slot", "input-group-control"),
+                            input_recipe(),
+                        ),
+                        input_group_input_recipe(),
+                    ),
+                )
+                .unwrap();
+            let addon = tree
+                .add_node(
+                    Some(grp),
+                    attach(
+                        attach(
+                            NodeFacts::new("view")
+                                .with_attr("data-slot", "input-group-addon")
+                                .with_attr("data-align", "inline-end"),
+                            addon_base,
+                        ),
+                        addon_align,
+                    ),
+                )
+                .unwrap();
+            let btn = tree
+                .add_node(
+                    Some(addon),
+                    attach_btn(
+                        NodeFacts::new("button")
+                            .with_attr("data-slot", "button")
+                            .with_states(PseudoStateFlags::DISABLED),
+                    ),
+                )
+                .unwrap();
+            let tree = Arc::new(tree);
+
+            let grp_style = Resolve::run_with_written(ResolveInput::new(
+                group_set,
+                &Facts::in_tree(Arc::clone(&tree), grp),
+                &Inherited::root(&light_env),
+                &light_env,
+                ThemeGeneration::INITIAL,
+            ))
+            .expect("case A group")
+            .style;
+            assert!(
+                (grp_style.paint.opacity.to_f64() - 1.0).abs() < 0.01,
+                "disabled InputGroupButton alone must not dim enclosing InputGroup"
+            );
+            let inp_style = Resolve::run_with_written(
+                ResolveInput::new(
+                    ctrl_set,
+                    &Facts::in_tree(Arc::clone(&tree), inp),
+                    &Inherited::from_parent(&grp_style),
+                    &light_env,
+                    ThemeGeneration::INITIAL,
+                )
+                .with_ancestor_components(&group_desc),
+            )
+            .expect("case A input")
+            .style;
+            assert!((inp_style.paint.opacity.to_f64() - 1.0).abs() < 0.01);
+            let btn_style = Resolve::run_with_written(
+                ResolveInput::new(
+                    btn_set,
+                    &Facts::in_tree(tree, btn),
+                    &Inherited::from_parent(&grp_style),
+                    &light_env,
+                    ThemeGeneration::INITIAL,
+                )
+                .with_ancestor_components(&group_desc),
+            )
+            .expect("case A button")
+            .style;
+            assert!(
+                (btn_style.paint.opacity.to_f64() - 0.5).abs() < 0.01,
+                "disabled InputGroupButton inside active InputGroup must dim itself to 0.5"
+            );
+        }
+
+        // Case B & C (Light + Dark): when InputGroup is dimmed via either `data-disabled=""`
+        // OR `:disabled` on `input-group-control`, InputGroup owns the single 0.5 opacity layer and
+        // dimmed background, while InputGroupInput, InputGroupAddon, and disabled/aria-disabled
+        // InputGroupButton all remain at opacity 1.0 (no 0.25 compounding or nested layer).
+        for (env_name, env) in [("light", &light_env), ("dark", &dark_env)] {
+            let mut idle_tree = ElementTree::new();
+            let idle_grp = idle_tree
+                .add_node(
+                    None,
+                    attach(
+                        NodeFacts::new("view").with_attr("data-slot", "input-group"),
+                        input_group_recipe(),
+                    ),
+                )
+                .unwrap();
+            let idle_bg = Resolve::run_with_written(ResolveInput::new(
+                group_set,
+                &Facts::in_tree(Arc::new(idle_tree), idle_grp),
+                &Inherited::root(env),
+                env,
+                ThemeGeneration::INITIAL,
+            ))
+            .expect("idle group")
+            .style
+            .paint
+            .background_color;
+
+            for (case_name, group_data_disabled, ctrl_disabled) in [
+                ("group_data_disabled_only", true, false),
+                ("group_and_ctrl_disabled", true, true),
+                ("ctrl_disabled_only", false, true),
+            ] {
+                let mut tree = ElementTree::new();
+                let mut grp_facts = attach(
+                    NodeFacts::new("view").with_attr("data-slot", "input-group"),
+                    input_group_recipe(),
+                );
+                if group_data_disabled {
+                    grp_facts = grp_facts.with_attr("data-disabled", "");
+                }
+                let grp = tree.add_node(None, grp_facts).unwrap();
+                let mut inp_facts = attach(
+                    attach(
+                        NodeFacts::new("text-input").with_attr("data-slot", "input-group-control"),
+                        input_recipe(),
+                    ),
+                    input_group_input_recipe(),
+                );
+                if ctrl_disabled {
+                    inp_facts = inp_facts.with_states(PseudoStateFlags::DISABLED);
+                }
+                let inp = tree.add_node(Some(grp), inp_facts).unwrap();
+                let addon = tree
+                    .add_node(
+                        Some(grp),
+                        attach(
+                            attach(
+                                NodeFacts::new("view")
+                                    .with_attr("data-slot", "input-group-addon")
+                                    .with_attr("data-align", "inline-end"),
+                                addon_base,
+                            ),
+                            addon_align,
+                        ),
+                    )
+                    .unwrap();
+                let dis_btn = tree
+                    .add_node(
+                        Some(addon),
+                        attach_btn(
+                            NodeFacts::new("button")
+                                .with_attr("data-slot", "button")
+                                .with_states(PseudoStateFlags::DISABLED),
+                        ),
+                    )
+                    .unwrap();
+                let pending_btn = tree
+                    .add_node(
+                        Some(addon),
+                        attach_btn(
+                            NodeFacts::new("button")
+                                .with_attr("data-slot", "button")
+                                .with_attr("aria-disabled", "true"),
+                        ),
+                    )
+                    .unwrap();
+                let tree = Arc::new(tree);
+
+                let grp_style = Resolve::run_with_written(ResolveInput::new(
+                    group_set,
+                    &Facts::in_tree(Arc::clone(&tree), grp),
+                    &Inherited::root(env),
+                    env,
+                    ThemeGeneration::INITIAL,
+                ))
+                .expect("dimmed group")
+                .style;
+                assert!(
+                    (grp_style.paint.opacity.to_f64() - 0.5).abs() < 0.01,
+                    "{env_name}/{case_name}: InputGroup must dim to 0.5"
+                );
+                assert_ne!(
+                    grp_style.paint.background_color, idle_bg,
+                    "{env_name}/{case_name}: dimmed InputGroup must tint background"
+                );
+
+                for (child_name, set, id) in [
+                    ("input", ctrl_set, inp),
+                    ("addon", addon_set, addon),
+                    ("disabled_button", btn_set, dis_btn),
+                    ("aria_disabled_button", btn_set, pending_btn),
+                ] {
+                    let style = Resolve::run_with_written(
+                        ResolveInput::new(
+                            set,
+                            &Facts::in_tree(Arc::clone(&tree), id),
+                            &Inherited::from_parent(&grp_style),
+                            env,
+                            ThemeGeneration::INITIAL,
+                        )
+                        .with_ancestor_components(&group_desc),
+                    )
+                    .expect("child style")
+                    .style;
+                    assert!(
+                        (style.paint.opacity.to_f64() - 1.0).abs() < 0.01,
+                        "{env_name}/{case_name}/{child_name}: child inside dimmed InputGroup must keep opacity 1.0 (got {})",
+                        style.paint.opacity.to_f64()
+                    );
+                }
             }
         }
     }

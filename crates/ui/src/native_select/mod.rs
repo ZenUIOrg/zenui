@@ -1,6 +1,7 @@
 //! 无样式部件化 `NativeSelect` 原语：提供 [`NativeSelect`]、[`NativeSelectOption`]、
 //! [`NativeSelectOptGroup`]、显式 [`NativeSelectContext`]、[`NativeSelectContextBuilder`]、
-//! [`NativeSelectController`]、[`NativeSelectValue`] 与 [`NativeSelectOpen`]，零内建视觉样式。
+//! [`NativeSelectController`]、[`NativeSelectValue`]、[`NativeSelectOpen`] 与
+//! [`NativeSelectOpenChange`]，零内建视觉样式。
 //!
 //! 职责边界：
 //! - **APG Select-Only Combobox 与 Windows UIA 契约**：触发器发布 `role="combobox"`、
@@ -17,12 +18,14 @@
 
 mod core;
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use zenui_behavior::kernel::{ChangeReason, ChangeSource};
+use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui_behavior::popup::PopupEvent;
+use zenui_core::model::{FilterId, RowId, RowSet, StoreError};
 use zenui_macro::{component, view};
 use zenui_runtime::{
     ChangeEvent, ClickEvent, ElementRef, ElementRefError, KeyEvent, Memo, MountError, Once, Read,
@@ -36,16 +39,14 @@ use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, CollisionPolicy, PlacementAlign, PlacementSide, Role};
 use zenui_view::{
-    Children, ChildrenFactory, ComponentPlan, PartContext, PartRenderer, PlanNode,
-    WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_change, on_click, on_keydown,
-    on_window_closed, on_window_hidden, semantic_label, semantic_relation, semantic_role,
-    semantic_state, semantic_text,
+    Children, ChildrenFactory, ComponentPlan, ErasedRowView, ForDriver, PartContext, PartRenderer,
+    PlanNode, StoreCommitHook, StoreReader, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr,
+    on_change, on_click, on_keydown, on_window_closed, on_window_hidden, semantic_label,
+    semantic_relation, semantic_role, semantic_state, semantic_text,
 };
 
 use self::core::{NativeSelectCore, NativeSelectRosterSyncSource};
-use crate::control::{
-    BoolChange, BoolProp, ContextSlot, ControllerSlot, DirectionProp, StringChange,
-};
+use crate::control::{BoolProp, ContextSlot, ControllerSlot, DirectionProp, StringChange};
 use crate::overlay_shell::AnchoredSurface;
 
 /// `NativeSelect` 的值来源：非受控初值或受控字符串读源。
@@ -216,6 +217,38 @@ impl From<Signal<bool>> for NativeSelectOpen {
     }
 }
 
+/// `NativeSelect` 弹层打开状态变更回调。
+///
+/// 回调在状态提交或记录提案之前运行：`details.cancel()` 在非受控模式下阻止提交并保留原状态，
+/// 在受控模式下撤回本次提案（父级自行写入 signal 仍然生效）。生命周期强制关闭（窗口隐藏/关闭、
+/// 锚点失效/隐藏）同样通知 `false` 且不可取消。签名采用 `Fn`（不持 `RefCell` 可变借用），以支持
+/// 在受控回调内安全发起反向重入；需要可变状态时请使用 `Signal` / `Cell` / `RefCell`。
+#[derive(Clone)]
+pub struct NativeSelectOpenChange(Rc<dyn Fn(bool, ChangeDetails)>);
+
+impl NativeSelectOpenChange {
+    /// 从可重复调用的闭包构造。
+    pub fn new(handler: impl Fn(bool, ChangeDetails) + 'static) -> Self {
+        Self(Rc::new(handler))
+    }
+
+    pub(super) fn call(&self, open: bool, details: ChangeDetails) {
+        (self.0)(open, details);
+    }
+}
+
+impl<F: Fn(bool, ChangeDetails) + 'static> From<F> for NativeSelectOpenChange {
+    fn from(handler: F) -> Self {
+        Self::new(handler)
+    }
+}
+
+impl fmt::Debug for NativeSelectOpenChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("NativeSelectOpenChange")
+    }
+}
+
 /// `NativeSelect` 命令式控制器。
 #[derive(Clone, Default)]
 pub struct NativeSelectController {
@@ -295,10 +328,24 @@ impl NativeSelectController {
         }
     }
 
+    /// 宿主路由的弹层外按下事件并携带输入来源。
+    pub fn outside_press_with_source(&self, source: ChangeSource) {
+        if let Some(core) = self.inner.get() {
+            core.dismiss_with_sync(PopupEvent::OutsidePress { hit: None }, Some(source));
+        }
+    }
+
     /// 宿主路由的焦点移出弹层事件。
     pub fn focus_left(&self) {
         if let Some(core) = self.inner.get() {
             core.dismiss_with_sync(PopupEvent::FocusChanged { to: None }, None);
+        }
+    }
+
+    /// 宿主路由的焦点移出弹层事件并携带焦点移动来源。
+    pub fn focus_left_with_source(&self, source: ChangeSource) {
+        if let Some(core) = self.inner.get() {
+            core.dismiss_with_sync(PopupEvent::FocusChanged { to: None }, Some(source));
         }
     }
 
@@ -421,7 +468,7 @@ pub struct NativeSelectContextBuilder {
     pub(super) required: BoolProp,
     pub(super) invalid: BoolProp,
     pub(super) on_value_change: Option<StringChange>,
-    pub(super) on_open_change: Option<BoolChange>,
+    pub(super) on_open_change: Option<NativeSelectOpenChange>,
 }
 
 impl NativeSelectContextBuilder {
@@ -511,7 +558,7 @@ impl NativeSelectContextBuilder {
 
     /// 设置弹层开关变更回调（可调用 `details.cancel()` 中止）。
     #[must_use]
-    pub fn on_open_change(mut self, handler: impl Into<BoolChange>) -> Self {
+    pub fn on_open_change(mut self, handler: impl Into<NativeSelectOpenChange>) -> Self {
         self.on_open_change = Some(handler.into());
         self
     }
@@ -657,7 +704,7 @@ pub fn NativeSelect(
             closed_core.dispatch_lifecycle(PopupEvent::WindowClosed);
         }));
 
-    if let Some(label) = effective_aria_label {
+    if let Some(label) = effective_aria_label.clone() {
         trigger_part = trigger_part.attr(semantic_label(label));
     }
     if let Some(target) = effective_labelled_by {
@@ -706,6 +753,34 @@ pub fn NativeSelect(
         .attr(on_keydown(move |event: &mut KeyEvent| {
             panel_key_core.panel_key(event);
         }));
+    if let Some(target) = effective_labelled_by {
+        panel_part = panel_part.attr(semantic_relation(AttrKey::LabelledBy, target));
+    } else if let Some(label) = effective_aria_label {
+        let panel_label = match label {
+            Read::Static(s) => Read::Static(if s.is_empty() {
+                String::from("Options")
+            } else {
+                format!("{s} options")
+            }),
+            Read::Once(o) => {
+                let s = o.into_inner();
+                Read::Static(if s.is_empty() {
+                    String::from("Options")
+                } else {
+                    format!("{s} options")
+                })
+            }
+            dynamic @ Read::Dynamic(_) => Read::from(memo(move || {
+                let base = dynamic.clone().read_tracked().unwrap_or_default();
+                if base.is_empty() {
+                    String::from("Options")
+                } else {
+                    format!("{base} options")
+                }
+            })),
+        };
+        panel_part = panel_part.attr(semantic_label(panel_label));
+    }
     if let Some(children) = children {
         panel_part = panel_part.children(children);
     }
@@ -903,6 +978,52 @@ fn wrap_optgroup_disabled_factory(factory: ChildrenFactory, disabled: BoolProp) 
     })
 }
 
+struct OptGroupDisabledForDriver {
+    inner: Rc<dyn ForDriver>,
+    disabled: BoolProp,
+}
+
+impl ForDriver for OptGroupDisabledForDriver {
+    fn row_snapshot(&self, id: RowId) -> Option<Rc<dyn Any>> {
+        self.inner.row_snapshot(id)
+    }
+
+    fn row_live(&self, id: RowId) -> bool {
+        self.inner.row_live(id)
+    }
+
+    fn key_hash(&self, id: RowId) -> Option<u64> {
+        self.inner.key_hash(id)
+    }
+
+    fn key_eq(&self, a: RowId, b: RowId) -> bool {
+        self.inner.key_eq(a, b)
+    }
+
+    fn projection_rowset(&self, filter: FilterId) -> Result<RowSet, StoreError> {
+        self.inner.projection_rowset(filter)
+    }
+
+    fn store_reader(&self) -> StoreReader {
+        self.inner.store_reader()
+    }
+
+    fn commit_hook(&self) -> Rc<dyn StoreCommitHook> {
+        self.inner.commit_hook()
+    }
+
+    fn mount_row(&self, view: ErasedRowView) -> MountResult<MountPlan> {
+        let _guard = OptGroupDisabledGuard::push(self.disabled.clone());
+        let plan = self.inner.mount_row(view)?;
+        Ok(MountPlan::new(
+            plan.into_nodes()
+                .into_iter()
+                .map(|child| wrap_optgroup_disabled(child, self.disabled.clone()))
+                .collect(),
+        ))
+    }
+}
+
 fn wrap_optgroup_disabled(node: PlanNode, disabled: BoolProp) -> PlanNode {
     match node {
         PlanNode::Component(component) => PlanNode::Component(ComponentPlan {
@@ -946,7 +1067,14 @@ fn wrap_optgroup_disabled(node: PlanNode, disabled: BoolProp) -> PlanNode {
                 .map(|fb| wrap_optgroup_disabled_factory(fb, disabled));
             PlanNode::Show(show_plan)
         }
-        other => other,
+        PlanNode::For(mut for_plan) => {
+            for_plan.driver = Rc::new(OptGroupDisabledForDriver {
+                inner: for_plan.driver,
+                disabled,
+            });
+            PlanNode::For(for_plan)
+        }
+        PlanNode::Text(text) => PlanNode::Text(text),
     }
 }
 

@@ -2,10 +2,11 @@
 //! `shadcn::Field`、`ui::NativeSelect`、`shadcn::NativeSelect`）全量行为、状态机、键盘、
 //! 控制器、去重与受控/非受控契约回归。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+use zenui::model::{FilterId, FilterSpec, SchemaBuilder};
 use zenui::prelude::*;
 use zenui::presentation::{SnapshotAttr, SnapshotState};
 use zenui::shadcn::{
@@ -18,7 +19,7 @@ use zenui::shadcn::{
 use zenui::ui::behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource};
 use zenui::ui::{
     Input as UiInput, InputController, NativeSelectContext, NativeSelectController,
-    TextareaSubmitShortcut,
+    NativeSelectOpen, NativeSelectOpenChange, TextareaSubmitShortcut,
 };
 
 fn focused_label(app: &Runtime) -> Option<String> {
@@ -33,6 +34,7 @@ fn input_uncontrolled_controlled_cancel_memo_bridge_and_controller() {
     let recorded: Rc<RefCell<Vec<(String, ChangeReason, ChangeSource)>>> =
         Rc::new(RefCell::new(Vec::new()));
     let ctrl_log: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let ctrl_sig_probe: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let probe_val: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let probe_bool: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
 
@@ -40,6 +42,7 @@ fn input_uncontrolled_controlled_cancel_memo_bridge_and_controller() {
     let cancel_for_mount = Rc::clone(&cancel_next);
     let recorded_for_mount = Rc::clone(&recorded);
     let ctrl_log_for_mount = Rc::clone(&ctrl_log);
+    let ctrl_sig_probe_for_mount = Rc::clone(&ctrl_sig_probe);
     let probe_val_for_mount = Rc::clone(&probe_val);
     let probe_bool_for_mount = Rc::clone(&probe_bool);
 
@@ -91,6 +94,7 @@ fn input_uncontrolled_controlled_cancel_memo_bridge_and_controller() {
         let p_bool_clr = Rc::clone(&probe_bool_for_mount);
         let p_bool_after = Rc::clone(&probe_bool_for_mount);
         let c_log = Rc::clone(&ctrl_log_for_mount);
+        let p_ctrl_sig = Rc::clone(&ctrl_sig_probe_for_mount);
 
         view! {
             <view>
@@ -109,6 +113,9 @@ fn input_uncontrolled_controlled_cancel_memo_bridge_and_controller() {
                     aria:label="ControlledMemo"
                     value={derived}
                 />
+                <button aria:label="DrvReadCtrlSig" on:click={move |_| {
+                    *p_ctrl_sig.borrow_mut() = ctrl_signal.get();
+                }}>"cs"</button>
                 <button aria:label="DrvRead" on:click={move |_| {
                     *p_val.borrow_mut() = c_read.value();
                 }}>"r"</button>
@@ -204,9 +211,18 @@ fn input_uncontrolled_controlled_cancel_memo_bridge_and_controller() {
     // 5. 受控 Signal 仅接受满足长度规则的新值；父级拒绝时不改写父级信号。
     app.input("ControlledSignal", "ok123").expect("accept");
     assert_eq!(ctrl_log.borrow().as_slice(), &["ok123"]);
+    app.click_label("DrvReadCtrlSig").expect("read ctrl sig");
+    assert_eq!(ctrl_sig_probe.borrow().as_str(), "ok123");
     app.input("ControlledSignal", "too_long_value")
         .expect("reject");
     assert_eq!(ctrl_log.borrow().as_slice(), &["ok123"]);
+    app.click_label("DrvReadCtrlSig")
+        .expect("read ctrl sig after reject");
+    assert_eq!(
+        ctrl_sig_probe.borrow().as_str(),
+        "ok123",
+        "rejected controlled input must not mutate parent Signal"
+    );
 
     // 6. 受控 Memo 往返更新 "alpha" -> "beta" -> "alpha" 不被端点去重吞掉。
     app.click_label("DrvMemoBeta").expect("memo beta");
@@ -870,5 +886,328 @@ fn native_select_keyboard_roving_typeahead_escape_uia_and_cancel_invariants() {
     assert!(
         dup_err.is_err(),
         "duplicate NativeSelectOption values must be rejected at mount time"
+    );
+}
+
+#[test]
+fn native_select_for_optgroup_disabled_arrow_up_reentry_sources_and_async_close() {
+    #[derive(Clone)]
+    struct OptRow {
+        key: &'static str,
+    }
+    impl Row for OptRow {
+        type Key = &'static str;
+        fn key(&self) -> Self::Key {
+            self.key
+        }
+    }
+    const ALL: FilterId = FilterId::new(0);
+    struct AllFilter;
+    impl FilterSpec<OptRow> for AllFilter {
+        fn id(&self) -> FilterId {
+            ALL
+        }
+        fn watched_fields(&self) -> &'static [zenui::model::FieldId] {
+            &[]
+        }
+        fn matches(&self, _: &OptRow) -> bool {
+            true
+        }
+    }
+
+    // 1. `<NativeSelectOptGroup disabled>` + `<For>` (static, dynamically inserted, and reactive),
+    //    plus `ArrowUp` opening to last enabled option and listbox accessible name.
+    let static_schema = SchemaBuilder::new().filter(AllFilter).build().unwrap();
+    let static_store = RowStore::new(static_schema);
+    let _ = static_store.insert(OptRow { key: "arch1" });
+    let dyn_schema = SchemaBuilder::new().filter(AllFilter).build().unwrap();
+    let dyn_store = RowStore::new(dyn_schema);
+    let _ = dyn_store.insert(OptRow { key: "dyn1" });
+
+    let for_ctrl = NativeSelectController::new();
+    let set_probe = Rc::new(Cell::new(true));
+    let mut for_app = Runtime::new();
+    {
+        let static_store = static_store.clone();
+        let dyn_store = dyn_store.clone();
+        let for_ctrl_mount = for_ctrl.clone();
+        let set_probe = Rc::clone(&set_probe);
+        for_app
+            .mount(move || {
+                let dyn_disabled = signal(false);
+                let ctx = NativeSelectContext::builder("todo")
+                    .aria_label("ForStatus")
+                    .build();
+                let static_rows = static_store.rows(AllFilter).expect("static rows");
+                let dyn_rows = dyn_store.rows(AllFilter).expect("dyn rows");
+                let store_ins = static_store.clone();
+                let ctrl_arch1 = for_ctrl_mount.clone();
+                let ctrl_arch2 = for_ctrl_mount.clone();
+                let ctrl_dyn1 = for_ctrl_mount.clone();
+                let p1 = Rc::clone(&set_probe);
+                let p2 = Rc::clone(&set_probe);
+                let p3 = Rc::clone(&set_probe);
+                view! {
+                    <view>
+                        <NativeSelect context={ctx} controller={for_ctrl_mount}>
+                            <NativeSelectOption context={ctx} value="todo" label="Todo" />
+                            <NativeSelectOptGroup label="StaticDisabledFor" disabled={true}>
+                                <For each={static_rows} key={|r: &OptRow| r.key}>
+                                    {move |row: RowView<OptRow>| {
+                                        let val = row.key();
+                                        let lbl = if val == "arch1" { "ArchOne" } else { "ArchTwo" };
+                                        view! { <NativeSelectOption context={ctx} value={val} label={lbl} /> }
+                                    }}
+                                </For>
+                            </NativeSelectOptGroup>
+                            <NativeSelectOptGroup label="ReactiveDisabledFor" disabled={dyn_disabled}>
+                                <For each={dyn_rows} key={|r: &OptRow| r.key}>
+                                    {move |row: RowView<OptRow>| {
+                                        let val = row.key();
+                                        view! { <NativeSelectOption context={ctx} value={val} label="DynOne" /> }
+                                    }}
+                                </For>
+                            </NativeSelectOptGroup>
+                            <NativeSelectOption context={ctx} value="done" label="Done" />
+                        </NativeSelect>
+                        <button aria:label="InsArch2" on:click={move |_| {
+                            let _ = store_ins.insert(OptRow { key: "arch2" });
+                        }}>"ins"</button>
+                        <button aria:label="DisDyn" on:click={move |_| dyn_disabled.set(true)}>"dis"</button>
+                        <button aria:label="EnDyn" on:click={move |_| dyn_disabled.set(false)}>"en"</button>
+                        <button aria:label="TryArch1" on:click={move |_| p1.set(ctrl_arch1.set_value("arch1"))}>"1"</button>
+                        <button aria:label="TryArch2" on:click={move |_| p2.set(ctrl_arch2.set_value("arch2"))}>"2"</button>
+                        <button aria:label="TryDyn1" on:click={move |_| p3.set(ctrl_dyn1.set_value("dyn1"))}>"3"</button>
+                    </view>
+                }
+            })
+            .expect("mount For optgroup");
+    }
+
+    let snap = for_app.presentation().expect("snap");
+    assert_eq!(
+        snap.find_label("ForStatus options")
+            .expect("listbox accessible name")
+            .semantics()
+            .role(),
+        Some(Role::Listbox)
+    );
+    assert!(
+        snap.find_label("ArchOne").expect("arch1").disabled(),
+        "initial <For> option inside disabled NativeSelectOptGroup must inherit disabled"
+    );
+    assert!(!snap.find_label("DynOne").expect("dyn1").disabled());
+
+    // Dynamically inserted <For> row after mount also inherits disabled.
+    for_app.click_label("InsArch2").expect("insert arch2");
+    assert!(
+        for_app
+            .presentation()
+            .expect("snap")
+            .find_label("ArchTwo")
+            .expect("arch2")
+            .disabled(),
+        "dynamically inserted <For> option inside disabled OptGroup must inherit disabled"
+    );
+    for_app.click_label("TryArch1").expect("try arch1");
+    assert!(!set_probe.get());
+    for_app.click_label("TryArch2").expect("try arch2");
+    assert!(!set_probe.get());
+
+    // Reactive OptGroup disabled toggle propagates to <For> children.
+    for_app.click_label("DisDyn").expect("disable dyn group");
+    assert!(
+        for_app
+            .presentation()
+            .expect("snap")
+            .find_label("DynOne")
+            .expect("dyn1")
+            .disabled()
+    );
+    for_app.click_label("TryDyn1").expect("try disabled dyn1");
+    assert!(!set_probe.get());
+    for_app.click_label("EnDyn").expect("re-enable dyn group");
+    assert!(
+        !for_app
+            .presentation()
+            .expect("snap")
+            .find_label("DynOne")
+            .expect("dyn1")
+            .disabled()
+    );
+
+    // ArrowUp on closed trigger when first option "todo" is selected must open and focus LAST enabled ("Done").
+    let for_trigger = for_app
+        .presentation()
+        .expect("snap")
+        .find_label("ForStatus")
+        .expect("trigger")
+        .id();
+    for_app.focus_node(for_trigger).expect("focus trigger");
+    for_app
+        .keydown_node(for_trigger, Key::ArrowUp)
+        .expect("ArrowUp open at last");
+    assert!(for_ctrl.is_open());
+    assert_eq!(
+        focused_label(&for_app).as_deref(),
+        Some("Done"),
+        "ArrowUp on closed NativeSelect with non-last selection must focus last enabled option"
+    );
+    // ArrowUp skips back over DynOne -> disabled ArchTwo/ArchOne -> Todo.
+    for_app.click_label("DisDyn").expect("disable dyn again");
+    let done_id = for_app
+        .presentation()
+        .expect("snap")
+        .find_label("Done")
+        .expect("done")
+        .id();
+    for_app.focus_node(done_id).expect("focus done");
+    for_app
+        .keydown_node(done_id, Key::ArrowUp)
+        .expect("skip disabled For optgroups");
+    assert_eq!(focused_label(&for_app).as_deref(), Some("Todo"));
+
+    // 2. Reentrant opposite-target `NativeSelectOpenChange` + honest `outside_press_with_source` /
+    //    `focus_left_with_source` + controlled async-close preservation across unhandled trigger keys.
+    let events: Rc<RefCell<Vec<(bool, ChangeReason, ChangeSource)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let reopen_on_close = Rc::new(Cell::new(false));
+    let sync_close_to_sig = Rc::new(Cell::new(true));
+    let ctrl = NativeSelectController::new();
+    let mut ctrl_app = Runtime::new();
+    {
+        let events = Rc::clone(&events);
+        let reopen_on_close = Rc::clone(&reopen_on_close);
+        let sync_close_to_sig = Rc::clone(&sync_close_to_sig);
+        let ctrl_mount = ctrl.clone();
+        ctrl_app
+            .mount(move || {
+                let open_sig = signal(true);
+                let c_cb = ctrl_mount.clone();
+                let ev_cb = Rc::clone(&events);
+                let reopen_cb = Rc::clone(&reopen_on_close);
+                let sync_cb = Rc::clone(&sync_close_to_sig);
+                let handler =
+                    NativeSelectOpenChange::new(move |next_open: bool, details: ChangeDetails| {
+                        ev_cb
+                            .borrow_mut()
+                            .push((next_open, details.reason(), details.source()));
+                        if !next_open && reopen_cb.get() {
+                            reopen_cb.set(false);
+                            c_cb.open();
+                            return;
+                        }
+                        if next_open || sync_cb.get() {
+                            open_sig.set(next_open);
+                        }
+                    });
+                let ctx = NativeSelectContext::builder("a")
+                    .aria_label("CtrlSelect")
+                    .open(NativeSelectOpen::Controlled(open_sig))
+                    .on_open_change(handler)
+                    .build();
+                let c_close = ctrl_mount.clone();
+                let c_out = ctrl_mount.clone();
+                let c_focus = ctrl_mount.clone();
+                view! {
+                    <view>
+                        <NativeSelect context={ctx} controller={ctrl_mount}>
+                            <NativeSelectOption context={ctx} value="a" label="Alpha" />
+                            <NativeSelectOption context={ctx} value="b" label="Beta" />
+                        </NativeSelect>
+                        <button aria:label="DrvClose" on:click={move |_| c_close.close()}>"c"</button>
+                        <button aria:label="DrvOutPtr" on:click={move |_| {
+                            c_out.outside_press_with_source(ChangeSource::Mouse);
+                        }}>"p"</button>
+                        <button aria:label="DrvFocusKbd" on:click={move |_| {
+                            c_focus.focus_left_with_source(ChangeSource::Keyboard);
+                        }}>"k"</button>
+                        <button aria:label="DrvForceOpen" on:click={move |_| open_sig.set(true)}>"o"</button>
+                        <button aria:label="DrvCommitAsyncClose" on:click={move |_| open_sig.set(false)}>"f"</button>
+                    </view>
+                }
+            })
+            .expect("mount controlled native select");
+    }
+    assert!(ctrl.is_open());
+
+    // 2a. Opposite-target reentrant `ctrl.open()` inside `on_open_change(false)` must NOT be dropped
+    //     by RefCell borrow conflict and must supersede outer close so popup stays open.
+    reopen_on_close.set(true);
+    ctrl_app
+        .click_label("DrvClose")
+        .expect("trigger reentrant close");
+    let _ = ctrl_app.settle_observations().expect("settle reentry");
+    assert!(
+        ctrl.is_open(),
+        "reentrant ctrl.open() inside on_open_change(false) must supersede outer close"
+    );
+    {
+        let log = events.borrow();
+        assert_eq!(
+            log.len(),
+            2,
+            "both outer false and reentrant true callbacks must fire (no RefCell drop): {log:?}"
+        );
+        assert!(!log[0].0);
+        assert!(log[1].0);
+    }
+
+    // 2b. `outside_press_with_source` & `focus_left_with_source` deliver honest ChangeSource.
+    events.borrow_mut().clear();
+    ctrl_app.click_label("DrvOutPtr").expect("outside pointer");
+    let _ = ctrl_app.settle_observations().expect("settle out");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        events.borrow().last().copied(),
+        Some((false, ChangeReason::OutsidePress, ChangeSource::Mouse))
+    );
+
+    ctrl_app.click_label("DrvForceOpen").expect("reopen");
+    let _ = ctrl_app.settle_observations().expect("settle reopen");
+    assert!(ctrl.is_open());
+    events.borrow_mut().clear();
+    ctrl_app.click_label("DrvFocusKbd").expect("focus left kbd");
+    let _ = ctrl_app.settle_observations().expect("settle focus");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        events.borrow().last().copied(),
+        Some((false, ChangeReason::FocusOut, ChangeSource::Keyboard))
+    );
+
+    // 2c. Controlled async Escape close followed by unhandled trigger keys must preserve
+    //     pending_close_reason (EscapeKey) so delayed `open_sig.set(false)` restores trigger focus.
+    ctrl_app.click_label("DrvForceOpen").expect("reopen async");
+    let _ = ctrl_app.settle_observations().expect("settle reopen async");
+    assert!(ctrl.is_open());
+    let snap = ctrl_app.presentation().expect("snap async");
+    let trigger_id = snap.find_label("CtrlSelect").expect("trigger").id();
+    let beta_id = snap.find_label("Beta").expect("beta").id();
+    ctrl_app.focus_node(beta_id).expect("focus beta");
+    assert_eq!(focused_label(&ctrl_app).as_deref(), Some("Beta"));
+
+    sync_close_to_sig.set(false);
+    ctrl_app
+        .keydown_node(beta_id, Key::Escape)
+        .expect("async Escape");
+    // Parent has not written open_sig=false yet -> popup stays open with pending EscapeKey close.
+    assert!(ctrl.is_open());
+    // Send unhandled keys directly to trigger while awaiting async close.
+    ctrl_app
+        .keydown_node(trigger_id, Key::PageDown)
+        .expect("unhandled PageDown on trigger");
+    ctrl_app
+        .keydown_node(trigger_id, Key::Character('z'))
+        .expect("unhandled char on trigger");
+    // Now parent asynchronously commits open_sig=false -> focus MUST restore to trigger!
+    ctrl_app
+        .click_label("DrvCommitAsyncClose")
+        .expect("commit async close");
+    let _ = ctrl_app.settle_observations().expect("settle async close");
+    assert!(!ctrl.is_open());
+    assert_eq!(
+        focused_label(&ctrl_app).as_deref(),
+        Some("CtrlSelect"),
+        "unhandled trigger keys during controlled async close must not clobber EscapeKey focus restore"
     );
 }

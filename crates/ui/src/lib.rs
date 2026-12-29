@@ -162,7 +162,8 @@ pub use menu::{
 };
 pub use native_select::{
     NativeSelect, NativeSelectContext, NativeSelectContextBuilder, NativeSelectController,
-    NativeSelectOpen, NativeSelectOptGroup, NativeSelectOption, NativeSelectValue,
+    NativeSelectOpen, NativeSelectOpenChange, NativeSelectOptGroup, NativeSelectOption,
+    NativeSelectValue,
 };
 pub use number_input::{NumberInput, NumberInputHandler, NumberInputInitial, NumberInputOptions};
 pub use overlay_host::{

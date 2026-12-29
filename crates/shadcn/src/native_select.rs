@@ -7,7 +7,7 @@
 //! - 本模块提供 `NativeSelectSize`（`Default` 32px / `Sm` 28px）、7 份编译期 nova 配方表、
 //!   逻辑内边距与尾部 `chevron-down` 图标（LTR/RTL 自动镜像），以及浅色/暗色/高对比度配色；
 //! - 规范行为类型（`NativeSelectContext`、`NativeSelectContextBuilder`、`NativeSelectController`、
-//!   `NativeSelectValue`、`NativeSelectOpen`）仅由 `zenui::ui` 导出（ADR-0068）。
+//!   `NativeSelectValue`、`NativeSelectOpen`、`NativeSelectOpenChange`）仅由 `zenui::ui` 导出（ADR-0068）。
 
 use zenui_macro::{component, recipe, view};
 use zenui_runtime::{ElementRef, Read, memo, once};

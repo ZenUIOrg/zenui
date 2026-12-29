@@ -17,8 +17,10 @@ use zenui_runtime::{
     TypeaheadItem, element_ref, memo, signal,
 };
 
-use super::{NativeSelectContextBuilder, NativeSelectOpen, NativeSelectValue};
-use crate::control::{BoolChange, BoolProp, DirectionProp, RosterSyncSlot, StringChange};
+use super::{
+    NativeSelectContextBuilder, NativeSelectOpen, NativeSelectOpenChange, NativeSelectValue,
+};
+use crate::control::{BoolProp, DirectionProp, RosterSyncSlot, StringChange};
 use crate::overlay_shell::{AnchoredFacts, OpenChangeGate};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,7 +54,7 @@ pub(super) struct NativeSelectCore {
     observation: RefCell<Option<OpenObservation>>,
     pending_open_last: Cell<bool>,
     pending_async_close: Cell<bool>,
-    on_open_change: Option<BoolChange>,
+    on_open_change: Option<NativeSelectOpenChange>,
     placeholder: Read<String>,
     pub(super) aria_label: Option<Read<String>>,
     pub(super) labelled_by: Option<ElementRef>,
@@ -428,12 +430,12 @@ impl NativeSelectCore {
             .filter(|(_, _, _, dis)| !dis.read_once_or(true))
             .map(|(val, _, el, _)| (val, el))
             .collect();
-        let target = if let Some(ref sel) = selected
+        let target = if open_at_last {
+            enabled.last().map(|(_, el)| *el)
+        } else if let Some(ref sel) = selected
             && let Some((_, el)) = enabled.iter().find(|(v, _)| v == sel)
         {
             Some(*el)
-        } else if open_at_last {
-            enabled.last().map(|(_, el)| *el)
         } else {
             enabled.first().map(|(_, el)| *el)
         };
@@ -560,7 +562,7 @@ impl NativeSelectCore {
 
     fn notify_open_change(&self, open: bool, details: ChangeDetails) {
         if let Some(handler) = &self.on_open_change {
-            let _ = handler.emit(open, details);
+            handler.call(open, details);
         }
     }
 
@@ -671,6 +673,7 @@ impl NativeSelectCore {
         for change in changes {
             match change {
                 PopupChange::Opened { .. } => {
+                    self.typeahead.borrow_mut().reset();
                     let open_last = self.pending_open_last.replace(false);
                     self.focus_initial_option(open_last);
                 }
@@ -831,6 +834,31 @@ impl NativeSelectCore {
         if mods.control() || mods.alt() || mods.meta() {
             return;
         }
+        let effective_open = self.effective_open_on_sync();
+        if effective_open {
+            let handled = matches!(
+                event.key(),
+                Key::Escape | Key::Tab | Key::ArrowDown | Key::ArrowUp
+            );
+            if !handled {
+                return;
+            }
+        } else {
+            match event.key() {
+                Key::Enter | Key::Space | Key::ArrowDown | Key::ArrowUp => {
+                    if event.repeat() || self.is_disabled_once() {
+                        event.consume();
+                        return;
+                    }
+                }
+                Key::Character(_) => {
+                    if self.is_disabled_once() || self.is_read_only_once() {
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
         if !self.sync_open_unless_preempted() {
             return;
         }
@@ -838,12 +866,17 @@ impl NativeSelectCore {
             match event.key() {
                 Key::Escape => {
                     event.consume();
-                    self.dismiss_with_sync(PopupEvent::Escape, Some(ChangeSource::Keyboard));
+                    self.dispatch_change_with_intent(
+                        PopupEvent::Escape,
+                        Some(ChangeSource::Keyboard),
+                        false,
+                    );
                 }
                 Key::Tab => {
-                    self.dismiss_with_sync(
+                    self.dispatch_change_with_intent(
                         PopupEvent::FocusChanged { to: None },
                         Some(ChangeSource::Keyboard),
+                        false,
                     );
                 }
                 Key::ArrowDown => {

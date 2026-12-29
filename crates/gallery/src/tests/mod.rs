@@ -211,7 +211,7 @@ fn all_28_gallery_pages_preserve_card_borders_scroll_clearance_and_no_collapse_a
                 }
             }
 
-            // 3. 全部 22 个使用 GalleryPageScroll 的组件页（含未用 <Card> 的 Button 页）：
+            // 3. 全部 27 个使用 GalleryPageScroll 的组件页（含未用 <Card> 的 Button 页）：
             //    检查外层滚动容器唯一内层列壳的所有直接块级子项，确保起边 >= 3px 保护焦点环、尾边 >= 14px 避让 12px 覆盖式滚动条。
             if page != Page::Icons {
                 let page_scroll = scene

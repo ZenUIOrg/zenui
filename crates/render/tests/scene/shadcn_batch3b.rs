@@ -284,6 +284,21 @@ fn input_textarea_input_group_field_responsive_and_native_select_geometry_and_rt
         ltr_start.x < ltr_end.x,
         "LTR InlineStart must sit left of InlineEnd"
     );
+    let ltr_wrap_el = ltr_snap
+        .elements()
+        .find(|el| el.attr("data-slot").and_then(|a| a.as_text()) == Some("native-select-wrapper"))
+        .expect("ltr wrapper");
+    let ltr_icon_el = ltr_wrap_el
+        .children()
+        .filter_map(|n| n.as_element())
+        .find(|el| el.attr("data-slot").and_then(|a| a.as_text()) == Some("native-select-icon"))
+        .expect("ltr chevron");
+    let ltr_wrap_rect = ltr_scene.node(ltr_wrap_el.id()).expect("wrap").rect();
+    let ltr_icon_rect = ltr_scene.node(ltr_icon_el.id()).expect("icon").rect();
+    assert!(
+        ltr_icon_rect.x + ltr_icon_rect.width * 0.5 > ltr_wrap_rect.x + ltr_wrap_rect.width * 0.5,
+        "LTR NativeSelect chevron must sit in the right half of its wrapper: wrap={ltr_wrap_rect:?}, icon={ltr_icon_rect:?}"
+    );
 
     app.click_label("DirRtl").expect("switch rtl");
     let rtl_snap = app.presentation().expect("rtl snap");
@@ -301,5 +316,20 @@ fn input_textarea_input_group_field_responsive_and_native_select_geometry_and_rt
     assert!(
         rtl_start.x > rtl_end.x,
         "RTL InlineStart must mirror right of InlineEnd: start={rtl_start:?}, end={rtl_end:?}"
+    );
+    let rtl_wrap_el = rtl_snap
+        .elements()
+        .find(|el| el.attr("data-slot").and_then(|a| a.as_text()) == Some("native-select-wrapper"))
+        .expect("rtl wrapper");
+    let rtl_icon_el = rtl_wrap_el
+        .children()
+        .filter_map(|n| n.as_element())
+        .find(|el| el.attr("data-slot").and_then(|a| a.as_text()) == Some("native-select-icon"))
+        .expect("rtl chevron");
+    let rtl_wrap_rect = rtl_scene.node(rtl_wrap_el.id()).expect("wrap").rect();
+    let rtl_icon_rect = rtl_scene.node(rtl_icon_el.id()).expect("icon").rect();
+    assert!(
+        rtl_icon_rect.x + rtl_icon_rect.width * 0.5 < rtl_wrap_rect.x + rtl_wrap_rect.width * 0.5,
+        "RTL NativeSelect chevron must mirror to the left half of its wrapper: wrap={rtl_wrap_rect:?}, icon={rtl_icon_rect:?}"
     );
 }
