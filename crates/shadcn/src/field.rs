@@ -662,9 +662,9 @@ mod tests {
     use std::sync::Arc;
 
     use zenui_style::cascade::{
-        CascadeDirection, Compose, ComposeInput, ElementTree, Environment, Facts, FlexDirectionVal,
-        Inherited, NodeFacts, PseudoStateFlags, Resolve, ResolveInput, Sheet, TextAlignVal,
-        ThemeGeneration,
+        CascadeDirection, ColorSchemePref, Compose, ComposeInput, ElementTree, Environment, Facts,
+        FlexDirectionVal, Inherited, NodeFacts, PseudoStateFlags, Resolve, ResolveInput, Sheet,
+        TextAlignVal, ThemeGeneration,
     };
     use zenui_style::theme::Theme;
     use zenui_style::token::ColorToken;
@@ -844,7 +844,9 @@ mod tests {
 
         let dark_theme = Theme::dark();
         let dark_ring = dark_theme.color(ColorToken::Ring).expect("dark ring");
-        let dark_env = themed_env(dark_theme);
+        let dark_tokens_light_scheme = themed_env(dark_theme.clone());
+        let mut dark_env = themed_env(dark_theme);
+        dark_env.color_scheme = ColorSchemePref::Dark;
 
         for (mode, target_env, expected_ring) in
             [("light", &env, ring), ("dark", &dark_env, dark_ring)]
@@ -892,6 +894,32 @@ mod tests {
                 card_checked_focused.paint.border_color.top.0, expected_ring,
                 "{mode}: focus-visible border-ring must still beat checked border tint"
             );
+            if mode == "dark" {
+                let light_scheme_checked =
+                    make_card(&dark_tokens_light_scheme, false, false, false, true, false);
+                let light_scheme_selected =
+                    make_card(&dark_tokens_light_scheme, false, false, false, false, true);
+                assert_ne!(
+                    card_checked.paint.background_color,
+                    light_scheme_checked.paint.background_color,
+                    "dark:has-data-checked:bg-primary/10 must override light bg-primary/5 under ColorSchemePref::Dark"
+                );
+                assert_ne!(
+                    card_checked.paint.border_color.top,
+                    light_scheme_checked.paint.border_color.top,
+                    "dark:has-data-checked:border-primary/20 must override light border-primary/30 under ColorSchemePref::Dark"
+                );
+                assert_ne!(
+                    card_selected.paint.background_color,
+                    light_scheme_selected.paint.background_color,
+                    "dark:has-data-selected:bg-primary/10 must override light bg-primary/5 under ColorSchemePref::Dark"
+                );
+                assert_ne!(
+                    card_selected.paint.border_color.top,
+                    light_scheme_selected.paint.border_color.top,
+                    "dark:has-data-selected:border-primary/20 must override light border-primary/30 under ColorSchemePref::Dark"
+                );
+            }
         }
 
         // 3. FieldDescription uses logical text-start.

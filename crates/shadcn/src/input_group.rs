@@ -463,9 +463,9 @@ mod tests {
     use std::sync::Arc;
 
     use zenui_style::cascade::{
-        CascadeDirection, Compose, ComposeInput, ElementTree, Environment, Facts, FlexDirectionVal,
-        Inherited, LengthPercentage, NodeFacts, PseudoStateFlags, Resolve, ResolveInput, Sheet,
-        SizeValue, ThemeGeneration,
+        CascadeDirection, ColorSchemePref, Compose, ComposeInput, ElementTree, Environment, Facts,
+        FlexDirectionVal, Inherited, LengthPercentage, NodeFacts, PseudoStateFlags, Resolve,
+        ResolveInput, Sheet, SizeValue, ThemeGeneration,
     };
     use zenui_style::theme::Theme;
     use zenui_style::token::ColorToken;
@@ -895,7 +895,9 @@ mod tests {
     #[test]
     fn input_group_disabled_scoping_and_single_pass_opacity_matrix() {
         let light_env = themed_env(Theme::light());
-        let dark_env = themed_env(Theme::dark());
+        let dark_tokens_light_scheme = themed_env(Theme::dark());
+        let mut dark_env = themed_env(Theme::dark());
+        dark_env.color_scheme = ColorSchemePref::Dark;
         let group_set =
             Compose::run(ComposeInput::new().with_recipe(input_group_recipe())).unwrap();
         let group_desc = group_set.descendant_component_sheets();
@@ -1053,18 +1055,26 @@ mod tests {
             .paint
             .background_color;
 
+            if env_name == "dark" {
+                assert!(
+                    idle_bg.0[3] > 0,
+                    "dark idle InputGroup must activate dark:bg-input/30 (got transparent {idle_bg:?})"
+                );
+            }
+
             for (case_name, group_data_disabled, ctrl_disabled) in [
-                ("group_data_disabled_only", true, false),
-                ("group_and_ctrl_disabled", true, true),
-                ("ctrl_disabled_only", false, true),
+                ("group_data_disabled_empty", Some(""), false),
+                ("group_data_disabled_true", Some("true"), false),
+                ("group_and_ctrl_disabled", Some(""), true),
+                ("ctrl_disabled_only", None, true),
             ] {
                 let mut tree = ElementTree::new();
                 let mut grp_facts = attach(
                     NodeFacts::new("view").with_attr("data-slot", "input-group"),
                     input_group_recipe(),
                 );
-                if group_data_disabled {
-                    grp_facts = grp_facts.with_attr("data-disabled", "");
+                if let Some(attr_val) = group_data_disabled {
+                    grp_facts = grp_facts.with_attr("data-disabled", attr_val);
                 }
                 let grp = tree.add_node(None, grp_facts).unwrap();
                 let mut inp_facts = attach(
@@ -1131,6 +1141,27 @@ mod tests {
                     grp_style.paint.background_color, idle_bg,
                     "{env_name}/{case_name}: dimmed InputGroup must tint background"
                 );
+                if env_name == "dark" {
+                    let light_scheme_dim = Resolve::run_with_written(ResolveInput::new(
+                        group_set,
+                        &Facts::in_tree(Arc::clone(&tree), grp),
+                        &Inherited::root(&dark_tokens_light_scheme),
+                        &dark_tokens_light_scheme,
+                        ThemeGeneration::INITIAL,
+                    ))
+                    .expect("dark tokens under light scheme")
+                    .style
+                    .paint
+                    .background_color;
+                    assert!(
+                        grp_style.paint.background_color.0[3] > idle_bg.0[3],
+                        "{case_name}: dark dimmed InputGroup (bg-input/80) must have higher alpha than dark idle (bg-input/30)"
+                    );
+                    assert_ne!(
+                        grp_style.paint.background_color, light_scheme_dim,
+                        "{case_name}: dark:*:bg-input/80 must override light bg-input/50 under ColorSchemePref::Dark"
+                    );
+                }
 
                 for (child_name, set, id) in [
                     ("input", ctrl_set, inp),
@@ -1155,6 +1186,12 @@ mod tests {
                         "{env_name}/{case_name}/{child_name}: child inside dimmed InputGroup must keep opacity 1.0 (got {})",
                         style.paint.opacity.to_f64()
                     );
+                    if child_name == "input" {
+                        assert_eq!(
+                            style.paint.background_color.0[3], 0,
+                            "{env_name}/{case_name}: inner InputGroupInput must stay transparent so outer InputGroup owns the background"
+                        );
+                    }
                 }
             }
         }

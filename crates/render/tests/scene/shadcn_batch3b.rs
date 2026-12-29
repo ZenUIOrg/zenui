@@ -14,7 +14,7 @@ use zenui::ui::{
 use zenui_render::{Direction, InteractionPaths, Scene, SceneEnv, Viewport};
 
 #[test]
-fn issue_722_legacy_field_and_date_range_focus_ring_clears_description_at_100_and_150_scale() {
+fn legacy_field_and_date_range_focus_ring_clears_description_at_100_and_150_scale() {
     let mut app = Runtime::new();
 
     app.mount(move || {

@@ -112,6 +112,9 @@ fn input_uncontrolled_controlled_cancel_memo_bridge_and_controller() {
                 <UiInput
                     aria:label="ControlledMemo"
                     value={derived}
+                    on_value_change={move |_: String, details: ChangeDetails| {
+                        details.cancel();
+                    }}
                 />
                 <button aria:label="DrvReadCtrlSig" on:click={move |_| {
                     *p_ctrl_sig.borrow_mut() = ctrl_signal.get();
@@ -246,6 +249,18 @@ fn input_uncontrolled_controlled_cancel_memo_bridge_and_controller() {
             .expect("memo el")
             .text_value(),
         Some("alpha")
+    );
+    // ControlledRead (Memo) input canceled in on_value_change snaps back in the same turn.
+    app.input("ControlledMemo", "rejected-memo")
+        .expect("canceled memo input");
+    assert_eq!(
+        app.presentation()
+            .expect("snap")
+            .find_label("ControlledMemo")
+            .expect("memo el after cancel")
+            .text_value(),
+        Some("alpha"),
+        "canceling on_value_change on ControlledRead Input must snap editor back to Memo value"
     );
 
     // 7. 卸载后控制器安全解绑，所有操作无 panic。
@@ -792,7 +807,8 @@ fn native_select_keyboard_roving_typeahead_escape_uia_and_cancel_invariants() {
         ChangeReason::EscapeKey
     );
 
-    // 4. 关闭态首字键入（Typeahead）：超过 500ms 后键入 't' 直接选中 "Todo"。
+    // 4. 关闭态首字键入（Typeahead）：超过 500ms 后键入 't' 直接选中 "Todo"；
+    //    随后键入 'd' 选中 "Doing"，100ms 内打开弹层时必须重置缓冲，使打开态键入 't' 聚焦 "Todo"（而非拼成 "dt" 失配）。
     clock.advance(Duration::from_millis(600));
     app.keydown_node(trigger_id, Key::Character('t'))
         .expect("typeahead t");
@@ -808,6 +824,32 @@ fn native_select_keyboard_roving_typeahead_escape_uia_and_cancel_invariants() {
         reasons.borrow().last().unwrap().1,
         ChangeReason::ListNavigation
     );
+    clock.advance(Duration::from_millis(600));
+    app.keydown_node(trigger_id, Key::Character('d'))
+        .expect("closed typeahead d");
+    assert_eq!(
+        app.presentation()
+            .expect("snap")
+            .find_label("Status")
+            .expect("trigger")
+            .text_value(),
+        Some("Doing")
+    );
+    clock.advance(Duration::from_millis(100));
+    app.keydown_node(trigger_id, Key::ArrowDown)
+        .expect("open within 500ms window");
+    assert!(controller.is_open());
+    assert_eq!(focused_label(&app).as_deref(), Some("Doing"));
+    app.keydown_node(doing_opt, Key::Character('t'))
+        .expect("open typeahead t after Opened reset");
+    assert_eq!(
+        focused_label(&app).as_deref(),
+        Some("Todo"),
+        "PopupChange::Opened must reset typeahead buffer so closed prefix 'd' does not combine with open 't' into 'dt'"
+    );
+    app.keydown_node(todo_opt, Key::Enter)
+        .expect("re-select Todo and close");
+    assert!(!controller.is_open());
 
     // 5. 回调取消阻止值改变。
     *cancel_val.borrow_mut() = true;
@@ -1137,7 +1179,8 @@ fn native_select_for_optgroup_disabled_arrow_up_reentry_sources_and_async_close(
     ctrl_app
         .click_label("DrvClose")
         .expect("trigger reentrant close");
-    let _ = ctrl_app.settle_observations().expect("settle reentry");
+    let report = ctrl_app.settle_observations().expect("settle reentry");
+    assert!(report.errors().is_empty());
     assert!(
         ctrl.is_open(),
         "reentrant ctrl.open() inside on_open_change(false) must supersede outer close"
@@ -1156,7 +1199,8 @@ fn native_select_for_optgroup_disabled_arrow_up_reentry_sources_and_async_close(
     // 2b. `outside_press_with_source` & `focus_left_with_source` deliver honest ChangeSource.
     events.borrow_mut().clear();
     ctrl_app.click_label("DrvOutPtr").expect("outside pointer");
-    let _ = ctrl_app.settle_observations().expect("settle out");
+    let report = ctrl_app.settle_observations().expect("settle out");
+    assert!(report.errors().is_empty());
     assert!(!ctrl.is_open());
     assert_eq!(
         events.borrow().last().copied(),
@@ -1164,34 +1208,39 @@ fn native_select_for_optgroup_disabled_arrow_up_reentry_sources_and_async_close(
     );
 
     ctrl_app.click_label("DrvForceOpen").expect("reopen");
-    let _ = ctrl_app.settle_observations().expect("settle reopen");
+    let report = ctrl_app.settle_observations().expect("settle reopen");
+    assert!(report.errors().is_empty());
     assert!(ctrl.is_open());
     events.borrow_mut().clear();
     ctrl_app.click_label("DrvFocusKbd").expect("focus left kbd");
-    let _ = ctrl_app.settle_observations().expect("settle focus");
+    let report = ctrl_app.settle_observations().expect("settle focus");
+    assert!(report.errors().is_empty());
     assert!(!ctrl.is_open());
     assert_eq!(
         events.borrow().last().copied(),
         Some((false, ChangeReason::FocusOut, ChangeSource::Keyboard))
     );
 
-    // 2c. Controlled async Escape close followed by unhandled trigger keys must preserve
-    //     pending_close_reason (EscapeKey) so delayed `open_sig.set(false)` restores trigger focus.
+    // 2c. Controlled async OutsidePress close followed by unhandled trigger keys must preserve
+    //     pending_close_reason (OutsidePress, where close_restores_focus == false) rather than
+    //     wiping it via SyncOpen so delayed `open_sig.set(false)` would fall back to Imperative
+    //     (close_restores_focus == true) and spuriously steal focus back to the trigger.
     ctrl_app.click_label("DrvForceOpen").expect("reopen async");
-    let _ = ctrl_app.settle_observations().expect("settle reopen async");
+    let report = ctrl_app.settle_observations().expect("settle reopen async");
+    assert!(report.errors().is_empty());
     assert!(ctrl.is_open());
     let snap = ctrl_app.presentation().expect("snap async");
     let trigger_id = snap.find_label("CtrlSelect").expect("trigger").id();
     let beta_id = snap.find_label("Beta").expect("beta").id();
-    ctrl_app.focus_node(beta_id).expect("focus beta");
-    assert_eq!(focused_label(&ctrl_app).as_deref(), Some("Beta"));
 
     sync_close_to_sig.set(false);
     ctrl_app
-        .keydown_node(beta_id, Key::Escape)
-        .expect("async Escape");
-    // Parent has not written open_sig=false yet -> popup stays open with pending EscapeKey close.
+        .click_label("DrvOutPtr")
+        .expect("async OutsidePress");
+    // Parent has not written open_sig=false yet -> popup stays open with pending OutsidePress close.
     assert!(ctrl.is_open());
+    ctrl_app.focus_node(beta_id).expect("focus beta");
+    assert_eq!(focused_label(&ctrl_app).as_deref(), Some("Beta"));
     // Send unhandled keys directly to trigger while awaiting async close.
     ctrl_app
         .keydown_node(trigger_id, Key::PageDown)
@@ -1199,15 +1248,18 @@ fn native_select_for_optgroup_disabled_arrow_up_reentry_sources_and_async_close(
     ctrl_app
         .keydown_node(trigger_id, Key::Character('z'))
         .expect("unhandled char on trigger");
-    // Now parent asynchronously commits open_sig=false -> focus MUST restore to trigger!
+    // Now parent asynchronously commits open_sig=false -> pending OutsidePress does NOT restore
+    // focus to trigger (whereas clobbering pending_close_reason would fall back to Imperative and
+    // spuriously focus "CtrlSelect").
     ctrl_app
         .click_label("DrvCommitAsyncClose")
         .expect("commit async close");
-    let _ = ctrl_app.settle_observations().expect("settle async close");
+    let report = ctrl_app.settle_observations().expect("settle async close");
+    assert!(report.errors().is_empty());
     assert!(!ctrl.is_open());
     assert_eq!(
         focused_label(&ctrl_app).as_deref(),
-        Some("CtrlSelect"),
-        "unhandled trigger keys during controlled async close must not clobber EscapeKey focus restore"
+        Some("Beta"),
+        "unhandled trigger keys during controlled async OutsidePress close must not clobber pending_close_reason into Imperative focus restore"
     );
 }
