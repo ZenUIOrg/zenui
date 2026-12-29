@@ -363,10 +363,12 @@ pub(super) fn encode_external_surface_lease_draw(
         params: [
             if use_linear { 1.0 } else { 0.0 },
             encode_alpha_mode(desc.alpha_mode)
-                + if matches!(
-                    desc.color_space,
-                    ColorSpace::LinearScRgb | ColorSpace::LinearEdr
-                ) {
+                + if desc.format.is_srgb()
+                    || matches!(
+                        desc.color_space,
+                        ColorSpace::LinearScRgb | ColorSpace::LinearEdr
+                    )
+                {
                     4.0
                 } else {
                     0.0

@@ -1113,6 +1113,7 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                 Affine::IDENTITY,
                 EdgeMode::Transparent,
             );
+            let is_linear_fp16 = self.format == TextureFormat::Rgba16Float;
             let mut scheduled: Vec<ScheduledPass> = Vec::new();
             let role = if task.has_mask {
                 if task.ops.is_empty() {
@@ -1124,6 +1125,7 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                         task.scale_y,
                         task.offset_sign_x,
                         task.offset_sign_y,
+                        is_linear_fp16,
                         slot,
                         None,
                         EdgeMode::Transparent,
@@ -1139,6 +1141,7 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                     task.scale_y,
                     task.offset_sign_x,
                     task.offset_sign_y,
+                    is_linear_fp16,
                     slot,
                     Some(TexRole::LevelOutput),
                     EdgeMode::Transparent,
@@ -1313,6 +1316,7 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                     pt.task.scale_y,
                     pt.task.offset_sign_x,
                     pt.task.offset_sign_y,
+                    self.format == TextureFormat::Rgba16Float,
                     pt.slot,
                     Some(TexRole::LevelOutput),
                     EdgeMode::Clamp,

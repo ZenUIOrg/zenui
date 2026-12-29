@@ -1,7 +1,8 @@
 // ZenUI 原生 GPU 实例化 SDF 公共几何与闭式覆盖率模块。
 //
-// 所有颜色输入均为直通 RGBA [0..1]，片段输出预乘 RGBA [0..1]，与 Tier-1 原生矢量管线共享同一 sRGB/Unorm
-// 目标视图语义及 `PREMULTIPLIED_ALPHA_BLENDING` 管线状态。
+// 颜色输入按渲染目标双轨（`u_vp.params.w` bit 0）区分：8-bit `LegacySrgb8` 目标直通 sRGB `[0..1]`，
+// `LinearExtendedFP16`（`Rgba16Float`）目标承载扩展线性 BT.709/sRGB 原色（含 Display P3 负值与 HDR > 1.0）；
+// 片段统一输出预乘 RGBA，与 Tier-1 原生矢量管线共享同一目标视图语义及 `PREMULTIPLIED_ALPHA_BLENDING` 管线状态。
 
 struct ViewportUniform {
     // [2.0 / target_w, 2.0 / target_h, target_w, target_h]

@@ -470,13 +470,16 @@ fragment fs_quadOutput fs_quad(
         float t = metal::clamp(metal::dot(pos_3, in_1.extra.yz) - in_1.extra.w, 0.0, 1.0);
         metal::float4 c0_pm = metal::float4(in_1.bg_color.xyz * in_1.bg_color.w, in_1.bg_color.w);
         metal::float4 c1_pm = metal::float4(in_1.border_or_bg2_.xyz * in_1.border_or_bg2_.w, in_1.border_or_bg2_.w);
-        metal::float4 grad_pm = metal::mix(c0_pm, c1_pm, t);
+        metal::float4 grad_srgb = metal::mix(c0_pm, c1_pm, t);
+        metal::float4 _e48 = premul_srgb_to_linear(grad_srgb);
+        bool _e49 = target_is_linear_fp16_(u_vp);
+        metal::float4 grad_pm = _e49 ? _e48 : grad_srgb;
         float eff_cov = _e9 * _e3;
         bool is_varying = metal::any(metal::abs(c1_pm - c0_pm) > metal::float4(0.0001));
-        metal::float4 _e57 = u_vp.origin_clip_offset;
-        metal::float2 scene_px_2 = (pos_3 + _e57.xy) + in_1.border_widths.xy;
-        metal::float4 _e63 = apply_gradient_tpdf_dither(grad_pm, scene_px_2, eff_cov, u_vp);
-        metal::float4 dithered = is_varying ? _e63 : grad_pm;
+        metal::float4 _e60 = u_vp.origin_clip_offset;
+        metal::float2 scene_px_2 = (pos_3 + _e60.xy) + in_1.border_widths.xy;
+        metal::float4 _e66 = apply_gradient_tpdf_dither(grad_pm, scene_px_2, eff_cov, u_vp);
+        metal::float4 dithered = is_varying ? _e66 : grad_pm;
         return fs_quadOutput { dithered * eff_cov };
     }
     metal::float4 bw = in_1.border_widths;
@@ -494,29 +497,29 @@ fragment fs_quadOutput fs_quad(
     float iw = metal::max(inner_rect.z - inner_rect.x, 0.0);
     float ih = metal::max(inner_rect.w - inner_rect.y, 0.0);
     inner_radii = metal::max(in_1.radii - metal::float4(in_1.border_widths.x, in_1.border_widths.x, in_1.border_widths.z, in_1.border_widths.z), metal::float4(0.0));
-    float _e134 = inner_radii.x;
-    float _e136 = inner_radii.y;
-    float sum_top = _e134 + _e136;
-    float _e139 = inner_radii.w;
-    float _e141 = inner_radii.z;
-    float sum_bot = _e139 + _e141;
-    float _e144 = inner_radii.x;
-    float _e146 = inner_radii.w;
-    float sum_lft = _e144 + _e146;
-    float _e149 = inner_radii.y;
-    float _e151 = inner_radii.z;
-    float sum_rgt = _e149 + _e151;
+    float _e137 = inner_radii.x;
+    float _e139 = inner_radii.y;
+    float sum_top = _e137 + _e139;
+    float _e142 = inner_radii.w;
+    float _e144 = inner_radii.z;
+    float sum_bot = _e142 + _e144;
+    float _e147 = inner_radii.x;
+    float _e149 = inner_radii.w;
+    float sum_lft = _e147 + _e149;
+    float _e152 = inner_radii.y;
+    float _e154 = inner_radii.z;
+    float sum_rgt = _e152 + _e154;
     float f_top = (sum_top > 0.0) ? (iw / sum_top) : 1.0;
     float f_bot = (sum_bot > 0.0) ? (iw / sum_bot) : 1.0;
     float f_lft = (sum_lft > 0.0) ? (ih / sum_lft) : 1.0;
     float f_rgt = (sum_rgt > 0.0) ? (ih / sum_rgt) : 1.0;
-    metal::float4 _e173 = inner_radii;
-    inner_radii = _e173 * metal::clamp(metal::min(metal::min(f_top, f_bot), metal::min(f_lft, f_rgt)), 0.0, 1.0);
+    metal::float4 _e176 = inner_radii;
+    inner_radii = _e176 * metal::clamp(metal::min(metal::min(f_top, f_bot), metal::min(f_lft, f_rgt)), 0.0, 1.0);
     metal::float4 inner_clip = metal::float4(metal::max(in_1.clip_rect.x, inner_rect.x), metal::max(in_1.clip_rect.y, inner_rect.y), metal::min(in_1.clip_rect.z, inner_rect.z), metal::min(in_1.clip_rect.w, inner_rect.w));
-    float _e200 = shape_coverage_clipped(pos_3, in_1.bounds, inner_clip, in_1.radii);
-    metal::float4 _e202 = inner_radii;
-    float _e203 = shape_coverage_clipped(pos_3, inner_rect, in_1.clip_rect, _e202);
-    float cov_inner = metal::min(_e203, _e200);
+    float _e203 = shape_coverage_clipped(pos_3, in_1.bounds, inner_clip, in_1.radii);
+    metal::float4 _e205 = inner_radii;
+    float _e206 = shape_coverage_clipped(pos_3, inner_rect, in_1.clip_rect, _e205);
+    float cov_inner = metal::min(_e206, _e203);
     float cov_ring = metal::clamp(_e9 - cov_inner, 0.0, 1.0);
     metal::float4 bd_pm = metal::float4(in_1.border_or_bg2_.xyz * in_1.border_or_bg2_.w, in_1.border_or_bg2_.w);
     if (mode > 0.5) {
@@ -524,8 +527,8 @@ fragment fs_quadOutput fs_quad(
     } else {
         local_3 = false;
     }
-    bool _e224 = local_3;
-    if (_e224) {
+    bool _e227 = local_3;
+    if (_e227) {
         return fs_quadOutput { ((bd_pm * cov_ring) + (bg_pm * cov_inner)) * _e3 };
     }
     return fs_quadOutput { ((bd_pm * cov_ring) + (bg_pm * (_e9 - (bd_pm.w * cov_ring)))) * _e3 };

@@ -117,9 +117,9 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
         );
     }
 
-    // 2. Rgba16Float 暗部渐变零 8-bit 抖动噪点 + 全路径（Tier-1 纯色/多色标、图像、占位框）sRGB->线性一致。
+    // 2. Rgba16Float 暗部渐变零 8-bit 抖动噪点 + Tier-0/Tier-1 `in srgb` 渐变中点对等 + 全路径（Tier-1 纯色/多色标、图像、占位框、drop-shadow）线性一致。
     {
-        let (w, h) = (360_u16, 140_u16);
+        let (w, h) = (360_u16, 220_u16);
         let gray_img = ImageAsset::from_pixels(
             ImageInfo::new(2, 2).expect("i"),
             [128, 128, 128, 255].repeat(4),
@@ -129,12 +129,17 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
         let mut app = Runtime::new();
         app.mount(|| {
             view! {
-                <view style="width: 360px; height: 140px; background-color: #000000; position: relative">
+                <view style="width: 360px; height: 220px; background-color: #000000; position: relative">
                     <view style="position: absolute; left: 0px; top: 0px; width: 360px; height: 48px; background-image: linear-gradient(90deg, #080808 0%, #101010 100%)" />
                     <view style="position: absolute; left: 16px; top: 64px; width: 56px; height: 56px; background-color: #808080; transform: rotate(10deg)" />
                     <view style="position: absolute; left: 96px; top: 64px; width: 64px; height: 56px; background-image: linear-gradient(90deg, #808080 0%, #808080 50%, #808080 100%)" />
                     <image name="gray" style="position: absolute; left: 180px; top: 64px; width: 64px; height: 56px; object-fit: fill; image-rendering: pixelated" />
                     <image style="position: absolute; left: 264px; top: 64px; width: 64px; height: 56px" />
+                    // Tier-0 Mode 2.0 (2-stop) vs Tier-1 (3-stop) `in srgb` 渐变中点必须同为 srgb_to_lin(0.5) ≈ 0.214，而非 0.50。
+                    <view style="position: absolute; left: 16px; top: 136px; width: 100px; height: 28px; background-image: linear-gradient(90deg, #000000 0%, #ffffff 100%)" />
+                    <view style="position: absolute; left: 16px; top: 172px; width: 100px; height: 28px; background-image: linear-gradient(90deg, #000000 0%, #808080 50%, #ffffff 100%)" />
+                    // CSS `filter: drop-shadow` 在 Rgba16Float 线性池上须同步线性化 #808080 -> ~0.2159。
+                    <view style="position: absolute; left: 150px; top: 144px; width: 40px; height: 40px; background-color: #808080; filter: drop-shadow(56px 0px 0px #808080)" />
                 </view>
             }
         })
@@ -192,6 +197,19 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
             ("Tier-1 3-stop constant", 128, 92, [expected_mid; 3]),
             ("uploaded ImageAsset", 212, 92, [expected_mid; 3]),
             ("placeholder <image>", 296, 92, expected_ctrl),
+            (
+                "Tier-0 2-stop gradient midpoint",
+                66,
+                150,
+                [expected_mid; 3],
+            ),
+            (
+                "Tier-1 3-stop gradient midpoint",
+                66,
+                186,
+                [expected_mid; 3],
+            ),
+            ("filter drop-shadow #808080", 226, 164, [expected_mid; 3]),
         ] {
             let p = px[cy * usize::from(w) + cx];
             assert!(
@@ -201,6 +219,12 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
                 "{name} on Rgba16Float must linearize to {exp:?}, got {p:?}"
             );
         }
+        let t0_mid = px[150 * usize::from(w) + 66];
+        let t1_mid = px[186 * usize::from(w) + 66];
+        assert!(
+            (t0_mid[0] - t1_mid[0]).abs() < 0.01,
+            "Tier-0 Mode 2.0 ({t0_mid:?}) and Tier-1 ({t1_mid:?}) `in srgb` midpoints must agree on Rgba16Float"
+        );
     }
 
     // 3. Slug WGSL 实机求根回归：极浅二次曲线相对阈值 + 无交点拱形（code==0x0101u, disc<0）不污染边缘权重。

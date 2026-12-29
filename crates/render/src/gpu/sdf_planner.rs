@@ -1224,11 +1224,14 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
             };
             if ctx.is_linear_fp16 {
                 for q in &mut ctx.quads_arena[q_before..] {
-                    linearize_srgb_rgb_in_place(&mut q.bg_color);
-                    linearize_srgb_rgb_in_place(&mut q.border_or_bg2);
+                    // Mode 2.0 2-stop `in srgb` 渐变在着色器内先做预乘 sRGB 插值再解码线性，确保与 Tier-1 严格一致。
+                    if !(q.extra[0] > 1.5 && q.extra[0] < 2.5) {
+                        super::sdf_pipeline::linearize_srgb_rgb_in_place(&mut q.bg_color);
+                        super::sdf_pipeline::linearize_srgb_rgb_in_place(&mut q.border_or_bg2);
+                    }
                 }
                 for sh in &mut ctx.shadows_arena[sh_before..] {
-                    linearize_srgb_rgb_in_place(&mut sh.color);
+                    super::sdf_pipeline::linearize_srgb_rgb_in_place(&mut sh.color);
                 }
             }
 
@@ -1431,18 +1434,6 @@ fn collect_ancestor_clips(
         *slot = if any_rounded { 3 } else { 2 };
     }
     true
-}
-
-#[inline]
-fn linearize_srgb_rgb_in_place(rgba: &mut [f32; 4]) {
-    for c in &mut rgba[..3] {
-        let s = c.clamp(0.0, 1.0);
-        *c = if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        };
-    }
 }
 
 #[inline]

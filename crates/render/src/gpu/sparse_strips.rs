@@ -145,8 +145,14 @@ const SS_GRAD_FLAG_CONSTANT: u32 = 1 << 21;
 
 #[derive(Clone, Copy)]
 enum CachedGradLut {
-    Constant([f32; 4]),
-    Varying { start: u32, width: u32 },
+    Constant {
+        color: [f32; 4],
+        lut_start: Option<u32>,
+    },
+    Varying {
+        start: u32,
+        width: u32,
+    },
 }
 
 /// 帧内 `SparseStrips` CPU 暂存批次（支持零拷贝多遍上传至 GPU 只读存储缓冲与 1D FP16 梯度 LUT）。
@@ -307,7 +313,10 @@ impl SparseStripBatch {
                         && (c[2] - first[2]).abs() <= 1e-4
                         && (c[3] - first[3]).abs() <= 1e-4
                 }) {
-                CachedGradLut::Constant(first)
+                CachedGradLut::Constant {
+                    color: first,
+                    lut_start: None,
+                }
             } else {
                 let start = (self.grad_lut_f16.len() / 4) as u32;
                 let width = lut_slice.len().min(u16::MAX as usize) as u32;
@@ -328,7 +337,10 @@ impl SparseStripBatch {
         // - 对全平面有效的线性/锥形/良态径向渐变直接折叠为 `SolidF32`（零 LUT 占用、零 f16 量化偏差、零 TPDF 抖动）；
         // - 对可能存在锥外透明裁剪的退化径向渐变（`Strip`/`OnCircle`/`General`）保留几何求值并置位 `SS_GRAD_FLAG_CONSTANT` 跳过抖动。
         let (lut_start, lut_width, const_flag) = match cached {
-            CachedGradLut::Constant(rgba_pm) => {
+            CachedGradLut::Constant {
+                color: rgba_pm,
+                lut_start,
+            } => {
                 let always_valid = matches!(
                     enc.kind,
                     EncodedKind::Linear(_)
@@ -344,11 +356,24 @@ impl SparseStripBatch {
                 if always_valid {
                     return self.encode_solid_f32_premul(rgba_pm);
                 }
-                let start = (self.grad_lut_f16.len() / 4) as u32;
-                self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[0]));
-                self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[1]));
-                self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[2]));
-                self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[3]));
+                let start = match lut_start {
+                    Some(s) => s,
+                    None => {
+                        let s = (self.grad_lut_f16.len() / 4) as u32;
+                        self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[0]));
+                        self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[1]));
+                        self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[2]));
+                        self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[3]));
+                        self.grad_lut_cache.insert(
+                            enc.cache_key.clone(),
+                            CachedGradLut::Constant {
+                                color: rgba_pm,
+                                lut_start: Some(s),
+                            },
+                        );
+                        s
+                    }
+                };
                 (start, 1_u32, SS_GRAD_FLAG_CONSTANT)
             }
             CachedGradLut::Varying { start, width } => (start, width, 0_u32),

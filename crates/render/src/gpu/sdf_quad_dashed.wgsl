@@ -518,14 +518,6 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     }
 
     let mode = in.extra.x;
-    // Mode 2.0: 2-stop sRGB 预乘线性渐变。
-    if mode > 1.5 && mode < 2.5 {
-        let t = clamp(dot(pos, in.extra.yz) - in.extra.w, 0.0, 1.0);
-        let c0_pm = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);
-        let c1_pm = vec4<f32>(in.border_or_bg2.rgb * in.border_or_bg2.a, in.border_or_bg2.a);
-        return mix(c0_pm, c1_pm, t) * (cov_outer * clip_m);
-    }
-
     let bw = in.border_widths;
     let has_border = (bw.x + bw.y + bw.z + bw.w) > 0.0 && in.border_or_bg2.a > 0.0;
     let bg_pm = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);

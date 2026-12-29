@@ -508,6 +508,7 @@ pub(super) fn execute_filter_graph_into<R: CommandRecorder>(
             let mut mask_content_roles: Vec<Option<TexRole>> =
                 Vec::with_capacity(packed_tasks.len());
 
+            let is_linear_fp16 = format == TextureFormat::Rgba16Float;
             for pt in &packed_tasks {
                 let mut q = Vec::new();
                 if pt.task.has_mask {
@@ -520,6 +521,7 @@ pub(super) fn execute_filter_graph_into<R: CommandRecorder>(
                             pt.task.scale_y,
                             pt.task.offset_sign_x,
                             pt.task.offset_sign_y,
+                            is_linear_fp16,
                             pt.slot,
                             None,
                             EdgeMode::Transparent,
@@ -536,6 +538,7 @@ pub(super) fn execute_filter_graph_into<R: CommandRecorder>(
                         pt.task.scale_y,
                         pt.task.offset_sign_x,
                         pt.task.offset_sign_y,
+                        is_linear_fp16,
                         pt.slot,
                         Some(TexRole::LevelOutput),
                         EdgeMode::Transparent,

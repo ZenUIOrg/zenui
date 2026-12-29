@@ -458,6 +458,7 @@ impl SlugGlyphCache {
             INV_SLUG_OUTLINE_UNITS,
             &mut self.curves_scratch,
         ) {
+            self.budget_throttles_total = self.budget_throttles_total.saturating_add(1);
             return SlugLookup::BudgetThrottled;
         }
         if self.curves_scratch.is_empty() {

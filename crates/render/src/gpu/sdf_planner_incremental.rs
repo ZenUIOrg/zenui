@@ -363,7 +363,7 @@ pub(super) fn item_forces_vello_direct(pt: &PropertyTrees, item: &DisplayItem) -
         && ma > 1e-5
         && md > 1e-5;
     if !is_axis_pos {
-        // 旋转/镜像但非纯图标元素必然直通 Vello。
+        // 非轴对齐（旋转/镜像）元素不走局部增量修补，强制触发完整规划（单色文本与纯图标在完整规划中分别走 Slug / 精灵）。
         match &item.payload {
             DisplayPayload::Element { element, part } => {
                 if matches!(part, ElementPart::BackdropOnly)

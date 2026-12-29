@@ -437,6 +437,19 @@ pub(super) fn rgba_to_target_f32(rgba: [u8; 4], is_linear_fp16: bool) -> [f32; 4
     }
 }
 
+/// 将直通 sRGB `[f32; 4]` 的 RGB 通道原地转换为精确 IEC 61966-2-1 线性光强（Alpha 不变）。
+#[inline]
+pub(super) fn linearize_srgb_rgb_in_place(rgba: &mut [f32; 4]) {
+    for c in &mut rgba[..3] {
+        let s = c.clamp(0.0, 1.0);
+        *c = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+    }
+}
+
 /// 挂在 [`super::GpuRenderer`] 内的按需懒编译原生 GPU SDF 管线与持久化实例缓冲。
 pub(super) struct SdfPipelines {
     device: PlatformDevice,
