@@ -338,6 +338,7 @@ impl Dx12Surface {
             });
         }
         if sync_interval > 4 {
+            // 交由 `Dx12SurfaceFrame::drop` 恢复原设备上的 `PRESENT` 状态后再销毁句柄。
             drop(frame);
             return Err(GpuError::InvalidDescriptor {
                 message: format!("DXGI sync_interval {sync_interval} exceeds maximum 4"),
@@ -401,8 +402,10 @@ impl Dx12Surface {
 
         // 严格遵守 DXGI 规范：`DXGI_PRESENT_DO_NOT_WAIT` 仅合法于 `sync_interval == 0`；
         // `sync_interval >= 1` 先经可等待帧延迟对象执行幂等有界门控，再以 `DXGI_PRESENT(0)` 呈现。
-        // 仅在 `Present1` 返回 `S_OK` 真正入队翻转时才消耗许可，遇 `OCCLUDED`/错误保留许可以防信号量泄漏。
+        // 两条路径均在 `Present1` 之前获取许可（`sync_interval == 0` 为 0ms 非阻塞），且仅在返回 `S_OK`
+        // 真正入队翻转时清零 `frame_latency_permit_held`，遇 `OCCLUDED`/错误保留许可以防信号量泄漏。
         let hr = if sync_interval == 0 {
+            let _ = self.wait_for_frame_latency(0);
             let deadline = Instant::now() + PRESENT_BACKPRESSURE_TIMEOUT_NOSYNC;
             let res = loop {
                 // SAFETY: `dxgi_params.pDirtyRects` 在 `Present1` 调用期间存活且数量精确匹配。
@@ -416,11 +419,7 @@ impl Dx12Surface {
                 std::thread::sleep(PRESENT_BACKPRESSURE_POLL_SLEEP);
             };
             if res == S_OK {
-                if self.frame_latency_permit_held {
-                    self.frame_latency_permit_held = false;
-                } else {
-                    let _ = self.waitable.wait(0);
-                }
+                self.frame_latency_permit_held = false;
             }
             res
         } else {
@@ -619,6 +618,8 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
             return Err(err);
         }
 
+        // `ResizeBuffers` 复用同一底层 DXGI 可等待信号量而不恢复已消费许可，因此保留
+        // `frame_latency_permit_held` 原值以维持与内核信号量计数的精确对应。
         self.config = config;
         self.damage_tracker
             .reset_with_buffer_count(config.buffer_count as usize);

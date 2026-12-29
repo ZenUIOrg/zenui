@@ -1131,36 +1131,49 @@ fn surface_composition_configure_rollback_and_full_then_partial_present() {
         .expect("submit unpresented");
     drop(f_dropped);
 
-    // 4. 验证 `Dx12Surface: Send`、幂等 `wait_for_frame_latency`、越界 `sync_interval > 4` 拒收不漏许可，
-    // 以及 `BufferCount + 1` 次非阻塞 `Present1(0, DXGI_PRESENT_DO_NOT_WAIT)`（无头 CI 与桌面均绝不阻塞）。
+    // 4. 验证 `Dx12Surface: Send`、超越 `max_latency` 次数的幂等 `wait_for_frame_latency`、
+    // 越界 `sync_interval > 4` 拒收不漏许可，以及单次非阻塞 `Present1(0, DXGI_PRESENT_DO_NOT_WAIT)`
+    //（不填满未挂载合成交换链的 3 缓冲队列，避免在无 DComp 消费端的无头 CI 上阻塞于孤儿翻转队列）。
     fn assert_send<T: Send>() {}
     assert_send::<Dx12Surface>();
     let full_params = |sync_interval| PresentParams {
         dirty_rects: &[],
         sync_interval,
     };
-    assert!(surface.wait_for_frame_latency(50).expect("first wait"));
-    assert!(surface.wait_for_frame_latency(0).expect("idempotent wait"));
+    for i in 0..=resized.buffer_count {
+        let timeout = if i == 0 { 50 } else { 0 };
+        assert!(
+            surface
+                .wait_for_frame_latency(timeout)
+                .expect("idempotent wait")
+        );
+    }
     let f_bad_sync = surface.acquire_next_frame().into_frame().expect("bad sync");
     assert!(matches!(
         surface.present(f_bad_sync, full_params(5)),
         Err(GpuError::InvalidDescriptor { .. })
     ));
-    for _ in 0..=resized.buffer_count {
-        let f = surface.acquire_next_frame().into_frame().expect("sync0");
-        surface.present(f, full_params(0)).expect("sync0 present");
-        assert!(!surface.damage_tracker().is_fully_warmed());
-    }
-    surface.configure(&dev, resized).expect("reconfigure reset");
+    assert!(
+        surface
+            .wait_for_frame_latency(0)
+            .expect("permit survives invalid sync_interval")
+    );
+    let f_sync0 = surface.acquire_next_frame().into_frame().expect("sync0");
+    surface
+        .present(f_sync0, full_params(0))
+        .expect("sync0 present");
+    assert!(!surface.damage_tracker().is_fully_warmed());
 
-    // 5. 仅在存在硬件显示适配器（具备活跃 DWM VBlank）时执行 `sync_interval == 1` 全帧预热 +
-    // `PresentPlan::Partial` 实机 `Present1(1, 0, pDirtyRects)`（含外部 `wait_for_frame_latency` 无双重扣减校验）。
-    let has_hardware_display = zenui_gpu::RenderBackend::create_headless_device(
+    // 5. 仅在存在硬件显示适配器且活跃 DWM 合成器时钟可触发时执行多帧 `sync_interval == 1` 全帧预热 +
+    // `PresentPlan::Partial` 实机 `Present1(1, 0, pDirtyRects)`（含外部 `wait_for_frame_latency` 无双重扣减校验）；
+    // 无头 CI VM 无 DComp 视觉树与物理显示器 VBlank，状态机全路径已由 `present_state::tests` 完整覆盖。
+    let has_active_desktop_dwm = zenui_gpu::RenderBackend::create_headless_device(
         &crate::Dx12Backend::default(),
         &zenui_gpu::DeviceRequest::default(),
     )
-    .is_ok_and(|hw| !hw.adapter_info().fallback);
-    if has_hardware_display {
+    .is_ok_and(|hw| !hw.adapter_info().fallback)
+        && crate::CompositorClock::new().wait(100) == crate::ClockWaitOutcome::CompositorTick;
+    if has_active_desktop_dwm {
         let mut active = true;
         for _ in 0..resized.buffer_count {
             let _ = surface.wait_for_frame_latency(200).expect("pre-wait");
