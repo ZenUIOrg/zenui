@@ -29,6 +29,7 @@ use zenui_gpu::{
 };
 use zenui_style::cascade::FontSmoothingVal;
 
+use super::PlatformDevice;
 use super::atlas_pool::{
     ATLAS_DIM_F32, AtlasPageKind, MAX_TILE_DIM, SharedAtlasSamplers, ShelfLruAtlasPool,
 };
@@ -36,7 +37,6 @@ use super::color_glyph::{
     BitmapGlyphOutcome, ColrRasterOutcome, rasterize_lcd_spatial_tile, rasterize_tofu_mask_tile,
     try_decode_bitmap_glyph, try_rasterize_colr_glyph,
 };
-use super::wgpu_backend::WgpuDevice;
 use crate::icon::{IconElement, IconShape};
 
 #[path = "sdf_atlas_icon.rs"]
@@ -416,13 +416,16 @@ impl SdfMaskAtlas {
     }
 
     /// 惰性初始化并返回与图像管线共享的 `(nearest, linear)` 采样器对。
-    pub(super) fn ensure_shared_samplers(&mut self, device: &WgpuDevice) -> &SharedAtlasSamplers {
+    pub(super) fn ensure_shared_samplers(
+        &mut self,
+        device: &PlatformDevice,
+    ) -> &SharedAtlasSamplers {
         self.samplers
             .get_or_insert_with(|| SharedAtlasSamplers::new(device))
     }
 
     /// 冲刷三类多页图集池中的全部待上传瓦片并惰性建立对应页的 GPU 纹理与绑定组。
-    pub(super) fn flush_to_gpu(&mut self, device: &WgpuDevice, bgl: BindSlotLayoutId) {
+    pub(super) fn flush_to_gpu(&mut self, device: &PlatformDevice, bgl: BindSlotLayoutId) {
         if self.mask_pool.page_count() == 0
             && self.lcd_pool.page_count() == 0
             && self.color_pool.page_count() == 0

@@ -199,7 +199,7 @@ fn transparent_cpu() -> [u8; 4] {
 #[cfg(windows)]
 mod windows_gpu_probe {
     use zenui::{Runtime, view};
-    use zenui_render::gpu::WgpuBackend;
+    use zenui_render::gpu::PlatformBackend;
     use zenui_render::zenui_gpu::{
         ClearColor, ColorSpace, CommandRecorder, DeviceRequest, Extent3d, ExternalAlphaMode,
         ExternalOrientation, ExternalSyncKind, ExternalTextureDesc, LiveResourceCounts,
@@ -217,7 +217,9 @@ mod windows_gpu_probe {
 
     #[test]
     fn zenui_gpu_backend_clear_and_readback_roundtrip_leaves_zero_live_resources() {
-        let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        let Ok(device) =
+            PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+        else {
             eprintln!("skipping zenui-gpu backend probe: no adapter");
             return;
         };

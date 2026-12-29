@@ -268,6 +268,17 @@ impl CompositorClock {
         }
     }
 
+    /// 仅轻量探测当前操作系统是否支持 Win11 `DCompositionWaitForCompositorClock`，
+    /// 绝不在 Windows 10 上提前拉起后台 `DwmFlush` 线程。
+    #[must_use]
+    pub fn probe_mode() -> CompositorClockMode {
+        if Self::try_load_win11().is_some() {
+            CompositorClockMode::Win11CompositorClock
+        } else {
+            CompositorClockMode::Win10DwmFlushThread
+        }
+    }
+
     /// 返回当前生效的时钟实现模式。
     #[must_use]
     pub const fn mode(&self) -> CompositorClockMode {

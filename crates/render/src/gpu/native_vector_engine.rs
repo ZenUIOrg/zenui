@@ -17,6 +17,7 @@ use zenui_gpu::{
     TextureFormat, TextureId, TextureViewId,
 };
 
+use super::PlatformDevice;
 use super::clip_mask::{
     ClipMaskPool, ClipMaskSlot, VIEWPORT_UNIFORM_SIZE, ViewportClipParams,
     pack_viewport_uniform_full,
@@ -29,7 +30,6 @@ use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::ImageTextureCache;
 use super::sdf_pipeline::SPRITE_STRIDE;
 use super::sparse_strips::{SparseStripPipelines, UploadedSparseStrips};
-use super::wgpu_backend::WgpuDevice;
 #[cfg(test)]
 use crate::paint::PaintSink;
 use crate::scene::EffectId;
@@ -46,7 +46,7 @@ pub(super) struct PreparedInlineNative {
 
 /// 挂在 [`GpuRenderer`] 内的原生矢量、裁剪掩码与隔离混合层引擎（严格子先父后析构，单提交多次分派安全）。
 pub(super) struct NativeVectorEngine {
-    device: WgpuDevice,
+    device: PlatformDevice,
     format: TextureFormat,
     vp_bgl: BindSlotLayoutId,
     // 字段顺序严格子先父后：`iso`（其临时绑定组可引用 `clips.pages`）先于 `clips`
@@ -85,7 +85,7 @@ impl Drop for NativeVectorEngine {
 
 impl NativeVectorEngine {
     pub(super) fn new(
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         format: TextureFormat,
         vp_bgl: BindSlotLayoutId,
         atlas_bgl: BindSlotLayoutId,

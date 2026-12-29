@@ -21,13 +21,14 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DE
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 use zenui_gpu::{
-    BackendCapabilities, BufferId, BufferUsages, Extent3d, GpuError, ReadbackPixels,
-    TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureId, TextureUsages, UploadRingSlice,
+    BackendCapabilities, BufferId, BufferUsages, Extent3d, ExternalTextureDesc,
+    ExternalTextureHandle, GpuError, ReadbackPixels, TextureCopyOrigin, TextureDataLayout,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureId, TextureUsages, TextureViewId,
+    UploadRingSlice,
 };
 
 use crate::conv::{map_win32_error, to_dxgi_view_format};
-use crate::device::{Dx12Buffer, Dx12Device, PendingUploadOp, RetiredEntry};
+use crate::device::{Dx12Buffer, Dx12Device, Dx12ExternalTexture, PendingUploadOp, RetiredEntry};
 use crate::heaps::MappedUploadChunk;
 
 impl Dx12Device {
@@ -572,8 +573,15 @@ impl Dx12Device {
                 ),
             });
         }
+        if extent.depth_or_array_layers > 1 && layout.rows_per_image.is_none() {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from(
+                    "write_texture_region for 3D textures requires explicit rows_per_image",
+                ),
+            });
+        }
         let rows_per_image = layout.rows_per_image.unwrap_or(extent.height);
-        if extent.depth_or_array_layers > 1 && rows_per_image < extent.height {
+        if rows_per_image < extent.height {
             return Err(GpuError::InvalidDescriptor {
                 message: format!(
                     "write_texture_region rows_per_image {rows_per_image} < extent.height {}",
@@ -966,6 +974,58 @@ impl Dx12Device {
         Ok(arrived)
     }
 
+    /// 返回主命令队列最近一次提交（含上传、绘制、屏障与围栏信号）的单调围栏号。
+    #[must_use]
+    pub fn last_submitted_fence(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_submitted_fence
+    }
+
+    /// 在 `timeout_ms` 上限内等待主命令队列执行至指定围栏号 `target`（不额外发射队列信号），
+    /// 到达后顺带回收已完成围栏前的延迟释放资源（供 WARP 限深节拍使用）。
+    pub fn wait_fence(&self, target: u64, timeout_ms: u32) -> Result<bool, GpuError> {
+        if target == 0 {
+            return Ok(true);
+        }
+        let completed = self.completed_fence_value();
+        if completed == u64::MAX {
+            return Err(GpuError::DeviceLost {
+                message: String::from(
+                    "ID3D12Fence::GetCompletedValue returned u64::MAX (device removed)",
+                ),
+            });
+        }
+        if completed >= target {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.poll_retirements(completed);
+            return Ok(true);
+        }
+        let _submit_guard = self
+            .inner
+            .queue_submit_lock
+            .lock()
+            .expect("queue submit lock");
+        let arrived = self.wait_fence_value_locked(target, timeout_ms)?;
+        if arrived {
+            let done = self.completed_fence_value();
+            if done != u64::MAX {
+                let mut st = self.inner.state.lock().expect("dx12 state lock");
+                st.poll_retirements(done);
+            }
+        }
+        Ok(arrived)
+    }
+
+    /// 当底层 D3D12 硬件设备仍存活时执行无 panic 队列排空（用于解绑 DirectComposition 视觉或销毁交换链之前）。
+    pub fn drain_gpu_queue(&self, timeout_ms: u32) {
+        if self.is_hardware_device_alive() {
+            self.drain_queue_for_drop(timeout_ms);
+        }
+    }
+
     /// 面向 `Drop` 路径的无 panic 队列排空：不依赖待上传刷新、不 `.expect` 互斥锁，
     /// 直接向主命令队列发射围栏并在 `timeout_ms` 上限内等待完成并回收已退休资源。
     pub(crate) fn drain_queue_for_drop(&self, timeout_ms: u32) {
@@ -992,6 +1052,122 @@ impl Dx12Device {
                 st.poll_retirements(completed);
             }
         }
+    }
+
+    /// 登记外部纹理并绑定当前设备内的 [`TextureViewId`]（供 `sdf_image` 与 `SurfaceLease` 直接采样）。
+    pub fn register_external_texture_view(
+        &self,
+        desc: ExternalTextureDesc,
+        view: TextureViewId,
+    ) -> Result<ExternalTextureHandle, GpuError> {
+        if desc.width == 0 || desc.height == 0 {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: String::from("external texture dimensions must be non-zero"),
+            });
+        }
+        if let Some(crop) = desc.source_crop {
+            let x_ok = crop
+                .x
+                .checked_add(crop.width)
+                .is_some_and(|end| crop.width > 0 && end <= desc.width);
+            let y_ok = crop
+                .y
+                .checked_add(crop.height)
+                .is_some_and(|end| crop.height > 0 && end <= desc.height);
+            if !(x_ok && y_ok) {
+                return Err(GpuError::ExternalSurfaceInvalid {
+                    message: String::from("external texture source_crop is empty or out of bounds"),
+                });
+            }
+        }
+        let raw = self.alloc_raw_id();
+        let handle =
+            ExternalTextureHandle::new(raw, 1, self.inner.epoch).expect("non-zero external id");
+        let mut st = self.inner.state.lock().expect("dx12 state lock");
+        let Some(v) = st.texture_views.get(&view.raw()) else {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!("unknown texture view id {}", view.raw()),
+            });
+        };
+        if v.dimension != TextureDimension::D2 {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: String::from("external texture must be 2D"),
+            });
+        }
+        if !v.usage.contains(TextureUsages::TEXTURE_BINDING) {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: String::from("external texture missing TEXTURE_BINDING usage"),
+            });
+        }
+        if v.size.width != desc.width || v.size.height != desc.height || v.format != desc.format {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: String::from(
+                    "external texture descriptor dimensions or format do not match backing texture",
+                ),
+            });
+        }
+        let Some(tex) = st.textures.get(&v.texture_id.raw()) else {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: format!(
+                    "backing texture {} for external texture view has been destroyed",
+                    v.texture_id.raw()
+                ),
+            });
+        };
+        if tex.heap_class.is_some() {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: String::from(
+                    "transient placed-heap texture cannot be registered as an external texture",
+                ),
+            });
+        }
+        st.external_textures.insert(
+            raw,
+            Dx12ExternalTexture {
+                handle,
+                desc,
+                view: Some(view),
+                adopted_texture: None,
+            },
+        );
+        Ok(handle)
+    }
+
+    /// 校验外部纹理句柄仍属于当前设备纪元且底层视图存活，返回 `(TextureViewId, ExternalTextureDesc)`。
+    pub fn external_texture_view(
+        &self,
+        handle: ExternalTextureHandle,
+    ) -> Result<(TextureViewId, ExternalTextureDesc), GpuError> {
+        if handle.epoch() != self.inner.epoch {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: format!("external texture epoch mismatch ({})", handle.epoch().get()),
+            });
+        }
+        let st = self.inner.state.lock().expect("dx12 state lock");
+        let entry = st
+            .external_textures
+            .get(&handle.id())
+            .filter(|e| e.handle == handle)
+            .ok_or_else(|| GpuError::ExternalSurfaceInvalid {
+                message: format!(
+                    "external texture {} is unregistered or unbound",
+                    handle.id()
+                ),
+            })?;
+        let view = entry
+            .view
+            .filter(|v| {
+                st.texture_views
+                    .get(&v.raw())
+                    .is_some_and(|tv| st.textures.contains_key(&tv.texture_id.raw()))
+            })
+            .ok_or_else(|| GpuError::ExternalSurfaceInvalid {
+                message: format!(
+                    "external texture {} is unregistered or unbound",
+                    handle.id()
+                ),
+            })?;
+        Ok((view, entry.desc))
     }
 
     /// 按截止时间循环等待 `ID3D12Fence::GetCompletedValue() >= target`。

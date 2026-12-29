@@ -16,9 +16,9 @@ use zenui_gpu::{
 };
 use zenui_style::cascade::{MaskCompositeVal, MaskModeVal};
 
+use super::PlatformDevice;
 use super::aot_shaders::{self, AotShaderEntry};
 use super::filter_pipeline::{AtlasSlot, BindGroupCache, EdgeMode, PooledTexture, UniformStaging};
-use super::wgpu_backend::WgpuDevice;
 
 /// 连续闲置输出页修剪阈值（与 `filter_pipeline::IDLE_RECLAIM_FRAMES` 对齐）。
 const IDLE_TRIM_FRAMES: u32 = 60;
@@ -139,7 +139,7 @@ pub(super) enum S09PassKind {
 
 /// 挂在 [`super::filter_pipeline::FilterPipelines`] 内的 S09 蒙版与背景滤镜管线/瞬态纹理池。
 pub(super) struct S09Pipelines {
-    device: WgpuDevice,
+    device: PlatformDevice,
     format: TextureFormat,
     uniform_bgl_mask_comp: BindSlotLayoutId,
     uniform_bgl_apply_mask: BindSlotLayoutId,
@@ -203,7 +203,7 @@ impl S09Pipelines {
         }
     }
     pub(super) fn new(
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         format: TextureFormat,
         shared_uniform_buffer: BufferId,
         linear_sampler: SamplerId,
@@ -356,7 +356,7 @@ impl S09Pipelines {
     }
 
     fn create_uniform_bind_groups(
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         buffer: BufferId,
         linear_sampler: SamplerId,
         bgl_comp: BindSlotLayoutId,

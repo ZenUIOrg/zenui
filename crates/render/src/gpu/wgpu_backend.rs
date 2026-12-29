@@ -24,14 +24,12 @@ use zenui_gpu::{
 
 pub use super::wgpu_conv::adapter_info_from_wgpu;
 use super::wgpu_conv::{
-    capabilities_from_wgpu, gcd_u64, to_wgpu_address, to_wgpu_binding_type, to_wgpu_buffer_usages,
-    to_wgpu_color_targets, to_wgpu_depth_stencil, to_wgpu_dimension, to_wgpu_filter,
-    to_wgpu_format, to_wgpu_mipmap_filter, to_wgpu_stages, to_wgpu_texture_usages,
+    capabilities_from_wgpu, from_wgpu_format, gcd_u64, to_wgpu_address, to_wgpu_binding_type,
+    to_wgpu_buffer_usages, to_wgpu_color_targets, to_wgpu_depth_stencil, to_wgpu_dimension,
+    to_wgpu_filter, to_wgpu_format, to_wgpu_mipmap_filter, to_wgpu_stages, to_wgpu_texture_usages,
     to_wgpu_topology, to_wgpu_vertex_attributes, to_wgpu_view_dimension,
 };
-use super::wgpu_recorder::{
-    PassBuffer, WgpuBorrowedRecorder, WgpuCommandBuffer, WgpuCommandRecorder,
-};
+use super::wgpu_recorder::{PassBuffer, WgpuCommandBuffer, WgpuCommandRecorder};
 
 static NEXT_WGPU_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -328,34 +326,6 @@ impl WgpuDevice {
         self.with_tables_read(|t| t.textures.get(&id.raw()).cloned())
     }
 
-    /// 过渡期内部访问：取出句柄对应的 `wgpu::TextureView` 克隆。
-    #[must_use]
-    pub(crate) fn raw_texture_view(&self, id: TextureViewId) -> Option<wgpu::TextureView> {
-        self.with_tables_read(|t| t.texture_views.get(&id.raw()).cloned())
-    }
-
-    /// 临时将外部调用方传入的 `&wgpu::TextureView` 纳管为作用域 [`TextureViewId`]；离开作用域自动回收。
-    pub(crate) fn adopt_external_view(&self, view: &wgpu::TextureView) -> AdoptedTextureView {
-        let raw = self.alloc_raw_id();
-        self.with_tables_write(|t| t.texture_views.insert(raw, view.clone()));
-        AdoptedTextureView {
-            device: self.clone(),
-            id: TextureViewId::from_raw(raw).expect("non-zero id"),
-        }
-    }
-
-    /// 用调用方持有的 `&mut wgpu::CommandEncoder` 构造借用式 [`WgpuBorrowedRecorder`]。
-    pub(crate) fn borrow_recorder<'a>(
-        &self,
-        encoder: &'a mut wgpu::CommandEncoder,
-    ) -> WgpuBorrowedRecorder<'a> {
-        WgpuBorrowedRecorder {
-            device: self.clone(),
-            encoder,
-            pass_buf: PassBuffer::default(),
-        }
-    }
-
     fn adopt_surface_texture(
         &self,
         texture: wgpu::Texture,
@@ -464,25 +434,6 @@ impl WgpuDevice {
                 })
                 .collect()
         })
-    }
-}
-
-/// 临时纳管外部 `wgpu::TextureView` 的 RAII 守卫，确保退出作用域必回收句柄表槽位。
-pub(crate) struct AdoptedTextureView {
-    device: WgpuDevice,
-    id: TextureViewId,
-}
-
-impl AdoptedTextureView {
-    #[inline]
-    pub(crate) const fn id(&self) -> TextureViewId {
-        self.id
-    }
-}
-
-impl Drop for AdoptedTextureView {
-    fn drop(&mut self) {
-        self.device.destroy_texture_view(self.id);
     }
 }
 
@@ -685,6 +636,15 @@ impl RenderDevice for WgpuDevice {
 
     fn destroy_texture_view(&self, id: TextureViewId) {
         self.with_tables_write(|t| t.texture_views.remove(&id.raw()));
+    }
+
+    fn texture_view_info(&self, view: TextureViewId) -> Option<(TextureFormat, u32, u32)> {
+        self.with_tables_read(|t| {
+            let raw = t.texture_views.get(&view.raw())?;
+            let tex = raw.texture();
+            let fmt = from_wgpu_format(tex.format())?;
+            Some((fmt, tex.width(), tex.height()))
+        })
     }
 
     fn write_texture_region(

@@ -525,7 +525,7 @@ fn generate_aot_rust_module(
     );
     out.push_str("//!\n");
     out.push_str("//! 按目标平台条件嵌入对应原生字节码（Windows 嵌入 `.dxil`、macOS 嵌入 `.msl`、Linux 嵌入 `.spv`），\n");
-    out.push_str("//! 避免跨平台二进制体积膨胀；过渡期保留源 WGSL 供 `WgpuDevice` 消费。\n\n");
+    out.push_str("//! 避免跨平台二进制体积膨胀；非 Windows 过渡期保留源 WGSL 供 `WgpuDevice` 消费（Windows 置 `None`）。\n\n");
     out.push_str("use zenui_gpu::AotShaderPayload;\n\n");
 
     out.push_str("macro_rules! platform_dxil {\n");
@@ -561,6 +561,19 @@ fn generate_aot_rust_module(
     out.push_str("            Some(include_bytes!($path).as_slice())\n");
     out.push_str("        }\n");
     out.push_str("        #[cfg(any(target_os = \"windows\", target_os = \"macos\"))]\n");
+    out.push_str("        {\n");
+    out.push_str("            None\n");
+    out.push_str("        }\n");
+    out.push_str("    }};\n");
+    out.push_str("}\n\n");
+
+    out.push_str("macro_rules! platform_wgsl {\n");
+    out.push_str("    ($expr:expr) => {{\n");
+    out.push_str("        #[cfg(not(target_os = \"windows\"))]\n");
+    out.push_str("        {\n");
+    out.push_str("            Some($expr)\n");
+    out.push_str("        }\n");
+    out.push_str("        #[cfg(target_os = \"windows\")]\n");
     out.push_str("        {\n");
     out.push_str("            None\n");
     out.push_str("        }\n");
@@ -729,7 +742,7 @@ fn generate_aot_rust_module(
         let spv_rel = format!("../../shaders/aot/{}", rec.spirv.path);
         out.push_str(&format!("    msl: platform_msl!({msl_rel:?}),\n"));
         out.push_str(&format!("    spirv: platform_spirv!({spv_rel:?}),\n"));
-        out.push_str(&format!("    wgsl: Some({wgsl_expr}),\n"));
+        out.push_str(&format!("    wgsl: platform_wgsl!({wgsl_expr}),\n"));
         out.push_str("};\n\n");
     }
 

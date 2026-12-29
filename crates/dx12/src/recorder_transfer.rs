@@ -399,6 +399,10 @@ impl Dx12CommandRecorder {
             self.latch_invalid("copy_texture_to_buffer source region exceeds mip bounds");
             return;
         }
+        if layout.offset > dst_len {
+            self.latch_invalid("copy_texture_to_buffer offset exceeds destination buffer size");
+            return;
+        }
         if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
             return;
         }
@@ -407,7 +411,17 @@ impl Dx12CommandRecorder {
             self.latch_invalid("copy_texture_to_buffer bytes_per_row smaller than row width");
             return;
         }
+        if extent.depth_or_array_layers > 1 && layout.rows_per_image.is_none() {
+            self.latch_invalid(
+                "copy_texture_to_buffer for 3D textures requires explicit rows_per_image",
+            );
+            return;
+        }
         let rows_per_image = layout.rows_per_image.unwrap_or(extent.height);
+        if rows_per_image < extent.height {
+            self.latch_invalid("copy_texture_to_buffer rows_per_image smaller than extent.height");
+            return;
+        }
         if extent.depth_or_array_layers > 1 && rows_per_image != extent.height {
             self.latch_invalid(
                 "copy_texture_to_buffer for 3D textures requires rows_per_image == extent.height on D3D12",

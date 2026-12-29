@@ -86,7 +86,7 @@ fn shadcn_batch3b_form_inputs_field_and_native_select_gpu_pixels_light_dark_and_
     ] {
         let sc = Scene::build_with(&snap, viewport, env, &InteractionPaths::default())
             .expect("build batch3b scene");
-        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 600, 440);
+        let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 600, 440);
         let bg_pixel = px.at(2, 2);
         if name == "light" {
             light_bg = Some(bg_pixel);

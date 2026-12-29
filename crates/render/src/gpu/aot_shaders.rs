@@ -2,7 +2,7 @@
 //! 离线多后端 AOT 着色器制品表与完整性摘要（由 `xtask build-shaders` 自动生成）。
 //!
 //! 按目标平台条件嵌入对应原生字节码（Windows 嵌入 `.dxil`、macOS 嵌入 `.msl`、Linux 嵌入 `.spv`），
-//! 避免跨平台二进制体积膨胀；过渡期保留源 WGSL 供 `WgpuDevice` 消费。
+//! 避免跨平台二进制体积膨胀；非 Windows 过渡期保留源 WGSL 供 `WgpuDevice` 消费（Windows 置 `None`）。
 
 use zenui_gpu::AotShaderPayload;
 
@@ -39,6 +39,19 @@ macro_rules! platform_spirv {
             Some(include_bytes!($path).as_slice())
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            None
+        }
+    }};
+}
+
+macro_rules! platform_wgsl {
+    ($expr:expr) => {{
+        #[cfg(not(target_os = "windows"))]
+        {
+            Some($expr)
+        }
+        #[cfg(target_os = "windows")]
         {
             None
         }
@@ -175,7 +188,7 @@ pub const CLIP_MASK: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/clip_mask.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/clip_mask.spv"),
-    wgsl: Some(include_str!("clip_mask.wgsl")),
+    wgsl: platform_wgsl!(include_str!("clip_mask.wgsl")),
 };
 
 /// 离线 AOT 着色器 `filter_blur`。
@@ -219,7 +232,7 @@ pub const FILTER_BLUR: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/filter_blur.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/filter_blur.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("filter.wgsl"),
         include_str!("filter_blur.wgsl"),
     )),
@@ -266,7 +279,7 @@ pub const FILTER_COLOR: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/filter_color.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/filter_color.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("filter.wgsl"),
         include_str!("filter_color.wgsl"),
     )),
@@ -313,7 +326,7 @@ pub const FILTER_DROP_SHADOW: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/filter_drop_shadow.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/filter_drop_shadow.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("filter.wgsl"),
         include_str!("filter_drop_shadow.wgsl"),
     )),
@@ -360,7 +373,7 @@ pub const FILTER_SCALE: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/filter_scale.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/filter_scale.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("filter.wgsl"),
         include_str!("filter_scale.wgsl"),
     )),
@@ -421,7 +434,7 @@ pub const ISOLATION_BLEND: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/isolation_blend.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/isolation_blend.spv"),
-    wgsl: Some(include_str!("isolation_blend.wgsl")),
+    wgsl: platform_wgsl!(include_str!("isolation_blend.wgsl")),
 };
 
 /// 离线 AOT 着色器 `mask_affine_sample`。
@@ -465,7 +478,7 @@ pub const MASK_AFFINE_SAMPLE: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/mask_affine_sample.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/mask_affine_sample.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("filter.wgsl"),
         include_str!("mask_affine_sample.wgsl"),
     )),
@@ -512,7 +525,7 @@ pub const MASK_APPLY: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/mask_apply.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/mask_apply.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("filter.wgsl"),
         include_str!("mask_apply.wgsl"),
     )),
@@ -559,7 +572,7 @@ pub const MASK_COMPOSITE: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/mask_composite.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/mask_composite.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("filter.wgsl"),
         include_str!("mask_composite.wgsl"),
     )),
@@ -606,7 +619,7 @@ pub const SDF_CLEAR: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_clear.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_clear.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_clear.wgsl"),
     )),
@@ -653,7 +666,7 @@ pub const SDF_IMAGE: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_image.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_image.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_image.wgsl"),
     )),
@@ -700,7 +713,7 @@ pub const SDF_LAYER: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_layer.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_layer.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_layer.wgsl"),
     )),
@@ -747,7 +760,7 @@ pub const SDF_LCD_TEXT: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_lcd_text.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_lcd_text.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         "enable dual_source_blending;\n",
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_lcd_text.wgsl"),
@@ -795,7 +808,7 @@ pub const SDF_QUAD: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_quad.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_quad.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_quad.wgsl"),
     )),
@@ -842,7 +855,7 @@ pub const SDF_QUAD_DASHED: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_quad_dashed.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_quad_dashed.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_quad_dashed.wgsl"),
     )),
@@ -889,7 +902,7 @@ pub const SDF_SHADOW_BLUR_GL10: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_shadow_blur_gl10.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_shadow_blur_gl10.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_shadow_blur_gl10_hook.wgsl"),
         include_str!("sdf_shadow_blur.wgsl"),
@@ -937,7 +950,7 @@ pub const SDF_SHADOW_BLUR_LUT: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_shadow_blur_lut.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_shadow_blur_lut.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_shadow_blur_lut_hook.wgsl"),
         include_str!("sdf_shadow_blur.wgsl"),
@@ -985,7 +998,7 @@ pub const SDF_SHADOW_RING: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_shadow_ring.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_shadow_ring.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_shadow_ring.wgsl"),
     )),
@@ -1034,7 +1047,7 @@ pub const SDF_SHADOW_SHARP_OFFSET: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_shadow_sharp_offset.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_shadow_sharp_offset.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_shadow_sharp_offset.wgsl"),
     )),
@@ -1081,7 +1094,7 @@ pub const SDF_SPRITE: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_sprite.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sdf_sprite.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sdf_sprite.wgsl"),
     )),
@@ -1130,7 +1143,7 @@ pub const SPARSE_STRIPS_IMAGE: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sparse_strips_image.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sparse_strips_image.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sparse_strips.wgsl"),
         include_str!("sparse_strips_image.wgsl"),
@@ -1178,7 +1191,7 @@ pub const SPARSE_STRIPS_MAIN: AotShaderEntry = AotShaderEntry {
     ],
     msl: platform_msl!("../../shaders/aot/msl/sparse_strips_main.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/sparse_strips_main.spv"),
-    wgsl: Some(concat!(
+    wgsl: platform_wgsl!(concat!(
         include_str!("sdf_common.wgsl"),
         include_str!("sparse_strips.wgsl"),
         include_str!("sparse_strips_main.wgsl"),

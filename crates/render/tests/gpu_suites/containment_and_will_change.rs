@@ -5,9 +5,13 @@ use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode};
+use zenui_render::zenui_gpu::{
+    Extent3d, RenderDevice, TextureDescriptor, TextureFormat, TextureId, TextureUsages,
+    TextureViewDescriptor,
+};
 use zenui_render::{
     GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
-    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops_for_target, wgpu,
+    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops_for_target,
 };
 
 fn gpu_context() -> Option<GpuContext> {
@@ -55,56 +59,25 @@ impl Pixels {
     }
 }
 
-fn readback(ctx: &GpuContext, texture: &wgpu::Texture, width: u16, height: u16) -> Pixels {
-    let unpadded = u32::from(width) * 4;
-    let row =
-        unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("containment gpu readback"),
-        size: u64::from(row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
+fn readback(
+    ctx: &GpuContext,
+    texture: TextureId,
+    format: TextureFormat,
+    width: u16,
+    height: u16,
+) -> Pixels {
+    let rb = ctx
+        .readback_texture(
             texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(u32::from(height)),
-            },
-        },
-        wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-    );
-    ctx.queue().submit([encoder.finish()]);
-    buffer
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, |res| res.expect("map readback"));
-    ctx.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("gpu poll");
-    let data = buffer
-        .slice(..)
-        .get_mapped_range()
-        .expect("mapped bytes")
-        .to_vec();
-    buffer.unmap();
+            Extent3d::d2(u32::from(width), u32::from(height)),
+            format,
+        )
+        .expect("readback containment texture");
     Pixels {
-        data,
-        row,
-        width: u32::from(width),
-        height: u32::from(height),
+        data: rb.bytes,
+        row: rb.bytes_per_row,
+        width: rb.width,
+        height: rb.height,
     }
 }
 
@@ -115,28 +88,25 @@ fn render_full(
     width: u16,
     height: u16,
 ) -> Pixels {
-    let format = wgpu::TextureFormat::Bgra8Unorm;
-    let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("containment full target"),
-        size: wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = target.create_view(&Default::default());
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    renderer
-        .render(scene, &view, &mut encoder)
-        .expect("render full");
-    ctx.queue().submit([encoder.finish()]);
-    readback(ctx, &target, width, height)
+    let format = TextureFormat::Bgra8Unorm;
+    let dev = ctx.backend_device();
+    let target = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("containment full target"),
+            u32::from(width),
+            u32::from(height),
+            format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("create target");
+    let view = dev
+        .create_texture_view(target, &TextureViewDescriptor::default())
+        .expect("create view");
+    renderer.render_to_view(scene, view).expect("render full");
+    let px = readback(ctx, target, format, width, height);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(target);
+    px
 }
 
 fn path_to_root(snapshot: &PresentationSnapshot, target: NodeId) -> Vec<NodeId> {
@@ -168,7 +138,7 @@ fn path_to_root(snapshot: &PresentationSnapshot, target: NodeId) -> Vec<NodeId> 
 fn gpu_will_change_backdrop_root_vs_contain_paint_and_layout_passthrough_and_rounded_clip() {
     let Some(ctx) = gpu_context() else { return };
     let config =
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 320, 120).expect("target config");
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 320, 120).expect("target config");
     let mut renderer = GpuRenderer::new(&ctx, config);
 
     let mut app = Runtime::new();
@@ -282,7 +252,7 @@ fn gpu_will_change_backdrop_root_vs_contain_paint_and_layout_passthrough_and_rou
 fn gpu_will_change_opacity_tier1b_persistent_target_matches_full_render_pixel_for_pixel() {
     let Some(ctx) = gpu_context() else { return };
     let config =
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 200, 120).expect("target config");
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 200, 120).expect("target config");
     let mut renderer = GpuRenderer::new(&ctx, config);
 
     let mut app = Runtime::new();
@@ -324,11 +294,8 @@ fn gpu_will_change_opacity_tier1b_persistent_target_matches_full_render_pixel_fo
     )
     .expect("s0");
     let _ = paint.prepare(&s0);
-    let mut enc0 = ctx.device().create_command_encoder(&Default::default());
-    let st0 = renderer
-        .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut enc0)
+    let st0 = super::render_persistent(&ctx, &mut renderer, &s0, &mut paint, &mut persistent)
         .expect("render 0");
-    ctx.queue().submit([enc0.finish()]);
     persistent.commit_submitted(s0.build_id(), !st0.partial_encode());
     paint.commit();
 
@@ -349,11 +316,9 @@ fn gpu_will_change_opacity_tier1b_persistent_target_matches_full_render_pixel_fo
         );
         let _ = paint.prepare(&sc);
         let planned = planned_encode_ops_for_target(&sc, &paint, &persistent, 1.0);
-        let mut enc = ctx.device().create_command_encoder(&Default::default());
-        let rstats = renderer
-            .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut enc)
-            .expect("render persistent");
-        ctx.queue().submit([enc.finish()]);
+        let rstats =
+            super::render_persistent(&ctx, &mut renderer, &sc, &mut paint, &mut persistent)
+                .expect("render persistent");
         persistent.commit_submitted(sc.build_id(), !rstats.partial_encode());
         paint.commit();
         assert!(
@@ -366,7 +331,13 @@ fn gpu_will_change_opacity_tier1b_persistent_target_matches_full_render_pixel_fo
             "step {step} ops_encoded parity"
         );
 
-        let persistent_px = readback(&ctx, persistent.texture().expect("tex"), 200, 120);
+        let persistent_px = readback(
+            &ctx,
+            persistent.texture_id().expect("tex"),
+            TextureFormat::Bgra8Unorm,
+            200,
+            120,
+        );
         let oracle_scene = Scene::build_with(&snap, viewport, env, paths).expect("oracle");
         let oracle_px = render_full(&ctx, &mut renderer, &oracle_scene, 200, 120);
         let mut diffs = 0u32;

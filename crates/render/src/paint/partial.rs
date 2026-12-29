@@ -117,7 +117,7 @@ impl PartialEncodePlan {
     }
 }
 
-/// 纯 CPU 规划与统计本帧编码条目数（与 GPU `render_prepared_persistent` 共用同一份
+/// 纯 CPU 规划与统计本帧编码条目数（与 GPU `render_prepared_persistent_with_recorder` 共用同一份
 /// `plan_partial_encode` 与 `filter_graph::planned_resolved_filter_spans` 逻辑）。
 ///
 /// 按已提交、有效且无残留 `uncommitted_dirty` 的 [`crate::PersistentTarget`] 建模返回
@@ -147,7 +147,7 @@ pub fn planned_encode_ops(
 
 /// 结合真实 [`crate::PersistentTarget`] 事务状态（兼容性、有效位与 `uncommitted_dirty ∪ frame_damage` 合并）
 /// 纯 CPU 规划本帧将实际提交给 GPU 编码器的 `(ops_encoded, partial_encode)`，与
-/// `GpuRenderer::render_prepared_persistent` 的判定逻辑单源完全一致。
+/// `GpuRenderer::render_prepared_persistent_with_recorder` 的判定逻辑单源完全一致。
 pub fn planned_encode_ops_for_target(
     scene: &crate::scene::Scene,
     paint: &super::PaintCache,

@@ -3,10 +3,10 @@
 //! 外部纹理注册实测校验与 RGB/BGR 双源混合零反色）。
 
 use super::*;
+use crate::gpu::PlatformBackend;
 use crate::gpu::atlas_pool::AtlasPageKind;
 use crate::gpu::sdf_atlas::{AtlasSlot, GlyphSmoothingMode, SdfMaskAtlas};
 use crate::gpu::sdf_pipeline::{SPRITE_ATTRS, SPRITE_STRIDE, SdfPipelines};
-use crate::gpu::wgpu_backend::WgpuBackend;
 use skrifa::FontRef;
 use skrifa::charmap::Charmap;
 use zenui_gpu::{
@@ -17,7 +17,8 @@ use zenui_gpu::{
 
 #[test]
 fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
     // 创建 4×2 源纹理：左半 `[255, 0, 0, 128]`（直通半透红），右半 `[0, 255, 0, 255]`（绿）；
@@ -436,7 +437,8 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
 
 #[test]
 fn gpu_dual_source_lcd_rgb_vs_bgr_swizzles_only_spatial_coverage_not_foreground_color() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
     if !device.capabilities().dual_source_blending {

@@ -18,6 +18,7 @@ use zenui_gpu::{
     TextureFormat, TransientResourceRole,
 };
 
+use super::PlatformDevice;
 use super::aot_shaders::{self, AotShaderEntry};
 use super::filter_graph::{ScheduledPass, TexRole};
 pub(super) use super::filter_resources::{
@@ -26,7 +27,6 @@ pub(super) use super::filter_resources::{
 };
 #[cfg(test)]
 pub(super) use super::filter_resources::{compute_gaussian_linear_taps, compute_gaussian_weights};
-use super::wgpu_backend::WgpuDevice;
 
 /// 连续无滤镜帧数达到该阈值后自动释放离屏池化纹理，归还显存。
 const IDLE_RECLAIM_FRAMES: u32 = 60;
@@ -39,7 +39,7 @@ const SHADOW_UNIFORM_SIZE: u64 = 112;
 
 /// 渲染器持有的懒初始化 WGSL 滤镜管线与瞬态纹理池状态。
 pub(super) struct FilterPipelines {
-    device: WgpuDevice,
+    device: PlatformDevice,
     format: TextureFormat,
     linear_sampler: SamplerId,
     uniform_bgl_color: BindSlotLayoutId,
@@ -113,7 +113,7 @@ impl Drop for FilterPipelines {
 }
 
 impl FilterPipelines {
-    pub(super) fn new(device: &WgpuDevice, format: TextureFormat) -> Self {
+    pub(super) fn new(device: &PlatformDevice, format: TextureFormat) -> Self {
         let linear_sampler = device
             .create_sampler(&SamplerDescriptor {
                 label: Some("zenui filter linear sampler"),
@@ -322,7 +322,7 @@ impl FilterPipelines {
     }
 
     fn create_uniform_bind_groups(
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         buffer: BufferId,
         linear_sampler: SamplerId,
         bgl_color: BindSlotLayoutId,

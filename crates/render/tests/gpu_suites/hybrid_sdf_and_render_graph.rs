@@ -72,18 +72,15 @@ fn hybrid_sdf_rounded_borders_gradients_shadows_zorder_and_partial_parity() {
 
     let mut renderer = GpuRenderer::new(
         &context,
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 320, 220).expect("cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 320, 220).expect("cfg"),
     );
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
 
     // Frame 1: 全帧写入 PersistentTarget，验证原生 SDF 实例真实发射。
     {
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&sc1, &mut paint, &mut persistent, &mut encoder)
+        let stats = render_persistent(&context, &mut renderer, &sc1, &mut paint, &mut persistent)
             .expect("render frame 1");
-        context.queue().submit([encoder.finish()]);
         persistent.commit_submitted(1, !stats.partial_encode());
         paint.commit();
         let (quads, shadows) = renderer.last_sdf_instance_counts();
@@ -97,12 +94,7 @@ fn hybrid_sdf_rounded_borders_gradients_shadows_zorder_and_partial_parity() {
         );
     }
 
-    let px1 = Pixels::read(
-        &context,
-        persistent.texture().expect("persistent tex"),
-        320,
-        220,
-    );
+    let px1 = Pixels::read_persistent(&context, &persistent, 320, 220);
 
     // 验证 Post-SDF 红色悬浮块压在卡片文字之上（中心像素严格纯红）。
     assert_eq!(
@@ -151,11 +143,8 @@ fn hybrid_sdf_rounded_borders_gradients_shadows_zorder_and_partial_parity() {
     )
     .expect("sc2");
     {
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&sc2, &mut paint, &mut persistent, &mut encoder)
+        let stats = render_persistent(&context, &mut renderer, &sc2, &mut paint, &mut persistent)
             .expect("render frame 2 partial");
-        context.queue().submit([encoder.finish()]);
         persistent.commit_submitted(2, !stats.partial_encode());
         paint.commit();
         assert!(
@@ -173,13 +162,8 @@ fn hybrid_sdf_rounded_borders_gradients_shadows_zorder_and_partial_parity() {
             "partial encode of dynamic-card should only emit damaged SDF quads, got ({p_quads}, {p_shadows})"
         );
     }
-    let px2_partial = Pixels::read(
-        &context,
-        persistent.texture().expect("persistent tex"),
-        320,
-        220,
-    );
-    let px2_full = render(&context, &sc2, wgpu::TextureFormat::Bgra8Unorm, 320, 220);
+    let px2_partial = Pixels::read_persistent(&context, &persistent, 320, 220);
+    let px2_full = render(&context, &sc2, TextureFormat::Bgra8Unorm, 320, 220);
     assert_eq!(
         px2_partial.differing(&px2_full),
         Vec::new(),
@@ -193,13 +177,13 @@ fn hybrid_sdf_rounded_borders_gradients_shadows_zorder_and_partial_parity() {
 
     // 格式热切换 Bgra8Unorm -> Bgra8UnormSrgb：验证 SdfPipelines 按目标格式自动重建且正确渲染。
     renderer.resize(
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8UnormSrgb, 320, 220).expect("srgb cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8UnormSrgb, 320, 220).expect("srgb cfg"),
     );
     let px_srgb = render_into(
         &context,
         &mut renderer,
         &sc2,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Bgra8UnormSrgb,
         320,
         220,
     );
@@ -251,13 +235,13 @@ fn hybrid_sdf_partial_pill_mixed_radii_and_flush_clip_fractional_dpi() {
     let sc_1x = scene(&snap, 300.0, 220.0, 1.0);
     let mut renderer_1x = GpuRenderer::new(
         &context,
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 300, 220).expect("cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 300, 220).expect("cfg"),
     );
     let px_1x = render_into(
         &context,
         &mut renderer_1x,
         &sc_1x,
-        wgpu::TextureFormat::Bgra8Unorm,
+        TextureFormat::Bgra8Unorm,
         300,
         220,
     );
@@ -284,7 +268,7 @@ fn hybrid_sdf_partial_pill_mixed_radii_and_flush_clip_fractional_dpi() {
     // 像素 x=91（覆盖 [91.0, 92.0]）与纯红子盒相交面积恰为 0.5，在白底上必须混合为 [255, 128, 128]（±2 LSB），
     // 绝不能因 `cov * clip_cov` 二次相乘退化成 ~0.25 浅粉边（G/B ≈ 191）。
     let sc_15x = scene(&snap, 300.0, 220.0, 1.5);
-    let px_15x = render(&context, &sc_15x, wgpu::TextureFormat::Bgra8Unorm, 450, 330);
+    let px_15x = render(&context, &sc_15x, TextureFormat::Bgra8Unorm, 450, 330);
     let seam_px = px_15x.at(91, 220);
     assert!(
         seam_px[2] == 255 && (124..=132).contains(&seam_px[1]) && (124..=132).contains(&seam_px[0]),
@@ -345,25 +329,17 @@ fn hybrid_sdf_offscreen_filter_bleed_and_backdrop_partial_parity() {
 
     let mut renderer = GpuRenderer::new(
         &context,
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 300, 200).expect("cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 300, 200).expect("cfg"),
     );
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
     {
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&sc1, &mut paint, &mut persistent, &mut encoder)
+        let stats = render_persistent(&context, &mut renderer, &sc1, &mut paint, &mut persistent)
             .expect("frame 1");
-        context.queue().submit([encoder.finish()]);
         persistent.commit_submitted(1, !stats.partial_encode());
         paint.commit();
     }
-    let px1 = Pixels::read(
-        &context,
-        persistent.texture().expect("persistent tex"),
-        300,
-        200,
-    );
+    let px1 = Pixels::read_persistent(&context, &persistent, 300, 200);
     // drop-shadow 在 x=65 处可见纯蓝，而在被后绘红卡覆盖的 x=85 处必须为纯红（绝不可被 Pre-SDF 倒置到阴影下方）。
     assert_eq!(px1.at(65, 40), bgra([0, 0, 255, 255]));
     assert_eq!(px1.at(85, 40), bgra([255, 0, 0, 255]));
@@ -380,22 +356,14 @@ fn hybrid_sdf_offscreen_filter_bleed_and_backdrop_partial_parity() {
     )
     .expect("sc2");
     {
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&sc2, &mut paint, &mut persistent, &mut encoder)
+        let stats = render_persistent(&context, &mut renderer, &sc2, &mut paint, &mut persistent)
             .expect("frame 2 partial");
-        context.queue().submit([encoder.finish()]);
         persistent.commit_submitted(2, !stats.partial_encode());
         paint.commit();
         assert!(stats.partial_encode());
     }
-    let px2_partial = Pixels::read(
-        &context,
-        persistent.texture().expect("persistent tex"),
-        300,
-        200,
-    );
-    let px2_full = render(&context, &sc2, wgpu::TextureFormat::Bgra8Unorm, 300, 200);
+    let px2_partial = Pixels::read_persistent(&context, &persistent, 300, 200);
+    let px2_full = render(&context, &sc2, TextureFormat::Bgra8Unorm, 300, 200);
     assert_eq!(
         px2_partial.differing(&px2_full),
         Vec::new(),
@@ -444,11 +412,14 @@ fn hybrid_sdf_offscreen_filter_bleed_and_backdrop_partial_parity() {
     )
     .expect("bsc1");
     {
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&bsc1, &mut bd_paint, &mut bd_persistent, &mut encoder)
-            .expect("bd frame 1");
-        context.queue().submit([encoder.finish()]);
+        let stats = render_persistent(
+            &context,
+            &mut renderer,
+            &bsc1,
+            &mut bd_paint,
+            &mut bd_persistent,
+        )
+        .expect("bd frame 1");
         bd_persistent.commit_submitted(1, !stats.partial_encode());
         bd_paint.commit();
         assert_eq!(renderer.last_sdf_instance_counts(), (0, 0));
@@ -465,23 +436,21 @@ fn hybrid_sdf_offscreen_filter_bleed_and_backdrop_partial_parity() {
     )
     .expect("bsc2");
     {
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&bsc2, &mut bd_paint, &mut bd_persistent, &mut encoder)
-            .expect("bd frame 2 partial");
-        context.queue().submit([encoder.finish()]);
+        let stats = render_persistent(
+            &context,
+            &mut renderer,
+            &bsc2,
+            &mut bd_paint,
+            &mut bd_persistent,
+        )
+        .expect("bd frame 2 partial");
         bd_persistent.commit_submitted(2, !stats.partial_encode());
         bd_paint.commit();
         assert!(stats.partial_encode());
         assert_eq!(renderer.last_sdf_instance_counts(), (0, 0));
     }
-    let bd_partial = Pixels::read(
-        &context,
-        bd_persistent.texture().expect("bd persistent"),
-        300,
-        200,
-    );
-    let bd_full = render(&context, &bsc2, wgpu::TextureFormat::Bgra8Unorm, 300, 200);
+    let bd_partial = Pixels::read_persistent(&context, &bd_persistent, 300, 200);
+    let bd_full = render(&context, &bsc2, TextureFormat::Bgra8Unorm, 300, 200);
     assert_eq!(
         bd_partial.differing(&bd_full),
         Vec::new(),
@@ -527,18 +496,15 @@ fn hybrid_sdf_ops_count_and_calc_background_position_fallback() {
     let sc = scene(&snap, 200.0, 120.0, 1.0);
     let mut renderer = GpuRenderer::new(
         &context,
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 200, 120).expect("cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 200, 120).expect("cfg"),
     );
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
     let _ = paint.prepare(&sc);
     let (planned_ops, _) =
         zenui_render::planned_encode_ops_for_target(&sc, &paint, &persistent, 1.0);
-    let mut encoder = context.device().create_command_encoder(&Default::default());
-    let stats = renderer
-        .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut encoder)
+    let stats = render_persistent(&context, &mut renderer, &sc, &mut paint, &mut persistent)
         .expect("render pure sdf");
-    context.queue().submit([encoder.finish()]);
     assert_eq!(
         stats.ops_encoded(),
         planned_ops,
@@ -561,13 +527,13 @@ fn hybrid_sdf_ops_count_and_calc_background_position_fallback() {
     let sc_calc = scene(&snap_calc, 100.0, 40.0, 1.0);
     let mut r_calc = GpuRenderer::new(
         &context,
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 100, 40).expect("cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 100, 40).expect("cfg"),
     );
     let px_calc = render_into(
         &context,
         &mut r_calc,
         &sc_calc,
-        wgpu::TextureFormat::Bgra8Unorm,
+        TextureFormat::Bgra8Unorm,
         100,
         40,
     );
@@ -615,7 +581,7 @@ fn wave1_transformed_text_and_fractional_dpi_zero_radius_border() {
         &mut cache,
     )
     .expect("sc_t");
-    let px_t = render(&context, &sc_t, wgpu::TextureFormat::Bgra8Unorm, 160, 160);
+    let px_t = render(&context, &sc_t, TextureFormat::Bgra8Unorm, 160, 160);
     // 围绕中心 (80, 52) 顺时针旋转 90° 后，字符沿 x ≈ 80 向下延伸到 y > 85（未旋转则止步于 y <= 65）。
     let mut ink_below_85 = 0usize;
     for y in 85..135 {
@@ -650,7 +616,7 @@ fn wave1_transformed_text_and_fractional_dpi_zero_radius_border() {
         .expect("mount border seam scene");
     let snap_b = app_bd.presentation().expect("snap_b");
     let sc_b = scene(&snap_b, 100.0, 100.0, 1.5);
-    let px_b = render(&context, &sc_b, wgpu::TextureFormat::Bgra8Unorm, 150, 150);
+    let px_b = render(&context, &sc_b, TextureFormat::Bgra8Unorm, 150, 150);
     // 物理坐标 (15, 16) 位于左边框与顶边框交汇内部，绝不能因四矩形拆分产生浅灰白缝。
     let corner_px = px_b.at(15, 16);
     assert!(
@@ -688,13 +654,7 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
         .expect("mount sharp shadow");
     let snap_sharp = app_sharp.presentation().expect("snap_sharp");
     let sc_sharp = scene(&snap_sharp, 100.0, 100.0, 1.5);
-    let px_sharp = render(
-        &context,
-        &sc_sharp,
-        wgpu::TextureFormat::Bgra8Unorm,
-        150,
-        150,
-    );
+    let px_sharp = render(&context, &sc_sharp, TextureFormat::Bgra8Unorm, 150, 150);
 
     let shared_top = px_sharp.at(50, 16);
     assert_eq!(
@@ -716,24 +676,16 @@ fn hybrid_sdf_sharp_outer_shadow_exact_set_difference_and_large_arch_aa() {
     let render_sdf = |sc: &Scene, w: u16, h: u16| -> (Pixels, (u32, u32)) {
         let mut renderer = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, w, h).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, w, h).expect("cfg"),
         );
         let mut paint = PaintCache::new();
         let mut persistent = PersistentTarget::new();
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(sc, &mut paint, &mut persistent, &mut encoder)
+        let stats = render_persistent(&context, &mut renderer, sc, &mut paint, &mut persistent)
             .expect("render sdf");
-        context.queue().submit([encoder.finish()]);
         persistent.commit_submitted(1, !stats.partial_encode());
         paint.commit();
         let counts = renderer.last_sdf_instance_counts();
-        let pixels = Pixels::read(
-            &context,
-            persistent.texture().expect("persistent tex"),
-            w,
-            h,
-        );
+        let pixels = Pixels::read_persistent(&context, &persistent, w, h);
         (pixels, counts)
     };
 
@@ -1005,13 +957,13 @@ fn hybrid_sdf_analytical_tiny_circle_huge_radius_and_rotating_spinner_partial_pa
     let sc_geo = scene(&app_geo.presentation().expect("snap"), 240.0, 140.0, 1.0);
     let mut r_geo = GpuRenderer::new(
         &context,
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 240, 140).expect("cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 240, 140).expect("cfg"),
     );
     let px_geo = render_into(
         &context,
         &mut r_geo,
         &sc_geo,
-        wgpu::TextureFormat::Bgra8Unorm,
+        TextureFormat::Bgra8Unorm,
         240,
         140,
     );
@@ -1077,7 +1029,7 @@ fn hybrid_sdf_analytical_tiny_circle_huge_radius_and_rotating_spinner_partial_pa
     let snap = app_spin.presentation().expect("snap");
     let mut renderer = GpuRenderer::new(
         &context,
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 240, 120).expect("cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 240, 120).expect("cfg"),
     );
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
@@ -1085,22 +1037,16 @@ fn hybrid_sdf_analytical_tiny_circle_huge_radius_and_rotating_spinner_partial_pa
     // Frame 0 (`t=0`) 与 Frame 1 (`t=120ms`, `transform: none -> rotate`) 建立持久目标与叶变换树。
     let s0 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s0");
     {
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut encoder)
+        let stats = render_persistent(&context, &mut renderer, &s0, &mut paint, &mut persistent)
             .expect("frame 0");
-        context.queue().submit([encoder.finish()]);
         persistent.commit_submitted(1, !stats.partial_encode());
         paint.commit();
     }
     sc_cache.advance(Duration::from_millis(120));
     let s1 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s1");
     {
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut encoder)
+        let stats = render_persistent(&context, &mut renderer, &s1, &mut paint, &mut persistent)
             .expect("frame 1");
-        context.queue().submit([encoder.finish()]);
         persistent.commit_submitted(2, !stats.partial_encode());
         paint.commit();
     }
@@ -1113,24 +1059,16 @@ fn hybrid_sdf_analytical_tiny_circle_huge_radius_and_rotating_spinner_partial_pa
             sc.is_incremental_patch(),
             "spinner frame {frame_idx} (+{step_ms}ms) must stay on Tier-1C incremental patch"
         );
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut encoder)
+        let stats = render_persistent(&context, &mut renderer, &sc, &mut paint, &mut persistent)
             .expect("spinner partial");
-        context.queue().submit([encoder.finish()]);
         persistent.commit_submitted(frame_idx as u64 + 3, !stats.partial_encode());
         paint.commit();
         assert!(
             stats.partial_encode(),
             "spinner frame {frame_idx} (+{step_ms}ms) must take partial encode fast path"
         );
-        let partial_px = Pixels::read(
-            &context,
-            persistent.texture().expect("persistent tex"),
-            240,
-            120,
-        );
-        let full_px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 240, 120);
+        let partial_px = Pixels::read_persistent(&context, &persistent, 240, 120);
+        let full_px = render(&context, &sc, TextureFormat::Bgra8Unorm, 240, 120);
         assert_eq!(
             partial_px.differing(&full_px),
             Vec::new(),
@@ -1149,7 +1087,7 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
 
     let mut renderer = GpuRenderer::new(
         &context,
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 320, 220).expect("cfg"),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 320, 220).expect("cfg"),
     );
 
     // 1. 空场景（零绘制图元，仅视口清屏）：走纯 Tier-0 SDF 清屏快路径。
@@ -1170,7 +1108,7 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
             &context,
             &mut renderer,
             &sc_empty,
-            wgpu::TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8Unorm,
             320,
             220,
         );
@@ -1235,7 +1173,7 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
             &context,
             &mut renderer,
             &sc_ui,
-            wgpu::TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8Unorm,
             320,
             220,
         );
@@ -1323,31 +1261,22 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
         // Frame 0 & Frame 1 建立持久目标与旋转叶变换基线。
         let s0 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s0");
         {
-            let mut encoder = context.device().create_command_encoder(&Default::default());
-            let stats = renderer
-                .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut encoder)
-                .expect("opacity frame 0");
-            context.queue().submit([encoder.finish()]);
+            let stats =
+                render_persistent(&context, &mut renderer, &s0, &mut paint, &mut persistent)
+                    .expect("opacity frame 0");
             persistent.commit_submitted(1, !stats.partial_encode());
             paint.commit();
         }
         sc_cache.advance(Duration::from_millis(120));
         let s1 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s1");
         {
-            let mut encoder = context.device().create_command_encoder(&Default::default());
-            let stats = renderer
-                .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut encoder)
-                .expect("opacity frame 1");
-            context.queue().submit([encoder.finish()]);
+            let stats =
+                render_persistent(&context, &mut renderer, &s1, &mut paint, &mut persistent)
+                    .expect("opacity frame 1");
             persistent.commit_submitted(2, !stats.partial_encode());
             paint.commit();
         }
-        let mut prev_partial_px = Pixels::read(
-            &context,
-            persistent.texture().expect("persistent tex"),
-            320,
-            220,
-        );
+        let mut prev_partial_px = Pixels::read_persistent(&context, &persistent, 320, 220);
         let mut saw_frame_pixel_motion = false;
 
         for (frame_idx, step_ms) in [180_u64, 220, 300, 150, 210].into_iter().enumerate() {
@@ -1357,11 +1286,9 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
                 sc.is_incremental_patch(),
                 "opacity spinner frame {frame_idx} (+{step_ms}ms) must stay on Tier-1C"
             );
-            let mut encoder = context.device().create_command_encoder(&Default::default());
-            let stats = renderer
-                .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut encoder)
-                .expect("opacity spinner partial");
-            context.queue().submit([encoder.finish()]);
+            let stats =
+                render_persistent(&context, &mut renderer, &sc, &mut paint, &mut persistent)
+                    .expect("opacity spinner partial");
             persistent.commit_submitted(frame_idx as u64 + 3, !stats.partial_encode());
             paint.commit();
 
@@ -1379,13 +1306,8 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
                 "pure-SDF partial present must never allocate persistent scratch_texture"
             );
 
-            let partial_px = Pixels::read(
-                &context,
-                persistent.texture().expect("persistent tex"),
-                320,
-                220,
-            );
-            let full_px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 320, 220);
+            let partial_px = Pixels::read_persistent(&context, &persistent, 320, 220);
+            let full_px = render(&context, &sc, TextureFormat::Bgra8Unorm, 320, 220);
             assert_eq!(
                 partial_px.differing(&full_px),
                 Vec::new(),
@@ -1426,7 +1348,7 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
             &context,
             &mut renderer,
             &sc_blur,
-            wgpu::TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8Unorm,
             320,
             220,
         );
@@ -1482,39 +1404,30 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
         let snap = app.presentation().expect("snap");
         let mut renderer = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 220, 120).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 220, 120).expect("cfg"),
         );
         let mut paint = PaintCache::new();
         let mut persistent = PersistentTarget::new();
 
         let s0 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s0");
         {
-            let mut enc = context.device().create_command_encoder(&Default::default());
-            let st = renderer
-                .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut enc)
+            let st = render_persistent(&context, &mut renderer, &s0, &mut paint, &mut persistent)
                 .expect("s0");
-            context.queue().submit([enc.finish()]);
             persistent.commit_submitted(1, !st.partial_encode());
             paint.commit();
         }
         sc_cache.advance(Duration::from_millis(120));
         let s1 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s1");
         {
-            let mut enc = context.device().create_command_encoder(&Default::default());
-            let st = renderer
-                .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc)
+            let st = render_persistent(&context, &mut renderer, &s1, &mut paint, &mut persistent)
                 .expect("s1");
-            context.queue().submit([enc.finish()]);
             persistent.commit_submitted(2, !st.partial_encode());
             paint.commit();
         }
         // 连续 62 次同帧提交（空脏区）触发 `SdfOpacityScratch::note_idle_frame()` 回收。
         for i in 0..62_u64 {
-            let mut enc = context.device().create_command_encoder(&Default::default());
-            let st = renderer
-                .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc)
+            let st = render_persistent(&context, &mut renderer, &s1, &mut paint, &mut persistent)
                 .expect("idle frame");
-            context.queue().submit([enc.finish()]);
             persistent.commit_submitted(3 + i, !st.partial_encode());
             paint.commit();
         }
@@ -1523,23 +1436,15 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
         let s2 = Scene::build_cached(&snap, viewport, &env, &paths, &mut sc_cache).expect("s2");
         assert!(s2.is_incremental_patch());
         {
-            let mut enc = context.device().create_command_encoder(&Default::default());
-            let st = renderer
-                .render_prepared_persistent(&s2, &mut paint, &mut persistent, &mut enc)
+            let st = render_persistent(&context, &mut renderer, &s2, &mut paint, &mut persistent)
                 .expect("post-reclaim partial");
-            context.queue().submit([enc.finish()]);
             persistent.commit_submitted(100, !st.partial_encode());
             paint.commit();
             assert!(st.partial_encode());
             assert_eq!(renderer.last_sparse_strip_count(), 0);
         }
-        let partial_px = Pixels::read(
-            &context,
-            persistent.texture().expect("persistent tex"),
-            220,
-            120,
-        );
-        let full_px = render(&context, &s2, wgpu::TextureFormat::Bgra8Unorm, 220, 120);
+        let partial_px = Pixels::read_persistent(&context, &persistent, 220, 120);
+        let full_px = render(&context, &s2, TextureFormat::Bgra8Unorm, 220, 120);
         assert_eq!(
             partial_px.differing(&full_px),
             Vec::new(),
@@ -1569,16 +1474,9 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
         let sc = scene(&app_dash.presentation().expect("snap"), 120.0, 120.0, 1.0);
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 120, 120).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 120, 120).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            120,
-            120,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 120, 120);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "sharp 4px dashed box must stay pure Tier-0 SDF"
@@ -1618,16 +1516,9 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
         let sc = scene(&app_narrow.presentation().expect("snap"), 120.0, 40.0, 1.0);
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 120, 40).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 120, 40).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            120,
-            40,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 120, 40);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "narrow rounded-t-xl border-b-2 must stay pure Tier-0 SDF with exact outer ∩ inner SDF"
@@ -1687,16 +1578,9 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
         .expect("sc_ak");
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 160, 60).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 160, 60).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            160,
-            60,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 160, 60);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "colored AccessKey button must stay pure Tier-0 SDF"
@@ -1756,7 +1640,7 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
         let grp_id = snap.find_label("grp-op-icon").expect("grp icon").id();
         let mut renderer = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 160, 80).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 160, 80).expect("cfg"),
         );
         let mut paint = PaintCache::new();
         let mut persistent = PersistentTarget::new();
@@ -1774,11 +1658,9 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
             let s0 =
                 Scene::build_cached(&snap, viewport, &env, &idle_paths, &mut sc_cache).expect("s0");
             {
-                let mut enc = context.device().create_command_encoder(&Default::default());
-                let st = renderer
-                    .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut enc)
-                    .expect("s0");
-                context.queue().submit([enc.finish()]);
+                let st =
+                    render_persistent(&context, &mut renderer, &s0, &mut paint, &mut persistent)
+                        .expect("s0");
                 persistent.commit_submitted(gen_base * 10 + 1, !st.partial_encode());
                 paint.commit();
             }
@@ -1787,11 +1669,14 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
             let s_start = Scene::build_cached(&snap, viewport, &env, &hover_paths, &mut sc_cache)
                 .expect("s_start");
             {
-                let mut enc = context.device().create_command_encoder(&Default::default());
-                let st = renderer
-                    .render_prepared_persistent(&s_start, &mut paint, &mut persistent, &mut enc)
-                    .expect("s_start");
-                context.queue().submit([enc.finish()]);
+                let st = render_persistent(
+                    &context,
+                    &mut renderer,
+                    &s_start,
+                    &mut paint,
+                    &mut persistent,
+                )
+                .expect("s_start");
                 persistent.commit_submitted(gen_base * 10 + 2, !st.partial_encode());
                 paint.commit();
             }
@@ -1803,21 +1688,14 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
                 "{case_name}: mid-transition frame must take Tier-1B incremental patch"
             );
             {
-                let mut enc = context.device().create_command_encoder(&Default::default());
-                let st = renderer
-                    .render_prepared_persistent(&s_mid, &mut paint, &mut persistent, &mut enc)
-                    .expect("s_mid");
-                context.queue().submit([enc.finish()]);
+                let st =
+                    render_persistent(&context, &mut renderer, &s_mid, &mut paint, &mut persistent)
+                        .expect("s_mid");
                 persistent.commit_submitted(gen_base * 10 + 3, !st.partial_encode());
                 paint.commit();
             }
-            let partial_px = Pixels::read(
-                &context,
-                persistent.texture().expect("persistent tex"),
-                160,
-                80,
-            );
-            let full_px = render(&context, &s_mid, wgpu::TextureFormat::Bgra8Unorm, 160, 80);
+            let partial_px = Pixels::read_persistent(&context, &persistent, 160, 80);
+            let full_px = render(&context, &s_mid, TextureFormat::Bgra8Unorm, 160, 80);
             assert_eq!(
                 partial_px.differing(&full_px),
                 Vec::new(),
@@ -1855,16 +1733,9 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         let sc = scene(&app.presentation().expect("snap"), 120.0, 120.0, 1.0);
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 120, 120).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 120, 120).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            120,
-            120,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 120, 120);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "rounded 2px dashed box must stay pure Tier-0 SDF"
@@ -1897,16 +1768,9 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         let sc = scene(&app.presentation().expect("snap"), 40.0, 40.0, 1.0);
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 40, 40).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 40, 40).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            40,
-            40,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 40, 40);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "odd-diameter rounded-full dashed circle must stay pure Tier-0 SDF"
@@ -1953,16 +1817,9 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         let sc = scene(&app.presentation().expect("snap"), 120.0, 80.0, 1.25);
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 150, 100).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 150, 100).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            150,
-            100,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 150, 100);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "1.25x DPI sharp dashed box must stay pure Tier-0 SDF"
@@ -1997,16 +1854,9 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         let sc = scene(&app.presentation().expect("snap"), 120.0, 80.0, 1.25);
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 150, 100).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 150, 100).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            150,
-            100,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 150, 100);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "1.25x DPI rounded dashed box must stay pure Tier-0 SDF"
@@ -2044,16 +1894,9 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         let sc = scene(&app.presentation().expect("snap"), 140.0, 100.0, 1.0);
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 140, 100).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 140, 100).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            140,
-            100,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 140, 100);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "sharp 3px dashed butt-cap and miter boxes must stay pure Tier-0 SDF"
@@ -2117,16 +1960,9 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         let sc = scene(&app.presentation().expect("snap"), 120.0, 32.0, 1.25);
         let mut r = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 150, 40).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 150, 40).expect("cfg"),
         );
-        let px = render_into(
-            &context,
-            &mut r,
-            &sc,
-            wgpu::TextureFormat::Bgra8Unorm,
-            150,
-            40,
-        );
+        let px = render_into(&context, &mut r, &sc, TextureFormat::Bgra8Unorm, 150, 40);
         assert!(
             r.last_sparse_strip_count() == 0 && r.last_isolation_layer_count() == 0,
             "1.25x DPI narrow rounded-t-xl border-b-2 must stay pure Tier-0 SDF"
@@ -2161,7 +1997,7 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             })
             .expect("mount asym-t");
         let sc = scene(&app_asym.presentation().expect("snap"), 120.0, 40.0, 1.0);
-        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 120, 40);
+        let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 120, 40);
         assert_eq!(
             px.at(13, 14),
             [255, 255, 255, 255],
@@ -2190,7 +2026,7 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
             32.0,
             1.25,
         );
-        let px125 = render(&context, &sc125, wgpu::TextureFormat::Bgra8Unorm, 150, 40);
+        let px125 = render(&context, &sc125, TextureFormat::Bgra8Unorm, 150, 40);
         assert_eq!(
             px125.at(6, 17),
             [255, 255, 255, 255],
@@ -2216,13 +2052,13 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         let sc_out = scene(&app_out.presentation().expect("snap"), 32.0, 32.0, 1.0);
         let mut r_out = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 32, 32).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 32, 32).expect("cfg"),
         );
         let px_out = render_into(
             &context,
             &mut r_out,
             &sc_out,
-            wgpu::TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8Unorm,
             32,
             32,
         );
@@ -2255,13 +2091,13 @@ fn stage2_r2_dashed_border_and_fractional_dpi_regressions() {
         let sc_rw = scene(&app_r_eq_w.presentation().expect("snap"), 60.0, 60.0, 1.5);
         let mut r_rw = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 90, 90).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 90, 90).expect("cfg"),
         );
         let px_rw = render_into(
             &context,
             &mut r_rw,
             &sc_rw,
-            wgpu::TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8Unorm,
             90,
             90,
         );

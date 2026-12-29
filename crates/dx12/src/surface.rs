@@ -14,11 +14,11 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_TYPE, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT, DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS,
-    DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain3,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT,
+    DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain3,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
@@ -40,7 +40,17 @@ const PRESENT_SYNC_WAIT_TIMEOUT_MS: u32 = 200;
 const PRESENT_BACKPRESSURE_TIMEOUT_NOSYNC: Duration = Duration::from_millis(50);
 /// 队列饱和重试时的短暂休眠间隔，避免空转占满 CPU。
 const PRESENT_BACKPRESSURE_POLL_SLEEP: Duration = Duration::from_millis(2);
-/// 交换链创建与 `ResizeBuffers` 必须一致保持的标志集。
+/// 单次 `Present1` 调用的可观测结果，明确区分真正入队翻转与推迟/遮挡。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentOutcome {
+    /// `Present1` 返回 `S_OK`，后备缓冲已入队翻转且内部序列号已推进。
+    Presented,
+    /// 因 `DXGI_STATUS_OCCLUDED`、`DXGI_ERROR_WAS_STILL_DRAWING`、帧延迟信号量超时或裁剪后空脏区，
+    /// 本次未向屏幕翻转；未提交脏区已保留在表面状态机中待后续重试。
+    Deferred,
+}
+
+/// 交换链创建与 `ResizeBuffers` 必须一致保持的标志集（`FLIP_SEQUENTIAL` 可等待低延迟模式）。
 const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
 /// 封装 `IDXGISwapChain2::GetFrameLatencyWaitableObject` 返回的内核句柄，析构时自动 `CloseHandle`。
@@ -149,12 +159,14 @@ impl Drop for Dx12SurfaceFrame {
     }
 }
 
-/// 原生 DXGI `FLIP_SEQUENTIAL` 呈现表面（支持 DirectComposition 与 HWND 两种创建路径）。
+/// 原生 DXGI `FLIP_SEQUENTIAL` / `FLIP_DISCARD` 呈现表面（支持 DirectComposition 与 HWND 创建路径）。
 pub struct Dx12Surface {
     /// 字段顺序不可调换：`back_buffers` 与 `waitable` 先于 `swap_chain` 释放，`swap_chain` 先于 `device` 释放。
     back_buffers: Vec<ID3D12Resource>,
-    waitable: WaitableHandle,
+    waitable: Option<WaitableHandle>,
     swap_chain: IDXGISwapChain3,
+    swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
+    is_flip_discard: bool,
     /// 当前是否已为下一帧持有 1 枚 DXGI 帧延迟信号量许可（幂等防重入且在 `OCCLUDED`/错误时保留）。
     frame_latency_permit_held: bool,
     config: SurfaceConfig,
@@ -164,16 +176,16 @@ pub struct Dx12Surface {
 
 impl Drop for Dx12Surface {
     fn drop(&mut self) {
-        // 释放后备缓冲、可等待句柄与交换链前执行无 panic 队列排空，确保在途 `Present1` 与状态迁移不再引用后备缓冲。
-        if self.device.poll_device_loss().is_none() {
-            self.device.drain_queue_for_drop(5_000);
-        }
+        // 释放后备缓冲、可等待句柄与交换链前执行无 panic 队列排空（严格按底层硬件设备存活判定，
+        // 不因软件注入的 `notify_device_lost` 跳过排空导致仍在执行的 GPU 命令访问已释放后备缓冲）。
+        self.drain_gpu_queue(5_000);
         self.back_buffers.clear();
     }
 }
 
 impl Dx12Surface {
-    /// 创建供 DirectComposition (`IDCompositionVisual::SetContent`) 使用的合成交换链表面。
+    /// 创建供 DirectComposition (`IDCompositionVisual::SetContent`) 使用的 `FLIP_SEQUENTIAL` 合成交换链表面
+    /// （适用于可见硬件主窗口，支持精确 `R_cur` `Present1(pDirtyRects)` 局部呈现）。
     ///
     /// 调用方须在首次 `Present1` 前将 [`Self::raw_swap_chain`] 绑定至有效的 `IDCompositionVisual`
     /// 并经 `IDCompositionDevice::Commit` 提交视觉树；无桌面合成器的无头服务器环境下向未挂接的
@@ -182,9 +194,39 @@ impl Dx12Surface {
         device: &Dx12Device,
         config: SurfaceConfig,
     ) -> Result<Self, GpuError> {
+        Self::create_composition_with_effect(device, config, false)
+    }
+
+    /// 创建供 DirectComposition 使用的 `FLIP_DISCARD`（Mailbox）合成交换链表面。
+    ///
+    /// 适用于始终执行 `sync_interval = 0` 全帧呈现的 WARP 软件适配器、隐藏宿主窗口、
+    /// 4×4 防闪烁底衬与离载精灵图集：未消费的旧翻转帧由 DXGI 自动丢弃，不会在无 DWM 合成器的
+    /// 隐藏/无头环境因 FIFO 翻转队列饱和而发生背压堆积或挂起。
+    pub fn create_for_composition_discard(
+        device: &Dx12Device,
+        config: SurfaceConfig,
+    ) -> Result<Self, GpuError> {
+        Self::create_composition_with_effect(device, config, true)
+    }
+
+    fn create_composition_with_effect(
+        device: &Dx12Device,
+        config: SurfaceConfig,
+        is_flip_discard: bool,
+    ) -> Result<Self, GpuError> {
+        if let Some(reason) = device.poll_device_loss() {
+            return Err(GpuError::DeviceLost {
+                message: reason.message,
+            });
+        }
         validate_surface_config(&config)?;
-        let desc = build_swap_chain_desc(&config, DXGI_SCALING_STRETCH);
-        // SAFETY: `device.dxgi_factory()` 与 `device.raw_command_queue()` 均有效；创建 FLIP_SEQUENTIAL 合成交换链。
+        let flags = if is_flip_discard {
+            DXGI_SWAP_CHAIN_FLAG(0)
+        } else {
+            SWAP_CHAIN_FLAGS
+        };
+        let desc = build_swap_chain_desc(&config, DXGI_SCALING_STRETCH, is_flip_discard, flags);
+        // SAFETY: `device.dxgi_factory()` 与 `device.raw_command_queue()` 均有效；创建合成交换链。
         let swap_chain: IDXGISwapChain3 = unsafe {
             let sc1 = device
                 .dxgi_factory()
@@ -193,10 +235,10 @@ impl Dx12Surface {
             sc1.cast()
                 .map_err(|e| map_win32_error("IDXGISwapChain1 -> IDXGISwapChain3", e))?
         };
-        Self::finish_init(device.clone(), swap_chain, config)
+        Self::finish_init(device.clone(), swap_chain, config, is_flip_discard, flags)
     }
 
-    /// 创建绑定至已有 Win32 `HWND` 的交换链表面。
+    /// 创建绑定至已有 Win32 `HWND` 的 `FLIP_SEQUENTIAL` 交换链表面。
     ///
     /// # Safety
     /// 调用方须保证 `hwnd` 为有效窗口句柄且在本 `Dx12Surface` 整个存活期内保持存活。
@@ -205,6 +247,11 @@ impl Dx12Surface {
         hwnd: HWND,
         config: SurfaceConfig,
     ) -> Result<Self, GpuError> {
+        if let Some(reason) = device.poll_device_loss() {
+            return Err(GpuError::DeviceLost {
+                message: reason.message,
+            });
+        }
         validate_surface_config(&config)?;
         if matches!(config.alpha_mode, SurfaceAlphaMode::PreMultiplied) {
             return Err(GpuError::InvalidDescriptor {
@@ -213,7 +260,7 @@ impl Dx12Surface {
                 ),
             });
         }
-        let desc = build_swap_chain_desc(&config, DXGI_SCALING_NONE);
+        let desc = build_swap_chain_desc(&config, DXGI_SCALING_NONE, false, SWAP_CHAIN_FLAGS);
         // SAFETY: 调用方已保证 `hwnd` 有效且存活；工厂与命令队列均由 `device` 持有。
         let swap_chain: IDXGISwapChain3 = unsafe {
             let sc1 = device
@@ -223,19 +270,30 @@ impl Dx12Surface {
             sc1.cast()
                 .map_err(|e| map_win32_error("IDXGISwapChain1 -> IDXGISwapChain3", e))?
         };
-        Self::finish_init(device.clone(), swap_chain, config)
+        Self::finish_init(device.clone(), swap_chain, config, false, SWAP_CHAIN_FLAGS)
     }
 
     fn finish_init(
         device: Dx12Device,
         swap_chain: IDXGISwapChain3,
         config: SurfaceConfig,
+        is_flip_discard: bool,
+        swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
     ) -> Result<Self, GpuError> {
-        let waitable = WaitableHandle::from_swap_chain(&swap_chain, config.buffer_count)?;
+        let waitable = if is_flip_discard {
+            None
+        } else {
+            Some(WaitableHandle::from_swap_chain(
+                &swap_chain,
+                config.buffer_count,
+            )?)
+        };
         let mut surface = Self {
             back_buffers: Vec::new(),
             waitable,
             swap_chain,
+            swap_chain_flags,
+            is_flip_discard,
             frame_latency_permit_held: false,
             config,
             damage_tracker: FlipSequentialDamageTracker::new(
@@ -249,15 +307,26 @@ impl Dx12Surface {
         Ok(surface)
     }
 
+    /// 当底层 D3D12 硬件设备仍存活时排空本表面关联设备的主命令队列。
+    ///
+    /// 宿主在解除 `IDCompositionVisual::SetContent` 绑定并 `Commit` 之前必须先调用本方法，
+    /// 防止在途合成翻转包在无头 WARP 上被孤立并永久阻塞 COM 释放。
+    pub fn drain_gpu_queue(&self, timeout_ms: u32) {
+        self.device.drain_gpu_queue(timeout_ms);
+    }
+
     /// 显式有界等待 DXGI 帧延迟信号量（`true` 表示翻转队列已有空闲槽位，`false` 表示超时）。
     ///
     /// 本方法幂等记录已获取的帧延迟许可；同一帧后续调用 `present` / `present_with_damage`
     /// 会直接消费该许可而不再重复扣除内核信号量，避免双重等待导致的永久饥饿。
     pub fn wait_for_frame_latency(&mut self, timeout_ms: u32) -> Result<bool, GpuError> {
+        let Some(waitable) = self.waitable.as_ref() else {
+            return Ok(true);
+        };
         if self.frame_latency_permit_held {
             return Ok(true);
         }
-        let acquired = self.waitable.wait(timeout_ms)?;
+        let acquired = waitable.wait(timeout_ms)?;
         if acquired {
             self.frame_latency_permit_held = true;
         }
@@ -289,6 +358,9 @@ impl Dx12Surface {
         frame_damage: &[RectU32],
         sync_interval: u32,
     ) -> PresentPlan {
+        if self.is_flip_discard {
+            return PresentPlan::FullFrame;
+        }
         self.damage_tracker.plan_present(
             frame.buffer_index as usize,
             frame_damage,
@@ -308,15 +380,15 @@ impl Dx12Surface {
     /// 而在呈现成功后仅将本帧 `PersistentTarget` 实际增量 `effective_frame_damage` 写入 `committed_damage_ring`。
     ///
     /// 当 `r_cur_dirty_rects` 为空时执行全帧呈现（`DirtyRectsCount = 0`），并在 `effective_frame_damage`
-    /// 为空时自动按全屏范围登记历史增量。
+    /// 为空时自动按全屏范围登记历史增量；显式返回 [`PresentOutcome`] 以区分真正入队翻转与推迟/遮挡。
     pub fn present_with_damage(
         &mut self,
         frame: Dx12SurfaceFrame,
         effective_frame_damage: &[RectU32],
         r_cur_dirty_rects: &[RectU32],
         sync_interval: u32,
-    ) -> Result<(), GpuError> {
-        let is_full_frame = r_cur_dirty_rects.is_empty();
+    ) -> Result<PresentOutcome, GpuError> {
+        let is_full_frame = self.is_flip_discard || r_cur_dirty_rects.is_empty();
         let full_rect = [RectU32::new(0, 0, self.config.width, self.config.height)];
         let eff = if is_full_frame && effective_frame_damage.is_empty() {
             &full_rect[..]
@@ -329,8 +401,18 @@ impl Dx12Surface {
             r_cur_dirty_rects,
             sync_interval,
             is_full_frame,
-            true,
+            !self.is_flip_discard,
         )
+    }
+
+    /// 执行全帧呈现并显式返回 [`PresentOutcome`]（供直写交换链、4×4 底衬与离载图集调用）。
+    pub fn present_full(
+        &mut self,
+        frame: Dx12SurfaceFrame,
+        sync_interval: u32,
+    ) -> Result<PresentOutcome, GpuError> {
+        let full = [RectU32::new(0, 0, self.config.width, self.config.height)];
+        self.present_internal(frame, &full, &[], sync_interval, true, false)
     }
 
     fn present_internal(
@@ -341,7 +423,7 @@ impl Dx12Surface {
         sync_interval: u32,
         is_full_frame: bool,
         record_in_ring: bool,
-    ) -> Result<(), GpuError> {
+    ) -> Result<PresentOutcome, GpuError> {
         if frame.device.epoch() != self.device.epoch() {
             // 交由 `Dx12SurfaceFrame::drop` 恢复原设备上的 `PRESENT` 状态后再销毁句柄。
             drop(frame);
@@ -358,6 +440,13 @@ impl Dx12Surface {
                 message: format!("DXGI sync_interval {sync_interval} exceeds maximum 4"),
             });
         }
+        if let Some(reason) = self.device.poll_device_loss() {
+            drop(frame);
+            self.damage_tracker.reset_all();
+            return Err(GpuError::DeviceLost {
+                message: reason.message,
+            });
+        }
         let transition_res = self
             .device
             .ensure_texture_state_on_queue(frame.texture, D3D12_RESOURCE_STATE_PRESENT);
@@ -367,7 +456,8 @@ impl Dx12Surface {
 
         let sw = self.config.width;
         let sh = self.config.height;
-        let force_full_frame = is_full_frame
+        let force_full_frame = self.is_flip_discard
+            || is_full_frame
             || !self.damage_tracker.is_fully_warmed()
             || sync_interval == 0
             || matches!(self.config.alpha_mode, SurfaceAlphaMode::PreMultiplied);
@@ -400,7 +490,7 @@ impl Dx12Surface {
         if !force_full_frame && rects.is_empty() {
             self.damage_tracker
                 .note_present_deferred(effective_frame_damage, (sw, sh));
-            return Ok(());
+            return Ok(PresentOutcome::Deferred);
         }
 
         let dxgi_params = DXGI_PRESENT_PARAMETERS {
@@ -414,14 +504,18 @@ impl Dx12Surface {
             pScrollOffset: ptr::null_mut(),
         };
 
-        // 严格遵守 DXGI 规范：`DXGI_PRESENT_DO_NOT_WAIT` 仅合法于 `sync_interval == 0`；
-        // `sync_interval >= 1` 先经可等待帧延迟对象执行幂等有界门控，再以 `DXGI_PRESENT(0)` 呈现。
-        // 两条路径均在 `Present1` 之前获取许可（`sync_interval == 0` 为 0ms 非阻塞），且仅在返回 `S_OK`
-        // 真正入队翻转时清零 `frame_latency_permit_held`，遇 `OCCLUDED`/错误保留许可以防信号量泄漏。
-        let hr = if sync_interval == 0 {
+        // `FLIP_DISCARD`（Mailbox）无帧延迟等待信号量，直接以 `DXGI_PRESENT(0)` 丢弃未消费旧帧；
+        // `FLIP_SEQUENTIAL` 严格遵守 DXGI 规范：`sync_interval == 0` 使用 `DXGI_PRESENT_DO_NOT_WAIT`
+        // 并配对 0ms 幂等许可获取，`sync_interval >= 1` 先经可等待信号量有界门控再 `DXGI_PRESENT(0)`。
+        let hr = if self.is_flip_discard {
+            // SAFETY: `dxgi_params.pDirtyRects` 为空且 `swap_chain` 有效。
+            unsafe {
+                self.swap_chain
+                    .Present1(sync_interval, DXGI_PRESENT(0), &dxgi_params)
+            }
+        } else if sync_interval == 0 {
             let deadline = Instant::now() + PRESENT_BACKPRESSURE_TIMEOUT_NOSYNC;
             let res = loop {
-                // 每次尝试前执行 0ms 幂等非阻塞许可获取，确保背压重试期间释放的槽位也被准确配对。
                 let _ = self.wait_for_frame_latency(0);
                 // SAFETY: `dxgi_params.pDirtyRects` 在 `Present1` 调用期间存活且数量精确匹配。
                 let attempt = unsafe {
@@ -441,7 +535,7 @@ impl Dx12Surface {
             if !self.wait_for_frame_latency(PRESENT_SYNC_WAIT_TIMEOUT_MS)? {
                 self.damage_tracker
                     .note_present_deferred(effective_frame_damage, (sw, sh));
-                return Ok(());
+                return Ok(PresentOutcome::Deferred);
             }
             // SAFETY: `dxgi_params.pDirtyRects` 在 `Present1` 调用期间存活且数量精确匹配。
             let res = unsafe {
@@ -459,11 +553,12 @@ impl Dx12Surface {
         {
             self.damage_tracker
                 .note_present_deferred(effective_frame_damage, (sw, sh));
-            return Ok(());
+            return Ok(PresentOutcome::Deferred);
         }
         if hr == DXGI_ERROR_DEVICE_REMOVED
             || hr == DXGI_ERROR_DEVICE_RESET
             || hr == DXGI_ERROR_DEVICE_HUNG
+            || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR
         {
             self.damage_tracker.reset_all();
             return Err(GpuError::DeviceLost {
@@ -472,6 +567,11 @@ impl Dx12Surface {
         }
         if hr.is_err() {
             self.damage_tracker.reset_all();
+            if let Some(reason) = self.device.poll_device_loss() {
+                return Err(GpuError::DeviceLost {
+                    message: reason.message,
+                });
+            }
             self.damage_tracker
                 .note_present_deferred(effective_frame_damage, (sw, sh));
             return Err(GpuError::Validation {
@@ -479,18 +579,16 @@ impl Dx12Surface {
             });
         }
 
-        // 仅在 `Present1` 返回 `S_OK` 后推进状态机；若经由通用 trait 传入未区分 `R_cur`/增量的局部矩形，重置状态机避免污染环。
-        if record_in_ring {
-            self.damage_tracker.commit_present_ok(
-                cur_buf,
-                effective_frame_damage,
-                sync_interval,
-                (sw, sh),
-            );
+        // 仅在 `Present1` 返回 `S_OK` 后推进状态机并清空 `uncommitted_dirty`；
+        // 非环路记录（`FLIP_DISCARD` 或通用 `RenderSurface::present`）按 `sync_interval = 0` 提交以清空脏区并重置环基线。
+        let ring_sync = if record_in_ring && !self.is_flip_discard {
+            sync_interval
         } else {
-            self.damage_tracker.reset_all();
-        }
-        Ok(())
+            0
+        };
+        self.damage_tracker
+            .commit_present_ok(cur_buf, effective_frame_damage, ring_sync, (sw, sh));
+        Ok(PresentOutcome::Presented)
     }
 
     fn validate_static_color_space(
@@ -566,6 +664,11 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
                 message: String::from("surface configure called with a different Dx12Device epoch"),
             });
         }
+        if let Some(reason) = device.poll_device_loss() {
+            return Err(GpuError::DeviceLost {
+                message: reason.message,
+            });
+        }
         validate_surface_config(&config)?;
         if config.alpha_mode != self.config.alpha_mode {
             return Err(GpuError::InvalidDescriptor {
@@ -585,15 +688,14 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
         let prev_config = self.config;
         self.back_buffers.clear();
 
-        // SAFETY: 所有后备缓冲 COM 引用已清空且 GPU 队列已排空，保持 `SWAP_CHAIN_FLAGS` 安全调用 `ResizeBuffers`。
-        // `ResizeBuffers` 仅要求释放后备缓冲资源，不要求关闭可等待帧延迟对象句柄。
+        // SAFETY: 所有后备缓冲 COM 引用已清空且 GPU 队列已排空，保持与创建时一致的 `swap_chain_flags` 安全调用 `ResizeBuffers`。
         let resize_res = unsafe {
             self.swap_chain.ResizeBuffers(
                 config.buffer_count,
                 config.width,
                 config.height,
                 to_dxgi_view_format(config.format),
-                SWAP_CHAIN_FLAGS,
+                self.swap_chain_flags,
             )
         };
         if let Err(e) = resize_res {
@@ -604,7 +706,7 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
         // 在 `ResizeBuffers` 切换到新格式后再执行格式相关的 `CheckColorSpaceSupport`、`SetColorSpace1`
         // 与延迟深度更新；任一失败均回滚至旧配置并恢复后备缓冲引用，保证完全事务一致性。
         let post_resize = self.apply_color_space(&config).and_then(|()| {
-            if config.buffer_count != prev_config.buffer_count {
+            if self.waitable.is_some() && config.buffer_count != prev_config.buffer_count {
                 // SAFETY: `self.swap_chain` 带 `FRAME_LATENCY_WAITABLE_OBJECT` 标志创建，合法更新最大帧延迟。
                 unsafe {
                     self.swap_chain
@@ -623,7 +725,7 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
                     prev_config.width,
                     prev_config.height,
                     to_dxgi_view_format(prev_config.format),
-                    SWAP_CHAIN_FLAGS,
+                    self.swap_chain_flags,
                 )
             };
             let _ = self.apply_color_space(&prev_config);
@@ -680,10 +782,18 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
     fn present(&mut self, frame: Self::Frame, params: PresentParams<'_>) -> Result<(), GpuError> {
         if params.dirty_rects.is_empty() {
             let full = [RectU32::new(0, 0, self.config.width, self.config.height)];
-            self.present_internal(frame, &full, &[], params.sync_interval, true, true)
+            self.present_internal(
+                frame,
+                &full,
+                &[],
+                params.sync_interval,
+                true,
+                !self.is_flip_discard,
+            )
+            .map(|_| ())
         } else {
             // 通用 `RenderSurface::present` 仅传单一矩形切片无法区分 `effective_damage` 与 `R_cur`，
-            // 为严守“绝不将合并后 `R_cur` 写回历史环”不变量，成功后重置内部状态机；
+            // 为严守“绝不将合并后 `R_cur` 写回历史环”不变量，成功后按 `sync_interval = 0` 重置内部状态机；
             // 宿主精确局部呈现请使用 `plan_frame_present` + `present_with_damage`。
             self.present_internal(
                 frame,
@@ -693,6 +803,7 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
                 false,
                 false,
             )
+            .map(|_| ())
         }
     }
 
@@ -745,6 +856,8 @@ fn validate_surface_config(config: &SurfaceConfig) -> Result<(), GpuError> {
 fn build_swap_chain_desc(
     config: &SurfaceConfig,
     scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING,
+    is_flip_discard: bool,
+    flags: DXGI_SWAP_CHAIN_FLAG,
 ) -> DXGI_SWAP_CHAIN_DESC1 {
     DXGI_SWAP_CHAIN_DESC1 {
         Width: config.width,
@@ -758,9 +871,13 @@ fn build_swap_chain_desc(
         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: config.buffer_count,
         Scaling: scaling,
-        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        SwapEffect: if is_flip_discard {
+            DXGI_SWAP_EFFECT_FLIP_DISCARD
+        } else {
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL
+        },
         AlphaMode: to_dxgi_alpha_mode(config.alpha_mode),
-        Flags: SWAP_CHAIN_FLAGS.0 as u32,
+        Flags: flags.0 as u32,
     }
 }
 
