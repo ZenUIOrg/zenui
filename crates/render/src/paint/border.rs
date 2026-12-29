@@ -683,51 +683,6 @@ fn paint_styled_ring<S: PaintSink>(
     }
 }
 
-const KAPPA: f64 = 0.552_284_749_830_793_6;
-
-/// 构造矩形单个圆角（`0=TL, 1=TR, 2=BR, 3=BL`，顺时针）的精确四分之一椭圆三次贝塞尔曲线。
-fn corner_cubic(rect: KurboRect, corners: CornerRadii, corner_idx: usize) -> Option<CubicBez> {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return None;
-    }
-    let (rx, ry) = match corner_idx {
-        0 => corners.tl,
-        1 => corners.tr,
-        2 => corners.br,
-        _ => corners.bl,
-    };
-    if rx <= 0.0 || ry <= 0.0 {
-        return None;
-    }
-    let cb = match corner_idx {
-        0 => CubicBez::new(
-            (rect.x0, rect.y0 + ry),
-            (rect.x0, rect.y0 + ry - ry * KAPPA),
-            (rect.x0 + rx - rx * KAPPA, rect.y0),
-            (rect.x0 + rx, rect.y0),
-        ),
-        1 => CubicBez::new(
-            (rect.x1 - rx, rect.y0),
-            (rect.x1 - rx + rx * KAPPA, rect.y0),
-            (rect.x1, rect.y0 + ry - ry * KAPPA),
-            (rect.x1, rect.y0 + ry),
-        ),
-        2 => CubicBez::new(
-            (rect.x1, rect.y1 - ry),
-            (rect.x1, rect.y1 - ry + ry * KAPPA),
-            (rect.x1 - rx + rx * KAPPA, rect.y1),
-            (rect.x1 - rx, rect.y1),
-        ),
-        _ => CubicBez::new(
-            (rect.x0 + rx, rect.y1),
-            (rect.x0 + rx - rx * KAPPA, rect.y1),
-            (rect.x0, rect.y1 - ry + ry * KAPPA),
-            (rect.x0, rect.y1 - ry),
-        ),
-    };
-    Some(cb)
-}
-
 #[inline]
 fn midpoint_cubic(o: CubicBez, i: CubicBez) -> CubicBez {
     let mid = |a: KurboPoint, b: KurboPoint| ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
@@ -739,8 +694,8 @@ fn midpoint_cubic(o: CubicBez, i: CubicBez) -> CubicBez {
     )
 }
 
-/// 计算单边 `Dashed` 在异宽圆角斜切扇区内的精确最大径向环厚上界（利用贝塞尔凸包性质）：
-/// 仅当邻边更宽且内角圆润时适度放大 `stroke_w`，配合 `ring_clip ∩ side_miter_sector` 彻底消除角环未绘月牙缝。
+/// 计算单边 `Dashed` 在异宽圆角/超椭圆斜切扇区内的精确最大径向环厚上界（利用贝塞尔凸包性质）：
+/// 仅当邻边更宽且内角非零时适度放大 `stroke_w`，配合 `ring_clip ∩ side_miter_sector` 彻底消除角环未绘月牙缝。
 fn compute_side_dash_stroke_width(
     outer: KurboRect,
     outer_clamped: CornerRadii,
@@ -777,12 +732,11 @@ fn compute_side_dash_stroke_width(
         0.5 * (lo + hi)
     };
     for (k, is_start) in corners_for_side {
-        let (Some(o), Some(i)) = (
-            corner_cubic(outer, outer_clamped, k),
-            corner_cubic(inner, inner_corners, k),
-        ) else {
+        let o_list = super::superellipse::corner_shape_cubics(outer, outer_clamped, k);
+        let i_list = super::superellipse::corner_shape_cubics(inner, inner_corners, k);
+        if o_list.is_empty() || o_list.len() != i_list.len() {
             continue;
-        };
+        }
         let miter_f = |p: KurboPoint| -> f64 {
             match k {
                 0 => wt * (p.x - outer.x0) - wl * (p.y - outer.y0),
@@ -791,26 +745,36 @@ fn compute_side_dash_stroke_width(
                 _ => wl * (outer.y1 - p.y) - wb * (p.x - outer.x0),
             }
         };
-        let t_out = solve_miter_root(o, &miter_f);
-        let t_in = solve_miter_root(i, &miter_f);
-        let range = if is_start {
-            t_out.min(t_in)..1.0
-        } else {
-            0.0..t_out.max(t_in)
-        };
-        let o_sub = o.subsegment(range.clone());
-        let i_sub = i.subsegment(range);
-        let d_corner = [
-            (o_sub.p0, i_sub.p0),
-            (o_sub.p1, i_sub.p1),
-            (o_sub.p2, i_sub.p2),
-            (o_sub.p3, i_sub.p3),
-        ]
-        .into_iter()
-        .map(|(a, b)| a.distance(b))
-        .fold(0.0_f64, f64::max);
-        if d_corner.is_finite() {
-            stroke_w = stroke_w.max(d_corner * 1.02);
+        for (o, i) in o_list.into_iter().zip(i_list) {
+            let range = if is_start {
+                if miter_f(o.p3) <= 0.0 && miter_f(i.p3) <= 0.0 {
+                    continue;
+                }
+                let t_out = solve_miter_root(o, &miter_f);
+                let t_in = solve_miter_root(i, &miter_f);
+                t_out.min(t_in)..1.0
+            } else {
+                if miter_f(o.p0) >= 0.0 && miter_f(i.p0) >= 0.0 {
+                    continue;
+                }
+                let t_out = solve_miter_root(o, &miter_f);
+                let t_in = solve_miter_root(i, &miter_f);
+                0.0..t_out.max(t_in)
+            };
+            let o_sub = o.subsegment(range.clone());
+            let i_sub = i.subsegment(range);
+            let d_corner = [
+                (o_sub.p0, i_sub.p0),
+                (o_sub.p1, i_sub.p1),
+                (o_sub.p2, i_sub.p2),
+                (o_sub.p3, i_sub.p3),
+            ]
+            .into_iter()
+            .map(|(a, b)| a.distance(b))
+            .fold(0.0_f64, f64::max);
+            if d_corner.is_finite() {
+                stroke_w = stroke_w.max(d_corner * 1.02);
+            }
         }
     }
     stroke_w
@@ -1357,43 +1321,43 @@ fn build_uniform_centerline_pieces(
     }
     let c = mid_corners.clamp_overlap(mid.width(), mid.height());
     let (mx0, my0, mx1, my1) = (mid.x0, mid.y0, mid.x1, mid.y1);
-    let mut pieces = Vec::with_capacity(8);
+    let mut pieces = Vec::with_capacity(16);
     pieces.push(CenterPiece::HLine {
         y: my0,
         x0: mx0 + c.tl.0,
         x1: mx1 - c.tr.0,
     });
-    if let Some(tr) = corner_cubic(mid, c, 1) {
-        pieces.push(CenterPiece::from_cubic(tr));
+    for cb in super::superellipse::corner_shape_cubics(mid, c, 1) {
+        pieces.push(CenterPiece::from_cubic(cb));
     }
     pieces.push(CenterPiece::VLine {
         x: mx1,
         y0: my0 + c.tr.1,
         y1: my1 - c.br.1,
     });
-    if let Some(br) = corner_cubic(mid, c, 2) {
-        pieces.push(CenterPiece::from_cubic(br));
+    for cb in super::superellipse::corner_shape_cubics(mid, c, 2) {
+        pieces.push(CenterPiece::from_cubic(cb));
     }
     pieces.push(CenterPiece::HLine {
         y: my1,
         x0: mx1 - c.br.0,
         x1: mx0 + c.bl.0,
     });
-    if let Some(bl) = corner_cubic(mid, c, 3) {
-        pieces.push(CenterPiece::from_cubic(bl));
+    for cb in super::superellipse::corner_shape_cubics(mid, c, 3) {
+        pieces.push(CenterPiece::from_cubic(cb));
     }
     pieces.push(CenterPiece::VLine {
         x: mx0,
         y0: my1 - c.bl.1,
         y1: my0 + c.tl.1,
     });
-    if let Some(tl) = corner_cubic(mid, c, 0) {
-        pieces.push(CenterPiece::from_cubic(tl));
+    for cb in super::superellipse::corner_shape_cubics(mid, c, 0) {
+        pieces.push(CenterPiece::from_cubic(cb));
     }
     pieces
 }
 
-/// 构造单边开放中心线段序列（仅含当前 `side` 直线段及内外圆弧精确逐点中线弧，不含其余三边）：
+/// 构造单边开放中心线段序列（仅含当前 `side` 直线段及内外 `corner-shape` 精确逐点中线弧，不含其余三边）：
 /// - 仅当对应内角 `inner_corners` 与外角 `outer_clamped` 均非零时才弯入精确中线弧 `0.5 * (outer + inner)`，
 ///   既确保 `w/2 < r <= w` 粗圆角边不咬出未绘缺口，又保证异宽圆角与邻边共享同一条中线弧且 $C^0/G^1$ 连续。
 fn build_side_centerline_pieces(
@@ -1407,31 +1371,39 @@ fn build_side_centerline_pieces(
     if outer.width() <= 0.0 || outer.height() <= 0.0 {
         return Vec::new();
     }
-    let mid_arc = |k: usize| -> Option<CubicBez> {
-        let o = corner_cubic(outer, outer_clamped, k)?;
-        let i = corner_cubic(inner, inner_corners, k)?;
-        Some(midpoint_cubic(o, i))
+    let mid_arc = |k: usize| -> Vec<CubicBez> {
+        let o = super::superellipse::corner_shape_cubics(outer, outer_clamped, k);
+        let i = super::superellipse::corner_shape_cubics(inner, inner_corners, k);
+        if o.is_empty() || o.len() != i.len() {
+            return Vec::new();
+        }
+        o.into_iter()
+            .zip(i)
+            .map(|(oc, ic)| midpoint_cubic(oc, ic))
+            .collect()
     };
     let [wt, wr, wb, wl] = widths.map(f64::from);
-    let mut pieces = Vec::with_capacity(3);
+    let mut pieces = Vec::with_capacity(8);
     match side {
         0 => {
             let y = outer.y0 + wt * 0.5;
             let tl = mid_arc(0);
             let tr = mid_arc(1);
-            let x_start = if let Some(cb) = tl {
-                pieces.push(CenterPiece::from_cubic(cb));
-                cb.p3.x
+            let x_start = if let Some(last) = tl.last() {
+                for cb in &tl {
+                    pieces.push(CenterPiece::from_cubic(*cb));
+                }
+                last.p3.x
             } else {
                 outer.x0
             };
-            let x_end = tr.map_or(outer.x1, |cb| cb.p0.x);
+            let x_end = tr.first().map_or(outer.x1, |cb| cb.p0.x);
             pieces.push(CenterPiece::HLine {
                 y,
                 x0: x_start,
                 x1: x_end,
             });
-            if let Some(cb) = tr {
+            for cb in tr {
                 pieces.push(CenterPiece::from_cubic(cb));
             }
         }
@@ -1439,19 +1411,21 @@ fn build_side_centerline_pieces(
             let x = outer.x1 - wr * 0.5;
             let tr = mid_arc(1);
             let br = mid_arc(2);
-            let y_start = if let Some(cb) = tr {
-                pieces.push(CenterPiece::from_cubic(cb));
-                cb.p3.y
+            let y_start = if let Some(last) = tr.last() {
+                for cb in &tr {
+                    pieces.push(CenterPiece::from_cubic(*cb));
+                }
+                last.p3.y
             } else {
                 outer.y0
             };
-            let y_end = br.map_or(outer.y1, |cb| cb.p0.y);
+            let y_end = br.first().map_or(outer.y1, |cb| cb.p0.y);
             pieces.push(CenterPiece::VLine {
                 x,
                 y0: y_start,
                 y1: y_end,
             });
-            if let Some(cb) = br {
+            for cb in br {
                 pieces.push(CenterPiece::from_cubic(cb));
             }
         }
@@ -1459,19 +1433,21 @@ fn build_side_centerline_pieces(
             let y = outer.y1 - wb * 0.5;
             let br = mid_arc(2);
             let bl = mid_arc(3);
-            let x_start = if let Some(cb) = br {
-                pieces.push(CenterPiece::from_cubic(cb));
-                cb.p3.x
+            let x_start = if let Some(last) = br.last() {
+                for cb in &br {
+                    pieces.push(CenterPiece::from_cubic(*cb));
+                }
+                last.p3.x
             } else {
                 outer.x1
             };
-            let x_end = bl.map_or(outer.x0, |cb| cb.p0.x);
+            let x_end = bl.first().map_or(outer.x0, |cb| cb.p0.x);
             pieces.push(CenterPiece::HLine {
                 y,
                 x0: x_start,
                 x1: x_end,
             });
-            if let Some(cb) = bl {
+            for cb in bl {
                 pieces.push(CenterPiece::from_cubic(cb));
             }
         }
@@ -1479,19 +1455,21 @@ fn build_side_centerline_pieces(
             let x = outer.x0 + wl * 0.5;
             let bl = mid_arc(3);
             let tl = mid_arc(0);
-            let y_start = if let Some(cb) = bl {
-                pieces.push(CenterPiece::from_cubic(cb));
-                cb.p3.y
+            let y_start = if let Some(last) = bl.last() {
+                for cb in &bl {
+                    pieces.push(CenterPiece::from_cubic(*cb));
+                }
+                last.p3.y
             } else {
                 outer.y1
             };
-            let y_end = tl.map_or(outer.y0, |cb| cb.p0.y);
+            let y_end = tl.first().map_or(outer.y0, |cb| cb.p0.y);
             pieces.push(CenterPiece::VLine {
                 x,
                 y0: y_start,
                 y1: y_end,
             });
-            if let Some(cb) = tl {
+            for cb in tl {
                 pieces.push(CenterPiece::from_cubic(cb));
             }
         }

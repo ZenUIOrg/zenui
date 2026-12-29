@@ -208,16 +208,31 @@ fn rect_from_kurbo(r: KurboRect) -> Rect {
     }
 }
 
-/// CSS Backgrounds & Borders 3 外扩圆角（用于 `clip-path: margin-box` 无形状形式）。
+/// CSS Backgrounds & Borders 3/4 外扩圆角（用于 `clip-path: margin-box` 无形状形式，与阴影/外轮廓法向系数一致）。
 fn outset_corner_radii(base: CornerRadii, margin: [f32; 4]) -> CornerRadii {
-    let adjust = |r: f64, m: f64| -> f64 {
-        if r <= 0.0 {
-            0.0
-        } else if m > 0.0 && r < m {
-            let ratio = r / m - 1.0;
-            (r + m * (1.0 + ratio * ratio * ratio)).max(0.0)
+    let adjust_corner = |(rx, ry): (f64, f64),
+                         mx: f64,
+                         my: f64,
+                         sh: zenui_style::cascade::CornerShapeVal|
+     -> (f64, f64) {
+        let f = crate::paint::superellipse::corner_inset_radius_factor(sh);
+        let adj = |r: f64, m: f64| -> f64 {
+            let em = m * f;
+            if r <= 0.0 {
+                0.0
+            } else if em > 0.0 && r < em {
+                let ratio = r / em - 1.0;
+                (r + em * (1.0 + ratio * ratio * ratio)).max(0.0)
+            } else {
+                (r + em).max(0.0)
+            }
+        };
+        let nx = adj(rx, mx);
+        let ny = adj(ry, my);
+        if nx > 0.0 && ny > 0.0 && nx.is_finite() && ny.is_finite() {
+            (nx, ny)
         } else {
-            (r + m).max(0.0)
+            (0.0, 0.0)
         }
     };
     let [mt, mr, mb, ml] = [
@@ -227,10 +242,10 @@ fn outset_corner_radii(base: CornerRadii, margin: [f32; 4]) -> CornerRadii {
         f64::from(margin[3]),
     ];
     CornerRadii {
-        tl: (adjust(base.tl.0, ml), adjust(base.tl.1, mt)),
-        tr: (adjust(base.tr.0, mr), adjust(base.tr.1, mt)),
-        br: (adjust(base.br.0, mr), adjust(base.br.1, mb)),
-        bl: (adjust(base.bl.0, ml), adjust(base.bl.1, mb)),
+        tl: adjust_corner(base.tl, ml, mt, base.shapes.top_left),
+        tr: adjust_corner(base.tr, mr, mt, base.shapes.top_right),
+        br: adjust_corner(base.br, mr, mb, base.shapes.bottom_right),
+        bl: adjust_corner(base.bl, ml, mb, base.shapes.bottom_left),
         shapes: base.shapes,
     }
 }

@@ -226,13 +226,107 @@ fn build_local_box_inverse(world_phys: [f32; 6], box_r: KurboRect) -> Option<Loc
     let y0 = p00.1.min(p10.1).min(p01.1).min(p11.1) as f32;
     let x1 = p00.0.max(p10.0).max(p01.0).max(p11.0) as f32;
     let y1 = p00.1.max(p10.1).max(p01.1).max(p11.1) as f32;
-    let max_scale = a.hypot(b).max(c.hypot(d)) as f32;
+    // 用 `||col1|| + ||col2|| >= σ_max` 作为 2×2 谱范数严格上界，确保强斜切下 `r <= 4096` 门禁保守无漏判。
+    let max_scale = (a.hypot(b) + c.hypot(d)) as f32;
     Some(LocalBoxInverse {
         inv_origin_dx: [inv_tx as f32, inv_ty as f32, ia as f32, ib as f32],
         inv_dy_xy: [ic as f32, id as f32],
         screen_aabb: [x0, y0, x1, y1],
         max_scale,
     })
+}
+
+/// 当仿射矩阵为轴对齐有符号缩放/镜像/90°倍数旋转时，将本地四角 `(rx, ry, p)` 精确映射至屏幕空间
+/// `[TL, TR, BR, BL]`，使与祖先圆角重合的 `scale(-1, 1)` / `rotate(90°/180°/270°)` 卡片可被 `ClipChain`
+/// 支配剪枝直接消去（零双倍变暗且留在 Tier-0）；任意旋转/斜切返回全零半径走保守剪枝。
+fn map_affine_corners_for_pruning(
+    world_phys: [f32; 6],
+    rx: [f32; 4],
+    ry: [f32; 4],
+    cp: [f32; 4],
+) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let [a, b, c, d, _, _] = world_phys;
+    let mut srx = [0.0_f32; 4];
+    let mut sry = [0.0_f32; 4];
+    let mut scp = [0.0_f32; 4];
+    if b.abs() < 1e-5 && c.abs() < 1e-5 && a.abs() > 1e-5 && d.abs() > 1e-5 {
+        let sx = a.abs();
+        let sy = d.abs();
+        let flip_x = a < 0.0;
+        let flip_y = d < 0.0;
+        for lc in 0..4 {
+            let lx_right = lc == 1 || lc == 2;
+            let ly_bot = lc == 2 || lc == 3;
+            let sc_right = lx_right ^ flip_x;
+            let sc_bot = ly_bot ^ flip_y;
+            let sc = match (sc_bot, sc_right) {
+                (false, false) => 0,
+                (false, true) => 1,
+                (true, true) => 2,
+                (true, false) => 3,
+            };
+            srx[sc] = rx[lc] * sx;
+            sry[sc] = ry[lc] * sy;
+            scp[sc] = cp[lc];
+        }
+        return (srx, sry, scp);
+    }
+    if a.abs() < 1e-5 && d.abs() < 1e-5 && b.abs() > 1e-5 && c.abs() > 1e-5 {
+        let sx = c.abs();
+        let sy = b.abs();
+        for lc in 0..4 {
+            let ux = lc == 1 || lc == 2;
+            let uy = lc == 2 || lc == 3;
+            let sc_right = (c > 0.0) == uy;
+            let sc_bot = (b > 0.0) == ux;
+            let sc = match (sc_bot, sc_right) {
+                (false, false) => 0,
+                (false, true) => 1,
+                (true, true) => 2,
+                (true, false) => 3,
+            };
+            srx[sc] = ry[lc] * sx;
+            sry[sc] = rx[lc] * sy;
+            scp[sc] = cp[lc];
+        }
+        return (srx, sry, scp);
+    }
+    ([0.0; 4], [0.0; 4], [0.0; 4])
+}
+
+/// 校验仿射卡片的祖先圆角裁剪是否可被全部支配剪枝消去：
+/// - 剪枝后 `cc_ref.count == 0` 返回 `true`（留在 Tier-0 `sdf_quad_affine`，零双倍变暗）；
+/// - 仍有未剪枝祖先圆角时回滚 `clip_arena` 并返回 `false`（回退 Tier-1 执行精确集合求交）。
+#[allow(clippy::too_many_arguments)]
+fn affine_clip_chain_prunes_empty(
+    ancestor_clips: &[ClipChainNode],
+    world_phys: [f32; 6],
+    screen_aabb: [f32; 4],
+    local_rx: [f32; 4],
+    local_ry: [f32; 4],
+    local_p: [f32; 4],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
+) -> bool {
+    if ancestor_clips.is_empty() {
+        return true;
+    }
+    let (prx, pry, pp) = map_affine_corners_for_pruning(world_phys, local_rx, local_ry, local_p);
+    let len_before = clip_arena.len();
+    let ok = build_pruned_clip_chain(
+        ancestor_clips,
+        screen_aabb,
+        prx,
+        pry,
+        pp,
+        clip_dedup_floor,
+        clip_arena,
+    )
+    .is_some_and(|r| r.count == 0);
+    if !ok {
+        clip_arena.truncate(len_before);
+    }
+    ok
 }
 
 /// 尝试将旋转/斜切/镜像元素的背景、实线边框与 2-stop 线性渐变降级为 Tier-0 仿射 SDF 原语序列；
@@ -388,18 +482,21 @@ pub(super) fn try_build_element_affine_backdrop(
      -> Option<SubBoxAffine> {
         let inv = build_local_box_inverse(world_phys, box_r)?;
         let (srx, sry, scp) = tier0_local_radii_and_p(box_c, inv.max_scale)?;
-        let cc_ref = build_pruned_clip_chain(
+        if !affine_clip_chain_prunes_empty(
             ancestor_clips,
+            world_phys,
             inv.screen_aabb,
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
+            srx,
+            sry,
+            scp,
             clip_dedup_floor,
             clip_arena,
-        )?;
+        ) {
+            return None;
+        }
         let shape_clip = [
-            cc_ref.start,
-            cc_ref.count,
+            0,
+            0,
             pack_corner_p_pair(scp[0], scp[1]),
             pack_corner_p_pair(scp[2], scp[3]),
         ];
@@ -466,19 +563,20 @@ pub(super) fn try_build_element_affine_backdrop(
         overall = union_rect4(overall, intersect_rect4(grad.screen_aabb, clip_phys));
         affine_quads.push(grad);
         if has_visible_border {
-            let Some(cc_ref) = build_pruned_clip_chain(
+            if !affine_clip_chain_prunes_empty(
                 ancestor_clips,
+                world_phys,
                 screen_aabb,
-                [0.0; 4],
-                [0.0; 4],
-                [0.0; 4],
+                rx,
+                ry,
+                cp,
                 clip_dedup_floor,
                 clip_arena,
-            ) else {
+            ) {
                 affine_quads.truncate(aq_start);
                 clip_arena.truncate(cc_arena_start);
                 return None;
-            };
+            }
             overall = union_rect4(overall, intersect_rect4(screen_aabb, clip_phys));
             affine_quads.push(AffineQuadInstance {
                 screen_aabb,
@@ -497,8 +595,8 @@ pub(super) fn try_build_element_affine_backdrop(
                 bg_color: [0.0; 4],
                 border_or_bg2: rgba_to_target_f32(border_rgba, is_linear_fp16),
                 shape_clip: [
-                    cc_ref.start,
-                    cc_ref.count,
+                    0,
+                    0,
                     pack_corner_p_pair(cp[0], cp[1]),
                     pack_corner_p_pair(cp[2], cp[3]),
                 ],
@@ -537,19 +635,20 @@ pub(super) fn try_build_element_affine_backdrop(
                 });
             }
             if has_visible_border {
-                let Some(cc_ref) = build_pruned_clip_chain(
+                if !affine_clip_chain_prunes_empty(
                     ancestor_clips,
+                    world_phys,
                     screen_aabb,
-                    [0.0; 4],
-                    [0.0; 4],
-                    [0.0; 4],
+                    rx,
+                    ry,
+                    cp,
                     clip_dedup_floor,
                     clip_arena,
-                ) else {
+                ) {
                     affine_quads.truncate(aq_start);
                     clip_arena.truncate(cc_arena_start);
                     return None;
-                };
+                }
                 overall = union_rect4(overall, intersect_rect4(screen_aabb, clip_phys));
                 affine_quads.push(AffineQuadInstance {
                     screen_aabb,
@@ -568,8 +667,8 @@ pub(super) fn try_build_element_affine_backdrop(
                     bg_color: [0.0; 4],
                     border_or_bg2: rgba_to_target_f32(border_rgba, is_linear_fp16),
                     shape_clip: [
-                        cc_ref.start,
-                        cc_ref.count,
+                        0,
+                        0,
                         pack_corner_p_pair(cp[0], cp[1]),
                         pack_corner_p_pair(cp[2], cp[3]),
                     ],
@@ -608,19 +707,20 @@ pub(super) fn try_build_element_affine_backdrop(
                     });
                 }
             } else {
-                let Some(cc_ref) = build_pruned_clip_chain(
+                if !affine_clip_chain_prunes_empty(
                     ancestor_clips,
+                    world_phys,
                     screen_aabb,
-                    [0.0; 4],
-                    [0.0; 4],
-                    [0.0; 4],
+                    rx,
+                    ry,
+                    cp,
                     clip_dedup_floor,
                     clip_arena,
-                ) else {
+                ) {
                     affine_quads.truncate(aq_start);
                     clip_arena.truncate(cc_arena_start);
                     return None;
-                };
+                }
                 let mode = if bottom_clip == BackgroundBoxVal::PaddingBox && has_visible_border {
                     1.0
                 } else {
@@ -648,8 +748,8 @@ pub(super) fn try_build_element_affine_backdrop(
                         [0.0; 4]
                     },
                     shape_clip: [
-                        cc_ref.start,
-                        cc_ref.count,
+                        0,
+                        0,
                         pack_corner_p_pair(cp[0], cp[1]),
                         pack_corner_p_pair(cp[2], cp[3]),
                     ],
@@ -829,15 +929,18 @@ fn try_build_affine_gradient_quad(
         max_scale,
     } = build_local_box_inverse(world_phys, clip_box)?;
     let (rx, ry, cp) = tier0_local_radii_and_p(clip_corners, max_scale)?;
-    let cc_ref = build_pruned_clip_chain(
+    if !affine_clip_chain_prunes_empty(
         ancestor_clips,
+        world_phys,
         screen_aabb,
-        [0.0; 4],
-        [0.0; 4],
-        [0.0; 4],
+        rx,
+        ry,
+        cp,
         clip_dedup_floor,
         clip_arena,
-    )?;
+    ) {
+        return None;
+    }
 
     // 在局部 `[0, W] × [0, H]` 空间求 `t(p_loc) = g_loc · p_loc - s0_loc`，再拉回物理屏幕空间：
     // `t(x, y) = x * (g_loc · inv_dx) + y * (g_loc · inv_dy) - (s0_loc - g_loc · inv_t)`，
@@ -874,8 +977,8 @@ fn try_build_affine_gradient_quad(
         bg_color: to_srgb_f32(c0.0),
         border_or_bg2: to_srgb_f32(c1.0),
         shape_clip: [
-            cc_ref.start,
-            cc_ref.count,
+            0,
+            0,
             pack_corner_p_pair(cp[0], cp[1]),
             pack_corner_p_pair(cp[2], cp[3]),
         ],

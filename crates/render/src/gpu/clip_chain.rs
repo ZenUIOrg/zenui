@@ -198,10 +198,15 @@ pub(super) fn tier0_local_radii_and_p(
     for (i, ((lx, ly), shape)) in raw.into_iter().enumerate() {
         let px = (lx as f32).max(0.0);
         let py = (ly as f32).max(0.0);
-        // 物理半径阈值按最大线性缩放保守校验，防止局部半径小但放大后超过 `r = 4096` 误差界。
-        let _ = tier0_corner_exponent(px * max_axis_scale, py * max_axis_scale, shape)?;
-        let p = tier0_corner_exponent(px, py, shape)?;
+        // 物理半径阈值按谱范数上界保守校验；非 `bevel (p == 1)` 的曲线角统一限制物理半径 `<= 4096`，
+        // 杜绝极端放大+大半径下 `sdf_quad_affine` 中 `un^p + vn^p - 1` 浮点相消。
+        let phys_x = px * max_axis_scale;
+        let phys_y = py * max_axis_scale;
+        let p = tier0_corner_exponent(phys_x, phys_y, shape)?;
         if p > 0.0 {
+            if (p - 1.0).abs() >= 1e-4 && phys_x.max(phys_y) > 4096.0 {
+                return None;
+            }
             rx[i] = px;
             ry[i] = py;
             cp[i] = p;

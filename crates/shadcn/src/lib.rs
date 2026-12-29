@@ -23,10 +23,14 @@ mod button_group;
 mod card;
 mod checkbox;
 mod empty;
+mod field;
+mod input;
+mod input_group;
 mod item;
 mod kbd;
 mod label;
 mod marker;
+mod native_select;
 mod progress;
 mod radio_group;
 mod separator;
@@ -34,6 +38,7 @@ mod skeleton;
 mod slider;
 mod spinner;
 mod switch;
+mod textarea;
 mod toggle;
 mod toggle_group;
 
@@ -65,6 +70,20 @@ pub use empty::{
     empty_content_recipe, empty_description_recipe, empty_header_recipe, empty_media_variants,
     empty_recipe, empty_title_recipe,
 };
+pub use field::{
+    Field, FieldContent, FieldDescription, FieldError, FieldErrors, FieldGroup, FieldLabel,
+    FieldLegend, FieldLegendVariant, FieldOrientation, FieldSeparator, FieldSet, FieldTitle,
+    field_content_recipe, field_description_recipe, field_error_recipe, field_group_recipe,
+    field_label_recipe, field_legend_recipe, field_separator_content_recipe,
+    field_separator_recipe, field_set_recipe, field_title_recipe, field_variants,
+};
+pub use input::{Input, input_recipe};
+pub use input_group::{
+    InputGroup, InputGroupAddon, InputGroupAddonAlign, InputGroupButton, InputGroupButtonSize,
+    InputGroupInput, InputGroupText, InputGroupTextarea, input_group_addon_variants,
+    input_group_button_variants, input_group_input_recipe, input_group_recipe,
+    input_group_text_recipe, input_group_textarea_recipe,
+};
 pub use item::{
     Item, ItemActions, ItemContent, ItemDescription, ItemFooter, ItemGroup, ItemHeader, ItemMedia,
     ItemMediaVariant, ItemSeparator, ItemSize, ItemTitle, ItemVariant, item_actions_recipe,
@@ -77,6 +96,12 @@ pub use label::{Label, label_recipe};
 pub use marker::{
     Marker, MarkerContent, MarkerIcon, MarkerVariant, marker_content_recipe, marker_icon_recipe,
     marker_variants, marker_variants_part,
+};
+pub use native_select::{
+    NativeSelect, NativeSelectOptGroup, NativeSelectOption, NativeSelectSize,
+    native_select_icon_recipe, native_select_optgroup_label_recipe, native_select_optgroup_recipe,
+    native_select_option_recipe, native_select_popup_recipe, native_select_recipe,
+    native_select_wrapper_recipe,
 };
 pub use progress::{
     Progress, ProgressIndicator, ProgressLabel, ProgressTrack, ProgressValue,
@@ -95,6 +120,7 @@ pub use slider::{
 };
 pub use spinner::{Spinner, spinner_recipe};
 pub use switch::{Switch, SwitchSize, switch_recipe, switch_thumb_recipe};
+pub use textarea::{Textarea, textarea_recipe};
 pub use toggle::{Toggle, ToggleSize, ToggleVariant, toggle_variants, toggle_variants_part};
 pub use toggle_group::{
     ToggleGroup, ToggleGroupItem, ToggleGroupStyle, toggle_group_item_recipe, toggle_group_recipe,

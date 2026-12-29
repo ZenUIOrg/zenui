@@ -635,3 +635,364 @@ fn stage4a2_corner_shape_w3c_convex_tier0_concave_overlap_hit_test_and_fp16_pari
     drop(renderer_concave);
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
 }
+
+#[test]
+fn stage4a2_gl8_clip_chain_real_intersection_and_vertical_tangent_axis_parity() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let baseline = ctx.backend_device().live_resource_counts();
+    assert_eq!(baseline, LiveResourceCounts::ZERO);
+
+    // 1. Non-dominating elliptical parent (`28/12`) + elliptical child (`12/28`):
+    //    neither corner dominates the other, forcing real GPU `clip_chain_intersect_area_gl8`.
+    let mut app_gl8 = Runtime::new();
+    app_gl8
+        .mount(|| {
+            view! {
+                <view style="width: 120px; height: 100px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 80px; overflow: hidden; border-radius: 28px / 12px">
+                        <view style="width: 100px; height: 80px; background-color: #1155cc; border-radius: 12px / 28px" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount gl8");
+    let snap_gl8 = app_gl8.presentation().expect("snap gl8");
+    let mut cache_gl8 = SceneCache::new();
+    let sc_gl8 = Scene::build_cached(
+        &snap_gl8,
+        Viewport::new(120.0, 100.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut cache_gl8,
+    )
+    .expect("sc gl8");
+    let (rgba_gl8, r_gl8) = render_rgba_with_stats(&ctx, &sc_gl8, 120, 100);
+    assert_eq!(r_gl8.last_sparse_strip_count(), 0);
+    assert_eq!(r_gl8.last_clip_mask_slot_count(), 0);
+    // Pixel `(23, 10)` (`x_rel ∈ [13, 14], y_rel ∈ [0, 1]`) is strictly inside child's `12/28`
+    // corner (`x_rel > 12`) yet strictly outside parent's `28/12` ellipse (`0.5^2 + (11/12)^2 > 1`).
+    assert_eq!(px_rgba(&rgba_gl8, 120, 23, 10), [255, 255, 255, 255]);
+    // Symmetrically `(10, 23)` (`x_rel ∈ [0, 1], y_rel ∈ [13, 14]`) is inside parent's `28/12`
+    // corner yet strictly outside child's `12/28` ellipse.
+    assert_eq!(px_rgba(&rgba_gl8, 120, 10, 23), [255, 255, 255, 255]);
+    // Pixel `(22, 22)` (`x_rel = 12, y_rel = 12`) is strictly inside both ellipses -> solid blue!
+    assert_eq!(px_rgba(&rgba_gl8, 120, 22, 22), [17, 85, 204, 255]);
+    drop(r_gl8);
+
+    // 2. Bordered rounded child (`400x400`, `border: 2px solid`, `border-radius: 200px`) inside a
+    //    non-pruned rounded `overflow: hidden` parent (`[0, 150, 500, 500]`, `border-radius: 20px 0 0 0`):
+    //    vertical-tangent border pixels `(397, 191)` and `(397, 192)` must match unclipped reference within 1 LSB.
+    let mut app_clipped = Runtime::new();
+    app_clipped
+        .mount(|| {
+            view! {
+                <view style="width: 420px; height: 420px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 150px; width: 420px; height: 270px; overflow: hidden; border-radius: 20px 0px 0px 0px">
+                        <view style="position: absolute; left: 0px; top: -150px; width: 400px; height: 400px; border: 2px solid #ff0000; border-radius: 200px; background-color: #ffffff" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount clipped");
+    let mut app_ref = Runtime::new();
+    app_ref
+        .mount(|| {
+            view! {
+                <view style="width: 420px; height: 420px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 150px; width: 420px; height: 270px; overflow: hidden">
+                        <view style="position: absolute; left: 0px; top: -150px; width: 400px; height: 400px; border: 2px solid #ff0000; border-radius: 200px; background-color: #ffffff" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount ref");
+    let snap_c = app_clipped.presentation().expect("snap c");
+    let snap_r = app_ref.presentation().expect("snap r");
+    let mut c_c = SceneCache::new();
+    let mut c_r = SceneCache::new();
+    let sc_c = Scene::build_cached(
+        &snap_c,
+        Viewport::new(420.0, 420.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_c,
+    )
+    .expect("sc c");
+    let sc_r = Scene::build_cached(
+        &snap_r,
+        Viewport::new(420.0, 420.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_r,
+    )
+    .expect("sc r");
+    let (rgba_c, rc) = render_rgba_with_stats(&ctx, &sc_c, 420, 420);
+    let (rgba_r, rr) = render_rgba_with_stats(&ctx, &sc_r, 420, 420);
+    assert_eq!(rc.last_sparse_strip_count(), 0);
+    assert_eq!(rc.last_clip_mask_slot_count(), 0);
+    let mut max_diff = 0i32;
+    for y in 180..220u16 {
+        for x in 394..401u16 {
+            let pc = px_rgba(&rgba_c, 420, x, y);
+            let pr = px_rgba(&rgba_r, 420, x, y);
+            for ch in 0..4 {
+                max_diff = max_diff.max((i32::from(pc[ch]) - i32::from(pr[ch])).abs());
+            }
+        }
+    }
+    assert!(
+        max_diff <= 1,
+        "vertical-tangent bordered arc under non-pruned ClipChain must match unclipped ref (<= 1 LSB), got {max_diff}"
+    );
+    drop((rc, rr));
+    assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
+}
+
+#[test]
+fn stage4a2_affine_zero_double_darkening_coincident_clip_and_fractional_dpi() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let baseline = ctx.backend_device().live_resource_counts();
+    assert_eq!(baseline, LiveResourceCounts::ZERO);
+
+    // 1. Mirrored (`scale(-1, 1)`) and 180deg-rotated rounded cards inside identical rounded
+    //    `overflow: hidden` parents prune cleanly to Tier-0 with 0 LSB difference vs unclipped reference.
+    let mut app_clipped = Runtime::new();
+    app_clipped
+        .mount(|| {
+            view! {
+                <view style="width: 240px; height: 120px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 100px; overflow: hidden; border-radius: 24px">
+                        <view style="width: 100px; height: 100px; background-color: #cc1122; border-radius: 24px; transform: scale(-1, 1)" />
+                    </view>
+                    <view style="position: absolute; left: 130px; top: 10px; width: 100px; height: 100px; overflow: hidden; border-radius: 24px">
+                        <view style="width: 100px; height: 100px; background-color: #1166cc; border-radius: 24px; transform: rotate(180deg)" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount affine clipped");
+    let mut app_unclipped = Runtime::new();
+    app_unclipped
+        .mount(|| {
+            view! {
+                <view style="width: 240px; height: 120px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 100px; background-color: #cc1122; border-radius: 24px; transform: scale(-1, 1)" />
+                    <view style="position: absolute; left: 130px; top: 10px; width: 100px; height: 100px; background-color: #1166cc; border-radius: 24px; transform: rotate(180deg)" />
+                </view>
+            }
+        })
+        .expect("mount affine unclipped");
+    let snap_ac = app_clipped.presentation().expect("snap ac");
+    let snap_au = app_unclipped.presentation().expect("snap au");
+    let mut c_ac = SceneCache::new();
+    let mut c_au = SceneCache::new();
+    let sc_ac = Scene::build_cached(
+        &snap_ac,
+        Viewport::new(240.0, 120.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_ac,
+    )
+    .expect("sc ac");
+    let sc_au = Scene::build_cached(
+        &snap_au,
+        Viewport::new(240.0, 120.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_au,
+    )
+    .expect("sc au");
+    let (rgba_ac, rac) = render_rgba_with_stats(&ctx, &sc_ac, 240, 120);
+    let (rgba_au, rau) = render_rgba_with_stats(&ctx, &sc_au, 240, 120);
+    assert_eq!(rac.last_sparse_strip_count(), 0);
+    assert_eq!(rac.last_clip_mask_slot_count(), 0);
+    let mut max_diff = 0i32;
+    for (a, b) in rgba_ac.iter().zip(rgba_au.iter()) {
+        max_diff = max_diff.max((i32::from(*a) - i32::from(*b)).abs());
+    }
+    assert_eq!(
+        max_diff, 0,
+        "coincident mirrored/180deg affine cards must have 0 LSB double-darkening"
+    );
+    drop((rac, rau));
+
+    // 2. Fractional DPI (1.5x) `scale(-1, 1)` card flush with `overflow: hidden` at `left: 7px` (`clip_rect.x = 10.5`):
+    //    perimeter pixel at physical x=10 (`[10..11]`) has exact 0.5 coverage -> G/B ≈ 128 over white, NOT 191!
+    let mut app_frac = Runtime::new();
+    app_frac
+        .mount(|| {
+            view! {
+                <view style="width: 80px; height: 60px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 7px; top: 7px; width: 40px; height: 40px; overflow: hidden">
+                        <view style="width: 40px; height: 40px; background-color: #ff0000; transform: scale(-1, 1)" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount frac");
+    let snap_f = app_frac.presentation().expect("snap f");
+    let mut c_f = SceneCache::new();
+    let sc_f = Scene::build_cached(
+        &snap_f,
+        Viewport::new(80.0, 60.0, 1.5).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_f,
+    )
+    .expect("sc f");
+    let (rgba_f, rf) = render_rgba_with_stats(&ctx, &sc_f, 120, 90);
+    assert_eq!(rf.last_sparse_strip_count(), 0);
+    let edge_px = px_rgba(&rgba_f, 120, 10, 40);
+    assert!(
+        edge_px[0] == 255 && (126..=130).contains(&edge_px[1]) && (126..=130).contains(&edge_px[2]),
+        "fractional-DPI affine straight edge must have exact 0.5 coverage (G/B≈128, zero double-darkening), got {edge_px:?}"
+    );
+    drop(rf);
+
+    // 3. Rotated `25deg` card crossing an ancestor rounded `overflow: hidden` corner cleanly falls back
+    //    to Tier-1 exact set intersection (no leak outside parent corner, solid interior).
+    let mut app_rot_clip = Runtime::new();
+    app_rot_clip
+        .mount(|| {
+            view! {
+                <view style="width: 120px; height: 120px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 100px; overflow: hidden; border-radius: 30px">
+                        <view style="width: 100px; height: 100px; background-color: #008844; transform: rotate(25deg)" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount rot clip");
+    let snap_rc = app_rot_clip.presentation().expect("snap rc");
+    let mut c_rc = SceneCache::new();
+    let sc_rc = Scene::build_cached(
+        &snap_rc,
+        Viewport::new(120.0, 120.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_rc,
+    )
+    .expect("sc rc");
+    let (rgba_rc, rrc) = render_rgba_with_stats(&ctx, &sc_rc, 120, 120);
+    assert_eq!(px_rgba(&rgba_rc, 120, 12, 12), [255, 255, 255, 255]);
+    assert_eq!(px_rgba(&rgba_rc, 120, 60, 60), [0, 136, 68, 255]);
+    drop(rrc);
+    assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
+}
+
+#[test]
+fn stage4a2_squircle_asymmetric_inset_containment_and_dashed_dotted_corner_shape() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let baseline = ctx.backend_device().live_resource_counts();
+    assert_eq!(baseline, LiveResourceCounts::ZERO);
+
+    // 1. Asymmetric `squircle` insets on BOTH Tier-1 (`fill_border_ring` unequal colored borders)
+    //    and Tier-0 (`background-clip: content-box` with `padding-top: 4px`):
+    //    zero red pixels may ever leak outside the outer squircle curve.
+    let mut app_inset = Runtime::new();
+    app_inset
+        .mount(|| {
+            view! {
+                <view style="width: 440px; height: 420px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 200px; height: 400px; border-radius: 100px / 200px; corner-shape: squircle; border-left: 55px solid #ff0000; border-right: 1px solid #0000ff" />
+                    <view style="position: absolute; left: 230px; top: 10px; width: 200px; height: 200px; border-radius: 100px; corner-shape: squircle; padding-top: 4px; background-color: #ff0000; background-clip: content-box" />
+                </view>
+            }
+        })
+        .expect("mount inset");
+    let snap_in = app_inset.presentation().expect("snap in");
+    let mut c_in = SceneCache::new();
+    let sc_in = Scene::build_cached(
+        &snap_in,
+        Viewport::new(440.0, 420.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_in,
+    )
+    .expect("sc in");
+    let (rgba_in, r_in) = render_rgba_with_stats(&ctx, &sc_in, 440, 420);
+    // Outer TL squircle of card 1 (`[10..210, 10..410]`, rx=100, ry=200): at x=10+55=65, y_out ≈ 12.08 -> y=10 must stay pure white!
+    assert_eq!(px_rgba(&rgba_in, 440, 65, 10), [255, 255, 255, 255]);
+    assert_eq!(px_rgba(&rgba_in, 440, 66, 10), [255, 255, 255, 255]);
+    // Card 1 solid left border interior must be solid red.
+    assert_eq!(px_rgba(&rgba_in, 440, 35, 210), [255, 0, 0, 255]);
+    // Outer TL squircle of card 2 (`[230..430, 10..210]`, r=100): `(230, 10+97)` is outside `(x=0, y=97 < 100)`?
+    // At x=230.5 (`u=0.995`), `y_out = 10 + 100*(1 - (1 - 0.995^4)^0.25) ≈ 10 + 62.6`, so `(230, 50)` is strictly outside!
+    assert_eq!(px_rgba(&rgba_in, 440, 230, 50), [255, 255, 255, 255]);
+    // Card 2 interior must be solid red.
+    assert_eq!(px_rgba(&rgba_in, 440, 330, 110), [255, 0, 0, 255]);
+    drop(r_in);
+
+    // 2. Dashed & dotted borders + dashed outline with non-round `corner-shape` (`bevel`, `squircle`):
+    //    corner dashes/dots must follow the true corner-shape curve (non-zero dark ink inside the corner band).
+    let mut app_dash = Runtime::new();
+    app_dash
+        .mount(|| {
+            view! {
+                <view style="width: 440px; height: 140px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 100px; border: 4px dashed #000000; border-radius: 30px; corner-shape: bevel" />
+                    <view style="position: absolute; left: 120px; top: 10px; width: 100px; height: 100px; border: 4px dotted #000000; border-radius: 30px; corner-shape: bevel" />
+                    <view style="position: absolute; left: 230px; top: 10px; width: 100px; height: 100px; border: 4px dashed #000000; border-radius: 30px; corner-shape: squircle" />
+                    <view style="position: absolute; left: 344px; top: 14px; width: 88px; height: 88px; border-radius: 26px; corner-shape: bevel; outline: 4px dashed #000000; outline-offset: 2px" />
+                </view>
+            }
+        })
+        .expect("mount dash");
+    let snap_d = app_dash.presentation().expect("snap d");
+    let mut c_d = SceneCache::new();
+    let sc_d = Scene::build_cached(
+        &snap_d,
+        Viewport::new(440.0, 140.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_d,
+    )
+    .expect("sc d");
+    let (rgba_d, r_d) = render_rgba_with_stats(&ctx, &sc_d, 440, 140);
+    // Count dark pixels in the TL bevel diagonal region (`x_rel + y_rel ∈ [29, 37]`, `x_rel ∈ [4, 26]`) for each card.
+    let count_dark_bevel_tl = |ox: u16, oy: u16| -> usize {
+        let mut n = 0usize;
+        for dy in 4..27u16 {
+            for dx in 4..27u16 {
+                let sum = dx + dy;
+                if (28..=38).contains(&sum) && px_rgba(&rgba_d, 440, ox + dx, oy + dy)[0] < 128 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    assert!(
+        count_dark_bevel_tl(10, 10) >= 20,
+        "dashed bevel TL corner must have visible dash ink along bevel diagonal (not clipped away)"
+    );
+    assert!(
+        count_dark_bevel_tl(120, 10) >= 12,
+        "dotted bevel TL corner must have visible dot ink along bevel diagonal"
+    );
+    assert!(
+        count_dark_bevel_tl(338, 8) >= 20,
+        "dashed bevel outline TL corner must have visible dash ink along bevel diagonal"
+    );
+    // Squircle TL corner (`[230..330, 10..110]`, r=30): dark ink must appear in the corner quadrant `[4..26, 4..26]`.
+    let mut squircle_dark = 0usize;
+    for dy in 2..26u16 {
+        for dx in 2..26u16 {
+            if px_rgba(&rgba_d, 440, 230 + dx, 10 + dy)[0] < 128 {
+                squircle_dark += 1;
+            }
+        }
+    }
+    assert!(
+        squircle_dark >= 20,
+        "dashed squircle TL corner must have visible dash ink along squircle arc"
+    );
+    drop(r_d);
+    assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
+}

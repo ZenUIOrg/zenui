@@ -273,7 +273,7 @@ fn affine_clip_1d_corner(
 
     var ia = 1.0;
     var ib = -1.0;
-    let loop10 = min(10u, u_vp.params.x);
+    let loop14 = min(14u, u_vp.params.x);
     if abs(p - 1.0) < 1e-4 {
         let c0 = u0 / rx + v0 / ry - 1.0;
         let c1 = du / rx + dv / ry;
@@ -313,7 +313,7 @@ fn affine_clip_1d_corner(
         if fa > 0.0 && fb > 0.0 {
             var lo = qa;
             var hi = qb;
-            for (var it = 0u; it < loop10; it = it + 1u) {
+            for (var it = 0u; it < loop14; it = it + 1u) {
                 let m1 = lo + 0.38196601 * (hi - lo);
                 let m2 = lo + 0.61803399 * (hi - lo);
                 if affine_corner_eval_f(u0, du, v0, dv, rx, ry, p, m1)
@@ -346,7 +346,7 @@ fn affine_clip_1d_corner(
             }
             var la = select(split_s, qa, side == 0u);
             var lb = select(qb, split_s, side == 0u);
-            for (var it = 0u; it < loop10; it = it + 1u) {
+            for (var it = 0u; it < loop14; it = it + 1u) {
                 let m = 0.5 * (la + lb);
                 let fm_pos = affine_corner_eval_f(u0, du, v0, dv, rx, ry, p, m) > 0.0;
                 if side == 0u {
@@ -574,22 +574,37 @@ fn affine_shape_coverage(
 @fragment
 fn fs_quad_affine(in: AffineQuadVsOut) -> @location(0) vec4<f32> {
     let pos = in.position.xy;
-    let clip_m = active_clip_mask_coverage(pos)
-        * clip_chain_only_coverage(pos, in.clip_rect, in.shape_clip.x, in.shape_clip.y);
+    let clip_m = active_clip_mask_coverage(pos);
     if clip_m <= 0.0 {
         discard;
     }
 
+    // 先在屏幕空间将像素盒 `[pos - 0.5, pos + 0.5]` 与 `in.clip_rect` 精确求交，再把裁剪子盒映射至局部平行四边形，
+    // 彻底消除分数 DPI 下轴对齐 `clip_rect` 边与仿射卡边的双倍变暗（未剪枝圆角 `ClipChain` 已在 CPU 侧回退 Tier-1）。
+    let px0 = max(pos.x - 0.5, in.clip_rect.x);
+    let px1 = min(pos.x + 0.5, in.clip_rect.z);
+    let py0 = max(pos.y - 0.5, in.clip_rect.y);
+    let py1 = min(pos.y + 0.5, in.clip_rect.w);
+    if px1 <= px0 || py1 <= py0 {
+        discard;
+    }
+    let sub_area = (px1 - px0) * (py1 - py0);
+    let cx_s = 0.5 * (px0 + px1);
+    let cy_s = 0.5 * (py0 + py1);
+    let hw_s = 0.5 * (px1 - px0);
+    let hh_s = 0.5 * (py1 - py0);
+
     let inv_t = in.inv_origin_dx.xy;
     let dx = in.inv_origin_dx.zw;
     let dy = in.inv_dy_grad.xy;
-    let c = inv_t + pos.x * dx + pos.y * dy;
-    let hx = 0.5 * dx;
-    let hy = 0.5 * dy;
+    let c = inv_t + cx_s * dx + cy_s * dy;
+    let hx = hw_s * dx;
+    let hy = hh_s * dy;
     let outer_rect = vec4<f32>(0.0, 0.0, in.local_size_mode.x, in.local_size_mode.y);
     let corner_p = unpack_corner_p(in.shape_clip.zw);
 
-    let cov_outer = affine_shape_coverage(c, hx, hy, outer_rect, in.radii_x, in.radii_y, corner_p);
+    let raw_cov_outer = affine_shape_coverage(c, hx, hy, outer_rect, in.radii_x, in.radii_y, corner_p);
+    let cov_outer = sub_area * raw_cov_outer;
     if cov_outer <= 0.0 {
         discard;
     }
@@ -657,9 +672,9 @@ fn fs_quad_affine(in: AffineQuadVsOut) -> @location(0) vec4<f32> {
     inner_rx = inner_rx * f;
     inner_ry = inner_ry * f;
 
-    let cov_inner = min(
+    let cov_inner = sub_area * min(
         affine_shape_coverage(c, hx, hy, inner_rect, inner_rx, inner_ry, corner_p),
-        cov_outer,
+        raw_cov_outer,
     );
     let cov_ring = clamp(cov_outer - cov_inner, 0.0, 1.0);
     let bd_pm = vec4<f32>(in.border_or_bg2.rgb * in.border_or_bg2.a, in.border_or_bg2.a);

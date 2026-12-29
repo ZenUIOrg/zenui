@@ -2,9 +2,9 @@
 
 use zenui_style::cascade::Sheet;
 
-/// 字段根：标签、描述、控件与错误纵向排列。
+/// 字段根：标签、描述、控件与错误纵向排列，留足 8px 垂直间距避免焦点环侵占相邻文本。
 pub(crate) fn root_styles() -> &'static Sheet {
-    crate::ui_recipe!("flex flex-col gap-1")
+    crate::ui_recipe!("flex flex-col gap-2")
 }
 
 /// 可见标签文本。
@@ -22,9 +22,9 @@ pub(crate) fn error_styles() -> &'static Sheet {
     crate::ui_recipe!("text-sm")
 }
 
-/// 输入控件：占满字段宽度，保留边框、背景、焦点环与禁用外观。
+/// 输入控件：占满字段宽度，保留边框、背景、3px 焦点环与禁用外观，避免外扩轮廓与描述重叠。
 pub(crate) fn control_styles() -> &'static Sheet {
     crate::ui_recipe!(
-        "w-full px-3 py-2 rounded-sm border bg-background text-sm focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50"
+        "w-full px-3 py-2 rounded-sm border border-border bg-background text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50"
     )
 }

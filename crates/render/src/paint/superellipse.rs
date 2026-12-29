@@ -6,7 +6,7 @@
 
 use std::f64::consts::FRAC_1_SQRT_2;
 
-use vello_common::kurbo::{BezPath, Point as KurboPoint};
+use vello_common::kurbo::{BezPath, CubicBez, PathEl, Point as KurboPoint, Rect as KurboRect};
 use zenui_style::cascade::CornerShapeVal;
 
 use super::shape::CornerRadii;
@@ -59,7 +59,12 @@ pub(crate) fn opposite_corner_scale_factor(
     if a1 <= 0.0 || b1 <= 0.0 || a2 <= 0.0 || b2 <= 0.0 {
         return 1.0;
     }
-    if (s1.is_convex() && s2.is_convex()) || a1 + a2 <= 1.0 || b1 + b2 <= 1.0 {
+    if s1.is_square()
+        || s2.is_square()
+        || (s1.is_convex() && s2.is_convex())
+        || a1 + a2 <= 1.0
+        || b1 + b2 <= 1.0
+    {
         return 1.0;
     }
     // 给定角 1 的归一化横坐标 `u1 ∈ [0, 1]`，求 `max_{u2 ∈ [0, 1]} min(a1*u1 + a2*u2, b1*φ1(u1) + b2*φ2(u2))`：
@@ -178,11 +183,11 @@ pub(crate) fn clamp_opposite_corner_overlap(
     }
 }
 
-/// 计算单角 `corner-shape` 在垂直于 45° 对角法向做边框内缩或外扩时的半径调节系数：
-/// - `round` (`K = 1`): 精确 `1.0`（与 CSS Backgrounds 3 完全等价）；
-/// - `bevel` (`K = 0`): `2 - √2 ≈ 0.5858`（保证 45° 斜边垂直厚度等于边宽）；
+/// 计算单角 `corner-shape` 在边框内缩或外扩时的半径调节系数（严格有界于 `[0.0, 1.0]`）：
+/// - `round` (`K = 1`) 及所有 `K >= 1` 凸角（含 `squircle`）：精确 `1.0`（`inner = max(0, r - b)`），
+///   数学上对任意椭圆 `(rx, ry)` 与不等宽四边 `(bx, by)` 严格保证 `inner ⊆ outer` 零越界泄漏；
+/// - `bevel` (`K = 0`): `2 - √2 ≈ 0.5858`（保证 45° 斜边垂直厚度等于边宽且 `inner ⊆ outer`）；
 /// - `scoop` (`K = -1`): `√2 - 1 ≈ 0.4142`；
-/// - `squircle` (`K = 2`): `(1 - 1/√2) / (1 - 2^(-1/4)) ≈ 1.8409`；
 /// - `square` / `notch`: `0.0`（`square` 保持直角，`notch` 内切缺口沿内边距盒保持等厚双臂）。
 #[inline]
 pub(crate) fn corner_inset_radius_factor(shape: CornerShapeVal) -> f64 {
@@ -196,7 +201,7 @@ pub(crate) fn corner_inset_radius_factor(shape: CornerShapeVal) -> f64 {
     if h <= 1e-6 {
         return 0.0;
     }
-    ((1.0 - FRAC_1_SQRT_2) / h).clamp(0.0, 2.5)
+    ((1.0 - FRAC_1_SQRT_2) / h).clamp(0.0, 1.0)
 }
 
 /// 判定归一化角坐标 `(s, t) ∈ [0, 1]²`（距该角两条外边的相对距离）是否落在 `shape` 形状内部。
@@ -497,6 +502,72 @@ pub(crate) fn append_superellipse_corner(
             path.curve_to(c2, c1, prev_pt);
         }
     }
+}
+
+/// 构造矩形单角（`0=TL, 1=TR, 2=BR, 3=BL`，顺时针）与 [`append_superellipse_corner`] 严格同源的
+/// 三次贝塞尔段序列（供虚线/点线中心线与不对称斜切描边宽共享）：
+/// - 零半径或退化盒返回空向量；
+/// - `round` / `bevel` 产出 1 段、`square` / `notch` 产出 2 段、其余超椭圆产出 8 段。
+pub(crate) fn corner_shape_cubics(
+    rect: KurboRect,
+    corners: CornerRadii,
+    corner: usize,
+) -> Vec<CubicBez> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let ((rx, ry), shape, start) = match corner {
+        0 => (
+            corners.tl,
+            corners.shapes.top_left,
+            KurboPoint::new(rect.x0, rect.y0 + corners.tl.1),
+        ),
+        1 => (
+            corners.tr,
+            corners.shapes.top_right,
+            KurboPoint::new(rect.x1 - corners.tr.0, rect.y0),
+        ),
+        2 => (
+            corners.br,
+            corners.shapes.bottom_right,
+            KurboPoint::new(rect.x1, rect.y1 - corners.br.1),
+        ),
+        _ => (
+            corners.bl,
+            corners.shapes.bottom_left,
+            KurboPoint::new(rect.x0 + corners.bl.0, rect.y1),
+        ),
+    };
+    if rx <= 0.0 || ry <= 0.0 {
+        return Vec::new();
+    }
+    let mut path = BezPath::new();
+    path.move_to(start);
+    append_superellipse_corner(
+        &mut path, corner, rect.x0, rect.y0, rect.x1, rect.y1, rx, ry, shape,
+    );
+    let mut out = Vec::new();
+    let mut cur = start;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => cur = p,
+            PathEl::LineTo(p) => {
+                out.push(CubicBez::new(
+                    cur,
+                    cur.lerp(p, 1.0 / 3.0),
+                    cur.lerp(p, 2.0 / 3.0),
+                    p,
+                ));
+                cur = p;
+            }
+            PathEl::CurveTo(c1, c2, p) => {
+                out.push(CubicBez::new(cur, c1, c2, p));
+                cur = p;
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 #[cfg(test)]

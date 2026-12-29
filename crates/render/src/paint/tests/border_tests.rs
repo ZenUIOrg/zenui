@@ -127,8 +127,14 @@ fn asymmetric_rounded_dashed_corner_uses_true_midline_and_full_radial_stroke_wid
         .inset(50.0, 0.0, 0.0, 250.0)
         .clamp_overlap(inner2.width(), inner2.height());
     let sw2 = compute_side_dash_stroke_width(outer2, oc2, inner2, ic2, widths2, 0);
-    let o_tl = corner_cubic(outer2, oc2, 0).expect("outer TL");
-    let i_tl = corner_cubic(inner2, ic2, 0).expect("inner TL");
+    let o_tl = super::super::superellipse::corner_shape_cubics(outer2, oc2, 0)
+        .into_iter()
+        .next()
+        .expect("outer TL");
+    let i_tl = super::super::superellipse::corner_shape_cubics(inner2, ic2, 0)
+        .into_iter()
+        .next()
+        .expect("inner TL");
     let m_tl = midpoint_cubic(o_tl, i_tl);
     // Every point on outer_tl and inner_tl inside the top miter sector (y <= 0.2 * x) must lie within sw2 / 2 of mid_arc.
     for step in 0..=64 {
@@ -187,7 +193,10 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
         bl: (0.0, 0.0),
         shapes: zenui_style::cascade::CornerShapes::ROUND,
     };
-    let tl_cb = corner_cubic(huge_rect, huge_elliptical, 0).expect("tl cubic");
+    let tl_cb = super::super::superellipse::corner_shape_cubics(huge_rect, huge_elliptical, 0)
+        .into_iter()
+        .next()
+        .expect("tl cubic");
     let arc_clipped = clip_center_pieces_with_phase(
         &[CenterPiece::from_cubic(tl_cb)],
         Some(KurboRect::new(-4.0, -4.0, 804.0, 604.0)),
@@ -210,7 +219,10 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
         bl: (0.0, 0.0),
         shapes: zenui_style::cascade::CornerShapes::ROUND,
     };
-    let circ_cb = corner_cubic(huge_rect, huge_circle, 0).expect("circle cubic");
+    let circ_cb = super::super::superellipse::corner_shape_cubics(huge_rect, huge_circle, 0)
+        .into_iter()
+        .next()
+        .expect("circle cubic");
     let miss = clip_center_pieces_with_phase(
         &[CenterPiece::from_cubic(circ_cb)],
         Some(KurboRect::new(0.0, 0.0, 800.0, 600.0)),

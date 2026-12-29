@@ -241,7 +241,7 @@ fn unpack_corner_p(packed: vec2<u32>) -> vec4<f32> {
     );
 }
 
-// 与 `paint::superellipse::corner_inset_radius_factor` 严格同源的边框法向内缩系数。
+// 与 `paint::superellipse::corner_inset_radius_factor` 严格同源的边框法向内缩系数（有界于 `[0, 1]` 保证 `inner ⊆ outer`）。
 fn corner_inset_radius_factor(p: f32) -> f32 {
     if p <= 0.0 {
         return 0.0;
@@ -253,7 +253,7 @@ fn corner_inset_radius_factor(p: f32) -> f32 {
     if h <= 1e-6 {
         return 0.0;
     }
-    return clamp((1.0 - 0.70710678) / h, 0.0, 2.5);
+    return clamp((1.0 - 0.70710678) / h, 0.0, 1.0);
 }
 
 // 凸超椭圆正向内缩 `t(u) = r * (1 - (1 - (u/r)^p)^(1/p))`（`p = 1` 精确直线、`p = 2` 有理化圆弧、
@@ -652,6 +652,52 @@ fn clip_chain_scanline_width(
     return max(iv.y - iv.x, 0.0);
 }
 
+// 评估像素在单个形状中所有触及角的最陡切线方向：返回 `vec2(extremeness_ratio, prefer_transposed)`，
+// `extremeness_ratio` 越小说明切线越贴近水平或垂直极值，`prefer_transposed > 0.5` 表示应沿 X 扫描（切线近水平）。
+fn shape_touching_axis_hint(
+    pos: vec2<f32>,
+    rect: vec4<f32>,
+    rx: vec4<f32>,
+    ry: vec4<f32>,
+    cp: vec4<f32>,
+) -> vec2<f32> {
+    let px0 = pos.x - 0.5;
+    let py0 = pos.y - 0.5;
+    let px1 = pos.x + 0.5;
+    let py1 = pos.y + 0.5;
+    var best_ratio = 2.0;
+    var best_trans = 0.0;
+    let loop4 = min(4u, u_vp.params.x);
+    for (var ci = 0u; ci < loop4; ci = ci + 1u) {
+        let crx = select(select(rx.z, rx.w, ci == 3u), select(rx.x, rx.y, ci == 1u), ci < 2u);
+        let cry = select(select(ry.z, ry.w, ci == 3u), select(ry.x, ry.y, ci == 1u), ci < 2u);
+        let ccp = select(select(cp.z, cp.w, ci == 3u), select(cp.x, cp.y, ci == 1u), ci < 2u);
+        if crx <= 1e-6 || cry <= 1e-6 || ccp <= 0.0 {
+            continue;
+        }
+        let is_right = (ci == 1u) || (ci == 2u);
+        let is_bot = (ci == 2u) || (ci == 3u);
+        let hit_x = select((px0 < rect.x + crx), (px1 > rect.z - crx), is_right);
+        let hit_y = select((py0 < rect.y + cry), (py1 > rect.w - cry), is_bot);
+        if !(hit_x && hit_y) {
+            continue;
+        }
+        let dx = clamp(select(pos.x - rect.x, rect.z - pos.x, is_right), 0.0, crx);
+        let dy = clamp(select(pos.y - rect.y, rect.w - pos.y, is_bot), 0.0, cry);
+        let u = clamp(1.0 - dx / crx, 1e-4, 1.0);
+        let v = clamp(1.0 - dy / cry, 1e-4, 1.0);
+        // `|dy/dx| ≈ (u * cry) / (v * crx)`：`a < b` 时切线近水平，须转置沿 X 扫描（`y(x)` 平缓）。
+        let a = u * cry;
+        let b = v * crx;
+        let ratio = min(a, b) / max(max(a, b), 1e-6);
+        if ratio < best_ratio {
+            best_ratio = ratio;
+            best_trans = select(0.0, 1.0, a < b);
+        }
+    }
+    return vec2<f32>(best_ratio, best_trans);
+}
+
 // 2-panel 复合 GL4（8 条扫描线）精确求交 `Q (∩ Q2) ∩ ClipChain`（零双倍变暗，重叠同角 0.0000 LSB）。
 fn clip_chain_intersect_area_gl8(
     pos_in: vec2<f32>,
@@ -668,11 +714,38 @@ fn clip_chain_intersect_area_gl8(
     cc_start: u32,
     cc_count: u32,
 ) -> f32 {
-    // 按首个裁剪节点或图元外边距离自适应选择切线更平缓的扫描轴，消除垂直切线奇点。
-    let ref_r = select(q_rect_in, clip_chain_nodes[cc_start * 4u], cc_count > 0u);
-    let min_dx = min(abs(pos_in.x - ref_r.x), abs(pos_in.x - ref_r.z));
-    let min_dy = min(abs(pos_in.y - ref_r.y), abs(pos_in.y - ref_r.w));
-    let transposed = min_dy < min_dx;
+    // 遍历全部实际触及 `pos_in` 的角（图元外盒、内盒及全部活跃 `ClipChain` 节点），按最极端切线选扫描轴。
+    var best = vec2<f32>(2.0, 0.0);
+    let extra = select(1u, 2u, has_q2);
+    let total_shapes = extra + min(cc_count, 8u);
+    for (var si = 0u; si < total_shapes; si = si + 1u) {
+        var sr: vec4<f32>;
+        var srx: vec4<f32>;
+        var sry: vec4<f32>;
+        var scp: vec4<f32>;
+        if si == 0u {
+            sr = q_rect_in;
+            srx = q_rx_in;
+            sry = q_ry_in;
+            scp = q_cp_in;
+        } else if has_q2 && si == 1u {
+            sr = q2_rect_in;
+            srx = q2_rx_in;
+            sry = q2_ry_in;
+            scp = q2_cp_in;
+        } else {
+            let base = (cc_start + (si - extra)) * 4u;
+            sr = clip_chain_nodes[base];
+            srx = clip_chain_nodes[base + 1u];
+            sry = clip_chain_nodes[base + 2u];
+            scp = clip_chain_nodes[base + 3u];
+        }
+        let h = shape_touching_axis_hint(pos_in, sr, srx, sry, scp);
+        if h.x < best.x {
+            best = h;
+        }
+    }
+    let transposed = best.y > 0.5;
 
     var pos = pos_in;
     var clip_rect = clip_in;
@@ -844,7 +917,21 @@ fn inner_coverage_with_clip_chain(
         min(clip_rect.z, inner_rect.z),
         min(clip_rect.w, inner_rect.w),
     );
-    if cc_count == 0u {
+    var hits = 0u;
+    let count = min(cc_count, 8u);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let base = (cc_start + i) * 4u;
+        if pixel_touches_shape_corner(
+            pos,
+            clip_chain_nodes[base],
+            clip_chain_nodes[base + 1u],
+            clip_chain_nodes[base + 2u],
+            clip_chain_nodes[base + 3u],
+        ) {
+            hits = hits + 1u;
+        }
+    }
+    if hits == 0u {
         let cov_outer_in_inner = shape_coverage_clipped_se(pos, outer_rect, inner_clip, outer_rx, outer_ry, cp);
         let cov_inner_only = shape_coverage_clipped_se(pos, inner_rect, clip_rect, inner_rx, inner_ry, cp);
         return min(cov_inner_only, cov_outer_in_inner);
@@ -862,7 +949,7 @@ fn inner_coverage_with_clip_chain(
         inner_ry,
         cp,
         cc_start,
-        min(cc_count, 8u),
+        count,
     );
 }
 
