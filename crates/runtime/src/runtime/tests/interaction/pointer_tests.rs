@@ -742,3 +742,140 @@ fn foreign_pointer_move_preserves_capture_hover_and_foreign_cancel_preserves_pan
         "pointer 1 pan gesture must continue after foreign cancel"
     );
 }
+
+#[test]
+fn pointer_down_replaces_capture_by_pointer_id_for_secondary_blank_and_foreign_sequences() {
+    let lost_a = Rc::new(Cell::new(0usize));
+    let lost_b = Rc::new(Cell::new(0usize));
+    let moves_a = Rc::new(Cell::new(0usize));
+    let moves_b = Rc::new(Cell::new(0usize));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let lost_a = Rc::clone(&lost_a);
+        let lost_b = Rc::clone(&lost_b);
+        let moves_a = Rc::clone(&moves_a);
+        let moves_b = Rc::clone(&moves_b);
+        move || {
+            let lost_a = Rc::clone(&lost_a);
+            let lost_b = Rc::clone(&lost_b);
+            let moves_a = Rc::clone(&moves_a);
+            let moves_b = Rc::clone(&moves_b);
+            let ref_a = element_ref();
+            let ref_b = element_ref();
+            let cap_a = ref_a;
+            let cap_b = ref_b;
+            view! {
+                <view>
+                    <view
+                        ref={ref_a}
+                        aria:label="box-a"
+                        on:pointerdown={move |event: &mut PointerEvent| {
+                            if event.button() == Some(MouseButton::Secondary)
+                                || event.pointer_id() == 3
+                            {
+                                let _ = cap_a.capture_pointer();
+                            }
+                        }}
+                        on:pointermove={move |_event: &mut PointerEvent| {
+                            moves_a.set(moves_a.get() + 1);
+                        }}
+                        on:lostpointercapture={move |_event: &mut PointerEvent| {
+                            lost_a.set(lost_a.get() + 1);
+                        }}
+                    >"A"</view>
+                    <view
+                        ref={ref_b}
+                        aria:label="box-b"
+                        on:pointerdown={move |event: &mut PointerEvent| {
+                            if event.pointer_id() == 2 {
+                                let _ = cap_b.capture_pointer();
+                            }
+                        }}
+                        on:pointermove={move |_event: &mut PointerEvent| {
+                            moves_b.set(moves_b.get() + 1);
+                        }}
+                        on:lostpointercapture={move |_event: &mut PointerEvent| {
+                            lost_b.set(lost_b.get() + 1);
+                        }}
+                    >"B"</view>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+    let a = labelled(&app, "box-a");
+    let b = labelled(&app, "box-b");
+    let rect_a = Rect::new(0.0, 0.0, 100.0, 60.0);
+    let rect_b = Rect::new(0.0, 80.0, 100.0, 60.0);
+
+    // 1. 次键按下在 box-a 建立捕获（无 PointerSequence），同指针主键再按下 box-b 必须释放旧捕获并正常路由到 box-b。
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Down,
+            1,
+            PointerType::Mouse,
+            Point::new(10.0, 10.0),
+        )
+        .with_button(Some(MouseButton::Secondary))
+        .with_buttons(PointerButtons::new(false, true, false))
+        .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+    )
+    .expect("secondary down on a");
+    down(&mut app, b, rect_b, PointerType::Mouse, 1);
+    assert_eq!(
+        lost_a.get(),
+        1,
+        "same-pointer primary down must fire lostpointercapture on prior secondary capture"
+    );
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            1,
+            PointerType::Mouse,
+            Point::new(15.0, 90.0),
+        )
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![level(b, rect_b)]))),
+    )
+    .expect("move on b");
+    assert_eq!(
+        moves_a.get(),
+        0,
+        "stale secondary capture must not hijack moves"
+    );
+    assert_eq!(moves_b.get(), 1, "move must route to box-b");
+    up(&mut app, b, rect_b, PointerType::Mouse, 1);
+
+    // 2. 指针 1 已有 sequence（无捕获），指针 2 在 box-b 建立捕获；指针 1 再次按下 box-a 不得逐出指针 2 的捕获。
+    down(&mut app, a, rect_a, PointerType::Mouse, 1);
+    down(&mut app, b, rect_b, PointerType::Touch, 2);
+    down(&mut app, a, rect_a, PointerType::Mouse, 1);
+    assert_eq!(
+        lost_b.get(),
+        0,
+        "same-sequence down by pointer 1 must never evict pointer 2's capture"
+    );
+    up(&mut app, b, rect_b, PointerType::Touch, 2);
+    assert_eq!(lost_b.get(), 1, "pointer 2's own up releases its capture");
+    up(&mut app, a, rect_a, PointerType::Mouse, 1);
+
+    // 3. 指针 3 在 box-a 建立捕获后，同指针按下空白区域（hit_path 为空）必须释放旧捕获并派发 lostpointercapture。
+    down(&mut app, a, rect_a, PointerType::Mouse, 3);
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Down,
+            3,
+            PointerType::Mouse,
+            Point::new(200.0, 200.0),
+        )
+        .with_button(Some(MouseButton::Primary))
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![]))),
+    )
+    .expect("blank down by pointer 3");
+    assert_eq!(
+        lost_a.get(),
+        2,
+        "same-pointer blank-space down must clear stale capture and fire lostpointercapture"
+    );
+}

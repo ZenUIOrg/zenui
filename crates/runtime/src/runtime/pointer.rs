@@ -805,28 +805,23 @@ impl Runtime {
                     if input.primary() {
                         with_state(|state| state.set_focus_visible_in(tree, false));
                     }
-                    // 仅取代同一指针（或无归属）的旧文本拖选提示，避免并发第二触点打断第一指针拖选。
-                    with_state(|state| state.pointer.clear_text_press_for(input.pointer_id()));
+                    // 按 `pointer_id` 独立清理同一指针遗留的旧序列、旧捕获与旧文本拖选（含次键捕获与空白处按下）；
+                    // 并发异指针保留既有归属者的序列、捕获与拖选。
+                    let replaced_capture = with_state(|state| {
+                        state.pointer.clear_text_press_for(input.pointer_id());
+                        let _ = state
+                            .pointer
+                            .sequence
+                            .take_if(|seq| seq.pointer_id == input.pointer_id());
+                        state
+                            .pointer
+                            .capture
+                            .take_if(|cap| cap.pointer_id == input.pointer_id())
+                    });
+                    if let Some(lost) = replaced_capture {
+                        let _ = self.fire_lost_pointer_capture(lost, &mut report);
+                    }
                     if let (Some(node), Some(element)) = (hit_node, target_element) {
-                        // 新的按下序列只取代同一指针的旧序列与捕获；并发的
-                        // 第二个触点保留第一个指针的捕获与 click 合成状态。
-                        let same_sequence =
-                            with_state(|state| {
-                                state.pointer.sequence.as_ref().is_some_and(|sequence| {
-                                    sequence.pointer_id == input.pointer_id()
-                                })
-                            });
-                        let replaced_capture = with_state(|state| {
-                            if same_sequence {
-                                state.pointer.sequence = None;
-                                state.pointer.capture.take()
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(lost) = replaced_capture {
-                            let _ = self.fire_lost_pointer_capture(lost, &mut report);
-                        }
                         let click_target = with_state(|state| state.closest_click_target(node))
                             .ok()
                             .flatten()
@@ -835,10 +830,7 @@ impl Runtime {
                             with_state(|state| state.closest_dblclick_target(element))
                                 .map(|target| with_state(|state| state.elements[target].id));
                         let primary_click = input.primary() && is_primary_click_input(&input);
-                        if primary_click
-                            && (same_sequence
-                                || with_state(|state| state.pointer.sequence.is_none()))
-                        {
+                        if primary_click && with_state(|state| state.pointer.sequence.is_none()) {
                             let count_node = click_target.or(dblclick_target).unwrap_or(node);
                             let click_count = self.next_pointer_click_count(
                                 count_node,
