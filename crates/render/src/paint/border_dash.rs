@@ -308,11 +308,17 @@ fn append_corner_superellipse_supplements(
     let x_tan = m_x + half;
     let y_tan = m_y + half;
 
-    // 视口粗裁：角外接框与可见区域不相交时 O(1) 跳过。
-    let vis_inflated = visible_local_clip.map(|r| r.inflate(w * 2.0, w * 2.0));
+    // 视口粗裁：角外接框须同时覆全中线切点与 `inner_corners` 内孔角范围（防止 `mid_corners`
+    // 比 `inner_corners` 叠角更紧时误裁可见内角）。
+    let (i_rx, i_ry) = corner_pair(inner_corners, k);
+    let max_x = x_tan.max(w + i_rx);
+    let max_y = y_tan.max(w + i_ry);
+    let extra_inner = (max_x - x_tan).max(max_y - y_tan).max(0.0);
+    let vis_inflated =
+        visible_local_clip.map(|r| r.inflate(w * 2.0 + extra_inner, w * 2.0 + extra_inner));
     if let Some(vis) = vis_inflated {
         let p0 = to_screen_corner(outer_rect, k, 0.0, 0.0);
-        let p1 = to_screen_corner(outer_rect, k, x_tan, y_tan);
+        let p1 = to_screen_corner(outer_rect, k, max_x, max_y);
         let corner_bb = KurboRect::new(
             p0.x.min(p1.x),
             p0.y.min(p1.y),
@@ -374,9 +380,10 @@ fn append_corner_superellipse_supplements(
     }
     let outer_star = superellipse::corner_shape_cubics(outer_star_rect, single_outer, k);
 
-    // 构造受界内圆角域（`s_lo..s_hi`，服从 `inner_corners` 叠角裁剪并预计算 `Q -> M` 单调最近弧长 `q_s`）。
+    // 构造受界内圆角域（`s_lo..s_hi`，服从 `inner_corners` 叠角裁剪与视口裁剪，并预计算 `Q -> M` 单调最近弧长 `q_s`）。
     let inner_domain = build_bounded_inner_domain(
         outer_rect,
+        outer_clamped,
         inner_corners,
         k,
         &mid_cubics,
@@ -385,6 +392,7 @@ fn append_corner_superellipse_supplements(
         m_y,
         w,
         pad,
+        visible_local_clip,
     );
 
     let mut base = ((start_s + v_a) / dash_period).floor() * dash_period;
@@ -437,6 +445,7 @@ struct BoundedInnerDomain {
 #[allow(clippy::too_many_arguments)]
 fn build_bounded_inner_domain(
     outer_rect: KurboRect,
+    outer_clamped: CornerRadii,
     inner_corners: CornerRadii,
     k: usize,
     mid_cubics: &[CubicBez],
@@ -445,6 +454,7 @@ fn build_bounded_inner_domain(
     m_y: f64,
     w: f64,
     pad: f64,
+    visible_local_clip: Option<KurboRect>,
 ) -> Option<BoundedInnerDomain> {
     let half = w * 0.5;
     let x_tan = m_x + half;
@@ -452,26 +462,36 @@ fn build_bounded_inner_domain(
     let hole_w = (outer_rect.width() - 2.0 * w).max(0.0);
     let hole_h = (outer_rect.height() - 2.0 * w).max(0.0);
     let (i_rx, i_ry) = corner_pair(inner_corners, k);
-    // `lx <= w` 或 `ly <= w` 环带均由 Part A 与外补齐带共同覆满（其内侧距 `M` 恒 <= `w / 2`）；
-    // 仅当存在真实内孔圆角（`x_tan > w && y_tan > w && hole_w > 0 && hole_h > 0 && i_rx > 0 && i_ry > 0`）时才需要内补齐带。
-    if x_tan <= w || y_tan <= w || hole_w <= 0.0 || hole_h <= 0.0 || i_rx <= 0.0 || i_ry <= 0.0 {
+    // 仅当存在真实内孔圆角（`hole_w > 0 && hole_h > 0 && i_rx > 0 && i_ry > 0`）时才需要内补齐带；
+    // 不可因 `x_tan <= w` 或 `y_tan <= w` 提前返回，因为邻角在 `mid_corners` 上触发叠角缩放后可能在
+    // `inner_corners` 上归零释放比例，使 `i_rx > x_tan - w` 甚至 `x_tan <= w && i_rx > 0`。
+    if hole_w <= 0.0 || hole_h <= 0.0 || i_rx <= 0.0 || i_ry <= 0.0 {
         return None;
     }
-    // 受 `inner_corners`（含 W3C 叠角缩放）硬约束；若对角圆角包络框在内孔中与当前角重叠（不限于凹角，
-    // 亦含 `bevel`/`round` 等任意异形角），关闭 `pad` 外推以防向对角环带渗色。
-    let i_x0 = (x_tan - w).min(i_rx).clamp(0.0, hole_w);
-    let i_y0 = (y_tan - w).min(i_ry).clamp(0.0, hole_h);
+    // 始终以 `inner_corners` 的实际内孔半径为域界，保证覆盖 `ring_clip` 的真实内超椭圆曲线。
+    let i_x0 = i_rx.clamp(0.0, hole_w);
+    let i_y0 = i_ry.clamp(0.0, hole_h);
+    let cand_pad_x = pad.min(0.45 * hole_w).min(i_x0);
+    let cand_pad_y = pad.min(0.45 * hole_h).min(i_y0);
+    // 仅当外推 `pad` 后的内曲线 `Q` 确实侵入对角 `opp = k ^ 2` 的真实圆角环带（按 W3C 单源
+    // `superellipse_phi` 判定，涵盖凹角 `notch`/`scoop` 与紧贴对角 `bevel`/`round`/`squircle`）时
+    // 才关闭 `pad`（同时也避免向塌缩对角孔内渗色）；相距较远的对角凸角继续保留完整 `pad` 防双重 AA 变淡。
     let opp = k ^ 2;
     let (opp_rx, opp_ry) = corner_pair(inner_corners, opp);
-    let opp_box_overlaps =
-        opp_rx > 0.0 && opp_ry > 0.0 && i_x0 + opp_rx > hole_w && i_y0 + opp_ry > hole_h;
-    let (pad_x, pad_y) = if opp_box_overlaps {
+    let opp_shape = outer_clamped.shapes.to_array()[opp];
+    let pad_intrudes_opp = opp_rx > 0.0
+        && opp_ry > 0.0
+        && !opp_shape.is_square()
+        && i_x0 + opp_rx > hole_w
+        && i_y0 + opp_ry > hole_h
+        && padded_inner_curve_intrudes_opposite(
+            outer_rect, k, mid_cubics, half, m_x, m_y, w, hole_w, hole_h, i_x0, i_y0, cand_pad_x,
+            cand_pad_y, opp_rx, opp_ry, opp_shape,
+        );
+    let (pad_x, pad_y) = if pad_intrudes_opp {
         (0.0, 0.0)
     } else {
-        (
-            pad.min(0.45 * hole_w).min(i_x0),
-            pad.min(0.45 * hole_h).min(i_y0),
-        )
+        (cand_pad_x, cand_pad_y)
     };
     let x_in = w + pad_x;
     let y_in = w + pad_y;
@@ -479,6 +499,27 @@ fn build_bounded_inner_domain(
     let i_y = (i_y0 - pad_y).max(0.0);
     let x_lim = x_in + i_x;
     let y_lim = y_in + i_y;
+
+    // 当存在 `visible_local_clip` 时把内曲线采样窗与视口扩边求交，保证超大盒/超大圆角下
+    // 顶点数与 CPU 严格受限于视口尺寸，同时留足 `3w + overflow + pad` 安全外框以保留可见区全部中轴邻域。
+    let (clip_x0, clip_x1, clip_y0, clip_y1) = if let Some(vis) = visible_local_clip {
+        let (a_x, a_y) = to_local_corner(outer_rect, k, Point::new(vis.x0, vis.y0));
+        let (b_x, b_y) = to_local_corner(outer_rect, k, Point::new(vis.x1, vis.y1));
+        let extra = 3.0 * w + (x_lim - x_tan).max(0.0).max((y_lim - y_tan).max(0.0)) + pad;
+        let cx0 = (a_x.min(b_x) - extra).max(0.0);
+        let cx1 = (a_x.max(b_x) + extra).min(x_lim.max(x_tan));
+        let cy0 = (a_y.min(b_y) - extra).max(0.0);
+        let cy1 = (a_y.max(b_y) + extra).min(y_lim.max(y_tan));
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return None;
+        }
+        (cx0, cx1.min(x_lim), cy0, cy1.min(y_lim))
+    } else {
+        (0.0, x_lim, 0.0, y_lim)
+    };
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return None;
+    }
 
     let eval_b = |m_pt: Point| -> Point {
         let (lx, ly) = to_local_corner(outer_rect, k, m_pt);
@@ -502,11 +543,13 @@ fn build_bounded_inner_domain(
         let p1 = to_local_corner(outer_rect, k, cb.p1);
         let p2 = to_local_corner(outer_rect, k, cb.p2);
         let p3 = to_local_corner(outer_rect, k, cb.p3);
-        let Some((tx0, tx1)) = monotonic_cubic_interval_1d(p0.0, p1.0, p2.0, p3.0, 0.0, x_lim)
+        let Some((tx0, tx1)) =
+            monotonic_cubic_interval_1d(p0.0, p1.0, p2.0, p3.0, clip_x0, clip_x1)
         else {
             continue;
         };
-        let Some((ty0, ty1)) = monotonic_cubic_interval_1d(p0.1, p1.1, p2.1, p3.1, 0.0, y_lim)
+        let Some((ty0, ty1)) =
+            monotonic_cubic_interval_1d(p0.1, p1.1, p2.1, p3.1, clip_y0, clip_y1)
         else {
             continue;
         };
@@ -553,12 +596,14 @@ fn build_bounded_inner_domain(
     }
 
     // 由三角不等式保证：任意曲线 `M` 的最近点连线彼此永不相交，故沿单调内曲线 `Q` 的最近中心线弧长
-    // `s*(q)` 天然单调非减；前缀取 `max` 仅用于吸收浮点舍入抖动以保障二分查找严格有序。
+    // `s*(q)` 天然单调非减；配合单调游标 `m_cursor` 在线性摊还时间内完成预计算，前缀取 `max` 吸收浮点抖动。
     let mut q_s = Vec::with_capacity(q_pts.len());
     let mut mono_s = s_lo;
+    let mut m_cursor = 0usize;
     for &q in &q_pts {
-        let s = closest_arclen_on_polyline(&m_pts, &m_s, q).clamp(s_lo, s_hi);
-        mono_s = mono_s.max(s);
+        let (s, best_seg) = closest_arclen_from(&m_pts, &m_s, q, m_cursor);
+        m_cursor = best_seg.saturating_sub(1);
+        mono_s = mono_s.max(s.clamp(s_lo, s_hi));
         q_s.push(mono_s);
     }
 
@@ -570,6 +615,62 @@ fn build_bounded_inner_domain(
         q_pts,
         q_s,
     })
+}
+
+/// 沿 `mid_cubics` 采样带 `pad` 外推的内曲线 `Q_padded`，按单源 `superellipse::superellipse_phi`
+/// 判定是否侵入对角 `opp = k ^ 2` 在内孔中的真实圆角环带。
+#[allow(clippy::too_many_arguments)]
+fn padded_inner_curve_intrudes_opposite(
+    outer_rect: KurboRect,
+    k: usize,
+    mid_cubics: &[CubicBez],
+    half: f64,
+    m_x: f64,
+    m_y: f64,
+    w: f64,
+    hole_w: f64,
+    hole_h: f64,
+    i_x0: f64,
+    i_y0: f64,
+    pad_x: f64,
+    pad_y: f64,
+    opp_rx: f64,
+    opp_ry: f64,
+    opp_shape: zenui_style::cascade::CornerShapeVal,
+) -> bool {
+    let x_in = w + pad_x;
+    let y_in = w + pad_y;
+    let i_x = (i_x0 - pad_x).max(0.0);
+    let i_y = (i_y0 - pad_y).max(0.0);
+    let x_lim = x_in + i_x;
+    let y_lim = y_in + i_y;
+    let hole_x1 = w + hole_w;
+    let hole_y1 = w + hole_h;
+    const TS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+
+    for &cb in mid_cubics {
+        for &t in &TS {
+            let (lx, ly) = to_local_corner(outer_rect, k, cb.eval(t));
+            let u = (1.0 - (lx - half) / m_x).clamp(0.0, 1.0);
+            let v = (1.0 - (ly - half) / m_y).clamp(0.0, 1.0);
+            let bx = lx.max(x_in + i_x * (1.0 - u)).min(x_lim);
+            let by = ly.max(y_in + i_y * (1.0 - v)).min(y_lim);
+            let dx = hole_x1 - bx;
+            let dy = hole_y1 - by;
+            if dx >= opp_rx - 1e-3 || dy >= opp_ry - 1e-3 {
+                continue;
+            }
+            if opp_shape.is_notch() {
+                return true;
+            }
+            let s_opp = (dx / opp_rx).max(0.0);
+            let t_opp = (dy / opp_ry).max(0.0);
+            if t_opp < superellipse::superellipse_phi(s_opp, opp_shape) + 1e-4 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -750,17 +851,22 @@ fn append_inner_ribbon(
         push_unique(&mut poly, pt);
     }
     push_unique(&mut poly, mb);
+    // 若起止切点落入同一中轴阶跃区间（`qa == qb` 且两侧均止于中轴线 `ca`/`cb`），
+    // 直接沿中轴线连接 `cb -> ca`，跳过退化尖刺 `cb -> Q_medial -> ca` 以杜绝椭圆弯曲中轴上的蝴蝶结自交。
+    let same_medial_jump = ca.is_some() && cb.is_some() && qa.distance(qb) <= 1e-6;
     if let Some(c) = cb {
         push_unique(&mut poly, c);
     }
-    push_unique(&mut poly, qb);
-    for &pt in dom.q_pts[(ja + 1).min(dom.q_pts.len())..=jb.min(dom.q_pts.len() - 1)]
-        .iter()
-        .rev()
-    {
-        push_unique(&mut poly, pt);
+    if !same_medial_jump {
+        push_unique(&mut poly, qb);
+        for &pt in dom.q_pts[(ja + 1).min(dom.q_pts.len())..=jb.min(dom.q_pts.len() - 1)]
+            .iter()
+            .rev()
+        {
+            push_unique(&mut poly, pt);
+        }
+        push_unique(&mut poly, qa);
     }
-    push_unique(&mut poly, qa);
     if let Some(c) = ca {
         push_unique(&mut poly, c);
     }
@@ -826,13 +932,14 @@ fn medial_corner_pt(
         return None;
     }
     let cut_seg = m_s.partition_point(|&v| v < s_cut).saturating_sub(1);
-    if min_dist_for_medial(m_pts, cut_seg, m_pt + n_in * hi) >= hi - 1e-4 {
+    let medial_tol = (hi * 1e-5).min(1e-4);
+    if min_dist_for_medial(m_pts, cut_seg, m_pt + n_in * hi) >= hi - medial_tol {
         return ray_q.map(|lam| m_pt + n_in * lam);
     }
     let mut lo = 0.0_f64;
     for _ in 0..22 {
         let mid = 0.5 * (lo + hi);
-        if min_dist_for_medial(m_pts, cut_seg, m_pt + n_in * mid) >= mid - 1e-4 {
+        if min_dist_for_medial(m_pts, cut_seg, m_pt + n_in * mid) >= mid - medial_tol {
             lo = mid;
         } else {
             hi = mid;
@@ -842,14 +949,14 @@ fn medial_corner_pt(
 }
 
 /// 求点 `p` 到 `m_pts` 的中轴判定距离：全部顶点均严格落在光滑凸曲线 `M` 上（零内凹弦高），
-/// 同时对非邻接直段（`i` 不在 `cut_seg ± 1`）做线段投影，兼顾高阶直臂精确距离与近切点零折线误触发。
+/// 同时对非邻接直段（`i` 不在 `cut_seg ± 2`）做线段投影，兼顾高阶直臂精确距离与近切点零折线误触发。
 fn min_dist_for_medial(m_pts: &[Point], cut_seg: usize, p: Point) -> f64 {
     let mut best_d2 = f64::INFINITY;
     for &v in m_pts {
         best_d2 = best_d2.min((p - v).hypot2());
     }
-    let skip_lo = cut_seg.saturating_sub(1);
-    let skip_hi = cut_seg.saturating_add(1);
+    let skip_lo = cut_seg.saturating_sub(2);
+    let skip_hi = cut_seg.saturating_add(2);
     for i in 0..m_pts.len().saturating_sub(1) {
         if (skip_lo..=skip_hi).contains(&i) {
             continue;
@@ -870,9 +977,16 @@ fn min_dist_for_medial(m_pts: &[Point], cut_seg: usize, p: Point) -> f64 {
 
 /// 求点 `q` 在折线 `(pts, s_vals)` 上的精确最近投影弧长。
 fn closest_arclen_on_polyline(pts: &[Point], s_vals: &[f64], q: Point) -> f64 {
+    closest_arclen_from(pts, s_vals, q, 0).0
+}
+
+/// 从 `start_seg` 起求点 `q` 在折线 `(pts, s_vals)` 上的最近投影弧长与命中段索引。
+fn closest_arclen_from(pts: &[Point], s_vals: &[f64], q: Point, start_seg: usize) -> (f64, usize) {
+    let seg_count = pts.len().saturating_sub(1);
     let mut best_d2 = f64::INFINITY;
-    let mut best_s = s_vals[0];
-    for i in 0..pts.len().saturating_sub(1) {
+    let mut best_seg = start_seg.min(seg_count.saturating_sub(1));
+    let mut best_s = s_vals[best_seg];
+    for i in start_seg.min(seg_count)..seg_count {
         let a = pts[i];
         let b = pts[i + 1];
         let ab = b - a;
@@ -886,10 +1000,11 @@ fn closest_arclen_on_polyline(pts: &[Point], s_vals: &[f64], q: Point) -> f64 {
         let d2 = (q - proj).hypot2();
         if d2 < best_d2 {
             best_d2 = d2;
+            best_seg = i;
             best_s = s_vals[i] + (s_vals[i + 1] - s_vals[i]) * t;
         }
     }
-    best_s
+    (best_s, best_seg)
 }
 
 /// 在单调非减最近弧长表 `(q_pts, q_s)` 上定位 `s*(q)` 跨越 `s` 的精确交点 `Q*(s)`。

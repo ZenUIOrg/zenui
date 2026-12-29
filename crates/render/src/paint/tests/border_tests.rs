@@ -763,10 +763,11 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert!(p_156_2x.winding((22.5, 24.5).into()) >= 1);
 
     //      * `260x260 w=40 r=100 superellipse(3)` TR knee active top-arm Voronoi cell
-    //        `(214.5, 43.5)` & `(214.5, 44.5) >= 1` while inactive right-arm gap `(216.5, 45.5) == 0`;
+    //        `(214.5, 43.5)` & `(213.5, 42.5)` (both strictly inside `ring_clip` and beyond Part A) `>= 1`
+    //        while inactive right-arm gap `(216.5, 45.5) == 0`;
     let p_260 = build_unified(260.0, 260.0, 40.0, [(100.0, 100.0); 4], se3, None);
     assert!(p_260.winding((214.5, 43.5).into()) >= 1);
-    assert!(p_260.winding((214.5, 44.5).into()) >= 1);
+    assert!(p_260.winding((213.5, 42.5).into()) >= 1);
     assert_eq!(p_260.winding((216.5, 45.5).into()), 0);
 
     //      * `310x310 w=40 r=100 superellipse(3)` TR right-arm knee `(266.5, 44.5) >= 1`;
@@ -780,7 +781,8 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert!(p_280_2x.winding((256.5, 22.5).into()) >= 1);
 
     //    - Opposite concave `notch` inner_corners clamp & zero pad overhang:
-    //      * `200x200 w=20 TL=180 squircle + BR=140 notch`: BR dash gap `(46.5, 46.5)` stays `== 0`;
+    //      * `200x200 w=20 TL=180 squircle + BR=140 notch`: BR notch ring `(46.5, 46.5)` stays `== 0`,
+    //        while TL active Part A `(35.5, 35.5)` stays `>= 1`;
     let sq_notch = CornerShapes {
         top_left: CornerShapeVal::SQUIRCLE,
         top_right: CornerShapeVal::ROUND,
@@ -816,10 +818,9 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert_eq!(p_se10_notch.winding((20.5, 110.5).into()), 0);
     assert!(p_se10_notch.winding((10.5, 110.5).into()) >= 1);
 
-    //    - Opposite non-concave `bevel` box overlap (`220x220 w=20 TL=200 squircle + BR=200 bevel`):
-    //      BR bevel passes `(21.0, 199.5)` inside its dash gap (`s ≈ 278.7 mod 100 = 78.7`) while TL
-    //      starts active at `s ≈ 306.3`; disabling `pad` overhang keeps BR bevel gap `(21.0, 199.5)`
-    //      at `== 0` while TL active dash `(15.5, 199.5)` stays `>= 1`.
+    //    - Opposite non-concave `bevel` (`220x220 w=20 TL=200 squircle + BR=200 bevel`):
+    //      BR bevel passes `(21.0, 199.5)` inside its dash gap (`s ≈ 278.7`) while TL starts active;
+    //      `inner_corners` clamping + exact intrusion guard keep BR bevel gap `(21.0, 199.5) == 0`.
     let sq_bevel = CornerShapes {
         top_left: CornerShapeVal::SQUIRCLE,
         top_right: CornerShapeVal::ROUND,
@@ -836,6 +837,86 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     );
     assert_eq!(p_sq_bevel.winding((21.0, 199.5).into()), 0);
     assert!(p_sq_bevel.winding((15.5, 199.5).into()) >= 1);
+
+    //    - Distant opposite convex corners (`200x200 w=20 TL=120 BR=120 squircle`):
+    //      bounding boxes overlap (`100 + 100 > 160`) but inner curves are ~128px apart, so `pad`
+    //      remains enabled (covering `0.5px` past BR's inner diagonal at `(163.5, 163.5)` to avoid
+    //      double-AA fading).
+    let sq = CornerShapes::all(CornerShapeVal::SQUIRCLE);
+    let p_opp_convex = build_unified(
+        200.0,
+        200.0,
+        20.0,
+        [(120.0, 120.0), (0.0, 0.0), (120.0, 120.0), (0.0, 0.0)],
+        sq,
+        None,
+    );
+    assert!(p_opp_convex.winding((163.5, 163.5).into()) >= 1);
+
+    //    - `mid_corners` clamped tighter than `inner_corners` (`i_rx > x_tan - w` and `x_tan <= w && i_rx > 0`):
+    //      * `300x260 w=60 TL=(200,200) BR=(300,50) squircle`: `f_mid = 8/9`, `i_rx = 140 > x_tan - w = 121.11`;
+    //        active TL inner diagonal pixels `(81.5, 81.5)`, `(80.5, 81.5)`, `(81.5, 80.5)` stay `>= 1` at 1x & 2x;
+    let p_mid_clamp1_1x = build_unified(
+        300.0,
+        260.0,
+        60.0,
+        [(200.0, 200.0), (0.0, 0.0), (300.0, 50.0), (0.0, 0.0)],
+        sq,
+        None,
+    );
+    let p_mid_clamp1_2x = build_unified_scaled(
+        300.0,
+        260.0,
+        60.0,
+        [(200.0, 200.0), (0.0, 0.0), (300.0, 50.0), (0.0, 0.0)],
+        sq,
+        scale_2x,
+        None,
+    );
+    for &(px, py) in &[(81.5, 81.5), (80.5, 81.5), (81.5, 80.5)] {
+        assert!(p_mid_clamp1_1x.winding((px, py).into()) >= 1);
+        assert!(p_mid_clamp1_2x.winding((px, py).into()) >= 1);
+    }
+
+    //      * `240x240 w=100 TR=(112,112) BL=(240,80) squircle`: `x_tan = 95.68 < w = 100` while `i_rx = 12 > 0`;
+    //        active TR inner diagonal pixels `(139.5, 100.5)` & `(138.5, 101.5)` stay `>= 1`;
+    let p_mid_clamp2 = build_unified(
+        240.0,
+        240.0,
+        100.0,
+        [(0.0, 0.0), (112.0, 112.0), (0.0, 0.0), (240.0, 80.0)],
+        sq,
+        None,
+    );
+    assert!(p_mid_clamp2.winding((139.5, 100.5).into()) >= 1);
+    assert!(p_mid_clamp2.winding((138.5, 101.5).into()) >= 1);
+
+    //    - Huge-box viewport-clipped `build_bounded_inner_domain` stays O(viewport) (both circular
+    //      `33_554_432` diagonal and elliptical `(16_777_216, 100)` knee stay strictly bounded).
+    let p_huge_circ = build_unified(
+        33_554_432.0,
+        33_554_432.0,
+        20.0,
+        [(16_777_216.0, 16_777_216.0); 4],
+        sq,
+        Some(KurboRect::new(
+            2_669_000.0,
+            2_669_000.0,
+            2_669_800.0,
+            2_669_600.0,
+        )),
+    );
+    assert!(p_huge_circ.elements().len() < 4_000);
+    let p_huge_ellip = build_unified(
+        33_554_432.0,
+        33_554_432.0,
+        20.0,
+        [(16_777_216.0, 100.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        sq,
+        Some(KurboRect::new(0.0, 0.0, 800.0, 600.0)),
+    );
+    assert!(!p_huge_ellip.elements().is_empty());
+    assert!(p_huge_ellip.elements().len() < 4_000);
 
     //    - Elliptical `K=3` knee-start partition (`460x400 w=40 TL=(160,50) superellipse(3)`):
     //      mid perimeter before TL = `280 + 360 + 420 + 330 = 1390` (`1390 mod 200 = 190`), so TL

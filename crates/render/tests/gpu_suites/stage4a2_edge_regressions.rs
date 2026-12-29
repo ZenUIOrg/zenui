@@ -527,11 +527,12 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     app_inner
         .mount(|| {
             view! {
-                <view style="width: 440px; height: 640px; background-color: #ffffff; position: relative">
+                <view style="width: 660px; height: 640px; background-color: #ffffff; position: relative">
                     <view style="position: absolute; left: 10px; top: 10px; width: 160px; height: 160px; box-sizing: border-box; border: 8px dashed #000000; border-radius: 40px; corner-shape: squircle" />
                     <view style="position: absolute; left: 190px; top: 10px; width: 180px; height: 180px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 60px; corner-shape: superellipse(3)" />
                     <view style="position: absolute; left: 10px; top: 210px; width: 405px; height: 405px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 200px; corner-shape: superellipse(10)" />
                     <view style="position: absolute; left: 400px; top: 20px; width: 1px; height: 100px; box-sizing: border-box; background-color: #ff0000; border-left: 0.5px solid #0000ff; border-right: 0.499995px solid #0000ff; transform: rotate(4deg)" />
+                    <view style="position: absolute; left: 440px; top: 10px; width: 200px; height: 200px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 120px 0px 120px 0px; corner-shape: squircle" />
                 </view>
             }
         })
@@ -540,18 +541,18 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     let mut c_in = SceneCache::new();
     let sc_in = Scene::build_cached(
         &snap_in,
-        Viewport::new(440.0, 640.0, 1.0).expect("vp"),
+        Viewport::new(660.0, 640.0, 1.0).expect("vp"),
         &white_env(),
         &InteractionPaths::default(),
         &mut c_in,
     )
     .expect("sc in");
-    let (rgba_in, r_in) = render_rgba_with_stats(&ctx, &sc_in, 440, 640);
+    let (rgba_in, r_in) = render_rgba_with_stats(&ctx, &sc_in, 660, 640);
     // For `160x160 w=8 r=40 squircle`, pixels `(12,13)` / `(13,12)` / `(147,146)` / `(146,147)` lie
     // beyond Part A's `4px` half-stroke (would be `255` white if inner ribbon dropped) and straddle the
     // inner `ring_clip` squircle with exact analytical ring coverage `0.72` (gray `≈ 71`).
     for &(lx, ly) in &[(12u16, 13u16), (13, 12), (147, 146), (146, 147)] {
-        let p = px_rgba(&rgba_in, 440, 10 + lx, 10 + ly);
+        let p = px_rgba(&rgba_in, 660, 10 + lx, 10 + ly);
         assert!(
             (60..=85).contains(&p[0]) && p[0] == p[1] && p[1] == p[2] && p[3] == 255,
             "160x160 w=8 squircle inner diagonal ({lx},{ly}) expected ~71 AA coverage (not 255 white), got {p:?}"
@@ -560,7 +561,7 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     // For `180x180 w=20 r=60 superellipse(3)` TR dash `[40, 93.47]`:
     // - `(157, 22)` straddles the exact `Cap::Butt` start cut at `s=40` (`cut_cov = 0.828`, gray `≈ 44`);
     // - `(158, 21)` and `(158, 22)` lie strictly past the cut, inside `ring_clip`, and beyond Part A's `10px` stroke.
-    let p_tr_cut = px_rgba(&rgba_in, 440, 190 + 157, 10 + 22);
+    let p_tr_cut = px_rgba(&rgba_in, 660, 190 + 157, 10 + 22);
     assert!(
         (36..=52).contains(&p_tr_cut[0])
             && p_tr_cut[0] == p_tr_cut[1]
@@ -570,22 +571,32 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     );
     for &(lx, ly) in &[(158u16, 21u16), (158, 22)] {
         assert_eq!(
-            px_rgba(&rgba_in, 440, 190 + lx, 10 + ly),
+            px_rgba(&rgba_in, 660, 190 + lx, 10 + ly),
             [0, 0, 0, 255],
             "180x180 w=20 superellipse(3) TR inner diagonal ({lx},{ly}) missing ink"
         );
     }
     // `405x405 w=20 r=200 superellipse(10)`: active border pixel stays black while TR top-arm dash gaps remain pure white.
     assert_eq!(
-        px_rgba(&rgba_in, 440, 10 + 230, 210 + 10),
+        px_rgba(&rgba_in, 660, 10 + 230, 210 + 10),
         [0, 0, 0, 255],
         "405x405 superellipse(10) active top dash must render solid black"
     );
     for &(lx, ly) in &[(280u16, 17u16), (370, 17)] {
         assert_eq!(
-            px_rgba(&rgba_in, 440, 10 + lx, 210 + ly),
+            px_rgba(&rgba_in, 660, 10 + lx, 210 + ly),
             [255, 255, 255, 255],
             "405x405 superellipse(10) TR top-arm gap ({lx},{ly}) bled from right arm"
+        );
+    }
+    // Distant opposite convex corners (`200x200 w=20 border-radius: 120px 0 120px 0; corner-shape: squircle`):
+    // `pad` stays enabled so BR inner diagonal AA pixels `(163,164)` & `(164,163)` preserve single-edge
+    // coverage `0.345` (gray `≈ 167`), rather than double-AA fading to `≈ 225`.
+    for &(lx, ly) in &[(163u16, 164u16), (164, 163)] {
+        let p = px_rgba(&rgba_in, 660, 440 + lx, 10 + ly);
+        assert!(
+            (152..=182).contains(&p[0]) && p[0] == p[1] && p[1] == p[2] && p[3] == 255,
+            "200x200 120/0/120/0 squircle BR inner diagonal ({lx},{ly}) expected ~167 single-AA (not ~225 double-AA), got {p:?}"
         );
     }
     // Rotated `5e-6`-wide `inner_rect` slit (red background inside blue border, `rotate(4deg)`):
@@ -593,7 +604,7 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     let mut slit_saw_blue = false;
     for sy in 16..=124u16 {
         for sx in 390..=412u16 {
-            let p = px_rgba(&rgba_in, 440, sx, sy);
+            let p = px_rgba(&rgba_in, 660, sx, sy);
             if p[2] >= 200 && p[0] <= 180 {
                 slit_saw_blue = true;
             }
