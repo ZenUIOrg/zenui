@@ -18,7 +18,10 @@ use zenui_style::cascade::{
 use crate::scene::{PaintVisuals, ResolvedStyle};
 
 use super::PaintScale;
-use super::blend::{blend_mode_to_vello, resolve_bg_box, resolve_tile_size};
+use super::blend::{
+    blend_mode_to_vello, fill_bg_box_checked, push_bg_box_clip, resolve_bg_box,
+    resolve_bg_box_checked, resolve_tile_size, scale_alpha,
+};
 use super::gradient_avg::{average_conic_tile_2d, average_linear_tile_2d, average_radial_tile_2d};
 use super::gradient_bands::{
     compute_tile_grid_strides, emit_1d_repeat_strips, emit_gradient_tiles, emit_stops_1d_tiles,
@@ -32,7 +35,7 @@ use super::gradient_overlay::emit_overlay_tiles;
 use super::gradient_radial::resolve_radial_geom;
 use super::gradient_stops::{map_color_space, map_hue_direction, resolve_author_entries};
 use super::gradient_subdiv::{AdaptivePlan, emit_adaptive_tiles};
-use super::shape::{CornerRadii, build_rounded_rect_path};
+use super::shape::CornerRadii;
 use super::sink::PaintSink;
 use super::{color, push_self_overflow_clip, with_opacity};
 
@@ -128,7 +131,7 @@ pub(super) fn paint_background_layers<S: PaintSink>(
         if let Some(rgba) = bg_color {
             let tinted = with_opacity(rgba, opacity);
             if tinted[3] > 0 {
-                let (clip_rect, clip_corners) = resolve_bg_box(
+                let (clip_rect, clip_corners, clamped) = resolve_bg_box_checked(
                     border_rect,
                     border_widths,
                     padding_widths,
@@ -136,7 +139,15 @@ pub(super) fn paint_background_layers<S: PaintSink>(
                     bottom_clip,
                 );
                 if clip_rect.width() > 0.0 && clip_rect.height() > 0.0 {
-                    fill_box(target, clip_rect, clip_corners, tinted);
+                    fill_bg_box_checked(
+                        target,
+                        border_rect,
+                        corners,
+                        clip_rect,
+                        clip_corners,
+                        clamped,
+                        tinted,
+                    );
                 }
             }
         }
@@ -420,7 +431,7 @@ pub(super) fn paint_background_layers<S: PaintSink>(
                 target.pop_layer();
                 target.pop_layer();
             }
-            if self_clipped.is_some() {
+            for _ in 0..self_clipped {
                 target.pop_clip();
             }
             continue;
@@ -428,7 +439,7 @@ pub(super) fn paint_background_layers<S: PaintSink>(
 
         let op = &ops[i];
         i += 1;
-        let (clip_rect, clip_corners) = resolve_bg_box(
+        let (clip_rect, clip_corners, clip_clamped) = resolve_bg_box_checked(
             border_rect,
             border_widths,
             padding_widths,
@@ -440,7 +451,15 @@ pub(super) fn paint_background_layers<S: PaintSink>(
         }
         match op {
             BgLayerOp::Color { rgba, .. } => {
-                fill_box(target, clip_rect, clip_corners, *rgba);
+                fill_bg_box_checked(
+                    target,
+                    border_rect,
+                    corners,
+                    clip_rect,
+                    clip_corners,
+                    clip_clamped,
+                    *rgba,
+                );
             }
             BgLayerOp::Image {
                 image,
@@ -457,11 +476,15 @@ pub(super) fn paint_background_layers<S: PaintSink>(
                 if cull_rect.width() <= 0.0 || cull_rect.height() <= 0.0 {
                     continue;
                 }
-                if !clip_corners.is_zero() {
-                    target.push_clip_path(&build_rounded_rect_path(clip_rect, clip_corners));
-                } else {
-                    target.push_clip_rect(&clip_rect);
-                }
+                let clips = push_bg_box_clip(
+                    target,
+                    border_rect,
+                    corners,
+                    clip_rect,
+                    clip_corners,
+                    clip_clamped,
+                    true,
+                );
                 let blend = blend_mode_to_vello(*blend_mode);
                 if let Some(bm) = blend {
                     target.push_blend_layer(bm);
@@ -482,25 +505,15 @@ pub(super) fn paint_background_layers<S: PaintSink>(
                 if blend.is_some() {
                     target.pop_layer();
                 }
-                target.pop_clip();
+                for _ in 0..clips {
+                    target.pop_clip();
+                }
             }
         }
     }
     if any_bg_blend {
         target.pop_layer();
     }
-}
-
-fn scale_alpha(c: AlphaColor<Srgb>, factor: f32) -> AlphaColor<Srgb> {
-    if (factor - 1.0).abs() <= 1e-4 {
-        return c;
-    }
-    AlphaColor::<Srgb>::new([
-        c.components[0],
-        c.components[1],
-        c.components[2],
-        (c.components[3] * factor).clamp(0.0, 1.0),
-    ])
 }
 
 /// 绘制纯色矩形带；统一经 `plan_solid_band_grid` 折叠无缝/截断/超预算/亚像素 `space` 轴，
@@ -1473,18 +1486,6 @@ fn compute_tile_average(
                 hue,
             )
         }
-    }
-}
-
-fn fill_box(target: &mut impl PaintSink, rect: KurboRect, corners: CornerRadii, rgba: [u8; 4]) {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return;
-    }
-    target.set_paint(color(rgba));
-    if corners.is_zero() {
-        target.fill_rect(&rect);
-    } else {
-        target.fill_path(&build_rounded_rect_path(rect, corners));
     }
 }
 

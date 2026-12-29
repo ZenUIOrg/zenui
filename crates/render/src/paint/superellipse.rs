@@ -4,7 +4,7 @@
 //! - 平滑八段 Hermite 三次贝塞尔路径构造（供 Tier-1 `SparseStrips` 精确渲染凹角、`p > 8` 与复杂边框/阴影）；
 //! - 与 `sdf_common.wgsl` 同源的 Tier-0 凸角准入谓词、边框内缩系数及离线精度误差表门禁。
 
-use std::f64::consts::FRAC_1_SQRT_2;
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
 
 use vello_common::kurbo::{BezPath, CubicBez, PathEl, Point as KurboPoint, Rect as KurboRect};
 use zenui_style::cascade::CornerShapeVal;
@@ -184,11 +184,13 @@ pub(crate) fn clamp_opposite_corner_overlap(
 }
 
 /// 计算单角 `corner-shape` 在边框内缩或外扩时的半径调节系数（严格有界于 `[0.0, 1.0]`）：
-/// - `round` (`K = 1`) 及所有 `K >= 1` 凸角（含 `squircle`）：精确 `1.0`（`inner = max(0, r - b)`），
-///   数学上对任意椭圆 `(rx, ry)` 与不等宽四边 `(bx, by)` 严格保证 `inner ⊆ outer` 零越界泄漏；
-/// - `bevel` (`K = 0`): `2 - √2 ≈ 0.5858`（保证 45° 斜边垂直厚度等于边宽且 `inner ⊆ outer`）；
+/// - `round` (`K = 1`) 及所有 `K >= 1` 凸角（含 `squircle`）：精确 `1.0`（`inner_raw = max(0, r - b)`）；
+/// - `bevel` (`K = 0`): `2 - √2 ≈ 0.5858`（45° 斜边垂直厚度等于边宽）；
 /// - `scoop` (`K = -1`): `√2 - 1 ≈ 0.4142`；
 /// - `square` / `notch`: `0.0`（`square` 保持直角，`notch` 内切缺口沿内边距盒保持等厚双臂）。
+///
+/// 系数落在 `[0, 1]` 保证未叠角缩减的原始内缩结果 `inner_raw ⊆ outer` 对任意 `K`、椭圆半径与不等宽四边恒成立；
+/// 若后续 `clamp_overlap` 进一步压小内角半径（`inner_clamped != inner_raw`），调用方须额外叠加外盒裁剪。
 #[inline]
 pub(crate) fn corner_inset_radius_factor(shape: CornerShapeVal) -> f64 {
     if shape.is_round() {
@@ -365,131 +367,141 @@ pub(crate) fn append_superellipse_corner(
     }
 
     // 一般有限超椭圆（凸 `K > 0` 如 `squircle` 或凹 `K < 0` 如 `superellipse(-2)`）：
-    // 在两个斜率严格有界（`|dt/du| <= 1`）的对称八分象限各取 4 段 Hermite 三次贝塞尔曲线，
-    // 端点位置与解析切线完全精确，全幂次误差 `< 1e-5 * r`（在 `r = 4096` 下 `< 0.02 LSB`）。
+    // 按法向转角 `α ∈ [0, π/4]`（`tan(α) = (u/v)^(p-1)`）放置非均匀节点并构造切线三角形 G¹ 参数三次贝塞尔：
+    // 每个控制点严格落在 `[u_a, u_b] × [v_b, v_a]` 单调包围盒内，数学上保证严格单调、零越界外鼓、零凹角自交，
+    // 且全幂次 `p ∈ (1, 1024]` 拟合误差 `< 1e-5 * r`。
     let k = shape.k_f64();
     let p = 2.0_f64.powf(k.abs()).clamp(1.0, 1024.0);
+    if p <= 1.0001 {
+        if forward_to_horizontal {
+            path.line_to(map_st(1.0, 0.0));
+        } else {
+            path.line_to(map_st(0.0, 1.0));
+        }
+        return;
+    }
     let is_convex = k > 0.0;
     let ud = 2.0_f64.powf(-1.0 / p);
-    const SEGS_PER_OCTANT: usize = 4;
+    const SEGS_PER_OCTANT: usize = 10;
+    const KNOT_FRACS_HIGH: [f64; SEGS_PER_OCTANT + 1] = [
+        0.0, 0.002, 0.01, 0.035, 0.09, 0.18, 0.30, 0.45, 0.62, 0.81, 1.0,
+    ];
+    const KNOT_FRACS_LOW: [f64; SEGS_PER_OCTANT + 1] = [
+        0.0, 0.02, 0.07, 0.15, 0.25, 0.36, 0.48, 0.61, 0.74, 0.87, 1.0,
+    ];
+    let knot_fracs = if p < 2.0 {
+        &KNOT_FRACS_LOW
+    } else {
+        &KNOT_FRACS_HIGH
+    };
 
-    // 评估标准第一象限超椭圆 `u^p + v^p = 1` 在 `u ∈ [0, ud]` 处的 `(v, dv/du)`（`|dv/du| <= 1`）。
-    let eval_octant = |u: f64| -> (f64, f64) {
-        if u <= 0.0 {
-            return (1.0, 0.0);
+    // 计算第一八分象限节点 `(u, v, slope)`，`slope = dv/du ∈ [-1, 0]`：
+    // - `p >= 2` 按法向转角 `α` 参数化，自动把节点聚拢到 `O(1/p)` 高曲率拐角带；
+    // - `1 < p < 2` 按极角 `θ` 参数化 `u = sin(θ)^(2/p), v = cos(θ)^(2/p)`，均匀覆盖近斜边全弧。
+    let eval_knot = |frac: f64| -> (f64, f64, f64) {
+        if frac <= 0.0 {
+            return (0.0, 1.0, 0.0);
         }
-        let w = u.powf(p);
-        let v = (1.0 - w).max(0.0).powf(1.0 / p);
-        let dv_du = if v <= 1e-12 {
-            -1.0
+        if frac >= 1.0 {
+            return (ud, ud, -1.0);
+        }
+        if p < 2.0 {
+            let theta = FRAC_PI_4 * frac;
+            let u = theta.sin().powf(2.0 / p);
+            let v = theta.cos().powf(2.0 / p);
+            let m = -(u / v).powf(p - 1.0);
+            (u, v, m)
         } else {
-            -(u / v).powf(p - 1.0)
+            let tan_a = (FRAC_PI_4 * frac).tan();
+            let lambda = tan_a.powf(1.0 / (p - 1.0));
+            let v = (1.0 + lambda.powf(p)).powf(-1.0 / p);
+            let u = lambda * v;
+            (u, v, -tan_a)
+        }
+    };
+
+    // 单次计算八分象限 1 的 8 段 G¹ 严格单调三次贝塞尔 `[(p0, c1, c2, p1)]`（在 `(u, v)` 单位象限中）。
+    let mut oct1 = [((0.0_f64, 0.0_f64), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)); SEGS_PER_OCTANT];
+    for i in 0..SEGS_PER_OCTANT {
+        let (ua, va, m0) = eval_knot(knot_fracs[i]);
+        let (ub, vb, m1) = eval_knot(knot_fracs[i + 1]);
+        let denom = m0 - m1;
+        let uq = if denom.abs() > 1e-12 {
+            (((vb - va) + m0 * ua - m1 * ub) / denom).clamp(ua, ub)
+        } else {
+            0.5 * (ua + ub)
         };
-        (v, dv_du)
-    };
-
-    // 将 `(u, v)` 与切向 `(du, dv)` 映射到 `(s, t)` 空间：
-    // 凸角 `s = 1 - u, t = 1 - v`；凹角 `s = u, t = v`。
-    let to_st = |u: f64, v: f64| -> (f64, f64) {
-        if is_convex {
-            (1.0 - u, 1.0 - v)
+        let vq = (va + m0 * (uq - ua)).clamp(vb, va);
+        let mx = 0.5 * (ua + ub);
+        let my = 0.5 * (va + vb);
+        let eval_mid = |w: f64| -> f64 {
+            let bx = (mx + 0.75 * w * (uq - mx)).clamp(0.0, 1.0);
+            let by = (my + 0.75 * w * (vq - my)).clamp(0.0, 1.0);
+            bx.powf(p) + by.powf(p) - 1.0
+        };
+        let w = if eval_mid(1.0) <= 0.0 {
+            1.0
+        } else if eval_mid(0.0) >= 0.0 {
+            0.0
         } else {
-            (u, v)
+            let mut lo = 0.0_f64;
+            let mut hi = 1.0_f64;
+            for _ in 0..32 {
+                let mid = 0.5 * (lo + hi);
+                if eval_mid(mid) < 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            0.5 * (lo + hi)
+        };
+        let c1 = (ua + w * (uq - ua), va + w * (vq - va));
+        let c2 = (ub + w * (uq - ub), vb + w * (vq - vb));
+        oct1[i] = ((ua, va), c1, c2, (ub, vb));
+    }
+
+    // 利用 `(u, v) <-> (v, u)` 对称性将 8 段八分象限 1 组合为从 `(s=1, t=0)` 走向 `(s=0, t=1)` 的 16 段。
+    let to_st = |uv: (f64, f64)| -> KurboPoint {
+        if is_convex {
+            map_st(1.0 - uv.0, 1.0 - uv.1)
+        } else {
+            map_st(uv.0, uv.1)
         }
     };
-    let to_dst = |du: f64, dv: f64| -> (f64, f64) { if is_convex { (-du, -dv) } else { (du, dv) } };
-
-    // 构造从 `(1, 0)` 走向 `(0, 1)` 的 8 段三次贝塞尔（若需反走则精确倒序）。
-    // 凸角：`(s=1, t=0)` 对应 `(u=0, v=1)`，沿 `u: 0 -> ud` 再 `v: ud -> 0` 抵达 `(u=1, v=0) = (s=0, t=1)`；
-    // 凹角：`(s=1, t=0)` 对应 `(u=1, v=0)`，沿 `v: 0 -> ud` 再 `u: ud -> 0` 抵达 `(u=0, v=1) = (s=0, t=1)`。
     let mut cubics: [(KurboPoint, KurboPoint, KurboPoint); SEGS_PER_OCTANT * 2] =
         [(KurboPoint::ZERO, KurboPoint::ZERO, KurboPoint::ZERO); SEGS_PER_OCTANT * 2];
     let mut idx = 0usize;
 
-    let emit_seg = |cubics: &mut [(KurboPoint, KurboPoint, KurboPoint)],
-                    idx: &mut usize,
-                    p0: (f64, f64),
-                    t0: (f64, f64),
-                    p1: (f64, f64),
-                    t1: (f64, f64),
-                    h: f64| {
-        let c1 = (p0.0 + t0.0 * (h / 3.0), p0.1 + t0.1 * (h / 3.0));
-        let c2 = (p1.0 - t1.0 * (h / 3.0), p1.1 - t1.1 * (h / 3.0));
-        cubics[*idx] = (map_st(c1.0, c1.1), map_st(c2.0, c2.1), map_st(p1.0, p1.1));
-        *idx += 1;
-    };
-
     if is_convex {
-        let step = ud / (SEGS_PER_OCTANT as f64);
-        // 八分象限 1：`u: 0 -> ud`
-        for i in 0..SEGS_PER_OCTANT {
-            let ua = (i as f64) * step;
-            let ub = ((i + 1) as f64) * step;
-            let (va, dva) = eval_octant(ua);
-            let (vb, dvb) = eval_octant(ub);
-            emit_seg(
-                &mut cubics,
-                &mut idx,
-                to_st(ua, va),
-                to_dst(1.0, dva),
-                to_st(ub, vb),
-                to_dst(1.0, dvb),
-                step,
-            );
+        for &(_, c1, c2, p1) in &oct1 {
+            cubics[idx] = (to_st(c1), to_st(c2), to_st(p1));
+            idx += 1;
         }
-        // 八分象限 2：`v: ud -> 0`（利用 `u(v)` 对称性，`du/dv = dv_du(v)`，方向取 `-dv`）
-        for i in 0..SEGS_PER_OCTANT {
-            let va = ud - (i as f64) * step;
-            let vb = ud - ((i + 1) as f64) * step;
-            let (ua, dua) = eval_octant(va);
-            let (ub, dub) = eval_octant(vb);
-            emit_seg(
-                &mut cubics,
-                &mut idx,
-                to_st(ua, va),
-                to_dst(-dua, -1.0),
-                to_st(ub, vb),
-                to_dst(-dub, -1.0),
-                step,
+        for &(p0, c1, c2, _) in oct1.iter().rev() {
+            cubics[idx] = (
+                to_st((c2.1, c2.0)),
+                to_st((c1.1, c1.0)),
+                to_st((p0.1, p0.0)),
             );
+            idx += 1;
         }
     } else {
-        // 凹角从 `(s=1, t=0) = (u=1, v=0)` 出发，先走 `v: 0 -> ud`，再走 `u: ud -> 0` 至 `(s=0, t=1)`。
-        let step = ud / (SEGS_PER_OCTANT as f64);
-        for i in 0..SEGS_PER_OCTANT {
-            let va = (i as f64) * step;
-            let vb = ((i + 1) as f64) * step;
-            let (ua, dua) = eval_octant(va);
-            let (ub, dub) = eval_octant(vb);
-            emit_seg(
-                &mut cubics,
-                &mut idx,
-                to_st(ua, va),
-                to_dst(dua, 1.0),
-                to_st(ub, vb),
-                to_dst(dub, 1.0),
-                step,
+        for &(_, c1, c2, p1) in &oct1 {
+            cubics[idx] = (
+                to_st((c1.1, c1.0)),
+                to_st((c2.1, c2.0)),
+                to_st((p1.1, p1.0)),
             );
+            idx += 1;
         }
-        for i in 0..SEGS_PER_OCTANT {
-            let ua = ud - (i as f64) * step;
-            let ub = ud - ((i + 1) as f64) * step;
-            let (va, dva) = eval_octant(ua);
-            let (vb, dvb) = eval_octant(ub);
-            emit_seg(
-                &mut cubics,
-                &mut idx,
-                to_st(ua, va),
-                to_dst(-1.0, -dva),
-                to_st(ub, vb),
-                to_dst(-1.0, -dvb),
-                step,
-            );
+        for &(p0, c1, c2, _) in oct1.iter().rev() {
+            cubics[idx] = (to_st(c2), to_st(c1), to_st(p0));
+            idx += 1;
         }
     }
 
     if !forward_to_horizontal {
-        // TR/BL：`cubics` 恰好是从 `(1, 0)` 到 `(0, 1)`，直接顺序发射。
         for (c1, c2, end) in cubics {
             path.curve_to(c1, c2, end);
         }
@@ -1108,6 +1120,88 @@ mod tests {
                     winding, analytic,
                     "BezPath winding mismatch for {shape:?} at ({px}, {py})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn superellipse_cubics_are_strictly_monotone_zero_overshoot_and_accurate_for_all_k() {
+        use vello_common::kurbo::ParamCurve;
+
+        let rect = KurboRect::new(0.0, 0.0, 200.0, 200.0);
+        for k in [
+            0.05, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 10.0, -0.5, -1.0, -2.0, -5.0,
+            -6.0, -10.0,
+        ] {
+            let shape = CornerShapeVal::from_f64(k);
+            let p = 2.0_f64.powf(k.abs()).clamp(1.0, 1024.0);
+            let is_convex = k >= 0.0;
+            let c = CornerRadii {
+                tl: (100.0, 100.0),
+                tr: (100.0, 100.0),
+                br: (100.0, 100.0),
+                bl: (100.0, 100.0),
+                shapes: CornerShapes::all(shape),
+            };
+            for corner in 0..4usize {
+                let cubics = corner_shape_cubics(rect, c, corner);
+                assert!(!cubics.is_empty(), "k={k} corner={corner}");
+                for cb in &cubics {
+                    // 1. Zero out-of-box overshoot across all control points and curve samples.
+                    for pt in [cb.p0, cb.p1, cb.p2, cb.p3] {
+                        assert!(
+                            (-1e-9..=200.0 + 1e-9).contains(&pt.x)
+                                && (-1e-9..=200.0 + 1e-9).contains(&pt.y),
+                            "control point {pt:?} bulged outside [0,200]^2 for k={k} corner={corner}"
+                        );
+                    }
+                    // 2. Strict monotonicity of control points on both X and Y (`monotonic_cubic_interval_1d`).
+                    let mono_x = (cb.p0.x <= cb.p1.x + 1e-12
+                        && cb.p1.x <= cb.p2.x + 1e-12
+                        && cb.p2.x <= cb.p3.x + 1e-12)
+                        || (cb.p0.x >= cb.p1.x - 1e-12
+                            && cb.p1.x >= cb.p2.x - 1e-12
+                            && cb.p2.x >= cb.p3.x - 1e-12);
+                    let mono_y = (cb.p0.y <= cb.p1.y + 1e-12
+                        && cb.p1.y <= cb.p2.y + 1e-12
+                        && cb.p2.y <= cb.p3.y + 1e-12)
+                        || (cb.p0.y >= cb.p1.y - 1e-12
+                            && cb.p1.y >= cb.p2.y - 1e-12
+                            && cb.p2.y >= cb.p3.y - 1e-12);
+                    assert!(
+                        mono_x && mono_y,
+                        "non-monotone cubic {cb:?} for k={k} corner={corner}"
+                    );
+                    // 3. Tight radial distance error against exact `u^p + v^p = 1` across all K.
+                    for step in 0..=16 {
+                        let t = (step as f64) / 16.0;
+                        let pt = cb.eval(t);
+                        let (s, tt) = match corner {
+                            0 => (pt.x / 100.0, pt.y / 100.0),
+                            1 => ((200.0 - pt.x) / 100.0, pt.y / 100.0),
+                            2 => ((200.0 - pt.x) / 100.0, (200.0 - pt.y) / 100.0),
+                            _ => (pt.x / 100.0, (200.0 - pt.y) / 100.0),
+                        };
+                        assert!(
+                            (-1e-9..=1.0 + 1e-9).contains(&s) && (-1e-9..=1.0 + 1e-9).contains(&tt),
+                            "curve sample ({s},{tt}) outside [0,1]^2 for k={k} corner={corner}"
+                        );
+                        if shape != CornerShapeVal::ROUND && shape != CornerShapeVal::SCOOP {
+                            let (u, v) = if is_convex {
+                                (1.0 - s, 1.0 - tt)
+                            } else {
+                                (s, tt)
+                            };
+                            let norm = (u.clamp(0.0, 1.0).powf(p) + v.clamp(0.0, 1.0).powf(p))
+                                .powf(1.0 / p);
+                            let err = (norm - 1.0).abs();
+                            assert!(
+                                err < 2e-5,
+                                "curve radial error {err} exceeded 2e-5 for k={k} corner={corner} at ({u},{v})"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

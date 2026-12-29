@@ -12,7 +12,7 @@ use vello_common::peniko::Fill;
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
 
-use super::clip_stack::{ActiveClipStack, ExtraClip};
+use super::clip_stack::{ActiveClipStack, ExtraClip, RawClipKind};
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
 use super::sink::{PaintFilter, PaintSink};
 use super::{FilterBlurCtx, clamp_filter_blur_sigma, color};
@@ -181,7 +181,7 @@ pub(super) fn paint_inset_shadows<S: PaintSink>(
     style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
     blur_ctx: FilterBlurCtx,
-    clip_stack: &ActiveClipStack,
+    clip_stack: &mut ActiveClipStack,
     item_transform: Affine,
 ) {
     let shadows = collect_shadows(style, visuals);
@@ -198,15 +198,25 @@ pub(super) fn paint_inset_shadows<S: PaintSink>(
     if pad_rect.width() <= 0.0 || pad_rect.height() <= 0.0 {
         return;
     }
-    let pad_corners = corners
-        .inset(
-            f64::from(border_widths[0]),
-            f64::from(border_widths[1]),
-            f64::from(border_widths[2]),
-            f64::from(border_widths[3]),
-        )
-        .clamp_overlap(pad_rect.width(), pad_rect.height());
+    let (pad_corners, pad_clamped) = corners.inset_clamped(
+        f64::from(border_widths[0]),
+        f64::from(border_widths[1]),
+        f64::from(border_widths[2]),
+        f64::from(border_widths[3]),
+        pad_rect.width(),
+        pad_rect.height(),
+    );
     let pad_path = build_rounded_rect_path(pad_rect, pad_corners);
+    let pushed_outer = pad_clamped && !corners.is_zero();
+    if pushed_outer {
+        clip_stack.push_ephemeral(
+            target,
+            item_transform,
+            RawClipKind::Path(build_rounded_rect_path(rect, corners)),
+            Fill::NonZero,
+        );
+        target.set_transform(item_transform);
+    }
 
     for shadow in shadows.iter().rev().filter(|s| s.inset) {
         if shadow.offset_x == 0.0
@@ -325,5 +335,8 @@ pub(super) fn paint_inset_shadows<S: PaintSink>(
                 },
             );
         }
+    }
+    if pushed_outer {
+        clip_stack.pop_ephemeral(target);
     }
 }

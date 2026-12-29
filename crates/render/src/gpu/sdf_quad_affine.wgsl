@@ -500,26 +500,48 @@ fn affine_shape_coverage(
         return affine_clip_poly_area(c, hx_in, hy_in, box_r, brx, bry, true);
     }
 
-    // 自适应选择与活跃角法向最一致的扫描轴 `s`，消除曲线切向奇点。
-    let mid_x = 0.5 * (box_r.x + box_r.z);
-    let mid_y = 0.5 * (box_r.y + box_r.w);
-    let near_left = c.x < mid_x;
-    let near_top = c.y < mid_y;
-    let crx_a = select(select(rx.z, rx.y, near_top), select(rx.w, rx.x, near_top), near_left);
-    let cry_a = select(select(ry.z, ry.y, near_top), select(ry.w, ry.x, near_top), near_left);
-    let nx = select(
-        max(c.x - (box_r.z - crx_a), 0.0) / max(crx_a * crx_a, 1e-6),
-        -max((box_r.x + crx_a) - c.x, 0.0) / max(crx_a * crx_a, 1e-6),
-        near_left,
-    );
-    let ny = select(
-        max(c.y - (box_r.w - cry_a), 0.0) / max(cry_a * cry_a, 1e-6),
-        -max((box_r.y + cry_a) - c.y, 0.0) / max(cry_a * cry_a, 1e-6),
-        near_top,
-    );
+    // 遍历全部实际触及且曲边切过像素平行四边形的活跃角，按最陡超椭圆法向选扫描轴 `s`（兼容 `r > W/2` 单大角）。
+    var best_ratio = 2.0;
+    var best_swap = false;
+    let loop4 = min(4u, u_vp.params.x);
+    for (var ci = 0u; ci < loop4; ci = ci + 1u) {
+        let crx = select(select(rx.z, rx.w, ci == 3u), select(rx.x, rx.y, ci == 1u), ci < 2u);
+        let cry = select(select(ry.z, ry.w, ci == 3u), select(ry.x, ry.y, ci == 1u), ci < 2u);
+        let ccp = select(select(cp.z, cp.w, ci == 3u), select(cp.x, cp.y, ci == 1u), ci < 2u);
+        if crx <= 1e-6 || cry <= 1e-6 || ccp <= 0.0 {
+            continue;
+        }
+        let is_right = (ci == 1u) || (ci == 2u);
+        let is_bot = (ci == 2u) || (ci == 3u);
+        let hit_x = select((c.x - ex < box_r.x + crx), (c.x + ex > box_r.z - crx), is_right);
+        let hit_y = select((c.y - ey < box_r.y + cry), (c.y + ey > box_r.w - cry), is_bot);
+        if !(hit_x && hit_y) {
+            continue;
+        }
+        let dx_min = max(select((c.x - ex) - box_r.x, box_r.z - (c.x + ex), is_right), 0.0);
+        let dy_min = max(select((c.y - ey) - box_r.y, box_r.w - (c.y + ey), is_bot), 0.0);
+        let u_max = clamp(1.0 - dx_min / crx, 0.0, 1.0);
+        let v_max = clamp(1.0 - dy_min / cry, 0.0, 1.0);
+        if se_eval_unit(u_max, v_max, ccp) < 1.0 - 1e-5 {
+            continue;
+        }
+        let dx = clamp(select(c.x - box_r.x, box_r.z - c.x, is_right), 0.0, crx);
+        let dy = clamp(select(c.y - box_r.y, box_r.w - c.y, is_bot), 0.0, cry);
+        let u = clamp(1.0 - dx / crx, 1e-4, 1.0);
+        let v = clamp(1.0 - dy / cry, 1e-4, 1.0);
+        let nx = select(-1.0, 1.0, is_right) * se_grad_pow(u, ccp) / crx;
+        let ny = select(-1.0, 1.0, is_bot) * se_grad_pow(v, ccp) / cry;
+        let dhx = abs(hx_in.x * nx + hx_in.y * ny);
+        let dhy = abs(hy_in.x * nx + hy_in.y * ny);
+        let ratio = min(dhx, dhy) / max(max(dhx, dhy), 1e-12);
+        if ratio < best_ratio {
+            best_ratio = ratio;
+            best_swap = dhx < dhy;
+        }
+    }
     var hx = hx_in;
     var hy = hy_in;
-    if abs(hx.x * nx + hx.y * ny) < abs(hy.x * nx + hy.y * ny) {
+    if best_swap {
         hx = hy_in;
         hy = hx_in;
     }

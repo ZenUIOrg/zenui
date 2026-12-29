@@ -515,9 +515,17 @@ fn try_build_element_sdf_foreground_inner(
                     (rect.y1 - bottom).max(rect.y0),
                 );
                 if content.width() > 0.0 && content.height() > 0.0 {
-                    let c_corners = corners
-                        .inset(top, right, bottom, left)
-                        .clamp_overlap(content.width(), content.height());
+                    let (c_corners, c_clamped) = corners.inset_clamped(
+                        top,
+                        right,
+                        bottom,
+                        left,
+                        content.width(),
+                        content.height(),
+                    );
+                    if c_clamped && !corners.is_zero() {
+                        return None;
+                    }
                     let (c_rx, c_ry, c_p) = tier0_phys_radii_and_p(c_corners, sx, sy)?;
                     let b = map_kurbo_rect(content, sx, sy, tx, ty);
                     text_stage_bounds = union_rect4(text_stage_bounds, b);
@@ -1245,9 +1253,17 @@ fn resolve_self_overflow_clip(
     let px1 = (pad_box.x1 as f32) * sx + tx;
     let py1 = (pad_box.y1 as f32) * sy + ty;
     if clip_x && clip_y {
-        let pad_corners = corners
-            .inset(b_top, b_right, b_bottom, b_left)
-            .clamp_overlap(pad_box.width(), pad_box.height());
+        let (pad_corners, pad_clamped) = corners.inset_clamped(
+            b_top,
+            b_right,
+            b_bottom,
+            b_left,
+            pad_box.width(),
+            pad_box.height(),
+        );
+        if pad_clamped && !corners.is_zero() {
+            return None;
+        }
         let pad_phys = [px0, py0, px1, py1];
         let eff_clip = intersect_rect4(clip_phys, pad_phys);
         if pad_corners.is_zero() {

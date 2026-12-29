@@ -165,6 +165,23 @@ impl CornerRadii {
         }
     }
 
+    /// 内缩并执行叠角夹紧，同时返回是否触发了叠角半径缩减（`true` 时内盒可能局部凸出外盒曲线，
+    /// 调用方须额外施加外盒裁剪或回退至外裁剪路径以严格守住 `inner ⊆ outer`）。
+    pub(crate) fn inset_clamped(
+        self,
+        top: f64,
+        right: f64,
+        bottom: f64,
+        left: f64,
+        inner_width: f64,
+        inner_height: f64,
+    ) -> (Self, bool) {
+        let raw = self.inset(top, right, bottom, left);
+        let clamped = raw.clamp_overlap(inner_width, inner_height);
+        let was_clamped = clamped != raw;
+        (clamped, was_clamped)
+    }
+
     /// 外轮廓外扩半径（遵循 CSS：直角仅在正偏移/外扩下保持直角，负偏移收缩后任一轴归零则整角直角）。
     pub(crate) fn expand(self, delta: f64) -> Self {
         let adj_corner = |(rx, ry): (f64, f64), sh: CornerShapeVal| {

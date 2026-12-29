@@ -182,14 +182,18 @@ pub(super) fn paint_border(
                     f64::from(half_w[2]),
                     f64::from(half_w[3]),
                 );
-                let mid_corners = corners
-                    .inset(
-                        f64::from(half_w[0]),
-                        f64::from(half_w[1]),
-                        f64::from(half_w[2]),
-                        f64::from(half_w[3]),
-                    )
-                    .clamp_overlap(mid_rect.width(), mid_rect.height());
+                let (mid_corners, clip_outer) = corners.inset_clamped(
+                    f64::from(half_w[0]),
+                    f64::from(half_w[1]),
+                    f64::from(half_w[2]),
+                    f64::from(half_w[3]),
+                    mid_rect.width(),
+                    mid_rect.height(),
+                );
+                let push_outer = clip_outer && !corners.is_zero();
+                if push_outer {
+                    target.push_clip_path(&build_rounded_rect_path(rect, corners));
+                }
                 fill_border_ring(
                     target,
                     mid_rect,
@@ -198,6 +202,9 @@ pub(super) fn paint_border(
                     item_transform,
                     inner_color,
                 );
+                if push_outer {
+                    target.pop_clip();
+                }
             }
             BorderStyleVal::None | BorderStyleVal::Hidden => {}
         }
@@ -300,9 +307,21 @@ pub(super) fn paint_outline(
                             shade_3d_color(paint, outer_light),
                         );
                         let mid = inset_rect(outer_rect, w * 0.5, w * 0.5, w * 0.5, w * 0.5);
-                        let mid_c = outer_corners
-                            .inset(w * 0.5, w * 0.5, w * 0.5, w * 0.5)
-                            .clamp_overlap(mid.width(), mid.height());
+                        let (mid_c, clip_outer) = outer_corners.inset_clamped(
+                            w * 0.5,
+                            w * 0.5,
+                            w * 0.5,
+                            w * 0.5,
+                            mid.width(),
+                            mid.height(),
+                        );
+                        let push_outer = clip_outer && !outer_corners.is_zero();
+                        if push_outer {
+                            target.push_clip_path(&build_rounded_rect_path(
+                                outer_rect,
+                                outer_corners,
+                            ));
+                        }
                         fill_border_ring(
                             target,
                             mid,
@@ -311,6 +330,9 @@ pub(super) fn paint_outline(
                             item_transform,
                             shade_3d_color(paint, !outer_light),
                         );
+                        if push_outer {
+                            target.pop_clip();
+                        }
                     }
                     _ => {}
                 }
@@ -414,15 +436,16 @@ fn fill_border_ring(
     let mut ring = build_rounded_rect_path(outer_rect, outer_corners);
     let mut needs_outer_clip = false;
     if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
-        let inner_raw = outer_corners.inset(
+        let (inner_corners, was_clamped) = outer_corners.inset_clamped(
             f64::from(widths[0]),
             f64::from(widths[1]),
             f64::from(widths[2]),
             f64::from(widths[3]),
+            inner_rect.width(),
+            inner_rect.height(),
         );
-        let inner_corners = inner_raw.clamp_overlap(inner_rect.width(), inner_rect.height());
-        // 窄高非等宽圆角盒叠角缩减可能导致内弧半径小于外弧而突出外框；补外框裁剪使 EvenOdd 严格等于 `outer \ inner`。
-        needs_outer_clip = inner_corners != inner_raw;
+        // 叠角缩减可能导致内弧半径压小后凸出外框；补外框裁剪使 EvenOdd 严格等于 `outer \ inner`。
+        needs_outer_clip = was_clamped && !outer_corners.is_zero();
         let inner_path = build_rounded_rect_path(inner_rect, inner_corners);
         append_path(&mut ring, &inner_path);
     }
@@ -492,14 +515,18 @@ fn paint_styled_ring<S: PaintSink>(
                 f64::from((widths[2] - third[2]).max(0.0)),
                 f64::from((widths[3] - third[3]).max(0.0)),
             );
-            let inner_outer_c = outer_clamped
-                .inset(
-                    f64::from((widths[0] - third[0]).max(0.0)),
-                    f64::from((widths[1] - third[1]).max(0.0)),
-                    f64::from((widths[2] - third[2]).max(0.0)),
-                    f64::from((widths[3] - third[3]).max(0.0)),
-                )
-                .clamp_overlap(inner_outer.width(), inner_outer.height());
+            let (inner_outer_c, clip_outer) = outer_clamped.inset_clamped(
+                f64::from((widths[0] - third[0]).max(0.0)),
+                f64::from((widths[1] - third[1]).max(0.0)),
+                f64::from((widths[2] - third[2]).max(0.0)),
+                f64::from((widths[3] - third[3]).max(0.0)),
+                inner_outer.width(),
+                inner_outer.height(),
+            );
+            let push_outer = clip_outer && !outer_clamped.is_zero();
+            if push_outer {
+                target.push_clip_path(&build_rounded_rect_path(outer_rect, outer_clamped));
+            }
             fill_border_ring(
                 target,
                 inner_outer,
@@ -508,6 +535,9 @@ fn paint_styled_ring<S: PaintSink>(
                 item_transform,
                 paint,
             );
+            if push_outer {
+                target.pop_clip();
+            }
         }
         BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
             let inner_rect = inset_rect(
@@ -517,19 +547,22 @@ fn paint_styled_ring<S: PaintSink>(
                 f64::from(widths[2]),
                 f64::from(widths[3]),
             );
-            let inner_corners = if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
-                outer_clamped
-                    .inset(
+            let (inner_corners, inner_clamped) =
+                if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
+                    outer_clamped.inset_clamped(
                         f64::from(widths[0]),
                         f64::from(widths[1]),
                         f64::from(widths[2]),
                         f64::from(widths[3]),
+                        inner_rect.width(),
+                        inner_rect.height(),
                     )
-                    .clamp_overlap(inner_rect.width(), inner_rect.height())
-            } else {
-                CornerRadii::ZERO
-            };
-            let mut ring_clip = build_rounded_rect_path(outer_rect, outer_clamped);
+                } else {
+                    (CornerRadii::ZERO, false)
+                };
+            let needs_outer_clip = inner_clamped && !outer_clamped.is_zero();
+            let outer_path = build_rounded_rect_path(outer_rect, outer_clamped);
+            let mut ring_clip = outer_path.clone();
             if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
                 append_path(
                     &mut ring_clip,
@@ -551,10 +584,16 @@ fn paint_styled_ring<S: PaintSink>(
                 if avg[3] == 0 {
                     return;
                 }
+                if needs_outer_clip {
+                    target.push_clip_path(&outer_path);
+                }
                 target.set_paint(color(avg));
                 target.set_fill_rule(Fill::EvenOdd);
                 target.fill_path(&ring_clip);
                 target.set_fill_rule(Fill::NonZero);
+                if needs_outer_clip {
+                    target.pop_clip();
+                }
             };
 
             // 物理像素下亚像素虚线周期直接按占空比均值单次填充，避免 `kurbo` 展开百万级不可分辨短段。
@@ -610,7 +649,28 @@ fn paint_styled_ring<S: PaintSink>(
                         .clamp_overlap(mid_rect.width(), mid_rect.height());
                     let is_closed = mid_rect.width() > 0.0 && mid_rect.height() > 0.0;
                     let pieces = build_uniform_centerline_pieces(outer_rect, mid_rect, mid_corners);
-                    (pieces, w, is_closed)
+                    // 高幂次凸角（如 `squircle`）等宽内缩在对角处环宽大于 `w`；仅对 `Dashed` 按外环最大斜厚放宽描边，
+                    // 外围由 `ring_clip` 精确截平；`Dotted` 保持 `w` 维护圆点直径。
+                    let mut uniform_stroke_w = w;
+                    if bs == BorderStyleVal::Dashed {
+                        for (pair, sh) in [
+                            (outer_clamped.tl, outer_clamped.shapes.top_left),
+                            (outer_clamped.tr, outer_clamped.shapes.top_right),
+                            (outer_clamped.br, outer_clamped.shapes.bottom_right),
+                            (outer_clamped.bl, outer_clamped.shapes.bottom_left),
+                        ] {
+                            if pair.0 > 0.0 && pair.1 > 0.0 {
+                                let k = sh.k_f64();
+                                if k > 1.0 {
+                                    let p = 2.0_f64.powf(k).clamp(2.0, 1024.0);
+                                    let diag_scale =
+                                        std::f64::consts::SQRT_2 * 2.0_f64.powf(-1.0 / p);
+                                    uniform_stroke_w = uniform_stroke_w.max(w * diag_scale);
+                                }
+                            }
+                        }
+                    }
+                    (pieces, uniform_stroke_w, is_closed)
                 }
             };
             if pieces.is_empty() {
@@ -623,6 +683,9 @@ fn paint_styled_ring<S: PaintSink>(
             // 正常尺寸快路径：总虚线周期数在预算内，沿用统一 `pieces_to_path` 保证与裁剪路径起点完全一致。
             if total_len.is_finite() && total_len <= max_total_len {
                 let mid_path = pieces_to_path(&pieces, is_closed);
+                if needs_outer_clip {
+                    target.push_clip_path(&outer_path);
+                }
                 target.set_fill_rule(Fill::EvenOdd);
                 target.push_clip_path(&ring_clip);
                 target.set_fill_rule(Fill::NonZero);
@@ -635,6 +698,9 @@ fn paint_styled_ring<S: PaintSink>(
                 );
                 target.stroke_path(&mid_path);
                 target.pop_clip();
+                if needs_outer_clip {
+                    target.pop_clip();
+                }
                 return;
             }
 
@@ -655,6 +721,9 @@ fn paint_styled_ring<S: PaintSink>(
             if vis_len <= 0.0 {
                 return;
             }
+            if needs_outer_clip {
+                target.push_clip_path(&outer_path);
+            }
             target.set_fill_rule(Fill::EvenOdd);
             target.push_clip_path(&ring_clip);
             target.set_fill_rule(Fill::NonZero);
@@ -671,6 +740,9 @@ fn paint_styled_ring<S: PaintSink>(
                 target.stroke_path(&sub_path);
             }
             target.pop_clip();
+            if needs_outer_clip {
+                target.pop_clip();
+            }
         }
         _ => fill_border_ring(
             target,

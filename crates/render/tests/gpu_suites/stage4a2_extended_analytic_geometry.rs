@@ -679,7 +679,112 @@ fn stage4a2_gl8_clip_chain_real_intersection_and_vertical_tangent_axis_parity() 
     assert_eq!(px_rgba(&rgba_gl8, 120, 10, 23), [255, 255, 255, 255]);
     // Pixel `(22, 22)` (`x_rel = 12, y_rel = 12`) is strictly inside both ellipses -> solid blue!
     assert_eq!(px_rgba(&rgba_gl8, 120, 22, 22), [17, 85, 204, 255]);
+    // Numerically pin the actual dual-corner GL8 intersection region `[10..22, 10..22]` where
+    // both `28/12` and `12/28` curves overlap (`clip_chain_intersect_area_gl8`), verifying
+    // partial-coverage pixels against a 16x16 supersampled analytical intersection integral.
+    let mut partial_gl8_pixels = 0usize;
+    let mut max_gl8_err = 0i32;
+    for y in 10..22u16 {
+        for x in 10..22u16 {
+            let mut inside = 0u32;
+            for sy in 0..16u32 {
+                let fy = f64::from(y) - 10.0 + (f64::from(sy) + 0.5) / 16.0;
+                for sx in 0..16u32 {
+                    let fx = f64::from(x) - 10.0 + (f64::from(sx) + 0.5) / 16.0;
+                    let u1 = ((28.0 - fx) / 28.0).max(0.0);
+                    let v1 = ((12.0 - fy) / 12.0).max(0.0);
+                    let u2 = ((12.0 - fx) / 12.0).max(0.0);
+                    let v2 = ((28.0 - fy) / 28.0).max(0.0);
+                    if u1 * u1 + v1 * v1 <= 1.0 && u2 * u2 + v2 * v2 <= 1.0 {
+                        inside += 1;
+                    }
+                }
+            }
+            let cov = f64::from(inside) / 256.0;
+            if cov > 0.05 && cov < 0.95 {
+                partial_gl8_pixels += 1;
+            }
+            let exp_r = (255.0 * (1.0 - cov) + 17.0 * cov).round() as i32;
+            let got_r = i32::from(px_rgba(&rgba_gl8, 120, x, y)[0]);
+            max_gl8_err = max_gl8_err.max((got_r - exp_r).abs());
+        }
+    }
+    assert!(
+        partial_gl8_pixels >= 8,
+        "expected >= 8 partial-coverage dual-corner GL8 pixels, got {partial_gl8_pixels}"
+    );
+    assert!(
+        max_gl8_err <= 2,
+        "dual-corner GL8 intersection exceeded 2 LSB against analytic integral (max_err={max_gl8_err})"
+    );
     drop(r_gl8);
+
+    // 1b. Distant non-cutting interior parent corner (`TL=100` on `[0..200, 0..200]`) must NOT
+    //     hijack the scan axis of a child's vertical-tangent `squircle` corner (`BL=100` on
+    //     `[99..199, 0..105]`), preserving `<= 1 LSB` parity at `(99, 38)`.
+    let mut app_axis_clipped = Runtime::new();
+    app_axis_clipped
+        .mount(|| {
+            view! {
+                <view style="width: 210px; height: 210px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; overflow: hidden; border-radius: 100px 0px 0px 0px">
+                        <view style="position: absolute; left: 99px; top: 0px; width: 100px; height: 105px; border-radius: 0px 0px 0px 100px; corner-shape: squircle; background-color: #000000" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount axis clipped");
+    let mut app_axis_ref = Runtime::new();
+    app_axis_ref
+        .mount(|| {
+            view! {
+                <view style="width: 210px; height: 210px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; overflow: hidden">
+                        <view style="position: absolute; left: 99px; top: 0px; width: 100px; height: 105px; border-radius: 0px 0px 0px 100px; corner-shape: squircle; background-color: #000000" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount axis ref");
+    let snap_ac = app_axis_clipped.presentation().expect("snap ac");
+    let snap_ar = app_axis_ref.presentation().expect("snap ar");
+    let mut c_ac = SceneCache::new();
+    let mut c_ar = SceneCache::new();
+    let sc_ac = Scene::build_cached(
+        &snap_ac,
+        Viewport::new(210.0, 210.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_ac,
+    )
+    .expect("sc ac");
+    let sc_ar = Scene::build_cached(
+        &snap_ar,
+        Viewport::new(210.0, 210.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_ar,
+    )
+    .expect("sc ar");
+    let (rgba_ac, rac) = render_rgba_with_stats(&ctx, &sc_ac, 210, 210);
+    let (rgba_ar, rar) = render_rgba_with_stats(&ctx, &sc_ar, 210, 210);
+    assert_eq!(rac.last_sparse_strip_count(), 0);
+    assert_eq!(rac.last_clip_mask_slot_count(), 0);
+    let mut max_axis_err = 0i32;
+    for y in 6..58u16 {
+        for x in 98..103u16 {
+            let pc = px_rgba(&rgba_ac, 210, x, y);
+            let pr = px_rgba(&rgba_ar, 210, x, y);
+            for ch in 0..4 {
+                max_axis_err = max_axis_err.max((i32::from(pc[ch]) - i32::from(pr[ch])).abs());
+            }
+        }
+    }
+    assert!(
+        max_axis_err <= 1,
+        "distant non-cutting parent corner hijacked child squircle vertical-tangent scan axis (max_err={max_axis_err})"
+    );
+    drop((rac, rar));
 
     // 2. Bordered rounded child (`400x400`, `border: 2px solid`, `border-radius: 200px`) inside a
     //    non-pruned rounded `overflow: hidden` parent (`[0, 150, 500, 500]`, `border-radius: 20px 0 0 0`):
@@ -994,5 +1099,308 @@ fn stage4a2_squircle_asymmetric_inset_containment_and_dashed_dotted_corner_shape
         "dashed squircle TL corner must have visible dash ink along squircle arc"
     );
     drop(r_d);
+    assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
+}
+
+#[test]
+fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_superellipse() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let baseline = ctx.backend_device().live_resource_counts();
+    assert_eq!(baseline, LiveResourceCounts::ZERO);
+
+    // 1. Overlap-clamped `bevel` dashed border + `padding-box` background (`100x200` TL=100/200,
+    //    `200x40` BL=200/40, explicit `box-sizing: border-box`): post-inset `clamp_overlap` must
+    //    NEVER leak border or bg ink outside the element's outer bevel boundary.
+    let mut app_bevel = Runtime::new();
+    app_bevel
+        .mount(|| {
+            view! {
+                <view style="width: 340px; height: 220px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 100px; height: 200px; box-sizing: border-box; border: 10px dashed #000000; border-radius: 100px 0px 0px 0px / 200px 0px 0px 0px; corner-shape: bevel; background-color: #ff0000; background-clip: padding-box" />
+                    <view style="position: absolute; left: 125px; top: 10px; width: 200px; height: 40px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 0px 0px 0px 200px / 0px 0px 0px 40px; corner-shape: bevel" />
+                </view>
+            }
+        })
+        .expect("mount bevel clamp");
+    let snap_b = app_bevel.presentation().expect("snap bevel");
+    let mut c_b = SceneCache::new();
+    let sc_b = Scene::build_cached(
+        &snap_b,
+        Viewport::new(340.0, 220.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_b,
+    )
+    .expect("sc bevel");
+    let (rgba_b, rb) = render_rgba_with_stats(&ctx, &sc_b, 340, 220);
+    // Card 1 (`[10..110, 10..210]`): outer bevel line `(x-10)/100 + (y-10)/200 = 1`.
+    // Every pixel strictly outside (`sum < 0.96`) must remain pure white.
+    for &(dx, dy) in &[(50u16, 92u16), (10, 174), (85, 12), (25, 140)] {
+        assert_eq!(
+            px_rgba(&rgba_b, 340, 10 + dx, 10 + dy),
+            [255, 255, 255, 255],
+            "overlap-clamped bevel dashed/padding-box leaked outside outer curve at local ({dx},{dy})"
+        );
+    }
+    // Card 2 (`[125..325, 10..50]`): BL bevel line `y_rel = x_rel / 5`; `(100, 23)` is 3.3 px outside outer.
+    assert_eq!(
+        px_rgba(&rgba_b, 340, 125 + 100, 10 + 23),
+        [255, 255, 255, 255],
+        "overlap-clamped BL bevel dashed border leaked outside outer curve at local (100,23)"
+    );
+    drop(rb);
+
+    // 2. Overlap-clamped rotated border (`100x30` border-box, `border-radius: 20px 20px 0 0`,
+    //    `border-bottom: 16px solid #ff0000`, `rotate(25deg)`): `ih = 14 < 20` triggers overlap clamp,
+    //    so `sdf_quad_affine` must roll back atomically to Tier-1 (`fill_border_ring` with outer clip)
+    //    and match the exact 16x16 supersampled analytical oracle (zero border erasure on the seam).
+    let mut app_rot = Runtime::new();
+    app_rot
+        .mount(|| {
+            view! {
+                <view style="width: 180px; height: 140px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 40px; top: 55px; width: 100px; height: 30px; box-sizing: border-box; border-radius: 20px 20px 0px 0px; border-bottom: 16px solid #ff0000; transform: rotate(25deg)" />
+                </view>
+            }
+        })
+        .expect("mount rot");
+    let snap_rot = app_rot.presentation().expect("snap rot");
+    let mut c_rot = SceneCache::new();
+    let sc_rot = Scene::build_cached(
+        &snap_rot,
+        Viewport::new(180.0, 140.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_rot,
+    )
+    .expect("sc rot");
+    let (rgba_rot, r_rot) = render_rgba_with_stats(&ctx, &sc_rot, 180, 140);
+    assert!(
+        r_rot.last_sparse_strip_count() > 0,
+        "overlap-clamped rotated border must roll back atomically from sdf_quad_affine to Tier-1"
+    );
+    let ang = -25.0_f64.to_radians();
+    let (sin_a, cos_a) = ang.sin_cos();
+    let in_rrect_top = |lx: f64, ly: f64, w: f64, h: f64, r: f64| -> bool {
+        if lx < 0.0 || lx > w || ly < 0.0 || ly > h {
+            return false;
+        }
+        if lx < r && ly < r {
+            let dx = r - lx;
+            let dy = r - ly;
+            return dx * dx + dy * dy <= r * r;
+        }
+        if lx > w - r && ly < r {
+            let dx = lx - (w - r);
+            let dy = r - ly;
+            return dx * dx + dy * dy <= r * r;
+        }
+        true
+    };
+    let mut interior_seam_pixels = 0usize;
+    let mut corner_seam_pixels = 0usize;
+    let mut max_interior_seam_err = 0i32;
+    let mut max_corner_seam_err = 0i32;
+    for y in 20..120u16 {
+        for x in 20..160u16 {
+            let mut n_inner = 0u32;
+            let mut n_red = 0u32;
+            for sy in 0..16u32 {
+                let py = f64::from(y) + (f64::from(sy) + 0.5) / 16.0 - 70.0;
+                for sx in 0..16u32 {
+                    let px = f64::from(x) + (f64::from(sx) + 0.5) / 16.0 - 90.0;
+                    let lx = px * cos_a - py * sin_a + 50.0;
+                    let ly = px * sin_a + py * cos_a + 15.0;
+                    let in_o = in_rrect_top(lx, ly, 100.0, 30.0, 20.0);
+                    let in_i = in_rrect_top(lx, ly, 100.0, 14.0, 14.0);
+                    if in_o && in_i {
+                        n_inner += 1;
+                    } else if in_o {
+                        n_red += 1;
+                    }
+                }
+            }
+            let got = px_rgba(&rgba_rot, 180, x, y);
+            if n_red == 0 && n_inner == 0 {
+                // Strictly outside outer: verify zero border protrusion (only allow 1px AA halo).
+                let px_c = f64::from(x) + 0.5 - 90.0;
+                let py_c = f64::from(y) + 0.5 - 70.0;
+                let lx_c = px_c * cos_a - py_c * sin_a + 50.0;
+                let ly_c = px_c * sin_a + py_c * cos_a + 15.0;
+                if lx_c < -1.5 || lx_c > 101.5 || ly_c < -1.5 || ly_c > 31.5 {
+                    assert_eq!(got, [255, 255, 255, 255]);
+                }
+            } else if n_red > 0 && n_inner > 0 && n_red + n_inner == 256 {
+                interior_seam_pixels += 1;
+                let exp_gb = ((1.0 - f64::from(n_red) / 256.0) * 255.0).round() as i32;
+                max_interior_seam_err =
+                    max_interior_seam_err.max((i32::from(got[1]) - exp_gb).abs());
+            } else if n_red > 0 && n_inner > 0 {
+                // Corner seam pixel straddling both `outer` arc and `y_local = 14`:
+                // previously `sdf_quad_affine` erased border ink down to `< 0.33 * cov_ring`
+                // (`0.072 vs 0.223`, `-38.6 LSB`); verify Tier-1 rollback preserves border coverage.
+                corner_seam_pixels += 1;
+                let cov_outer = f64::from(n_red + n_inner) / 256.0;
+                let cov_ring = f64::from(n_red) / 256.0;
+                let got_cov = 1.0 - f64::from(got[1]) / 255.0;
+                if cov_outer > 0.5
+                    && cov_ring > 0.15
+                    && (got_cov < cov_ring * 0.65 || got_cov > cov_ring + 0.15)
+                {
+                    max_corner_seam_err = max_corner_seam_err
+                        .max(((got_cov - cov_ring).abs() * 255.0).round() as i32);
+                }
+            }
+        }
+    }
+    assert!(
+        interior_seam_pixels >= 40 && corner_seam_pixels >= 2,
+        "expected >= 40 interior and >= 2 corner rotated seam pixels, got {interior_seam_pixels}/{corner_seam_pixels}"
+    );
+    assert!(
+        max_interior_seam_err <= 2,
+        "overlap-clamped rotated border interior seam exceeded 2 LSB (err={max_interior_seam_err})"
+    );
+    assert_eq!(
+        max_corner_seam_err, 0,
+        "overlap-clamped rotated border corner seam erased or overshot border ink (err={max_corner_seam_err})"
+    );
+    drop(r_rot);
+
+    // 2b. Axis-flipped `scale(-1, 1)` overlap-clamped border (`100x30`, `border-radius: 20px 20px 0 0`,
+    //     `border-bottom: 15.5px solid #ff0000`): previously `sdf_quad_affine` completely erased
+    //     border ink at local `(4, 14)` -> screen `(95, 14)` (`cov_ring = 0.0` vs exact `0.149`).
+    let mut app_flip_clamp = Runtime::new();
+    app_flip_clamp
+        .mount(|| {
+            view! {
+                <view style="width: 100px; height: 30px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 100px; height: 30px; box-sizing: border-box; border-radius: 20px 20px 0px 0px; border-bottom: 15.5px solid #ff0000; transform: scale(-1, 1)" />
+                </view>
+            }
+        })
+        .expect("mount flip clamp");
+    let snap_fc = app_flip_clamp.presentation().expect("snap fc");
+    let mut c_fc = SceneCache::new();
+    let sc_fc = Scene::build_cached(
+        &snap_fc,
+        Viewport::new(100.0, 30.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_fc,
+    )
+    .expect("sc fc");
+    let (rgba_fc, r_fc) = render_rgba_with_stats(&ctx, &sc_fc, 100, 30);
+    assert!(
+        r_fc.last_sparse_strip_count() > 0,
+        "scale(-1, 1) overlap-clamped border must roll back atomically to Tier-1"
+    );
+    // At screen `(95, 14)` (= local `(4, 14)`), exact `cov_ring ≈ 0.149` -> `G <= 235` (never white 255!).
+    let px_seam = px_rgba(&rgba_fc, 100, 95, 14);
+    assert!(
+        px_seam[0] == 255 && px_seam[1] <= 235,
+        "scale(-1, 1) overlap-clamped border erased ink at screen (95,14): got {px_seam:?}"
+    );
+    drop(r_fc);
+
+    // 3. Single large corner (`r = 180 > W/2 = 100`) on affine `scale(-1, 1)` `squircle` card:
+    //    must stay on Tier-0 (`last_sparse_strip_count() == 0`) and match horizontally mirrored
+    //    unflipped Tier-0 card within `<= 1 LSB` across the top tangent band (`local x ∈ 100..180`).
+    let mut app_flip = Runtime::new();
+    app_flip
+        .mount(|| {
+            view! {
+                <view style="width: 200px; height: 100px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 100px; border-radius: 180px 0px 0px 0px; corner-shape: squircle; background-color: #000000; transform: scale(-1, 1)" />
+                </view>
+            }
+        })
+        .expect("mount flip");
+    let mut app_unflip = Runtime::new();
+    app_unflip
+        .mount(|| {
+            view! {
+                <view style="width: 200px; height: 100px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 100px; border-radius: 180px 0px 0px 0px; corner-shape: squircle; background-color: #000000" />
+                </view>
+            }
+        })
+        .expect("mount unflip");
+    let snap_fl = app_flip.presentation().expect("snap fl");
+    let snap_uf = app_unflip.presentation().expect("snap uf");
+    let mut c_fl = SceneCache::new();
+    let mut c_uf = SceneCache::new();
+    let sc_fl = Scene::build_cached(
+        &snap_fl,
+        Viewport::new(200.0, 100.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_fl,
+    )
+    .expect("sc fl");
+    let sc_uf = Scene::build_cached(
+        &snap_uf,
+        Viewport::new(200.0, 100.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_uf,
+    )
+    .expect("sc uf");
+    let (rgba_fl, r_fl) = render_rgba_with_stats(&ctx, &sc_fl, 200, 100);
+    let (rgba_uf, r_uf) = render_rgba_with_stats(&ctx, &sc_uf, 200, 100);
+    assert_eq!(r_fl.last_sparse_strip_count(), 0);
+    assert_eq!(r_uf.last_sparse_strip_count(), 0);
+    let mut max_flip_diff = 0i32;
+    for y in 0..8u16 {
+        for lx in 100..185u16 {
+            let sx = 199 - lx;
+            let pf = px_rgba(&rgba_fl, 200, sx, y);
+            let pu = px_rgba(&rgba_uf, 200, lx, y);
+            for ch in 0..4 {
+                max_flip_diff = max_flip_diff.max((i32::from(pf[ch]) - i32::from(pu[ch])).abs());
+            }
+        }
+    }
+    assert!(
+        max_flip_diff <= 1,
+        "affine single large corner (`r > W/2`) scan-axis diverged from unflipped ref (max_diff={max_flip_diff})"
+    );
+    drop((r_fl, r_uf));
+
+    // 4. High-exponent `superellipse(6)` (`p = 64`, Tier-1): must have ZERO out-of-box bulge
+    //    outside `[20..220, 20..220]`.
+    let mut app_se6 = Runtime::new();
+    app_se6
+        .mount(|| {
+            view! {
+                <view style="width: 240px; height: 240px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 20px; top: 20px; width: 200px; height: 200px; border-radius: 100px; corner-shape: superellipse(6); background-color: #ff0000" />
+                </view>
+            }
+        })
+        .expect("mount se6");
+    let snap_se6 = app_se6.presentation().expect("snap se6");
+    let mut c_se6 = SceneCache::new();
+    let sc_se6 = Scene::build_cached(
+        &snap_se6,
+        Viewport::new(240.0, 240.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_se6,
+    )
+    .expect("sc se6");
+    let (rgba_se6, r_se6) = render_rgba_with_stats(&ctx, &sc_se6, 240, 240);
+    for x in 20..220u16 {
+        assert_eq!(px_rgba(&rgba_se6, 240, x, 19), [255, 255, 255, 255]);
+        assert_eq!(px_rgba(&rgba_se6, 240, x, 220), [255, 255, 255, 255]);
+    }
+    for y in 20..220u16 {
+        assert_eq!(px_rgba(&rgba_se6, 240, 19, y), [255, 255, 255, 255]);
+        assert_eq!(px_rgba(&rgba_se6, 240, 220, y), [255, 255, 255, 255]);
+    }
+    drop(r_se6);
+
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
 }

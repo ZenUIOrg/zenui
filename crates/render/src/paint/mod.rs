@@ -62,7 +62,7 @@ use crate::scene::{
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
 use self::blend::{FilterBlurCtx, clamp_filter_blur_sigma};
-pub(crate) use self::blend::{ResolvedFilterSlot, resolve_bg_box};
+pub(crate) use self::blend::{ResolvedFilterSlot, resolve_bg_box, resolve_bg_box_checked};
 pub(crate) use self::border::{effective_border_widths, outline_outer_corners};
 use self::clip_stack::{ActiveClipStack, RawClipKind};
 pub(crate) use self::gradient::MAX_FRAME_BG_TILES;
@@ -583,7 +583,7 @@ fn self_overflow_clip_kind(
     corners: CornerRadii,
     style: ResolvedStyle,
     visuals: Option<&crate::scene::PaintVisuals>,
-) -> Option<RawClipKind> {
+) -> Option<(Option<RawClipKind>, RawClipKind)> {
     let clip_x = style.effective_overflow_x().clips();
     let clip_y = style.effective_overflow_y().clips();
     if !clip_x && !clip_y {
@@ -600,37 +600,33 @@ fn self_overflow_clip_kind(
         f64::from(b_left),
     );
     Some(if clip_x && clip_y {
-        let pad_corners = corners
-            .inset(
-                f64::from(border_widths[0]),
-                f64::from(b_right),
-                f64::from(border_widths[2]),
-                f64::from(b_left),
-            )
-            .clamp_overlap(pad_box.width(), pad_box.height());
-        if pad_corners.is_zero() {
+        let (pad_corners, pad_clamped) = corners.inset_clamped(
+            f64::from(border_widths[0]),
+            f64::from(b_right),
+            f64::from(border_widths[2]),
+            f64::from(b_left),
+            pad_box.width(),
+            pad_box.height(),
+        );
+        let outer = (pad_clamped && !corners.is_zero())
+            .then(|| RawClipKind::Path(shape::build_rounded_rect_path(rect, corners)));
+        let inner = if pad_corners.is_zero() {
             RawClipKind::Rect(pad_box)
         } else {
             RawClipKind::Path(shape::build_rounded_rect_path(pad_box, pad_corners))
-        }
-    } else if clip_x {
-        RawClipKind::Rect(KurboRect::new(
-            pad_box.x0,
-            pad_box.y0 - 1e6,
-            pad_box.x1,
-            pad_box.y1 + 1e6,
-        ))
+        };
+        (outer, inner)
     } else {
-        RawClipKind::Rect(KurboRect::new(
-            pad_box.x0 - 1e6,
-            pad_box.y0,
-            pad_box.x1 + 1e6,
-            pad_box.y1,
-        ))
+        let r = if clip_x {
+            KurboRect::new(pad_box.x0, pad_box.y0 - 1e6, pad_box.x1, pad_box.y1 + 1e6)
+        } else {
+            KurboRect::new(pad_box.x0 - 1e6, pad_box.y0, pad_box.x1 + 1e6, pad_box.y1)
+        };
+        (None, RawClipKind::Rect(r))
     })
 }
 
-/// 供 `gradient.rs`（`background-clip: text`）直接压入元素自身内边距盒裁剪。
+/// 供 `gradient.rs`（`background-clip: text`）直接压入元素自身内边距盒裁剪，返回压入层数。
 pub(super) fn push_self_overflow_clip(
     target: &mut impl PaintSink,
     rect: KurboRect,
@@ -638,13 +634,21 @@ pub(super) fn push_self_overflow_clip(
     corners: CornerRadii,
     style: ResolvedStyle,
     visuals: Option<&crate::scene::PaintVisuals>,
-) -> Option<RawClipKind> {
-    let kind = self_overflow_clip_kind(rect, border_widths, corners, style, visuals)?;
-    match &kind {
-        RawClipKind::Rect(r) => target.push_clip_rect(r),
-        RawClipKind::Path(p) => target.push_clip_path(p),
+) -> usize {
+    let Some((outer, inner)) =
+        self_overflow_clip_kind(rect, border_widths, corners, style, visuals)
+    else {
+        return 0;
+    };
+    let mut pushed = 0usize;
+    for kind in outer.into_iter().chain(std::iter::once(inner)) {
+        match &kind {
+            RawClipKind::Rect(r) => target.push_clip_rect(r),
+            RawClipKind::Path(p) => target.push_clip_path(p),
+        }
+        pushed += 1;
     }
-    Some(kind)
+    pushed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -817,18 +821,23 @@ fn paint_item(
         .and_then(|ph| ph.background_color.as_ref())
         .map(|bg| bg.resolve_with_current(text_rgba, || text_rgba, resolve_color));
     let active_caret = caret_visible.then_some(element.caret).flatten();
-    let pushed_self_clip = if (!element.decorations.is_empty()
+    let pushed_self_clips = if (!element.decorations.is_empty()
         || !element.propagated_decorations.is_empty()
         || !element.text.is_empty()
         || placeholder_bg.is_some()
         || active_caret.is_some())
-        && let Some(kind) = self_overflow_clip_kind(rect, border_widths, corners, style, visuals)
+        && let Some((outer, inner)) =
+            self_overflow_clip_kind(rect, border_widths, corners, style, visuals)
     {
-        clip_stack.push_ephemeral(target, item_transform, kind, Fill::NonZero);
+        let mut n = 0usize;
+        for kind in outer.into_iter().chain(std::iter::once(inner)) {
+            clip_stack.push_ephemeral(target, item_transform, kind, Fill::NonZero);
+            n += 1;
+        }
         target.set_transform(item_transform);
-        true
+        n
     } else {
-        false
+        0
     };
     let resolve_primary_dec_color = |cur_text: [u8; 4]| -> [u8; 4] {
         visuals.map_or(cur_text, |v| {
@@ -905,15 +914,17 @@ fn paint_item(
             let left = f64::from(border_widths[3]) + f64::from(element.padding[3]);
             let content = shape::inset_rect(rect, top, right, bottom, left);
             if content.width() > 0.0 && content.height() > 0.0 {
-                let c_corners = corners
-                    .inset(top, right, bottom, left)
-                    .clamp_overlap(content.width(), content.height());
-                target.set_paint(color(bg));
-                if c_corners.is_zero() {
-                    target.fill_rect(&content);
-                } else {
-                    target.fill_path(&build_rounded_rect_path(content, c_corners));
-                }
+                let (c_corners, c_clamped) = corners.inset_clamped(
+                    top,
+                    right,
+                    bottom,
+                    left,
+                    content.width(),
+                    content.height(),
+                );
+                blend::fill_bg_box_checked(
+                    target, rect, corners, content, c_corners, c_clamped, bg,
+                );
             }
         }
         paint_text_decorations_and_selection(
@@ -1043,7 +1054,7 @@ fn paint_item(
         target.set_paint(color(caret_rgba));
         target.fill_rect(&logical_rect(caret));
     }
-    if pushed_self_clip {
+    for _ in 0..pushed_self_clips {
         clip_stack.pop_ephemeral(target);
     }
 

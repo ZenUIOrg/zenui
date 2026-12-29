@@ -18,7 +18,7 @@ use zenui_style::cascade::{
 };
 
 use crate::paint::superellipse::pack_corner_p_pair;
-use crate::paint::{CornerRadii, effective_border_widths, resolve_bg_box};
+use crate::paint::{CornerRadii, effective_border_widths, resolve_bg_box, resolve_bg_box_checked};
 use crate::scene::{DisplayItem, PaintElement, PropertyTrees};
 
 use super::aot_shaders;
@@ -420,9 +420,8 @@ pub(super) fn try_build_element_affine_backdrop(
             eff_bw = [0.0; 4];
         }
     }
-    let mut inner_radii_clamped = false;
     if border_rgba[3] > 0 && eff_bw.iter().any(|&w| w > 0.0) {
-        let (clamped, crosses) = super::sdf_backdrop::check_solid_border_inner_clamp(
+        let (clamped, _crosses) = super::sdf_backdrop::check_solid_border_inner_clamp(
             local_rect.width() as f32,
             local_rect.height() as f32,
             rx,
@@ -430,11 +429,10 @@ pub(super) fn try_build_element_affine_backdrop(
             corners,
             eff_bw,
         );
+        // `sdf_quad_affine.wgsl` 用 `min(cov_inner, cov_outer)` 计算内盒覆盖率而不执行 `outer ∩ inner_rect`
+        // 裁剪；凡叠角缩减压小任意内角半径（可能使 `inner` 凸出 `outer`），原子退回 Tier-1。
         if clamped {
-            inner_radii_clamped = true;
-            if crosses {
-                return None;
-            }
+            return None;
         }
     }
 
@@ -453,8 +451,7 @@ pub(super) fn try_build_element_affine_backdrop(
     if !matches!(
         bottom_clip,
         BackgroundBoxVal::BorderBox | BackgroundBoxVal::PaddingBox | BackgroundBoxVal::ContentBox
-    ) || (inner_radii_clamped && bottom_clip == BackgroundBoxVal::PaddingBox)
-    {
+    ) {
         return None;
     }
     if visuals.is_some_and(|v| v.bg_blend_mode != BlendModeVal::Normal)
@@ -531,13 +528,18 @@ pub(super) fn try_build_element_affine_backdrop(
         };
 
         if let Some(bg) = bg_rgba {
-            let (bg_r, bg_c) = resolve_bg_box(
+            let (bg_r, bg_c, bg_clamped) = resolve_bg_box_checked(
                 local_rect,
                 border_widths,
                 element.padding,
                 corners,
                 bottom_clip,
             );
+            if bg_clamped && !corners.is_zero() {
+                affine_quads.truncate(aq_start);
+                clip_arena.truncate(cc_arena_start);
+                return None;
+            }
             if bg_r.width() > 0.0 && bg_r.height() > 0.0 {
                 let Some(sub) = build_sub_box(bg_r, bg_c, clip_arena) else {
                     affine_quads.truncate(aq_start);
@@ -606,13 +608,18 @@ pub(super) fn try_build_element_affine_backdrop(
         if bottom_clip == BackgroundBoxVal::ContentBox
             && let Some(bg) = bg_rgba
         {
-            let (bg_r, bg_c) = resolve_bg_box(
+            let (bg_r, bg_c, bg_clamped) = resolve_bg_box_checked(
                 local_rect,
                 border_widths,
                 element.padding,
                 corners,
                 BackgroundBoxVal::ContentBox,
             );
+            if bg_clamped && !corners.is_zero() {
+                affine_quads.truncate(aq_start);
+                clip_arena.truncate(cc_arena_start);
+                return None;
+            }
             if bg_r.width() > 0.0 && bg_r.height() > 0.0 {
                 let Some(sub) = build_sub_box(bg_r, bg_c, clip_arena) else {
                     affine_quads.truncate(aq_start);
@@ -677,13 +684,18 @@ pub(super) fn try_build_element_affine_backdrop(
         } else {
             // `border-box` (mode 0) 或 `padding-box` (mode 1) 单次合批绘制背景 + 实线边框。
             if bottom_clip == BackgroundBoxVal::PaddingBox && !has_visible_border {
-                let (pr, pc) = resolve_bg_box(
+                let (pr, pc, p_clamped) = resolve_bg_box_checked(
                     local_rect,
                     border_widths,
                     element.padding,
                     corners,
                     BackgroundBoxVal::PaddingBox,
                 );
+                if p_clamped && !corners.is_zero() {
+                    affine_quads.truncate(aq_start);
+                    clip_arena.truncate(cc_arena_start);
+                    return None;
+                }
                 if pr.width() > 0.0 && pr.height() > 0.0 {
                     let Some(sub) = build_sub_box(pr, pc, clip_arena) else {
                         affine_quads.truncate(aq_start);
@@ -884,13 +896,16 @@ fn try_build_affine_gradient_quad(
         corners,
         origin_kind,
     );
-    let (clip_box, clip_corners) = resolve_bg_box(
+    let (clip_box, clip_corners, clip_clamped) = resolve_bg_box_checked(
         border_rect,
         border_widths,
         padding_widths,
         corners,
         clip_kind,
     );
+    if clip_clamped && !corners.is_zero() {
+        return None;
+    }
     if (origin_rect.x0 - clip_box.x0).abs() > 1e-4
         || (origin_rect.y0 - clip_box.y0).abs() > 1e-4
         || (origin_rect.x1 - clip_box.x1).abs() > 1e-4

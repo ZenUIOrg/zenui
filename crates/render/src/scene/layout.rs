@@ -637,19 +637,21 @@ impl Emitter<'_> {
                     );
                 }
             }
-            if let Some(shape) =
+            if let Some((outer_shape, pad_shape)) =
                 overflow_clip_shape(local_rect, layout, resolved, paint_visuals.as_deref())
             {
                 let pt = Arc::make_mut(&mut scene.property_trees);
-                cid = pt.clips.push(
-                    &pt.transforms,
-                    cid,
-                    self_tid,
-                    self_local_offset,
-                    shape,
-                    false,
-                    None,
-                );
+                for shape in outer_shape.into_iter().chain(std::iter::once(pad_shape)) {
+                    cid = pt.clips.push(
+                        &pt.transforms,
+                        cid,
+                        self_tid,
+                        self_local_offset,
+                        shape,
+                        false,
+                        None,
+                    );
+                }
             }
             cid
         };

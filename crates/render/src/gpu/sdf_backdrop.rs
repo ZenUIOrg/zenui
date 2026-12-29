@@ -13,7 +13,7 @@ use zenui_style::cascade::{
 use crate::paint::superellipse::{
     corner_inset_radius_factor, pack_corner_p_pair, unpack_corner_p_pair,
 };
-use crate::paint::{CornerRadii, effective_border_widths, resolve_bg_box};
+use crate::paint::{CornerRadii, effective_border_widths, resolve_bg_box, resolve_bg_box_checked};
 use crate::scene::{DisplayItem, PaintElement, PropertyTrees};
 
 use super::clip_chain::{
@@ -546,13 +546,16 @@ fn try_build_element_sdf_backdrop_inner(
         )?;
 
         if let Some(bg) = bg_rgba {
-            let (bg_r, bg_c) = resolve_bg_box(
+            let (bg_r, bg_c, bg_clamped) = resolve_bg_box_checked(
                 local_rect,
                 border_widths,
                 element.padding,
                 corners,
                 bottom_clip,
             );
+            if bg_clamped && !corners.is_zero() {
+                return None;
+            }
             if bg_r.width() > 0.0 && bg_r.height() > 0.0 {
                 let (bg_rx, bg_ry, bg_p) = tier0_phys_radii_and_p(bg_c, sx, sy)?;
                 let b = [
@@ -605,13 +608,16 @@ fn try_build_element_sdf_backdrop_inner(
         || (bg_rgba.is_some() && bottom_clip == BackgroundBoxVal::ContentBox)
     {
         if let Some(bg) = bg_rgba {
-            let (bg_r, bg_c) = resolve_bg_box(
+            let (bg_r, bg_c, bg_clamped) = resolve_bg_box_checked(
                 local_rect,
                 border_widths,
                 element.padding,
                 corners,
                 bottom_clip,
             );
+            if bg_clamped && !corners.is_zero() {
+                return None;
+            }
             if bg_r.width() > 0.0 && bg_r.height() > 0.0 {
                 let (bg_rx, bg_ry, bg_p) = tier0_phys_radii_and_p(bg_c, sx, sy)?;
                 let b = [
@@ -673,13 +679,16 @@ fn try_build_element_sdf_backdrop_inner(
             (true, true) => 4.0_f32,
         };
         if border_rgba[3] == 0 && bottom_clip == BackgroundBoxVal::PaddingBox {
-            let (bg_r, bg_c) = resolve_bg_box(
+            let (bg_r, bg_c, bg_clamped) = resolve_bg_box_checked(
                 local_rect,
                 border_widths,
                 element.padding,
                 corners,
                 BackgroundBoxVal::PaddingBox,
             );
+            if bg_clamped && !corners.is_zero() {
+                return None;
+            }
             if bg_r.width() > 0.0 && bg_r.height() > 0.0 {
                 let (bg_rx, bg_ry, bg_p) = tier0_phys_radii_and_p(bg_c, sx, sy)?;
                 let b = [
@@ -743,14 +752,17 @@ fn try_build_element_sdf_backdrop_inner(
             local_rect.y1 - f64::from(border_widths[2]),
         );
         if pad_rect.width() > 0.0 && pad_rect.height() > 0.0 {
-            let pad_corners = corners
-                .inset(
-                    f64::from(border_widths[0]),
-                    f64::from(border_widths[1]),
-                    f64::from(border_widths[2]),
-                    f64::from(border_widths[3]),
-                )
-                .clamp_overlap(pad_rect.width(), pad_rect.height());
+            let (pad_corners, pad_clamped) = corners.inset_clamped(
+                f64::from(border_widths[0]),
+                f64::from(border_widths[1]),
+                f64::from(border_widths[2]),
+                f64::from(border_widths[3]),
+                pad_rect.width(),
+                pad_rect.height(),
+            );
+            if pad_clamped && !corners.is_zero() {
+                return None;
+            }
             let pad_phys_radii = circular_phys_radii(pad_corners, sx, sy)?;
             let pad_bounds = [
                 (pad_rect.x0 as f32) * sx + tx,
@@ -1209,13 +1221,16 @@ fn try_build_linear_gradient_quad(
         corners,
         origin_kind,
     );
-    let (clip_box, clip_corners) = resolve_bg_box(
+    let (clip_box, clip_corners, clip_clamped) = resolve_bg_box_checked(
         border_rect,
         border_widths,
         padding_widths,
         corners,
         clip_kind,
     );
+    if clip_clamped && !corners.is_zero() {
+        return None;
+    }
     if (origin_rect.x0 - clip_box.x0).abs() > 1e-4
         || (origin_rect.y0 - clip_box.y0).abs() > 1e-4
         || (origin_rect.x1 - clip_box.x1).abs() > 1e-4

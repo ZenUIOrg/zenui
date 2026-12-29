@@ -770,13 +770,14 @@ pub(super) fn resolve_element_clip_path(
 /// 按元素本地边框盒与 `overflow-x`/`overflow-y` 构造供 `ClipTree` 使用的裁剪形状。
 ///
 /// 双轴均裁剪且内边距盒存在圆角时生成 [`ClipShape::RoundedRect`]（内缩边框厚并做叠角缩减）；
+/// 若叠角缩减压小了内边距盒圆角（可能凸出外边框盒），同时返回外边框盒前置裁剪以严格守住 `inner ⊆ outer`；
 /// 单轴裁剪沿非裁剪轴展开 `±1e6`（后续在 `ClipTree` 内与祖先视口 AABB 求交，不膨胀包围盒）。
 pub(super) fn overflow_clip_shape(
     local_rect: Rect,
     layout: &taffy::Layout,
     resolved: ResolvedStyle,
     paint_visuals: Option<&PaintVisuals>,
-) -> Option<ClipShape> {
+) -> Option<(Option<ClipShape>, ClipShape)> {
     let clip_x = resolved.effective_overflow_x().clips();
     let clip_y = resolved.effective_overflow_y().clips();
     if !clip_x && !clip_y {
@@ -801,36 +802,47 @@ pub(super) fn overflow_clip_shape(
             f64::from(local_rect.bottom()),
         );
         let corners = CornerRadii::resolve(resolved, paint_visuals, kr);
-        let pad_corners = corners
-            .inset(
-                f64::from(b_top),
-                f64::from(b_right),
-                f64::from(b_bottom),
-                f64::from(b_left),
-            )
-            .clamp_overlap(f64::from(pad_box.width), f64::from(pad_box.height));
-        if pad_corners.is_zero() {
-            Some(ClipShape::Rect(pad_box))
+        let (pad_corners, pad_clamped) = corners.inset_clamped(
+            f64::from(b_top),
+            f64::from(b_right),
+            f64::from(b_bottom),
+            f64::from(b_left),
+            f64::from(pad_box.width),
+            f64::from(pad_box.height),
+        );
+        let outer = (pad_clamped && !corners.is_zero()).then_some(ClipShape::RoundedRect {
+            rect: local_rect,
+            radii: corners,
+        });
+        let inner = if pad_corners.is_zero() {
+            ClipShape::Rect(pad_box)
         } else {
-            Some(ClipShape::RoundedRect {
+            ClipShape::RoundedRect {
                 rect: pad_box,
                 radii: pad_corners,
-            })
-        }
+            }
+        };
+        Some((outer, inner))
     } else if clip_x {
-        Some(ClipShape::Rect(Rect::new(
-            pad_box.x,
-            pad_box.y - 1e6,
-            pad_box.width,
-            pad_box.height + 2e6,
-        )))
+        Some((
+            None,
+            ClipShape::Rect(Rect::new(
+                pad_box.x,
+                pad_box.y - 1e6,
+                pad_box.width,
+                pad_box.height + 2e6,
+            )),
+        ))
     } else {
-        Some(ClipShape::Rect(Rect::new(
-            pad_box.x - 1e6,
-            pad_box.y,
-            pad_box.width + 2e6,
-            pad_box.height,
-        )))
+        Some((
+            None,
+            ClipShape::Rect(Rect::new(
+                pad_box.x - 1e6,
+                pad_box.y,
+                pad_box.width + 2e6,
+                pad_box.height,
+            )),
+        ))
     }
 }
 

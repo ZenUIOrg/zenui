@@ -241,7 +241,8 @@ fn unpack_corner_p(packed: vec2<u32>) -> vec4<f32> {
     );
 }
 
-// 与 `paint::superellipse::corner_inset_radius_factor` 严格同源的边框法向内缩系数（有界于 `[0, 1]` 保证 `inner ⊆ outer`）。
+// 与 `paint::superellipse::corner_inset_radius_factor` 严格同源的边框法向内缩系数（有界于 `[0, 1]`，
+// 保证未叠角缩减的原始内缩结果 `inner_raw ⊆ outer`；叠角缩减后的外凸情形由 CPU 规划层守卫或外裁剪处理）。
 fn corner_inset_radius_factor(p: f32) -> f32 {
     if p <= 0.0 {
         return 0.0;
@@ -510,7 +511,38 @@ fn shape_coverage_clipped_se(
     return shape_box_area_se(xlo, xhi, ylo, yhi, rect, rx, ry, cp);
 }
 
-// 判定像素盒 `[pos - 0.5, pos + 0.5]` 是否进入某凸超椭圆盒的任一非零角象限。
+// 计算单位超椭圆隐函数 `u^p + v^p`（`p = 1/2/4` 走无 `pow` 精确快路径）。
+fn se_eval_unit(u: f32, v: f32, p: f32) -> f32 {
+    if p <= 1.001 {
+        return u + v;
+    }
+    if abs(p - 2.0) <= 0.001 {
+        return u * u + v * v;
+    }
+    if abs(p - 4.0) <= 0.001 {
+        let u2 = u * u;
+        let v2 = v * v;
+        return u2 * u2 + v2 * v2;
+    }
+    return pow(u, p) + pow(v, p);
+}
+
+// 计算超椭圆梯度幂项 `x^(p - 1)`（`p = 1/2/4` 走无 `pow` 快路径）。
+fn se_grad_pow(x: f32, p: f32) -> f32 {
+    if p <= 1.001 {
+        return 1.0;
+    }
+    if abs(p - 2.0) <= 0.001 {
+        return x;
+    }
+    if abs(p - 4.0) <= 0.001 {
+        return x * x * x;
+    }
+    return pow(x, p - 1.0);
+}
+
+// 判定像素盒 `[pos - 0.5, pos + 0.5]` 是否需要某凸超椭圆盒的任一角求值：
+// 若像素最靠近外角顶点的点仍严格落在超椭圆曲线内部（`u_max^p + v_max^p < 1 - 1e-5`），则整像素 100% 位于该角内部，直接跳过。
 fn pixel_touches_shape_corner(
     pos: vec2<f32>,
     rect: vec4<f32>,
@@ -522,17 +554,28 @@ fn pixel_touches_shape_corner(
     let py0 = pos.y - 0.5;
     let px1 = pos.x + 0.5;
     let py1 = pos.y + 0.5;
-    if rx.x > 1e-6 && ry.x > 1e-6 && cp.x > 0.0 && px0 < rect.x + rx.x && py0 < rect.y + ry.x {
-        return true;
-    }
-    if rx.y > 1e-6 && ry.y > 1e-6 && cp.y > 0.0 && px1 > rect.z - rx.y && py0 < rect.y + ry.y {
-        return true;
-    }
-    if rx.z > 1e-6 && ry.z > 1e-6 && cp.z > 0.0 && px1 > rect.z - rx.z && py1 > rect.w - ry.z {
-        return true;
-    }
-    if rx.w > 1e-6 && ry.w > 1e-6 && cp.w > 0.0 && px0 < rect.x + rx.w && py1 > rect.w - ry.w {
-        return true;
+    let loop4 = min(4u, u_vp.params.x);
+    for (var ci = 0u; ci < loop4; ci = ci + 1u) {
+        let crx = select(select(rx.z, rx.w, ci == 3u), select(rx.x, rx.y, ci == 1u), ci < 2u);
+        let cry = select(select(ry.z, ry.w, ci == 3u), select(ry.x, ry.y, ci == 1u), ci < 2u);
+        let ccp = select(select(cp.z, cp.w, ci == 3u), select(cp.x, cp.y, ci == 1u), ci < 2u);
+        if crx <= 1e-6 || cry <= 1e-6 || ccp <= 0.0 {
+            continue;
+        }
+        let is_right = (ci == 1u) || (ci == 2u);
+        let is_bot = (ci == 2u) || (ci == 3u);
+        let hit_x = select((px0 < rect.x + crx), (px1 > rect.z - crx), is_right);
+        let hit_y = select((py0 < rect.y + cry), (py1 > rect.w - cry), is_bot);
+        if !(hit_x && hit_y) {
+            continue;
+        }
+        let dx_min = max(select(px0 - rect.x, rect.z - px1, is_right), 0.0);
+        let dy_min = max(select(py0 - rect.y, rect.w - py1, is_bot), 0.0);
+        let u_max = clamp(1.0 - dx_min / crx, 0.0, 1.0);
+        let v_max = clamp(1.0 - dy_min / cry, 0.0, 1.0);
+        if se_eval_unit(u_max, v_max, ccp) >= 1.0 - 1e-5 {
+            return true;
+        }
     }
     return false;
 }
@@ -682,13 +725,28 @@ fn shape_touching_axis_hint(
         if !(hit_x && hit_y) {
             continue;
         }
+        // 仅允许曲边实际切过像素盒的角参与扫描轴投票：整像素在曲边内或曲边外的远角不得劫持切线方向。
+        let dx_min = max(select(px0 - rect.x, rect.z - px1, is_right), 0.0);
+        let dy_min = max(select(py0 - rect.y, rect.w - py1, is_bot), 0.0);
+        let u_max = clamp(1.0 - dx_min / crx, 0.0, 1.0);
+        let v_max = clamp(1.0 - dy_min / cry, 0.0, 1.0);
+        if se_eval_unit(u_max, v_max, ccp) < 1.0 - 1e-5 {
+            continue;
+        }
+        let dx_max = max(select(px1 - rect.x, rect.z - px0, is_right), 0.0);
+        let dy_max = max(select(py1 - rect.y, rect.w - py0, is_bot), 0.0);
+        let u_min = clamp(1.0 - dx_max / crx, 0.0, 1.0);
+        let v_min = clamp(1.0 - dy_max / cry, 0.0, 1.0);
+        if se_eval_unit(u_min, v_min, ccp) > 1.0 + 1e-5 {
+            continue;
+        }
         let dx = clamp(select(pos.x - rect.x, rect.z - pos.x, is_right), 0.0, crx);
         let dy = clamp(select(pos.y - rect.y, rect.w - pos.y, is_bot), 0.0, cry);
         let u = clamp(1.0 - dx / crx, 1e-4, 1.0);
         let v = clamp(1.0 - dy / cry, 1e-4, 1.0);
-        // `|dy/dx| ≈ (u * cry) / (v * crx)`：`a < b` 时切线近水平，须转置沿 X 扫描（`y(x)` 平缓）。
-        let a = u * cry;
-        let b = v * crx;
+        // 精确超椭圆斜率 `|dy/dx| = (u^(p-1) * cry) / (v^(p-1) * crx)`：`a < b` 时切线近水平，须转置沿 X 扫描。
+        let a = se_grad_pow(u, ccp) * cry;
+        let b = se_grad_pow(v, ccp) * crx;
         let ratio = min(a, b) / max(max(a, b), 1e-6);
         if ratio < best_ratio {
             best_ratio = ratio;
