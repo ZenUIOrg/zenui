@@ -30,8 +30,8 @@ use super::{
 
 /// 与 `kurbo::dash` 内部弧长精度（`1e-6`）对齐，保证角段起止弧长相位零漂移。
 const DASH_ACCURACY: f64 = 1e-6;
-/// 自适应内曲线折线细分的递归深度上限（常规半径下 0 次额外细分，大半径仍保精度）。
-const MAX_INNER_SUBDIV_DEPTH: u8 = 6;
+/// 自适应内曲线折线细分的递归深度上限（兼顾大半径精度与极小顶点数）。
+const MAX_INNER_SUBDIV_DEPTH: u8 = 8;
 
 /// 判定统一 `Dashed` 边框的角 `k`（`0=TL, 1=TR, 2=BR, 3=BL`）是否需要 `K > 1` 凸超椭圆双带补全：
 /// 仅对有限 `K > 1`（`p = 2^K > 2`）且中线存在非退化拐角弧的角返回 `true`；
@@ -389,18 +389,7 @@ fn append_corner_superellipse_supplements(
                 );
             }
             if let Some(ref dom) = inner_domain {
-                append_inner_ribbon(
-                    unified,
-                    outer_rect,
-                    k,
-                    &mid_cubics,
-                    &mid_cum,
-                    dom,
-                    w,
-                    s_a,
-                    s_b,
-                    seg_eps,
-                );
+                append_inner_ribbon(unified, &mid_cubics, &mid_cum, dom, s_a, s_b, seg_eps);
             }
         }
         base += dash_period;
@@ -410,10 +399,8 @@ fn append_corner_superellipse_supplements(
 struct BoundedInnerDomain {
     s_lo: f64,
     s_hi: f64,
-    x_lim: f64,
-    y_lim: f64,
-    q_pts: Vec<Point>,
-    q_s: Vec<f64>,
+    /// 完整受界内域封闭顺时针多边形 `[m_pts[0..], q_pts[..rev]]`，严格位于 `[0, x_lim] × [0, y_lim]`。
+    domain_poly: Vec<Point>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -466,9 +453,10 @@ fn build_bounded_inner_domain(
 
     let mut s_lo = f64::INFINITY;
     let mut s_hi = f64::NEG_INFINITY;
-    let mut q_pts = Vec::with_capacity(mid_cubics.len() + 2);
-    let mut q_s = Vec::with_capacity(mid_cubics.len() + 2);
-    let flatness_limit = (w * 0.25).max(0.25);
+    let mut m_pts = Vec::with_capacity(mid_cubics.len() * 4 + 2);
+    let mut q_pts = Vec::with_capacity(mid_cubics.len() * 4 + 2);
+    // 中心线折线弦高上界严格远小于 `w / 2`，使中心线侧完全埋入 Part A 实心描边内且零自交。
+    let flatness_limit = (w * 0.05).clamp(1e-3, 0.25);
 
     for (idx, &cb) in mid_cubics.iter().enumerate() {
         let p0 = to_local_corner(outer_rect, k, cb.p0);
@@ -499,50 +487,64 @@ fn build_bounded_inner_domain(
         } else {
             cb
         };
-        let sub_len = sub.arclen(DASH_ACCURACY);
-        let seg_end = seg_start + sub_len;
+        let seg_end = seg_start + sub.arclen(DASH_ACCURACY);
         s_lo = s_lo.min(seg_start);
         s_hi = s_hi.max(seg_end);
 
-        if q_pts.is_empty() {
+        if m_pts.is_empty() {
+            m_pts.push(sub.p0);
             q_pts.push(eval_b(sub.p0));
-            q_s.push(seg_start);
         }
-        sample_inner_cubic_rec(
-            sub,
-            seg_start,
-            seg_end,
-            flatness_limit,
-            0,
-            &eval_b,
-            &mut q_pts,
-            &mut q_s,
-        );
+        sample_inner_cubic_rec(sub, flatness_limit, 0, &eval_b, &mut m_pts, &mut q_pts);
     }
 
-    if !s_lo.is_finite() || !s_hi.is_finite() || s_hi <= s_lo + 1e-9 || q_pts.len() < 2 {
+    if !s_lo.is_finite() || !s_hi.is_finite() || s_hi <= s_lo + 1e-9 || m_pts.len() < 2 {
+        return None;
+    }
+
+    let mut domain_poly = Vec::with_capacity(m_pts.len() + q_pts.len());
+    for pt in m_pts {
+        if domain_poly
+            .last()
+            .is_none_or(|p: &Point| p.distance(pt) > 1e-9)
+        {
+            domain_poly.push(pt);
+        }
+    }
+    for &pt in q_pts.iter().rev() {
+        if domain_poly
+            .last()
+            .is_none_or(|p: &Point| p.distance(pt) > 1e-9)
+        {
+            domain_poly.push(pt);
+        }
+    }
+    if domain_poly.len() >= 2
+        && domain_poly
+            .first()
+            .expect("len >= 2")
+            .distance(*domain_poly.last().expect("len >= 2"))
+            <= 1e-9
+    {
+        domain_poly.pop();
+    }
+    if domain_poly.len() < 3 || signed_area_cw(&domain_poly) <= 1e-12 {
         return None;
     }
     Some(BoundedInnerDomain {
         s_lo,
         s_hi,
-        x_lim,
-        y_lim,
-        q_pts,
-        q_s,
+        domain_poly,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn sample_inner_cubic_rec(
     cb: CubicBez,
-    s0: f64,
-    s1: f64,
     flatness_limit: f64,
     depth: u8,
     eval_b: &impl Fn(Point) -> Point,
+    m_pts: &mut Vec<Point>,
     q_pts: &mut Vec<Point>,
-    q_s: &mut Vec<f64>,
 ) {
     if depth < MAX_INNER_SUBDIV_DEPTH {
         let d1 = cb.p1.distance(cb.p0.lerp(cb.p3, 1.0 / 3.0));
@@ -550,32 +552,13 @@ fn sample_inner_cubic_rec(
         if d1.max(d2) > flatness_limit {
             let left = cb.subsegment(0.0..0.5);
             let right = cb.subsegment(0.5..1.0);
-            let s_mid = s0 + left.arclen(DASH_ACCURACY);
-            sample_inner_cubic_rec(
-                left,
-                s0,
-                s_mid,
-                flatness_limit,
-                depth + 1,
-                eval_b,
-                q_pts,
-                q_s,
-            );
-            sample_inner_cubic_rec(
-                right,
-                s_mid,
-                s1,
-                flatness_limit,
-                depth + 1,
-                eval_b,
-                q_pts,
-                q_s,
-            );
+            sample_inner_cubic_rec(left, flatness_limit, depth + 1, eval_b, m_pts, q_pts);
+            sample_inner_cubic_rec(right, flatness_limit, depth + 1, eval_b, m_pts, q_pts);
             return;
         }
     }
+    m_pts.push(cb.p3);
     q_pts.push(eval_b(cb.p3));
-    q_s.push(s1);
 }
 
 fn visible_arclen_range(cubics: &[CubicBez], cum: &[f64], vis: KurboRect) -> Option<(f64, f64)> {
@@ -650,15 +633,15 @@ fn append_outer_ribbon(
     let _ = m_a;
 }
 
+// 直接用起止 `Cap::Butt` 法线半平面裁剪封闭顺时针受界内域 `dom.domain_poly`：
+// `(p - m) · t` 沿 `M` 单调增、沿 `Q` 反序单调减，每条半平面至多穿越边界两次，
+// 统一覆盖全部 `w`、`pad`、`paint_scale`、高阶 `K > 1`、椭圆角及内法线自交凸楔，零距离阈值丢带与斜切缺口。
 #[allow(clippy::too_many_arguments)]
 fn append_inner_ribbon(
     unified: &mut BezPath,
-    outer_rect: KurboRect,
-    k: usize,
     mid_cubics: &[CubicBez],
     mid_cum: &[f64],
     dom: &BoundedInnerDomain,
-    w: f64,
     s_a: f64,
     s_b: f64,
     seg_eps: f64,
@@ -668,80 +651,84 @@ fn append_inner_ribbon(
     if s_ib <= s_ia + seg_eps {
         return;
     }
-    let (theta_a, m_a, t_a) = locate_on_cubics(mid_cubics, mid_cum, s_ia);
-    let (theta_b, m_b, t_b) = locate_on_cubics(mid_cubics, mid_cum, s_ib);
-    let max_normal_dist = 0.75 * w;
-    let cut_a = s_a > dom.s_lo + seg_eps;
-    let cut_b = s_b < dom.s_hi - seg_eps;
+    let mut poly = dom.domain_poly.clone();
+    if s_a > dom.s_lo + seg_eps {
+        let (_, m_a, t_a) = locate_on_cubics(mid_cubics, mid_cum, s_ia);
+        poly = clip_polygon_halfplane(&poly, |p| (p - m_a).dot(t_a));
+        if poly.len() < 3 {
+            return;
+        }
+    }
+    if s_b < dom.s_hi - seg_eps {
+        let (_, m_b, t_b) = locate_on_cubics(mid_cubics, mid_cum, s_ib);
+        poly = clip_polygon_halfplane(&poly, |p| (m_b - p).dot(t_b));
+        if poly.len() < 3 {
+            return;
+        }
+    }
+    if signed_area_cw(&poly) <= 1e-12 {
+        return;
+    }
+    unified.move_to(poly[0]);
+    for &pt in &poly[1..] {
+        unified.line_to(pt);
+    }
+    unified.close_path();
+}
 
-    let start_cut = if !cut_a {
-        Some((0.0_f64, dom.q_pts[0]))
-    } else if let Some(hit) = find_polyline_crossing(&dom.q_pts, m_a, t_a, max_normal_dist) {
-        Some(hit)
-    } else {
-        let beta_m = beta_of_arclen(&dom.q_s, s_ia);
-        let pt_m = eval_polyline(&dom.q_pts, beta_m);
-        ((pt_m - m_a).dot(t_a) >= -1e-9).then_some((beta_m, pt_m))
-    };
+/// 屏幕坐标系（`+x` 向右、`+y` 向下）下多边形的两倍顺时针有向面积（顺时针为正）。
+fn signed_area_cw(poly: &[Point]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut area2 = 0.0_f64;
+    let mut prev = *poly.last().expect("poly >= 3");
+    for &curr in poly {
+        area2 += prev.x * curr.y - curr.x * prev.y;
+        prev = curr;
+    }
+    area2
+}
 
-    let last_beta = (dom.q_pts.len() - 1) as f64;
-    let end_cut = if !cut_b {
-        Some((last_beta, *dom.q_pts.last().expect("q_pts non-empty")))
-    } else if let Some(hit) = find_polyline_crossing(&dom.q_pts, m_b, t_b, max_normal_dist) {
-        Some(hit)
-    } else {
-        let beta_m = beta_of_arclen(&dom.q_s, s_ib);
-        let pt_m = eval_polyline(&dom.q_pts, beta_m);
-        ((pt_m - m_b).dot(t_b) <= 1e-9).then_some((beta_m, pt_m))
-    };
-
-    if let (Some((beta_a, pa)), Some((beta_b, pb))) = (start_cut, end_cut)
-        && beta_a <= beta_b + 1e-9
-    {
-        unified.move_to(m_a);
-        append_cubics_subrange(unified, mid_cubics, theta_a, theta_b);
-        unified.line_to(pb);
-        let hi_idx = (beta_b.floor() as usize).min(dom.q_pts.len() - 1);
-        let lo_idx = (beta_a.ceil() as usize).min(dom.q_pts.len() - 1);
-        if hi_idx >= lo_idx {
-            for j in (lo_idx..=hi_idx).rev() {
-                if (j as f64) < beta_b - 1e-9 && (j as f64) > beta_a + 1e-9 {
-                    unified.line_to(dom.q_pts[j]);
+/// 用半平面 `signed_dist(p) >= 0` 执行 Sutherland-Hodgman 裁剪并剔除退化重合顶点。
+fn clip_polygon_halfplane(poly: &[Point], signed_dist: impl Fn(Point) -> f64) -> Vec<Point> {
+    if poly.len() < 3 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let mut prev = *poly.last().expect("poly >= 3");
+    let mut prev_d = signed_dist(prev);
+    let mut prev_in = prev_d >= -1e-12;
+    for &curr in poly {
+        let curr_d = signed_dist(curr);
+        let curr_in = curr_d >= -1e-12;
+        if curr_in != prev_in {
+            let denom = prev_d - curr_d;
+            if denom.abs() > 1e-15 {
+                let t = (prev_d / denom).clamp(0.0, 1.0);
+                let hit = prev.lerp(curr, t);
+                if out.last().is_none_or(|p: &Point| p.distance(hit) > 1e-9) {
+                    out.push(hit);
                 }
             }
         }
-        if pb.distance(pa) > 1e-9 {
-            unified.line_to(pa);
+        if curr_in && out.last().is_none_or(|p: &Point| p.distance(curr) > 1e-9) {
+            out.push(curr);
         }
-        unified.close_path();
-        return;
+        prev = curr;
+        prev_d = curr_d;
+        prev_in = curr_in;
     }
-
-    // 两条内法线在抵达 `Q` 前交于凸楔顶点 `X = L_a ∩ L_b`（例如紧拐角短虚线或常点内角被切）：
-    // 严格校验 `lambda ∈ (0, 0.75w]` 与非跨孔域 `to_local(X) <= (x_lim, y_lim)` 后发出顺时针凸楔。
-    let n_in_a = Vec2::new(-t_a.y, t_a.x);
-    let n_in_b = Vec2::new(-t_b.y, t_b.x);
-    let denom = n_in_a.cross(n_in_b);
-    if denom.abs() <= 1e-12 {
-        return;
-    }
-    let delta = m_b - m_a;
-    let lambda_a = delta.cross(n_in_b) / denom;
-    let lambda_b = delta.cross(n_in_a) / denom;
-    if lambda_a > 0.0
-        && lambda_b > 0.0
-        && lambda_a <= max_normal_dist
-        && lambda_b <= max_normal_dist
+    if out.len() >= 2
+        && out
+            .first()
+            .expect("len >= 2")
+            .distance(*out.last().expect("len >= 2"))
+            <= 1e-9
     {
-        let x_pt = m_a + n_in_a * lambda_a;
-        let (xl, yl) = to_local_corner(outer_rect, k, x_pt);
-        if xl <= dom.x_lim + 1e-9 && yl <= dom.y_lim + 1e-9 {
-            unified.move_to(m_a);
-            append_cubics_subrange(unified, mid_cubics, theta_a, theta_b);
-            unified.line_to(x_pt);
-            unified.close_path();
-        }
+        out.pop();
     }
+    out
 }
 
 fn locate_on_cubics(cubics: &[CubicBez], cum: &[f64], s: f64) -> ((usize, f64), Point, Vec2) {
@@ -817,69 +804,6 @@ fn find_cubics_normal_crossing(cubics: &[CubicBez], m_pt: Point, t_vec: Vec2) ->
         }
     }
     (last, 1.0)
-}
-
-fn find_polyline_crossing(
-    q_pts: &[Point],
-    m_pt: Point,
-    t_vec: Vec2,
-    max_dist: f64,
-) -> Option<(f64, Point)> {
-    if q_pts.len() < 2 {
-        return None;
-    }
-    let g = |p: Point| (p - m_pt).dot(t_vec);
-    let mut g0 = g(q_pts[0]);
-    if g0 > 1e-12 || g(*q_pts.last().expect("q_pts >= 2")) < -1e-12 {
-        return None;
-    }
-    for j in 0..(q_pts.len() - 1) {
-        let g1 = g(q_pts[j + 1]);
-        if g0 <= 1e-12 && g1 >= -1e-12 {
-            let denom = g1 - g0;
-            let frac = if denom.abs() <= 1e-15 {
-                0.0
-            } else {
-                (-g0 / denom).clamp(0.0, 1.0)
-            };
-            let pt = q_pts[j].lerp(q_pts[j + 1], frac);
-            return (pt.distance(m_pt) <= max_dist).then_some((j as f64 + frac, pt));
-        }
-        g0 = g1;
-    }
-    None
-}
-
-fn beta_of_arclen(q_s: &[f64], s: f64) -> f64 {
-    let last = q_s.len() - 1;
-    if s <= q_s[0] {
-        return 0.0;
-    }
-    if s >= q_s[last] {
-        return last as f64;
-    }
-    let idx = match q_s.binary_search_by(|v| v.total_cmp(&s)) {
-        Ok(i) => return i as f64,
-        Err(i) => i.saturating_sub(1).min(last.saturating_sub(1)),
-    };
-    let span = q_s[idx + 1] - q_s[idx];
-    let frac = if span <= 1e-15 {
-        0.0
-    } else {
-        ((s - q_s[idx]) / span).clamp(0.0, 1.0)
-    };
-    idx as f64 + frac
-}
-
-fn eval_polyline(q_pts: &[Point], beta: f64) -> Point {
-    let last = q_pts.len() - 1;
-    let clamped = beta.clamp(0.0, last as f64);
-    let idx = (clamped.floor() as usize).min(last);
-    if idx >= last {
-        return q_pts[last];
-    }
-    let frac = clamped - idx as f64;
-    q_pts[idx].lerp(q_pts[idx + 1], frac)
 }
 
 #[inline]

@@ -1983,16 +1983,16 @@ float affine_clip_poly_area(
                     float dj = _e60.z * inv_lj;
                     float a_c = metal::dot(nj, vi);
                     float b_c = metal::dot(nj, oi_1) + dj;
-                    if (metal::abs(a_c) <= 0.000001) {
+                    if (metal::abs(a_c) <= 0.0001) {
                         if (metal::dot(nj, ni) < 0.0) {
-                            if (b_c <= 0.0000001) {
+                            if (b_c <= 0.00001) {
                                 u_lo = 1.0;
                                 u_hi = -1.0;
                                 break;
                             }
                         } else {
-                            if (!((b_c < -0.000001))) {
-                                if (metal::abs(b_c) <= 0.000001) {
+                            if (!((b_c < -0.0001))) {
+                                if (metal::abs(b_c) <= 0.0001) {
                                     if (!((dj < di))) {
                                         if (dj == di) {
                                             uint _e105 = j;

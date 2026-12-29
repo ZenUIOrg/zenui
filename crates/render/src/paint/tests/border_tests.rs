@@ -616,7 +616,7 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         );
     }
 
-    //    - `200x200 40/12` elliptical: transition strip `(25.5, 15.5)` AND outer crescent `(6.5, 2.5)` covered.
+    //    - `200x200 40/12` elliptical: transition strip `(25.5, 15.5)` and `(30.5, 16.5)` covered.
     let p_ellip = build_unified(
         200.0,
         200.0,
@@ -680,8 +680,37 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     );
     assert!(p_huge.winding((5.0, 5.0).into()) >= 1);
 
-    //    - `superellipse(10)` (`p = 1024`, `r = 200`): outer & inner diagonal strictly positive CW.
+    //    - `superellipse(10)` (`p = 1024`, `r = 200`): BOTH outer diagonal `(2.5, 2.5)` and inner
+    //      diagonal `(18.5, 18.5)` (both > 10 px from centerline) strictly positive CW.
     let se10 = CornerShapes::all(CornerShapeVal::from_f64(10.0));
     let p_se10 = build_unified(400.0, 400.0, 20.0, [(200.0, 200.0); 4], se10, None);
+    assert!(p_se10.winding((2.5, 2.5).into()) >= 1);
     assert!(p_se10.winding((10.0, 10.0).into()) >= 1);
+    assert!(p_se10.winding((18.5, 18.5).into()) >= 1);
+
+    //    - Thin/medium widths & high-`K` / elliptical inner-ribbon normal-cut coverage (no distance-cap drop):
+    //      * `160x160 w=8 r=40 squircle`: TL `(12.5, 13.5)` & BR `(147.5, 146.5)` strictly covered;
+    let p_w8 = build_unified(160.0, 160.0, 8.0, [(40.0, 40.0); 4], squircle_all, None);
+    assert!(p_w8.winding((12.5, 13.5).into()) >= 1);
+    assert!(p_w8.winding((13.5, 12.5).into()) >= 1);
+    assert!(p_w8.winding((147.5, 146.5).into()) >= 1);
+    assert!(p_w8.winding((146.5, 147.5).into()) >= 1);
+
+    //      * `180x180 w=20 r=60 superellipse(3)`: TR inner diagonal `(157.5, 22.5)` & `(158.5, 21.5)`;
+    let se3 = CornerShapes::all(CornerShapeVal::from_f64(3.0));
+    let p_se3_180 = build_unified(180.0, 180.0, 20.0, [(60.0, 60.0); 4], se3, None);
+    assert!(p_se3_180.winding((157.5, 22.5).into()) >= 1);
+    assert!(p_se3_180.winding((158.5, 21.5).into()) >= 1);
+
+    //      * `200x200 w=16 r=60 superellipse(3)`: BL inner diagonal `(18.5, 181.5)`;
+    let p_se3_200 = build_unified(200.0, 200.0, 16.0, [(60.0, 60.0); 4], se3, None);
+    assert!(p_se3_200.winding((18.5, 181.5).into()) >= 1);
+
+    //      * `300x214 w=16 r=90 superellipse(3)`: TL inner diagonal `(21.5, 21.5)`;
+    let p_se3_300 = build_unified(300.0, 214.0, 16.0, [(90.0, 90.0); 4], se3, None);
+    assert!(p_se3_300.winding((21.5, 21.5).into()) >= 1);
+
+    //      * `200x200 w=6 r=30 squircle` (`half + pad == 0.75 * w`): TR inner diagonal `(190.5, 9.5)`;
+    let p_w6 = build_unified(200.0, 200.0, 6.0, [(30.0, 30.0); 4], squircle_all, None);
+    assert!(p_w6.winding((190.5, 9.5).into()) >= 1);
 }

@@ -223,14 +223,14 @@ fn affine_clip_poly_area(
             let dj = raw_j.z * inv_lj;
             let a_c = dot(nj, vi);
             let b_c = dot(nj, oi) + dj;
-            if abs(a_c) <= 1e-6 {
+            if abs(a_c) <= 1e-4 {
                 if dot(nj, ni) < 0.0 {
-                    if b_c <= 1e-7 {
+                    if b_c <= 1e-5 {
                         u_lo = 1.0;
                         u_hi = -1.0;
                         break;
                     }
-                } else if b_c < -1e-6 || (abs(b_c) <= 1e-6 && (dj < di || (dj == di && j < i))) {
+                } else if b_c < -1e-4 || (abs(b_c) <= 1e-4 && (dj < di || (dj == di && j < i))) {
                     u_lo = 1.0;
                     u_hi = -1.0;
                     break;

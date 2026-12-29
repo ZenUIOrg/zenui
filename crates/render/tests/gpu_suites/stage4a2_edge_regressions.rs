@@ -521,6 +521,60 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     }
     drop(r_fr);
 
+    // 6d. Thin/medium width & high-K inner-ribbon normal-cut coverage (`160x160 w=8 r=40 squircle` +
+    //     `180x180 w=20 r=60 superellipse(3)`): inner diagonal pixels on active dashes must stay solid black.
+    let mut app_inner = Runtime::new();
+    app_inner
+        .mount(|| {
+            view! {
+                <view style="width: 380px; height: 200px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 160px; height: 160px; box-sizing: border-box; border: 8px dashed #000000; border-radius: 40px; corner-shape: squircle" />
+                    <view style="position: absolute; left: 190px; top: 10px; width: 180px; height: 180px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 60px; corner-shape: superellipse(3)" />
+                </view>
+            }
+        })
+        .expect("mount inner ribbon");
+    let snap_in = app_inner.presentation().expect("snap in");
+    let mut c_in = SceneCache::new();
+    let sc_in = Scene::build_cached(
+        &snap_in,
+        Viewport::new(380.0, 200.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_in,
+    )
+    .expect("sc in");
+    let (rgba_in, r_in) = render_rgba_with_stats(&ctx, &sc_in, 380, 200);
+    // For `160x160 w=8 r=40 squircle`, pixels `(12,13)` / `(13,12)` / `(147,146)` / `(146,147)` lie
+    // beyond Part A's `4px` half-stroke (would be `255` white if inner ribbon dropped) and straddle the
+    // inner `ring_clip` squircle with exact analytical ring coverage `0.72` (gray `≈ 71`).
+    for &(lx, ly) in &[(12u16, 13u16), (13, 12), (147, 146), (146, 147)] {
+        let p = px_rgba(&rgba_in, 380, 10 + lx, 10 + ly);
+        assert!(
+            (60..=85).contains(&p[0]) && p[0] == p[1] && p[1] == p[2] && p[3] == 255,
+            "160x160 w=8 squircle inner diagonal ({lx},{ly}) expected ~71 AA coverage (not 255 white), got {p:?}"
+        );
+    }
+    // For `180x180 w=20 r=60 superellipse(3)` TR dash `[40, 93.47]`:
+    // - `(157, 22)` straddles the exact `Cap::Butt` start cut at `s=40` (`cut_cov = 0.828`, gray `≈ 44`);
+    // - `(158, 21)` and `(158, 22)` lie strictly past the cut, inside `ring_clip`, and beyond Part A's `10px` stroke.
+    let p_tr_cut = px_rgba(&rgba_in, 380, 190 + 157, 10 + 22);
+    assert!(
+        (36..=52).contains(&p_tr_cut[0])
+            && p_tr_cut[0] == p_tr_cut[1]
+            && p_tr_cut[1] == p_tr_cut[2]
+            && p_tr_cut[3] == 255,
+        "180x180 w=20 superellipse(3) TR start-cut AA pixel (157,22) expected ~44, got {p_tr_cut:?}"
+    );
+    for &(lx, ly) in &[(158u16, 21u16), (158, 22)] {
+        assert_eq!(
+            px_rgba(&rgba_in, 380, 190 + lx, 10 + ly),
+            [0, 0, 0, 255],
+            "180x180 w=20 superellipse(3) TR inner diagonal ({lx},{ly}) missing ink"
+        );
+    }
+    drop(r_in);
+
     // 7. `SharpOffset` shadow clipped by `squircle` ancestor (`[0..200, 0..200]`, `r=100`, child
     //    `[78..-10]` `100x100` `r=20` with `box-shadow: -6px -2px 0 0 black`): pixel `(79, 0)` must
     //    consult `clip_chain_nodes` for scan axis (`exact cov = 0.9558`, gray `≈ 11`, `<= 1 LSB`).
@@ -636,10 +690,31 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
             [255, 0, 0, 255],
             "WARP rotated squircle center must be solid red"
         );
+        // Verify WARP executes `pass_idx == 1` border ring & 64-step GL4 corner path on Cards 2 and 3.
+        let card2_has_blue_border = (105..=185u16).any(|x| {
+            (15..=95u16).any(|y| {
+                let p = px_rgba(&rgba_w, 300, x, y);
+                p[2] >= 240 && p[0] <= 15 && p[1] <= 15
+            })
+        });
+        assert!(
+            card2_has_blue_border,
+            "WARP rotated squircle must render blue border via pass_idx == 1"
+        );
         assert_eq!(
             px_rgba(&rgba_w, 300, 245, 55),
             [255, 0, 0, 255],
             "WARP rotated superellipse(3) center must be solid red"
+        );
+        let card3_has_green_border = (205..=285u16).any(|x| {
+            (15..=95u16).any(|y| {
+                let p = px_rgba(&rgba_w, 300, x, y);
+                p[1] >= 155 && p[0] <= 15 && p[2] <= 15
+            })
+        });
+        assert!(
+            card3_has_green_border,
+            "WARP rotated superellipse(3) must render green border via pass_idx == 1"
         );
         assert_eq!(
             px_rgba(&rgba_w, 300, 2, 2),
