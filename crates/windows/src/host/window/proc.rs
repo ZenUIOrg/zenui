@@ -789,7 +789,10 @@ pub(super) unsafe extern "system" fn wndproc(
             // 新 `(w, h, dpi)` 呈现则直接去重；否则（物理尺寸未变仅 DPI 变更）按新 scale 重绘。
             // 安全：派发期间不持有宿主引用，窗口过程可以借出一次。
             unsafe {
-                with_host(hwnd, |host| host.handle_wm_size(hwnd));
+                with_host(hwnd, |host| {
+                    host.refresh_double_click_settings_for_hwnd(hwnd);
+                    host.handle_wm_size(hwnd);
+                });
             };
             LRESULT(0)
         }

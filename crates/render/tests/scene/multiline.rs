@@ -566,3 +566,186 @@ fn triple_click_line_ranges_follow_visual_lines_and_exclude_the_newline() {
     assert_eq!(scene.line_range(node(2), 4), Some((3, 5)));
     assert_eq!(scene.line_range(node(2), 7), Some((6, 8)));
 }
+
+#[test]
+fn vertical_first_hit_testing_never_jumps_lines_and_resolves_below_last_line_to_eof() {
+    // 1. 多行 4 行高输入框，第 1 行很长、第 2 行很短，下方留大片空白。
+    let text =
+        "Building native Windows UI with Rust, Tailwind 4.3.5 cascade, and Pure\nTier-0 SDF.";
+    let len = text.chars().count();
+    let mut input = Input::new(text)
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(520.0)
+        .focused();
+    input.css.push(String::from("height: 120px"));
+    input.css.push(String::from("padding: 8px 12px"));
+    let snap = snapshot(page(input.node(2)), Some(node(2)));
+    let scene = scene_of(&snap);
+    let el = editor(&scene);
+    let r = el.rect();
+
+    let line1_mid = el.caret_at_value(45).expect("line 1 middle caret");
+    let line2_end = el.caret_at_value(len).expect("line 2 end caret");
+    assert!(line2_end.y > line1_mid.y, "line 2 must be below line 1");
+    assert!(
+        line1_mid.x > line2_end.x + 80.0,
+        "line 1 middle x must lie far to the right of short line 2"
+    );
+
+    // 点击第 2 行正下方空白区域（即使水平对齐第 1 行中间的字符）：必须落到文档末尾而非跳回第 1 行！
+    let below_last = ScenePoint::new(line1_mid.x, r.bottom() - 10.0);
+    assert_eq!(
+        el.caret_index(below_last),
+        Some(len),
+        "clicking blank area below last line must land at EOF, not jump to line 1"
+    );
+
+    // 点击第 2 行同一行右侧空白：必须落到第 2 行行尾而非跳到第 1 行。
+    let right_of_line2 = ScenePoint::new(line1_mid.x, line2_end.y + line2_end.height * 0.5);
+    assert_eq!(
+        el.caret_index(right_of_line2),
+        Some(len),
+        "clicking to the right of short line 2 must stay on line 2 end"
+    );
+
+    // 2. 中间空行 `"long first line\n\nlong third line"`：点击空行右侧必须停在空行（偏移 16）。
+    let empty_mid_text = "long first line\n\nlong third line";
+    let empty_mid = Input::new(empty_mid_text)
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(400.0)
+        .focused()
+        .node(2);
+    let em_snap = snapshot(page(empty_mid), Some(node(2)));
+    let em_scene = scene_of(&em_snap);
+    let em_el = editor(&em_scene);
+    let mid_caret = em_el.caret_at_value(16).expect("empty middle line caret");
+    let far_right_empty = ScenePoint::new(
+        em_el.rect().right() - 12.0,
+        mid_caret.y + mid_caret.height * 0.5,
+    );
+    assert_eq!(
+        em_el.caret_index(far_right_empty),
+        Some(16),
+        "clicking to the right on an empty middle line must stay on the empty line"
+    );
+
+    // 3. 单行输入点击底部内边距：仍按水平位置定位到唯一行，而非强制跳到末尾。
+    let mut single = Input::new("abcdefghij").width(300.0).focused();
+    single.css.push(String::from("height: 44px"));
+    single.css.push(String::from("padding: 12px 10px"));
+    let s_snap = snapshot(page(single.node(2)), Some(node(2)));
+    let s_scene = scene_of(&s_snap);
+    let s_el = editor(&s_scene);
+    let c2 = s_el.caret_at_value(2).expect("caret at 2");
+    let bottom_pad_pt = ScenePoint::new(c2.x, s_el.rect().bottom() - 2.0);
+    assert_eq!(
+        s_el.caret_index(bottom_pad_pt),
+        Some(2),
+        "single-line input bottom padding must resolve by x on the sole line"
+    );
+}
+
+#[test]
+fn tight_caret_metrics_and_word_paragraph_at_point_precision() {
+    // 1. 宽松行高 `line-height: 2.5` 下，光标高度紧贴字体内容盒（明显小于行框高度），
+    //    同时点击行框顶部/底部行距留白仍准确命中，不出现垂直死区。
+    let mut loose = Input::new("Alpha\nBeta")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .width(240.0)
+        .caret(0)
+        .focused();
+    loose.css.push(String::from("font-size: 16px"));
+    loose.css.push(String::from("line-height: 2.5"));
+    let l_snap = snapshot(page(loose.node(2)), Some(node(2)));
+    let l_scene = scene_of(&l_snap);
+    let l_el = editor(&l_scene);
+    let c0 = l_el.caret_at_value(0).expect("line 0 caret");
+    let c1 = l_el.caret_at_value(6).expect("line 1 caret");
+    let line_step = c1.y - c0.y;
+    assert!(
+        line_step >= 36.0 && c0.height < line_step * 0.75,
+        "caret height ({}) must stay tight to font metrics instead of stretching to line-height ({line_step})",
+        c0.height
+    );
+    // 点击行 0 下半 leading 留白（低于紧致光标底边但仍在行 0 的 40px 行框内）仍命中行 0。
+    let leading_pt = ScenePoint::new(c0.x + 1.0, c0.bottom() + 4.0);
+    assert!(
+        l_el.caret_index(leading_pt).unwrap() <= 5,
+        "clicking lower leading gap of line 0 must stay on line 0"
+    );
+
+    // 2. `word_range_at_point`：点击词尾右半字符仍选中该词，点击词间空白选中空白段。
+    let words = Input::new("Ship   Batch").width(300.0).focused().node(2);
+    let w_snap = snapshot(page(words), Some(node(2)));
+    let w_scene = scene_of(&w_snap);
+    let w_el = editor(&w_scene);
+    let p_left = w_el.caret_at_value(3).expect("before 'p'");
+    let p_right = w_el.caret_at_value(4).expect("after 'p'");
+    let right_half_of_p = ScenePoint::new(
+        p_left.x + (p_right.x - p_left.x) * 0.8,
+        p_left.y + p_left.height * 0.5,
+    );
+    assert_eq!(
+        w_el.caret_index(right_half_of_p),
+        Some(4),
+        "single-click on right half of 'p' places caret after 'p'"
+    );
+    assert_eq!(
+        w_scene.word_range_at_point(node(2), right_half_of_p),
+        Some((0, 4)),
+        "double-clicking right half of 'p' must select 'Ship', never jump to 'Batch'"
+    );
+    let sp_left = w_el.caret_at_value(5).expect("middle space left");
+    let sp_right = w_el.caret_at_value(6).expect("middle space right");
+    let mid_space = ScenePoint::new(
+        (sp_left.x + sp_right.x) * 0.5,
+        sp_left.y + sp_left.height * 0.5,
+    );
+    assert_eq!(
+        w_scene.word_range_at_point(node(2), mid_space),
+        Some((4, 7)),
+        "double-clicking whitespace run must select the contiguous whitespace run"
+    );
+
+    // 3. `paragraph_range` / `paragraph_range_at_point`：软换行整段选中 + CRLF 排除 `\r`。
+    let wrapped = Input::new("aaaa bbbb cccc dddd\nsecond para")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(90.0)
+        .focused()
+        .node(2);
+    let p_snap = snapshot(page(wrapped), Some(node(2)));
+    let p_scene = scene_of(&p_snap);
+    assert!(
+        p_scene
+            .caret_motion(node(2), 0, CaretMotion::Down)
+            .is_some_and(|next| next < 19),
+        "first paragraph must soft-wrap across >= 2 visual lines"
+    );
+    let c_first = editor(&p_scene).caret_at_value(2).expect("caret in para 1");
+    assert_eq!(
+        p_scene.paragraph_range_at_point(
+            node(2),
+            ScenePoint::new(c_first.x + 1.0, c_first.y + c_first.height * 0.5)
+        ),
+        Some((0, 19)),
+        "triple-click on soft-wrapped paragraph must select entire logical paragraph"
+    );
+    assert_eq!(p_scene.paragraph_range(node(2), 22), Some((20, 31)));
+
+    let crlf = Input::new("ab\r\ncd")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .focused()
+        .node(2);
+    let crlf_snap = snapshot(page(crlf), Some(node(2)));
+    let crlf_scene = scene_of(&crlf_snap);
+    assert_eq!(
+        crlf_scene.paragraph_range(node(2), 1),
+        Some((0, 2)),
+        "CRLF paragraph range must exclude trailing CR"
+    );
+    assert_eq!(crlf_scene.paragraph_range(node(2), 5), Some((4, 6)));
+}

@@ -355,6 +355,17 @@ impl Decoration {
     }
 }
 
+/// 文本选区在绘制层的呈现模式（场景与 UIA 仍始终保留完整逻辑选区几何）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionPaintMode {
+    /// 控件未聚焦：不绘制选区高亮，消除失焦输入框残留高亮块。
+    Hidden,
+    /// 控件聚焦且宿主窗口激活：按 `::selection` 与主题完整绘制。
+    Active,
+    /// 控件聚焦但宿主窗口失活：以低对比度中性灰柔化显示。
+    InactiveWindow,
+}
+
 /// 一个元素的本地坐标绘制记录载荷（边框盒左上角恒为 `(0, 0)`，ADR-0077 / ADR-0078）。
 ///
 /// 所有内部几何（边框盒、墨迹包围盒、字形 run、装饰线、caret、图标与图像）均相对元素自身
@@ -381,13 +392,15 @@ pub(crate) struct PaintElement {
     pub(crate) pointer_pressed: bool,
     /// 当前绘制的文本是否为 `<text-input>` 占位符（决定是否应用 `::placeholder` 文本覆写）。
     pub(crate) is_placeholder_text: bool,
+    /// `<text-input>` 选区在绘制层的呈现模式（未聚焦隐藏、激活态完整绘制、后台窗口柔化）。
+    pub(crate) selection_paint: SelectionPaintMode,
     /// selection 与 preedit 下划线，按绘制顺序；元素本地坐标。
     pub(crate) decorations: Vec<(DecorationKind, Rect)>,
     /// 由祖先元素沿流内后代传播并按本节点行几何物化的文本装饰；元素本地坐标。
     pub(crate) propagated_decorations: Vec<PropagatedDecorationDraw>,
     /// 该元素盒内的字形 run；元素本地坐标。
     pub(crate) text: Arc<[TextRun]>,
-    /// 聚焦输入的 caret；是否绘制由场景级可见性在编码时决定，元素本地坐标。
+    /// 聚焦且可编辑、选区折叠、非组合态的视觉 caret；元素本地坐标。
     pub(crate) caret: Option<Rect>,
     /// 图标字形与放置；元素本地坐标。
     pub(crate) icon: Option<IconElement>,

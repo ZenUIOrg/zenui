@@ -325,6 +325,61 @@ pub(super) fn system_color(index: SYS_COLOR_INDEX) -> [u8; 4] {
     ]
 }
 
+/// 系统光标闪烁周期（毫秒）：`INFINITE`（`u32::MAX`）表示用户禁用光标闪烁（返回 `None`），
+/// 失败（`0`）回退到 Windows 默认 `530ms`，其余夹取到合理区间 `100..=5000ms`。
+pub(super) fn system_caret_blink_ms() -> Option<u32> {
+    // 安全：GetCaretBlinkTime 无指针参数，直接读取当前用户的闪烁周期设置。
+    let raw = unsafe { GetCaretBlinkTime() };
+    caret_blink_ms_from_raw(raw)
+}
+
+pub(super) const fn caret_blink_ms_from_raw(raw: u32) -> Option<u32> {
+    if raw == u32::MAX {
+        None
+    } else if raw == 0 {
+        Some(window::CARET_BLINK_MS)
+    } else if raw < 100 {
+        Some(100)
+    } else if raw > 5_000 {
+        Some(5_000)
+    } else {
+        Some(raw)
+    }
+}
+
+/// 系统辅助功能光标宽度（`SPI_GETCARETWIDTH`，1..=20 逻辑像素；失败回退 `1`）。
+pub(super) fn system_caret_width_px() -> u32 {
+    let mut width = 1u32;
+    // 安全：pvParam 指向本地 u32，SPI_GETCARETWIDTH 只写入该值。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCARETWIDTH,
+            0,
+            Some((&raw mut width).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if ok { width.clamp(1, 20) } else { 1 }
+}
+
+/// 按窗口实时 DPI 查询系统双击时间与容差盒，换算为逻辑像素并保底 `>= 4.0px` 防止高 DPI 塌陷。
+pub(super) fn system_double_click_settings(hwnd: HWND) -> PointerSettings {
+    // 安全：只查询窗口当前 DPI 与系统双击度量。
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let scale = dpi as f32 / 96.0;
+    let dx = unsafe { GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi) };
+    let dy = unsafe { GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi) };
+    let raw_px = if dx > 0 || dy > 0 {
+        dx.max(dy) as f32
+    } else {
+        unsafe { GetSystemMetrics(SM_CXDOUBLECLK) }.max(4) as f32
+    };
+    let distance = (raw_px / scale).max(4.0);
+    let time_ms = unsafe { GetDoubleClickTime() }.max(100);
+    PointerSettings::new(Duration::from_millis(u64::from(time_ms)), distance)
+}
+
 pub(super) fn scene_env(
     host: &Host,
     window: &WindowHost,
@@ -358,6 +413,8 @@ pub(super) fn scene_env(
         .with_pressed(window.pressed.or(kb_pressed))
         .with_focus_visible(window.keyboard_modality)
         .with_access_keys_visible(window.access_keys_visible)
+        .with_window_active(window.window_focused)
+        .with_caret_width(host.caret_width_px as f32)
         .with_scroll_offset(window.scroll_offset)
         .with_scroll_offsets(
             window

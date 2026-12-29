@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use super::gesture::GestureState;
 use super::input::*;
+use super::text_pointer::TextPress;
 use super::turn::*;
 use super::*;
 use zenui_view::{
@@ -91,24 +92,6 @@ pub(crate) struct KeyboardPress {
     pub(crate) node: NodeId,
 }
 
-/// 一次文本输入按下保存的编辑提示；不进入快照。
-///
-/// `caret` 是按下位置，`anchor` 是这次按下之后的 selection 锚点（Shift
-/// 扩展时保留原 anchor）。`word`/`line` 由宿主按已提交场景算好；拖选把
-/// `dragged` 置位，让抬起时不再用多击区间覆盖拖选结果。
-#[derive(Clone, Copy)]
-pub(crate) struct TextPress {
-    /// 按下序列的指针身份；没有指针序列（直接 Press intent）时为空。
-    pub(crate) pointer_id: Option<u32>,
-    pub(crate) node: NodeId,
-    pub(crate) element: usize,
-    pub(crate) caret: usize,
-    pub(crate) anchor: usize,
-    pub(crate) word: Option<(usize, usize)>,
-    pub(crate) line: Option<(usize, usize)>,
-    pub(crate) dragged: bool,
-}
-
 /// 一次指针捕获；目标、捕获几何与来源指针元数据一起保存。
 pub(crate) struct PointerCapture {
     pub(crate) pointer_id: u32,
@@ -134,18 +117,21 @@ struct PointerSequence {
     tree: TreeSlot,
     click_target: Option<NodeId>,
     dblclick_target: Option<NodeId>,
+    /// 按下时刻按系统双击时间与距离盒判定的连击次数（1=单点、2=双击、3=三击、4+ 递增）。
+    click_count: u32,
     /// down 事件被消费或跳过默认时为真；合成 click 被整体抑制。
     suppress_click: bool,
 }
 
-/// 最近一次释放产生的 click 计数。
+/// 最近一次主指针按下产生的连击历史；按按下时间与距离盒判定连击。
 struct LastClick {
     /// runtime 时钟读数；与行为计时器共用同一来源，不使用进程级 `Instant`。
     at: Duration,
     position: Point,
-    count: u8,
+    count: u32,
     node: NodeId,
     tree: TreeSlot,
+    pointer_type: PointerType,
 }
 
 /// 正在派发的指针；用于校验捕获能力与登记捕获几何及来源元数据。
@@ -172,10 +158,16 @@ impl Drop for ActivePointerGuard {
     }
 }
 
-fn distance(left: Point, right: Point) -> f32 {
-    let dx = left.x() - right.x();
-    let dy = left.y() - right.y();
-    (dx * dx + dy * dy).sqrt()
+fn within_double_click_box(left: Point, right: Point, tolerance: f32) -> bool {
+    (left.x() - right.x()).abs() <= tolerance && (left.y() - right.y()).abs() <= tolerance
+}
+
+fn is_primary_click_input(input: &PointerInput) -> bool {
+    match input.button() {
+        Some(MouseButton::Primary) => true,
+        None => matches!(input.pointer_type(), PointerType::Touch | PointerType::Pen),
+        Some(MouseButton::Secondary | MouseButton::Middle | MouseButton::Other) => false,
+    }
 }
 
 fn origin_rect(position: Point) -> ViewRect {
@@ -387,6 +379,15 @@ impl State {
             .sequence
             .as_ref()
             .map(|sequence| sequence.pointer_id)
+    }
+
+    /// 当前按压序列在按下时刻判定的连击次数；没有未抑制的按下序列时为空。
+    pub(crate) fn sequence_click_count(&self) -> Option<u32> {
+        self.pointer
+            .sequence
+            .as_ref()
+            .filter(|sequence| !sequence.suppress_click)
+            .map(|sequence| sequence.click_count)
     }
 
     /// 结算一次捕获能力；目标不在当前按键序列的树内时忽略。
@@ -815,10 +816,19 @@ impl Runtime {
                         let dblclick_target =
                             with_state(|state| state.closest_dblclick_target(element))
                                 .map(|target| with_state(|state| state.elements[target].id));
-                        if input.primary()
+                        let primary_click = input.primary() && is_primary_click_input(&input);
+                        if primary_click
                             && (same_sequence
                                 || with_state(|state| state.pointer.sequence.is_none()))
                         {
+                            let count_node = click_target.or(dblclick_target).unwrap_or(node);
+                            let click_count = self.next_pointer_click_count(
+                                count_node,
+                                tree,
+                                input.position(),
+                                input.pointer_type(),
+                                now,
+                            );
                             with_state(|state| {
                                 state.pointer.sequence = Some(PointerSequence {
                                     pointer_id: input.pointer_id(),
@@ -827,9 +837,13 @@ impl Runtime {
                                     tree,
                                     click_target,
                                     dblclick_target,
+                                    click_count,
                                     suppress_click: false,
                                 });
                             });
+                        } else if !is_primary_click_input(&input) {
+                            // 右键/中键按下打断主键连击链，防止「左-右-左」误判为双击。
+                            with_state(|state| state.pointer.last_click = None);
                         }
                         let mut event =
                             pointer_event(&input, node, geometry(&input).1, None, now_ms);
@@ -848,8 +862,12 @@ impl Runtime {
                                 if let Some(sequence) = state.pointer.sequence.as_mut() {
                                     sequence.suppress_click = true;
                                 }
+                                state.pointer.last_click = None;
                             });
                         }
+                    } else {
+                        // 点击空白区域打断连击链。
+                        with_state(|state| state.pointer.last_click = None);
                     }
                 }
                 PointerEventKind::Move => {
@@ -969,6 +987,7 @@ impl Runtime {
                                 .is_some_and(|sequence| sequence.pointer_id == input.pointer_id())
                             {
                                 state.pointer.sequence = None;
+                                state.pointer.last_click = None;
                             }
                         });
                     }
@@ -1334,14 +1353,19 @@ impl Runtime {
         suppressed: bool,
         report: &mut TurnReport,
     ) -> Result<(), DispatchError> {
-        let primary = match input.button() {
-            Some(MouseButton::Primary) => true,
-            None => matches!(input.pointer_type(), PointerType::Touch | PointerType::Pen),
-            Some(MouseButton::Secondary | MouseButton::Middle | MouseButton::Other) => false,
-        };
+        let primary = is_primary_click_input(input);
         let Some(sequence) = with_state(|state| state.pointer.sequence.take()) else {
             return Ok(());
         };
+        // 本次按下发生了文本拖选时，释放不再延续连击链，避免拖选后紧接着单击误触发双击。
+        let text_dragged = with_state(|state| {
+            state.pointer.text_press.is_some_and(|press| {
+                press.pointer_id.is_none_or(|id| id == input.pointer_id()) && press.dragged
+            })
+        });
+        if text_dragged {
+            with_state(|state| state.pointer.last_click = None);
+        }
         if !primary
             || sequence.pointer_id != input.pointer_id()
             || sequence.suppress_click
@@ -1371,15 +1395,16 @@ impl Runtime {
                 .contains(&press.element)
                 .then_some(press.node)
         });
-        let Some(count_node) = target.or(text) else {
+        let Some(_count_node) = target.or(text) else {
+            with_state(|state| state.pointer.last_click = None);
             return Ok(());
         };
-        let count = self.next_pointer_click_count(count_node, sequence.tree, input.position());
+        let count = sequence.click_count.min(u32::from(u8::MAX)) as u8;
         // 只有 dblclick 目标的元素在单击时没有可激活对象；第一次按下不派发。
         if fallback_dbl && count < 2 {
             return Ok(());
         }
-        // 没有 click 目标时只有多击文本选择需要一次 click 路由。
+        // 没有 click 目标时只有多击文本选择需要一次 click 路由（供 dblclick 拦截或兜底）。
         if target.is_none() && count < 2 {
             return Ok(());
         }
@@ -1410,17 +1435,28 @@ impl Runtime {
         Ok(())
     }
 
-    fn next_pointer_click_count(&self, node: NodeId, tree: TreeSlot, position: Point) -> u8 {
+    fn next_pointer_click_count(
+        &self,
+        node: NodeId,
+        tree: TreeSlot,
+        position: Point,
+        pointer_type: PointerType,
+        now: Duration,
+    ) -> u32 {
         let settings = with_state(|state| state.pointer_settings());
-        let now = with_state(|state| state.runtime_now());
         let count = with_state(|state| match state.pointer.last_click.as_ref() {
             Some(last)
                 if last.node == node
                     && last.tree == tree
+                    && last.pointer_type == pointer_type
                     && now.saturating_sub(last.at) <= settings.double_click_time()
-                    && distance(last.position, position) <= settings.double_click_distance() =>
+                    && within_double_click_box(
+                        last.position,
+                        position,
+                        settings.double_click_distance(),
+                    ) =>
             {
-                last.count.saturating_add(1).min(3)
+                last.count.checked_add(1).unwrap_or(1)
             }
             _ => 1,
         });
@@ -1431,6 +1467,7 @@ impl Runtime {
                 count,
                 node,
                 tree,
+                pointer_type,
             });
         });
         count

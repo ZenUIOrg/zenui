@@ -95,6 +95,10 @@ pub struct SceneElement {
     /// 显示映射下的词区间（值字符偏移，半开、按逻辑顺序）。空白与硬换行
     /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
     pub(super) word_ranges: Option<Arc<[(usize, usize)]>>,
+    /// 逻辑段落区间（相邻硬换行 `\n` 之间，值字符偏移半开、不含 `\n`），供三击选段与段粒度拖选使用。
+    pub(super) paragraph_ranges: Option<Arc<[(usize, usize)]>>,
+    /// 是否为多行 `<text-input>`（决定点击末行下方空白时是否直接落到文档末尾）。
+    pub(super) multiline_input: bool,
     pub(super) placement: Option<ResolvedPlacement>,
     /// 存活 `<overlay>` 的框架、解析放置与最终测量上限快照，供退出幽灵复现与存活态完全一致的布局。
     pub(super) overlay_ghost_state: Option<OverlayGhostState>,
@@ -125,10 +129,15 @@ pub struct SceneElement {
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
+///
+/// `caret` 是紧贴字体内容盒的光标矩形；`line_top..line_bottom` 是所在视觉行的完整行框
+/// 纵向区间，供垂直优先命中测试无盲区定位目标行。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CaretStop {
     pub(super) value_index: usize,
     pub(super) caret: Rect,
+    pub(super) line_top: f32,
+    pub(super) line_bottom: f32,
 }
 
 impl SceneElement {
@@ -372,19 +381,25 @@ impl SceneElement {
         self.image.as_deref()
     }
 
-    /// 文本输入内离场景坐标 `point` 最近的字符边界；其他元素或奇异变换返回 `None`。
+    /// 文本输入内场景坐标 `point` 对应的字符边界；其他元素或奇异变换返回 `None`。
     ///
-    /// 组合中的 preedit 不属于 value，落在 preedit 内的点击夹到组合起点。
+    /// 采用标准“先行后列”（垂直优先）命中规则，而非 2D 欧氏距离：
+    /// - 落在某视觉行纵向范围内时，只在该行内寻找水平最近停靠位，绝不误跳到上方/下方更长行；
+    /// - 多行输入点击末行下方空白时直接落到文档末尾；拖到元素顶边之上时落到文档开头；
+    /// - 单行输入在上下内边距点击时仍按水平位置落到唯一行；
+    /// - 组合中的 preedit 不属于 value，落在 preedit 内的点击夹到组合起点。
     pub fn caret_index(&self, point: Point) -> Option<usize> {
         let local_point = self.scene_to_local(point)?;
         let stops = self.caret_stops.as_ref()?;
-        stops
-            .iter()
-            .min_by(|left, right| {
-                caret_distance(left.caret, local_point)
-                    .total_cmp(&caret_distance(right.caret, local_point))
-            })
-            .map(|stop| stop.value_index)
+        super::caret::hit_caret_stop(stops, local_point, self.multiline_input)
+            .map(|hit| hit.caret_index)
+    }
+
+    /// 文本输入内场景坐标 `point` 实际覆盖的字符索引与边界命中结果（供精确双击选词复用）。
+    pub(super) fn caret_hit(&self, point: Point) -> Option<super::caret::CaretHit> {
+        let local_point = self.scene_to_local(point)?;
+        let stops = self.caret_stops.as_ref()?;
+        super::caret::hit_caret_stop(stops, local_point, self.multiline_input)
     }
 
     /// 值偏移处在元素本地坐标系下的 caret 几何（供多行视觉行导航 [`Scene::caret_motion`] 使用）。
@@ -402,18 +417,6 @@ impl SceneElement {
         let local = self.local_caret_at_value(value_index)?;
         Some(self.world_transform.map_rect(local))
     }
-}
-
-fn caret_distance(caret: Rect, point: Point) -> f32 {
-    let dx = point.x - caret.x;
-    let dy = if point.y < caret.y {
-        caret.y - point.y
-    } else if point.y > caret.bottom() {
-        point.y - caret.bottom()
-    } else {
-        0.0
-    };
-    dx * dx + dy * dy
 }
 
 /// 一次命中的元素层级；路径按“最深命中 → 根”排列。

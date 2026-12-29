@@ -316,8 +316,22 @@ pub(super) fn focused_input(snapshot: &PresentationSnapshot) -> Option<NodeId> {
     snapshot
         .focus()
         .and_then(|node| snapshot.node(node))
-        .filter(|element| element.tag() == "text-input" && !element.disabled())
+        .filter(|element| {
+            element.tag() == "text-input" && !element.disabled() && !element.read_only()
+        })
         .map(SnapshotElement::id)
+}
+
+/// 当前需要闪烁插入光标的聚焦节点：聚焦 ∧ 可编辑（非禁用、非只读） ∧ 非 IME 组合 ∧ 选区折叠。
+pub(super) fn focused_caret_blinkable(snapshot: &PresentationSnapshot) -> Option<NodeId> {
+    let node = focused_input(snapshot)?;
+    let element = snapshot.node(node)?;
+    if let Some(edit) = element.edit()
+        && (edit.composition().is_some() || edit.has_non_empty_selection())
+    {
+        return None;
+    }
+    Some(node)
 }
 
 pub(super) fn is_composing(snapshot: &PresentationSnapshot, node: NodeId) -> bool {

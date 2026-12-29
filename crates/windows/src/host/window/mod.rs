@@ -14,20 +14,25 @@ use crate::host::gpu::{
     create_window_surfaces, install_loss_callback, request_dx12_device, schedule_motion_frame,
     sync_backdrop_surface, target_config,
 };
-use crate::host::ime::{focused_composition, focused_input};
+use crate::host::ime::{focused_caret_blinkable, focused_composition};
 use crate::host::input::host_key;
 use crate::host::menu_tray::context_menu::NativeContextMenuPresenter;
 use crate::host::menu_tray::{build_window_menu, complete_window_menu};
 use crate::host::preferences::{
     NativeSystemPreferencesProvider, note_preference_change, sample_system_preferences,
-    system_direction, system_wheel_lines,
+    system_caret_blink_ms, system_caret_width_px, system_direction, system_double_click_settings,
+    system_wheel_lines,
 };
 use crate::host::scroll::WheelScroll;
 
+mod caret;
 mod class;
 mod proc;
 mod visibility;
 
+#[cfg(test)]
+pub(super) use caret::blinked;
+pub(in crate::host) use caret::{CARET_BLINK_MS, DEADLINE_TIMER, MOTION_TIMER};
 pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
 #[cfg(test)]
@@ -191,16 +196,14 @@ impl Host {
             });
         }
 
-        // 系统双击设置换算成逻辑像素；多 DPI 窗口先用 primary 的 scale 近似。
-        let primary_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-        // 安全：只读取系统双击时间与矩形设置。
-        let double_click_distance =
-            unsafe { GetSystemMetrics(SM_CXDOUBLECLK) } as f32 / primary_dpi;
-        let double_click_time = unsafe { GetDoubleClickTime() };
-        runtime.set_pointer_settings(PointerSettings::new(
-            Duration::from_millis(u64::from(double_click_time)),
-            double_click_distance,
-        ));
+        // 系统双击设置按实时 DPI 换算逻辑像素（并保底 >= 4px 防止高 DPI 塌陷）；
+        // 闪烁周期与光标宽度在可见宿主读取系统设置，隐藏宿主保持确定性默认值（ADR-0022）。
+        runtime.set_pointer_settings(system_double_click_settings(hwnd));
+        let (caret_blink_ms, caret_width_px) = if config.visible {
+            (system_caret_blink_ms(), system_caret_width_px())
+        } else {
+            (Some(CARET_BLINK_MS), 1)
+        };
         let mut host = Self {
             runtime,
             windows: BTreeMap::new(),
@@ -223,6 +226,8 @@ impl Host {
             revision: 0,
             show_windows: config.visible,
             system_preferences,
+            caret_blink_ms,
+            caret_width_px,
             direction,
             icons: Arc::new(config.icons),
             images: Arc::new(config.images),
@@ -716,6 +721,7 @@ impl Host {
         if previous == hwnd {
             return Ok(());
         }
+        let _ = self.with_window(key, |host, window| host.focus_gained(window));
         let Some(previous_key) = self.key_for(previous) else {
             return Ok(());
         };
@@ -744,6 +750,35 @@ impl Host {
             // 滚轮行数按 activation 缓存；系统广播设置变化时重新读取，
             // 值变化会丢弃未应用的 residue。
             window.wheel.set_lines(system_wheel_lines());
+            if self.show_windows {
+                self.runtime
+                    .set_pointer_settings(system_double_click_settings(window.hwnd()));
+                let next_blink = system_caret_blink_ms();
+                let next_width = system_caret_width_px();
+                let caret_changed =
+                    self.caret_blink_ms != next_blink || self.caret_width_px != next_width;
+                self.caret_blink_ms = next_blink;
+                self.caret_width_px = next_width;
+                if caret_changed {
+                    if let Some(timer) = window.blink_timer.take() {
+                        // 安全：定时器属于本窗口；重设周期前先撤销旧定时器。
+                        unsafe {
+                            let _ = KillTimer(Some(window.hwnd()), timer);
+                        }
+                    }
+                    window.caret_visible = window.window_focused;
+                    note_preference_change(window);
+                    for other in self.windows.values_mut() {
+                        if let Some(timer) = other.blink_timer.take() {
+                            unsafe {
+                                let _ = KillTimer(Some(other.hwnd()), timer);
+                            }
+                        }
+                        other.caret_visible = other.window_focused;
+                        note_preference_change(other);
+                    }
+                }
+            }
             // 高对比度、系统色板、深浅色与文本缩放随广播变化；当前窗口已从 map 取出，
             // 批量刷新只覆盖其余窗口。接收窗口在这里补上同一组副作用：标记重绘、
             // 推进环境代际，并保持偏好重绘前的行窗口（ADR-0022）。
@@ -775,23 +810,19 @@ impl Host {
             // 窗口级路径丢弃结果。
             return Ok(());
         }
-        // 任何输入都让 caret 立即可见，之后由闪烁定时器继续。
+        // 仅真实键盘编辑/导航与主键按下重置光标常亮并重设闪烁相位；
+        // 鼠标悬停移动（WM_MOUSEMOVE / WM_POINTERUPDATE）与松键绝不打断闪烁节律。
         if matches!(
             message,
             WM_LBUTTONDOWN
                 | WM_LBUTTONDBLCLK
-                | WM_LBUTTONUP
-                | WM_MOUSEMOVE
                 | WM_POINTERDOWN
-                | WM_POINTERUPDATE
-                | WM_POINTERUP
                 | WM_CHAR
                 | WM_KEYDOWN
                 | WM_SYSKEYDOWN
-        ) && !window.caret_visible
+        ) && window.window_focused
         {
-            window.caret_visible = true;
-            window.paint_requested = true;
+            self.reset_caret_blink(window);
         }
         if matches!(message, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN) {
             if !window.keyboard_modality {
@@ -903,6 +934,8 @@ impl Host {
         } else if message == WM_IME_ENDCOMPOSITION {
             window.pressed = None;
             self.ime_cancel(window)
+        } else if message == WM_SETFOCUS {
+            self.focus_gained(window)
         } else if message == WM_KILLFOCUS {
             self.focus_lost(window)
         } else if message == WM_INITMENU || message == WM_INITMENUPOPUP {
@@ -1149,58 +1182,6 @@ impl Host {
         if let Err(error) = self.redrive_deferred_deliveries() {
             self.deferred_error.get_or_insert(error);
         }
-    }
-
-    /// 按当前快照聚焦输入状态动态启停 530ms caret 闪烁定时器；无聚焦可编辑输入时零定时唤醒。
-    pub(in crate::host) fn sync_caret_blink_timer(
-        &mut self,
-        window: &mut WindowHost,
-        snapshot: &PresentationSnapshot,
-    ) {
-        let want = !window.close_requested
-            && window.enabled
-            && self.runtime.window_visible(window.ctx)
-            && focused_input(snapshot).is_some()
-            && !focused_composition(snapshot);
-        if want {
-            if window.blink_timer.is_none() {
-                // 安全：HWND 在窗口条目析构前有效；定时器随窗口销毁或失焦撤销。
-                let timer = unsafe {
-                    SetTimer(Some(window.hwnd()), CARET_BLINK_TIMER, CARET_BLINK_MS, None)
-                };
-                window.blink_timer = (timer != 0).then_some(timer);
-            }
-        } else if let Some(timer) = window.blink_timer.take() {
-            // 安全：定时器属于本窗口；重复销毁安全。
-            unsafe {
-                let _ = KillTimer(Some(window.hwnd()), timer);
-            }
-        }
-    }
-
-    /// 闪烁 caret；只有聚焦输入、非组合且窗口在前台时才翻转。
-    pub(super) fn blink_caret(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        let (focused, composing) = self.with_presentation(window, |snapshot| {
-            (
-                focused_input(snapshot).is_some(),
-                focused_composition(snapshot),
-            )
-        })?;
-        // 隐藏窗口无法成为前台窗口；测试可以注入前台状态覆盖真实查询。
-        #[cfg(test)]
-        let foreground = window
-            .foreground
-            .unwrap_or_else(|| unsafe { GetForegroundWindow() } == window.hwnd());
-        // 安全：只读取前台窗口句柄用于比较。
-        #[cfg(not(test))]
-        let foreground = unsafe { GetForegroundWindow() } == window.hwnd();
-        let visible = blinked(window.caret_visible, focused, composing, foreground);
-        if visible == window.caret_visible {
-            return Ok(());
-        }
-        window.caret_visible = visible;
-        window.paint_requested = true;
-        Ok(())
     }
 
     /// 窗口尺寸或 DPI 改变后行窗口重新参与同步；与偏好驱动的重绘不同，
@@ -1866,8 +1847,10 @@ impl WindowHost {
             access_keys_visible: false,
             pending_high_surrogate: None,
             char_suppression: None,
+            window_focused: true,
             caret_visible: true,
             blink_timer,
+            last_blink_node: None,
             motion_timer: None,
             vblank_active: false,
             in_size_move: false,
@@ -1942,28 +1925,5 @@ impl WindowHost {
         self.release_capture = false;
         self.tracking_leave = false;
         self.hover_convergence.reset();
-    }
-}
-
-/// caret 闪烁定时器；OS 原生编辑控件的缺省周期约为 530ms。
-pub(super) const CARET_BLINK_TIMER: usize = 1;
-pub(super) const CARET_BLINK_MS: u32 = 530;
-/// runtime 唯一截止定时器；行为来源、延迟任务与长按共用一个。
-pub(super) const DEADLINE_TIMER: usize = 2;
-/// 动画帧定时器；场景报告 `frame_delay` 时按该间隔重绘。
-pub(super) const MOTION_TIMER: usize = 3;
-
-/// 一次闪烁后的 caret 可见性：只有聚焦输入、非组合且窗口在前台时才翻转；
-/// 其他情况保持可见，避免 caret 停在该隐藏的状态。
-pub(super) const fn blinked(
-    current: bool,
-    focused: bool,
-    composing: bool,
-    foreground: bool,
-) -> bool {
-    if focused && !composing && foreground {
-        !current
-    } else {
-        true
     }
 }

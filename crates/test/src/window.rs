@@ -174,8 +174,8 @@ impl<'a> TestWindow<'a> {
                         (None, None)
                     } else {
                         (
-                            caret.and_then(|caret| scene.word_range(node, caret)),
-                            caret.and_then(|caret| scene.line_range(node, caret)),
+                            scene.word_range_at_point(node, point),
+                            scene.paragraph_range_at_point(node, point),
                         )
                     };
                 Some((
@@ -190,7 +190,7 @@ impl<'a> TestWindow<'a> {
             return Err(TestError::NoHit { x, y });
         };
         let path = self.hit_path(x, y)?;
-        self.pointer_dispatch(
+        let mut combined = self.pointer_dispatch(
             zenui::view::PointerEventKind::Down,
             zenui::view::PointerType::Mouse,
             1,
@@ -211,7 +211,8 @@ impl<'a> TestWindow<'a> {
         } else {
             modifiers
         };
-        self.app
+        let press_report = self
+            .app
             .runtime_mut()
             .dispatch_intent(Intent::press_with_pointer(
                 node,
@@ -219,10 +220,12 @@ impl<'a> TestWindow<'a> {
                 press_modifiers,
                 Some(zenui::view::PointerType::Mouse),
             ))?;
+        combined.merge(press_report);
         if visual == Visual::TextInput && user_select == UserSelectVal::All && !modifiers.shift() {
-            let _ = self.app.runtime_mut().select_all_node(node)?;
+            let select_report = self.app.runtime_mut().select_all_node(node)?;
+            combined.merge(select_report);
         }
-        let report = self.pointer_dispatch(
+        let up_report = self.pointer_dispatch(
             zenui::view::PointerEventKind::Up,
             zenui::view::PointerType::Mouse,
             1,
@@ -233,7 +236,8 @@ impl<'a> TestWindow<'a> {
             path,
             modifiers,
         )?;
-        Ok(report)
+        combined.merge(up_report);
+        Ok(combined)
     }
 
     /// 在逻辑坐标处派发一次鼠标 pointerdown；返回 turn 报告。

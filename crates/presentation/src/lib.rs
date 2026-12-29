@@ -1007,10 +1007,7 @@ impl SnapshotElement {
     /// 偏移按字符计，不按 UTF-16 code unit 或字节；宿主剪贴板与测试宿主
     /// 共用这一份切片规则。
     pub fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.edit()?.selection()?;
-        if start >= end {
-            return None;
-        }
+        let (start, end) = self.edit()?.non_empty_selection()?;
         let value = self.text_value()?;
         let selected: String = value.chars().skip(start).take(end - start).collect();
         (!selected.is_empty()).then_some(selected)

@@ -277,33 +277,37 @@ fn pointer(
     input
 }
 
-fn press(app: &mut Runtime, node: NodeId, hint: TextPressHint, modifiers: Modifiers) {
+fn press(app: &mut Runtime, node: NodeId, hint: TextPressHint, modifiers: Modifiers) -> TurnReport {
     app.dispatch_intent(Intent::press_hinted(node, hint, modifiers))
-        .expect("press");
+        .expect("press")
 }
 
-/// 完整的 down + press + up；返回 up turn 的报告（含合成 click）。
+/// 完整的 down + press + up；返回合并后的完整交互报告（覆盖按下即生效的多击与抬起合成 click）。
 fn click_sequence(
     app: &mut Runtime,
     node: NodeId,
     hint: TextPressHint,
     modifiers: Modifiers,
 ) -> TurnReport {
-    app.dispatch_pointer(pointer(
-        Some(node),
-        PointerEventKind::Down,
-        hint.caret(),
-        PointerButtons::new(true, false, false),
-    ))
-    .expect("down");
-    press(app, node, hint, modifiers);
-    app.dispatch_pointer(pointer(
-        Some(node),
-        PointerEventKind::Up,
-        hint.caret(),
-        PointerButtons::NONE,
-    ))
-    .expect("up")
+    let mut report = app
+        .dispatch_pointer(pointer(
+            Some(node),
+            PointerEventKind::Down,
+            hint.caret(),
+            PointerButtons::new(true, false, false),
+        ))
+        .expect("down");
+    report.merge(press(app, node, hint, modifiers));
+    report.merge(
+        app.dispatch_pointer(pointer(
+            Some(node),
+            PointerEventKind::Up,
+            hint.caret(),
+            PointerButtons::NONE,
+        ))
+        .expect("up"),
+    );
+    report
 }
 
 #[test]
@@ -547,4 +551,262 @@ fn shift_double_click_extends_the_previous_selection_to_the_word() {
         "the existing anchor survives Shift+double-click"
     );
     assert_eq!(caret(&app, "editor"), 11);
+}
+
+#[test]
+fn multiclick_selects_immediately_on_down_and_fourth_click_cycles_back_to_caret() {
+    let (mut app, _, editor) = phrase();
+    app.focus("editor").expect("focus");
+    let hint = TextPressHint::new(Some(8), Some((6, 11)), Some((0, 11)));
+
+    // 第 1 击：单点光标。
+    click_sequence(&mut app, editor, hint, trailing());
+    assert_eq!(selection(&app, "editor"), Some((8, 8)));
+
+    // 第 2 击按下（尚未抬起）立即选中整词，不先闪退成单点光标。
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Down,
+        hint.caret(),
+        PointerButtons::new(true, false, false),
+    ))
+    .expect("2nd down");
+    let second_press = press(&mut app, editor, hint, trailing());
+    assert!(second_press.changed(), "2nd down commits word selection");
+    assert_eq!(selection(&app, "editor"), Some((6, 11)));
+    // 按住期间在同词内微抖不应破坏词选区。
+    app.dispatch_pointer(
+        pointer(
+            Some(editor),
+            PointerEventKind::Move,
+            Some(9),
+            PointerButtons::new(true, false, false),
+        )
+        .with_drag_word(Some((6, 11)))
+        .with_drag_line(Some((0, 11))),
+    )
+    .expect("jitter within word");
+    assert_eq!(selection(&app, "editor"), Some((6, 11)));
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Up,
+        hint.caret(),
+        PointerButtons::NONE,
+    ))
+    .expect("2nd up");
+    assert_eq!(selection(&app, "editor"), Some((6, 11)));
+
+    // 第 3 击按下立即扩选到整段（无折叠闪烁）。
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Down,
+        hint.caret(),
+        PointerButtons::new(true, false, false),
+    ))
+    .expect("3rd down");
+    press(&mut app, editor, hint, trailing());
+    assert_eq!(selection(&app, "editor"), Some((0, 11)));
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Up,
+        hint.caret(),
+        PointerButtons::NONE,
+    ))
+    .expect("3rd up");
+    assert_eq!(selection(&app, "editor"), Some((0, 11)));
+
+    // 第 4 击按 Chrome 3 档周期循环回单点光标。
+    click_sequence(&mut app, editor, hint, trailing());
+    assert_eq!(selection(&app, "editor"), Some((8, 8)));
+    assert_eq!(caret(&app, "editor"), 8);
+}
+
+#[test]
+fn double_click_drag_extends_by_word_and_triple_click_drag_extends_by_paragraph() {
+    #[component]
+    fn MultiPara() -> MountResult<MountPlan> {
+        let text = signal(String::from("alpha beta gamma\ndelta epsilon"));
+        view! {
+            <text-input
+                aria:label="editor"
+                multiline={true}
+                value={text}
+                on:input={move |next: String| text.set(next)}
+            />
+        }
+    }
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| view! { <MultiPara /> }).expect("mount");
+    let editor = node(&app, "editor");
+    app.focus("editor").expect("focus");
+
+    // 双击 "beta" (6..10) 后按住向左拖到 "alpha" (0..5)，再向右拖到 "gamma" (11..16)。
+    let beta = TextPressHint::new(Some(8), Some((6, 10)), Some((0, 16)));
+    click_sequence(&mut app, editor, beta, trailing());
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Down,
+        beta.caret(),
+        PointerButtons::new(true, false, false),
+    ))
+    .expect("2nd down");
+    press(&mut app, editor, beta, trailing());
+    assert_eq!(selection(&app, "editor"), Some((6, 10)));
+
+    app.dispatch_pointer(
+        pointer(
+            Some(editor),
+            PointerEventKind::Move,
+            Some(2),
+            PointerButtons::new(true, false, false),
+        )
+        .with_drag_word(Some((0, 5)))
+        .with_drag_line(Some((0, 16))),
+    )
+    .expect("word drag left");
+    assert_eq!(selection(&app, "editor"), Some((0, 10)));
+    assert_eq!(caret(&app, "editor"), 0);
+
+    app.dispatch_pointer(
+        pointer(
+            Some(editor),
+            PointerEventKind::Move,
+            Some(13),
+            PointerButtons::new(true, false, false),
+        )
+        .with_drag_word(Some((11, 16)))
+        .with_drag_line(Some((0, 16))),
+    )
+    .expect("word drag right");
+    assert_eq!(selection(&app, "editor"), Some((6, 16)));
+    assert_eq!(caret(&app, "editor"), 16);
+
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Up,
+        Some(13),
+        PointerButtons::NONE,
+    ))
+    .expect("word drag up");
+    assert_eq!(selection(&app, "editor"), Some((6, 16)));
+
+    // 三击首段 (0..16) 后按住向下拖到第二段 (17..30)：整段扩选。
+    click_sequence(&mut app, editor, beta, trailing());
+    click_sequence(&mut app, editor, beta, trailing());
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Down,
+        beta.caret(),
+        PointerButtons::new(true, false, false),
+    ))
+    .expect("3rd down");
+    press(&mut app, editor, beta, trailing());
+    assert_eq!(selection(&app, "editor"), Some((0, 16)));
+
+    app.dispatch_pointer(
+        pointer(
+            Some(editor),
+            PointerEventKind::Move,
+            Some(20),
+            PointerButtons::new(true, false, false),
+        )
+        .with_drag_word(Some((17, 22)))
+        .with_drag_line(Some((17, 30))),
+    )
+    .expect("paragraph drag down");
+    assert_eq!(selection(&app, "editor"), Some((0, 30)));
+    assert_eq!(caret(&app, "editor"), 30);
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Up,
+        Some(20),
+        PointerButtons::NONE,
+    ))
+    .expect("paragraph drag up");
+    assert_eq!(selection(&app, "editor"), Some((0, 30)));
+}
+
+#[test]
+fn shift_multiclick_inside_anchor_micro_jitter_and_dblclick_handler_mutation_are_preserved() {
+    // 1. Shift+双击落在原 anchor 所在的同一词内：微移仍在同词内不得收缩选区。
+    let (mut app, _, editor) = phrase();
+    app.focus("editor").expect("focus");
+    app.set_caret_node(editor, 8).expect("caret inside world");
+    let world = TextPressHint::new(Some(8), Some((6, 11)), Some((0, 11)));
+    let shift = Modifiers::new(true, false, false, false);
+    click_sequence(&mut app, editor, world, trailing());
+    app.dispatch_pointer(
+        pointer(
+            Some(editor),
+            PointerEventKind::Down,
+            world.caret(),
+            PointerButtons::new(true, false, false),
+        )
+        .with_modifiers(shift),
+    )
+    .expect("shift 2nd down");
+    press(&mut app, editor, world, shift);
+    assert_eq!(selection(&app, "editor"), Some((6, 11)));
+    // 仍在 "world" 词内微移：选区保持完整 (6, 11) 且未收缩为 (6, 8)。
+    app.dispatch_pointer(
+        pointer(
+            Some(editor),
+            PointerEventKind::Move,
+            Some(7),
+            PointerButtons::new(true, false, false),
+        )
+        .with_modifiers(shift)
+        .with_drag_word(Some((6, 11))),
+    )
+    .expect("micro move inside same word");
+    assert_eq!(selection(&app, "editor"), Some((6, 11)));
+    app.dispatch_pointer(pointer(
+        Some(editor),
+        PointerEventKind::Up,
+        Some(7),
+        PointerButtons::NONE,
+    ))
+    .expect("up after micro jitter");
+    // 词内微移不算拖选，因此紧接着的第 3 击仍可顺利升级为三击选整段！
+    click_sequence(&mut app, editor, world, trailing());
+    assert_eq!(selection(&app, "editor"), Some((0, 11)));
+
+    // 2. `on:dblclick` 拦截默认并同时把文本替换为更短的新值：回滚与外部重置安全协作，
+    //    新值生效且光标被正确夹取到新文本末尾（不越界保留旧偏移 8）。
+    #[component]
+    fn MutatingDblClick() -> MountResult<MountPlan> {
+        let text = signal(String::from("Hello world"));
+        let blocked = signal(0usize);
+        view! {
+            <view>
+                <text-input
+                    aria:label="editor"
+                    value={text}
+                    on:input={move |next: String| text.set(next)}
+                    on:dblclick={move |event: &mut ClickEvent| {
+                        event.prevent_default();
+                        blocked.update(|n| *n += 1);
+                        text.set(String::from("OK"));
+                    }}
+                />
+                <text aria:label="blocked">{move || blocked.get().to_string()}</text>
+            </view>
+        }
+    }
+    let mut app2 = Runtime::with_clock(FakeClock::new());
+    app2.mount(|| view! { <MutatingDblClick /> })
+        .expect("mount mutating dblclick");
+    let ed2 = node(&app2, "editor");
+    let hint2 = TextPressHint::new(Some(8), Some((6, 11)), Some((0, 11)));
+    click_sequence(&mut app2, ed2, hint2, trailing());
+    click_sequence(&mut app2, ed2, hint2, trailing());
+    let snap = app2.presentation().expect("snap after mutating dblclick");
+    assert_eq!(snap.find_label("editor").unwrap().text_value(), Some("OK"));
+    assert_eq!(snap.find_label("blocked").unwrap().text(), "1");
+    assert_eq!(caret(&app2, "editor"), 2);
+    assert_eq!(
+        selection(&app2, "editor"),
+        None,
+        "prevent_default + shorter replacement must collapse and clamp caret to new length"
+    );
 }

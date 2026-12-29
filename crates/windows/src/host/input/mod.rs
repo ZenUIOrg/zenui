@@ -173,8 +173,8 @@ impl Host {
                 (None, None)
             } else {
                 (
-                    caret.and_then(|caret| scene.word_range(node, caret)),
-                    caret.and_then(|caret| scene.line_range(node, caret)),
+                    scene.word_range_at_point(node, point),
+                    scene.paragraph_range_at_point(node, point),
                 )
             };
             Some((
@@ -833,9 +833,35 @@ impl Host {
         Ok(())
     }
 
-    /// 焦点丢失：清除按住瞬态、thumb 拖动与组合，并让下一帧不再绘制按下状态。
+    /// 窗口获得原生焦点（`WM_SETFOCUS`）：恢复激活态、立即可见光标并重新对齐闪烁相位。
+    pub(super) fn focus_gained(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+        let was_focused = std::mem::replace(&mut window.window_focused, true);
+        if !was_focused {
+            window.paint_requested = true;
+            bump_env_generation(window);
+        }
+        self.reset_caret_blink(window);
+        Ok(())
+    }
+
+    /// 焦点丢失：隐藏光标与闪烁定时器、柔化选区、清除按住瞬态、thumb 拖动与组合。
     pub(super) fn focus_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         window.char_suppression = None;
+        let was_window_focused = std::mem::replace(&mut window.window_focused, false);
+        if was_window_focused {
+            window.paint_requested = true;
+            bump_env_generation(window);
+        }
+        if window.caret_visible {
+            window.caret_visible = false;
+            window.paint_requested = true;
+        }
+        if let Some(timer) = window.blink_timer.take() {
+            // 安全：定时器属于本窗口；失焦后立即停止定时唤醒（0 Hz 后台空闲）。
+            unsafe {
+                let _ = KillTimer(Some(window.hwnd()), timer);
+            }
+        }
         // 失焦后 Alt 的按下状态不再可信；助记符不能停在显示状态。
         if window.access_keys_visible {
             window.access_keys_visible = false;
@@ -1455,10 +1481,25 @@ pub(super) fn pointer_hit_path(
 }
 
 fn pointer_input(window: &WindowHost, sample: &PointerSample, point: Point) -> PointerInput {
-    let caret = (sample.kind == PointerEventKind::Move)
-        .then_some(window.text_drag)
-        .flatten()
-        .and_then(|node| window.scene.as_ref()?.node(node)?.caret_index(point));
+    let (caret, drag_word, drag_line) = if sample.kind == PointerEventKind::Move
+        && let Some(node) = window.text_drag
+        && let Some(scene) = window.scene.as_ref()
+        && let Some(element) = scene.node(node)
+    {
+        let user_select = element.user_select();
+        let caret = element.caret_index(point);
+        let (word, line) = if matches!(user_select, UserSelectVal::None | UserSelectVal::All) {
+            (None, None)
+        } else {
+            (
+                scene.word_range_at_point(node, point),
+                scene.paragraph_range_at_point(node, point),
+            )
+        };
+        (caret, word, line)
+    } else {
+        (None, None, None)
+    };
     PointerInput::new(
         sample.kind,
         sample.id,
@@ -1470,6 +1511,8 @@ fn pointer_input(window: &WindowHost, sample: &PointerSample, point: Point) -> P
     .with_pressure(sample.pressure)
     .with_primary(sample.primary)
     .with_caret(caret)
+    .with_drag_word(drag_word)
+    .with_drag_line(drag_line)
     .with_modifiers(pointer_modifiers())
     .with_hit_path(pointer_hit_path(window, point))
     .with_window(WindowTarget::new(

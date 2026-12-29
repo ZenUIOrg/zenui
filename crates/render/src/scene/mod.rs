@@ -76,7 +76,7 @@ pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
 pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Visual};
 pub(crate) use paint_record::{
     DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PagedItems,
-    PaintChunk, PaintElement, empty_text_runs_arc,
+    PaintChunk, PaintElement, SelectionPaintMode, empty_text_runs_arc,
 };
 pub(crate) use paint_visuals::{DynamicColorOverride, IconPaint, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
@@ -1008,6 +1008,12 @@ impl Scene {
         node: NodeId,
         element: &SceneElement,
     ) -> (Rect, PaintMatrix, bool) {
+        if let Some(world_caret) = self.caret(node) {
+            return match element.inv_world_transform {
+                Some(inv) => (inv.map_rect(world_caret), element.world_transform, true),
+                None => (world_caret, PaintMatrix::IDENTITY, true),
+            };
+        }
         for item in self.live_display_items_iter() {
             if item.owner_id != Some(node) {
                 continue;
@@ -1029,12 +1035,6 @@ impl Scene {
                 }
                 break;
             }
-        }
-        if let Some(world_caret) = self.caret(node) {
-            return match element.inv_world_transform {
-                Some(inv) => (inv.map_rect(world_caret), element.world_transform, true),
-                None => (world_caret, PaintMatrix::IDENTITY, true),
-            };
         }
         let mut world_sel: Option<Rect> = None;
         for decoration in self.decorations.iter().filter(|decoration| {

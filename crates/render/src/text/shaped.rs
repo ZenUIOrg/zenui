@@ -12,6 +12,18 @@ use crate::scene::{PositionedGlyph, TextRun};
 use super::transform::SourceMap;
 use super::{CharRange, FONT_SIZE, LINE_HEIGHT, MAX_SYNTHETIC_OBLIQUE_DEG};
 
+/// 源字符边界处的光标几何与所在行框纵向区间（单源供绘制、UIA 与无盲区命中测试复用）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShapedCaretStop {
+    pub(crate) source_index: usize,
+    /// 紧贴字体内容盒（`ascent + descent`）的光标矩形。
+    pub(crate) caret: Rect,
+    /// 所在视觉行的完整行框顶边（含 half-leading）。
+    pub(crate) line_top: f32,
+    /// 所在视觉行的完整行框底边（含 half-leading）。
+    pub(crate) line_bottom: f32,
+}
+
 /// 一次已接受的显示文本整形结果。
 ///
 /// `layout` 的源文本是 [`Self::shaped_text`]：可能经空白折叠、大小写变换、连字符注入或截断
@@ -127,7 +139,7 @@ impl ShapedText {
 
     /// 源字符边界处的 caret 矩形；隐藏索引折叠到可见前缀末尾。
     pub(crate) fn caret(&self, origin: Point, source_char: usize) -> Rect {
-        caret_at_byte(&self.layout, origin, self.byte_of_source(source_char))
+        caret_stop_at_byte(&self.layout, origin, self.byte_of_source(source_char)).0
     }
 
     /// 整形文本中的词区间（源字符偏移，半开）。
@@ -248,8 +260,8 @@ impl ShapedText {
         ranges
     }
 
-    /// 源文本每个字符边界（含两端）的 caret，索引是源字符偏移（`Identity` 与 `Mapped` 均严格 O(N)）。
-    pub(crate) fn caret_stops(&self, origin: Point) -> Vec<(usize, Rect)> {
+    /// 源文本每个字符边界（含两端）的 caret 与所属行框纵向区间（`Identity` 与 `Mapped` 均严格 O(N)）。
+    pub(crate) fn caret_stops_with_lines(&self, origin: Point) -> Vec<ShapedCaretStop> {
         let count = self.source_chars() + 1;
         let mut stops = Vec::with_capacity(count);
         match &self.map {
@@ -258,17 +270,40 @@ impl ShapedText {
                 let mut chars = self.shaped_text[..vis_byte].char_indices();
                 for offset in 0..count {
                     let byte = chars.next().map_or(vis_byte, |(b, _)| b);
-                    stops.push((offset, caret_at_byte(&self.layout, origin, byte)));
+                    let (caret, line_top, line_bottom) =
+                        caret_stop_at_byte(&self.layout, origin, byte);
+                    stops.push(ShapedCaretStop {
+                        source_index: offset,
+                        caret,
+                        line_top,
+                        line_bottom,
+                    });
                 }
             }
             SourceMap::Mapped { .. } => {
                 for offset in 0..count {
                     let byte = self.byte_of_source(offset);
-                    stops.push((offset, caret_at_byte(&self.layout, origin, byte)));
+                    let (caret, line_top, line_bottom) =
+                        caret_stop_at_byte(&self.layout, origin, byte);
+                    stops.push(ShapedCaretStop {
+                        source_index: offset,
+                        caret,
+                        line_top,
+                        line_bottom,
+                    });
                 }
             }
         }
         stops
+    }
+
+    /// 源文本每个字符边界（含两端）的 caret，索引是源字符偏移（`Identity` 与 `Mapped` 均严格 O(N)）。
+    #[cfg(test)]
+    pub(crate) fn caret_stops(&self, origin: Point) -> Vec<(usize, Rect)> {
+        self.caret_stops_with_lines(origin)
+            .into_iter()
+            .map(|stop| (stop.source_index, stop.caret))
+            .collect()
     }
 
     /// 源字符范围对应的 selection 矩形；隐藏部分折叠到可见前缀后没有几何。
@@ -428,15 +463,61 @@ fn build_runs_arc(
     }
 }
 
-fn caret_at_byte(layout: &Layout<()>, origin: Point, byte: usize) -> Rect {
+/// 查找包含纵向偏移 `y` 的行（优先命中行框区间，退化取末行）。
+fn line_at_y<'a>(layout: &'a Layout<()>, y: f32) -> Option<parley::Line<'a, ()>> {
+    layout
+        .lines()
+        .find(|line| {
+            let m = line.metrics();
+            let top = f32::min(m.block_min_coord, m.content_block_min_coord);
+            let bottom = f32::max(m.block_max_coord, m.content_block_max_coord);
+            y >= top - 0.5 && y <= bottom + 0.5
+        })
+        .or_else(|| layout.get(layout.len().saturating_sub(1)))
+}
+
+/// 从行度量派生紧贴字形内容盒（`ascent + descent`）的光标纵坐标区间与完整行框区间。
+fn line_caret_and_band(m: &parley::LineMetrics, origin_y: f32) -> (f32, f32, f32, f32) {
+    let line_top = origin_y + f32::min(m.block_min_coord, m.content_block_min_coord);
+    let line_bottom = origin_y
+        + f32::max(m.block_max_coord, m.content_block_max_coord)
+            .max(m.block_min_coord + m.line_height);
+    let (caret_y0, caret_y1) = if m.content_block_max_coord > m.content_block_min_coord {
+        (
+            origin_y + m.content_block_min_coord,
+            origin_y + m.content_block_max_coord,
+        )
+    } else {
+        (line_top, line_bottom)
+    };
+    (
+        caret_y0,
+        caret_y1.max(caret_y0 + 1.0),
+        line_top,
+        line_bottom.max(line_top + 1.0),
+    )
+}
+
+/// 计算字节边界处的光标矩形与所属行框纵向区间。
+///
+/// 光标高度贴合字体内容盒（`content_block_min_coord..content_block_max_coord`，即基线上下
+/// `ascent + descent`），避免被较大 `line-height` 的 half-leading 过度拉长；同时返回完整行框
+/// `[line_top, line_bottom]` 供垂直优先命中测试无盲区覆盖整行。
+fn caret_stop_at_byte(layout: &Layout<()>, origin: Point, byte: usize) -> (Rect, f32, f32) {
     let geometry =
         Cursor::from_byte_index(layout, byte, Affinity::Downstream).geometry(layout, 1.0);
-    let rect = to_rect(geometry, origin);
-    if rect.width > 0.0 && rect.height > 0.0 {
-        rect
-    } else {
-        fallback_caret(layout, origin)
+    let raw = to_rect(geometry, origin);
+    if raw.width > 0.0 && raw.height > 0.0 {
+        let mid_y = ((geometry.y0 + geometry.y1) * 0.5) as f32;
+        if let Some(line) = line_at_y(layout, mid_y) {
+            let (caret_y0, caret_y1, line_top, line_bottom) =
+                line_caret_and_band(line.metrics(), origin.y);
+            let caret = Rect::new(raw.x, caret_y0, raw.width, caret_y1 - caret_y0);
+            return (caret, line_top, line_bottom);
+        }
+        return (raw, raw.y, raw.bottom());
     }
+    fallback_caret_with_line(layout, origin)
 }
 
 fn to_rect(geometry: parley::BoundingBox, origin: Point) -> Rect {
@@ -448,11 +529,17 @@ fn to_rect(geometry: parley::BoundingBox, origin: Point) -> Rect {
     )
 }
 
-/// 空段落可能没有可用于几何的 cluster；用首行行高给出一个可见 caret。
-fn fallback_caret(layout: &Layout<()>, origin: Point) -> Rect {
-    let height = layout
-        .lines()
-        .next()
-        .map_or(FONT_SIZE * LINE_HEIGHT, |line| line.metrics().line_height);
-    Rect::new(origin.x, origin.y, 1.0, height)
+/// 空段落可能没有可用于几何的 cluster；用首行字体内容高度（缺省居中于默认行高）给出可见 caret。
+fn fallback_caret_with_line(layout: &Layout<()>, origin: Point) -> (Rect, f32, f32) {
+    if let Some(line) = layout.lines().next() {
+        let m = line.metrics();
+        let (y0, y1, line_top, line_bottom) = line_caret_and_band(m, origin.y);
+        let caret = Rect::new(origin.x + m.offset, y0, 1.0, y1 - y0);
+        return (caret, line_top, line_bottom);
+    }
+    let line_height = FONT_SIZE * LINE_HEIGHT;
+    let glyph_height = (FONT_SIZE * 1.2).min(line_height);
+    let top_inset = ((line_height - glyph_height) * 0.5).max(0.0);
+    let caret = Rect::new(origin.x, origin.y + top_inset, 1.0, glyph_height);
+    (caret, origin.y, origin.y + line_height)
 }

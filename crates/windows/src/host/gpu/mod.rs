@@ -1811,9 +1811,9 @@ impl Host {
                 diag,
             ));
         }
-        // 组合期间不绘制 caret，草稿由 preedit 下划线标识；闪烁只在非组合状态生效。
+        // 组合期间与后台失焦窗口均不绘制 caret，闪烁只在激活窗口的非组合折叠编辑态生效。
         let composing = focused_composition(snapshot);
-        scene.set_caret_visible(window.caret_visible && !composing);
+        scene.set_caret_visible(window.caret_visible && window.window_focused && !composing);
         let stats = scene.layout_stats();
         if saw_full_rebuild
             || saw_geom_invalidation

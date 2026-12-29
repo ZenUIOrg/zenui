@@ -365,16 +365,16 @@ fn caret_blinking_requires_focus_composition_and_foreground() {
     assert!(!blinked(true, true, false, true), "a blink hides the caret");
     assert!(blinked(false, true, false, true), "the next tick shows it");
     assert!(
-        blinked(false, false, false, true),
-        "no focused input keeps the caret visible"
+        !blinked(true, false, false, true),
+        "no focused editable input hides the caret"
     );
     assert!(
-        blinked(false, true, true, true),
-        "composition keeps the caret visible"
+        !blinked(true, true, true, true),
+        "composition hides the caret"
     );
     assert!(
-        blinked(false, true, false, false),
-        "a background window keeps the caret visible"
+        !blinked(true, true, false, false),
+        "a background window hides the caret instead of freezing it visible"
     );
 }
 
@@ -2488,5 +2488,121 @@ fn add_window_device_loss_drives_recovery_and_latches_at_attempt_limit() {
         two.device_generation,
         gen_storm + u64::from(MAX_RECOVERY_ATTEMPTS),
         "must stop strictly after MAX_RECOVERY_ATTEMPTS rebuilds without spinning"
+    );
+}
+
+#[test]
+fn caret_blink_timer_lifecycle_mouse_move_isolation_and_window_focus() {
+    use crate::host::preferences::caret_blink_ms_from_raw;
+    use crate::host::window::CARET_BLINK_MS;
+
+    // 1. Windows `GetCaretBlinkTime()` 映射：INFINITE -> None（0 Hz 常亮）、0 -> 默认、其余夹取。
+    assert_eq!(caret_blink_ms_from_raw(u32::MAX), None);
+    assert_eq!(caret_blink_ms_from_raw(0), Some(CARET_BLINK_MS));
+    assert_eq!(caret_blink_ms_from_raw(50), Some(100));
+    assert_eq!(caret_blink_ms_from_raw(530), Some(530));
+    assert_eq!(caret_blink_ms_from_raw(9_000), Some(5_000));
+
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), |_| {
+                view! {
+                    <view>
+                        <text-input aria:label="editable" value="hello world" />
+                        <text-input aria:label="readonly" value="fixed note" read-only={true} />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare caret lifecycle window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open caret lifecycle host");
+    host.render().expect("initial render");
+    let hwnd = host.hwnd(MAIN).expect("main hwnd");
+    let snap0 = host.presentation(MAIN).expect("snap0");
+    let edit_id = snap0.find_label("editable").unwrap().id();
+    let ro_id = snap0.find_label("readonly").unwrap().id();
+    host.windows.get_mut(MAIN).unwrap().foreground = Some(true);
+
+    // 2. 聚焦可编辑折叠输入：启用闪烁定时器且光标可见；翻转到隐藏态后 `WM_MOUSEMOVE` 绝不唤醒。
+    host.runtime.focus_node(edit_id).expect("focus editable");
+    host.runtime
+        .set_caret_node(edit_id, 3)
+        .expect("collapsed caret");
+    host.render().expect("render focused editable");
+    assert!(
+        host.windows[MAIN].blink_timer.is_some(),
+        "focused collapsed editable input must arm caret blink timer"
+    );
+    assert!(host.windows[MAIN].caret_visible);
+
+    host.with_window(MAIN, |host, window| host.blink_caret(window))
+        .expect("blink off");
+    assert!(
+        !host.windows[MAIN].caret_visible,
+        "blink tick hides caret in foreground focused window"
+    );
+
+    host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+    assert!(
+        !host.windows[MAIN].caret_visible,
+        "WM_MOUSEMOVE must never wake hidden caret or reset blink phase"
+    );
+
+    // 真实键盘输入立即令光标恢复常亮并重设闪烁相位。
+    host.handle_message(hwnd, WM_KEYDOWN, WPARAM(usize::from(VK_RIGHT.0)), LPARAM(0));
+    assert!(
+        host.windows[MAIN].caret_visible,
+        "WM_KEYDOWN must immediately show caret"
+    );
+
+    // 3. 选中文本时停用闪烁定时器（0 Hz 空闲）；折叠回单点后重新武装。
+    host.runtime.select_all_node(edit_id).expect("select all");
+    host.render().expect("render selected");
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "non-empty selection must disarm caret blink timer"
+    );
+    host.runtime
+        .set_caret_node(edit_id, 2)
+        .expect("collapse selection");
+    host.render().expect("render collapsed again");
+    assert!(host.windows[MAIN].blink_timer.is_some());
+
+    // 4. `WM_KILLFOCUS` 立即置 `window_focused = false`、隐藏光标并停止定时器；`WM_SETFOCUS` 恢复。
+    host.handle_message(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+    assert!(!host.windows[MAIN].window_focused);
+    assert!(!host.windows[MAIN].caret_visible);
+    assert!(host.windows[MAIN].blink_timer.is_none());
+    host.with_window(MAIN, |host, window| host.blink_caret(window))
+        .expect("blink while unfocused");
+    assert!(
+        !host.windows[MAIN].caret_visible,
+        "blink_caret must stay hidden while window_focused is false"
+    );
+
+    host.handle_message(hwnd, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+    assert!(host.windows[MAIN].window_focused);
+    assert!(host.windows[MAIN].caret_visible);
+    host.render().expect("render after WM_SETFOCUS");
+    assert!(host.windows[MAIN].blink_timer.is_some());
+
+    // 5. 系统设置禁用闪烁（`caret_blink_ms == None`）：常亮且 0 Hz 无定时器。
+    host.caret_blink_ms = None;
+    host.render().expect("render with blink disabled");
+    assert!(host.windows[MAIN].caret_visible);
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "INFINITE caret blink setting must keep caret visible with zero timer wakeups"
+    );
+    host.caret_blink_ms = Some(CARET_BLINK_MS);
+
+    // 6. 聚焦只读输入：停用闪烁定时器。
+    host.runtime.focus_node(ro_id).expect("focus readonly");
+    host.render().expect("render readonly");
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "read-only focused input must never arm caret blink timer"
     );
 }

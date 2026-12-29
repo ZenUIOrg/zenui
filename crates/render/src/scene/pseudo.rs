@@ -1458,6 +1458,7 @@ pub(super) fn emit_pseudo_node(
             hovered: false,
             pointer_pressed: false,
             is_placeholder_text: false,
+            selection_paint: super::paint_record::SelectionPaintMode::Hidden,
             decorations: local_decorations,
             propagated_decorations: local_propagated,
             text: super::paint_record::text_runs_arc(local_runs),

@@ -826,9 +826,13 @@ impl Emitter<'_> {
                 tag: element.tag(),
             })?;
         let focused = self.snapshot.focus() == Some(id);
-        let mut caret = None;
+        let read_only = element.read_only();
+        let multiline_input = element.multiline();
+        let mut logical_caret = None;
+        let mut paint_caret = None;
         let mut caret_stops: Option<Vec<CaretStop>> = None;
         let mut word_ranges = None;
+        let mut paragraph_ranges = None;
         let mut is_placeholder_text = false;
         if intrinsic == Intrinsic::TextInput && css_visible && !paint_clip_empty {
             let display = display_text(element);
@@ -861,7 +865,8 @@ impl Emitter<'_> {
                 self_clip_id,
                 self_effect_id,
             ) {
-                local_foreground_hit_rects.push(content_box_rect(local_rect, layout));
+                let content_box_local_rect = content_box_rect(local_rect, layout);
+                local_foreground_hit_rects.push(content_box_local_rect);
                 let (local_content, width) = content_box(local_rect, layout);
                 let text_origin = Point::new(
                     local_content.x - own_offset.x() as f32,
@@ -901,26 +906,35 @@ impl Emitter<'_> {
                     view.placeholder,
                     &view.shaped,
                     view.origin,
+                    content_box_local_rect,
                     focused,
+                    self.env.window_active(),
+                    element.disabled(),
+                    read_only,
+                    self.env.caret_width(),
                     &mut local_decorations,
-                    &mut caret,
+                    &mut logical_caret,
+                    &mut paint_caret,
                 );
                 caret_stops = Some(
                     view.shaped
-                        .caret_stops(view.origin)
+                        .caret_stops_with_lines(view.origin)
                         .into_iter()
-                        .map(|(display_index, stop)| CaretStop {
+                        .map(|stop| CaretStop {
                             value_index: if view.placeholder {
                                 0
                             } else {
-                                value_index(display_index, view.preedit, view.composition)
+                                value_index(stop.source_index, view.preedit, view.composition)
                             },
-                            caret: stop,
+                            caret: stop.caret,
+                            line_top: stop.line_top,
+                            line_bottom: stop.line_bottom,
                         })
                         .collect(),
                 );
                 if !view.placeholder {
-                    let value_chars = element.text_value().unwrap_or_default().chars().count();
+                    let value_text = element.text_value().unwrap_or_default();
+                    let value_chars = value_text.chars().count();
                     let mut ranges: Vec<(usize, usize)> = view
                         .shaped
                         .word_ranges()
@@ -936,6 +950,36 @@ impl Emitter<'_> {
                     ranges.sort_unstable();
                     ranges.dedup();
                     word_ranges = Some(ranges.into_boxed_slice());
+
+                    if value_chars > 0 {
+                        let visible_max = caret_stops
+                            .as_ref()
+                            .and_then(|stops| stops.iter().map(|s| s.value_index).max())
+                            .unwrap_or(value_chars)
+                            .min(value_chars);
+                        let mut paragraphs = Vec::new();
+                        let mut start = 0usize;
+                        let mut prev_was_cr = false;
+                        for (idx, ch) in value_text.chars().enumerate() {
+                            if idx >= visible_max {
+                                break;
+                            }
+                            if ch == '\n' {
+                                let end = if prev_was_cr && idx > start {
+                                    idx - 1
+                                } else {
+                                    idx
+                                };
+                                paragraphs.push((start, end));
+                                start = idx + 1;
+                            }
+                            prev_was_cr = ch == '\r';
+                        }
+                        if start <= visible_max {
+                            paragraphs.push((start, visible_max));
+                        }
+                        paragraph_ranges = Some(paragraphs.into_boxed_slice());
+                    }
                 }
             }
         }
@@ -983,8 +1027,9 @@ impl Emitter<'_> {
             cursor = Cursor::NotAllowed;
         }
         let local_runs = local_runs.into_arc();
-        let has_scene_decorations =
-            !local_propagated.is_empty() || !local_decorations.is_empty() || caret.is_some();
+        let has_scene_decorations = !local_propagated.is_empty()
+            || !local_decorations.is_empty()
+            || logical_caret.is_some();
         if has_scene_decorations {
             let decs = Arc::make_mut(&mut scene.decorations);
             for draw in &local_propagated {
@@ -1001,7 +1046,7 @@ impl Emitter<'_> {
                     rect: world_transform.map_rect(*decoration),
                 });
             }
-            if let Some(c) = caret {
+            if let Some(c) = logical_caret {
                 decs.push(Decoration {
                     node: id,
                     kind: DecorationKind::Caret,
@@ -1019,7 +1064,7 @@ impl Emitter<'_> {
             &local_runs,
             &local_decorations,
             &local_propagated,
-            caret,
+            paint_caret,
             local_icon.as_ref(),
             outline_extent,
             resolved,
@@ -1055,7 +1100,7 @@ impl Emitter<'_> {
         let has_foreground = !local_runs.is_empty()
             || !local_decorations.is_empty()
             || !local_propagated.is_empty()
-            || caret.is_some()
+            || paint_caret.is_some()
             || local_icon.is_some()
             || local_image.is_some()
             || resolved.outline_width() > 0.0
@@ -1077,6 +1122,13 @@ impl Emitter<'_> {
                     .map(|c| Arc::clone(&c.style))
             })
             .unwrap_or_else(|| Arc::new(zenui_style::cascade::ComputedStyle::default()));
+        let selection_paint = if !focused {
+            super::paint_record::SelectionPaintMode::Hidden
+        } else if self.env.window_active() {
+            super::paint_record::SelectionPaintMode::Active
+        } else {
+            super::paint_record::SelectionPaintMode::InactiveWindow
+        };
         let paint_element = paint_visible.then(|| {
             Arc::new(PaintElement {
                 paint_key: PaintKey::Node(id),
@@ -1091,10 +1143,11 @@ impl Emitter<'_> {
                 hovered,
                 pointer_pressed,
                 is_placeholder_text,
+                selection_paint,
                 decorations: local_decorations,
                 propagated_decorations: local_propagated,
                 text: Arc::clone(&local_runs),
-                caret,
+                caret: paint_caret,
                 icon: local_icon,
                 image: local_image,
                 foreground_hit_rects: local_foreground_hit_rects,
@@ -1133,6 +1186,8 @@ impl Emitter<'_> {
             translated_text: OnceLock::new(),
             caret_stops: caret_stops.map(Arc::from),
             word_ranges: word_ranges.map(Arc::from),
+            paragraph_ranges: paragraph_ranges.map(Arc::from),
+            multiline_input,
             placement: None,
             overlay_ghost_state: None,
             hit_transparent: meta.hit_transparent

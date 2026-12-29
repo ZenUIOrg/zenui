@@ -335,6 +335,8 @@ pub(super) struct RetainedEmitBaseline {
     pub(super) reduced_motion: bool,
     pub(super) focus_visible: bool,
     pub(super) show_access_keys: bool,
+    pub(super) window_active: bool,
+    pub(super) caret_width_tenths: u16,
     pub(super) scroll_offset: i32,
     pub(super) scroll_offsets: HashMap<NodeId, ScrollOffset>,
     pub(super) overlay_roots: Vec<NodeId>,
@@ -399,6 +401,8 @@ impl RetainedEmitBaseline {
             reduced_motion: env.reduced_motion(),
             focus_visible: env.focus_visible(),
             show_access_keys: env.access_keys_visible(),
+            window_active: env.window_active(),
+            caret_width_tenths: env.caret_width_tenths(),
             scroll_offset: env.scroll_offset(),
             scroll_offsets: env.scroll_offset_map(),
             overlay_roots: env.overlay_roots().to_vec(),
@@ -491,6 +495,8 @@ pub(super) fn try_incremental_emit(
         || env.reduced_motion() != baseline.reduced_motion
         || env.focus_visible() != baseline.focus_visible
         || env.access_keys_visible() != baseline.show_access_keys
+        || env.window_active() != baseline.window_active
+        || env.caret_width_tenths() != baseline.caret_width_tenths
         || env.scroll_offset() != baseline.scroll_offset
         || env.scroll_offset_map() != baseline.scroll_offsets
         || env.overlay_roots() != baseline.overlay_roots.as_slice()
@@ -1011,6 +1017,7 @@ pub(super) fn try_incremental_emit(
                     hovered: patch.new_hovered,
                     pointer_pressed: patch.new_pointer_pressed,
                     is_placeholder_text: prev_pe.is_placeholder_text,
+                    selection_paint: prev_pe.selection_paint,
                     decorations: prev_pe.decorations.clone(),
                     propagated_decorations: prev_pe.propagated_decorations.clone(),
                     text: prev_pe.text.clone(),

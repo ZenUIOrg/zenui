@@ -539,6 +539,14 @@ impl Runtime {
             {
                 nested_finalized =
                     self.apply_click_default(element, true, source, click_count, &mut report)?;
+            } else if (stopped || click.is_consumed() || click.prevents_default())
+                && click_count >= 2
+                && report.is_ok()
+                && !self.turn_budget_exceeded()
+                && with_state(|state| state.element_tag(hit_element) == "text-input")
+            {
+                // `on:dblclick` / `on:click` 拦截了多击默认：回滚按下阶段即时应用的词/段选区。
+                let _ = self.revert_text_multiclick(hit_element);
             }
             report.extend_outcome(click.is_consumed(), click.prevents_default());
             with_state(|state| state.phase = Phase::Idle);
