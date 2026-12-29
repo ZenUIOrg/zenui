@@ -3,6 +3,7 @@
 //! 与色彩空间能力探测。
 
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct3D12::{
@@ -11,9 +12,10 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_TYPE, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain3,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT_DO_NOT_WAIT, DXGI_PRESENT_PARAMETERS,
+    DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain3,
 };
 use windows::core::Interface;
 use zenui_gpu::{
@@ -24,6 +26,16 @@ use zenui_gpu::{
 use crate::conv::{map_win32_error, to_dxgi_alpha_mode, to_dxgi_color_space, to_dxgi_view_format};
 use crate::device::Dx12Device;
 use crate::present_state::{FlipSequentialDamageTracker, FlipSequentialPolicy, PresentPlan};
+
+/// `Present1(DXGI_PRESENT_DO_NOT_WAIT)` 在 `sync_interval >= 1` 下的有界等待上限。
+///
+/// 覆盖 24/30/60/120/240 Hz 显示器上最高 `sync_interval = 4` 的正常 VBlank 释放，
+/// 同时保证无头 CI、未挂载的合成交换链或挂起的 DWM 绝不会无限阻塞调用线程。
+const PRESENT_BACKPRESSURE_TIMEOUT_SYNC: Duration = Duration::from_millis(200);
+/// `sync_interval == 0` 呈现遭遇短暂队列满时的有界等待上限。
+const PRESENT_BACKPRESSURE_TIMEOUT_NOSYNC: Duration = Duration::from_millis(50);
+/// 队列饱和重试时的短暂休眠间隔，避免空转占满 CPU。
+const PRESENT_BACKPRESSURE_POLL_SLEEP: Duration = Duration::from_millis(2);
 
 /// 已获取的单帧交换链后备缓冲句柄；离开作用域前未调用 `present` 时自动回收句柄表槽位。
 pub struct Dx12SurfaceFrame {
@@ -221,7 +233,8 @@ impl Dx12Surface {
         record_in_ring: bool,
     ) -> Result<(), GpuError> {
         if frame.device.epoch() != self.device.epoch() {
-            frame.release_handles();
+            // 交由 `Dx12SurfaceFrame::drop` 恢复原设备上的 `PRESENT` 状态后再销毁句柄。
+            drop(frame);
             return Err(GpuError::InvalidDescriptor {
                 message: String::from(
                     "surface present called with frame from another device epoch",
@@ -284,15 +297,27 @@ impl Dx12Surface {
             pScrollOffset: ptr::null_mut(),
         };
 
-        // SAFETY: `dxgi_params.pDirtyRects` 在 `Present1` 调用期间存活且数量精确匹配。
-        let hr = unsafe {
-            self.swap_chain.Present1(
-                sync_interval,
-                windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0),
-                &dxgi_params,
-            )
+        let deadline = Instant::now()
+            + if sync_interval == 0 {
+                PRESENT_BACKPRESSURE_TIMEOUT_NOSYNC
+            } else {
+                PRESENT_BACKPRESSURE_TIMEOUT_SYNC
+            };
+        let hr = loop {
+            // SAFETY: `dxgi_params.pDirtyRects` 在 `Present1` 调用期间存活且数量精确匹配。
+            let res = unsafe {
+                self.swap_chain
+                    .Present1(sync_interval, DXGI_PRESENT_DO_NOT_WAIT, &dxgi_params)
+            };
+            if res != DXGI_ERROR_WAS_STILL_DRAWING || Instant::now() >= deadline {
+                break res;
+            }
+            std::thread::sleep(PRESENT_BACKPRESSURE_POLL_SLEEP);
         };
-        if hr == DXGI_STATUS_OCCLUDED || (hr.is_ok() && hr != S_OK) {
+        if hr == DXGI_ERROR_WAS_STILL_DRAWING
+            || hr == DXGI_STATUS_OCCLUDED
+            || (hr.is_ok() && hr != S_OK)
+        {
             self.damage_tracker
                 .note_present_deferred(effective_frame_damage, (sw, sh));
             return Ok(());

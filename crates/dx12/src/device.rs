@@ -354,6 +354,13 @@ impl Dx12DeviceState {
         device: &ID3D12Device,
         completed_fence: u64,
     ) -> Result<ID3D12CommandAllocator, GpuError> {
+        if completed_fence == u64::MAX {
+            return Err(GpuError::DeviceLost {
+                message: String::from(
+                    "ID3D12Fence::GetCompletedValue returned u64::MAX (device removed)",
+                ),
+            });
+        }
         if let Some(pos) = self
             .cmd_allocator_pool
             .iter()
