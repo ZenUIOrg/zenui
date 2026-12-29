@@ -157,10 +157,34 @@ fn try_select_hardware_adapter(
     Ok(None)
 }
 
+/// Microsoft PCI Vendor ID（用于识别无头 Windows Server 上未置 `SOFTWARE` 标志的伪装 WARP 适配器）。
+const MICROSOFT_VENDOR_ID: u32 = 0x1414;
+/// Microsoft Basic Render Driver (WARP) Device ID。
+const WARP_BASIC_RENDER_DEVICE_ID: u32 = 0x008C;
+
+fn adapter_description_string(desc: &DXGI_ADAPTER_DESC1) -> String {
+    let nul_pos = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    String::from_utf16_lossy(&desc.Description[..nul_pos])
+}
+
+/// 判断 DXGI 适配器是否为软件光栅器（含无头服务器上未置 `DXGI_ADAPTER_FLAG_SOFTWARE` 的伪装 WARP）。
+pub(crate) fn is_software_adapter_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+        return true;
+    }
+    desc.VendorId == MICROSOFT_VENDOR_ID
+        && (desc.DeviceId == WARP_BASIC_RENDER_DEVICE_ID
+            || adapter_description_string(desc).contains("Microsoft Basic Render Driver"))
+}
+
 fn is_software_adapter(adapter: &IDXGIAdapter1) -> bool {
     // SAFETY: `GetDesc1` 返回值拷贝，无悬空指针风险。
     unsafe { adapter.GetDesc1() }
-        .map(|d| (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0)
+        .map(|d| is_software_adapter_desc(&d))
         .unwrap_or(true)
 }
 
@@ -336,13 +360,8 @@ fn build_adapter_info(
     driver_version: u64,
     is_warp: bool,
 ) -> GpuAdapterInfo {
-    let nul_pos = desc
-        .Description
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(desc.Description.len());
-    let name = String::from_utf16_lossy(&desc.Description[..nul_pos]);
-    let is_sw = is_warp || (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0;
+    let name = adapter_description_string(desc);
+    let is_sw = is_warp || is_software_adapter_desc(desc);
     let device_type = if is_sw {
         "Cpu"
     } else if desc.DedicatedVideoMemory == 0 {
@@ -506,5 +525,73 @@ pub fn probe_primary_display_color_info() -> DisplayColorInfo {
     DisplayColorInfo {
         color_mode,
         sdr_white_level_nits,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc_with(
+        vendor_id: u32,
+        device_id: u32,
+        flags: u32,
+        name: &str,
+        dedicated_vram: usize,
+    ) -> DXGI_ADAPTER_DESC1 {
+        let mut desc = DXGI_ADAPTER_DESC1 {
+            VendorId: vendor_id,
+            DeviceId: device_id,
+            Flags: flags,
+            DedicatedVideoMemory: dedicated_vram,
+            ..Default::default()
+        };
+        for (slot, code_unit) in desc.Description.iter_mut().zip(name.encode_utf16()) {
+            *slot = code_unit;
+        }
+        desc
+    }
+
+    #[test]
+    fn software_adapter_filter_catches_flag_and_headless_unflagged_warp() {
+        let flagged_sw = desc_with(
+            MICROSOFT_VENDOR_ID,
+            WARP_BASIC_RENDER_DEVICE_ID,
+            DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32,
+            "Microsoft Basic Render Driver",
+            0,
+        );
+        assert!(is_software_adapter_desc(&flagged_sw));
+
+        // 无头 Windows Server 上 DXGI 额外暴露的伪装 WARP（不置 `SOFTWARE` 标志）。
+        let lying_warp_by_id = desc_with(
+            MICROSOFT_VENDOR_ID,
+            WARP_BASIC_RENDER_DEVICE_ID,
+            0,
+            "Basic Render",
+            0,
+        );
+        assert!(is_software_adapter_desc(&lying_warp_by_id));
+        let lying_info = build_adapter_info(&lying_warp_by_id, 0, false);
+        assert!(lying_info.fallback);
+        assert_eq!(lying_info.device_type, "Cpu");
+
+        let lying_warp_by_name = desc_with(
+            MICROSOFT_VENDOR_ID,
+            0,
+            0,
+            "Microsoft Basic Render Driver",
+            0,
+        );
+        assert!(is_software_adapter_desc(&lying_warp_by_name));
+
+        let discrete_hw = desc_with(0x10DE, 0x2684, 0, "NVIDIA GeForce RTX 4090", 1 << 30);
+        assert!(!is_software_adapter_desc(&discrete_hw));
+        let hw_info = build_adapter_info(&discrete_hw, 0, false);
+        assert!(!hw_info.fallback);
+        assert_eq!(hw_info.device_type, "DiscreteGpu");
+
+        let non_warp_ms = desc_with(MICROSOFT_VENDOR_ID, 0x9999, 0, "Custom Display", 0);
+        assert!(!is_software_adapter_desc(&non_warp_ms));
     }
 }

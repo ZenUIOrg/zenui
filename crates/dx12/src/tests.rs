@@ -28,8 +28,8 @@ use zenui_gpu::{
 };
 
 use crate::{
-    ClockWaitOutcome, CompositorClock, CompositorClockMode, Dx12Backend, Dx12Device,
-    Dx12PipelineLibrary, PSO_CACHE_SCHEMA_VERSION, probe_primary_display_color_info,
+    CompositorClock, CompositorClockMode, Dx12Backend, Dx12Device, Dx12PipelineLibrary,
+    PSO_CACHE_SCHEMA_VERSION, probe_primary_display_color_info,
 };
 
 fn dxil_path(file: &str) -> PathBuf {
@@ -1040,11 +1040,13 @@ fn rtv_srv_hazard_3d_texture_raw_srv_upload_ring_and_external_lease() {
         CompositorClockMode::Win10DwmFlushThread
     );
     assert!(!fallback_clock.set_boost(true));
+    let wait_start = std::time::Instant::now();
     let outcome = fallback_clock.wait(250);
-    assert!(matches!(
-        outcome,
-        ClockWaitOutcome::CompositorTick | ClockWaitOutcome::Timeout | ClockWaitOutcome::Failed
-    ));
+    assert!(
+        wait_start.elapsed() < std::time::Duration::from_secs(2),
+        "Win10 DwmFlush fallback wait must stay bounded, got {outcome:?} in {:?}",
+        wait_start.elapsed()
+    );
 
     dev.destroy_bind_group(combo_bg);
     dev.destroy_bind_slot_layout(combo_layout);

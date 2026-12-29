@@ -457,14 +457,15 @@ pub(crate) struct Dx12DeviceInner {
     pub(crate) hardware_ids: Dx12AdapterHardwareIds,
     pub(crate) capabilities: BackendCapabilities,
     pub(crate) next_id: AtomicU64,
-    // 严格锁序：1 -> 2 -> 3 -> 4；字段析构顺序确保全部子 COM 对象（堆/描述符池/围栏/命令队列）先于 `device` 释放。
+    // 严格锁序：1 -> 2 -> 3 -> 4；字段析构顺序确保队列与围栏先于 `fence_event`（防止超时残余事件引用已关闭句柄）
+    // 及全部子 COM 对象先于 `device` 与 `factory` 释放。
     pub(crate) queue_submit_lock: Mutex<()>,
     pub(crate) upload_ring: Mutex<UploadRingState>,
     pub(crate) pending_uploads: Mutex<PendingUploadsState>,
     pub(crate) state: Mutex<Dx12DeviceState>,
-    pub(crate) fence_event: FenceEvent,
-    pub(crate) fence: ID3D12Fence,
     pub(crate) queue: ID3D12CommandQueue,
+    pub(crate) fence: ID3D12Fence,
+    pub(crate) fence_event: FenceEvent,
     pub(crate) device: ID3D12Device,
     pub(crate) factory: IDXGIFactory4,
 }

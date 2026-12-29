@@ -966,6 +966,34 @@ impl Dx12Device {
         Ok(arrived)
     }
 
+    /// 面向 `Drop` 路径的无 panic 队列排空：不依赖待上传刷新、不 `.expect` 互斥锁，
+    /// 直接向主命令队列发射围栏并在 `timeout_ms` 上限内等待完成并回收已退休资源。
+    pub(crate) fn drain_queue_for_drop(&self, timeout_ms: u32) {
+        let Ok(_submit_guard) = self.inner.queue_submit_lock.lock() else {
+            return;
+        };
+        let target = {
+            let Ok(mut st) = self.inner.state.lock() else {
+                return;
+            };
+            st.last_submitted_fence = st.last_submitted_fence.wrapping_add(1);
+            st.last_submitted_fence
+        };
+        // SAFETY: 持有 `queue_submit_lock` 串行化队列信号；`queue` 与 `fence` 同属本活跃设备。
+        let signaled = unsafe { self.inner.queue.Signal(&self.inner.fence, target) }.is_ok();
+        if !signaled {
+            return;
+        }
+        if matches!(self.wait_fence_value_locked(target, timeout_ms), Ok(true)) {
+            let completed = self.completed_fence_value();
+            if completed != u64::MAX
+                && let Ok(mut st) = self.inner.state.lock()
+            {
+                st.poll_retirements(completed);
+            }
+        }
+    }
+
     /// 按截止时间循环等待 `ID3D12Fence::GetCompletedValue() >= target`。
     ///
     /// 复用单个自动重置事件时，前一次超时遗留的 `SetEventOnCompletion` 可能稍后触发陈旧信号；
