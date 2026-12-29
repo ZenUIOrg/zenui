@@ -36,9 +36,8 @@ pub enum CaretMotion {
     LineEnd,
 }
 
-/// 同一视觉行上的 caret stops；同时记录字体内容顶边与完整行框纵向区间。
+/// 同一视觉行上的 caret stops；以完整 CSS 行框纵向区间作为唯一分组与步进权威。
 struct Line {
-    caret_y: f32,
     top: f32,
     bottom: f32,
     height: f32,
@@ -46,11 +45,6 @@ struct Line {
 }
 
 impl Line {
-    fn contains_caret(&self, caret: Rect) -> bool {
-        // caret 与行在同一内容坐标里；半像素容差覆盖 f32 舍入。
-        (caret.y - self.caret_y).abs() <= 0.5
-    }
-
     fn contains_stop(&self, stop: CaretStop) -> bool {
         (stop.line_top - self.top).abs() <= 0.5 && (stop.line_bottom - self.bottom).abs() <= 0.5
     }
@@ -262,7 +256,8 @@ impl Scene {
     pub fn word_range_at_point(&self, node: NodeId, point: Point) -> Option<(usize, usize)> {
         let element = self.node(node)?;
         let hit = element.caret_hit(point)?;
-        let (para_start, para_end) = self.paragraph_range(node, hit.caret_index)?;
+        let anchor_idx = hit.char_index.unwrap_or(hit.caret_index);
+        let (para_start, para_end) = self.paragraph_range(node, anchor_idx)?;
         if para_start >= para_end {
             return None;
         }
@@ -329,37 +324,29 @@ impl Scene {
     /// 场景坐标 `point` 所在的逻辑段落区间（值字符偏移，半开），供三击选段与段粒度拖选使用。
     pub fn paragraph_range_at_point(&self, node: NodeId, point: Point) -> Option<(usize, usize)> {
         let element = self.node(node)?;
-        let caret = element.caret_index(point)?;
-        self.paragraph_range(node, caret)
+        let hit = element.caret_hit(point)?;
+        self.paragraph_range(node, hit.char_index.unwrap_or(hit.caret_index))
     }
 
     /// 包含 `caret` 的视觉行区间（值字符偏移，半开）。
     ///
-    /// 行由与绘制、命中、UIA 相同的 caret stops 按行顶分组；软换行与硬
-    /// 换行都产生新的视觉行。区间不含行尾的硬换行字符（它属于换行前的
-    /// caret 位置，但三击选行只选择可见文本）。空值或占位符返回 `None`。
+    /// 行由与绘制、命中、UIA 相同的 caret stops 按完整行框纵向区间分组；软换行与硬换行
+    /// 都产生新的视觉行，不含行尾硬换行与截断隐藏后缀（三击选段请使用
+    /// [`Self::paragraph_range`] / [`Self::paragraph_range_at_point`]）。空值或占位符返回 `None`。
     pub fn line_range(&self, node: NodeId, caret: usize) -> Option<(usize, usize)> {
         let element = self.node(node)?;
         let stops = element.caret_stops.as_ref()?;
         if stops.is_empty() {
             return None;
         }
-        let caret = caret.min(stops.iter().map(|stop| stop.value_index).max()?);
-        let current = stops
-            .iter()
-            .filter(|stop| stop.value_index == caret)
-            .min_by(|left, right| left.caret.x.total_cmp(&right.caret.x))
-            .or_else(|| {
-                stops.iter().min_by(|left, right| {
-                    left.value_index
-                        .abs_diff(caret)
-                        .cmp(&right.value_index.abs_diff(caret))
-                })
-            })?;
-        let y = current.caret.y;
+        let caret = caret.min(element.caret_value_len);
+        let current = element.local_caret_stop_at_value(caret)?;
         let (start, end) = stops
             .iter()
-            .filter(|stop| (stop.caret.y - y).abs() <= 0.5)
+            .filter(|stop| {
+                (stop.line_top - current.line_top).abs() <= 0.5
+                    && (stop.line_bottom - current.line_bottom).abs() <= 0.5
+            })
             .fold((usize::MAX, 0usize), |(start, end), stop| {
                 (start.min(stop.value_index), end.max(stop.value_index))
             });
@@ -381,14 +368,14 @@ impl Scene {
         if stops.is_empty() {
             return None;
         }
-        let current = element.local_caret_at_value(caret)?;
+        let current = element.local_caret_stop_at_value(caret)?;
         let lines = visual_lines(stops);
-        let index = lines.iter().position(|line| line.contains_caret(current))?;
+        let index = lines.iter().position(|line| line.contains_stop(current))?;
         match motion {
             CaretMotion::LineStart => lines[index].edge(self.direction(), true),
             CaretMotion::LineEnd => lines[index].edge(self.direction(), false),
-            CaretMotion::Up => move_line(&lines, index, current.x, -1),
-            CaretMotion::Down => move_line(&lines, index, current.x, 1),
+            CaretMotion::Up => move_line(&lines, index, current.caret.x, -1),
+            CaretMotion::Down => move_line(&lines, index, current.caret.x, 1),
             CaretMotion::PageUp | CaretMotion::PageDown => {
                 let line_height = lines[index].height.max(1.0);
                 let page = (element.rect().height / line_height).floor().max(1.0) as isize;
@@ -403,7 +390,7 @@ impl Scene {
                 if target == index {
                     return None;
                 }
-                lines[target].nearest(current.x)
+                lines[target].nearest(current.caret.x)
             }
         }
     }
@@ -418,10 +405,9 @@ fn visual_lines(stops: &[CaretStop]) -> Vec<Line> {
                 line.stops.push((stop.value_index, stop.caret));
             }
             _ => lines.push(Line {
-                caret_y: stop.caret.y,
                 top: stop.line_top,
                 bottom: stop.line_bottom,
-                height: (stop.line_bottom - stop.line_top).max(stop.caret.height),
+                height: (stop.line_bottom - stop.line_top).max(1.0),
                 stops: vec![(stop.value_index, stop.caret)],
             }),
         }

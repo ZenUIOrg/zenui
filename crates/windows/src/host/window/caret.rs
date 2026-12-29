@@ -13,6 +13,26 @@ pub(in crate::host) const DEADLINE_TIMER: usize = 2;
 /// 动画帧定时器；场景报告 `frame_delay` 时按该间隔重绘。
 pub(in crate::host) const MOTION_TIMER: usize = 3;
 
+/// 统一切换窗口到失焦非激活态：清 `window_focused`、置不可见光标、停用闪烁定时器，
+/// 并在状态变化时推进环境代际与标脏，消除多处手写副本。
+pub(in crate::host) fn deactivate_window_focus_state(window: &mut WindowHost) {
+    let was_focused = std::mem::replace(&mut window.window_focused, false);
+    if was_focused {
+        window.paint_requested = true;
+        crate::host::preferences::bump_env_generation(window);
+    }
+    if window.caret_visible {
+        window.caret_visible = false;
+        window.paint_requested = true;
+    }
+    if let Some(timer) = window.blink_timer.take() {
+        // 安全：定时器属于本窗口；重复销毁安全。
+        unsafe {
+            let _ = KillTimer(Some(window.hwnd()), timer);
+        }
+    }
+}
+
 impl Host {
     /// 立刻令光标可见并重设系统闪烁定时器相位（连续打字或导航期间保持稳定常亮）。
     pub(in crate::host) fn reset_caret_blink(&self, window: &mut WindowHost) {
@@ -36,42 +56,55 @@ impl Host {
         }
     }
 
-    /// 清除窗口焦点瞬态（隐藏光标、停用闪烁定时器、清除按压与助记符），不要求窗口在 runtime 内可见。
-    pub(in crate::host) fn clear_window_focus_without_runtime(&self, window: &mut WindowHost) {
-        window.char_suppression = None;
-        let was_focused = std::mem::replace(&mut window.window_focused, false);
-        if was_focused {
+    /// 隐藏宿主（`!self.show_windows`）在窗口恢复显示/启用或前焦点窗口关闭后，
+    /// 按运行时焦点同步恢复该窗口的逻辑激活态与光标可见性。
+    pub(in crate::host) fn restore_hidden_window_focus(&mut self, key: &'static str) {
+        if self.show_windows {
+            return;
+        }
+        let runtime_focused = self.runtime.focused_window().map(|w| w.key()) == Some(key);
+        let Some(window) = self.windows.get_mut(key) else {
+            return;
+        };
+        if !runtime_focused
+            || !window.enabled
+            || window.close_requested
+            || !self.runtime.window_visible(window.ctx)
+        {
+            return;
+        }
+        if !window.window_focused {
+            window.window_focused = true;
+            window.caret_visible = true;
             window.paint_requested = true;
             crate::host::preferences::bump_env_generation(window);
         }
-        if window.caret_visible {
-            window.caret_visible = false;
-            window.paint_requested = true;
-        }
-        if let Some(timer) = window.blink_timer.take() {
-            // 安全：定时器属于本窗口；重复销毁安全。
-            unsafe {
-                let _ = KillTimer(Some(window.hwnd()), timer);
-            }
-        }
+    }
+
+    /// 清除窗口焦点瞬态（隐藏光标、停用闪烁定时器、清除按压、文本拖选与助记符），不要求窗口在 runtime 内可见。
+    pub(in crate::host) fn clear_window_focus_without_runtime(&self, window: &mut WindowHost) {
+        window.char_suppression = None;
+        deactivate_window_focus_state(window);
         if window.access_keys_visible {
             window.access_keys_visible = false;
             window.paint_requested = true;
             crate::host::preferences::bump_env_generation(window);
         }
-        if window.pressed.take().is_some() {
+        let was_pressed = window.pressed.take().is_some();
+        let was_text_drag = window.text_drag.take().is_some();
+        if was_pressed || was_text_drag {
             window.release_capture = true;
             window.paint_requested = true;
         }
         window.pointer_buttons = zenui_runtime::PointerButtons::NONE;
     }
 
-    /// 在 `without_routing` 调用 `ShowWindow` / `EnableWindow` / `SetForegroundWindow` 后，
-    /// 按真实原生前台窗口对账所有已打开窗口的 `window_focused` 状态，防止被抑制的
-    /// `WM_SETFOCUS` / `WM_KILLFOCUS` 留下僵死光标或错误选区态。
-    pub(in crate::host) fn sync_native_window_focus(&mut self) {
+    /// 在 `without_routing` / `RoutingSuppressGuard` 调用 `ShowWindow`、`EnableWindow`、
+    /// `SetForegroundWindow` 或 `DestroyWindow` 后，按真实原生前台窗口对账所有已打开窗口的
+    /// `window_focused` 状态，防止被抑制的 `WM_SETFOCUS` / `WM_KILLFOCUS` 留下僵死光标或错误选区态。
+    pub(in crate::host) fn sync_native_window_focus(&mut self) -> Result<(), HostError> {
         if !self.show_windows {
-            return;
+            return Ok(());
         }
         // 安全：只读取前台窗口句柄用于比较。
         let fg = unsafe { GetForegroundWindow() };
@@ -86,32 +119,60 @@ impl Host {
                 (window.window_focused != active).then_some((key, active))
             })
             .collect();
+        let mut first_error = None;
         for (key, active) in transitions {
             if active {
-                let _ = self.with_window(key, |host, window| host.focus_gained(window));
+                if let Err(err) = self.with_window(key, |host, window| host.focus_gained(window)) {
+                    first_error.get_or_insert(err);
+                }
             } else {
                 let visible = self
                     .windows
                     .get(key)
-                    .is_some_and(|w| self.runtime.window_visible(w.ctx));
+                    .is_some_and(|w| !w.close_requested && self.runtime.window_visible(w.ctx));
                 if visible {
-                    let _ = self.with_window(key, |host, window| host.focus_lost(window));
-                } else if let Some(window) = self.windows.get_mut(key) {
-                    let was_focused = std::mem::replace(&mut window.window_focused, false);
-                    if was_focused {
-                        window.paint_requested = true;
-                        crate::host::preferences::bump_env_generation(window);
+                    if let Err(err) = self.with_window(key, |host, window| host.focus_lost(window))
+                    {
+                        first_error.get_or_insert(err);
                     }
-                    window.caret_visible = false;
-                    if let Some(timer) = window.blink_timer.take() {
-                        // 安全：定时器属于本窗口；重复销毁安全。
-                        unsafe {
-                            let _ = KillTimer(Some(window.hwnd()), timer);
-                        }
-                    }
+                } else if let Some(mut window) = self.windows.remove(key) {
+                    self.clear_window_focus_without_runtime(&mut window);
+                    self.windows.insert(key, window);
                 }
             }
         }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// 把原生前台窗口对齐到运行时焦点，仅在本应用已处于前台时执行；
+    /// 实际激活/失焦与瞬态清理统一交由 [`Self::sync_native_window_focus`] 按 OS 真值对账。
+    pub(in crate::host) fn focus_native_focused_window(&mut self) -> Result<(), HostError> {
+        if !self.show_windows {
+            if let Some(key) = self.runtime.focused_window().map(|window| window.key()) {
+                self.restore_hidden_window_focus(key);
+            }
+            return Ok(());
+        }
+        // 安全：只读取前台窗口句柄用于比较。
+        let previous = unsafe { GetForegroundWindow() };
+        if self.key_for(previous).is_none() {
+            return Ok(());
+        }
+        if let Some(key) = self.runtime.focused_window().map(|window| window.key())
+            && let Some(window) = self.windows.get(key)
+            && window.native.shown
+            && !window.close_requested
+            && window.enabled
+        {
+            let hwnd = window.hwnd();
+            self.without_routing(None, |_| unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            });
+        }
+        self.sync_native_window_focus()
     }
 
     /// 按当前快照聚焦输入状态动态启停系统光标闪烁定时器；

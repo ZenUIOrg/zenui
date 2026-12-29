@@ -144,11 +144,28 @@ const fn text_multiclick_cycle(click_count: u32) -> u8 {
     }
 }
 
-/// 从多击锚定区间按词或段粒度向目标区间扩选，锚定区间本身始终保持被选中。
-fn extend_granularity_range(base: (usize, usize), target: (usize, usize)) -> (usize, usize) {
+/// 从多击锚定区间按词或段粒度向目标区间扩选，锚定区间本身始终保持被选中；
+/// 当 Shift+多击的锚定区间折叠为单点 `(a, a)` 且目标区间包含该点时，按 `caret` 相对锚点方向扩展。
+fn extend_granularity_range(
+    base: (usize, usize),
+    target: (usize, usize),
+    caret: usize,
+) -> (usize, usize) {
     let (base_start, base_end) = (base.0.min(base.1), base.0.max(base.1));
     let (tgt_start, tgt_end) = (target.0.min(target.1), target.0.max(target.1));
-    if tgt_start < base_start {
+    if tgt_end <= base_start {
+        (base_end, tgt_start)
+    } else if tgt_start >= base_end {
+        (base_start, tgt_end)
+    } else if base_start == base_end {
+        if caret < base_start {
+            (base_end, tgt_start)
+        } else {
+            (base_start, tgt_end)
+        }
+    } else if tgt_start < base_start && tgt_end > base_end {
+        (tgt_start, tgt_end)
+    } else if tgt_start < base_start {
         (base_end, tgt_start)
     } else {
         (base_start, tgt_end.max(base_end))
@@ -214,8 +231,9 @@ impl Runtime {
     /// Press turn：最近可聚焦祖先获得焦点，text-input 按宿主提示放置 caret。
     ///
     /// `Shift` 在输入已经持有焦点时保留 anchor，形成 Shift+click 扩展；焦点
-    /// 从别处移入时仍折叠到按下位置。词/行区间随这次按下保存，供指针抬起
-    /// 合成点击时按点击次数选择。禁用目标（含禁用祖先）不改变焦点；隐藏或
+    /// 从别处移入时仍折叠到按下位置。词/逻辑段落区间随按下即时按点击周期
+    /// 应用，并保存回滚与粒度拖选锚点（若抬起合成的 `on:click`/`on:dblclick`
+    /// 消费事件且未拖选则回滚）。禁用目标（含禁用祖先）不改变焦点；隐藏或
     /// 挂起窗口由目标校验拒绝。
     pub(super) fn dispatch_press_intent(
         &mut self,
@@ -284,7 +302,11 @@ impl Runtime {
                     let extend = modifiers.shift() && already_focused;
                     let word = clamped_range(hint.word(), length);
                     let line = clamped_range(hint.line(), length);
-                    let click_count = with_state(|state| state.sequence_click_count().unwrap_or(1));
+                    let (click_count, sequence_pointer_id) =
+                        with_state(|state| match state.sequence_for_element(focusable) {
+                            Some((count, pid)) => (count, Some(pid)),
+                            None => (1, None),
+                        });
                     let cycle = text_multiclick_cycle(click_count);
                     let (
                         changed,
@@ -407,9 +429,8 @@ impl Runtime {
                     // 多击与粒度拖选状态随本次按下保存：移动时按对应粒度扩展，
                     // 抬起若被 `on:dblclick` 消费则恢复单点回退位置。
                     with_state(|state| {
-                        let pointer_id = state.sequence_pointer_id();
                         state.pointer.text_press = Some(TextPress {
-                            pointer_id,
+                            pointer_id: sequence_pointer_id,
                             node: focus_node,
                             element: focusable,
                             caret: focus_caret,
@@ -469,6 +490,20 @@ impl Runtime {
     ///
     /// 组合中或选中目标已卸载时忽略；返回值表示本次移动是否提交了新的 selection。
     pub(super) fn extend_text_drag(&mut self, input: &PointerInput) -> bool {
+        let active_contact = input.buttons().primary()
+            || (input.pointer_type() != zenui_view::PointerType::Mouse && input.pressure() > 0.0);
+        if !active_contact {
+            with_state(|state| {
+                if state
+                    .pointer
+                    .text_press
+                    .is_some_and(|press| press.pointer_id.is_none_or(|id| id == input.pointer_id()))
+                {
+                    state.pointer.text_press = None;
+                }
+            });
+            return false;
+        }
         let Some(caret) = input.caret() else {
             return false;
         };
@@ -490,11 +525,11 @@ impl Runtime {
             TextSelectionGranularity::Character => (press.anchor, caret),
             TextSelectionGranularity::Word => {
                 let target = clamped_range(input.drag_word(), length).unwrap_or((caret, caret));
-                extend_granularity_range(press.anchor_range, target)
+                extend_granularity_range(press.anchor_range, target, caret)
             }
             TextSelectionGranularity::Paragraph => {
                 let target = clamped_range(input.drag_line(), length).unwrap_or((caret, caret));
-                extend_granularity_range(press.anchor_range, target)
+                extend_granularity_range(press.anchor_range, target, caret)
             }
         };
         let moved = (next_anchor, next_focus) != (press.anchor, press.caret);

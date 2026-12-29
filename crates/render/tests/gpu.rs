@@ -10136,6 +10136,58 @@ fn caret_visibility_selection_states_and_pixel_snapped_caret_pixels() {
         0,
         "read-only focused input must paint zero caret pixels"
     );
+
+    // 6. 分数 DPI（1.5x）：`caret_width = 1.0` 对齐到精确 2 个物理像素宽，零抗锯齿半透明毛边。
+    app.focus_node(edit_id).expect("refocus edit for 1.5x dpi");
+    app.set_caret_node(edit_id, 3).expect("caret at 3 for 1.5x");
+    let snap_hi = app.presentation().expect("snap hi dpi");
+    let vp_hi = Viewport::new(320.0, 220.0, 1.5).expect("1.5x viewport");
+    let sc_hi = Scene::build_cached(
+        &snap_hi,
+        vp_hi,
+        &test_env().with_caret_width(1.0),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc 1.5x");
+    let px_hi = render(&context, &sc_hi, format, 480, 330);
+    let mut sc_hi_hidden = sc_hi.clone();
+    sc_hi_hidden.set_caret_visible(false);
+    let px_hi_hidden = render(&context, &sc_hi_hidden, format, 480, 330);
+    let edit_hi = sc_hi.node(edit_id).unwrap().rect();
+    let mut rows_with_caret = 0u32;
+    let mut non_solid_diff = 0u32;
+    let y0 = ((edit_hi.y * 1.5).floor().max(0.0)) as u32;
+    let y1 = ((edit_hi.bottom() * 1.5).ceil().min(330.0)) as u32;
+    let x0 = ((edit_hi.x * 1.5).floor().max(0.0)) as u32;
+    let x1 = ((edit_hi.right() * 1.5).ceil().min(480.0)) as u32;
+    for y in y0..y1 {
+        let mut row_diff = 0u32;
+        for x in x0..x1 {
+            let p = px_hi.at(x, y);
+            if p != px_hi_hidden.at(x, y) {
+                row_diff += 1;
+                if !is_red(p) {
+                    non_solid_diff += 1;
+                }
+            }
+        }
+        if row_diff > 0 {
+            assert_eq!(
+                row_diff, 2,
+                "1.5x DPI snapped 1px caret must change exactly 2 physical pixels on row {y}, got {row_diff}"
+            );
+            rows_with_caret += 1;
+        }
+    }
+    assert!(
+        rows_with_caret >= 12,
+        "1.5x DPI snapped caret must span >= 12 physical rows, got {rows_with_caret}"
+    );
+    assert_eq!(
+        non_solid_diff, 0,
+        "1.5x DPI snapped caret must produce zero anti-aliased fringe pixels relative to hidden-caret baseline"
+    );
 }
 
 #[path = "gpu_suites/containment_and_will_change.rs"]

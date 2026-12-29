@@ -158,36 +158,10 @@ impl ShapedText {
     pub(crate) fn word_ranges(&self) -> Vec<(usize, usize)> {
         // `SourceMap::Identity` 下单趟 O(N) 预计算显示字节到源字符偏移的映射，
         // 避免逐簇调用 `chars().count()` 退化为 O(N²)。
-        let identity_b2c = matches!(self.map, SourceMap::Identity { .. }).then(|| {
-            let vis = &self.shaped_text[..self.visible_display_byte];
-            let mut table = vec![0usize; vis.len() + 1];
-            let mut ci = 0usize;
-            for (b, ch) in vis.char_indices() {
-                for slot in &mut table[b..b + ch.len_utf8()] {
-                    *slot = ci;
-                }
-                ci += 1;
-            }
-            table[vis.len()] = ci;
-            table
-        });
-        let disp_to_src = |byte: usize| -> usize {
-            match &identity_b2c {
-                Some(table) => table[byte.min(self.visible_display_byte)].min(self.visible),
-                None => self
-                    .map
-                    .display_byte_to_source_char(&self.shaped_text, byte, self.visible),
-            }
-        };
-        let disp_range_to_src_end = |start: usize, end: usize| -> usize {
-            match &identity_b2c {
-                Some(table) => table[end.min(self.visible_display_byte)].min(self.visible),
-                None => self.map.display_range_to_source_end(
-                    &self.shaped_text,
-                    start..end,
-                    self.visible,
-                ),
-            }
+        let identity_b2c = self.identity_visible_byte_to_char();
+        let disp_to_src = |byte: usize| self.display_byte_to_source(identity_b2c.as_deref(), byte);
+        let disp_range_to_src_end = |start: usize, end: usize| {
+            self.display_range_to_source_end(identity_b2c.as_deref(), start, end)
         };
 
         let mut raw_clusters: Vec<(usize, usize, usize, bool, bool)> = Vec::new();
@@ -269,12 +243,9 @@ impl ShapedText {
         ranges
     }
 
-    /// 源文本每个可见字符簇的视觉包围盒与源字符偏移（直接来自 Parley 视觉簇，跳过零宽/硬换行/截断后缀）。
-    pub(crate) fn visual_char_spans(&self, origin: Point) -> Vec<VisualCharSpan> {
-        if self.visible == 0 {
-            return Vec::new();
-        }
-        let identity_b2c = matches!(self.map, SourceMap::Identity { .. }).then(|| {
+    /// 恒等映射下的可见字节→源字符查找表（避免逐簇 `chars().count()` 退化为 O(N²)）。
+    fn identity_visible_byte_to_char(&self) -> Option<Vec<usize>> {
+        matches!(self.map, SourceMap::Identity { .. }).then(|| {
             let vis = &self.shaped_text[..self.visible_display_byte];
             let mut table = vec![0usize; vis.len() + 1];
             let mut ci = 0usize;
@@ -286,21 +257,74 @@ impl ShapedText {
             }
             table[vis.len()] = ci;
             table
-        });
-        let disp_to_src = |byte: usize| -> usize {
-            match &identity_b2c {
-                Some(table) => table[byte.min(self.visible_display_byte)].min(self.visible),
-                None => self
-                    .map
-                    .display_byte_to_source_char(&self.shaped_text, byte, self.visible),
+        })
+    }
+
+    fn display_byte_to_source(&self, identity_b2c: Option<&[usize]>, byte: usize) -> usize {
+        match identity_b2c {
+            Some(table) => table[byte.min(self.visible_display_byte)].min(self.visible),
+            None => self
+                .map
+                .display_byte_to_source_char(&self.shaped_text, byte, self.visible),
+        }
+    }
+
+    fn display_range_to_source_end(
+        &self,
+        identity_b2c: Option<&[usize]>,
+        start: usize,
+        end: usize,
+    ) -> usize {
+        match identity_b2c {
+            Some(table) => table[end.min(self.visible_display_byte)].min(self.visible),
+            None => {
+                self.map
+                    .display_range_to_source_end(&self.shaped_text, start..end, self.visible)
             }
-        };
+        }
+    }
+
+    /// 逻辑段落区间（源字符偏移半开、不含硬换行字符，与预处理保留的 `\n`/`\r\n`/`\r` 单源一致，
+    /// 自动遵循 `white-space-collapse` 并夹紧到可见前缀）。
+    pub(crate) fn paragraph_ranges(&self) -> Vec<(usize, usize)> {
+        if self.visible == 0 {
+            return Vec::new();
+        }
+        let identity_b2c = self.identity_visible_byte_to_char();
+        let visible_slice = &self.shaped_text[..self.visible_display_byte];
+        let mut ranges = Vec::new();
+        let mut para_start = 0usize;
+        for (nl_byte, _) in visible_slice.match_indices('\n') {
+            let break_start = self.display_byte_to_source(identity_b2c.as_deref(), nl_byte);
+            let break_end =
+                self.display_range_to_source_end(identity_b2c.as_deref(), nl_byte, nl_byte + 1);
+            ranges.push((para_start.min(break_start), break_start));
+            para_start = break_end;
+        }
+        ranges.push((para_start.min(self.visible), self.visible));
+        ranges
+    }
+
+    /// 源文本每个可见字符簇的视觉包围盒与源字符偏移（直接来自 Parley 视觉簇，O(N) 扫描，跳过零宽/硬换行/截断后缀）。
+    pub(crate) fn visual_char_spans(&self, origin: Point) -> Vec<VisualCharSpan> {
+        if self.visible == 0 {
+            return Vec::new();
+        }
+        let identity_b2c = self.identity_visible_byte_to_char();
 
         let mut spans = Vec::new();
         for line in self.layout.lines() {
-            let (_, _, line_top, line_bottom) = line_caret_and_band(line.metrics(), origin.y);
+            let metrics = line.metrics();
+            let (_, _, line_top, line_bottom) = line_caret_and_band(metrics, origin.y);
+            let mut run_x = metrics.offset + metrics.inline_min_coord;
             for run in line.runs() {
+                let mut cursor_x = run_x;
                 for cluster in run.visual_clusters() {
+                    let vis_x = cursor_x;
+                    let adv = cluster.advance();
+                    if adv.is_finite() {
+                        cursor_x += adv;
+                    }
                     let range = cluster.text_range();
                     if range.start >= self.visible_display_byte || cluster.is_hard_line_break() {
                         continue;
@@ -312,14 +336,11 @@ impl ShapedText {
                     {
                         continue;
                     }
-                    let adv = cluster.advance();
                     if !adv.is_finite() || adv <= 0.0 {
                         continue;
                     }
-                    let Some(vis_x) = cluster.visual_offset() else {
-                        continue;
-                    };
-                    let source_index = disp_to_src(range.start);
+                    let source_index =
+                        self.display_byte_to_source(identity_b2c.as_deref(), range.start);
                     if source_index >= self.visible {
                         continue;
                     }
@@ -331,6 +352,7 @@ impl ShapedText {
                         source_index,
                     });
                 }
+                run_x += run.advance();
             }
         }
         spans

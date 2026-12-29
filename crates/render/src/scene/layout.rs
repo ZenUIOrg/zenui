@@ -834,6 +834,7 @@ impl Emitter<'_> {
         let mut char_spans: Option<Vec<CharSpan>> = None;
         let mut word_ranges = None;
         let mut paragraph_ranges = None;
+        let mut caret_value_len = 0usize;
         let mut is_placeholder_text = false;
         if intrinsic == Intrinsic::TextInput && css_visible && !paint_clip_empty {
             let display = display_text(element);
@@ -917,10 +918,31 @@ impl Emitter<'_> {
                     &mut logical_caret,
                     &mut paint_caret,
                 );
+                let visible_source = view.shaped.visible_chars();
+                let mut crlf_interior: Vec<bool> = Vec::new();
+                if !view.placeholder {
+                    let mut prev_cr = false;
+                    crlf_interior.reserve(visible_source + 1);
+                    for ch in display.text.chars().take(visible_source + 1) {
+                        crlf_interior.push(prev_cr && ch == '\n');
+                        prev_cr = ch == '\r';
+                    }
+                }
                 caret_stops = Some(
                     view.shaped
                         .caret_stops_with_lines(view.origin)
                         .into_iter()
+                        .filter(|stop| {
+                            if view.placeholder {
+                                stop.source_index == 0
+                            } else {
+                                stop.source_index <= visible_source
+                                    && !crlf_interior
+                                        .get(stop.source_index)
+                                        .copied()
+                                        .unwrap_or(false)
+                            }
+                        })
                         .map(|stop| CaretStop {
                             value_index: if view.placeholder {
                                 0
@@ -936,9 +958,9 @@ impl Emitter<'_> {
                 if !view.placeholder {
                     let value_text = element.text_value().unwrap_or_default();
                     let value_chars = value_text.chars().count();
-                    let visible_max =
-                        value_index(view.shaped.visible_chars(), view.preedit, view.composition)
-                            .min(value_chars);
+                    caret_value_len = value_chars;
+                    let visible_max = value_index(visible_source, view.preedit, view.composition)
+                        .min(value_chars);
                     let spans: Vec<CharSpan> = view
                         .shaped
                         .visual_char_spans(view.origin)
@@ -975,28 +997,22 @@ impl Emitter<'_> {
                     word_ranges = Some(ranges.into_boxed_slice());
 
                     if visible_max > 0 {
-                        let mut paragraphs = Vec::new();
-                        let mut start = 0usize;
-                        let mut prev_was_cr = false;
-                        for (idx, ch) in value_text.chars().enumerate() {
-                            if idx >= visible_max {
-                                break;
-                            }
-                            if ch == '\n' {
-                                let end = if prev_was_cr && idx > start {
-                                    idx - 1
-                                } else {
-                                    idx
-                                };
-                                paragraphs.push((start, end));
-                                start = idx + 1;
-                            }
-                            prev_was_cr = ch == '\r';
+                        let paragraphs: Vec<(usize, usize)> = view
+                            .shaped
+                            .paragraph_ranges()
+                            .into_iter()
+                            .map(|(start, end)| {
+                                let mapped_start =
+                                    value_index(start, view.preedit, view.composition)
+                                        .min(visible_max);
+                                let mapped_end = value_index(end, view.preedit, view.composition)
+                                    .min(visible_max);
+                                (mapped_start.min(mapped_end), mapped_end)
+                            })
+                            .collect();
+                        if !paragraphs.is_empty() {
+                            paragraph_ranges = Some(paragraphs.into_boxed_slice());
                         }
-                        if start <= visible_max {
-                            paragraphs.push((start, visible_max));
-                        }
-                        paragraph_ranges = Some(paragraphs.into_boxed_slice());
                     }
                 }
             }
@@ -1206,6 +1222,7 @@ impl Emitter<'_> {
             char_spans: char_spans.map(Arc::from),
             word_ranges: word_ranges.map(Arc::from),
             paragraph_ranges: paragraph_ranges.map(Arc::from),
+            caret_value_len,
             multiline_input,
             placement: None,
             overlay_ghost_state: None,

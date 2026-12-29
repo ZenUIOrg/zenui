@@ -344,6 +344,20 @@ fn post_move(host: &Host, point: Point, scale: f32) {
     post_pointer(host, WM_MOUSEMOVE, point, scale);
 }
 
+fn post_drag_move(host: &Host, point: Point, scale: f32) {
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    // 安全：HWND 由 Host 持有，`WPARAM(1)` 携带 `MK_LBUTTON` 表示主键按住拖选。
+    unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_MOUSEMOVE,
+            WPARAM(1),
+            pointer_lparam(point, scale),
+        )
+        .expect("post the drag move message");
+    }
+}
+
 fn post_null(host: &Host) {
     let hwnd = host.hwnd(MAIN).expect("a live window");
     // 安全：HWND 由 Host 持有，消息只排队，不跨线程解引用。
@@ -4245,6 +4259,8 @@ fn WordProbe() -> MountResult<MountPlan> {
 
 fn open_word_probe_host() -> Host {
     let mut runtime = zenui::Runtime::new();
+    // 隐藏 smoke 连续多次消息泵不依赖宿主机真实墙钟抖动，放宽时间窗口保持确定性。
+    runtime.set_pointer_settings(zenui::PointerSettings::new(Duration::from_secs(30), 8.0));
     runtime
         .declare_windows(|catalog| {
             catalog.window(
@@ -4293,7 +4309,7 @@ fn point_at_value(host: &Host, node: NodeId, offset: usize) -> (Point, f32) {
 }
 
 #[test]
-fn double_click_selects_the_word_triple_click_the_line_and_uia_sees_it() {
+fn double_click_selects_the_word_triple_click_the_paragraph_and_uia_sees_it() {
     let mut host = open_word_probe_host();
     let node = words_node(&host);
     let (point, scale) = point_at_value(&host, node, 2);
@@ -4325,7 +4341,7 @@ fn double_click_selects_the_word_triple_click_the_line_and_uia_sees_it() {
     assert_eq!(
         word_edit(&host, node),
         (15, Some((0, 15))),
-        "triple-click selects the whole visual line"
+        "triple-click selects the whole logical paragraph"
     );
 
     post_close(&host);
@@ -4407,7 +4423,7 @@ fn dragging_a_multiline_selection_below_the_box_scrolls_to_reveal_it() {
         .expect("the lines input")
         .rect();
     let below = Point::new(rect.x + 8.0, rect.y + rect.height + 40.0);
-    post_move(&host, below, scale);
+    post_drag_move(&host, below, scale);
     host.pump().expect("process the drag below the box");
     post_up(&host, below, scale);
     host.pump().expect("process the release");
@@ -5452,6 +5468,8 @@ fn multiline_textarea_click_below_last_line_and_four_click_paragraph_cycle() {
     let para1_end = text.find('\n').expect("newline");
 
     let mut runtime = zenui::Runtime::new();
+    // 隐藏 smoke 连续四次消息泵不依赖真实宿主机墙钟抖动，放宽时间窗口保持确定性。
+    runtime.set_pointer_settings(zenui::PointerSettings::new(Duration::from_secs(30), 8.0));
     runtime
         .declare_windows(move |catalog| {
             catalog.window(WindowSpec::new(MAIN).primary().sized(360, 260), move |_| {

@@ -766,8 +766,8 @@ struct WindowHost {
     /// OLE 拖放悬停命中的元素；`drag-over:` 条件只对它与命中路径解析。
     drag_over: Option<NodeId>,
     pressed: Option<NodeId>,
-    /// 正在拖选的文本输入；按下文本输入时建立，抬起/取消时清除。
-    text_drag: Option<NodeId>,
+    /// 正在拖选的文本输入及其发起指针身份；按下文本输入时建立，抬起/取消/失焦/失捕时清除。
+    text_drag: Option<TextDrag>,
     /// 最近一次应用的光标；隐藏、关闭与瞬态清理时回到默认。
     cursor: Cursor,
     release_capture: bool,
@@ -899,6 +899,13 @@ struct WindowHost {
     /// 测试期代替 `GetPointerInfo`；合成指针消息没有真实设备状态。
     #[cfg(test)]
     test_pointer: Option<TestPointer>,
+}
+
+/// 进行中的文本拖选会话：绑定目标 `<text-input>` 与发起指针 ID，防止异指针串扰。
+#[derive(Clone, Copy)]
+pub(super) struct TextDrag {
+    pub(super) node: NodeId,
+    pub(super) pointer_id: u32,
 }
 
 /// 测试注入的指针样本；消息类别仍由窗口消息决定。

@@ -2675,17 +2675,133 @@ fn caret_blink_timer_lifecycle_mouse_move_isolation_and_window_focus() {
     assert!(host.windows[MAIN].blink_timer.is_none());
     host.set_native_enabled(MAIN, true)
         .expect("re-enable main window");
+    assert!(
+        host.windows[MAIN].window_focused,
+        "re-enabling a hidden host focused window must restore window_focused"
+    );
 
-    // `close_requested == true`（`!window_accepts_input`）期间 `WM_KILLFOCUS` 仍必须清除激活态。
+    // `close_requested == true`（`!window_accepts_input`）期间 `WM_KILLFOCUS` 仍清除激活态，
+    // 且迟到的 `WM_TIMER(blink_timer)` 也必须主动撤销定时器避免泄漏。
+    host.render().expect("re-arm timer before close gate");
+    assert!(host.windows[MAIN].blink_timer.is_some());
+    let late_timer = host.windows[MAIN].blink_timer.unwrap();
     host.windows.get_mut(MAIN).unwrap().window_focused = true;
     host.windows.get_mut(MAIN).unwrap().caret_visible = true;
     host.windows.get_mut(MAIN).unwrap().close_requested = true;
+    host.handle_message(hwnd, WM_TIMER, WPARAM(late_timer), LPARAM(0));
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "late blink WM_TIMER while close_requested must kill blink_timer"
+    );
     host.handle_message(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
     assert!(
         !host.windows[MAIN].window_focused && !host.windows[MAIN].caret_visible,
         "WM_KILLFOCUS must still clear window_focused while close_requested is set"
     );
     host.windows.get_mut(MAIN).unwrap().close_requested = false;
+}
+
+#[test]
+fn text_drag_clears_across_focus_capture_menu_cancel_disable_and_buttonless_hover() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 180), |_| {
+                view! {
+                    <view style="padding: 12px">
+                        <text-input
+                            aria:label="plain"
+                            style="width: 240px; height: 32px; padding: 4px 8px"
+                            value="alpha beta gamma"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare plain input window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("initial render");
+    let hwnd = host.windows[MAIN].hwnd();
+    let id = host
+        .presentation(MAIN)
+        .unwrap()
+        .find_label("plain")
+        .unwrap()
+        .id();
+    let (scale, pt0, pt_mid, pt_end) = {
+        let scene = host.scene(MAIN).expect("scene");
+        let scale = scene.viewport().scale();
+        let el = scene.node(id).expect("plain element");
+        let c1 = el.caret_at_value(1).expect("c1");
+        let c6 = el.caret_at_value(6).expect("c6");
+        let c14 = el.caret_at_value(14).expect("c14");
+        let pack = |c: Rect| {
+            let x = ((c.x + 1.0) * scale).round() as i16 as u16 as isize;
+            let y = ((c.y + c.height * 0.5) * scale).round() as i16 as u16 as isize;
+            LPARAM((y << 16) | x)
+        };
+        (scale, pack(c1), pack(c6), pack(c14))
+    };
+    let _ = scale;
+    let selection_of = |host: &Host| {
+        host.presentation(MAIN)
+            .unwrap()
+            .node(id)
+            .unwrap()
+            .edit()
+            .unwrap()
+            .selection()
+    };
+
+    // 针对无 `on:click` 的普通 `<text-input>`（`window.pressed == None`），逐一验证 6 种中止路径：
+    for abort_case in 0..6 {
+        host.handle_message(hwnd, WM_LBUTTONDOWN, WPARAM(1), pt0);
+        assert!(
+            host.windows[MAIN].text_drag.is_some(),
+            "case {abort_case}: press on text-input must arm text_drag"
+        );
+        assert!(
+            host.windows[MAIN].pressed.is_none(),
+            "plain text-input has no click target so pressed is None"
+        );
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_mid);
+        let dragged_sel = selection_of(&host);
+        assert!(
+            dragged_sel.is_some_and(|(a, b)| a < b),
+            "case {abort_case}: primary-held drag must select text"
+        );
+
+        match abort_case {
+            0 => host.handle_message(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0)),
+            1 => host.handle_message(hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0)),
+            2 => host.handle_message(hwnd, WM_ENTERMENULOOP, WPARAM(0), LPARAM(0)),
+            3 => host.cancel_mode(hwnd),
+            4 => {
+                host.set_native_enabled(MAIN, false)
+                    .expect("disable during drag");
+                host.set_native_enabled(MAIN, true)
+                    .expect("re-enable after drag");
+            }
+            5 => {
+                // 无主键按下标志的 WM_MOUSEMOVE 必须立刻清除残留 text_drag 且不扩选。
+                host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(0), pt_end);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            host.windows[MAIN].text_drag.is_none(),
+            "case {abort_case}: text_drag must be cleared"
+        );
+        // 恢复窗口激活后再发无键悬停移动，绝不得修改选区。
+        host.handle_message(hwnd, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(0), pt_end);
+        assert_eq!(
+            selection_of(&host),
+            dragged_sel,
+            "case {abort_case}: buttonless hover move after drag abort must not alter selection"
+        );
+    }
 }
 
 #[test]

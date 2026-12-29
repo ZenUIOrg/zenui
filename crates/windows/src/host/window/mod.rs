@@ -25,7 +25,7 @@ use crate::host::preferences::{
 };
 use crate::host::scroll::WheelScroll;
 
-mod caret;
+pub(in crate::host) mod caret;
 mod class;
 mod proc;
 mod visibility;
@@ -373,15 +373,7 @@ impl Host {
         self.drain_runtime_diagnostics(Some(key));
         let window = window?;
         self.sync_windows()?;
-        if !self.show_windows
-            && let Some(win) = self.windows.get_mut(key)
-            && !win.window_focused
-        {
-            win.window_focused = true;
-            win.caret_visible = true;
-            win.paint_requested = true;
-            crate::host::preferences::bump_env_generation(win);
-        }
+        self.restore_hidden_window_focus(key);
         self.focus_native_focused_window()?;
         self.repaint_changed_windows()?;
         Ok(window)
@@ -403,17 +395,7 @@ impl Host {
         if let Some(window) = self.windows.get_mut(ctx.key()) {
             window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
-            if window.window_focused {
-                window.window_focused = false;
-                crate::host::preferences::bump_env_generation(window);
-            }
-            window.caret_visible = false;
-            if let Some(timer) = window.blink_timer.take() {
-                // 安全：定时器属于本窗口；重复销毁安全。
-                unsafe {
-                    let _ = KillTimer(Some(window.hwnd()), timer);
-                }
-            }
+            caret::deactivate_window_focus_state(window);
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -708,48 +690,6 @@ impl Host {
                 || !self.runtime.windows().is_empty())
     }
 
-    /// 把运行时焦点窗口置前；只在应用已经持有前台时重定向，绝不从其它进程抢焦点。
-    ///
-    /// 隐藏模式或目标窗口已关闭时什么也不做。`SetForegroundWindow` 会同步派发
-    /// 焦点消息；调用期间禁止路由，避免重入正被借出的宿主。被抑制的
-    /// `WM_KILLFOCUS` 由这里显式结算，否则旧窗口的按下瞬态与 IME 组合会残留。
-    pub(super) fn focus_native_focused_window(&mut self) -> Result<(), HostError> {
-        // 安全：只读取前台窗口句柄用于比较。
-        let previous = unsafe { GetForegroundWindow() };
-        if self.key_for(previous).is_none() {
-            return Ok(());
-        }
-        let Some(key) = self.runtime.focused_window().map(|window| window.key()) else {
-            return Ok(());
-        };
-        let Some(window) = self.windows.get(key) else {
-            return Ok(());
-        };
-        if !window.native.shown || window.close_requested || !window.enabled {
-            return Ok(());
-        }
-        let hwnd = window.hwnd();
-        self.without_routing(None, |_| unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        });
-        if previous == hwnd {
-            self.sync_native_window_focus();
-            return Ok(());
-        }
-        let _ = self.with_window(key, |host, window| host.focus_gained(window));
-        let Some(previous_key) = self.key_for(previous) else {
-            return Ok(());
-        };
-        let losing = self
-            .windows
-            .get(previous_key)
-            .map(|window| (window.ctx, window.close_requested));
-        if losing.is_none_or(|(ctx, closing)| closing || !self.runtime.window_visible(ctx)) {
-            return Ok(());
-        }
-        self.with_window(previous_key, |host, window| host.focus_lost(window))
-    }
-
     /// 一条指向某个窗口的消息；调用方已按 HWND 路由。
     pub(super) fn handle_window_message(
         &mut self,
@@ -809,7 +749,16 @@ impl Host {
                 self.clear_window_focus_without_runtime(window);
                 return Ok(());
             }
-            // 禁用、隐藏或关闭中的窗口收到动画定时器时必须主动撤销，避免 `WM_TIMER` 无限空转泄漏。
+            // 禁用、隐藏或关闭中的窗口收到动画或光标定时器时必须主动撤销，避免 `WM_TIMER` 无限空转泄漏。
+            if message == WM_TIMER
+                && Some(wparam.0) == window.blink_timer
+                && let Some(timer) = window.blink_timer.take()
+            {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
             if message == WM_TIMER
                 && Some(wparam.0) == window.motion_timer
                 && let Some(timer) = window.motion_timer.take()
@@ -928,7 +877,7 @@ impl Host {
         } else if message == WM_MBUTTONUP {
             self.pointer_button_released(window, lparam, zenui_runtime::MouseButton::Middle)
         } else if message == WM_MOUSEMOVE {
-            self.pointer_moved(window, lparam)
+            self.pointer_moved(window, wparam, lparam)
         } else if message == WM_MOUSEWHEEL {
             self.wheel_scrolled(window, wparam, lparam)
         } else if message == WM_MOUSEHWHEEL {
@@ -953,6 +902,7 @@ impl Host {
             self.ime_composition(window, lparam)
         } else if message == WM_IME_ENDCOMPOSITION {
             window.pressed = None;
+            window.text_drag = None;
             self.ime_cancel(window)
         } else if message == WM_SETFOCUS {
             self.focus_gained(window)
@@ -1114,16 +1064,20 @@ impl Host {
         }
     }
 
-    /// 响应系统 `WM_CANCELMODE`：一并退出模态缩放与滚动条拖动，补发延后的无障碍树并刷新光标。
+    /// 响应系统 `WM_CANCELMODE`：一并退出模态缩放、滚动条拖动与文本拖选，补发延后的无障碍树并刷新光标。
     pub(super) fn cancel_mode(&mut self, hwnd: HWND) {
         self.set_in_size_move(hwnd, false);
         let Some(key) = self.key_for(hwnd) else {
             return;
         };
         let result = self.with_window(key, |host, window| {
-            if host.abort_scrollbar_drag(window) {
+            let scrollbar = host.abort_scrollbar_drag(window);
+            let text_drag = window.text_drag.take().is_some();
+            let pressed = window.pressed.take().is_some();
+            if scrollbar || text_drag || pressed {
                 window.release_capture = true;
                 window.pointer_buttons = zenui_runtime::PointerButtons::NONE;
+                let _ = host.runtime.release_pointer_capture_of(window.ctx);
                 window.paint_requested = true;
                 crate::host::gpu::request_repaint(window);
                 host.refresh_cursor(window);
@@ -1180,6 +1134,7 @@ impl Host {
                 {
                     window.close_requested = true;
                     window.pending_scroll_events.clear();
+                    caret::deactivate_window_focus_state(window);
                     window.clear_pointer_transients();
                 }
                 self.focus_after_sync = true;
@@ -1291,8 +1246,9 @@ impl Host {
                 continue;
             }
             let pressed = other.pressed.take().is_some();
+            let text_drag = other.text_drag.take().is_some();
             let drag = crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, other);
-            if pressed || drag {
+            if pressed || text_drag || drag {
                 other.paint_requested = true;
             }
         }
@@ -1495,6 +1451,11 @@ impl Host {
         drop(window);
         drop(_guard);
         self.sync_vblank_state();
+        if self.show_windows {
+            let _ = self.sync_native_window_focus();
+        } else if let Some(focused) = self.runtime.focused_window().map(|w| w.key()) {
+            self.restore_hidden_window_focus(focused);
+        }
         // 销毁期间的激活/重绘消息被跳过；让存活窗口在下一帧重绘。
         self.mark_all_windows_dirty();
     }
@@ -1593,17 +1554,7 @@ impl Host {
                 false
             };
             window.staged_resize_frame = None;
-            if window.window_focused {
-                window.window_focused = false;
-                crate::host::preferences::bump_env_generation(window);
-            }
-            window.caret_visible = false;
-            if let Some(timer) = window.blink_timer.take() {
-                // 安全：定时器属于本窗口；禁用窗口期间禁止光标定时唤醒。
-                unsafe {
-                    let _ = KillTimer(Some(window.hwnd()), timer);
-                }
-            }
+            caret::deactivate_window_focus_state(window);
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -1625,7 +1576,10 @@ impl Host {
                 self.sync_vblank_state();
             }
         }
-        self.sync_native_window_focus();
+        if enabled {
+            self.restore_hidden_window_focus(key);
+        }
+        let _ = self.sync_native_window_focus();
         self.mark_all_windows_dirty();
         Ok(())
     }
@@ -1957,6 +1911,7 @@ impl WindowHost {
         self.pointer_type = zenui_runtime::PointerType::Mouse;
         self.hovered = None;
         self.pressed = None;
+        self.text_drag = None;
         self.cursor = Cursor::Default;
         self.scrollbar_drag = None;
         self.release_capture = false;

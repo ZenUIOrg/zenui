@@ -364,6 +364,9 @@ pub(super) fn system_caret_width_px() -> u32 {
 }
 
 /// 按窗口实时 DPI 查询系统双击时间与容差盒，换算为逻辑像素并保底 `>= 4.0px` 防止高 DPI 塌陷。
+///
+/// `PointerSettings` 以单一逻辑像素阈值建模双击盒；取 `SM_CXDOUBLECLK.max(SM_CYDOUBLECLK)` 保证
+/// X/Y 两轴都不紧于系统设定。
 pub(super) fn system_double_click_settings(hwnd: HWND) -> PointerSettings {
     // 安全：只查询窗口当前 DPI 与系统双击度量。
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -373,7 +376,8 @@ pub(super) fn system_double_click_settings(hwnd: HWND) -> PointerSettings {
     let raw_px = if dx > 0 || dy > 0 {
         dx.max(dy) as f32
     } else {
-        unsafe { GetSystemMetrics(SM_CXDOUBLECLK) }.max(4) as f32
+        unsafe { GetSystemMetrics(SM_CXDOUBLECLK).max(GetSystemMetrics(SM_CYDOUBLECLK)) }.max(4)
+            as f32
     };
     let distance = (raw_px / scale).max(4.0);
     let time_ms = unsafe { GetDoubleClickTime() }.max(100);

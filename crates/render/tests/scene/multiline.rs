@@ -752,11 +752,12 @@ fn tight_caret_metrics_and_word_paragraph_at_point_precision() {
 
 #[test]
 fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
-    // 1. 负行距（`line-height: 0.6` 与 `1.0`）：两行保持独立视觉行，不因内容盒重叠而合并。
+    // 1. 负行距（`line-height: 0.6` 与 `1.0`）：三行保持独立视觉行，严禁 Step 1 兜底掩蔽第 1 行命中，
+    //    且 `PageDown` 步长按 CSS 行框高度（而非膨胀的内容盒高度）计算。
     for lh in ["0.6", "1.0"] {
-        let mut tight = Input::new("Alpha\nBeta")
+        let mut tight = Input::new("Alpha\nBeta\nGamma")
             .attr("multiline", SnapshotValue::Bool(true))
-            .attr("rows", SnapshotValue::Text(String::from("2")))
+            .attr("rows", SnapshotValue::Text(String::from("3")))
             .width(240.0)
             .focused();
         tight.css.push(String::from("font-size: 20px"));
@@ -766,22 +767,60 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
         let t_el = editor(&t_scene);
         let c0 = t_el.caret_at_value(0).expect("line 0 caret");
         let c1 = t_el.caret_at_value(6).expect("line 1 caret");
+        let c2 = t_el.caret_at_value(11).expect("line 2 caret");
         assert!(
-            c1.y > c0.y + 4.0,
-            "line-height: {lh} must keep distinct visual line y coordinates: c0={c0:?} c1={c1:?}"
+            c1.y > c0.y + 4.0 && c2.y > c1.y + 4.0,
+            "line-height: {lh} must keep distinct visual line y coordinates: c0={c0:?} c1={c1:?} c2={c2:?}"
         );
         assert_eq!(
             t_scene.caret_motion(node(2), 0, CaretMotion::Down),
             Some(6),
             "line-height: {lh} CaretMotion::Down must reach line 1"
         );
-        // 点击第 1 行下沿（CSS 行框内）必须命中第 1 行而非被第 0 行抢占。
-        let line1_hit = ScenePoint::new(c1.x + 2.0, c1.bottom() - 1.0);
-        assert!(
-            t_el.caret_index(line1_hit).unwrap() >= 6,
-            "line-height: {lh} clicking line 1 must not be stolen by line 0"
+        // 严格验证第 0 行与中间第 1 行中心（不可能落入 Step 1 EOF 兜底）及负行距边界两侧精确归属。
+        let y0_mid = c0.y + c0.height * 0.5;
+        let y1_mid = c1.y + c1.height * 0.5;
+        let boundary_01 = (y0_mid + y1_mid) * 0.5;
+        assert_eq!(
+            t_el.caret_index(ScenePoint::new(c0.x + 1.0, y0_mid)),
+            Some(0),
+            "line-height: {lh} line 0 center must resolve strictly to 0"
+        );
+        assert_eq!(
+            t_el.caret_index(ScenePoint::new(c1.x + 1.0, y1_mid)),
+            Some(6),
+            "line-height: {lh} middle line 1 center must resolve strictly to 6 (not EOF 16 or line 0)"
+        );
+        assert_eq!(
+            t_el.caret_index(ScenePoint::new(c0.x + 1.0, boundary_01 - 1.0)),
+            Some(0),
+            "line-height: {lh} 1px above CSS line 0/1 boundary must stay on line 0"
+        );
+        assert_eq!(
+            t_el.caret_index(ScenePoint::new(c1.x + 1.0, boundary_01 + 1.0)),
+            Some(6),
+            "line-height: {lh} 1px below CSS line 0/1 boundary must enter line 1"
         );
     }
+
+    // 紧行高（`20px * 0.6 = 12px` 行步距）下的 `PageDown`：48px 可见高应一次跨 4 行（不是按 21px 内容盒只跨 2 行）。
+    let mut page_tight = Input::new("a\nb\nc\nd\ne\nf\ng\nh\ni\nj")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .width(200.0)
+        .focused();
+    page_tight.css.push(String::from("font-size: 20px"));
+    page_tight.css.push(String::from("line-height: 0.6"));
+    page_tight.css.push(String::from("height: 48px"));
+    page_tight.css.push(String::from("padding: 0px"));
+    page_tight.css.push(String::from("border-width: 0px"));
+    let pt_snap = snapshot(page(page_tight.node(2)), Some(node(2)));
+    let pt_scene = scene_of(&pt_snap);
+    assert_eq!(
+        pt_scene.caret_motion(node(2), 0, CaretMotion::PageDown),
+        Some(8),
+        "PageDown under tight line-height 0.6 (12px pitch in 48px box) must advance 4 lines to index 8"
+    );
 
     // 2. 空中间行与空末行：`word_range_at_point` 必须返回 `None`，绝不跨 `\n` 误选邻行单词。
     let empty_mid = Input::new("alpha\n\nbeta")
@@ -932,5 +971,165 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
         b_scene.word_range_at_point(node(2), on_mem),
         Some((4, 8)),
         "double-clicking leftmost RTL glyph in mixed BiDi line must select the RTL word, not preceding space"
+    );
+
+    // 8. CRLF 行首/空行绝不拆裂 `\r\n`：点在 `"ab\r\ncd"` 第 1 行左缘必须返回 4（非 3），
+    //    `word_range_at_point`/`paragraph_range_at_point` 命中 `"cd"`，空 CRLF 行归属空段 `(4, 4)`。
+    let crlf_c4 = c3_el.caret_at_value(4).expect("CRLF line 1 start");
+    let crlf_line1_left = ScenePoint::new(crlf_c4.x + 1.0, crlf_c4.y + crlf_c4.height * 0.5);
+    assert_eq!(
+        c3_el.caret_index(crlf_line1_left),
+        Some(4),
+        "clicking left edge of CRLF line 1 must return 4, never split CRLF at 3"
+    );
+    assert_eq!(
+        c3_scene.word_range_at_point(node(2), crlf_line1_left),
+        Some((4, 6)),
+        "double-clicking CRLF line 1 start must select 'cd', not 'ab'"
+    );
+    assert_eq!(
+        c3_scene.paragraph_range_at_point(node(2), crlf_line1_left),
+        Some((4, 6)),
+        "triple-clicking CRLF line 1 start must select paragraph 'cd', not 'ab'"
+    );
+    assert_eq!(
+        c3_scene.caret_motion(node(2), 0, CaretMotion::Down),
+        Some(4)
+    );
+    assert_eq!(
+        c3_scene.caret_motion(node(2), 5, CaretMotion::LineStart),
+        Some(4)
+    );
+    assert_eq!(
+        c3_scene.caret_motion(node(2), 0, CaretMotion::LineEnd),
+        Some(2)
+    );
+    assert_eq!(c3_scene.line_range(node(2), 0), Some((0, 2)));
+    assert_eq!(c3_scene.line_range(node(2), 4), Some((4, 6)));
+    assert_eq!(
+        c3_el.caret_at_value(3),
+        c3_el.caret_at_value(2),
+        "programmatic caret at CRLF interior index 3 must stay anchored at line 0 end"
+    );
+
+    for (raw, empty_idx) in [("ab\r\n", 4usize), ("ab\r\n\r\ncd", 4usize)] {
+        let crlf_empty = Input::new(raw)
+            .attr("multiline", SnapshotValue::Bool(true))
+            .attr("rows", SnapshotValue::Text(String::from("4")))
+            .width(240.0)
+            .focused()
+            .node(2);
+        let ce_snap = snapshot(page(crlf_empty), Some(node(2)));
+        let ce_scene = scene_of(&ce_snap);
+        let ce_el = editor(&ce_scene);
+        let ce_c = ce_el.caret_at_value(empty_idx).expect("empty CRLF line");
+        let ce_pt = ScenePoint::new(ce_c.x + 8.0, ce_c.y + ce_c.height * 0.5);
+        assert_eq!(
+            ce_el.caret_index(ce_pt),
+            Some(empty_idx),
+            "empty CRLF line in {raw:?} must return {empty_idx}, never split CRLF"
+        );
+        assert_eq!(
+            ce_scene.word_range_at_point(node(2), ce_pt),
+            None,
+            "double-clicking empty CRLF line in {raw:?} must return None"
+        );
+        assert_eq!(
+            ce_scene.paragraph_range_at_point(node(2), ce_pt),
+            Some((empty_idx, empty_idx)),
+            "triple-clicking empty CRLF line in {raw:?} must stay on empty paragraph"
+        );
+    }
+
+    // 9. 独立 `\r` 与 `white-space: normal` 的 `paragraph_ranges` 与整形硬换行单源一致。
+    let lone_cr = Input::new("ab\rcd")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("3")))
+        .width(240.0)
+        .focused()
+        .node(2);
+    let cr_snap = snapshot(page(lone_cr), Some(node(2)));
+    let cr_scene = scene_of(&cr_snap);
+    assert_eq!(cr_scene.paragraph_range(node(2), 0), Some((0, 2)));
+    assert_eq!(cr_scene.paragraph_range(node(2), 4), Some((3, 5)));
+
+    let lone_cr_trail = Input::new("ab\r")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("3")))
+        .width(240.0)
+        .focused()
+        .node(2);
+    let crt_snap = snapshot(page(lone_cr_trail), Some(node(2)));
+    let crt_scene = scene_of(&crt_snap);
+    let crt_c = editor(&crt_scene)
+        .caret_at_value(3)
+        .expect("empty line after lone CR");
+    let crt_pt = ScenePoint::new(crt_c.x + 8.0, crt_c.y + crt_c.height * 0.5);
+    assert_eq!(crt_scene.word_range_at_point(node(2), crt_pt), None);
+    assert_eq!(
+        crt_scene.paragraph_range_at_point(node(2), crt_pt),
+        Some((3, 3))
+    );
+
+    let mut collapsed_ws = Input::new("ab\ncd")
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .width(240.0)
+        .focused();
+    collapsed_ws.css.push(String::from("white-space: normal"));
+    let cw_snap = snapshot(page(collapsed_ws.node(2)), Some(node(2)));
+    let cw_scene = scene_of(&cw_snap);
+    assert_eq!(
+        cw_scene.paragraph_range(node(2), 0),
+        Some((0, 5)),
+        "white-space: normal collapses newline into space, so paragraph_range must stay a single paragraph"
+    );
+
+    // 10. 截断多行（`-webkit-line-clamp: 2; text-overflow: ellipsis`）：
+    //     末行下方点击返回可见前缀末尾（严格 `< value_chars`），与 `word_range_at_point` / `paragraph_range_at_point` / `line_range` 一致，
+    //     同时程序化 `caret_at_value(value_chars)` 仍返回可见末尾且 `value_chars + 1` 返回 `None`。
+    let long_val = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj";
+    let long_len = long_val.chars().count();
+    let mut clamped = Input::new(long_val)
+        .attr("multiline", SnapshotValue::Bool(true))
+        .attr("rows", SnapshotValue::Text(String::from("5")))
+        .width(120.0)
+        .focused();
+    clamped.css.push(String::from("height: 140px"));
+    clamped.css.push(String::from("-webkit-line-clamp: 2"));
+    clamped.css.push(String::from("overflow: hidden"));
+    clamped.css.push(String::from("text-overflow: ellipsis"));
+    let cl_snap = snapshot(page(clamped.node(2)), Some(node(2)));
+    let cl_scene = scene_of(&cl_snap);
+    let cl_el = editor(&cl_scene);
+    let below_clamped = ScenePoint::new(cl_el.rect().x + 12.0, cl_el.rect().bottom() - 6.0);
+    let clamped_hit = cl_el
+        .caret_index(below_clamped)
+        .expect("below clamped line caret");
+    assert!(
+        clamped_hit > 0 && clamped_hit < long_len,
+        "below-last-line click on clamped multiline must clamp to visible prefix (< {long_len}), got {clamped_hit}"
+    );
+    let clamped_para = cl_scene
+        .paragraph_range_at_point(node(2), below_clamped)
+        .expect("clamped paragraph");
+    assert_eq!(clamped_para.1, clamped_hit);
+    let clamped_line = cl_scene
+        .line_range(node(2), clamped_hit)
+        .expect("clamped line");
+    assert_eq!(clamped_line.1, clamped_hit);
+    let clamped_word = cl_scene
+        .word_range_at_point(node(2), below_clamped)
+        .expect("clamped word");
+    assert!(clamped_word.1 <= clamped_hit);
+    assert_eq!(
+        cl_el.caret_at_value(long_len),
+        cl_el.caret_at_value(clamped_hit),
+        "programmatic caret at full value_len must clamp to visible end geometry"
+    );
+    assert_eq!(
+        cl_el.caret_at_value(long_len + 1),
+        None,
+        "out-of-bounds value_len + 1 must still return None"
     );
 }

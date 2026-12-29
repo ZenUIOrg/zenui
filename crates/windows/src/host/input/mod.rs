@@ -246,8 +246,11 @@ impl Host {
                     }
                     _ => {
                         // 文本输入按下后进入拖选：后续同主键移动按场景 caret
-                        // 扩展 selection，抬起/取消清除。
-                        window.text_drag = Some(node);
+                        // 扩展 selection，抬起/取消/失焦/失捕清除。
+                        window.text_drag = Some(TextDrag {
+                            node,
+                            pointer_id: sample.id,
+                        });
                     }
                 }
             }
@@ -263,9 +266,10 @@ impl Host {
     pub(super) fn pointer_moved(
         &mut self,
         window: &mut WindowHost,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<(), HostError> {
-        let sample = mouse_sample(PointerEventKind::Move, MouseButton::Primary, lparam, false);
+        let sample = mouse_move_sample(wparam, lparam);
         self.pointer_move(window, sample)
     }
 
@@ -295,9 +299,22 @@ impl Host {
             return self.drag_scrollbar(window, point);
         }
         self.arm_leave_tracking(window);
+        // 鼠标未按住主键却收到移动（例如漏收抬起或失焦残留）时立即结束旧文本拖选，防止无键悬停扩选。
+        if window
+            .text_drag
+            .is_some_and(|drag| drag.pointer_id == sample.id)
+            && sample.pointer_type == PointerType::Mouse
+            && !sample.buttons.primary()
+        {
+            window.text_drag = None;
+        }
         // 拖选的 caret 必须来自最新已提交场景：按下/上一次移动可能已推进
         // 编辑器位置，而窗口尚未重绘。
-        if window.text_drag.is_some() {
+        if window.text_drag.is_some_and(|drag| {
+            drag.pointer_id == sample.id
+                && (sample.buttons.primary()
+                    || (sample.pointer_type != PointerType::Mouse && sample.pressure > 0.0))
+        }) {
             self.refresh_input_scene(window)?;
         }
 
@@ -469,7 +486,12 @@ impl Host {
         window.release_capture = true;
         window.paint_requested = true;
         window.pressed = None;
-        window.text_drag = None;
+        if window
+            .text_drag
+            .is_some_and(|drag| drag.pointer_id == sample.id)
+        {
+            window.text_drag = None;
+        }
         window.hovered = window
             .scene
             .as_ref()
@@ -508,7 +530,12 @@ impl Host {
         self.surface_turn_report(Some(window.ctx.key()), &report);
         ignore_expected_dispatch(report)?;
         window.pressed = None;
-        window.text_drag = None;
+        if window
+            .text_drag
+            .is_some_and(|drag| drag.pointer_id == sample.id)
+        {
+            window.text_drag = None;
+        }
         window.pointer_buttons = PointerButtons::NONE;
         window.release_capture = true;
         window.paint_requested = true;
@@ -556,21 +583,38 @@ impl Host {
         };
         if kind == PointerEventKind::Leave {
             const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
-            if (wparam.0 & POINTER_MSG_FLAG_CANCELED) != 0
-                && window
+            if (wparam.0 & POINTER_MSG_FLAG_CANCELED) != 0 {
+                if window
                     .scrollbar_drag
                     .is_some_and(|drag| drag.pointer_id == pointer_id)
-            {
-                self.abort_scrollbar_drag(window);
-                window.release_capture = true;
-                window.tracking_leave = false;
-                window.pointer = None;
-                window.pointer_buttons = PointerButtons::NONE;
-                window.hover_convergence.reset();
-                window.hovered = None;
-                window.paint_requested = true;
-                self.refresh_cursor(window);
-                return Ok(());
+                {
+                    self.abort_scrollbar_drag(window);
+                    window.release_capture = true;
+                    window.tracking_leave = false;
+                    window.pointer = None;
+                    window.pointer_buttons = PointerButtons::NONE;
+                    window.hover_convergence.reset();
+                    window.hovered = None;
+                    window.paint_requested = true;
+                    self.refresh_cursor(window);
+                    return Ok(());
+                }
+                if window
+                    .text_drag
+                    .is_some_and(|drag| drag.pointer_id == pointer_id)
+                {
+                    let sample = PointerSample {
+                        kind: PointerEventKind::Cancel,
+                        id: pointer_id,
+                        pointer_type: window.pointer_type,
+                        primary: true,
+                        physical: (0, 0),
+                        button: None,
+                        buttons: PointerButtons::NONE,
+                        pressure: 0.0,
+                    };
+                    return self.pointer_cancelled(window, sample);
+                }
             }
             return self.pointer_left(window);
         }
@@ -585,21 +629,29 @@ impl Host {
             return Ok(());
         };
         // `EnableMouseInPointer(true)` 下按住右键/中键时松开左键只发 `WM_POINTERUPDATE`（不发 `WM_POINTERUP`）：
-        // 主键已抬起时立即同步场景并结束鼠标滚动条拖动，防止后续最后键抬起或悬停造成拖动滞留。
+        // 主键已抬起时立即同步场景并结束鼠标滚动条/文本拖动，防止后续最后键抬起或悬停造成拖动滞留。
         if message == WM_POINTERUPDATE
             && sample.kind == PointerEventKind::Move
             && sample.pointer_type == PointerType::Mouse
             && !sample.buttons.primary()
-            && window
+        {
+            if window
                 .scrollbar_drag
                 .is_some_and(|drag| drag.pointer_id == sample.id)
-        {
-            self.refresh_input_scene(window)?;
-            let release = PointerSample {
-                kind: PointerEventKind::Up,
-                ..sample
-            };
-            return self.pointer_up(window, release);
+            {
+                self.refresh_input_scene(window)?;
+                let release = PointerSample {
+                    kind: PointerEventKind::Up,
+                    ..sample
+                };
+                return self.pointer_up(window, release);
+            }
+            if window
+                .text_drag
+                .is_some_and(|drag| drag.pointer_id == sample.id)
+            {
+                window.text_drag = None;
+            }
         }
         let secondary_up = window.scrollbar_drag.is_none()
             && sample.kind == PointerEventKind::Up
@@ -785,7 +837,7 @@ impl Host {
         !window.close_requested && window.enabled && self.runtime.window_accepts_input(window.ctx)
     }
 
-    /// `WM_POINTERCAPTURECHANGED`：仅当丢失捕获的指针属于当前滚动条拖动或不存在活动拖动时才释放捕获。
+    /// `WM_POINTERCAPTURECHANGED`：仅当丢失捕获的指针属于当前拖动或不存在活动拖动时才释放捕获。
     pub(super) fn pointer_capture_lost(
         &mut self,
         window: &mut WindowHost,
@@ -794,25 +846,29 @@ impl Host {
         if window
             .scrollbar_drag
             .is_some_and(|drag| drag.pointer_id != pointer_id)
+            || window
+                .text_drag
+                .is_some_and(|drag| drag.pointer_id != pointer_id)
         {
             return Ok(());
         }
         self.capture_lost(window)
     }
 
-    /// 捕获丢失（例如系统抢走指针）：结束按压与 thumb 拖动，释放 runtime 捕获。
+    /// 捕获丢失（例如系统抢走指针）：结束按压、文本拖选与 thumb 拖动，释放 runtime 捕获。
     pub(super) fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         let drag = self.abort_scrollbar_drag(window);
         let pressed = window.pressed.take().is_some();
+        let text_drag = window.text_drag.take();
         let had_keyboard_press = self
             .runtime
             .keyboard_pressed_node(Some(window.ctx))
             .is_some();
         window.pointer_buttons = PointerButtons::NONE;
-        if pressed {
+        if pressed || text_drag.is_some() {
             let sample = PointerSample {
                 kind: PointerEventKind::Cancel,
-                id: window.pointer_id,
+                id: text_drag.map_or(window.pointer_id, |drag| drag.pointer_id),
                 pointer_type: window.pointer_type,
                 primary: true,
                 physical: (0, 0),
@@ -823,7 +879,7 @@ impl Host {
             let _ = self.pointer_cancelled(window, sample);
         }
         let _ = self.runtime.release_pointer_capture_of(window.ctx);
-        if pressed || drag || had_keyboard_press {
+        if pressed || text_drag.is_some() || drag || had_keyboard_press {
             window.paint_requested = true;
         }
         self.refresh_cursor(window);
@@ -844,24 +900,10 @@ impl Host {
         Ok(())
     }
 
-    /// 焦点丢失：隐藏光标与闪烁定时器、柔化选区、清除按住瞬态、thumb 拖动与组合。
+    /// 焦点丢失：隐藏光标与闪烁定时器、柔化选区、清除按住瞬态、文本拖选、thumb 拖动与组合。
     pub(super) fn focus_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         window.char_suppression = None;
-        let was_window_focused = std::mem::replace(&mut window.window_focused, false);
-        if was_window_focused {
-            window.paint_requested = true;
-            bump_env_generation(window);
-        }
-        if window.caret_visible {
-            window.caret_visible = false;
-            window.paint_requested = true;
-        }
-        if let Some(timer) = window.blink_timer.take() {
-            // 安全：定时器属于本窗口；失焦后立即停止定时唤醒（0 Hz 后台空闲）。
-            unsafe {
-                let _ = KillTimer(Some(window.hwnd()), timer);
-            }
-        }
+        crate::host::window::caret::deactivate_window_focus_state(window);
         // 失焦后 Alt 的按下状态不再可信；助记符不能停在显示状态。
         if window.access_keys_visible {
             window.access_keys_visible = false;
@@ -870,18 +912,19 @@ impl Host {
         }
         let was_dragging = self.abort_scrollbar_drag(window);
         let was_pressed = window.pressed.take().is_some();
+        let was_text_drag = window.text_drag.take().is_some();
         let was_keyboard_pressed = self
             .runtime
             .keyboard_pressed_node(Some(window.ctx))
             .is_some();
-        if was_pressed || was_dragging {
+        if was_pressed || was_text_drag || was_dragging {
             window.release_capture = true;
         }
         let _ = self.runtime.release_pointer_capture_of(window.ctx);
         window.pointer_buttons = PointerButtons::NONE;
         let cancel_result = self.cancel_compositions(window);
         let cancelled = cancel_result.as_ref().copied().unwrap_or(false);
-        if cancelled || was_pressed || was_dragging || was_keyboard_pressed {
+        if cancelled || was_pressed || was_text_drag || was_dragging || was_keyboard_pressed {
             window.paint_requested = true;
         }
         self.refresh_cursor(window);
@@ -1447,6 +1490,33 @@ fn mouse_sample(
     }
 }
 
+/// `WM_MOUSEMOVE` 的样本：按键位直接取自 `wParam`（`MK_LBUTTON`/`MK_RBUTTON`/`MK_MBUTTON`），
+/// 与消息产生时刻精确一致且在隐藏测试中确定性可测。
+fn mouse_move_sample(wparam: WPARAM, lparam: LPARAM) -> PointerSample {
+    const MK_LBUTTON: usize = 0x0001;
+    const MK_RBUTTON: usize = 0x0002;
+    const MK_MBUTTON: usize = 0x0010;
+    let buttons = PointerButtons::new(
+        (wparam.0 & MK_LBUTTON) != 0,
+        (wparam.0 & MK_RBUTTON) != 0,
+        (wparam.0 & MK_MBUTTON) != 0,
+    );
+    PointerSample {
+        kind: PointerEventKind::Move,
+        id: 1,
+        pointer_type: PointerType::Mouse,
+        primary: true,
+        physical: lparam_point(lparam),
+        button: Some(MouseButton::Primary),
+        buttons,
+        pressure: if buttons.primary() || buttons.secondary() || buttons.middle() {
+            1.0
+        } else {
+            0.0
+        },
+    }
+}
+
 /// 场景命中链换算成输入契约的 `HitPath`；没有命中时返回 `None`。
 pub(super) fn pointer_hit_path(
     window: &WindowHost,
@@ -1481,10 +1551,13 @@ pub(super) fn pointer_hit_path(
 }
 
 fn pointer_input(window: &WindowHost, sample: &PointerSample, point: Point) -> PointerInput {
-    let (caret, drag_word, drag_line) = if sample.kind == PointerEventKind::Move
-        && let Some(node) = window.text_drag
+    let active_drag = sample.kind == PointerEventKind::Move
+        && (sample.buttons.primary()
+            || (sample.pointer_type != PointerType::Mouse && sample.pressure > 0.0));
+    let (caret, drag_word, drag_line) = if active_drag
+        && let Some(drag) = window.text_drag.filter(|drag| drag.pointer_id == sample.id)
         && let Some(scene) = window.scene.as_ref()
-        && let Some(element) = scene.node(node)
+        && let Some(element) = scene.node(drag.node)
     {
         let user_select = element.user_select();
         let caret = element.caret_index(point);
@@ -1492,8 +1565,8 @@ fn pointer_input(window: &WindowHost, sample: &PointerSample, point: Point) -> P
             (None, None)
         } else {
             (
-                scene.word_range_at_point(node, point),
-                scene.paragraph_range_at_point(node, point),
+                scene.word_range_at_point(drag.node, point),
+                scene.paragraph_range_at_point(drag.node, point),
             )
         };
         (caret, word, line)

@@ -311,7 +311,7 @@ fn click_sequence(
 }
 
 #[test]
-fn double_click_selects_the_word_and_triple_click_the_line() {
+fn double_click_selects_the_word_and_triple_click_the_paragraph() {
     let (mut app, _, editor) = phrase();
     app.focus("editor").expect("focus");
     let hint = TextPressHint::new(Some(8), Some((6, 11)), Some((0, 11)));
@@ -885,5 +885,193 @@ fn shift_multiclick_inside_anchor_micro_jitter_and_dblclick_handler_mutation_are
         selection(&app4, "editor"),
         Some((8, 8)),
         "256th rapid click (cycle 1) must stay collapsed at caret after Up"
+    );
+
+    // 5. 被 `on:pointerup` 消费抑制的点击必须重置 `last_click`，下一次点击保持单点（count=1）不误升格为双击。
+    #[component]
+    fn SuppressedUpFixture() -> MountResult<MountPlan> {
+        let text = signal(String::from("Hello world"));
+        let suppress = signal(true);
+        view! {
+            <text-input
+                aria:label="editor"
+                value={text}
+                on:input={move |next: String| text.set(next)}
+                on:pointerup={move |event: &mut PointerEvent| {
+                    if suppress.get() {
+                        suppress.set(false);
+                        event.consume();
+                    }
+                }}
+            />
+        }
+    }
+    let mut app5 = Runtime::with_clock(FakeClock::new());
+    app5.mount(|| view! { <SuppressedUpFixture /> })
+        .expect("mount suppressed up");
+    let ed5 = node(&app5, "editor");
+    let h5 = TextPressHint::new(Some(8), Some((6, 11)), Some((0, 11)));
+    click_sequence(&mut app5, ed5, h5, trailing());
+    click_sequence(&mut app5, ed5, h5, trailing());
+    assert_eq!(
+        selection(&app5, "editor"),
+        Some((8, 8)),
+        "a click whose pointerup was consumed must reset last_click so the next click starts at count 1"
+    );
+
+    // 6. 并发第二触点（pointer_id = 2）的 Down/Up 绝不破坏第一指针（pointer_id = 1）的拖选与点击序列。
+    let (mut app6, _, ed6) = phrase();
+    app6.focus("editor").expect("focus ed6");
+    let h6 = TextPressHint::new(Some(2), Some((0, 5)), Some((0, 11)));
+    app6.dispatch_pointer(pointer(
+        Some(ed6),
+        PointerEventKind::Down,
+        Some(2),
+        PointerButtons::new(true, false, false),
+    ))
+    .expect("p1 down");
+    press(&mut app6, ed6, h6, trailing());
+    // 第二指按下并抬起，不应清掉第一指的 text_press 或 sequence。
+    let p2_down = PointerInput::new(
+        PointerEventKind::Down,
+        2,
+        PointerType::Touch,
+        Point::new(20.0, 10.0),
+    )
+    .with_primary(false)
+    .with_pressure(0.8)
+    .with_hit_path(Some(path(ed6)));
+    app6.dispatch_pointer(p2_down).expect("p2 down");
+    let p2_up = PointerInput::new(
+        PointerEventKind::Up,
+        2,
+        PointerType::Touch,
+        Point::new(20.0, 10.0),
+    )
+    .with_primary(false)
+    .with_pressure(0.0)
+    .with_hit_path(Some(path(ed6)));
+    app6.dispatch_pointer(p2_up).expect("p2 up");
+    // 第一指继续拖选到 8：仍必须生效！
+    app6.dispatch_pointer(pointer(
+        Some(ed6),
+        PointerEventKind::Move,
+        Some(8),
+        PointerButtons::new(true, false, false),
+    ))
+    .expect("p1 move after p2 up");
+    assert_eq!(
+        selection(&app6, "editor"),
+        Some((2, 8)),
+        "concurrent second pointer down/up must not clobber pointer 1's active text drag"
+    );
+
+    // 7. 无按键悬停 Move（即使宿主误带旧 caret 提示）必须清除 `text_press` 且绝不扩展选区。
+    app6.dispatch_pointer(pointer(
+        Some(ed6),
+        PointerEventKind::Move,
+        Some(11),
+        PointerButtons::NONE,
+    ))
+    .expect("buttonless hover with stale caret");
+    assert_eq!(
+        selection(&app6, "editor"),
+        Some((2, 8)),
+        "buttonless hover move must never extend selection even when caret hint is present"
+    );
+
+    // 8. 可点击容器包裹多个 `<text-input>`：快速点容器 → 点 first → 点 second 各自保持单点；
+    //    在 first 上连续双击正常选词。
+    #[component]
+    fn ClickableContainerFixture() -> MountResult<MountPlan> {
+        let a = signal(String::from("alpha beta"));
+        let b = signal(String::from("gamma delta"));
+        view! {
+            <view aria:label="wrap" on:click={move |_| {}}>
+                <text-input aria:label="first" value={a} on:input={move |v: String| a.set(v)} />
+                <text-input aria:label="second" value={b} on:input={move |v: String| b.set(v)} />
+            </view>
+        }
+    }
+    let mut app8 = Runtime::with_clock(FakeClock::new());
+    app8.mount(|| view! { <ClickableContainerFixture /> })
+        .expect("mount clickable container");
+    let wrap = node(&app8, "wrap");
+    let first = node(&app8, "first");
+    let second = node(&app8, "second");
+    click_sequence(&mut app8, wrap, TextPressHint::default(), trailing());
+    let h_first = TextPressHint::new(Some(2), Some((0, 5)), Some((0, 10)));
+    let h_second = TextPressHint::new(Some(2), Some((0, 5)), Some((0, 11)));
+    click_sequence(&mut app8, first, h_first, trailing());
+    assert_eq!(
+        selection(&app8, "first"),
+        Some((2, 2)),
+        "first click into text-input right after clicking ancestor view must stay collapsed"
+    );
+    click_sequence(&mut app8, second, h_second, trailing());
+    assert_eq!(
+        selection(&app8, "second"),
+        Some((2, 2)),
+        "first click into sibling text-input inside clickable ancestor must stay collapsed"
+    );
+    click_sequence(&mut app8, second, h_second, trailing());
+    assert_eq!(
+        selection(&app8, "second"),
+        Some((0, 5)),
+        "second click on the same text-input selects its word"
+    );
+
+    // 9. `Shift`+双击自锚点 2（位于 `"alpha"` `(0, 5)` 内部）扩选到 `"beta"` `(6, 10)` 后，
+    //    再按住拖回 `"alpha"` 内部：caret=4 应扩展为 `(2, 5)`，caret=1 应反向扩展为 `(2, 0)`。
+    let mut app9 = Runtime::with_clock(FakeClock::new());
+    app9.mount(|| view! { <ShiftOutsideFixture /> })
+        .expect("mount shift anchor-inside");
+    let ed9 = node(&app9, "editor");
+    app9.focus("editor").expect("focus ed9");
+    app9.set_caret_node(ed9, 2).expect("anchor 2 inside alpha");
+    click_sequence(&mut app9, ed9, beta_hint, shift);
+    app9.dispatch_pointer(
+        pointer(
+            Some(ed9),
+            PointerEventKind::Down,
+            beta_hint.caret(),
+            PointerButtons::new(true, false, false),
+        )
+        .with_modifiers(shift),
+    )
+    .expect("shift dbl down");
+    press(&mut app9, ed9, beta_hint, shift);
+    assert_eq!(selection(&app9, "editor"), Some((2, 10)));
+    app9.dispatch_pointer(
+        pointer(
+            Some(ed9),
+            PointerEventKind::Move,
+            Some(4),
+            PointerButtons::new(true, false, false),
+        )
+        .with_modifiers(shift)
+        .with_drag_word(Some((0, 5))),
+    )
+    .expect("drag back into alpha right of anchor");
+    assert_eq!(
+        selection(&app9, "editor"),
+        Some((2, 5)),
+        "dragging back into anchor's word on right side of anchor 2 must select 2..5"
+    );
+    app9.dispatch_pointer(
+        pointer(
+            Some(ed9),
+            PointerEventKind::Move,
+            Some(1),
+            PointerButtons::new(true, false, false),
+        )
+        .with_modifiers(shift)
+        .with_drag_word(Some((0, 5))),
+    )
+    .expect("drag back into alpha left of anchor");
+    assert_eq!(
+        selection(&app9, "editor"),
+        Some((0, 2)),
+        "dragging back into anchor's word on left side of anchor 2 must select 0..2"
     );
 }

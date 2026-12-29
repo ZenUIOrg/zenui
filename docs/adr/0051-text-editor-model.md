@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
+superseded_by: [0101]
 ---
 
 # 文本编辑器模型：多行、内部滚动与输入变体
