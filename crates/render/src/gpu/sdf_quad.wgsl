@@ -64,12 +64,28 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     }
 
     let mode = in.extra.x;
-    // Mode 2.0: 2-stop sRGB 预乘线性渐变。
+    // Mode 2.0: 2-stop sRGB 预乘线性渐变（遵循 CSS `in srgb` 先在预乘 sRGB 插值，FP16 目标再经 IEC 61966-2-1
+    // 解码为线性光强以与 Tier-1 严格一致；8-bit 目标对平滑内部像素施加时域稳定 IGN TPDF 抖动，排除常量渐变与细边）。
+    // 离屏不透明度槽位通过未使用的 `in.border_widths.xy` 携带 `[-dx, -dy]`，使抖动相位严格锁定于场景空间。
     if mode > 1.5 && mode < 2.5 {
         let t = clamp(dot(pos, in.extra.yz) - in.extra.w, 0.0, 1.0);
         let c0_pm = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);
         let c1_pm = vec4<f32>(in.border_or_bg2.rgb * in.border_or_bg2.a, in.border_or_bg2.a);
-        return mix(c0_pm, c1_pm, t) * (cov_outer * clip_m);
+        let grad_srgb = mix(c0_pm, c1_pm, t);
+        let grad_pm = select(
+            grad_srgb,
+            premul_srgb_to_linear(grad_srgb),
+            target_is_linear_fp16(),
+        );
+        let eff_cov = cov_outer * clip_m;
+        let is_varying = any(abs(c1_pm - c0_pm) > vec4<f32>(1e-4));
+        let scene_px = pos + u_vp.origin_clip_offset.xy + in.border_widths.xy;
+        let dithered = select(
+            grad_pm,
+            apply_gradient_tpdf_dither(grad_pm, scene_px, eff_cov),
+            is_varying,
+        );
+        return dithered * eff_cov;
     }
 
     let bw = in.border_widths;

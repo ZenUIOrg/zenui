@@ -23,7 +23,7 @@ struct ImageVsIn {
     @location(3) radii: vec4<f32>,
     // 归一化源 UV 区间 [u0, v0, u1, v1]（含 `object-fit` 与 `source_crop`）
     @location(4) uv_rect: vec4<f32>,
-    // [use_linear (>0.5), alpha_mode (0=Premul, 1=Straight, 2=Opaque), orientation (0=TL,1=BL,2=R90,3=R180,4=R270), opacity]
+    // [use_linear (>0.5), alpha_mode (0=Premul, 1=Straight, 2=Opaque; +4.0 表示源纹理已是线性 FP16), orientation (0=TL,1=BL,2=R90,3=R180,4=R270), opacity]
     @location(5) params: vec4<f32>,
     // 半纹素 UV 夹紧边界 [min_u, min_v, max_u, max_v]，防止双线性采样越出 `source_crop`
     @location(6) uv_clamp: vec4<f32>,
@@ -113,16 +113,22 @@ fn fs_image(in: ImageVsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
+    let source_is_linear = in.params.y >= 3.5;
+    let alpha_mode = select(in.params.y, in.params.y - 4.0, source_is_linear);
+    let decode_srgb = target_is_linear_fp16() && !source_is_linear;
+
     var pm: vec4<f32>;
-    if in.params.y < 0.5 {
+    if alpha_mode < 0.5 {
         // Premultiplied
-        pm = texel;
-    } else if in.params.y < 1.5 {
+        pm = select(texel, premul_srgb_to_linear(texel), decode_srgb);
+    } else if alpha_mode < 1.5 {
         // Straight
-        pm = vec4<f32>(texel.rgb * texel.a, texel.a);
+        let rgb = select(texel.rgb, srgb_to_linear_vec3(texel.rgb), decode_srgb);
+        pm = vec4<f32>(rgb * texel.a, texel.a);
     } else {
         // Opaque
-        pm = vec4<f32>(texel.rgb, 1.0);
+        let rgb = select(texel.rgb, srgb_to_linear_vec3(texel.rgb), decode_srgb);
+        pm = vec4<f32>(rgb, 1.0);
     }
 
     let out_rgba = pm * cov;

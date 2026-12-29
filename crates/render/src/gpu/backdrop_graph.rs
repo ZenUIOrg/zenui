@@ -162,6 +162,10 @@ pub(super) fn execute_mask_page<R: CommandRecorder>(
                 let world = pt
                     .transforms
                     .world_with_offset(eff.transform_id, eff.local_offset);
+                sink.set_dither_origin([
+                    pt_task.task.dither_origin[0] - (pt_task.slot.x0 as f32),
+                    pt_task.task.dither_origin[1] - (pt_task.slot.y0 as f32),
+                ]);
                 let slot_base =
                     Affine::translate((f64::from(pt_task.slot.x0), f64::from(pt_task.slot.y0)))
                         * pt_task.task.slot_base_transform;
@@ -420,7 +424,8 @@ pub(super) fn render_frame_with_backdrops<R: CommandRecorder>(
         };
         ctx.glyph_fallbacks += encoded.glyph_fallbacks;
 
-        let bg_clear = sdf_pipeline::premul_clear_color(frame.palette.background);
+        let bg_clear =
+            sdf_pipeline::premul_clear_color_for_format(frame.palette.background, ctx.format);
         ctx.native.dispatch_plan_onto_target(
             ctx.recorder,
             target_tex_id,
@@ -733,6 +738,14 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                 surface_h as u16,
                 self.device_max,
             );
+            let [ra, rb, rc, rd, rtx, rty] = root_base_transform.as_coeffs();
+            if (ra - 1.0).abs() < 1e-5
+                && (rd - 1.0).abs() < 1e-5
+                && rb.abs() < 1e-5
+                && rc.abs() < 1e-5
+            {
+                sink.set_dither_origin([-(rtx as f32), -(rty as f32)]);
+            }
             crate::paint::encode_span_range(
                 root_span_idx,
                 chunk_start,
@@ -754,7 +767,8 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
         };
         self.glyph_fallbacks += encoded.glyph_fallbacks;
 
-        let clear_target = is_first.then(|| sdf_pipeline::premul_clear_color(clear_rgba));
+        let clear_target =
+            is_first.then(|| sdf_pipeline::premul_clear_color_for_format(clear_rgba, self.format));
         self.native.dispatch_plan_onto_target(
             self.recorder,
             Some(dst_tex_id),
@@ -1099,6 +1113,7 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                 Affine::IDENTITY,
                 EdgeMode::Transparent,
             );
+            let is_linear_fp16 = self.format == TextureFormat::Rgba16Float;
             let mut scheduled: Vec<ScheduledPass> = Vec::new();
             let role = if task.has_mask {
                 if task.ops.is_empty() {
@@ -1110,6 +1125,7 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                         task.scale_y,
                         task.offset_sign_x,
                         task.offset_sign_y,
+                        is_linear_fp16,
                         slot,
                         None,
                         EdgeMode::Transparent,
@@ -1125,6 +1141,7 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                     task.scale_y,
                     task.offset_sign_x,
                     task.offset_sign_y,
+                    is_linear_fp16,
                     slot,
                     Some(TexRole::LevelOutput),
                     EdgeMode::Transparent,
@@ -1299,6 +1316,7 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                     pt.task.scale_y,
                     pt.task.offset_sign_x,
                     pt.task.offset_sign_y,
+                    self.format == TextureFormat::Rgba16Float,
                     pt.slot,
                     Some(TexRole::LevelOutput),
                     EdgeMode::Clamp,

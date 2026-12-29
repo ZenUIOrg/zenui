@@ -44,32 +44,32 @@ float active_clip_mask_coverage(
     constant ViewportUniform& u_vp,
     metal::texture2d<float, metal::access::sample> t_clip_mask
 ) {
-    bool local_1 = {};
     bool local_2 = {};
     bool local_3 = {};
+    bool local_4 = {};
     uint _e4 = u_vp.params.y;
     if (_e4 == 0u) {
         return 1.0;
     }
     metal::float4 r_1 = u_vp.clip_mask_rect;
     if (!((pos.x < r_1.x))) {
-        local_1 = pos.y < r_1.y;
-    } else {
-        local_1 = true;
-    }
-    bool _e21 = local_1;
-    if (!(_e21)) {
-        local_2 = pos.x >= r_1.z;
+        local_2 = pos.y < r_1.y;
     } else {
         local_2 = true;
     }
-    bool _e29 = local_2;
-    if (!(_e29)) {
-        local_3 = pos.y >= r_1.w;
+    bool _e21 = local_2;
+    if (!(_e21)) {
+        local_3 = pos.x >= r_1.z;
     } else {
         local_3 = true;
     }
-    bool _e37 = local_3;
+    bool _e29 = local_3;
+    if (!(_e29)) {
+        local_4 = pos.y >= r_1.w;
+    } else {
+        local_4 = true;
+    }
+    bool _e37 = local_4;
     if (_e37) {
         return 0.0;
     }
@@ -108,23 +108,23 @@ float corner_spandrel_area(
     float v0_,
     float r
 ) {
-    bool local_4 = {};
     bool local_5 = {};
     bool local_6 = {};
+    bool local_7 = {};
     float area = {};
     float seg = {};
     if (!((r <= 0.000001))) {
-        local_4 = s1_ <= s0_;
-    } else {
-        local_4 = true;
-    }
-    bool _e14 = local_4;
-    if (!(_e14)) {
-        local_5 = t1_ <= t0_;
+        local_5 = s1_ <= s0_;
     } else {
         local_5 = true;
     }
-    bool _e20 = local_5;
+    bool _e14 = local_5;
+    if (!(_e14)) {
+        local_6 = t1_ <= t0_;
+    } else {
+        local_6 = true;
+    }
+    bool _e20 = local_6;
     if (_e20) {
         return 0.0;
     }
@@ -136,11 +136,11 @@ float corner_spandrel_area(
     float ct0_ = swap ? s0_ : t0_;
     float ct1_ = swap ? s1_ : t1_;
     if (!((cu1_ <= cu0_))) {
-        local_6 = ct1_ <= ct0_;
+        local_7 = ct1_ <= ct0_;
     } else {
-        local_6 = true;
+        local_7 = true;
     }
-    bool _e41 = local_6;
+    bool _e41 = local_7;
     if (_e41) {
         return 0.0;
     }
@@ -187,14 +187,14 @@ float shape_box_area(
     metal::float4 rect_1,
     metal::float4 radii
 ) {
-    bool local_7 = {};
+    bool local_8 = {};
     float cut = 0.0;
     if (!((xhi <= xlo))) {
-        local_7 = yhi <= ylo;
+        local_8 = yhi <= ylo;
     } else {
-        local_7 = true;
+        local_8 = true;
     }
-    bool _e12 = local_7;
+    bool _e12 = local_8;
     if (_e12) {
         return 0.0;
     }
@@ -236,13 +236,13 @@ float shape_coverage_clipped(
     metal::float4 clip_rect,
     metal::float4 radii_1
 ) {
-    bool local_8 = {};
+    bool local_9 = {};
     if (!((rect_2.z <= rect_2.x))) {
-        local_8 = rect_2.w <= rect_2.y;
+        local_9 = rect_2.w <= rect_2.y;
     } else {
-        local_8 = true;
+        local_9 = true;
     }
-    bool _e14 = local_8;
+    bool _e14 = local_9;
     if (_e14) {
         return 0.0;
     }
@@ -252,6 +252,122 @@ float shape_coverage_clipped(
     float yhi_1 = metal::min(pos_2.y + 0.5, metal::min(rect_2.w, clip_rect.w));
     float _e44 = shape_box_area(xlo_1, xhi_1, ylo_1, yhi_1, rect_2, radii_1);
     return _e44;
+}
+
+bool target_is_linear_fp16_(
+    constant ViewportUniform& u_vp
+) {
+    uint _e3 = u_vp.params.w;
+    return (_e3 & 1u) != 0u;
+}
+
+float srgb_to_linear_channel(
+    float x
+) {
+    float ax = metal::abs(x);
+    float lin = (ax <= 0.04045) ? (ax / 12.92) : metal::pow((ax + 0.055) / 1.055, 2.4);
+    return (x < 0.0) ? -(lin) : lin;
+}
+
+metal::float3 srgb_to_linear_vec3_(
+    metal::float3 v
+) {
+    float _e2 = srgb_to_linear_channel(v.x);
+    float _e4 = srgb_to_linear_channel(v.y);
+    float _e6 = srgb_to_linear_channel(v.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+metal::float4 premul_srgb_to_linear(
+    metal::float4 pm_1
+) {
+    if (pm_1.w <= 0.000001) {
+        return metal::float4(0.0, 0.0, 0.0, 0.0);
+    }
+    metal::float3 straight = pm_1.xyz / metal::float3(pm_1.w);
+    metal::float3 _e13 = srgb_to_linear_vec3_(straight);
+    return metal::float4(_e13 * pm_1.w, pm_1.w);
+}
+
+float linear_to_srgb_channel(
+    float x_1
+) {
+    float c = metal::clamp(x_1, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return (1.055 * metal::pow(c, 0.41666666)) - 0.055;
+}
+
+metal::float3 linear_to_srgb_vec3_(
+    metal::float3 v_1
+) {
+    float _e2 = linear_to_srgb_channel(v_1.x);
+    float _e4 = linear_to_srgb_channel(v_1.y);
+    float _e6 = linear_to_srgb_channel(v_1.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+float tpdf_dither_8bit(
+    metal::float2 scene_px
+) {
+    metal::float2 p = metal::floor(scene_px);
+    float u = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
+    float tri = (u < 0.5) ? (metal::sqrt(metal::max(2.0 * u, 0.0)) - 1.0) : (1.0 - metal::sqrt(metal::max(2.0 * (1.0 - u), 0.0)));
+    return tri * 0.0019607844;
+}
+
+metal::float4 apply_gradient_tpdf_dither(
+    metal::float4 pm_2,
+    metal::float2 scene_px_1,
+    float cov,
+    constant ViewportUniform& u_vp
+) {
+    bool local_10 = {};
+    bool local_11 = {};
+    bool local_12 = {};
+    bool local_13 = {};
+    bool local_14 = {};
+    bool _e3 = target_is_linear_fp16_(u_vp);
+    if (!(_e3)) {
+        local_10 = cov < 0.999;
+    } else {
+        local_10 = true;
+    }
+    bool _e10 = local_10;
+    if (!(_e10)) {
+        local_11 = pm_2.w <= 0.0001;
+    } else {
+        local_11 = true;
+    }
+    bool _e18 = local_11;
+    if (_e18) {
+        return pm_2;
+    }
+    float _e19 = tpdf_dither_8bit(scene_px_1);
+    float hi = pm_2.w - 0.0001;
+    if (pm_2.x > 0.0001) {
+        local_12 = pm_2.x < hi;
+    } else {
+        local_12 = false;
+    }
+    bool _e36 = local_12;
+    float r_6 = _e36 ? metal::clamp(pm_2.x + _e19, 0.0, pm_2.w) : pm_2.x;
+    if (pm_2.y > 0.0001) {
+        local_13 = pm_2.y < hi;
+    } else {
+        local_13 = false;
+    }
+    bool _e51 = local_13;
+    float g = _e51 ? metal::clamp(pm_2.y + _e19, 0.0, pm_2.w) : pm_2.y;
+    if (pm_2.z > 0.0001) {
+        local_14 = pm_2.z < hi;
+    } else {
+        local_14 = false;
+    }
+    bool _e66 = local_14;
+    float b_1 = _e66 ? metal::clamp(pm_2.z + _e19, 0.0, pm_2.w) : pm_2.z;
+    return metal::float4(r_6, g, b_1, pm_2.w);
 }
 
 metal::float2 orient_uv(
@@ -348,39 +464,54 @@ fragment fs_imageOutput fs_image(
 , metal::sampler s_linear [[sampler(1)]]
 ) {
     const ImageVsOut in_1 = { position, varyings_1.local_uv, {}, varyings_1.bounds, varyings_1.clip_rect_1, varyings_1.content_bounds, varyings_1.radii_2, varyings_1.uv_rect, varyings_1.params, varyings_1.uv_clamp };
-    metal::float4 pm = {};
     bool local = {};
+    metal::float4 pm = {};
+    bool local_1 = {};
     metal::float4 eff_clip = metal::float4(metal::max(in_1.bounds.x, in_1.clip_rect.x), metal::max(in_1.bounds.y, in_1.clip_rect.y), metal::min(in_1.bounds.z, in_1.clip_rect.z), metal::min(in_1.bounds.w, in_1.clip_rect.w));
     float _e26 = shape_coverage_clipped(in_1.position.xy, in_1.content_bounds, eff_clip, in_1.radii);
     float _e35 = active_clip_mask_coverage(in_1.position.xy, u_vp, t_clip_mask);
-    float cov = (_e26 * metal::clamp(in_1.params.w, 0.0, 1.0)) * _e35;
+    float cov_1 = (_e26 * metal::clamp(in_1.params.w, 0.0, 1.0)) * _e35;
     metal::float2 _e45 = orient_uv(metal::clamp(in_1.local_uv, metal::float2(0.0), metal::float2(1.0)), in_1.params.z);
     metal::float2 raw_uv = metal::mix(in_1.uv_rect.xy, in_1.uv_rect.zw, _e45);
     metal::float2 clamped_uv = metal::clamp(raw_uv, in_1.uv_clamp.xy, in_1.uv_clamp.zw);
     metal::float4 s_near = t_image.sample(s_nearest, clamped_uv);
     metal::float4 s_lin = t_image.sample(s_linear, clamped_uv);
     metal::float4 texel = (in_1.params.x > 0.5) ? s_lin : s_near;
-    if (cov <= 0.0) {
+    if (cov_1 <= 0.0) {
         metal::discard_fragment();
     }
-    if (in_1.params.y < 0.5) {
-        pm = texel;
-    } else {
-        if (in_1.params.y < 1.5) {
-            pm = metal::float4(texel.xyz * texel.w, texel.w);
-        } else {
-            pm = metal::float4(texel.xyz, 1.0);
-        }
-    }
-    metal::float4 _e86 = pm;
-    metal::float4 out_rgba = _e86 * cov;
-    if (out_rgba.w <= 0.0) {
-        local = metal::max(out_rgba.x, metal::max(out_rgba.y, out_rgba.z)) <= 0.0;
+    bool source_is_linear = in_1.params.y >= 3.5;
+    float alpha_mode = source_is_linear ? (in_1.params.y - 4.0) : in_1.params.y;
+    bool _e80 = target_is_linear_fp16_(u_vp);
+    if (_e80) {
+        local = !(source_is_linear);
     } else {
         local = false;
     }
-    bool _e101 = local;
-    if (_e101) {
+    bool decode_srgb = local;
+    if (alpha_mode < 0.5) {
+        metal::float4 _e89 = premul_srgb_to_linear(texel);
+        pm = decode_srgb ? _e89 : texel;
+    } else {
+        if (alpha_mode < 1.5) {
+            metal::float3 _e95 = srgb_to_linear_vec3_(texel.xyz);
+            metal::float3 rgb = decode_srgb ? _e95 : texel.xyz;
+            pm = metal::float4(rgb * texel.w, texel.w);
+        } else {
+            metal::float3 _e103 = srgb_to_linear_vec3_(texel.xyz);
+            metal::float3 rgb_1 = decode_srgb ? _e103 : texel.xyz;
+            pm = metal::float4(rgb_1, 1.0);
+        }
+    }
+    metal::float4 _e107 = pm;
+    metal::float4 out_rgba = _e107 * cov_1;
+    if (out_rgba.w <= 0.0) {
+        local_1 = metal::max(out_rgba.x, metal::max(out_rgba.y, out_rgba.z)) <= 0.0;
+    } else {
+        local_1 = false;
+    }
+    bool _e122 = local_1;
+    if (_e122) {
         metal::discard_fragment();
     }
     return fs_imageOutput { out_rgba };

@@ -905,10 +905,12 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
         let mut persistent = PersistentTarget::new();
         let sample_str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-        for frame_i in 0..24_u32 {
-            let sz = 68 + frame_i * 4; // 68px..=160px 逐帧填充超过 4 页 MaskR8 触发跨帧 LRU 驱逐
+        for frame_i in 0..96_u32 {
+            // 使用 <= 64px 的 96 档 0.125px 步进字号（52.0..=63.875px，确保留在 Path A MaskR8 池），
+            // 累计占满 > 4 页（> 4M 像素）触发真实跨帧 LRU 驱逐。
+            let sz = 52.0 + (frame_i as f32) * 0.125;
             let css = format!(
-                "width: 768px; height: 512px; background-color: #ffffff; font-size: {sz}px; color: #000000; overflow: hidden"
+                "width: 768px; height: 512px; background-color: #ffffff; font-size: {sz:.3}px; color: #000000; overflow: hidden"
             );
             let snap = css_text_snapshot(sample_str, &css);
             let vp = Viewport::new(768.0, 512.0, 1.0).expect("vp");
@@ -1165,11 +1167,11 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
         let mut persistent = PersistentTarget::new();
         let filler = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
-        // 先用大字号撑满全部 4 页 MaskR8。
-        for frame_i in 0..20_u32 {
-            let sz = 80 + frame_i * 4;
+        // 先用 <= 64px Path A 字号（52.0..=63.875px）撑满全部 4 页 MaskR8。
+        for frame_i in 0..96_u32 {
+            let sz = 52.0 + (frame_i as f32) * 0.125;
             let css = format!(
-                "width: 768px; height: 512px; background-color: #ffffff; font-size: {sz}px; color: #000000; overflow: hidden"
+                "width: 768px; height: 512px; background-color: #ffffff; font-size: {sz:.3}px; color: #000000; overflow: hidden"
             );
             let snap = css_text_snapshot(filler, &css);
             let vp = Viewport::new(768.0, 512.0, 1.0).expect("vp");

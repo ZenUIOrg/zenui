@@ -247,6 +247,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
     let mut hot_scratch = SdfPlannerScratch::default();
     let mut hot_batches = SdfBatchBuffers::default();
     let mut hot_atlas = SdfMaskAtlas::new();
+    let mut hot_slug = SlugGlyphCache::new();
     let mut hot_opacity = SdfOpacityScratch::new();
     let empty_filters = HashMap::new();
     let fmt = zenui_gpu::TextureFormat::Bgra8Unorm;
@@ -259,6 +260,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
     let _ = paint.prepare(&sc1);
     let frame1 = paint.frame().expect("frame1");
     hot_atlas.begin_frame();
+    hot_slug.begin_frame();
     let p1 = plan_hybrid_frame(
         frame1,
         1.0,
@@ -271,6 +273,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
         None,
         false,
         &mut hot_atlas,
+        &mut hot_slug,
         &mut hot_opacity,
         &mut hot_scratch,
         &mut hot_batches,
@@ -298,6 +301,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
             .expect("spinner frame must produce partial encode plan");
 
         hot_atlas.begin_frame();
+        hot_slug.begin_frame();
         let hot = plan_hybrid_frame(
             frame,
             1.0,
@@ -310,6 +314,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
             Some(&partial),
             true,
             &mut hot_atlas,
+            &mut hot_slug,
             &mut hot_opacity,
             &mut hot_scratch,
             &mut hot_batches,
@@ -319,8 +324,10 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
         let mut cold_scratch = SdfPlannerScratch::default();
         let mut cold_batches = SdfBatchBuffers::default();
         let mut cold_atlas = SdfMaskAtlas::new();
+        let mut cold_slug = SlugGlyphCache::new();
         let mut cold_opacity = SdfOpacityScratch::new();
         cold_atlas.begin_frame();
+        cold_slug.begin_frame();
         let cold = plan_hybrid_frame(
             frame,
             1.0,
@@ -333,6 +340,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
             Some(&partial),
             true,
             &mut cold_atlas,
+            &mut cold_slug,
             &mut cold_opacity,
             &mut cold_scratch,
             &mut cold_batches,
@@ -467,6 +475,7 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
     let mut hot_scratch = SdfPlannerScratch::default();
     let mut hot_batches = SdfBatchBuffers::default();
     let mut hot_atlas = SdfMaskAtlas::new();
+    let mut hot_slug = SlugGlyphCache::new();
     let mut hot_opacity = SdfOpacityScratch::new();
     let empty_filters = HashMap::new();
     let fmt = zenui_gpu::TextureFormat::Bgra8Unorm;
@@ -479,6 +488,7 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
     let _ = paint.prepare(&sc1);
     let frame1 = paint.frame().expect("frame1");
     hot_atlas.begin_frame();
+    hot_slug.begin_frame();
     let _ = plan_hybrid_frame(
         frame1,
         1.0,
@@ -491,6 +501,7 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
         None,
         false,
         &mut hot_atlas,
+        &mut hot_slug,
         &mut hot_opacity,
         &mut hot_scratch,
         &mut hot_batches,
@@ -531,6 +542,7 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
             .expect("spinner frame must produce partial encode plan");
 
         hot_atlas.begin_frame();
+        hot_slug.begin_frame();
         let hot = plan_hybrid_frame(
             frame,
             1.0,
@@ -543,6 +555,7 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
             Some(&partial),
             true,
             &mut hot_atlas,
+            &mut hot_slug,
             &mut hot_opacity,
             &mut hot_scratch,
             &mut hot_batches,
@@ -552,8 +565,10 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
         let mut cold_scratch = SdfPlannerScratch::default();
         let mut cold_batches = SdfBatchBuffers::default();
         let mut cold_atlas = SdfMaskAtlas::new();
+        let mut cold_slug = SlugGlyphCache::new();
         let mut cold_opacity = SdfOpacityScratch::new();
         cold_atlas.begin_frame();
+        cold_slug.begin_frame();
         let cold = plan_hybrid_frame(
             frame,
             1.0,
@@ -566,6 +581,7 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
             Some(&partial),
             true,
             &mut cold_atlas,
+            &mut cold_slug,
             &mut cold_opacity,
             &mut cold_scratch,
             &mut cold_batches,

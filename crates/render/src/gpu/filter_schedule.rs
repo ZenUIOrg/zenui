@@ -41,6 +41,7 @@ fn coalesce_ops(
     scale_y: f32,
     sign_x: f32,
     sign_y: f32,
+    is_linear_fp16: bool,
 ) -> Vec<CoalescedStep> {
     let mut steps = Vec::new();
     let mut pending_colors: Vec<PackedColorOp> = Vec::new();
@@ -85,12 +86,7 @@ fn coalesce_ops(
                     dy: offset_y.to_f32_px() * scale_y * sign_y,
                     sigma_x: r * scale_x,
                     sigma_y: r * scale_y,
-                    rgba: [
-                        f32::from(color.0[0]) / 255.0,
-                        f32::from(color.0[1]) / 255.0,
-                        f32::from(color.0[2]) / 255.0,
-                        f32::from(color.0[3]) / 255.0,
-                    ],
+                    rgba: super::sdf_pipeline::rgba_to_target_f32(color.0, is_linear_fp16),
                 });
             }
             _ => {}
@@ -120,6 +116,7 @@ pub(super) fn schedule_slot_passes_with_edge(
     scale_y: f32,
     sign_x: f32,
     sign_y: f32,
+    is_linear_fp16: bool,
     slot: AtlasSlot,
     final_dst: Option<TexRole>,
     edge: EdgeMode,
@@ -127,7 +124,7 @@ pub(super) fn schedule_slot_passes_with_edge(
     staging: &mut UniformStaging,
     out: &mut Vec<ScheduledPass>,
 ) -> TexRole {
-    let steps = coalesce_ops(ops, scale_x, scale_y, sign_x, sign_y);
+    let steps = coalesce_ops(ops, scale_x, scale_y, sign_x, sign_y, is_linear_fp16);
     if steps.is_empty() {
         if let Some(target_role) = final_dst {
             let u_off =

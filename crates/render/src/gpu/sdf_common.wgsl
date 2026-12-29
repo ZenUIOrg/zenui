@@ -1,12 +1,13 @@
 // ZenUI 原生 GPU 实例化 SDF 公共几何与闭式覆盖率模块。
 //
-// 所有颜色输入均为直通 RGBA [0..1]，片段输出预乘 RGBA [0..1]，与 Tier-1 原生矢量管线共享同一 sRGB/Unorm
-// 目标视图语义及 `PREMULTIPLIED_ALPHA_BLENDING` 管线状态。
+// 颜色输入按渲染目标双轨（`u_vp.params.w` bit 0）区分：8-bit `LegacySrgb8` 目标直通 sRGB `[0..1]`，
+// `LinearExtendedFP16`（`Rgba16Float`）目标承载扩展线性 BT.709/sRGB 原色（含 Display P3 负值与 HDR > 1.0）；
+// 片段统一输出预乘 RGBA，与 Tier-1 原生矢量管线共享同一目标视图语义及 `PREMULTIPLIED_ALPHA_BLENDING` 管线状态。
 
 struct ViewportUniform {
     // [2.0 / target_w, 2.0 / target_h, target_w, target_h]
     scale_size: vec4<f32>,
-    // [cap_steps (=16u), clip_mask_enabled (0u/1u), lut_tex_width_bits, 0]
+    // [cap_steps (=16u), clip_mask_enabled (0u/1u), lut_tex_width_bits, flags (bit 0 = is_linear_fp16)]
     params: vec4<u32>,
     // 预乘背景清屏色，供零 scratch 局部裁剪清屏管线直接复用同一视口 UBO。
     clear_color: vec4<f32>,
@@ -215,4 +216,82 @@ fn shape_coverage_clipped(
     let ylo = max(pos.y - 0.5, max(rect.y, clip_rect.y));
     let yhi = min(pos.y + 0.5, min(rect.w, clip_rect.w));
     return shape_box_area(xlo, xhi, ylo, yhi, rect, radii);
+}
+
+// 当前渲染目标是否为 `LinearExtendedFP16`（`Rgba16Float`）线性工作空间。
+fn target_is_linear_fp16() -> bool {
+    return (u_vp.params.w & 1u) != 0u;
+}
+
+// 精确 IEC 61966-2-1 扩展 sRGB -> 线性传递函数（对称保号，完整保留 Display P3 负值与 HDR > 1.0）。
+fn srgb_to_linear_channel(x: f32) -> f32 {
+    let ax = abs(x);
+    let lin = select(pow((ax + 0.055) / 1.055, 2.4), ax / 12.92, ax <= 0.04045);
+    return select(lin, -lin, x < 0.0);
+}
+
+fn srgb_to_linear_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(v.r),
+        srgb_to_linear_channel(v.g),
+        srgb_to_linear_channel(v.b),
+    );
+}
+
+// 将 sRGB 编码预乘像素转为线性工作空间预乘像素（仅用于 `Rgba16Float` 目标消费 8-bit sRGB 源）。
+fn premul_srgb_to_linear(pm: vec4<f32>) -> vec4<f32> {
+    if pm.a <= 1e-6 {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let straight = pm.rgb / pm.a;
+    return vec4<f32>(srgb_to_linear_vec3(straight) * pm.a, pm.a);
+}
+
+// 精确 IEC 61966-2-1 线性 -> sRGB 传递函数（输入已夹紧至 [0, 1]）。
+fn linear_to_srgb_channel(x: f32) -> f32 {
+    let c = clamp(x, 0.0, 1.0);
+    if c <= 0.0031308 {
+        return c * 12.92;
+    }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_channel(v.r),
+        linear_to_srgb_channel(v.g),
+        linear_to_srgb_channel(v.b),
+    );
+}
+
+// 时域稳定场景空间 IGN -> 精确对称零均值 TPDF（三角分布）8-bit 抖动，严格落于 [-0.5/255, +0.5/255]。
+//
+// 对单个 IGN 均匀样本 `u ∈ [0, 1)` 做精确逆 CDF 三角重映射，避免平移 IGN 相位线性相关导致的双峰退化；
+// 仅依赖场景空间整数像素坐标 `floor(scene_px)`（无帧序种子），保证静态帧零闪烁且全帧/局部提交 0-LSB 一致。
+fn tpdf_dither_8bit(scene_px: vec2<f32>) -> f32 {
+    let p = floor(scene_px);
+    let u = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+    let tri = select(
+        1.0 - sqrt(max(2.0 * (1.0 - u), 0.0)),
+        sqrt(max(2.0 * u, 0.0)) - 1.0,
+        u < 0.5,
+    );
+    return tri * (0.5 / 255.0);
+}
+
+// 仅对 8-bit UNORM 目标上平滑渐变内部非端点通道施加 ±0.5 LSB 时域稳定 TPDF 抖动：
+// - 自动跳过 `LinearExtendedFP16`（`Rgba16Float`）目标，防止向线性暗部注入放大后的 sRGB 噪点；
+// - 显式排除抗锯齿细边（`cov < 0.999`）、纯透明像素与文本管线；
+// - 保护 0 与 `a` 端点不被扰动，同时严格保持预乘不变量 `0 <= rgb <= a`。
+fn apply_gradient_tpdf_dither(pm: vec4<f32>, scene_px: vec2<f32>, cov: f32) -> vec4<f32> {
+    if target_is_linear_fp16() || cov < 0.999 || pm.a <= 1e-4 {
+        return pm;
+    }
+    let d = tpdf_dither_8bit(scene_px);
+    let eps = 1e-4;
+    let hi = pm.a - eps;
+    let r = select(pm.r, clamp(pm.r + d, 0.0, pm.a), pm.r > eps && pm.r < hi);
+    let g = select(pm.g, clamp(pm.g + d, 0.0, pm.a), pm.g > eps && pm.g < hi);
+    let b = select(pm.b, clamp(pm.b + d, 0.0, pm.a), pm.b > eps && pm.b < hi);
+    return vec4<f32>(r, g, b, pm.a);
 }

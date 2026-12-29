@@ -375,6 +375,7 @@ pub(super) fn plan_backdrop_task(
         quality,
         ops,
         has_mask: false,
+        dither_origin: [x0 as f32, y0 as f32],
         is_nested_backdrop_root: false,
     })
 }

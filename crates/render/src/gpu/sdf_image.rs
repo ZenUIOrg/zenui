@@ -26,8 +26,8 @@ use super::aot_shaders;
 use super::atlas_pool::SharedAtlasSamplers;
 use super::sdf_backdrop::all_rounded_clips_contain;
 use super::sdf_foreground::ForegroundPrim;
-use super::sdf_pipeline::QuadInstance;
-use super::sdf_planner::{circular_phys_radii, intersect_rect4, rgba_to_f32};
+use super::sdf_pipeline::{QuadInstance, rgba_to_target_f32};
+use super::sdf_planner::{circular_phys_radii, intersect_rect4};
 use super::{ImageTextureStats, RenderError, RenderPalette};
 use crate::image::{ImageAsset, ImageElement, ImageHandle};
 use crate::paint::{CornerRadii, PaintFrame};
@@ -362,7 +362,17 @@ pub(super) fn encode_external_surface_lease_draw(
         uv_rect,
         params: [
             if use_linear { 1.0 } else { 0.0 },
-            encode_alpha_mode(desc.alpha_mode),
+            encode_alpha_mode(desc.alpha_mode)
+                + if desc.format.is_srgb()
+                    || matches!(
+                        desc.color_space,
+                        ColorSpace::LinearScRgb | ColorSpace::LinearEdr
+                    )
+                {
+                    4.0
+                } else {
+                    0.0
+                },
             encode_orientation(desc.orientation),
             opacity.clamp(0.0, 1.0),
         ],
@@ -445,6 +455,7 @@ pub(super) fn emit_image_foreground(
     sy: f32,
     tx: f32,
     ty: f32,
+    target_is_linear_fp16: bool,
     clip_phys: [f32; 4],
     rounded_clips: &[([f32; 4], [f32; 4])],
     style: ResolvedStyle,
@@ -572,8 +583,8 @@ pub(super) fn emit_image_foreground(
         clip_rect: clip_phys,
         radii: phys_radii,
         border_widths: [0.5 * sy, 0.5 * sx, 0.5 * sy, 0.5 * sx],
-        bg_color: rgba_to_f32(palette.control),
-        border_or_bg2: rgba_to_f32(palette.border),
+        bg_color: rgba_to_target_f32(palette.control, target_is_linear_fp16),
+        border_or_bg2: rgba_to_target_f32(palette.border, target_is_linear_fp16),
         extra: [0.0; 4],
     });
     prims.push(ForegroundPrim::Quad(qi));
