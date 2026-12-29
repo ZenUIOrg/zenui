@@ -90,6 +90,7 @@ struct Win10DwmFallback {
     vblank_done: Arc<SendHandle>,
     requested_gen: Arc<AtomicU64>,
     completed_gen: Arc<AtomicU64>,
+    last_ok: Arc<AtomicBool>,
     wait_lock: Mutex<()>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -105,12 +106,14 @@ impl Win10DwmFallback {
         let vblank_done = Arc::new(SendHandle(done_raw));
         let requested_gen = Arc::new(AtomicU64::new(0));
         let completed_gen = Arc::new(AtomicU64::new(0));
+        let last_ok = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
 
         let wake_bg = Arc::clone(&wake_worker);
         let done_bg = Arc::clone(&vblank_done);
         let req_bg = Arc::clone(&requested_gen);
         let comp_bg = Arc::clone(&completed_gen);
+        let ok_bg = Arc::clone(&last_ok);
         let stop_bg = Arc::clone(&stop);
 
         let worker = thread::Builder::new()
@@ -129,10 +132,11 @@ impl Win10DwmFallback {
                     if comp_bg.load(Ordering::Acquire) >= target {
                         continue;
                     }
-                    // SAFETY: 在独立后台线程执行 `DwmFlush`，绝不阻塞 UI 主线程；无桌面合成环境时忽略错误。
-                    let _ = unsafe { DwmFlush() };
+                    // SAFETY: 在独立后台线程执行 `DwmFlush`，绝不阻塞 UI 主线程；真实记录调用成败。
+                    let flushed = unsafe { DwmFlush() }.is_ok();
+                    ok_bg.store(flushed, Ordering::Release);
                     comp_bg.store(target, Ordering::Release);
-                    // SAFETY: 通知等待方本次请求代际的 VBlank 已完成。
+                    // SAFETY: 通知等待方本次请求代际的 VBlank 等待已结算。
                     let _ = unsafe { SetEvent(done_bg.0) };
                 }
             })
@@ -143,6 +147,7 @@ impl Win10DwmFallback {
             vblank_done,
             requested_gen,
             completed_gen,
+            last_ok,
             wait_lock: Mutex::new(()),
             stop,
             worker: Some(worker),
@@ -160,14 +165,22 @@ impl Win10DwmFallback {
         let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
         loop {
             if self.completed_gen.load(Ordering::Acquire) >= target {
-                return ClockWaitOutcome::CompositorTick;
+                return if self.last_ok.load(Ordering::Acquire) {
+                    ClockWaitOutcome::CompositorTick
+                } else {
+                    ClockWaitOutcome::Failed
+                };
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let wait_ms = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
             // SAFETY: 在剩余截止预算内等待后台 `DwmFlush` 完成事件。
             let res = unsafe { WaitForSingleObject(self.vblank_done.0, wait_ms) };
             if self.completed_gen.load(Ordering::Acquire) >= target {
-                return ClockWaitOutcome::CompositorTick;
+                return if self.last_ok.load(Ordering::Acquire) {
+                    ClockWaitOutcome::CompositorTick
+                } else {
+                    ClockWaitOutcome::Failed
+                };
             }
             if res == WAIT_TIMEOUT || remaining.is_zero() {
                 return ClockWaitOutcome::Timeout;

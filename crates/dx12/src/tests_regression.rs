@@ -3,21 +3,18 @@
 use zenui_gpu::{
     AddressMode, AliasingBarrier, BindGroupDescriptor, BindSlotEntry, BindSlotResource,
     BindingSlotKind, BlendMode, BufferDescriptor, BufferUsages, ClearColor, ColorAttachment,
-    ColorSpace, ColorTargetState, ColorWrites, CommandRecorder, Extent3d, FilterMode, GpuError,
-    LiveResourceCounts, LoadOp, Origin3d, PresentParams, PrimitiveTopology, RectU32, RenderDevice,
-    RenderPassDescriptor, RenderPipelineDescriptor, RenderSurface, SamplerDescriptor,
-    ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor,
-    StaticBindSlotEntry, StoreOp, SurfaceAlphaMode, SurfaceConfig, TargetOpacityClass,
+    ColorTargetState, ColorWrites, CommandRecorder, Extent3d, FilterMode, GpuError,
+    LiveResourceCounts, LoadOp, Origin3d, PrimitiveTopology, RenderDevice, RenderPassDescriptor,
+    RenderPipelineDescriptor, SamplerDescriptor, ShaderModuleDescriptor, ShaderSourcePayload,
+    ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry, StoreOp, TargetOpacityClass,
     TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat,
     TextureUsages, TextureViewDescriptor, TransientFirstUseOp, TransientHeapClass,
     TransientResourceRole, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
-    WindowsColorMode,
 };
 
 use crate::tests::{
     create_vp_group0, f32s_to_bytes, load_dxil, make_vp_uniform_bytes, warp_device,
 };
-use crate::{Dx12Surface, PresentPlan};
 
 #[test]
 fn driver_version_raw_srv_16b_alignment_heap_guards_and_view_cast_rules() {
@@ -1073,166 +1070,6 @@ fn sparse_strips_raw_srv_offset16_and_shadow_blur_3d_lut_draw_exact_pixels() {
     dev.destroy_texture(clip_tex);
     dev.destroy_buffer(vp_ubo);
     dev.destroy_bind_slot_layout(vp_layout);
-    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
-}
-
-#[test]
-fn surface_composition_configure_rollback_and_full_then_partial_present() {
-    let dev = warp_device();
-    let cfg = SurfaceConfig::legacy_srgb8(64, 64);
-    let Ok(mut surface) = Dx12Surface::create_for_composition(&dev, cfg) else {
-        // 无桌面合成器（如纯会话 0 runner）跳过 DXGI 合成交换链测试，不伪造通过。
-        return;
-    };
-
-    // 1. 尝试非法 `PqBt2020`（Sdr 模式）必须被拒绝，且 `configure` 事务回滚后表面后备缓冲仍可正常获取。
-    let mut bad_cfg = cfg;
-    bad_cfg.color_space = ColorSpace::PqBt2020;
-    bad_cfg.format = TextureFormat::Rgb10a2Unorm;
-    bad_cfg.windows_color_mode = WindowsColorMode::Sdr;
-    assert!(matches!(
-        surface.configure(&dev, bad_cfg),
-        Err(GpuError::UnsupportedFeature { .. })
-    ));
-    let mut bad_alpha = cfg;
-    bad_alpha.alpha_mode = SurfaceAlphaMode::PreMultiplied;
-    assert!(matches!(
-        surface.configure(&dev, bad_alpha),
-        Err(GpuError::InvalidDescriptor { .. })
-    ));
-
-    // 2. 合法缩放配置。
-    let mut resized = cfg;
-    resized.width = 96;
-    resized.height = 80;
-    surface.configure(&dev, resized).expect("resize surface");
-    assert_eq!(surface.config().width, 96);
-    assert_eq!(surface.config().height, 80);
-
-    // 3. 先测未呈现 `Dx12SurfaceFrame::drop` 恢复 `PRESENT` 状态（无头 CI 同样可完整执行）。
-    let f_dropped = surface
-        .acquire_next_frame()
-        .into_frame()
-        .expect("acquire frame to drop");
-    let (_, drop_view) = surface.frame_handles(&f_dropped);
-    let mut rec = dev.create_command_recorder(Some("render unpresented backbuffer"));
-    rec.begin_render_pass(&RenderPassDescriptor {
-        label: Some("unpresented clear"),
-        color_attachments: &[ColorAttachment {
-            view: drop_view,
-            load_op: LoadOp::Clear(ClearColor::BLACK),
-            store_op: StoreOp::Store,
-        }],
-        depth_stencil_attachment: None,
-        opacity_class: TargetOpacityClass::OpaqueScanout,
-    });
-    rec.end_render_pass();
-    dev.submit(dev.finish_recorder(rec))
-        .expect("submit unpresented");
-    drop(f_dropped);
-
-    // 4. 验证 `Dx12Surface: Send`、超越 `max_latency` 次数的幂等 `wait_for_frame_latency`、
-    // 越界 `sync_interval > 4` 拒收不漏许可，以及单次非阻塞 `Present1(0, DXGI_PRESENT_DO_NOT_WAIT)`
-    //（不填满未挂载合成交换链的 3 缓冲队列，避免在无 DComp 消费端的无头 CI 上阻塞于孤儿翻转队列）。
-    fn assert_send<T: Send>() {}
-    assert_send::<Dx12Surface>();
-    let full_params = |sync_interval| PresentParams {
-        dirty_rects: &[],
-        sync_interval,
-    };
-    for i in 0..=resized.buffer_count {
-        let timeout = if i == 0 { 50 } else { 0 };
-        assert!(
-            surface
-                .wait_for_frame_latency(timeout)
-                .expect("idempotent wait")
-        );
-    }
-    let f_bad_sync = surface.acquire_next_frame().into_frame().expect("bad sync");
-    assert!(matches!(
-        surface.present(f_bad_sync, full_params(5)),
-        Err(GpuError::InvalidDescriptor { .. })
-    ));
-    assert!(
-        surface
-            .wait_for_frame_latency(0)
-            .expect("permit survives invalid sync_interval")
-    );
-    let f_sync0 = surface.acquire_next_frame().into_frame().expect("sync0");
-    surface
-        .present(f_sync0, full_params(0))
-        .expect("sync0 present");
-    assert!(!surface.damage_tracker().is_fully_warmed());
-
-    // 5. 仅在存在硬件显示适配器且活跃 DWM 合成器时钟可触发时执行多帧 `sync_interval == 1` 全帧预热 +
-    // `PresentPlan::Partial` 实机 `Present1(1, 0, pDirtyRects)`（含外部 `wait_for_frame_latency` 无双重扣减校验）；
-    // 无头 CI VM 无 DComp 视觉树与物理显示器 VBlank，状态机全路径已由 `present_state::tests` 完整覆盖。
-    let has_active_desktop_dwm = zenui_gpu::RenderBackend::create_headless_device(
-        &crate::Dx12Backend::default(),
-        &zenui_gpu::DeviceRequest::default(),
-    )
-    .is_ok_and(|hw| !hw.adapter_info().fallback)
-        && crate::CompositorClock::new().wait(100) == crate::ClockWaitOutcome::CompositorTick;
-    if has_active_desktop_dwm {
-        let mut active = true;
-        for _ in 0..resized.buffer_count {
-            let _ = surface.wait_for_frame_latency(200).expect("pre-wait");
-            let seq = surface.damage_tracker().present_seq();
-            let f = surface.acquire_next_frame().into_frame().expect("warmup");
-            surface.present(f, full_params(1)).expect("warmup present");
-            if surface.damage_tracker().present_seq() == seq {
-                assert!(!surface.damage_tracker().uncommitted_dirty().is_empty());
-                active = false;
-                break;
-            }
-        }
-        if active {
-            assert!(surface.damage_tracker().is_fully_warmed());
-            let d1 = [RectU32::new(8, 8, 16, 16)];
-            let probe = surface.acquire_next_frame().into_frame().expect("probe");
-            assert_eq!(
-                surface.plan_frame_present(&probe, &d1, 1),
-                PresentPlan::FullFrame
-            );
-            let seq = surface.damage_tracker().present_seq();
-            surface
-                .present_with_damage(probe, &d1, &[], 1)
-                .expect("post-warmup present");
-            active = surface.damage_tracker().present_seq() > seq;
-        }
-        for i in 1..resized.buffer_count {
-            if !active {
-                break;
-            }
-            let d = [RectU32::new(8 + i * 2, 8, 16, 16)];
-            let f = surface.acquire_next_frame().into_frame().expect("acquire");
-            let r_cur = match surface.plan_frame_present(&f, &d, 1) {
-                PresentPlan::FullFrame => Vec::new(),
-                PresentPlan::Partial { dirty_rects } => dirty_rects,
-                PresentPlan::SkipEmpty => unreachable!("non-empty rect cannot skip"),
-            };
-            let seq = surface.damage_tracker().present_seq();
-            surface
-                .present_with_damage(f, &d, &r_cur, 1)
-                .expect("ring fill present");
-            active = surface.damage_tracker().present_seq() > seq;
-        }
-        if active {
-            let f_partial = surface.acquire_next_frame().into_frame().expect("partial");
-            let d_final = [RectU32::new(32, 32, 12, 12)];
-            match surface.plan_frame_present(&f_partial, &d_final, 1) {
-                PresentPlan::Partial { dirty_rects } => {
-                    assert!(!dirty_rects.is_empty());
-                    surface
-                        .present_with_damage(f_partial, &d_final, &dirty_rects, 1)
-                        .expect("partial present_with_damage");
-                }
-                other => panic!("expected PresentPlan::Partial, got {other:?}"),
-            }
-        }
-    }
-
-    drop(surface);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }
 

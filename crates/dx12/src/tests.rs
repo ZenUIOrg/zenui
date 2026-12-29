@@ -1043,7 +1043,7 @@ fn rtv_srv_hazard_3d_texture_raw_srv_upload_ring_and_external_lease() {
     let outcome = fallback_clock.wait(250);
     assert!(matches!(
         outcome,
-        ClockWaitOutcome::CompositorTick | ClockWaitOutcome::Timeout
+        ClockWaitOutcome::CompositorTick | ClockWaitOutcome::Timeout | ClockWaitOutcome::Failed
     ));
 
     dev.destroy_bind_group(combo_bg);
