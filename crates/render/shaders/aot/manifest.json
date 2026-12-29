@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "2d4fb927eca0e6f7d1f9508a0a08c68c6859248cea2ea21d37239e5f865812c7",
+  "bundle_sha256": "701c34417949ae1516c0579d1f173d5cc2ef4b64523cb72993f67f63dc5555e7",
   "shaders": [
     {
       "name": "clip_mask",
@@ -2193,9 +2193,9 @@
     },
     {
       "name": "sdf_quad_affine",
-      "wgsl_sha256": "56be449139f0c88b8687fe8ea596a0991b7018e7c1908f1f4e37670fa3de8fc2",
-      "hlsl_sha256": "59f66add6d0a3f8532e194ceb3ccd43f128694dd88dc57df186a4b085397766d",
-      "artifact_sha256": "db48301acccbffaa8cae474021072ce8831a222550ebdbefbabbf98ec3c837a5",
+      "wgsl_sha256": "79d7d404a201d02af9ccaaecce7fcc81619ac49c5e0b835a9c13ed8ad48020c8",
+      "hlsl_sha256": "02f7b708068a28222fbff268b9c80bca1f5d58d7d02ff7467b08a2b1274d1719",
+      "artifact_sha256": "19936959250ce91a8b5442936f6a30974881e27fbbe65f5321e454c153bc0d13",
       "dxil": [
         {
           "stage": "vertex",
@@ -2212,19 +2212,19 @@
           "hlsl_entry": "fs_quad_affine",
           "msl_entry": "fs_quad_affine",
           "path": "dxil/sdf_quad_affine.fs_quad_affine.dxil",
-          "sha256": "50a5fa467fe6dad058f60317837094c3647d75e4bd056b7895243f0b41bd550d",
-          "byte_len": 27246
+          "sha256": "7b91c8c9ddd883429d07babbd858ded5c54ba06cc533c29d540f183912eb317b",
+          "byte_len": 15550
         }
       ],
       "msl": {
         "path": "msl/sdf_quad_affine.msl",
-        "sha256": "ebaaf1a5972f6c16fd3eb1f0b4e5303b42d62a0b0e89693b9c60139ee0c4fbde",
-        "byte_len": 107138
+        "sha256": "7ddbb9b8d1c54906b48fb42358179b6b5ef31522aeac9844db8e203ecb9ac25c",
+        "byte_len": 109776
       },
       "spirv": {
         "path": "spv/sdf_quad_affine.spv",
-        "sha256": "870481e47c63f54819a9c39df5fe11c332c023cd8b49868c74bd62db6c46b069",
-        "byte_len": 112316
+        "sha256": "6455613f647316e72f147f606c64a1f1704eceb0cfc31fd6ebeebd9566cab58b",
+        "byte_len": 113524
       },
       "bindings": {
         "hlsl": {

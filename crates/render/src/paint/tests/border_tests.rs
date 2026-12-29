@@ -500,3 +500,188 @@ fn border_cubic_arc_acc_and_symmetric_period_trim() {
         );
     }
 }
+
+#[test]
+fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() {
+    use super::super::sink::RecordingPaintSink;
+    use zenui_style::cascade::{CornerShapeVal, CornerShapes};
+
+    let squircle_all = CornerShapes::all(CornerShapeVal::SQUIRCLE);
+    let build_unified = |w_box: f64,
+                         h_box: f64,
+                         w: f32,
+                         radii: [(f64, f64); 4],
+                         shapes: CornerShapes,
+                         vis: Option<KurboRect>|
+     -> BezPath {
+        let outer = KurboRect::new(0.0, 0.0, w_box, h_box);
+        let corners = CornerRadii {
+            tl: radii[0],
+            tr: radii[1],
+            br: radii[2],
+            bl: radii[3],
+            shapes,
+        }
+        .clamp_overlap(w_box, h_box);
+        let half = f64::from(w) * 0.5;
+        let mid = inset_rect(outer, half, half, half, half);
+        let mid_corners = corners
+            .inset(half, half, half, half)
+            .clamp_overlap(mid.width(), mid.height());
+        let needs = [0, 1, 2, 3]
+            .map(|k| border_dash::corner_needs_superellipse_supplement(corners, mid_corners, k));
+        assert!(needs.iter().any(|&v| v));
+        let (pieces, ranges) =
+            build_uniform_centerline_pieces_with_corners(outer, mid, mid_corners);
+        let wf = f64::from(w);
+        border_dash::build_uniform_dashed_superellipse_path(
+            outer,
+            corners,
+            mid,
+            mid_corners,
+            &pieces,
+            &ranges,
+            &needs,
+            wf,
+            [wf * 3.0, wf * 2.0],
+            wf * 5.0,
+            Cap::Butt,
+            Join::Miter,
+            PaintScale::IDENTITY,
+            vis,
+        )
+        .expect("unified superellipse dashed path")
+    };
+
+    // 1. RecordingPaintSink invariants: single `fill_path`, zero `stroke_path`, zero offscreen layers.
+    let mut rec = RecordingPaintSink::default();
+    let outer_rec = KurboRect::new(0.0, 0.0, 140.0, 140.0);
+    let corners_rec = CornerRadii {
+        tl: (15.0, 15.0),
+        tr: (15.0, 15.0),
+        br: (15.0, 15.0),
+        bl: (15.0, 15.0),
+        shapes: squircle_all,
+    };
+    paint_styled_ring(
+        &mut rec,
+        outer_rec,
+        [20.0; 4],
+        20.0,
+        corners_rec,
+        BorderStyleVal::Dashed,
+        [0, 0, 0, 128],
+        None,
+        None,
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
+    );
+    assert_eq!(
+        rec.fill_paths, 1,
+        "must emit exactly one Fill::NonZero draw"
+    );
+    assert_eq!(
+        rec.stroke_paths, 0,
+        "must not split into separate stroke_path draws"
+    );
+    assert_eq!(
+        rec.max_layer_depth, 0,
+        "must not allocate offscreen opacity layer"
+    );
+    assert!(rec.max_clip_depth <= 2);
+
+    // 2. Winding verification across adversarial geometries (`kurbo::Shape::winding` is positive CW in y-down):
+    //    - `180x41 r=20`: TL diagonal (3.5, 3.5) >= 1, bottom dash gap (150.5, 21.5) == 0.
+    let p_narrow = build_unified(180.0, 41.0, 20.0, [(20.0, 20.0); 4], squircle_all, None);
+    assert!(p_narrow.winding((3.5, 3.5).into()) >= 1);
+    assert_eq!(p_narrow.winding((150.5, 21.5).into()), 0);
+
+    //    - `210x40 TL=30` (`H = 2w`, `inner.h == 0`): zero bleed into bottom dash gap `[20..30, 20..40]`;
+    //      TL arc starts at `s = 380` (OFF on `[380, 400]`, ON on `[400, 415.09]` near `(25, 5)`).
+    let p_zero_h = build_unified(
+        210.0,
+        40.0,
+        20.0,
+        [(30.0, 30.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        squircle_all,
+        None,
+    );
+    assert_eq!(p_zero_h.winding((5.5, 5.5).into()), 0);
+    assert!(p_zero_h.winding((25.5, 5.5).into()) >= 1);
+    for &(px, py) in &[(22.5, 21.5), (25.5, 21.5), (28.5, 21.5), (29.5, 21.5)] {
+        assert_eq!(
+            p_zero_h.winding((px, py).into()),
+            0,
+            "210x40 zero-height hole leaked into bottom dash gap at ({px}, {py})"
+        );
+    }
+
+    //    - `200x200 40/12` elliptical: transition strip `(25.5, 15.5)` AND outer crescent `(6.5, 2.5)` covered.
+    let p_ellip = build_unified(
+        200.0,
+        200.0,
+        20.0,
+        [(40.0, 12.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        squircle_all,
+        None,
+    );
+    assert!(p_ellip.winding((25.5, 15.5).into()) >= 1);
+    assert!(p_ellip.winding((30.5, 16.5).into()) >= 1);
+
+    //    - `140x140 r=15` (`w/2 < r < w`): inner corner overlap `(122.5, 17.5)` & TR outer diagonal `(137.5, 2.5)`
+    //      (TR spans `s ∈ [110, 118.77]` dash-ON; TL spans `[466.3, 475.1]` dash-OFF).
+    let p_r15 = build_unified(140.0, 140.0, 20.0, [(15.0, 15.0); 4], squircle_all, None);
+    assert!(p_r15.winding((122.5, 17.5).into()) >= 1);
+    assert!(p_r15.winding((137.5, 2.5).into()) >= 1);
+    assert_eq!(p_r15.winding((2.5, 2.5).into()), 0);
+
+    //    - `100x100 TL=100/50` (clamped `mid_corners`): TR miter `[90..100, 0..10]` covered.
+    let p_clamped = build_unified(
+        100.0,
+        100.0,
+        20.0,
+        [(100.0, 50.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        squircle_all,
+        None,
+    );
+    assert!(p_clamped.winding((95.0, 5.0).into()) >= 1);
+    assert!(p_clamped.winding((85.0, 15.0).into()) >= 1);
+
+    //    - `96x96 TL=86` (zero-length top/left edges): BL miter `(5.0, 91.0)` covered.
+    let p_zero_side = build_unified(
+        96.0,
+        96.0,
+        20.0,
+        [(86.0, 86.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        squircle_all,
+        None,
+    );
+    assert!(p_zero_side.winding((5.0, 91.0).into()) >= 1);
+
+    //    - `100x190 BR=90` (zero-length bottom edge): BL miter `(5.0, 185.0)` covered.
+    let p_br90 = build_unified(
+        100.0,
+        190.0,
+        20.0,
+        [(0.0, 0.0), (0.0, 0.0), (90.0, 90.0), (0.0, 0.0)],
+        squircle_all,
+        None,
+    );
+    assert!(p_br90.winding((5.0, 185.0).into()) >= 1);
+
+    //    - `1_000_020 x 100 TR=20` (huge box): TL sharp miter `(5.0, 5.0)` wrapped & covered cleanly.
+    let p_huge = build_unified(
+        1_000_020.0,
+        100.0,
+        20.0,
+        [(0.0, 0.0), (20.0, 20.0), (0.0, 0.0), (0.0, 0.0)],
+        squircle_all,
+        Some(KurboRect::new(0.0, 0.0, 200.0, 140.0)),
+    );
+    assert!(p_huge.winding((5.0, 5.0).into()) >= 1);
+
+    //    - `superellipse(10)` (`p = 1024`, `r = 200`): outer & inner diagonal strictly positive CW.
+    let se10 = CornerShapes::all(CornerShapeVal::from_f64(10.0));
+    let p_se10 = build_unified(400.0, 400.0, 20.0, [(200.0, 200.0); 4], se10, None);
+    assert!(p_se10.winding((10.0, 10.0).into()) >= 1);
+}

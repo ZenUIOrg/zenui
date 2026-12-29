@@ -345,14 +345,14 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     drop(r_sn);
 
     // 6. Uniform dashed `squircle` & `square` corner coverage + zero cross-hole bleed + zero seam overdraw:
-    //    - Card 1 (`180x41`, `border: 20px dashed #000`, `r=20`, `squircle`):
+    //    - Card 1 (`180x41`, `border: 20px dashed black`, `r=20`, `squircle`):
     //      straight edges stay at `w=20` so bottom dash gap `(150, 21)` stays pure white,
-    //      AND widened TL corner arc covers diagonal pixel `(3, 3)` cleanly (`<= 8` dark ink).
+    //      AND TL corner supplement covers diagonal pixel `(3, 3)` (`<= 24`, ~93% squircle coverage) & `(4, 4)` black.
     //    - Card 2 (`180x42`, `r=10`, `square`, `scale(-1, 1)`): zero bleed across 2px hole at `(29, 77)`.
-    //    - Card 3 (`180x180`, `border: 20px dashed #000`, `r=20`, `squircle`):
+    //    - Card 3 (`180x180`, `border: 20px dashed black`, `r=20`, `squircle`):
     //      BR diagonal pixel `(176, 176)` (~93% ring coverage) must be dark (`<= 32`), not white.
     //    - Card 4 (`180x41`, `border: 20px dashed rgba(0, 0, 0, 0.5)`, `r=20`, `squircle`):
-    //      seam at `(19, 10)` vs `(20, 10)` (TL corner meeting Top HLine) must have ZERO double-blending (`>= 120`).
+    //      seam across `(18..=21, 10)` must stay single-blended (`120..=136`, zero double-blending).
     let mut app_narrow_dash = Runtime::new();
     app_narrow_dash
         .mount(|| {
@@ -415,8 +415,114 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     }
     drop(r_dash);
 
+    // 6b. Unified `Fill::NonZero` dashed superellipse adversarial pixel regressions:
+    //     - `140x140`, `w=20`, `r=15`, `rgba(0,0,0,0.5)` (`w/2 < r < w`): inner corner overlap `(122, 17)` single-blended (~128).
+    //     - `200x200`, `w=20`, `40px / 12px` elliptical `squircle`: transition strip `(25, 15)` solid black.
+    //     - `210x40`, `w=20`, `TL=30` (`H = 2w`, zero-height inner): bottom dash gap `(28, 21)` pure white.
+    //     - `96x96`, `w=20`, `TL=86` (`rx > W - w`, zero-length sides): BL sharp miter `(5, 91)` solid black.
+    //     - `100x100`, `w=20`, `TL=100/50`, `rgba(0,0,0,0.5)`: clamped TR miter `(95, 5)` & overlap `(85, 15)` single-blended (~128).
+    //     - `100x100`, `w=20`, `TL=50 squircle, TR=50 bevel`: intact bevel join at `(50, 10)` solid black.
+    //     - `180x41`, `w=20`, `r=19.5` at `1.5x` DPR: fractional-pixel tangency seam has zero conflation crack (solid black).
+    //     - `1_000_020 x 100`, `w=20`, `TR=20` squircle (huge box): TL sharp miter `(5, 5)` wrapped & solid black.
+    let mut app_adv_dash = Runtime::new();
+    app_adv_dash
+        .mount(|| {
+            view! {
+                <view style="width: 660px; height: 420px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 140px; height: 140px; box-sizing: border-box; border: 20px dashed rgba(0, 0, 0, 0.5); border-radius: 15px; corner-shape: squircle" />
+                    <view style="position: absolute; left: 160px; top: 0px; width: 200px; height: 200px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 40px 0px 0px 0px / 12px 0px 0px 0px; corner-shape: squircle" />
+                    <view style="position: absolute; left: 380px; top: 0px; width: 210px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 30px 0px 0px 0px; corner-shape: squircle" />
+                    <view style="position: absolute; left: 380px; top: 60px; width: 96px; height: 96px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 86px 0px 0px 0px; corner-shape: squircle" />
+                    <view style="position: absolute; left: 500px; top: 60px; width: 100px; height: 100px; box-sizing: border-box; border: 20px dashed rgba(0, 0, 0, 0.5); border-radius: 100px 0px 0px 0px / 50px 0px 0px 0px; corner-shape: squircle" />
+                    <view style="position: absolute; left: 0px; top: 220px; width: 100px; height: 100px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 50px 50px 0px 0px; corner-top-left-shape: squircle; corner-top-right-shape: bevel" />
+                    <view style="position: absolute; left: 120px; top: 220px; width: 1000020px; height: 100px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 0px 20px 0px 0px; corner-shape: squircle" />
+                </view>
+            }
+        })
+        .expect("mount adv dash");
+    let snap_ad = app_adv_dash.presentation().expect("snap ad");
+    let mut cache_ad = SceneCache::new();
+    let sc_ad = Scene::build_cached(
+        &snap_ad,
+        Viewport::new(660.0, 420.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut cache_ad,
+    )
+    .expect("sc ad");
+    let (rgba_ad, r_ad) = render_rgba_with_stats(&ctx, &sc_ad, 660, 420);
+    let px_r15 = px_rgba(&rgba_ad, 660, 122, 17);
+    assert!(
+        (120..=136).contains(&px_r15[0]),
+        "140x140 r=15 rgba(0.5) inner overlap (122,17) double-blended: {px_r15:?}"
+    );
+    assert_eq!(
+        px_rgba(&rgba_ad, 660, 160 + 25, 15),
+        [0, 0, 0, 255],
+        "200x200 elliptical 40/12 squircle transition strip (25,15) missing ink"
+    );
+    assert_eq!(
+        px_rgba(&rgba_ad, 660, 380 + 28, 21),
+        [255, 255, 255, 255],
+        "210x40 zero-height hole TL=30 squircle bled into bottom dash gap at (28,21)"
+    );
+    assert_eq!(
+        px_rgba(&rgba_ad, 660, 380 + 5, 60 + 91),
+        [0, 0, 0, 255],
+        "96x96 TL=86 squircle lost BL sharp miter at (5,91)"
+    );
+    for &(lx, ly) in &[(95u16, 5u16), (85, 15)] {
+        let p = px_rgba(&rgba_ad, 660, 500 + lx, 60 + ly);
+        assert!(
+            (120..=136).contains(&p[0]),
+            "100x100 TL=100/50 rgba(0.5) at ({lx},{ly}) lost miter or double-blended: {p:?}"
+        );
+    }
+    assert_eq!(
+        px_rgba(&rgba_ad, 660, 50, 220 + 10),
+        [0, 0, 0, 255],
+        "100x100 squircle+bevel tangent discontinuity seam at (50,10) missing ink"
+    );
+    assert_eq!(
+        px_rgba(&rgba_ad, 660, 120 + 5, 220 + 5),
+        [0, 0, 0, 255],
+        "1_000_020x100 huge-box TR=20 squircle lost TL wrapped miter at (5,5)"
+    );
+    drop(r_ad);
+
+    // 6c. Fractional-pixel seam (`r = 19.5` at `1.5x` DPR -> physical seam `29.25`): must stay solid black (zero 0.75 conflation crack).
+    let mut app_frac = Runtime::new();
+    app_frac
+        .mount(|| {
+            view! {
+                <view style="width: 180px; height: 44px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 180px; height: 41px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 19.5px; corner-shape: squircle" />
+                </view>
+            }
+        })
+        .expect("mount frac dash");
+    let snap_fr = app_frac.presentation().expect("snap fr");
+    let mut cache_fr = SceneCache::new();
+    let sc_fr = Scene::build_cached(
+        &snap_fr,
+        Viewport::new(180.0, 44.0, 1.5).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut cache_fr,
+    )
+    .expect("sc fr");
+    let (rgba_fr, r_fr) = render_rgba_with_stats(&ctx, &sc_fr, 270, 66);
+    for sx in 26..=33u16 {
+        assert_eq!(
+            px_rgba(&rgba_fr, 270, sx, 15),
+            [0, 0, 0, 255],
+            "fractional-DPI 19.5px dashed squircle showed conflation crack at phys ({sx}, 15)"
+        );
+    }
+    drop(r_fr);
+
     // 7. `SharpOffset` shadow clipped by `squircle` ancestor (`[0..200, 0..200]`, `r=100`, child
-    //    `[78..-10]` `100x100` `r=20` with `box-shadow: -6px -2px 0 0 #000`): pixel `(79, 0)` must
+    //    `[78..-10]` `100x100` `r=20` with `box-shadow: -6px -2px 0 0 black`): pixel `(79, 0)` must
     //    consult `clip_chain_nodes` for scan axis (`exact cov = 0.9558`, gray `≈ 11`, `<= 1 LSB`).
     let mut app_sh = Runtime::new();
     app_sh
@@ -487,6 +593,62 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
         "overlap-clamped bevel placeholder <image> diagonal border was erased (ctrl={ctrl_px:?})"
     );
     drop(r_ip);
+
+    // 9. WARP software rasterizer regression for `sdf_quad_affine`: zero-`alloca` Green's-theorem
+    //    clipping + depth-<=3 flattened GL4 loop must JIT-compile and render plain rotated, bordered
+    //    `squircle`, and `superellipse(3)` (`p = 8`) cards well inside the 10s readback fence timeout.
+    if let Ok(warp_ctx) = GpuContext::with_request(&zenui_render::zenui_gpu::DeviceRequest {
+        force_fallback_adapter: true,
+        ..zenui_render::zenui_gpu::DeviceRequest::default()
+    }) {
+        let warp_base = warp_ctx.backend_device().live_resource_counts();
+        let mut app_warp = Runtime::new();
+        app_warp
+            .mount(|| {
+                view! {
+                    <view style="width: 300px; height: 120px; background-color: #ffffff; position: relative">
+                        <view style="position: absolute; left: 10px; top: 20px; width: 70px; height: 70px; background-color: #ff0000; transform: rotate(15deg)" />
+                        <view style="position: absolute; left: 110px; top: 20px; width: 70px; height: 70px; box-sizing: border-box; border: 6px solid #0000ff; border-radius: 18px; corner-shape: squircle; background-color: #ff0000; transform: rotate(15deg)" />
+                        <view style="position: absolute; left: 210px; top: 20px; width: 70px; height: 70px; box-sizing: border-box; border: 6px solid #00aa00; border-radius: 20px; corner-shape: superellipse(3); background-color: #ff0000; transform: rotate(-20deg)" />
+                    </view>
+                }
+            })
+            .expect("mount warp affine");
+        let snap_w = app_warp.presentation().expect("snap warp");
+        let mut c_w = SceneCache::new();
+        let sc_w = Scene::build_cached(
+            &snap_w,
+            Viewport::new(300.0, 120.0, 1.0).expect("vp"),
+            &white_env(),
+            &InteractionPaths::default(),
+            &mut c_w,
+        )
+        .expect("sc warp");
+        let (rgba_w, r_w) = render_rgba_with_stats(&warp_ctx, &sc_w, 300, 120);
+        assert_eq!(r_w.last_sparse_strip_count(), 0);
+        assert_eq!(
+            px_rgba(&rgba_w, 300, 45, 55),
+            [255, 0, 0, 255],
+            "WARP rotated rect center must be solid red"
+        );
+        assert_eq!(
+            px_rgba(&rgba_w, 300, 145, 55),
+            [255, 0, 0, 255],
+            "WARP rotated squircle center must be solid red"
+        );
+        assert_eq!(
+            px_rgba(&rgba_w, 300, 245, 55),
+            [255, 0, 0, 255],
+            "WARP rotated superellipse(3) center must be solid red"
+        );
+        assert_eq!(
+            px_rgba(&rgba_w, 300, 2, 2),
+            [255, 255, 255, 255],
+            "WARP background corner must remain pure white"
+        );
+        drop(r_w);
+        assert_eq!(warp_ctx.backend_device().live_resource_counts(), warp_base);
+    }
 
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
 }
