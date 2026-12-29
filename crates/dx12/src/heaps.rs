@@ -770,6 +770,9 @@ impl TransientPlacedHeapPool {
         class: TransientHeapClass,
         completed_fence: u64,
     ) {
+        if completed_fence == u64::MAX {
+            return;
+        }
         self.idle_textures.retain(|_, bucket| {
             bucket.retain(|entry| {
                 !(entry.alloc.heap_class == class && entry.retire_after_fence <= completed_fence)

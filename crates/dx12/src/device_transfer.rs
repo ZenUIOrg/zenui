@@ -385,10 +385,11 @@ impl Dx12Device {
                 .ok_or_else(|| GpuError::OutOfMemory {
                     message: String::from("upload ring capacity overflow"),
                 })?;
-            let mut new_chunk = if let Some(pos) = ring
-                .recyclable_chunks
-                .iter()
-                .position(|(fv, c)| *fv <= completed && c.capacity >= needed)
+            let mut new_chunk = if completed != u64::MAX
+                && let Some(pos) = ring
+                    .recyclable_chunks
+                    .iter()
+                    .position(|(fv, c)| *fv <= completed && c.capacity >= needed)
             {
                 let (_, mut reused) = ring.recyclable_chunks.swap_remove(pos);
                 reused.cursor = 0;
@@ -450,21 +451,38 @@ impl Dx12Device {
         let mut ring = self.inner.upload_ring.lock().expect("upload ring lock");
         let mut st = self.inner.state.lock().expect("dx12 state lock");
         let fv = st.last_submitted_fence;
+        let has_unsubmitted = st.active_unsubmitted_recorders > 0;
 
         for old_id in ring.retired_ids.drain(..) {
             st.buffers.remove(&old_id.raw());
         }
+        let mut deferred_chunks = Vec::new();
         while let Some(old_chunk) = ring.retired_chunks.pop() {
-            ring.recyclable_chunks.push((fv, old_chunk));
+            if has_unsubmitted {
+                deferred_chunks.push(old_chunk);
+            } else {
+                ring.recyclable_chunks.push((fv, old_chunk));
+            }
         }
         if ring.active_cursor > 0 {
             if let Some(old_id) = ring.active_id.take() {
                 st.buffers.remove(&old_id.raw());
             }
             if let Some(old_chunk) = ring.active_chunk.take() {
-                ring.recyclable_chunks.push((fv, old_chunk));
+                if has_unsubmitted {
+                    deferred_chunks.push(old_chunk);
+                } else {
+                    ring.recyclable_chunks.push((fv, old_chunk));
+                }
             }
             ring.active_cursor = 0;
+        }
+        // 存在未提交录制器/命令缓冲时禁止立即将持久映射块放回可复写池，经延迟回收在最终提交完成后安全释放。
+        if !deferred_chunks.is_empty() {
+            st.retire_or_defer(RetiredEntry {
+                mapped_chunks: deferred_chunks,
+                ..Default::default()
+            });
         }
     }
 

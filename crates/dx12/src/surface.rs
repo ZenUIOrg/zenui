@@ -52,6 +52,12 @@ impl Dx12SurfaceFrame {
 
 impl Drop for Dx12SurfaceFrame {
     fn drop(&mut self) {
+        if !self.consumed {
+            // 若已提交命令将未呈现的后备缓冲转离 `PRESENT`，归还前恢复至 `PRESENT` 保持下次 `acquire` 状态一致。
+            let _ = self
+                .device
+                .ensure_texture_state_on_queue(self.texture, D3D12_RESOURCE_STATE_PRESENT);
+        }
         self.release_handles();
     }
 }
@@ -334,7 +340,10 @@ impl Dx12Surface {
                 ),
             });
         };
-        if matches!(config.color_space, ColorSpace::PqBt2020) && !config.pq_bt2020_eligible(true) {
+        if matches!(config.color_space, ColorSpace::PqBt2020)
+            && (config.format != zenui_gpu::TextureFormat::Rgb10a2Unorm
+                || !config.pq_bt2020_eligible(true))
+        {
             return Err(GpuError::UnsupportedFeature {
                 feature: String::from(
                     "PqBt2020 requires Opaque surface, Rgb10a2Unorm format, and WindowsColorMode::Hdr",

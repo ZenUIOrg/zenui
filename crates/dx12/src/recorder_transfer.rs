@@ -183,6 +183,10 @@ impl Dx12CommandRecorder {
             );
             return;
         }
+        if src_fmt.is_depth() {
+            self.latch_invalid("copy_texture_region does not support depth formats");
+            return;
+        }
         if src.mip_level >= src_mips || dst.mip_level >= dst_mips {
             self.latch_invalid("copy_texture_region mip_level out of range");
             return;
@@ -347,6 +351,10 @@ impl Dx12CommandRecorder {
             self.latch_invalid("copy_texture_to_buffer cannot copy into an UPLOAD heap buffer");
             return;
         }
+        if src_fmt.is_depth() {
+            self.latch_invalid("copy_texture_to_buffer does not support depth formats");
+            return;
+        }
         if src.mip_level >= src_mips {
             self.latch_invalid("copy_texture_to_buffer mip_level out of bounds");
             return;
@@ -483,12 +491,21 @@ impl Dx12CommandRecorder {
             let st = self.device.inner.state.lock().expect("dx12 state lock");
             match st.texture_views.get(&view.raw()) {
                 None => Err(format!("unknown clear_resource view {}", view.raw())),
-                Some(v) => match v.rtv_handle {
-                    Some(rtv) => Ok((v.texture_id, v.resource.clone(), rtv)),
-                    None => Err(String::from(
-                        "clear_resource requires a color RENDER_ATTACHMENT view",
-                    )),
-                },
+                Some(v) => {
+                    if !st.textures.contains_key(&v.texture_id.raw()) {
+                        Err(format!(
+                            "clear_resource view {} backing texture {} has been destroyed",
+                            view.raw(),
+                            v.texture_id.raw()
+                        ))
+                    } else if let Some(rtv) = v.rtv_handle {
+                        Ok((v.texture_id, v.resource.clone(), rtv))
+                    } else {
+                        Err(String::from(
+                            "clear_resource requires a color RENDER_ATTACHMENT view",
+                        ))
+                    }
+                }
             }
         };
         let (tex_id, res, rtv) = match resolved {

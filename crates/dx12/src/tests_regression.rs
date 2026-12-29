@@ -1178,6 +1178,302 @@ fn surface_composition_configure_rollback_and_full_then_partial_present() {
         other => panic!("expected PresentPlan::Partial after small-rect ring fill, got {other:?}"),
     }
 
+    // 5. 获取帧 -> 渲染并提交（后备缓冲进入 RENDER_TARGET）-> 不调用 present 直接 drop(frame) ->
+    // 再次 acquire 与 present 必须由 Drop 恢复 PRESENT 状态且无状态失步。
+    let f_dropped = surface
+        .acquire_next_frame()
+        .into_frame()
+        .expect("acquire frame to drop");
+    let (_, drop_view) = surface.frame_handles(&f_dropped);
+    let mut rec = dev.create_command_recorder(Some("render unpresented backbuffer"));
+    rec.begin_render_pass(&RenderPassDescriptor {
+        label: Some("unpresented clear"),
+        color_attachments: &[ColorAttachment {
+            view: drop_view,
+            load_op: LoadOp::Clear(ClearColor::BLACK),
+            store_op: StoreOp::Store,
+        }],
+        depth_stencil_attachment: None,
+        opacity_class: TargetOpacityClass::OpaqueScanout,
+    });
+    rec.end_render_pass();
+    dev.submit(dev.finish_recorder(rec))
+        .expect("submit unpresented");
+    drop(f_dropped);
+
+    let f_after_drop = surface
+        .acquire_next_frame()
+        .into_frame()
+        .expect("re-acquire after drop");
+    surface
+        .present(
+            f_after_drop,
+            PresentParams {
+                dirty_rects: &[],
+                sync_interval: 1,
+            },
+        )
+        .expect("present after dropped frame");
+
     drop(surface);
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn depth_texture_copies_and_orphaned_views_rejected_and_upload_ring_reset_defers_while_recording() {
+    let dev = warp_device();
+    assert!(dev.signal_and_wait_fence(5_000).expect("idle"));
+
+    // 1. 深度纹理禁止走 `copy_texture_region` 与 `copy_texture_to_buffer`。
+    let d1 = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("depth src"),
+            8,
+            8,
+            TextureFormat::Depth24Plus,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("d1");
+    let d2 = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("depth dst"),
+            8,
+            8,
+            TextureFormat::Depth24Plus,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST,
+        ))
+        .expect("d2");
+    let rb_buf = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("depth rb buf"),
+            size: 4096,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        })
+        .expect("rb buf");
+
+    let mut rec = dev.create_command_recorder(Some("depth copy region"));
+    rec.copy_texture_region(
+        TextureCopyOrigin {
+            texture: d1,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        TextureCopyOrigin {
+            texture: d2,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        Extent3d::d2(8, 8),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(rec)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+
+    let mut rec = dev.create_command_recorder(Some("depth copy to buffer"));
+    rec.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: d1,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        rb_buf,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 256,
+            rows_per_image: None,
+        },
+        Extent3d::d2(8, 8),
+    );
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(rec)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+
+    // 2. 已销毁底层纹理的孤儿 `TextureViewId` 在 `create_bind_group` 与 `clear_resource` 均快速拒收。
+    let orphan_tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("orphan"),
+            8,
+            8,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        ))
+        .expect("orphan tex");
+    let orphan_view = dev
+        .create_texture_view(orphan_tex, &TextureViewDescriptor::default())
+        .expect("orphan view");
+    dev.destroy_texture(orphan_tex);
+    let tex_layout = dev
+        .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+            label: Some("orphan tex layout"),
+            entries: &[StaticBindSlotEntry {
+                binding: 0,
+                visibility: ShaderStageFlags::FRAGMENT,
+                kind: BindingSlotKind::Texture2d { filterable: false },
+            }],
+        })
+        .expect("tex layout");
+    assert!(matches!(
+        dev.create_bind_group(&BindGroupDescriptor {
+            label: Some("orphan bg"),
+            layout: tex_layout,
+            entries: &[BindSlotEntry {
+                binding: 0,
+                resource: BindSlotResource::TextureView(orphan_view),
+            }],
+        }),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+    let mut rec = dev.create_command_recorder(Some("clear orphan"));
+    rec.clear_resource(orphan_view, ClearColor::BLACK);
+    assert!(matches!(
+        dev.submit(dev.finish_recorder(rec)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
+
+    // 3. 开启未提交录制器期间调用 `reset_upload_ring()` + 再次 `stage_upload_slice` 不得覆写旧录制器引用的上传块。
+    let slice_a = dev
+        .stage_upload_slice(256, &make_vp_uniform_bytes(16, 16, [1.0, 0.0, 0.0, 1.0]))
+        .expect("stage a");
+    let dummy_clip = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("clip"),
+            1,
+            1,
+            TextureFormat::R8Unorm,
+            TextureUsages::TEXTURE_BINDING,
+        ))
+        .expect("clip");
+    let dummy_clip_view = dev
+        .create_texture_view(dummy_clip, &TextureViewDescriptor::default())
+        .expect("clip view");
+    let vp_layout = dev
+        .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+            label: Some("vp"),
+            entries: &[
+                StaticBindSlotEntry {
+                    binding: 0,
+                    visibility: ShaderStageFlags::VERTEX_FRAGMENT,
+                    kind: BindingSlotKind::UniformBuffer {
+                        dynamic_offset: true,
+                        min_size: 80,
+                    },
+                },
+                StaticBindSlotEntry {
+                    binding: 1,
+                    visibility: ShaderStageFlags::FRAGMENT,
+                    kind: BindingSlotKind::Texture2d { filterable: false },
+                },
+            ],
+        })
+        .expect("vp layout");
+    let bg_a = dev
+        .create_bind_group(&BindGroupDescriptor {
+            label: Some("bg a"),
+            layout: vp_layout,
+            entries: &[
+                BindSlotEntry {
+                    binding: 0,
+                    resource: BindSlotResource::Buffer {
+                        buffer: slice_a.buffer,
+                        offset: slice_a.offset,
+                        size: Some(80),
+                    },
+                },
+                BindSlotEntry {
+                    binding: 1,
+                    resource: BindSlotResource::TextureView(dummy_clip_view),
+                },
+            ],
+        })
+        .expect("bg a");
+    let vs = load_dxil("sdf_clear.vs_clear.dxil");
+    let ps = load_dxil("sdf_clear.fs_clear.dxil");
+    let clear_pipe = dev
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("clear pipe"),
+            bind_slot_layouts: &[vp_layout],
+            root_constants_bytes: 0,
+            shader: ShaderModuleDescriptor {
+                label: Some("clear"),
+                source: ShaderSourcePayload::DxilGraphics {
+                    vertex: &vs,
+                    fragment: Some(&ps),
+                },
+                vertex_entry: Some("vs_clear"),
+                fragment_entry: Some("fs_clear"),
+                compute_entry: None,
+                sha256: None,
+            },
+            vertex_buffers: &[],
+            topology: PrimitiveTopology::TriangleStrip,
+            color_targets: &[ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Replace,
+                write_mask: ColorWrites::ALL,
+            }],
+            depth_stencil: None,
+        })
+        .expect("clear pipe");
+    let target = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("target"),
+            16,
+            16,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("target");
+    let target_view = dev
+        .create_texture_view(target, &TextureViewDescriptor::default())
+        .expect("target view");
+
+    let mut rec = dev.create_command_recorder(Some("uses slice_a"));
+    rec.begin_render_pass(&RenderPassDescriptor {
+        label: Some("clear a"),
+        color_attachments: &[ColorAttachment {
+            view: target_view,
+            load_op: LoadOp::Clear(ClearColor::TRANSPARENT),
+            store_op: StoreOp::Store,
+        }],
+        depth_stencil_attachment: None,
+        opacity_class: TargetOpacityClass::OpaqueScanout,
+    });
+    rec.set_pipeline(clear_pipe);
+    rec.set_bind_slots(0, bg_a, &[0]);
+    rec.draw(0..4, 0..1);
+    rec.end_render_pass();
+    let cb = dev.finish_recorder(rec);
+
+    // `cb` 尚未提交时重置上传环并立刻用蓝色覆写新一轮 `stage_upload_slice`：旧块不得被复用覆写。
+    dev.reset_upload_ring();
+    let _slice_b = dev
+        .stage_upload_slice(256, &make_vp_uniform_bytes(16, 16, [0.0, 0.0, 1.0, 1.0]))
+        .expect("stage b");
+
+    dev.submit(cb).expect("submit cb");
+    let rb = dev
+        .readback_texture(target, Extent3d::d2(16, 16), TextureFormat::Rgba8Unorm)
+        .expect("readback");
+    assert_eq!(
+        rb.pixel_4(8, 8),
+        Some([255, 0, 0, 255]),
+        "reset_upload_ring while recorder is unsubmitted must not overwrite staged data"
+    );
+
+    dev.reset_upload_ring();
+    dev.destroy_texture_view(target_view);
+    dev.destroy_texture(target);
+    dev.destroy_render_pipeline(clear_pipe);
+    dev.destroy_bind_group(bg_a);
+    dev.destroy_bind_slot_layout(vp_layout);
+    dev.destroy_texture_view(dummy_clip_view);
+    dev.destroy_texture(dummy_clip);
+    dev.destroy_bind_slot_layout(tex_layout);
+    dev.destroy_texture_view(orphan_view);
+    dev.destroy_buffer(rb_buf);
+    dev.destroy_texture(d2);
+    dev.destroy_texture(d1);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }

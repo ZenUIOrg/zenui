@@ -264,6 +264,15 @@ impl Dx12Device {
                             message: format!("unknown texture view id {}", view_id.raw()),
                         });
                     };
+                    if !st.textures.contains_key(&view.texture_id.raw()) {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!(
+                                "texture view {} backing texture {} has been destroyed",
+                                view_id.raw(),
+                                view.texture_id.raw()
+                            ),
+                        });
+                    }
                     if !view.usage.contains(TextureUsages::TEXTURE_BINDING) {
                         return Err(GpuError::InvalidDescriptor {
                             message: String::from("bound texture view lacks TEXTURE_BINDING usage"),
@@ -293,6 +302,15 @@ impl Dx12Device {
                             message: format!("unknown texture view id {}", view_id.raw()),
                         });
                     };
+                    if !st.textures.contains_key(&view.texture_id.raw()) {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!(
+                                "3D texture view {} backing texture {} has been destroyed",
+                                view_id.raw(),
+                                view.texture_id.raw()
+                            ),
+                        });
+                    }
                     if !view.usage.contains(TextureUsages::TEXTURE_BINDING) {
                         return Err(GpuError::InvalidDescriptor {
                             message: String::from(

@@ -250,6 +250,7 @@ pub(crate) struct Dx12ExternalTexture {
     pub(crate) adopted_texture: Option<TextureId>,
 }
 
+#[derive(Default)]
 pub(crate) struct RetiredEntry {
     pub(crate) retire_after_fence: u64,
     pub(crate) resources: Vec<ID3D12Resource>,
@@ -322,6 +323,9 @@ impl Dx12DeviceState {
     }
 
     pub(crate) fn poll_retirements(&mut self, completed_fence: u64) {
+        if completed_fence == u64::MAX {
+            return;
+        }
         while let Some(front) = self.retired.front() {
             if front.retire_after_fence > completed_fence {
                 break;
@@ -442,20 +446,20 @@ impl PendingUploadsState {
 
 pub(crate) struct Dx12DeviceInner {
     pub(crate) epoch: DeviceEpoch,
-    pub(crate) factory: IDXGIFactory4,
-    pub(crate) device: ID3D12Device,
-    pub(crate) queue: ID3D12CommandQueue,
-    pub(crate) fence: ID3D12Fence,
-    pub(crate) fence_event: FenceEvent,
     pub(crate) adapter_info: GpuAdapterInfo,
     pub(crate) hardware_ids: Dx12AdapterHardwareIds,
     pub(crate) capabilities: BackendCapabilities,
     pub(crate) next_id: AtomicU64,
-    // 严格锁序：1 -> 2 -> 3 -> 4。
+    // 严格锁序：1 -> 2 -> 3 -> 4；字段析构顺序确保全部子 COM 对象（堆/描述符池/围栏/命令队列）先于 `device` 释放。
     pub(crate) queue_submit_lock: Mutex<()>,
     pub(crate) upload_ring: Mutex<UploadRingState>,
     pub(crate) pending_uploads: Mutex<PendingUploadsState>,
     pub(crate) state: Mutex<Dx12DeviceState>,
+    pub(crate) fence_event: FenceEvent,
+    pub(crate) fence: ID3D12Fence,
+    pub(crate) queue: ID3D12CommandQueue,
+    pub(crate) device: ID3D12Device,
+    pub(crate) factory: IDXGIFactory4,
 }
 
 // SAFETY: D3D12 `ID3D12Device` / `ID3D12Fence` / `IDXGIFactory4` COM 方法均为自由线程安全；
@@ -795,7 +799,7 @@ impl Dx12Device {
         let completed = self.completed_fence_value();
         st.poll_retirements(completed);
 
-        let (res, tex_dim, tex_size, mip_count, tex_fmt, tex_usage) = {
+        let (res, tex_dim, tex_size, mip_count, tex_fmt, tex_usage, tex_is_surface) = {
             let Some(tex) = st.textures.get(&texture.raw()) else {
                 return Err(GpuError::InvalidDescriptor {
                     message: format!("unknown texture id {}", texture.raw()),
@@ -808,6 +812,7 @@ impl Dx12Device {
                 tex.mip_level_count,
                 tex.format,
                 tex.usage,
+                tex.is_surface_frame,
             )
         };
 
@@ -820,7 +825,7 @@ impl Dx12Device {
             });
         }
         let view_fmt = desc.format.unwrap_or(tex_fmt);
-        let allowed_swapchain_srgb_cast = is_surface_frame
+        let allowed_swapchain_srgb_cast = tex_is_surface
             && matches!(
                 (tex_fmt, view_fmt),
                 (TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb)
@@ -1078,14 +1083,8 @@ impl RenderDevice for Dx12Device {
                 st.destroyed_buffer_states.insert(id.raw(), buf.state);
             }
             st.retire_or_defer(RetiredEntry {
-                retire_after_fence: 0,
                 resources: vec![buf.resource],
-                pipelines: Vec::new(),
-                mapped_chunks: Vec::new(),
-                cbv_srv_range: None,
-                rtv_slot: None,
-                dsv_slot: None,
-                sampler_slot: None,
+                ..Default::default()
             });
         }
     }
@@ -1176,14 +1175,8 @@ impl RenderDevice for Dx12Device {
             match tex.backing {
                 TextureBacking::Committed(res) | TextureBacking::External(res) => {
                     st.retire_or_defer(RetiredEntry {
-                        retire_after_fence: fv,
                         resources: vec![res],
-                        pipelines: Vec::new(),
-                        mapped_chunks: Vec::new(),
-                        cbv_srv_range: None,
-                        rtv_slot: None,
-                        dsv_slot: None,
-                        sampler_slot: None,
+                        ..Default::default()
                     });
                 }
                 TextureBacking::Placed(alloc) => {
@@ -1203,14 +1196,10 @@ impl RenderDevice for Dx12Device {
         st.poll_retirements(completed);
         if let Some(view) = st.texture_views.remove(&id.raw()) {
             st.retire_or_defer(RetiredEntry {
-                retire_after_fence: 0,
                 resources: vec![view.resource],
-                pipelines: Vec::new(),
-                mapped_chunks: Vec::new(),
-                cbv_srv_range: None,
                 rtv_slot: view.rtv_slot,
                 dsv_slot: view.dsv_slot,
-                sampler_slot: None,
+                ..Default::default()
             });
         }
     }
@@ -1267,14 +1256,8 @@ impl RenderDevice for Dx12Device {
             && sampler.owns_slot
         {
             st.retire_or_defer(RetiredEntry {
-                retire_after_fence: 0,
-                resources: Vec::new(),
-                pipelines: Vec::new(),
-                mapped_chunks: Vec::new(),
-                cbv_srv_range: None,
-                rtv_slot: None,
-                dsv_slot: None,
                 sampler_slot: Some(sampler.heap_slot),
+                ..Default::default()
             });
         }
     }

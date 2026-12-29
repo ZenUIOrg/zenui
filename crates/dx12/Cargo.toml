@@ -1,5 +1,6 @@
 [package]
 name = "zenui-dx12"
+description = "Minimal native Direct3D 12 graphics backend for ZenUI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
