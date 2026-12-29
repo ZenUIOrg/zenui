@@ -13,6 +13,10 @@ extend-exclude = [
 [default.extend-identifiers]
 FALT = "FALT"
 ptd = "ptd"
+ResourceMinLODClamp = "ResourceMinLODClamp"
+MipLODBias = "MipLODBias"
+MinLOD = "MinLOD"
+MaxLOD = "MaxLOD"
 
 # `NIN_SELECT` / `TME_LEAVE` 等标识符按 `_` 拆词后，单词层同样需要豁免；`Fo` 为 Windows SDK `dxc.exe -Fo` 输出参数。
 [default.extend-words]

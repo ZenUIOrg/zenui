@@ -1,0 +1,492 @@
+//! `Dx12Surface` 与 `Dx12SurfaceFrame`：基于 `IDXGISwapChain3` (`DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`)
+//! 实现 [`RenderSurface`]，完整集成 [`FlipSequentialDamageTracker`] 局部呈现 `Present1(pDirtyRects)`
+//! 与色彩空间能力探测。
+
+use std::ptr;
+
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT};
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_PRESENT;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain3,
+};
+use windows::core::Interface;
+use zenui_gpu::{
+    AcquireOutcome, ColorSpace, GpuError, PresentParams, RectU32, RenderDevice, RenderSurface,
+    SurfaceAlphaMode, SurfaceConfig, TextureId, TextureUsages, TextureViewId,
+};
+
+use crate::conv::{map_win32_error, to_dxgi_alpha_mode, to_dxgi_color_space, to_dxgi_view_format};
+use crate::device::Dx12Device;
+use crate::present_state::{FlipSequentialDamageTracker, FlipSequentialPolicy, PresentPlan};
+
+/// 已获取的单帧交换链后备缓冲句柄；离开作用域前未调用 `present` 时自动回收句柄表槽位。
+pub struct Dx12SurfaceFrame {
+    device: Dx12Device,
+    buffer_index: u32,
+    texture: TextureId,
+    view: TextureViewId,
+    consumed: bool,
+}
+
+impl Dx12SurfaceFrame {
+    /// 返回该帧对应的交换链后备缓冲下标（供 `FlipSequentialDamageTracker` 追踪）。
+    #[must_use]
+    pub const fn buffer_index(&self) -> u32 {
+        self.buffer_index
+    }
+
+    fn release_handles(&mut self) {
+        if !self.consumed {
+            self.consumed = true;
+            self.device.destroy_texture_view(self.view);
+            self.device.destroy_texture(self.texture);
+        }
+    }
+}
+
+impl Drop for Dx12SurfaceFrame {
+    fn drop(&mut self) {
+        self.release_handles();
+    }
+}
+
+/// 原生 DXGI `FLIP_SEQUENTIAL` 呈现表面（支持 DirectComposition 与 HWND 两种创建路径）。
+pub struct Dx12Surface {
+    device: Dx12Device,
+    swap_chain: IDXGISwapChain3,
+    config: SurfaceConfig,
+    back_buffers: Vec<ID3D12Resource>,
+    damage_tracker: FlipSequentialDamageTracker,
+}
+
+impl Dx12Surface {
+    /// 创建供 DirectComposition (`IDCompositionVisual::SetContent`) 使用的合成交换链表面。
+    pub fn create_for_composition(
+        device: &Dx12Device,
+        config: SurfaceConfig,
+    ) -> Result<Self, GpuError> {
+        validate_surface_config(&config)?;
+        let desc = build_swap_chain_desc(&config, DXGI_SCALING_STRETCH);
+        // SAFETY: `device.dxgi_factory()` 与 `device.raw_command_queue()` 均有效；创建 FLIP_SEQUENTIAL 合成交换链。
+        let swap_chain: IDXGISwapChain3 = unsafe {
+            let sc1 = device
+                .dxgi_factory()
+                .CreateSwapChainForComposition(device.raw_command_queue(), &desc, None)
+                .map_err(|e| map_win32_error("CreateSwapChainForComposition", e))?;
+            sc1.cast()
+                .map_err(|e| map_win32_error("IDXGISwapChain1 -> IDXGISwapChain3", e))?
+        };
+        Self::finish_init(device.clone(), swap_chain, config)
+    }
+
+    /// 创建绑定至已有 Win32 `HWND` 的交换链表面。
+    ///
+    /// # Safety
+    /// 调用方须保证 `hwnd` 为有效窗口句柄且在本 `Dx12Surface` 整个存活期内保持存活。
+    pub unsafe fn create_for_hwnd(
+        device: &Dx12Device,
+        hwnd: HWND,
+        config: SurfaceConfig,
+    ) -> Result<Self, GpuError> {
+        validate_surface_config(&config)?;
+        if matches!(config.alpha_mode, SurfaceAlphaMode::PreMultiplied) {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from(
+                    "CreateSwapChainForHwnd does not support PreMultiplied alpha; use create_for_composition",
+                ),
+            });
+        }
+        let desc = build_swap_chain_desc(&config, DXGI_SCALING_NONE);
+        // SAFETY: 调用方已保证 `hwnd` 有效且存活；工厂与命令队列均由 `device` 持有。
+        let swap_chain: IDXGISwapChain3 = unsafe {
+            let sc1 = device
+                .dxgi_factory()
+                .CreateSwapChainForHwnd(device.raw_command_queue(), hwnd, &desc, None, None)
+                .map_err(|e| map_win32_error("CreateSwapChainForHwnd", e))?;
+            sc1.cast()
+                .map_err(|e| map_win32_error("IDXGISwapChain1 -> IDXGISwapChain3", e))?
+        };
+        Self::finish_init(device.clone(), swap_chain, config)
+    }
+
+    fn finish_init(
+        device: Dx12Device,
+        swap_chain: IDXGISwapChain3,
+        config: SurfaceConfig,
+    ) -> Result<Self, GpuError> {
+        let mut surface = Self {
+            device,
+            swap_chain,
+            config,
+            back_buffers: Vec::new(),
+            damage_tracker: FlipSequentialDamageTracker::new(
+                config.buffer_count as usize,
+                FlipSequentialPolicy::default(),
+            ),
+        };
+        surface.apply_color_space(&config)?;
+        surface.refresh_back_buffers()?;
+        Ok(surface)
+    }
+
+    /// 返回底层 `IDXGISwapChain3` 引用（供宿主绑定至 `IDCompositionVisual::SetContent`）。
+    #[must_use]
+    pub fn raw_swap_chain(&self) -> &IDXGISwapChain3 {
+        &self.swap_chain
+    }
+
+    /// 访问内置 `FLIP_SEQUENTIAL` 局部呈现状态机（只读）。
+    #[must_use]
+    pub fn damage_tracker(&self) -> &FlipSequentialDamageTracker {
+        &self.damage_tracker
+    }
+
+    /// 显式执行统一共享重置（如退出 512px 缩放桶、合成器丢弃或显示器色彩变化时调用）。
+    pub fn reset_damage_tracking(&mut self) {
+        self.damage_tracker.reset_all();
+    }
+
+    /// 按当前已获取帧与本帧 `PersistentTarget` 增量规划 `FLIP_SEQUENTIAL` 局部/全帧呈现方案。
+    #[must_use]
+    pub fn plan_frame_present(
+        &self,
+        frame: &Dx12SurfaceFrame,
+        frame_damage: &[RectU32],
+        sync_interval: u32,
+    ) -> PresentPlan {
+        self.damage_tracker.plan_present(
+            frame.buffer_index as usize,
+            frame_damage,
+            sync_interval,
+            matches!(self.config.alpha_mode, SurfaceAlphaMode::PreMultiplied),
+            (self.config.width, self.config.height),
+        )
+    }
+
+    /// 遭遇遮挡、超时或跳过呈现时登记未提交脏区，保证后续帧绝不漏失像素。
+    pub fn note_present_deferred(&mut self, frame_damage: &[RectU32]) {
+        self.damage_tracker
+            .note_present_deferred(frame_damage, (self.config.width, self.config.height));
+    }
+
+    /// 按 `FLIP_SEQUENTIAL` 双态协议提交呈现：将精确并集 `r_cur_dirty_rects` 传给 DXGI `Present1`，
+    /// 而在呈现成功后仅将本帧 `PersistentTarget` 实际增量 `effective_frame_damage` 写入 `committed_damage_ring`。
+    pub fn present_with_damage(
+        &mut self,
+        frame: Dx12SurfaceFrame,
+        effective_frame_damage: &[RectU32],
+        r_cur_dirty_rects: &[RectU32],
+        sync_interval: u32,
+    ) -> Result<(), GpuError> {
+        self.present_internal(
+            frame,
+            effective_frame_damage,
+            r_cur_dirty_rects,
+            sync_interval,
+        )
+    }
+
+    fn present_internal(
+        &mut self,
+        mut frame: Dx12SurfaceFrame,
+        effective_frame_damage: &[RectU32],
+        r_cur_dirty_rects: &[RectU32],
+        sync_interval: u32,
+    ) -> Result<(), GpuError> {
+        let transition_res = self
+            .device
+            .ensure_texture_state_on_queue(frame.texture, D3D12_RESOURCE_STATE_PRESENT);
+        let cur_buf = frame.buffer_index as usize;
+        frame.release_handles();
+        transition_res?;
+
+        let sw = self.config.width;
+        let sh = self.config.height;
+        let rects: Vec<RECT> = r_cur_dirty_rects
+            .iter()
+            .filter_map(|r| {
+                if r.is_empty() || r.x >= sw || r.y >= sh {
+                    return None;
+                }
+                let right = r.x.saturating_add(r.width).min(sw);
+                let bottom = r.y.saturating_add(r.height).min(sh);
+                if right <= r.x || bottom <= r.y {
+                    return None;
+                }
+                Some(RECT {
+                    left: r.x as i32,
+                    top: r.y as i32,
+                    right: right as i32,
+                    bottom: bottom as i32,
+                })
+            })
+            .collect();
+
+        let dxgi_params = DXGI_PRESENT_PARAMETERS {
+            DirtyRectsCount: rects.len() as u32,
+            pDirtyRects: if rects.is_empty() {
+                ptr::null_mut()
+            } else {
+                rects.as_ptr().cast_mut()
+            },
+            pScrollRect: ptr::null_mut(),
+            pScrollOffset: ptr::null_mut(),
+        };
+
+        // SAFETY: `dxgi_params.pDirtyRects` 在 `Present1` 调用期间存活且数量精确匹配。
+        let hr = unsafe {
+            self.swap_chain.Present1(
+                sync_interval,
+                windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0),
+                &dxgi_params,
+            )
+        };
+        if hr == DXGI_STATUS_OCCLUDED {
+            self.damage_tracker
+                .note_present_deferred(effective_frame_damage, (sw, sh));
+            return Ok(());
+        }
+        if hr == DXGI_ERROR_DEVICE_REMOVED
+            || hr == DXGI_ERROR_DEVICE_RESET
+            || hr == DXGI_ERROR_DEVICE_HUNG
+        {
+            self.damage_tracker.reset_all();
+            return Err(GpuError::DeviceLost {
+                message: format!("IDXGISwapChain1::Present1 returned 0x{:08x}", hr.0 as u32),
+            });
+        }
+        if hr.is_err() {
+            self.damage_tracker.reset_all();
+            self.damage_tracker
+                .note_present_deferred(effective_frame_damage, (sw, sh));
+            return Err(GpuError::Validation {
+                message: format!("IDXGISwapChain1::Present1 failed: 0x{:08x}", hr.0 as u32),
+            });
+        }
+
+        // 仅在 `Present1` 返回 OK 后推进 `present_seq`，且仅将 `effective_frame_damage` 写入历史环。
+        self.damage_tracker.commit_present_ok(
+            cur_buf,
+            effective_frame_damage,
+            sync_interval,
+            (sw, sh),
+        );
+        Ok(())
+    }
+
+    fn validate_color_space_for(
+        &self,
+        config: &SurfaceConfig,
+    ) -> Result<windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE, GpuError> {
+        let Some(dxgi_cs) = to_dxgi_color_space(config.color_space) else {
+            return Err(GpuError::UnsupportedFeature {
+                feature: format!(
+                    "color space {:?} is not supported on Windows DXGI",
+                    config.color_space
+                ),
+            });
+        };
+        if matches!(config.color_space, ColorSpace::PqBt2020)
+            && !config.pq_bt2020_eligible(self.supports_color_space(ColorSpace::PqBt2020))
+        {
+            return Err(GpuError::UnsupportedFeature {
+                feature: String::from(
+                    "PqBt2020 requires Opaque surface, WindowsColorMode::Hdr, and DXGI PRESENT support",
+                ),
+            });
+        }
+        Ok(dxgi_cs)
+    }
+
+    fn apply_color_space(&self, config: &SurfaceConfig) -> Result<(), GpuError> {
+        let dxgi_cs = self.validate_color_space_for(config)?;
+        // SAFETY: `self.swap_chain` 为有效 `IDXGISwapChain3`。
+        unsafe {
+            self.swap_chain
+                .SetColorSpace1(dxgi_cs)
+                .map_err(|e| map_win32_error("IDXGISwapChain3::SetColorSpace1", e))
+        }
+    }
+
+    fn refresh_back_buffers(&mut self) -> Result<(), GpuError> {
+        self.back_buffers.clear();
+        let count = self.config.buffer_count;
+        self.back_buffers.reserve(count as usize);
+        for i in 0..count {
+            // SAFETY: `i < BufferCount`，获取第 `i` 张后备缓冲的 COM 引用。
+            let buf: ID3D12Resource = unsafe {
+                self.swap_chain
+                    .GetBuffer(i)
+                    .map_err(|e| map_win32_error("IDXGISwapChain::GetBuffer", e))?
+            };
+            self.back_buffers.push(buf);
+        }
+        Ok(())
+    }
+}
+
+impl RenderSurface<Dx12Device> for Dx12Surface {
+    type Frame = Dx12SurfaceFrame;
+
+    fn config(&self) -> &SurfaceConfig {
+        &self.config
+    }
+
+    fn configure(&mut self, device: &Dx12Device, config: SurfaceConfig) -> Result<(), GpuError> {
+        if device.epoch() != self.device.epoch() {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("surface configure called with a different Dx12Device epoch"),
+            });
+        }
+        validate_surface_config(&config)?;
+        if config.alpha_mode != self.config.alpha_mode {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from(
+                    "DXGI ResizeBuffers cannot change SurfaceAlphaMode after swap chain creation",
+                ),
+            });
+        }
+        let dxgi_cs = self.validate_color_space_for(&config)?;
+
+        // D3D12 `ResizeBuffers` 要求释放全部旧后备缓冲引用并排空 GPU 队列及延迟回收表。
+        if !device.signal_and_wait_fence(5_000)? {
+            return Err(GpuError::FenceFailed {
+                message: String::from("timed out draining GPU fence before ResizeBuffers"),
+            });
+        }
+        self.back_buffers.clear();
+
+        // SAFETY: 所有后备缓冲 COM 引用已清空且 GPU 队列已排空，安全调用 `ResizeBuffers`。
+        unsafe {
+            self.swap_chain
+                .ResizeBuffers(
+                    config.buffer_count,
+                    config.width,
+                    config.height,
+                    to_dxgi_view_format(config.format),
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .map_err(|e| map_win32_error("IDXGISwapChain::ResizeBuffers", e))?;
+        }
+        self.config = config;
+        self.damage_tracker
+            .reset_with_buffer_count(config.buffer_count as usize);
+        self.refresh_back_buffers()?;
+        // SAFETY: `self.swap_chain` 为有效 `IDXGISwapChain3`，且 `dxgi_cs` 已提前校验。
+        unsafe {
+            self.swap_chain
+                .SetColorSpace1(dxgi_cs)
+                .map_err(|e| map_win32_error("IDXGISwapChain3::SetColorSpace1", e))?;
+        }
+        Ok(())
+    }
+
+    fn acquire_next_frame(&mut self) -> AcquireOutcome<Self::Frame> {
+        if self.device.poll_device_loss().is_some() {
+            return AcquireOutcome::DeviceLost;
+        }
+        // SAFETY: `self.swap_chain` 有效，查询当前后备缓冲索引无副作用。
+        let buffer_index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() };
+        let Some(res) = self.back_buffers.get(buffer_index as usize).cloned() else {
+            return AcquireOutcome::Outdated;
+        };
+        let usage =
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC;
+        match self.device.adopt_external_texture_resource(
+            res,
+            zenui_gpu::Extent3d::d2(self.config.width, self.config.height),
+            self.config.format,
+            usage,
+            D3D12_RESOURCE_STATE_PRESENT,
+            true,
+        ) {
+            Ok((texture, view)) => AcquireOutcome::Ok(Dx12SurfaceFrame {
+                device: self.device.clone(),
+                buffer_index,
+                texture,
+                view,
+                consumed: false,
+            }),
+            Err(GpuError::DeviceLost { .. }) => AcquireOutcome::DeviceLost,
+            Err(_) => AcquireOutcome::Validation,
+        }
+    }
+
+    fn frame_handles(&self, frame: &Self::Frame) -> (TextureId, TextureViewId) {
+        (frame.texture, frame.view)
+    }
+
+    fn present(&mut self, frame: Self::Frame, params: PresentParams<'_>) -> Result<(), GpuError> {
+        self.present_internal(
+            frame,
+            params.dirty_rects,
+            params.dirty_rects,
+            params.sync_interval,
+        )
+    }
+
+    fn supports_color_space(&self, color_space: ColorSpace) -> bool {
+        let Some(dxgi_cs) = to_dxgi_color_space(color_space) else {
+            return false;
+        };
+        // SAFETY: `CheckColorSpaceSupport` 为只读能力查询。
+        unsafe {
+            self.swap_chain
+                .CheckColorSpaceSupport(dxgi_cs)
+                .map(|flags| {
+                    (flags & (DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32)) != 0
+                })
+                .unwrap_or(false)
+        }
+    }
+}
+
+fn validate_surface_config(config: &SurfaceConfig) -> Result<(), GpuError> {
+    if config.width == 0 || config.height == 0 {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("surface width and height must be non-zero"),
+        });
+    }
+    if config.buffer_count < 2 || config.buffer_count > 16 {
+        return Err(GpuError::InvalidDescriptor {
+            message: format!(
+                "FLIP_SEQUENTIAL buffer_count {} must be in 2..=16",
+                config.buffer_count
+            ),
+        });
+    }
+    match config.format {
+        zenui_gpu::TextureFormat::Bgra8Unorm
+        | zenui_gpu::TextureFormat::Rgba8Unorm
+        | zenui_gpu::TextureFormat::Rgba16Float
+        | zenui_gpu::TextureFormat::Rgb10a2Unorm => Ok(()),
+        other => Err(GpuError::UnsupportedFormat { format: other }),
+    }
+}
+
+fn build_swap_chain_desc(
+    config: &SurfaceConfig,
+    scaling: windows::Win32::Graphics::Dxgi::DXGI_SCALING,
+) -> DXGI_SWAP_CHAIN_DESC1 {
+    DXGI_SWAP_CHAIN_DESC1 {
+        Width: config.width,
+        Height: config.height,
+        Format: to_dxgi_view_format(config.format),
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: config.buffer_count,
+        Scaling: scaling,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: to_dxgi_alpha_mode(config.alpha_mode),
+        Flags: 0,
+    }
+}

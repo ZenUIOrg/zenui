@@ -1,0 +1,1031 @@
+//! `Dx12Device` 数据传输、上传环、同步读回、纹理描述校验与 D3D12 屏障构造辅助。
+
+use std::ptr;
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_BOX, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_READBACK, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12CommandList,
+    ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::core::Interface;
+use zenui_gpu::{
+    BackendCapabilities, BufferId, BufferUsages, Extent3d, GpuError, ReadbackPixels,
+    TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureId, TextureUsages, UploadRingSlice,
+};
+
+use crate::conv::{map_win32_error, to_dxgi_view_format};
+use crate::device::{Dx12Buffer, Dx12Device, PendingUploadOp, RetiredEntry};
+use crate::heaps::MappedUploadChunk;
+
+impl Dx12Device {
+    /// 供 `Dx12Surface::present` 使用：若目标后备缓冲未处于指定状态，发射单次转换屏障并提交。
+    pub(crate) fn ensure_texture_state_on_queue(
+        &self,
+        texture: TextureId,
+        target_state: D3D12_RESOURCE_STATES,
+    ) -> Result<(), GpuError> {
+        let _submit_guard = self
+            .inner
+            .queue_submit_lock
+            .lock()
+            .expect("queue submit lock");
+        self.flush_pending_uploads_locked()?;
+
+        let (res, cur_state) = {
+            let st = self.inner.state.lock().expect("dx12 state lock");
+            let Some(tex) = st.textures.get(&texture.raw()) else {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("unknown texture id {}", texture.raw()),
+                });
+            };
+            (tex.resource().clone(), tex.state)
+        };
+        if cur_state == target_state {
+            return Ok(());
+        }
+
+        let completed = self.completed_fence_value();
+        let alloc = {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.poll_retirements(completed);
+            st.acquire_command_allocator(&self.inner.device, completed)?
+        };
+        // SAFETY: 创建临时屏障命令列表、写入单条状态转换屏障后关闭并提交主队列。
+        let cmd_list: ID3D12GraphicsCommandList = unsafe {
+            let list: ID3D12GraphicsCommandList = self
+                .inner
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| map_win32_error("CreateCommandList(transition)", e))?;
+            emit_transition(&list, &res, cur_state, target_state);
+            list.Close()
+                .map_err(|e| map_win32_error("CommandList::Close(transition)", e))?;
+            list
+        };
+        let lists: [Option<ID3D12CommandList>; 1] = [Some(cmd_list.cast().expect("cmd list cast"))];
+        // SAFETY: 主队列在 `queue_submit_lock` 下串行提交命令列表并发射围栏。
+        unsafe {
+            self.inner.queue.ExecuteCommandLists(&lists);
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.last_submitted_fence = st.last_submitted_fence.wrapping_add(1);
+            let fv = st.last_submitted_fence;
+            self.inner
+                .queue
+                .Signal(&self.inner.fence, fv)
+                .map_err(|e| map_win32_error("CommandQueue::Signal", e))?;
+            if let Some(tex) = st.textures.get_mut(&texture.raw()) {
+                tex.state = target_state;
+            }
+            st.cmd_allocator_pool.push((fv, alloc));
+        }
+        Ok(())
+    }
+
+    /// 在持有 `queue_submit_lock` 的前提下，排空所有 `pending_uploads` 到前置命令列表。
+    pub(crate) fn flush_pending_uploads_locked(&self) -> Result<(), GpuError> {
+        let (ops, chunks) = {
+            let mut pending = self
+                .inner
+                .pending_uploads
+                .lock()
+                .expect("pending uploads lock");
+            if pending.ops.is_empty() {
+                return Ok(());
+            }
+            (
+                std::mem::take(&mut pending.ops),
+                std::mem::take(&mut pending.staging_chunks),
+            )
+        };
+
+        let completed = self.completed_fence_value();
+        let alloc = {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.poll_retirements(completed);
+            st.acquire_command_allocator(&self.inner.device, completed)?
+        };
+        // SAFETY: 在 `queue_submit_lock` 下录制上传拷贝列表并提交。
+        let cmd_list: ID3D12GraphicsCommandList = unsafe {
+            self.inner
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| map_win32_error("CreateCommandList(uploads)", e))?
+        };
+
+        let mut st = self.inner.state.lock().expect("dx12 state lock");
+
+        for op in ops {
+            match op {
+                PendingUploadOp::Buffer {
+                    src_res,
+                    src_offset,
+                    dst_id,
+                    dst_res,
+                    dst_offset,
+                    size,
+                } => {
+                    let Some(buf) = st.buffers.get_mut(&dst_id.raw()) else {
+                        continue;
+                    };
+                    if !buf.is_fixed_state && buf.state != D3D12_RESOURCE_STATE_COPY_DEST {
+                        // SAFETY: 目标缓冲状态与跟踪表严格同步，发出合法状态转换。
+                        unsafe {
+                            emit_transition(
+                                &cmd_list,
+                                &dst_res,
+                                buf.state,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            );
+                        }
+                        buf.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    }
+                    // SAFETY: 源与目标偏移和长度均已通过边界校验，源位于 UPLOAD 堆 `GENERIC_READ`。
+                    unsafe {
+                        cmd_list.CopyBufferRegion(&dst_res, dst_offset, &src_res, src_offset, size);
+                    }
+                }
+                PendingUploadOp::Texture {
+                    src_res,
+                    footprint,
+                    dst_id,
+                    dst_res,
+                    dst_subresource,
+                    dst_origin,
+                } => {
+                    let Some(tex) = st.textures.get_mut(&dst_id.raw()) else {
+                        continue;
+                    };
+                    if tex.state != D3D12_RESOURCE_STATE_COPY_DEST {
+                        // SAFETY: 纹理状态与跟踪表严格同步。
+                        unsafe {
+                            emit_transition(
+                                &cmd_list,
+                                &dst_res,
+                                tex.state,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                            );
+                        }
+                        tex.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    }
+                    tex.needs_aliasing_first_use = false;
+                    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(src_res)),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: footprint,
+                        },
+                    };
+                    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::ManuallyDrop::new(Some(dst_res)),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: dst_subresource,
+                        },
+                    };
+                    // SAFETY: `footprint` 行跨度按 256 对齐、偏移按 512 对齐，目标坐标在子资源范围内。
+                    unsafe {
+                        cmd_list.CopyTextureRegion(
+                            &dst_loc,
+                            dst_origin.x,
+                            dst_origin.y,
+                            dst_origin.z,
+                            &src_loc,
+                            None,
+                        );
+                    }
+                    drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
+                    drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
+                }
+            }
+        }
+
+        // SAFETY: 结束录制并立即执行上传命令列表，同时将暂存块挂入围栏延迟回收队列。
+        unsafe {
+            cmd_list
+                .Close()
+                .map_err(|e| map_win32_error("CommandList::Close(uploads)", e))?;
+            let lists: [Option<ID3D12CommandList>; 1] =
+                [Some(cmd_list.cast().expect("cmd list cast"))];
+            self.inner.queue.ExecuteCommandLists(&lists);
+            st.last_submitted_fence = st.last_submitted_fence.wrapping_add(1);
+            let fv = st.last_submitted_fence;
+            self.inner
+                .queue
+                .Signal(&self.inner.fence, fv)
+                .map_err(|e| map_win32_error("CommandQueue::Signal(uploads)", e))?;
+            st.cmd_allocator_pool.push((fv, alloc));
+            st.retired.push_back(RetiredEntry {
+                retire_after_fence: fv,
+                resources: Vec::new(),
+                pipelines: Vec::new(),
+                mapped_chunks: chunks,
+                cbv_srv_range: None,
+                rtv_slot: None,
+                dsv_slot: None,
+                sampler_slot: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_buffer_impl(
+        &self,
+        buffer: BufferId,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), GpuError> {
+        let (dst_res, logical_size, usage, is_upload_heap) = {
+            let st = self.inner.state.lock().expect("dx12 state lock");
+            let Some(buf) = st.buffers.get(&buffer.raw()) else {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("unknown buffer id {}", buffer.raw()),
+                });
+            };
+            (
+                buf.resource.clone(),
+                buf.logical_size,
+                buf.usage,
+                buf.usage.contains(BufferUsages::MAP_WRITE),
+            )
+        };
+        if !usage.contains(BufferUsages::COPY_DST) {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("write_buffer target buffer lacks COPY_DST usage"),
+            });
+        }
+        if !offset.is_multiple_of(4) || !data.len().is_multiple_of(4) {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_buffer offset ({offset}) and len ({}) must be 4-byte aligned",
+                    data.len()
+                ),
+            });
+        }
+        let end =
+            offset
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    message: String::from("write_buffer offset + len overflow"),
+                })?;
+        if end > logical_size {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_buffer range {offset}..{end} exceeds buffer size {logical_size}"
+                ),
+            });
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        if is_upload_heap {
+            // SAFETY: 目标缓冲位于 UPLOAD 堆，映射指定区间拷贝后立即解除映射。
+            unsafe {
+                let mut ptr = ptr::null_mut();
+                let empty_read = D3D12_RANGE { Begin: 0, End: 0 };
+                dst_res
+                    .Map(0, Some(&empty_read), Some(&mut ptr))
+                    .map_err(|e| map_win32_error("Map(write_buffer upload)", e))?;
+                ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    ptr.cast::<u8>().add(offset as usize),
+                    data.len(),
+                );
+                let written = D3D12_RANGE {
+                    Begin: offset as usize,
+                    End: end as usize,
+                };
+                dst_res.Unmap(0, Some(&written));
+            }
+            return Ok(());
+        }
+
+        let mut pending = self
+            .inner
+            .pending_uploads
+            .lock()
+            .expect("pending uploads lock");
+        let (src_res, src_offset, dst_slice) =
+            pending.alloc_staging(&self.inner.device, 16, data.len() as u64)?;
+        dst_slice.copy_from_slice(data);
+        pending.ops.push(PendingUploadOp::Buffer {
+            src_res,
+            src_offset,
+            dst_id: buffer,
+            dst_res,
+            dst_offset: offset,
+            size: data.len() as u64,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn stage_upload_slice_impl(
+        &self,
+        alignment: u64,
+        data: &[u8],
+    ) -> Result<UploadRingSlice, GpuError> {
+        if alignment == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("upload slice alignment must be non-zero"),
+            });
+        }
+        let copy_align = 4u64;
+        let g = gcd_u64(alignment, copy_align);
+        let step_align =
+            alignment
+                .checked_mul(copy_align / g)
+                .ok_or_else(|| GpuError::OutOfMemory {
+                    message: String::from("upload ring alignment overflow"),
+                })?;
+        let size = data.len() as u64;
+        let advance = size
+            .checked_next_multiple_of(copy_align)
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("upload slice size alignment overflow"),
+            })?
+            .max(copy_align);
+
+        let completed = self.completed_fence_value();
+        let mut ring = self.inner.upload_ring.lock().expect("upload ring lock");
+
+        let offset = ring
+            .active_cursor
+            .checked_next_multiple_of(step_align)
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("upload ring cursor alignment overflow"),
+            })?;
+        let end = offset
+            .checked_add(advance)
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("upload ring offset overflow"),
+            })?;
+
+        let fits_active = ring
+            .active_chunk
+            .as_ref()
+            .is_some_and(|c| end <= c.capacity);
+
+        let (buf_id, write_offset) = if !fits_active || ring.active_id.is_none() {
+            let needed = advance
+                .max(64 * 1024)
+                .checked_next_power_of_two()
+                .ok_or_else(|| GpuError::OutOfMemory {
+                    message: String::from("upload ring capacity overflow"),
+                })?;
+            let mut new_chunk = if let Some(pos) = ring
+                .recyclable_chunks
+                .iter()
+                .position(|(fv, c)| *fv <= completed && c.capacity >= needed)
+            {
+                let (_, mut reused) = ring.recyclable_chunks.swap_remove(pos);
+                reused.cursor = 0;
+                reused
+            } else {
+                MappedUploadChunk::new(&self.inner.device, needed)?
+            };
+            new_chunk.cursor = advance;
+
+            let raw = self.alloc_raw_id();
+            let new_id = BufferId::from_raw(raw).expect("non-zero id");
+            let usage = BufferUsages::UNIFORM
+                | BufferUsages::VERTEX
+                | BufferUsages::INDEX
+                | BufferUsages::STORAGE
+                | BufferUsages::COPY_SRC
+                | BufferUsages::COPY_DST;
+            {
+                let mut st = self.inner.state.lock().expect("dx12 state lock");
+                st.buffers.insert(
+                    raw,
+                    Dx12Buffer {
+                        resource: new_chunk.resource.clone(),
+                        gpu_va: new_chunk.gpu_va,
+                        logical_size: new_chunk.capacity,
+                        allocated_size: new_chunk.capacity,
+                        usage,
+                        state: D3D12_RESOURCE_STATE_GENERIC_READ,
+                        is_fixed_state: true,
+                        is_internal_upload_ring: true,
+                    },
+                );
+            }
+            if let Some(old_id) = ring.active_id.replace(new_id) {
+                ring.retired_ids.push(old_id);
+            }
+            if let Some(old_chunk) = ring.active_chunk.replace(new_chunk) {
+                ring.retired_chunks.push(old_chunk);
+            }
+            ring.active_cursor = advance;
+            (new_id, 0)
+        } else {
+            let id = ring.active_id.expect("active id present");
+            ring.active_cursor = end;
+            (id, offset)
+        };
+
+        if let Some(ref mut chunk) = ring.active_chunk {
+            chunk.write_aligned(write_offset, data, advance);
+        }
+
+        Ok(UploadRingSlice {
+            buffer: buf_id,
+            offset: write_offset,
+            size,
+        })
+    }
+
+    pub(crate) fn reset_upload_ring_impl(&self) {
+        let mut ring = self.inner.upload_ring.lock().expect("upload ring lock");
+        let mut st = self.inner.state.lock().expect("dx12 state lock");
+        let fv = st.last_submitted_fence;
+
+        for old_id in ring.retired_ids.drain(..) {
+            st.buffers.remove(&old_id.raw());
+        }
+        while let Some(old_chunk) = ring.retired_chunks.pop() {
+            ring.recyclable_chunks.push((fv, old_chunk));
+        }
+        if ring.active_cursor > 0 {
+            if let Some(old_id) = ring.active_id.take() {
+                st.buffers.remove(&old_id.raw());
+            }
+            if let Some(old_chunk) = ring.active_chunk.take() {
+                ring.recyclable_chunks.push((fv, old_chunk));
+            }
+            ring.active_cursor = 0;
+        }
+    }
+
+    pub(crate) fn write_texture_region_impl(
+        &self,
+        dst: TextureCopyOrigin,
+        data: &[u8],
+        layout: TextureDataLayout,
+        extent: Extent3d,
+    ) -> Result<(), GpuError> {
+        let (dst_res, dim, tex_size, mip_count, format, usage) = {
+            let st = self.inner.state.lock().expect("dx12 state lock");
+            let Some(tex) = st.textures.get(&dst.texture.raw()) else {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("unknown texture id {}", dst.texture.raw()),
+                });
+            };
+            (
+                tex.resource().clone(),
+                tex.dimension,
+                tex.size,
+                tex.mip_level_count,
+                tex.format,
+                tex.usage,
+            )
+        };
+
+        if !usage.contains(TextureUsages::COPY_DST) {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("write_texture_region target lacks COPY_DST usage"),
+            });
+        }
+        if format.is_depth() {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("write_texture_region does not support depth formats"),
+            });
+        }
+        if dst.mip_level >= mip_count {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_texture_region mip_level {} >= mip_level_count {mip_count}",
+                    dst.mip_level
+                ),
+            });
+        }
+        if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
+            return Ok(());
+        }
+        let mip_size = mip_extent(tex_size, dim, dst.mip_level);
+        if dst
+            .origin
+            .x
+            .checked_add(extent.width)
+            .is_none_or(|e| e > mip_size.width)
+            || dst
+                .origin
+                .y
+                .checked_add(extent.height)
+                .is_none_or(|e| e > mip_size.height)
+            || dst
+                .origin
+                .z
+                .checked_add(extent.depth_or_array_layers)
+                .is_none_or(|e| e > mip_size.depth_or_array_layers)
+        {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_texture_region {:?}+{:?} exceeds mip bounds {:?}",
+                    dst.origin, extent, mip_size
+                ),
+            });
+        }
+
+        let bpp = format.bytes_per_pixel();
+        let row_bytes =
+            extent
+                .width
+                .checked_mul(bpp)
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    message: String::from("write_texture_region row bytes overflow"),
+                })?;
+        if layout.bytes_per_row < row_bytes {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_texture_region bytes_per_row {} < tight row size {row_bytes}",
+                    layout.bytes_per_row
+                ),
+            });
+        }
+        let rows_per_image = layout.rows_per_image.unwrap_or(extent.height);
+        if extent.depth_or_array_layers > 1 && rows_per_image < extent.height {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_texture_region rows_per_image {rows_per_image} < extent.height {}",
+                    extent.height
+                ),
+            });
+        }
+
+        let src_start =
+            usize::try_from(layout.offset).map_err(|_| GpuError::InvalidDescriptor {
+                message: String::from("write_texture_region offset overflow"),
+            })?;
+        let slice_stride = (rows_per_image as usize)
+            .checked_mul(layout.bytes_per_row as usize)
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                message: String::from("write_texture_region slice stride overflow"),
+            })?;
+        let last_z_offset = (extent.depth_or_array_layers as usize - 1)
+            .checked_mul(slice_stride)
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                message: String::from("write_texture_region depth offset overflow"),
+            })?;
+        let last_row_offset = (extent.height as usize - 1)
+            .checked_mul(layout.bytes_per_row as usize)
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                message: String::from("write_texture_region row offset overflow"),
+            })?;
+        let min_src_end = src_start
+            .checked_add(last_z_offset)
+            .and_then(|v| v.checked_add(last_row_offset))
+            .and_then(|v| v.checked_add(row_bytes as usize))
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                message: String::from("write_texture_region source byte length overflow"),
+            })?;
+        if min_src_end > data.len() {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "write_texture_region source slice len {} < required {min_src_end}",
+                    data.len()
+                ),
+            });
+        }
+
+        let aligned_pitch = row_bytes
+            .checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("D3D12 texture row pitch alignment overflow"),
+            })?;
+        let dst_slice_bytes = (aligned_pitch as u64)
+            .checked_mul(u64::from(extent.height))
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("D3D12 texture slice size overflow"),
+            })?;
+        let total_staging = dst_slice_bytes
+            .checked_mul(u64::from(extent.depth_or_array_layers))
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("D3D12 texture total staging size overflow"),
+            })?;
+
+        let mut pending = self
+            .inner
+            .pending_uploads
+            .lock()
+            .expect("pending uploads lock");
+        let (src_res, src_offset, dst_buf) = pending.alloc_staging(
+            &self.inner.device,
+            u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT),
+            total_staging,
+        )?;
+        for z in 0..extent.depth_or_array_layers as usize {
+            for y in 0..extent.height as usize {
+                let s_off = src_start + z * slice_stride + y * (layout.bytes_per_row as usize);
+                let d_off = z * (dst_slice_bytes as usize) + y * (aligned_pitch as usize);
+                dst_buf[d_off..d_off + row_bytes as usize]
+                    .copy_from_slice(&data[s_off..s_off + row_bytes as usize]);
+                let pad_end = d_off + aligned_pitch as usize;
+                if d_off + (row_bytes as usize) < pad_end {
+                    dst_buf[d_off + row_bytes as usize..pad_end].fill(0);
+                }
+            }
+        }
+
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: src_offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: to_dxgi_view_format(format),
+                Width: extent.width,
+                Height: extent.height,
+                Depth: extent.depth_or_array_layers,
+                RowPitch: aligned_pitch,
+            },
+        };
+        pending.ops.push(PendingUploadOp::Texture {
+            src_res,
+            footprint,
+            dst_id: dst.texture,
+            dst_res,
+            dst_subresource: dst.mip_level,
+            dst_origin: dst.origin,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn readback_texture_impl(
+        &self,
+        texture: TextureId,
+        extent: Extent3d,
+        format: TextureFormat,
+    ) -> Result<ReadbackPixels, GpuError> {
+        if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("readback_texture extent must be non-zero"),
+            });
+        }
+        if extent.depth_or_array_layers != 1 {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("readback_texture requires depth_or_array_layers == 1"),
+            });
+        }
+
+        let _submit_guard = self
+            .inner
+            .queue_submit_lock
+            .lock()
+            .expect("queue submit lock");
+        self.flush_pending_uploads_locked()?;
+
+        let (src_res, src_state, tex_size, tex_fmt, tex_usage) = {
+            let st = self.inner.state.lock().expect("dx12 state lock");
+            let Some(tex) = st.textures.get(&texture.raw()) else {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("unknown texture id {}", texture.raw()),
+                });
+            };
+            (
+                tex.resource().clone(),
+                tex.state,
+                tex.size,
+                tex.format,
+                tex.usage,
+            )
+        };
+        if !tex_usage.contains(TextureUsages::COPY_SRC) {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("readback_texture target lacks COPY_SRC usage"),
+            });
+        }
+        if tex_fmt != format {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "readback_texture format {format:?} does not match texture format {tex_fmt:?}"
+                ),
+            });
+        }
+        if extent.width > tex_size.width || extent.height > tex_size.height {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("readback_texture extent exceeds texture dimensions"),
+            });
+        }
+
+        let row_bytes = extent
+            .width
+            .checked_mul(format.bytes_per_pixel())
+            .ok_or_else(|| GpuError::ReadbackFailed {
+                message: String::from("readback row bytes overflow"),
+            })?;
+        let bytes_per_row = row_bytes
+            .checked_next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+            .ok_or_else(|| GpuError::ReadbackFailed {
+                message: String::from("readback row pitch alignment overflow"),
+            })?;
+        let total_bytes = u64::from(bytes_per_row)
+            .checked_mul(u64::from(extent.height))
+            .ok_or_else(|| GpuError::ReadbackFailed {
+                message: String::from("readback buffer size overflow"),
+            })?;
+
+        let readback_heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let readback_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: total_bytes.max(4),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut rb_res: Option<ID3D12Resource> = None;
+        // SAFETY: 创建临时 READBACK 缓冲区用于单次纹理同步读回。
+        unsafe {
+            self.inner
+                .device
+                .CreateCommittedResource(
+                    &readback_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &readback_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut rb_res,
+                )
+                .map_err(|e| map_win32_error("CreateCommittedResource(readback)", e))?;
+        }
+        let rb_res = rb_res.ok_or_else(|| GpuError::ReadbackFailed {
+            message: String::from("CreateCommittedResource returned null readback buffer"),
+        })?;
+
+        let completed = self.completed_fence_value();
+        let alloc = {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.poll_retirements(completed);
+            st.acquire_command_allocator(&self.inner.device, completed)?
+        };
+        // SAFETY: 录制纹理到 READBACK 缓冲的拷贝命令并同步等待围栏完成。
+        let target_fence = unsafe {
+            let cmd_list: ID3D12GraphicsCommandList = self
+                .inner
+                .device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(|e| map_win32_error("CreateCommandList(readback)", e))?;
+            if src_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                emit_transition(
+                    &cmd_list,
+                    &src_res,
+                    src_state,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+            }
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(src_res.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    SubresourceIndex: 0,
+                },
+            };
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(rb_res.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: to_dxgi_view_format(format),
+                            Width: extent.width,
+                            Height: extent.height,
+                            Depth: 1,
+                            RowPitch: bytes_per_row,
+                        },
+                    },
+                },
+            };
+            let src_box = D3D12_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: extent.width,
+                bottom: extent.height,
+                back: 1,
+            };
+            cmd_list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
+            drop(std::mem::ManuallyDrop::into_inner(src_loc.pResource));
+            drop(std::mem::ManuallyDrop::into_inner(dst_loc.pResource));
+
+            if src_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+                emit_transition(
+                    &cmd_list,
+                    &src_res,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    src_state,
+                );
+            }
+            cmd_list
+                .Close()
+                .map_err(|e| map_win32_error("CommandList::Close(readback)", e))?;
+            let lists: [Option<ID3D12CommandList>; 1] =
+                [Some(cmd_list.cast().expect("cmd list cast"))];
+            self.inner.queue.ExecuteCommandLists(&lists);
+
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.last_submitted_fence = st.last_submitted_fence.wrapping_add(1);
+            let fv = st.last_submitted_fence;
+            self.inner
+                .queue
+                .Signal(&self.inner.fence, fv)
+                .map_err(|e| map_win32_error("CommandQueue::Signal(readback)", e))?;
+            st.cmd_allocator_pool.push((fv, alloc));
+            fv
+        };
+
+        let arrived = self.wait_fence_value_locked(target_fence, 10_000)?;
+        if !arrived {
+            return Err(GpuError::ReadbackFailed {
+                message: String::from("readback GPU fence timed out after 10000 ms"),
+            });
+        }
+
+        let mut bytes = vec![0u8; total_bytes as usize];
+        // SAFETY: 围栏已完成，映射 READBACK 缓冲只读拷贝后解除映射。
+        unsafe {
+            let mut ptr = ptr::null_mut();
+            let read_range = D3D12_RANGE {
+                Begin: 0,
+                End: total_bytes as usize,
+            };
+            rb_res
+                .Map(0, Some(&read_range), Some(&mut ptr))
+                .map_err(|e| map_win32_error("Map(readback)", e))?;
+            ptr::copy_nonoverlapping(ptr.cast::<u8>(), bytes.as_mut_ptr(), bytes.len());
+            let empty_written = D3D12_RANGE { Begin: 0, End: 0 };
+            rb_res.Unmap(0, Some(&empty_written));
+        }
+
+        Ok(ReadbackPixels {
+            bytes,
+            bytes_per_row,
+            width: extent.width,
+            height: extent.height,
+            format,
+        })
+    }
+}
+
+pub(crate) fn transition_barrier(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(resource.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+pub(crate) fn drop_transition_barrier(mut barrier: D3D12_RESOURCE_BARRIER) {
+    // SAFETY: 仅对由 `transition_barrier` 构造的 `TRANSITION` 屏障手动释放内部 COM 引用计数。
+    unsafe {
+        if barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+            let tr = std::mem::ManuallyDrop::take(&mut barrier.Anonymous.Transition);
+            drop(std::mem::ManuallyDrop::into_inner(tr.pResource));
+        }
+    }
+}
+
+/// 向打开态命令列表发射单条状态转换屏障并立即归还内部 COM 引用计数。
+///
+/// # Safety
+/// 调用方须保证 `list` 处于打开录制状态且 `before` 与该资源的当前状态一致。
+pub(crate) unsafe fn emit_transition(
+    list: &ID3D12GraphicsCommandList,
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) {
+    let barriers = [transition_barrier(resource, before, after)];
+    // SAFETY: 调用方已满足命令列表打开与资源状态前条件。
+    unsafe { list.ResourceBarrier(&barriers) };
+    for b in barriers {
+        drop_transition_barrier(b);
+    }
+}
+
+pub(crate) fn validate_texture_descriptor(
+    desc: &TextureDescriptor<'_>,
+    caps: &BackendCapabilities,
+) -> Result<(), GpuError> {
+    if desc.size.width == 0
+        || desc.size.height == 0
+        || desc.size.depth_or_array_layers == 0
+        || desc.mip_level_count == 0
+    {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("texture dimensions and mip_level_count must be non-zero"),
+        });
+    }
+    if desc.sample_count != 1 {
+        return Err(GpuError::InvalidDescriptor {
+            message: format!(
+                "unsupported sample_count {} (only 1 supported)",
+                desc.sample_count
+            ),
+        });
+    }
+    if desc.usage == TextureUsages::EMPTY {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("texture usage must be non-empty"),
+        });
+    }
+    match desc.dimension {
+        TextureDimension::D2 => {
+            if desc.size.width > caps.max_texture_dimension_2d
+                || desc.size.height > caps.max_texture_dimension_2d
+                || desc.size.depth_or_array_layers > 2_048
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("2D texture size {:?} exceeds D3D12 limits", desc.size),
+                });
+            }
+        }
+        TextureDimension::D3 => {
+            if desc.size.width > caps.max_texture_dimension_3d
+                || desc.size.height > caps.max_texture_dimension_3d
+                || desc.size.depth_or_array_layers > caps.max_texture_dimension_3d
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("3D texture size {:?} exceeds D3D12 limits", desc.size),
+                });
+            }
+            if desc.format.is_depth() {
+                return Err(GpuError::InvalidDescriptor {
+                    message: String::from("3D textures cannot use depth formats"),
+                });
+            }
+        }
+    }
+    if desc.format.is_depth() && desc.usage.contains(TextureUsages::STORAGE_BINDING) {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("depth textures cannot enable STORAGE_BINDING"),
+        });
+    }
+    let max_dim = match desc.dimension {
+        TextureDimension::D2 => desc.size.width.max(desc.size.height),
+        TextureDimension::D3 => desc
+            .size
+            .width
+            .max(desc.size.height)
+            .max(desc.size.depth_or_array_layers),
+    };
+    let max_mips = 32 - max_dim.leading_zeros();
+    if desc.mip_level_count > max_mips {
+        return Err(GpuError::InvalidDescriptor {
+            message: format!(
+                "mip_level_count {} exceeds max {max_mips} for {:?}",
+                desc.mip_level_count, desc.size
+            ),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn mip_extent(size: Extent3d, dim: TextureDimension, mip_level: u32) -> Extent3d {
+    let shift = mip_level.min(31);
+    Extent3d {
+        width: (size.width >> shift).max(1),
+        height: (size.height >> shift).max(1),
+        depth_or_array_layers: match dim {
+            TextureDimension::D2 => size.depth_or_array_layers,
+            TextureDimension::D3 => (size.depth_or_array_layers >> shift).max(1),
+        },
+    }
+}
+
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}

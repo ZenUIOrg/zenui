@@ -1909,6 +1909,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenui-dx12"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "zenui-gpu",
+]
+
+[[package]]
 name = "zenui-gallery"
 version = "0.1.0"
 dependencies = [
