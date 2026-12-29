@@ -774,13 +774,13 @@ float se_eval_unit(
     float v,
     float p_5
 ) {
-    if (p_5 <= 1.001) {
+    if (p_5 <= 1.0001) {
         return u_1 + v;
     }
-    if (metal::abs(p_5 - 2.0) <= 0.001) {
+    if (metal::abs(p_5 - 2.0) < 0.0001) {
         return (u_1 * u_1) + (v * v);
     }
-    if (metal::abs(p_5 - 4.0) <= 0.001) {
+    if (metal::abs(p_5 - 4.0) < 0.0001) {
         float u2_1 = u_1 * u_1;
         float v2_ = v * v;
         return (u2_1 * u2_1) + (v2_ * v2_);
@@ -792,13 +792,13 @@ float se_grad_pow(
     float x,
     float p_6
 ) {
-    if (p_6 <= 1.001) {
+    if (p_6 <= 1.0001) {
         return 1.0;
     }
-    if (metal::abs(p_6 - 2.0) <= 0.001) {
+    if (metal::abs(p_6 - 2.0) < 0.0001) {
         return x;
     }
-    if (metal::abs(p_6 - 4.0) <= 0.001) {
+    if (metal::abs(p_6 - 4.0) < 0.0001) {
         return (x * x) * x;
     }
     return metal::pow(x, p_6 - 1.0);

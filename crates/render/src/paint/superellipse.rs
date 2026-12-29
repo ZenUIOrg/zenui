@@ -1,7 +1,7 @@
 //! W3C CSS Borders 4 `corner-shape` / `superellipse(K)` 几何规范核心：
 //! - W3C 对角内凸包防重叠缩放（防止大凹角 `scoop`/`notch` 对角交叉反转）；
 //! - 逐角命中判定（覆盖全部凸角与凹角超椭圆，供 `ClipShape::RoundedRect` 与 `Scene::hit_test` 复用）；
-//! - 平滑八段 Hermite 三次贝塞尔路径构造（供 Tier-1 `SparseStrips` 精确渲染凹角、`p > 8` 与复杂边框/阴影）；
+//! - 严格单调 20 段切线三角形 G¹ 参数三次贝塞尔路径构造（供 Tier-1 `SparseStrips` 精确渲染凹角、`p > 8` 与复杂边框/阴影）；
 //! - 与 `sdf_common.wgsl` 同源的 Tier-0 凸角准入谓词、边框内缩系数及离线精度误差表门禁。
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
@@ -367,9 +367,9 @@ pub(crate) fn append_superellipse_corner(
     }
 
     // 一般有限超椭圆（凸 `K > 0` 如 `squircle` 或凹 `K < 0` 如 `superellipse(-2)`）：
-    // 按法向转角 `α ∈ [0, π/4]`（`tan(α) = (u/v)^(p-1)`）放置非均匀节点并构造切线三角形 G¹ 参数三次贝塞尔：
-    // 每个控制点严格落在 `[u_a, u_b] × [v_b, v_a]` 单调包围盒内，数学上保证严格单调、零越界外鼓、零凹角自交，
-    // 且全幂次 `p ∈ (1, 1024]` 拟合误差 `< 1e-5 * r`。
+    // `p >= 2` 按法向转角 `α`、`1 < p < 2` 按极角 `θ` 放置非均匀节点，构造每八分象限 10 段（单角 20 段）
+    // 切线三角形 G¹ 参数三次贝塞尔：每个控制点严格落在 `[u_a, u_b] × [v_b, v_a]` 单调包围盒内，
+    // 数学上保证严格单调、零越界外鼓、零凹角自交，且全幂次 `p ∈ (1, 1024]` 径向误差 `< 2e-5 * r`。
     let k = shape.k_f64();
     let p = 2.0_f64.powf(k.abs()).clamp(1.0, 1024.0);
     if p <= 1.0001 {
@@ -420,7 +420,7 @@ pub(crate) fn append_superellipse_corner(
         }
     };
 
-    // 单次计算八分象限 1 的 8 段 G¹ 严格单调三次贝塞尔 `[(p0, c1, c2, p1)]`（在 `(u, v)` 单位象限中）。
+    // 单次计算八分象限 1 的 `SEGS_PER_OCTANT`（10）段 G¹ 严格单调三次贝塞尔 `[(p0, c1, c2, p1)]`。
     let mut oct1 = [((0.0_f64, 0.0_f64), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)); SEGS_PER_OCTANT];
     for i in 0..SEGS_PER_OCTANT {
         let (ua, va, m0) = eval_knot(knot_fracs[i]);
@@ -461,7 +461,7 @@ pub(crate) fn append_superellipse_corner(
         oct1[i] = ((ua, va), c1, c2, (ub, vb));
     }
 
-    // 利用 `(u, v) <-> (v, u)` 对称性将 8 段八分象限 1 组合为从 `(s=1, t=0)` 走向 `(s=0, t=1)` 的 16 段。
+    // 利用 `(u, v) <-> (v, u)` 对称性将 10 段八分象限 1 组合为从 `(s=1, t=0)` 走向 `(s=0, t=1)` 的 20 段。
     let to_st = |uv: (f64, f64)| -> KurboPoint {
         if is_convex {
             map_st(1.0 - uv.0, 1.0 - uv.1)
@@ -519,7 +519,7 @@ pub(crate) fn append_superellipse_corner(
 /// 构造矩形单角（`0=TL, 1=TR, 2=BR, 3=BL`，顺时针）与 [`append_superellipse_corner`] 严格同源的
 /// 三次贝塞尔段序列（供虚线/点线中心线与不对称斜切描边宽共享）：
 /// - 零半径或退化盒返回空向量；
-/// - `round` / `bevel` 产出 1 段、`square` / `notch` 产出 2 段、其余超椭圆产出 8 段。
+/// - `round` / `bevel` / `scoop` 产出 1 段、`square` / `notch` 产出 2 段、其余有限超椭圆产出 20 段。
 pub(crate) fn corner_shape_cubics(
     rect: KurboRect,
     corners: CornerRadii,

@@ -147,7 +147,45 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
     }
 
     let orig_pos = in.position.xy;
-    // 自适应选择斜率更平缓的扫描轴：靠近上下顶底切线时转置为沿 X 积分，消除 `sqrt` 端点奇点。
+    let cc_start = in.clip_chain.x;
+    let cc_count = in.clip_chain.y;
+
+    // 综合阴影外盒、挖空盒与全部活跃 `ClipChain` 节点实际切过像素的曲边，选取最陡切线对应的扫描轴；
+    // 像素未切过任何曲边时回退至距直边最近轴向的 `min_dy < min_dx`。
+    let has_cut_orig = c_rect.z > c_rect.x && c_rect.w > c_rect.y;
+    var best_axis = shape_touching_axis_hint(
+        orig_pos,
+        s_rect,
+        s_radii,
+        s_radii,
+        vec4<f32>(2.0),
+    );
+    if has_cut_orig {
+        let ch = shape_touching_axis_hint(
+            orig_pos,
+            c_rect,
+            c_radii,
+            c_radii,
+            vec4<f32>(2.0),
+        );
+        if ch.x < best_axis.x {
+            best_axis = ch;
+        }
+    }
+    let cc_n = min(cc_count, 8u);
+    for (var ci = 0u; ci < cc_n; ci = ci + 1u) {
+        let base = (cc_start + ci) * 4u;
+        let ch = shape_touching_axis_hint(
+            orig_pos,
+            clip_chain_nodes[base],
+            clip_chain_nodes[base + 1u],
+            clip_chain_nodes[base + 2u],
+            clip_chain_nodes[base + 3u],
+        );
+        if ch.x < best_axis.x {
+            best_axis = ch;
+        }
+    }
     let min_dx = min(
         min(abs(pos.x - s_rect.x), abs(pos.x - s_rect.z)),
         min(abs(pos.x - c_rect.x), abs(pos.x - c_rect.z)),
@@ -156,7 +194,7 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
         min(abs(pos.y - s_rect.y), abs(pos.y - s_rect.w)),
         min(abs(pos.y - c_rect.y), abs(pos.y - c_rect.w)),
     );
-    let transposed = min_dy < min_dx;
+    let transposed = select((min_dy < min_dx), (best_axis.y > 0.5), (best_axis.x < 1.5));
     if transposed {
         pos = pos.yx;
         s_rect = s_rect.yxwz;
@@ -165,9 +203,6 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
         s_radii = s_radii.xwzy;
         c_radii = c_radii.xwzy;
     }
-
-    let cc_start = in.clip_chain.x;
-    let cc_count = in.clip_chain.y;
 
     let sx0 = max(pos.x - 0.5, max(s_rect.x, clip_rect.x));
     let sx1 = min(pos.x + 0.5, min(s_rect.z, clip_rect.z));

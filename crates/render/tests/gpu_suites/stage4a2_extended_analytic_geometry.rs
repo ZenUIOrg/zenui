@@ -1297,23 +1297,24 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
         r_fc.last_sparse_strip_count() > 0,
         "scale(-1, 1) overlap-clamped border must roll back atomically to Tier-1"
     );
-    // At screen `(95, 14)` (= local `(4, 14)`), exact `cov_ring ≈ 0.149` -> `G <= 235` (never white 255!).
+    // At screen `(95, 14)` (= local `(4, 14)`), inner height is `14.5`, so exact `cov_ring = 0.5` (`G ≈ 128`).
     let px_seam = px_rgba(&rgba_fc, 100, 95, 14);
     assert!(
-        px_seam[0] == 255 && px_seam[1] <= 235,
+        px_seam[0] == 255 && px_seam[1] <= 150,
         "scale(-1, 1) overlap-clamped border erased ink at screen (95,14): got {px_seam:?}"
     );
     drop(r_fc);
 
-    // 3. Single large corner (`r = 180 > W/2 = 100`) on affine `scale(-1, 1)` `squircle` card:
-    //    must stay on Tier-0 (`last_sparse_strip_count() == 0`) and match horizontally mirrored
-    //    unflipped Tier-0 card within `<= 1 LSB` across the top tangent band (`local x ∈ 100..180`).
+    // 3. Single large corner (`rx = 180 > W/2 = 100`, `ry = 100`, surviving `clamp_overlap(200, 100)`
+    //    unmodified!) on affine `scale(-1, 1)` `squircle` card: must stay on Tier-0
+    //    (`last_sparse_strip_count() == 0`), exercise genuine AA curve pixels (`partial_aa >= 8`),
+    //    and match the horizontally mirrored unflipped Tier-0 card within `<= 1 LSB`.
     let mut app_flip = Runtime::new();
     app_flip
         .mount(|| {
             view! {
                 <view style="width: 200px; height: 100px; background-color: #ffffff; position: relative">
-                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 100px; border-radius: 180px 0px 0px 0px; corner-shape: squircle; background-color: #000000; transform: scale(-1, 1)" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 100px; border-radius: 180px 0px 0px 0px / 100px 0px 0px 0px; corner-shape: squircle; background-color: #000000; transform: scale(-1, 1)" />
                 </view>
             }
         })
@@ -1323,7 +1324,7 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
         .mount(|| {
             view! {
                 <view style="width: 200px; height: 100px; background-color: #ffffff; position: relative">
-                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 100px; border-radius: 180px 0px 0px 0px; corner-shape: squircle; background-color: #000000" />
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 100px; border-radius: 180px 0px 0px 0px / 100px 0px 0px 0px; corner-shape: squircle; background-color: #000000" />
                 </view>
             }
         })
@@ -1353,19 +1354,27 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     assert_eq!(r_fl.last_sparse_strip_count(), 0);
     assert_eq!(r_uf.last_sparse_strip_count(), 0);
     let mut max_flip_diff = 0i32;
-    for y in 0..8u16 {
-        for lx in 100..185u16 {
+    let mut partial_aa_pixels = 0usize;
+    for y in 0..20u16 {
+        for lx in 60..180u16 {
             let sx = 199 - lx;
             let pf = px_rgba(&rgba_fl, 200, sx, y);
             let pu = px_rgba(&rgba_uf, 200, lx, y);
+            if pu[0] > 5 && pu[0] < 250 {
+                partial_aa_pixels += 1;
+            }
             for ch in 0..4 {
                 max_flip_diff = max_flip_diff.max((i32::from(pf[ch]) - i32::from(pu[ch])).abs());
             }
         }
     }
     assert!(
+        partial_aa_pixels >= 20,
+        "expected >= 20 curved AA pixels in local x=60..180 (r=180 > W/2), got {partial_aa_pixels}"
+    );
+    assert!(
         max_flip_diff <= 1,
-        "affine single large corner (`r > W/2`) scan-axis diverged from unflipped ref (max_diff={max_flip_diff})"
+        "affine single large corner (`rx = 180 > W/2`) scan-axis diverged from unflipped ref (max_diff={max_flip_diff})"
     );
     drop((r_fl, r_uf));
 
@@ -1401,6 +1410,149 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
         assert_eq!(px_rgba(&rgba_se6, 240, 220, y), [255, 255, 255, 255]);
     }
     drop(r_se6);
+
+    // 5. `se_eval_unit` `< 1e-4` snap alignment: `superellipse(0.9993)` (`p = 1.99903`, `r = 4096`)
+    //    must NOT falsely snap to `p = 2` and drop active `ClipChain` clipping at `(30, 30)`.
+    let mut app_snap = Runtime::new();
+    app_snap
+        .mount(|| {
+            view! {
+                <view style="width: 64px; height: 64px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: -1350px; top: -1000px; width: 8192px; height: 8192px; overflow: hidden; border-radius: 4096px; corner-shape: superellipse(0.9993)">
+                        <view style="width: 8192px; height: 8192px; background-color: #000000" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount snap");
+    let snap_sn = app_snap.presentation().expect("snap sn");
+    let mut c_sn = SceneCache::new();
+    let sc_sn = Scene::build_cached(
+        &snap_sn,
+        Viewport::new(64.0, 64.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_sn,
+    )
+    .expect("sc sn");
+    let (rgba_sn, r_sn) = render_rgba_with_stats(&ctx, &sc_sn, 64, 64);
+    assert_eq!(r_sn.last_sparse_strip_count(), 0);
+    let px_sn = px_rgba(&rgba_sn, 64, 30, 30);
+    assert!(
+        (95..=130).contains(&px_sn[0]),
+        "superellipse(0.9993) r=4096 ClipChain pixel (30,30) expected ~112 gray, got {px_sn:?}"
+    );
+    drop(r_sn);
+
+    // 6. Narrow-hole uniform dashed `squircle` & `square` (`180x41`, `border: 20px dashed`):
+    //    straight-edge stroke must stay at width `w` so top dashes NEVER bleed across the 1px hole
+    //    into opposite bottom empty dash gaps at `(150, 21)`.
+    let mut app_narrow_dash = Runtime::new();
+    app_narrow_dash
+        .mount(|| {
+            view! {
+                <view style="width: 200px; height: 110px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 180px; height: 41px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px; corner-shape: squircle" />
+                    <view style="position: absolute; left: 0px; top: 55px; width: 180px; height: 42px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 10px; corner-shape: square; transform: scale(-1, 1)" />
+                </view>
+            }
+        })
+        .expect("mount narrow dash");
+    let snap_dash = app_narrow_dash.presentation().expect("snap dash");
+    let mut cache_dash = SceneCache::new();
+    let sc_dash = Scene::build_cached(
+        &snap_dash,
+        Viewport::new(200.0, 110.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut cache_dash,
+    )
+    .expect("sc dash");
+    let (rgba_dash, r_dash) = render_rgba_with_stats(&ctx, &sc_dash, 200, 110);
+    assert_eq!(
+        px_rgba(&rgba_dash, 200, 150, 21),
+        [255, 255, 255, 255],
+        "uniform dashed squircle bled across 1px hole into bottom dash gap at (150,21)"
+    );
+    assert_eq!(
+        px_rgba(&rgba_dash, 200, 29, 55 + 22),
+        [255, 255, 255, 255],
+        "uniform dashed square bled across 2px hole into bottom dash gap"
+    );
+    drop(r_dash);
+
+    // 7. `SharpOffset` shadow clipped by `squircle` ancestor (`[0..200, 0..200]`, `r=100`, child
+    //    `[78..-10]` `100x100` `r=20` with `box-shadow: -6px -2px 0 0 #000`): pixel `(79, 0)` must
+    //    consult `clip_chain_nodes` for scan axis (`exact cov = 0.9558`, gray `≈ 11`, `<= 1 LSB`).
+    let mut app_sh = Runtime::new();
+    app_sh
+        .mount(|| {
+            view! {
+                <view style="width: 200px; height: 120px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 0px; top: 0px; width: 200px; height: 200px; overflow: hidden; border-radius: 100px; corner-shape: squircle">
+                        <view style="position: absolute; left: 78px; top: -10px; width: 100px; height: 100px; border-radius: 20px; box-shadow: -6px -2px 0px 0px #000000" />
+                    </view>
+                </view>
+            }
+        })
+        .expect("mount sharp offset");
+    let snap_sh = app_sh.presentation().expect("snap sh");
+    let mut c_sh = SceneCache::new();
+    let sc_sh = Scene::build_cached(
+        &snap_sh,
+        Viewport::new(200.0, 120.0, 1.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_sh,
+    )
+    .expect("sc sh");
+    let (rgba_sh, r_sh) = render_rgba_with_stats(&ctx, &sc_sh, 200, 120);
+    assert_eq!(r_sh.last_sparse_strip_count(), 0);
+    let px_sh = px_rgba(&rgba_sh, 200, 79, 0);
+    let exp_sh = ((1.0 - 0.955_766_f64) * 255.0).round() as i32;
+    assert!(
+        (i32::from(px_sh[0]) - exp_sh).abs() <= 1,
+        "SharpOffset shadow under squircle ClipChain at (79,0) expected {exp_sh} (+/- 1), got {px_sh:?}"
+    );
+    drop(r_sh);
+
+    // 8. Placeholder `<image>` with overlap-clamped `bevel` (`100x20`, `TL=100/20`, `bevel` at 2x DPR):
+    //    `emit_image_foreground` must roll back to Tier-1 so the diagonal `palette.border` is NOT erased.
+    let mut app_img_ph = Runtime::new();
+    app_img_ph
+        .mount(|| {
+            view! {
+                <view style="width: 120px; height: 40px; background-color: #ffffff; position: relative">
+                    <image style="position: absolute; left: 10px; top: 10px; width: 100px; height: 20px; border-radius: 100px 0px 0px 0px / 20px 0px 0px 0px; corner-shape: bevel" />
+                </view>
+            }
+        })
+        .expect("mount placeholder bevel");
+    let snap_ip = app_img_ph.presentation().expect("snap ip");
+    let mut c_ip = SceneCache::new();
+    let sc_ip = Scene::build_cached(
+        &snap_ip,
+        Viewport::new(120.0, 40.0, 2.0).expect("vp"),
+        &white_env(),
+        &InteractionPaths::default(),
+        &mut c_ip,
+    )
+    .expect("sc ip");
+    let (rgba_ip, r_ip) = render_rgba_with_stats(&ctx, &sc_ip, 240, 80);
+    assert!(
+        r_ip.last_sparse_strip_count() > 0,
+        "overlap-clamped bevel placeholder <image> must roll back atomically to Tier-1"
+    );
+    let ctrl_px = px_rgba(&rgba_ip, 240, 20 + 160, 20 + 30);
+    let diag_border_visible = (95..=115u16).any(|dx| {
+        let p = px_rgba(&rgba_ip, 240, 20 + dx, 20 + 20);
+        p[0] < ctrl_px[0].saturating_sub(8)
+    });
+    assert!(
+        diag_border_visible,
+        "overlap-clamped bevel placeholder <image> diagonal border was erased (ctrl={ctrl_px:?})"
+    );
+    drop(r_ip);
 
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
 }

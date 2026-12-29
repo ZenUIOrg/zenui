@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "7cd3a329600229a4c349fc45b644eb798a7d095c2cfed5bb87e05efd5f12ee97",
+  "bundle_sha256": "2d4fb927eca0e6f7d1f9508a0a08c68c6859248cea2ea21d37239e5f865812c7",
   "shaders": [
     {
       "name": "clip_mask",
@@ -1303,9 +1303,9 @@
     },
     {
       "name": "sdf_clear",
-      "wgsl_sha256": "7753210403214cab6e4346c78fdd503099cdee8adb457d1cee5a584643ef7abb",
-      "hlsl_sha256": "71961d21775bc99d0ba8ac350e7d2712f41e2109033c9299b1819817501d233e",
-      "artifact_sha256": "9ddc0285cd1ebab738dcbeac7985647138cd273c5baf557d17ad1d69c6a81211",
+      "wgsl_sha256": "b524cb7bef9962848547d5705a9275771f6b2cc1fdefd310b0b4ef6cfcc0b26b",
+      "hlsl_sha256": "d559e5bc118629c29ed5159b05e58887897955d16b254d436b4dcb196a947863",
+      "artifact_sha256": "cbfa51887c31d0a37229b21f681a8673f02db90338ad4829b5478d64e8d8a97e",
       "dxil": [
         {
           "stage": "vertex",
@@ -1328,13 +1328,13 @@
       ],
       "msl": {
         "path": "msl/sdf_clear.msl",
-        "sha256": "ec89ae00574421ceb04658a3278200cac1c8a53fb5ebd73059d5a15f7dbd5e9d",
-        "byte_len": 56450
+        "sha256": "1f5eca93277eacbf78ca1ccb66c3c7208eaffc02ee4e175b6353874c61133383",
+        "byte_len": 56452
       },
       "spirv": {
         "path": "spv/sdf_clear.spv",
-        "sha256": "7a628bbdf6a868a393899a8f9271c0dea65c9b63f10689a653a39d24ae718152",
-        "byte_len": 59288
+        "sha256": "dff7132231c4a603d7af76bb463577bb198bbfe639148f385213e2ff9724d3aa",
+        "byte_len": 59272
       },
       "bindings": {
         "hlsl": {
@@ -1441,9 +1441,9 @@
     },
     {
       "name": "sdf_image",
-      "wgsl_sha256": "0fbefbfd965bc18cbe27a8cbe28257ec7b920f8539db096788eb93ed53be28c5",
-      "hlsl_sha256": "584d0ef5b825e1d2633e14386e379b7a826514b8e97c2cb9be9cf2672f6974e0",
-      "artifact_sha256": "4f2950bb3487b07fec063e831fc441d3d84c0035808a2bf3ea176dc5b049fc95",
+      "wgsl_sha256": "3ba8f4875ad65be5f91b86cda8f252a9f5c4ae235c13ef6d6eddc0d078903946",
+      "hlsl_sha256": "c21ca5394dd818490a63a0646ee1a988b1e422af919ca67c8c6bb13cfb80233b",
+      "artifact_sha256": "254e996b2bb13815fddaee50654a26b69f480e1a156577dc122626804c781760",
       "dxil": [
         {
           "stage": "vertex",
@@ -1460,19 +1460,19 @@
           "hlsl_entry": "fs_image",
           "msl_entry": "fs_image",
           "path": "dxil/sdf_image.fs_image.dxil",
-          "sha256": "f6fb49843b8f6760c202e61647f35d63d2a8514f2a3488359db6275918028735",
-          "byte_len": 24678
+          "sha256": "148a3a93bd4374e757691f2acceb5303503673f81b2777274168d7ab6b61f32b",
+          "byte_len": 24674
         }
       ],
       "msl": {
         "path": "msl/sdf_image.msl",
-        "sha256": "5a96b5a6657ad7b0d84b0259197097cad1b57e1700593558dad319a4192fc9d7",
-        "byte_len": 63850
+        "sha256": "5f300ac375aa63c5251bd4a39d0a57b177c638bbe6ae01e78ea9ea95726344fe",
+        "byte_len": 63852
       },
       "spirv": {
         "path": "spv/sdf_image.spv",
-        "sha256": "bbb363cbe7670efd761de125febebef1b77c71a6efe104d6726cfa7b697d0bea",
-        "byte_len": 67764
+        "sha256": "491d0445bd2b1eccaa5b16345b25702c0cdf99e8bb4982ad27f7c29ad6266288",
+        "byte_len": 67748
       },
       "bindings": {
         "hlsl": {
@@ -1654,9 +1654,9 @@
     },
     {
       "name": "sdf_layer",
-      "wgsl_sha256": "0d01e3f750dd7780490ee2fda04a4da221f455145147972f651415eefe5dcd01",
-      "hlsl_sha256": "cb514b9025b9a7a2d15fb60dba178d53f6e3e3d17e6a61ff468e1c19ce63f3be",
-      "artifact_sha256": "704cce896235edfbcfc4133f9efc448e9a0e43009baf7b1903c867f2a471b7bd",
+      "wgsl_sha256": "a8548c3840ba9353ef6bd0f3c5582ad52f24a9b9854d39d12f0978393c01b7e3",
+      "hlsl_sha256": "5bfc71a30e5d5000f85f6e626a29d02808e296b9a3634dc4b0d250a3c98b4cfa",
+      "artifact_sha256": "c90c3037216a8c480d128e67418ab43f3c9555aaec1ff6393b831448f621597b",
       "dxil": [
         {
           "stage": "vertex",
@@ -1679,13 +1679,13 @@
       ],
       "msl": {
         "path": "msl/sdf_layer.msl",
-        "sha256": "a47cc918bda5592973f1e7cdd05736c15a5a2e590f96654f3959627203bc526d",
-        "byte_len": 58788
+        "sha256": "8a8784483c4f2d4e903a035f8375544dada66a0ad3e83a87c37018402968ac5e",
+        "byte_len": 58790
       },
       "spirv": {
         "path": "spv/sdf_layer.spv",
-        "sha256": "881d95a42b440f66b429f669878a888918b6d213f2a601b89c3c1677bcbbcd19",
-        "byte_len": 61524
+        "sha256": "7ecb9524cb99d9c5181da25204c855ff430d828ea6e0e1e4941c411e93efa974",
+        "byte_len": 61508
       },
       "bindings": {
         "hlsl": {
@@ -1842,9 +1842,9 @@
     },
     {
       "name": "sdf_lcd_text",
-      "wgsl_sha256": "929552380600437ee107f92c3ca3246c334c8eba7be72f7971bdf11027964f53",
-      "hlsl_sha256": "0a2f2612a3bb4abeac54eb46863d287e138c514c45771f7c62d166dbc8ae3f3f",
-      "artifact_sha256": "9d477022b360d43f2be6638897c81fd1bc50f3c2d77444dbecc237287e6fb8cc",
+      "wgsl_sha256": "c43f04ff3e0c03b6b06823960d72d048f01528bcef1796eb29b921db12240fbb",
+      "hlsl_sha256": "e55fdcf1b5dae2460d6cc673f9f26e6180f6b36906951e779be7253cb0197789",
+      "artifact_sha256": "aab503d5f5161879e0ed046738bf21da18efe00f192d91ec554712ccf126d671",
       "dxil": [
         {
           "stage": "vertex",
@@ -1861,19 +1861,19 @@
           "hlsl_entry": "fs_lcd_text",
           "msl_entry": "fs_lcd_text",
           "path": "dxil/sdf_lcd_text.fs_lcd_text.dxil",
-          "sha256": "a01c6751b8b6acdeebec83c107f34fee933fca9b3946ed00c3ccbb58a302234b",
-          "byte_len": 15646
+          "sha256": "1bdd7d845dd7ac180d2f9f032b7a256b922abbc4cf08d21f14959943d9a4479d",
+          "byte_len": 15638
         }
       ],
       "msl": {
         "path": "msl/sdf_lcd_text.msl",
-        "sha256": "5875f21d95e9d34b074205d8f8457abf060819f52dabd2b91a81a5285542a8e8",
-        "byte_len": 62580
+        "sha256": "51ce68754069a0a65ef653f96131cb7cb1f418ae086d74325255faf321191391",
+        "byte_len": 62582
       },
       "spirv": {
         "path": "spv/sdf_lcd_text.spv",
-        "sha256": "95a6d735f7d7c9083dad6f03f131bc680a49086137a23eb2e2e5b0f6adcff69f",
-        "byte_len": 64712
+        "sha256": "5ab5a534e5276b25f5f13535e1f7edab83629b99e948b9dbc8e5234e2e29e21a",
+        "byte_len": 64696
       },
       "bindings": {
         "hlsl": {
@@ -2055,9 +2055,9 @@
     },
     {
       "name": "sdf_quad",
-      "wgsl_sha256": "7dd9d1269d97ec4b1a39568973ba53c4bf4349dc3fbd9966f0f09a1faedc46d5",
-      "hlsl_sha256": "9a8d309a6d2f2b13602feb7d99bebe2879a1d76a2fe350773f8437f8980904cc",
-      "artifact_sha256": "cc4130dba96b83912d370f94d88c7d28d4e63f59c1502f9b7487cd269e9d9653",
+      "wgsl_sha256": "222b4b85efed5911b15b32b940a18c1986ffb19a3fb3e922cb962bf26ba92bb1",
+      "hlsl_sha256": "96b5e00b756afa553d33e6e2b4c78cd094b4c1bf42b1c35f4f6ca783d00ed616",
+      "artifact_sha256": "328bd00ad39aea929a91e1e201e2d61e566ec871067bcde423df776ffcc1c77d",
       "dxil": [
         {
           "stage": "vertex",
@@ -2074,19 +2074,19 @@
           "hlsl_entry": "fs_quad",
           "msl_entry": "fs_quad",
           "path": "dxil/sdf_quad.fs_quad.dxil",
-          "sha256": "7fc0bf588e58e34ec568916aa4047d1cec340eb29801044e6b829d7c6647176d",
-          "byte_len": 39474
+          "sha256": "206c9362a0fedd58e77be7a7678a80204c3ad9b33769d65a945784314dc11b1d",
+          "byte_len": 39470
         }
       ],
       "msl": {
         "path": "msl/sdf_quad.msl",
-        "sha256": "779992ade04e4c6a173bc28af52d86df9c095e74c1c4ac1ef80f6ecd8d6bf0be",
-        "byte_len": 65954
+        "sha256": "e62367cde22bca3bb8b1b8cd7c1ec12bcb86dda1b399092b6cab28493da54b27",
+        "byte_len": 65956
       },
       "spirv": {
         "path": "spv/sdf_quad.spv",
-        "sha256": "1b57fe38b12d9b793d78c0a4069bdd20c89c57e4f3c3341dfa9d0faedfab3972",
-        "byte_len": 69016
+        "sha256": "819b15201b10c0a4f8f491a3ba72af27c9d6bf41b67dcfebf28624aff399cc01",
+        "byte_len": 69000
       },
       "bindings": {
         "hlsl": {
@@ -2193,9 +2193,9 @@
     },
     {
       "name": "sdf_quad_affine",
-      "wgsl_sha256": "8beb718278a9f39b82ba4818df8725de3908edee13118be9bbc7172664529a0b",
-      "hlsl_sha256": "e427b179b54d69875360a5afbdb59f184946050f7c5c5e1cc71dc351313c417a",
-      "artifact_sha256": "db1cb2c42be9a8ff4bf1aff43f398e51d0f810046d79f66369986db4849a3db5",
+      "wgsl_sha256": "56be449139f0c88b8687fe8ea596a0991b7018e7c1908f1f4e37670fa3de8fc2",
+      "hlsl_sha256": "59f66add6d0a3f8532e194ceb3ccd43f128694dd88dc57df186a4b085397766d",
+      "artifact_sha256": "db48301acccbffaa8cae474021072ce8831a222550ebdbefbabbf98ec3c837a5",
       "dxil": [
         {
           "stage": "vertex",
@@ -2212,19 +2212,19 @@
           "hlsl_entry": "fs_quad_affine",
           "msl_entry": "fs_quad_affine",
           "path": "dxil/sdf_quad_affine.fs_quad_affine.dxil",
-          "sha256": "cbd8fcb289f4835147c0e33ac357650657a9f11f784f91897f3b2532436bb58a",
-          "byte_len": 27254
+          "sha256": "50a5fa467fe6dad058f60317837094c3647d75e4bd056b7895243f0b41bd550d",
+          "byte_len": 27246
         }
       ],
       "msl": {
         "path": "msl/sdf_quad_affine.msl",
-        "sha256": "a99b8655e3c85ae2837d555ab343b6bf1df64725294bd76b536dce4a445ec451",
-        "byte_len": 107136
+        "sha256": "ebaaf1a5972f6c16fd3eb1f0b4e5303b42d62a0b0e89693b9c60139ee0c4fbde",
+        "byte_len": 107138
       },
       "spirv": {
         "path": "spv/sdf_quad_affine.spv",
-        "sha256": "4c13269d571f310d74cbbf6bb8911df7688a91899e09a7f1125f42f93b07cb9e",
-        "byte_len": 112332
+        "sha256": "870481e47c63f54819a9c39df5fe11c332c023cd8b49868c74bd62db6c46b069",
+        "byte_len": 112316
       },
       "bindings": {
         "hlsl": {
@@ -2331,9 +2331,9 @@
     },
     {
       "name": "sdf_quad_dashed",
-      "wgsl_sha256": "ce4c5fc42e26cc33f6fccc3dd9ab71fdfd4e0e8b324f3d33ab6fe7673eadbd49",
-      "hlsl_sha256": "8d71a6b2d5ebc8df8690b1e94b06896a67d0cc8025b2dda63ad994970d2bee3a",
-      "artifact_sha256": "ab62ffe01cbb78f8608db96cc693be459b521a08a30a4476beee435761328e7f",
+      "wgsl_sha256": "ccca8500434de4a7f917c7154f2adec11d6ccb28c04fae908a493135855af153",
+      "hlsl_sha256": "5c3bc61f60d55260541fb48973601fdddc19239ef2b5ab8198c72ef07f4d5fa0",
+      "artifact_sha256": "ff1a5d8adfc7a350807d9ea3008a4b4165ca7b399c727197f3623f8916cf5a43",
       "dxil": [
         {
           "stage": "vertex",
@@ -2350,19 +2350,19 @@
           "hlsl_entry": "fs_quad",
           "msl_entry": "fs_quad",
           "path": "dxil/sdf_quad_dashed.fs_quad.dxil",
-          "sha256": "d202dee72e2079fab738c874aca0793bb498da886881db541e2847a14772912a",
-          "byte_len": 32502
+          "sha256": "da78c1092323f9a932a8260aaecd3013db073c043250b59d3b5dae53133c5200",
+          "byte_len": 32498
         }
       ],
       "msl": {
         "path": "msl/sdf_quad_dashed.msl",
-        "sha256": "d9a65306f72a67c1afaeff1d93a91fff4c80a87798a1a274c06d4c24fb8048f5",
-        "byte_len": 92164
+        "sha256": "3933a50ffbeb5b10a64084f4ca414fcd7b38001f71a6307fb60f0414331e09d2",
+        "byte_len": 92166
       },
       "spirv": {
         "path": "spv/sdf_quad_dashed.spv",
-        "sha256": "7f5f9eed41c0262d53fc63943deea2e7717582a3affd18fb26fef2ee7161bbcc",
-        "byte_len": 92408
+        "sha256": "e1b3ab55b370e8b2172874ef6ac473f5fee4de61b92bf9524b150a3d12f39543",
+        "byte_len": 92392
       },
       "bindings": {
         "hlsl": {
@@ -2469,9 +2469,9 @@
     },
     {
       "name": "sdf_shadow_blur_gl10",
-      "wgsl_sha256": "e02f8386e0b168a59f181744976bd3f0a1487acd88680301011cc6c05e8ac78b",
-      "hlsl_sha256": "0e9c66d51196323d618f9afdd0bdd0c4d0e1622549e168091248ee46e21a8982",
-      "artifact_sha256": "1f348dcf631d005ddcf1d6d7307167aa660854861022931ee6f8573452be969c",
+      "wgsl_sha256": "03ede47467cc9e2466c24a5e5b69b9004994e4c275791c051362fb12481b4b26",
+      "hlsl_sha256": "5ec83f247946356de3665ae85e290bcde65a6c58cab3a0d8c101fc2b978c20ce",
+      "artifact_sha256": "5d6e37eb7132978aa7f462f9cb72717d37fe33c84085a6ba501cce3f3bae7520",
       "dxil": [
         {
           "stage": "vertex",
@@ -2488,19 +2488,19 @@
           "hlsl_entry": "fs_shadow_blur",
           "msl_entry": "fs_shadow_blur",
           "path": "dxil/sdf_shadow_blur_gl10.fs_shadow_blur.dxil",
-          "sha256": "0c406d313f41a34c3a22c53e3e1395da232b341b88e0c60a9123a3e694bace7f",
-          "byte_len": 177386
+          "sha256": "cf7fab662224144f1bdb6fb82586785cef9210185c2fb5cb688dec5bf78b9fd2",
+          "byte_len": 177378
         }
       ],
       "msl": {
         "path": "msl/sdf_shadow_blur_gl10.msl",
-        "sha256": "d8cf51cb7bf765717cc64ecc746008171b3386b20152aef0acfab70437ba7fed",
-        "byte_len": 69943
+        "sha256": "05ee204f51384d9e51111027f34ad656fd6765af9fd1da1f3848fbf59f5424ee",
+        "byte_len": 69945
       },
       "spirv": {
         "path": "spv/sdf_shadow_blur_gl10.spv",
-        "sha256": "be888daf18d690236936a4898003108fb71c1fae91bd51bdf01c3d616a5bf6d0",
-        "byte_len": 73320
+        "sha256": "cbbc31a869ecf3dae494697a7e1d5e077010fdfbc4aae8360ca872c44b55e442",
+        "byte_len": 73304
       },
       "bindings": {
         "hlsl": {
@@ -2607,9 +2607,9 @@
     },
     {
       "name": "sdf_shadow_blur_lut",
-      "wgsl_sha256": "37336c7b7c2b3855abad499b475894ff1a4b196b75c6690657ba1e081733a0b0",
-      "hlsl_sha256": "83c642cab20e9f3656222257bd956b62ae406df90769bd028c00898b03fd80a7",
-      "artifact_sha256": "fb7971f4e9970964f080917182c710485335f267567ba441608d34f2d6673174",
+      "wgsl_sha256": "8f1f60c62bb8d1432cd4ae5a94d7e3fbbe33fa2ebd7fa86ffc865a64ffac184d",
+      "hlsl_sha256": "2ac2608de26430b4bb3e34c34e8994c5d5139fc125a7fbfdf93873e341f5b14a",
+      "artifact_sha256": "aad31b30188a3da5cd7d57f38621fbc01d0a94792e72c9f7a9c54afe6da6674a",
       "dxil": [
         {
           "stage": "vertex",
@@ -2626,19 +2626,19 @@
           "hlsl_entry": "fs_shadow_blur",
           "msl_entry": "fs_shadow_blur",
           "path": "dxil/sdf_shadow_blur_lut.fs_shadow_blur.dxil",
-          "sha256": "98be5e807c7f962a0509dfa0af72ff7975fa399d9369fffc5f47ebd03285afd5",
-          "byte_len": 112590
+          "sha256": "083e1043b0a35d14da1f90b3fe020a7d78f7ec22666c672937654f8fa95cba5b",
+          "byte_len": 112582
         }
       ],
       "msl": {
         "path": "msl/sdf_shadow_blur_lut.msl",
-        "sha256": "980f8fe1ee7250c3f9b7657c8eb3ddc94abcef1f4bba270848716a0c0e448b36",
-        "byte_len": 71626
+        "sha256": "1c87bcf671cf9c44d4c6cde7ddddb1fee2b5c6bd4bc7a26d4e9d7837c267a612",
+        "byte_len": 71628
       },
       "spirv": {
         "path": "spv/sdf_shadow_blur_lut.spv",
-        "sha256": "87193ad5d4310e891dbb75253b65ac4582de9321a1750629ac5193161c58a4ca",
-        "byte_len": 75056
+        "sha256": "78125d70c3bb0ce279b927d0391eeb1720c77baac1ca468af24f793990687a2c",
+        "byte_len": 75040
       },
       "bindings": {
         "hlsl": {
@@ -2795,9 +2795,9 @@
     },
     {
       "name": "sdf_shadow_ring",
-      "wgsl_sha256": "addbcc37985ccb86bcf7472dcbed8a1db202919423be58eac9b9c2155cb7cd04",
-      "hlsl_sha256": "450f63fd48408f848fcdb2c0ac1553ffaa536e02766b8c37c633051064f02018",
-      "artifact_sha256": "6ea98d85995372e13d7a9e191c93d99cc01278fa99c124e72ff8392752c659f5",
+      "wgsl_sha256": "768af4ae462c1998d7053631db81d2ce72dbd5d779b8b9308f04f9b9c40d279f",
+      "hlsl_sha256": "8c885c08552ca878c1fbe5faba6d585d6f2a0a9fb459fce1a15aa8d5bcdfb7bf",
+      "artifact_sha256": "9db6a61f8218e5f34012a34e91df63b2cbae9fef1d407047af08404429be29af",
       "dxil": [
         {
           "stage": "vertex",
@@ -2814,19 +2814,19 @@
           "hlsl_entry": "fs_shadow_ring",
           "msl_entry": "fs_shadow_ring",
           "path": "dxil/sdf_shadow_ring.fs_shadow_ring.dxil",
-          "sha256": "eaf7e38e0f22eb125c1a6a3e02f6c99961c8ff90d556880405119cbef7cab8ec",
-          "byte_len": 50906
+          "sha256": "c2a2067d25fd0472b6e15ea57854a01a85926f1a0da634ccd4923e1ebda6f618",
+          "byte_len": 50898
         }
       ],
       "msl": {
         "path": "msl/sdf_shadow_ring.msl",
-        "sha256": "0fefd54fb4bf8e6b56cc54be997597ffed1be85ac068d421800b5dae1b2cace6",
-        "byte_len": 62523
+        "sha256": "99afbf40314d02f2f4c5cd27ca0d421bb37ad61a57940a813ef224de74d8abb8",
+        "byte_len": 62525
       },
       "spirv": {
         "path": "spv/sdf_shadow_ring.spv",
-        "sha256": "2ab71e04fb777d5acc5b7dd196b2e4040819c2646aad311116384116ec120eeb",
-        "byte_len": 65104
+        "sha256": "7456f4e4763ec2164b111b6b17efed3954257dd0f925be9ee9547bc96571b735",
+        "byte_len": 65088
       },
       "bindings": {
         "hlsl": {
@@ -2933,9 +2933,9 @@
     },
     {
       "name": "sdf_shadow_sharp_offset",
-      "wgsl_sha256": "0d28c69d2ab5f9243cd7d1a77c1362ce0cbda06aff68d5efe3200b7d5c8ef4fd",
-      "hlsl_sha256": "630eaab0d2013c926fa7ba9dec7bca93d41270a92f04f8a7f014bd306769ec1b",
-      "artifact_sha256": "9b93ced42d86c7ed7ef90e4d7b0436c148e1796c03f2ba78dc94f118486b7bed",
+      "wgsl_sha256": "7982702949dd9f4cbb308b77a69455a7250c431082702c8cda53f8029c5b398d",
+      "hlsl_sha256": "dfd15f23d7200e7396b00e9f45c0651d8e1cd83adc9add64d1490927e70ddec5",
+      "artifact_sha256": "c1c1a6012cf6d9356e0cbb7f436c864519265162f947c961f27d18e0dd9992a9",
       "dxil": [
         {
           "stage": "vertex",
@@ -2952,19 +2952,19 @@
           "hlsl_entry": "fs_shadow_sharp_offset",
           "msl_entry": "fs_shadow_sharp_offset",
           "path": "dxil/sdf_shadow_sharp_offset.fs_shadow_sharp_offset.dxil",
-          "sha256": "7d35c7e2f6fc6261852ec078486c4a875b743fa19b77c756466fb8dc49284e75",
-          "byte_len": 33026
+          "sha256": "ed312a26d55eab9f45c72f381d4da7ee41bd910ca3616a30e04053f0111e9176",
+          "byte_len": 36202
         }
       ],
       "msl": {
         "path": "msl/sdf_shadow_sharp_offset.msl",
-        "sha256": "4ce8ecfe756bdbede99252eb107066e47bb243dc67f0a730d38344fe43ac4404",
-        "byte_len": 72789
+        "sha256": "633d7c15aadbb6f8386ef27fd42492f3d788942fc0d8f747e7286e92927214be",
+        "byte_len": 74763
       },
       "spirv": {
         "path": "spv/sdf_shadow_sharp_offset.spv",
-        "sha256": "36ccb1377e05fa84d2574baf176127997d0e94c937abb55f2ce2ec7231f94f46",
-        "byte_len": 75584
+        "sha256": "51ec9e5df3e671b4915d06796a220685f2774d1d788bd14d056bc2619f3456ac",
+        "byte_len": 77180
       },
       "bindings": {
         "hlsl": {
@@ -3071,9 +3071,9 @@
     },
     {
       "name": "sdf_sprite",
-      "wgsl_sha256": "35634e112f1ffb59a05a94fb8fec1532ae99a3218e17536934d686e0bfa0135c",
-      "hlsl_sha256": "4a0c070d287d8da47f06ba47c4e71eefee4c850db018cf8be52a206feedd0884",
-      "artifact_sha256": "deee8b2e8b1e9ac40e035242065cde62d4ad0c61be2559fe81d79eaba74bc70f",
+      "wgsl_sha256": "f932e5787bdf15202144d12822bcfd9f0524e5192ef8d5bbb03a4b1d58ef5c5d",
+      "hlsl_sha256": "1803c9fce9949c3d9a58a255240623ae3935e608df3800925bc41cf8d0d93cfa",
+      "artifact_sha256": "dc3a75b8573604e4424e84f6d031d429820c2023ef9a5bb999fb4cc1eb8d13f9",
       "dxil": [
         {
           "stage": "vertex",
@@ -3090,19 +3090,19 @@
           "hlsl_entry": "fs_sprite",
           "msl_entry": "fs_sprite",
           "path": "dxil/sdf_sprite.fs_sprite.dxil",
-          "sha256": "41a0e9307dd3ee85bfd1acbd239357a761820daeeb8467d107395fb6cef846dc",
-          "byte_len": 14474
+          "sha256": "ab8d084d459e7cbd7bb4bcf0a2cd73063c6c438c28912c85e735b0d5026338dc",
+          "byte_len": 14462
         }
       ],
       "msl": {
         "path": "msl/sdf_sprite.msl",
-        "sha256": "2fd04b755e9f3ab79c7acf9a90ff2697d284ac87343d69cbd11f9c6f93b4fdf5",
-        "byte_len": 60483
+        "sha256": "45141a3c7849926640a7d5c650218bb54313b88b8529fb6272197089e35e427a",
+        "byte_len": 60485
       },
       "spirv": {
         "path": "spv/sdf_sprite.spv",
-        "sha256": "e117b07f248f4cd280fc33688c40afb41c8916babc72f920030f73382ea8b43c",
-        "byte_len": 63260
+        "sha256": "58dfb5cd390423bb823a0b8ffa7bb0ec79dda8982b9d108c8551b44a795f6dc7",
+        "byte_len": 63244
       },
       "bindings": {
         "hlsl": {
@@ -3284,9 +3284,9 @@
     },
     {
       "name": "slug_text",
-      "wgsl_sha256": "5d7d57f6409639cdcd54d6f88efe96dd8b831e59a0265bad7435ca92a3d3fc6b",
-      "hlsl_sha256": "31a3ee7c708db71270de188bf6e87d7f8822a6322107c05ea293d9d73e7c115f",
-      "artifact_sha256": "9177360acdadd9ae243d17dc79207fe5476d0fae22681b99e6a1a70c8960055c",
+      "wgsl_sha256": "e28cab4ecea73d33a9d9ccea490256f01adb2092b4f8c134c874555fc36afeaf",
+      "hlsl_sha256": "dcfbb7bbac49ea9107dc2f4da672d12ca349eb70fb126adade702beb6693d99d",
+      "artifact_sha256": "cc943a90796347c2f82754abb4992986e628b28ed6c82162b3aacedec3a4cd1b",
       "dxil": [
         {
           "stage": "vertex",
@@ -3303,19 +3303,19 @@
           "hlsl_entry": "fs_slug_text",
           "msl_entry": "fs_slug_text",
           "path": "dxil/slug_text.fs_slug_text.dxil",
-          "sha256": "8519dbeecdbe977ceed11933a2e475ee7c2d186636188d16ad1d7e73854bab57",
-          "byte_len": 16334
+          "sha256": "446995efe09ce6425ef5fe69c731ab88613fc784842915649bf9cc6f39539bd5",
+          "byte_len": 16330
         }
       ],
       "msl": {
         "path": "msl/slug_text.msl",
-        "sha256": "6def1edfee7a89dc8663c91863a3e39d0b531e7123a6dcec87932a754d601086",
-        "byte_len": 67982
+        "sha256": "0f0ca482895652d6c92fb027fd92be79b5f856c6f4e73822c29dcc43ea347fe6",
+        "byte_len": 67984
       },
       "spirv": {
         "path": "spv/slug_text.spv",
-        "sha256": "53a6170d8bef7875cb7923387335b1e2a01e4c6a2bc7236654456746a0ff84c5",
-        "byte_len": 72124
+        "sha256": "6ff4699452def4175d6651e55b570f7c4b04b6f342be4d4c0ea77e75d38ea691",
+        "byte_len": 72108
       },
       "bindings": {
         "hlsl": {
@@ -3470,9 +3470,9 @@
     },
     {
       "name": "sparse_strips_image",
-      "wgsl_sha256": "ebaa8875218b660b6f513af2dabed72244909598f18ce83474d181a1a6afeb7e",
-      "hlsl_sha256": "f1371d4d9cac7b366bb920fa572d05b0b77347e0a5e4f1fa4fb3af127ee051fb",
-      "artifact_sha256": "66ce7a5c9e00bc4f9b309f65b764499fa8be675b8742bdd69f9c41f94c8f4240",
+      "wgsl_sha256": "2a48cd92aeef4255f84de8ec28446d201bcdceff121f7a1cc45bfbc21f63a1cb",
+      "hlsl_sha256": "13079fcecb98964c9a6b4351c951fc5408d6cbf69a502a565ce9356ed60a9744",
+      "artifact_sha256": "f390ae9744604f3008a27fd5b9b9f0d87abc4c1bfb3e16b1ebce257b87233e93",
       "dxil": [
         {
           "stage": "vertex",
@@ -3495,13 +3495,13 @@
       ],
       "msl": {
         "path": "msl/sparse_strips_image.msl",
-        "sha256": "27ac4bb3536168ac2d269013584ad6fb5076582640fe6b6e890260f6ffc4502e",
-        "byte_len": 74412
+        "sha256": "164f688040a8e39ffc9169fe67d955eff4d8421adcc36c904d6c8971669f7eb3",
+        "byte_len": 74414
       },
       "spirv": {
         "path": "spv/sparse_strips_image.spv",
-        "sha256": "8f9a9c40ae6c3fc35d2cfed8407b0cda8278ea67f72a847145057eaa5e4e2bfe",
-        "byte_len": 77096
+        "sha256": "5a401f155b927c012a796a1868b04494acd8a9d7208365a3ceafe301e6c4ca58",
+        "byte_len": 77080
       },
       "bindings": {
         "hlsl": {
@@ -3779,9 +3779,9 @@
     },
     {
       "name": "sparse_strips_main",
-      "wgsl_sha256": "0cfa5cffe06ffb909e33afb3a3d722e6c868362203da67c8178b1c8606eba821",
-      "hlsl_sha256": "be6de0847ced01fae61b145f69f44f93600a1f7c195a08e9d0c63151ac37ba23",
-      "artifact_sha256": "525b28316c7fc5e42e7381f9affaa27f278e01f87483d5a26255d2ab588923b7",
+      "wgsl_sha256": "39921078425764652242d4b74dc3f4e6a70565b1e85282d293860438f824c937",
+      "hlsl_sha256": "16dd5b14c072b6633706f44c636e9d48ae5305000eaee0c245d4ccb2c757e623",
+      "artifact_sha256": "047526b95f5a8efa0fe42f25f16a09aa35f77e9877c05169ff1df28b73b01e53",
       "dxil": [
         {
           "stage": "vertex",
@@ -3804,13 +3804,13 @@
       ],
       "msl": {
         "path": "msl/sparse_strips_main.msl",
-        "sha256": "2bd6daa9f41fb1851a934c6939e8e75eab6bd40ae9aabe0a0bf95fa99be34cd2",
-        "byte_len": 74209
+        "sha256": "9dbff59e4b409363202085bb0b614580044921279aa1ea83f00304cc75b65b73",
+        "byte_len": 74211
       },
       "spirv": {
         "path": "spv/sparse_strips_main.spv",
-        "sha256": "f0b626507e48f3fe0f9fbb2ddcb49346ec06196c9b0a32912838f23c84f17bea",
-        "byte_len": 76728
+        "sha256": "00ecd04d59a0bf8a84ad87ef853159b80f5ab0468646f3ce702445f4bd44d357",
+        "byte_len": 76712
       },
       "bindings": {
         "hlsl": {

@@ -649,28 +649,8 @@ fn paint_styled_ring<S: PaintSink>(
                         .clamp_overlap(mid_rect.width(), mid_rect.height());
                     let is_closed = mid_rect.width() > 0.0 && mid_rect.height() > 0.0;
                     let pieces = build_uniform_centerline_pieces(outer_rect, mid_rect, mid_corners);
-                    // 高幂次凸角（如 `squircle`）等宽内缩在对角处环宽大于 `w`；仅对 `Dashed` 按外环最大斜厚放宽描边，
-                    // 外围由 `ring_clip` 精确截平；`Dotted` 保持 `w` 维护圆点直径。
-                    let mut uniform_stroke_w = w;
-                    if bs == BorderStyleVal::Dashed {
-                        for (pair, sh) in [
-                            (outer_clamped.tl, outer_clamped.shapes.top_left),
-                            (outer_clamped.tr, outer_clamped.shapes.top_right),
-                            (outer_clamped.br, outer_clamped.shapes.bottom_right),
-                            (outer_clamped.bl, outer_clamped.shapes.bottom_left),
-                        ] {
-                            if pair.0 > 0.0 && pair.1 > 0.0 {
-                                let k = sh.k_f64();
-                                if k > 1.0 {
-                                    let p = 2.0_f64.powf(k).clamp(2.0, 1024.0);
-                                    let diag_scale =
-                                        std::f64::consts::SQRT_2 * 2.0_f64.powf(-1.0 / p);
-                                    uniform_stroke_w = uniform_stroke_w.max(w * diag_scale);
-                                }
-                            }
-                        }
-                    }
-                    (pieces, uniform_stroke_w, is_closed)
+                    // 统一环保持 `stroke_w = w`，避免直边加粗跨窄内孔渗入对侧虚线空隙。
+                    (pieces, w, is_closed)
                 }
             };
             if pieces.is_empty() {

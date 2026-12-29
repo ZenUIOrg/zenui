@@ -609,6 +609,18 @@ pub(super) fn emit_image_foreground(
     if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
         return Some([0.0; 4]);
     }
+    let bw = [0.5 * sy, 0.5 * sx, 0.5 * sy, 0.5 * sx];
+    let (_clamped, crosses) = super::sdf_backdrop::check_solid_border_inner_clamp(
+        content_phys[2] - content_phys[0],
+        content_phys[3] - content_phys[1],
+        rx,
+        ry,
+        corners,
+        bw,
+    );
+    if crosses {
+        return None;
+    }
     let cc_ref = build_pruned_clip_chain(
         ancestor_clips,
         content_phys,
@@ -623,7 +635,7 @@ pub(super) fn emit_image_foreground(
         bounds: content_phys,
         clip_rect: clip_phys,
         radii: rx,
-        border_widths: [0.5 * sy, 0.5 * sx, 0.5 * sy, 0.5 * sx],
+        border_widths: bw,
         bg_color: rgba_to_target_f32(palette.control, target_is_linear_fp16),
         border_or_bg2: rgba_to_target_f32(palette.border, target_is_linear_fp16),
         extra: [0.0; 4],

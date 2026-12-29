@@ -511,15 +511,15 @@ fn shape_coverage_clipped_se(
     return shape_box_area_se(xlo, xhi, ylo, yhi, rect, rx, ry, cp);
 }
 
-// 计算单位超椭圆隐函数 `u^p + v^p`（`p = 1/2/4` 走无 `pow` 精确快路径）。
+// 计算单位超椭圆隐函数 `u^p + v^p`（`p = 1/2/4` 走与求积器同口径 `< 1e-4` 的无 `pow` 精确快路径）。
 fn se_eval_unit(u: f32, v: f32, p: f32) -> f32 {
-    if p <= 1.001 {
+    if p <= 1.0 + 1e-4 {
         return u + v;
     }
-    if abs(p - 2.0) <= 0.001 {
+    if abs(p - 2.0) < 1e-4 {
         return u * u + v * v;
     }
-    if abs(p - 4.0) <= 0.001 {
+    if abs(p - 4.0) < 1e-4 {
         let u2 = u * u;
         let v2 = v * v;
         return u2 * u2 + v2 * v2;
@@ -527,15 +527,15 @@ fn se_eval_unit(u: f32, v: f32, p: f32) -> f32 {
     return pow(u, p) + pow(v, p);
 }
 
-// 计算超椭圆梯度幂项 `x^(p - 1)`（`p = 1/2/4` 走无 `pow` 快路径）。
+// 计算超椭圆梯度幂项 `x^(p - 1)`（`p = 1/2/4` 走 `< 1e-4` 无 `pow` 快路径）。
 fn se_grad_pow(x: f32, p: f32) -> f32 {
-    if p <= 1.001 {
+    if p <= 1.0 + 1e-4 {
         return 1.0;
     }
-    if abs(p - 2.0) <= 0.001 {
+    if abs(p - 2.0) < 1e-4 {
         return x;
     }
-    if abs(p - 4.0) <= 0.001 {
+    if abs(p - 4.0) < 1e-4 {
         return x * x * x;
     }
     return pow(x, p - 1.0);
