@@ -1360,23 +1360,50 @@ fn composition_discard_fence_wait_placed_external_guard_and_software_loss_drain(
             ),
         )
         .expect("placed texture");
+    let ext_desc = ExternalTextureDesc {
+        width: 16,
+        height: 16,
+        format: TextureFormat::Rgba8Unorm,
+        color_space: ColorSpace::default(),
+        alpha_mode: ExternalAlphaMode::Premultiplied,
+        source_crop: None,
+        orientation: ExternalOrientation::TopLeft,
+        sync: ExternalSyncKind::SameQueue,
+    };
     assert!(matches!(
-        dev.register_external_texture_view(
-            ExternalTextureDesc {
-                width: 16,
-                height: 16,
-                format: TextureFormat::Rgba8Unorm,
-                color_space: ColorSpace::default(),
-                alpha_mode: ExternalAlphaMode::Premultiplied,
-                source_crop: None,
-                orientation: ExternalOrientation::TopLeft,
-                sync: ExternalSyncKind::SameQueue,
-            },
-            placed_view,
-        ),
+        dev.register_external_texture_view(ext_desc, placed_view),
         Err(GpuError::ExternalSurfaceInvalid { .. })
     ));
     dev.release_transient_texture(placed, placed_view);
+
+    // 1b. 已销毁底层纹理的孤儿视图在注册与解析外部纹理时均须拒绝。
+    let doomed_tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("doomed external"),
+            16,
+            16,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::TEXTURE_BINDING,
+        ))
+        .expect("doomed tex");
+    let doomed_view = dev
+        .create_texture_view(doomed_tex, &TextureViewDescriptor::default())
+        .expect("doomed view");
+    let live_handle = dev
+        .register_external_texture_view(ext_desc, doomed_view)
+        .expect("register live view");
+    assert!(dev.external_texture_view(live_handle).is_ok());
+    dev.destroy_texture(doomed_tex);
+    assert!(matches!(
+        dev.external_texture_view(live_handle),
+        Err(GpuError::ExternalSurfaceInvalid { .. })
+    ));
+    assert!(matches!(
+        dev.register_external_texture_view(ext_desc, doomed_view),
+        Err(GpuError::ExternalSurfaceInvalid { .. })
+    ));
+    dev.unregister_external_texture(live_handle);
+    dev.destroy_texture_view(doomed_view);
 
     // 2. `FLIP_DISCARD` 合成表面：`plan_frame_present` 恒走 `FullFrame`，`wait_for_frame_latency`
     //    直接就绪，且 `configure` 在无 `waitable` 模式下正确调整尺寸与缓冲数。

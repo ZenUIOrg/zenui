@@ -1106,11 +1106,15 @@ impl Dx12Device {
                 ),
             });
         }
-        if st
-            .textures
-            .get(&v.texture_id.raw())
-            .is_some_and(|tex| tex.heap_class.is_some())
-        {
+        let Some(tex) = st.textures.get(&v.texture_id.raw()) else {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: format!(
+                    "backing texture {} for external texture view has been destroyed",
+                    v.texture_id.raw()
+                ),
+            });
+        };
+        if tex.heap_class.is_some() {
             return Err(GpuError::ExternalSurfaceInvalid {
                 message: String::from(
                     "transient placed-heap texture cannot be registered as an external texture",
@@ -1152,7 +1156,11 @@ impl Dx12Device {
             })?;
         let view = entry
             .view
-            .filter(|v| st.texture_views.contains_key(&v.raw()))
+            .filter(|v| {
+                st.texture_views
+                    .get(&v.raw())
+                    .is_some_and(|tv| st.textures.contains_key(&tv.texture_id.raw()))
+            })
             .ok_or_else(|| GpuError::ExternalSurfaceInvalid {
                 message: format!(
                     "external texture {} is unregistered or unbound",

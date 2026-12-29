@@ -1376,28 +1376,57 @@ impl Host {
                 return Ok(WindowAdd::Deferred);
             }
         }
-        let menu = build_window_menu(&self.runtime, info.window)?;
-        let (window, menu) = NativeWindow::new(info.spec, self.hinstance, menu)?;
-        let menu = complete_window_menu(menu)?;
-        let hwnd = window.hwnd;
-        let blink_timer = None;
-        let (init_w, init_h) = client_size(hwnd)?;
-        let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
-        let prefer_flip_sequential = self.show_windows && !self.adapter_is_warp;
-        let (backdrop_surface, backdrop_config, surface, config) = match create_window_surfaces(
-            &self.device,
-            &dcomp,
-            init_w,
-            init_h,
-            prefer_flip_sequential,
-        ) {
-            Ok(created) => created,
-            Err(SurfaceInitError::DeviceLost(_)) => {
-                self.surface_lost()?;
-                return Ok(WindowAdd::Deferred);
+        let mut retried_after_loss = false;
+        let (window, menu, hwnd, dcomp, backdrop_surface, backdrop_config, surface, config) = loop {
+            let menu = build_window_menu(&self.runtime, info.window)?;
+            let (window, menu) = NativeWindow::new(info.spec, self.hinstance, menu)?;
+            let menu = complete_window_menu(menu)?;
+            let hwnd = window.hwnd;
+            let (init_w, init_h) = client_size(hwnd)?;
+            let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
+            let prefer_flip_sequential = self.show_windows && !self.adapter_is_warp;
+            match create_window_surfaces(
+                &self.device,
+                &dcomp,
+                init_w,
+                init_h,
+                prefer_flip_sequential,
+            ) {
+                Ok((backdrop_surface, backdrop_config, surface, config)) => {
+                    break (
+                        window,
+                        menu,
+                        hwnd,
+                        dcomp,
+                        backdrop_surface,
+                        backdrop_config,
+                        surface,
+                        config,
+                    );
+                }
+                Err(SurfaceInitError::DeviceLost(_)) => {
+                    // 先释放未入表的 DComp/菜单/HWND，再按 ADR-0017 立即驱动设备恢复与重试上限。
+                    drop(dcomp);
+                    drop(menu);
+                    drop(window);
+                    self.surface_lost()?;
+                    if let Err(error) = self.recover_device() {
+                        if self.latched_loss.is_some() {
+                            return Err(error);
+                        }
+                        return Ok(WindowAdd::Deferred);
+                    }
+                    if !retried_after_loss && self.can_create_surface() {
+                        retried_after_loss = true;
+                        continue;
+                    }
+                    self.loss.post_from_host(self.device_generation);
+                    return Ok(WindowAdd::Deferred);
+                }
+                Err(SurfaceInitError::Other(err)) => return Err(err),
             }
-            Err(SurfaceInitError::Other(err)) => return Err(err),
         };
+        let blink_timer = None;
         if config.format != self.format {
             // 零窗口恢复时用旧格式建了过渡 renderer；窗口的 surface 格式可能
             // 不同，必须在第一次绘制前换到新格式。
@@ -1423,6 +1452,7 @@ impl Host {
             scene_cache,
         );
         new_window.last_dark_title_bar = Some(initial_dark);
+        let mut backdrop_lost = false;
         if !self.show_windows {
             let initial_theme = if self.system_preferences.high_contrast() {
                 zenui_style::theme::Theme::high_contrast(high_contrast_colors())
@@ -1435,10 +1465,14 @@ impl Host {
             if let Ok(pal) = zenui_render::RenderPalette::from_theme(&initial_theme)
                 && sync_backdrop_surface(&self.device, &mut new_window, pal.background).is_err()
             {
-                let _ = self.surface_lost();
+                backdrop_lost = true;
             }
         }
         self.insert_window(new_window);
+        if backdrop_lost {
+            self.surface_lost()?;
+            self.loss.post_from_host(self.device_generation);
+        }
         Ok(WindowAdd::Added)
     }
 

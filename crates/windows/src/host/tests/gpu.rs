@@ -2402,3 +2402,58 @@ fn resize_device_lost_recovers_via_adr0017_instead_of_fatal_surface_error() {
         .expect("readback after resize recovery");
     assert_eq!((frame.width(), frame.height()), (new_w, new_h));
 }
+
+#[test]
+fn add_window_device_loss_drives_recovery_and_latches_at_attempt_limit() {
+    // 1. 零窗口 `AwaitingPresent` 重开直接命中 `create_window_surfaces -> DeviceLost`：
+    //    `add_window` 必须释放未入表资源、立即驱动 `recover_device()` 并在新设备上重试建窗成功。
+    let mut host = open_host();
+    host.close(MAIN).expect("close MAIN");
+    assert!(host.windows.is_empty());
+    let gen0 = host.device_generation;
+    host.device
+        .notify_device_lost("synthetic zero-window add_window loss");
+    host.loss_phase = LossPhase::AwaitingPresent;
+    host.loss_epoch = host.loss.epoch();
+    assert!(
+        host.can_create_surface(),
+        "pre-check must be bypassed so create_window_surfaces hits DeviceLost directly"
+    );
+    host.show(MAIN)
+        .expect("reopening MAIN after add_window DeviceLost must recover and succeed");
+    assert_eq!(host.device_generation, gen0 + 1);
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(host.hwnd(MAIN).is_some());
+    assert!(host.windows[MAIN].surface.is_some());
+
+    // 2. 多窗口宿主在现有窗口干净无脏区时打开第二窗口命中 `create_window_surfaces -> DeviceLost`：
+    //    同样必须立即恢复并创建第二窗口，不得将 `LossPhase::Pending` 滞留在空闲循环中。
+    let mut two = open_two_window_host();
+    two.close("second").expect("close second");
+    two.render().expect("keep MAIN clean");
+    let gen_two = two.device_generation;
+    two.device
+        .notify_device_lost("synthetic multi-window add_window loss");
+    two.loss_phase = LossPhase::AwaitingPresent;
+    two.loss_epoch = two.loss.epoch();
+    two.show("second")
+        .expect("opening second window after add_window DeviceLost must recover");
+    assert_eq!(two.device_generation, gen_two + 1);
+    assert_eq!(two.loss_phase, LossPhase::Clear);
+    assert!(two.hwnd("second").is_some());
+    assert!(two.windows["second"].surface.is_some());
+
+    // 3. 达到 `MAX_RECOVERY_ATTEMPTS` 上限时，`add_window` 必须锁存 `HostError::DeviceLost`
+    //    而绝不静默返回 `Ok` 且遗留 `hwnd == None`。
+    host.close(MAIN).expect("close MAIN for latch test");
+    host.device
+        .notify_device_lost("synthetic exhausted add_window loss");
+    host.loss_phase = LossPhase::AwaitingPresent;
+    host.loss_epoch = host.loss.epoch();
+    host.recovery_attempts = MAX_RECOVERY_ATTEMPTS;
+    let err = host
+        .show(MAIN)
+        .expect_err("exhausted attempts during add_window must latch HostError::DeviceLost");
+    assert!(matches!(err, HostError::DeviceLost(_)));
+    assert!(host.latched_loss.is_some());
+}

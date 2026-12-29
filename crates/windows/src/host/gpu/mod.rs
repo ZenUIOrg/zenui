@@ -1334,13 +1334,16 @@ impl Host {
             self.device_generation = generation;
             return Ok(());
         }
-        // 严格排空与析构顺序：先在旧交换链仍挂接于 DComp 视觉树时排空旧设备 GPU 队列（仅当硬件设备
-        // 仍存活时执行），避免无头 WARP 上在途翻转包被孤立；再释放暂存帧与离载层、解绑 DComp 视觉内容、
-        // 释放主/底衬交换链、持久纹理与旧 `DCompWindowState`（销毁旧 `IDCompositionTarget`）。
+        // 严格排空与析构顺序：先释放所有暂存帧（确保可能触发的 `PRESENT` 转换已入队），
+        // 再在旧交换链仍挂接于 DComp 视觉树时排空旧设备 GPU 队列（仅当硬件设备仍存活时执行），
+        // 避免无头 WARP 上在途翻转包被孤立；随后清理离载层、解绑 DComp 视觉内容并释放交换链、
+        // 持久纹理与旧 `DCompWindowState`（销毁旧 `IDCompositionTarget`）。
+        for window in self.windows.values_mut() {
+            window.staged_resize_frame = None;
+        }
         self.device.drain_gpu_queue(5_000);
         self.last_warp_frame_fence = 0;
         for window in self.windows.values_mut() {
-            window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
             if let Some(dcomp) = window.dcomp.as_ref() {
                 let _ = dcomp.set_content_swap_chain(None);
@@ -1437,7 +1440,7 @@ impl Host {
             self.reject_latched_loss()?;
             if !self.can_create_surface() {
                 window.paint_requested = true;
-                if self.loss_phase == LossPhase::Clear && self.loss.is_lost() {
+                if self.loss_phase != LossPhase::Pending && self.loss.is_lost() {
                     self.loss_phase = LossPhase::Pending;
                 }
                 return Ok(false);

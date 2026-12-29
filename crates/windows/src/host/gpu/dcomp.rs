@@ -354,7 +354,7 @@ pub(in crate::host) struct StagedResizeFrame {
     pub(in crate::host) snapshot: PresentationSnapshot,
 }
 
-/// 为主内容表面构造非 sRGB `Bgra8Unorm` 3 缓冲 Opaque `FLIP_SEQUENTIAL` 配置。
+/// 为主内容表面构造非 sRGB `Bgra8Unorm` 3 缓冲 Opaque 配置（可见硬件用 `FLIP_SEQUENTIAL`，隐藏/WARP 用 `FLIP_DISCARD`）。
 pub(in crate::host) fn surface_configuration(width: u32, height: u32) -> SurfaceConfig {
     SurfaceConfig::legacy_srgb8(width.max(1), height.max(1))
 }

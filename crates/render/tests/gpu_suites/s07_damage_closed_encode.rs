@@ -400,7 +400,7 @@ fn s07_gpu_differential_pixel_gate_all_scales() {
 
             // 预计算纯 CPU 规划（在 prepare 之后、commit 之前）：
             // - `planned_encode_ops_for_target` 在全部事务态（首帧无效、未提交脏区合并、局部与全帧回退）下
-            //   与 GPU `render_prepared_persistent` 100% 严格一致；
+            //   与 GPU `render_prepared_persistent_with_recorder` 100% 严格一致；
             // - 无残留脏区且持久目标兼容有效时，无头 `planned_encode_ops` 也与之一致。
             let _pre_stats = paint.prepare(&inc_scene);
             let (target_planned_ops, target_planned_partial) =
@@ -838,7 +838,7 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
 
     // 第 2 帧模拟 Timeout/Occluded 留下 uncommitted_dirty 后下一帧退回空 frame_damage：
     // `planned_encode_ops_for_target` 必须按 `uncommitted_dirty ∪ frame_damage` 预测出非零局部编码操作数，
-    // 与 GPU `render_prepared_persistent` 100% 匹配。
+    // 与 GPU `render_prepared_persistent_with_recorder` 100% 匹配。
     let s_unhover = Scene::build_cached(
         &snap,
         viewport,
