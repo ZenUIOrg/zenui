@@ -6,9 +6,10 @@
 //! （永不阻塞 UI 主线程）。
 
 use std::ffi::c_void;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, HANDLE, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -17,7 +18,7 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 use windows::core::{BOOL, HRESULT, s, w};
 
 // SAFETY: 函数指针类型签名与 Windows 11 `dcomp.dll` 导出函数 `DCompositionWaitForCompositorClock`
@@ -87,6 +88,9 @@ impl Drop for SendHandle {
 struct Win10DwmFallback {
     wake_worker: Arc<SendHandle>,
     vblank_done: Arc<SendHandle>,
+    requested_gen: Arc<AtomicU64>,
+    completed_gen: Arc<AtomicU64>,
+    wait_lock: Mutex<()>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -99,24 +103,36 @@ impl Win10DwmFallback {
         // SAFETY: 同上。
         let done_raw = unsafe { CreateEventW(None, false, false, None).ok()? };
         let vblank_done = Arc::new(SendHandle(done_raw));
+        let requested_gen = Arc::new(AtomicU64::new(0));
+        let completed_gen = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let wake_bg = Arc::clone(&wake_worker);
         let done_bg = Arc::clone(&vblank_done);
+        let req_bg = Arc::clone(&requested_gen);
+        let comp_bg = Arc::clone(&completed_gen);
         let stop_bg = Arc::clone(&stop);
 
         let worker = thread::Builder::new()
             .name(String::from("zenui-dx12-dwm-clock"))
             .spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
-                    // SAFETY: 等待由 `SendHandle` 托管的有效自动重置事件。
-                    let _ = unsafe { WaitForSingleObject(wake_bg.0, 250) };
+                    // SAFETY: 等待由 `SendHandle` 托管的有效自动重置事件；仅在收到显式唤醒后才调用 `DwmFlush`，空闲零唤醒。
+                    let wait = unsafe { WaitForSingleObject(wake_bg.0, 250) };
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
+                    if wait != WAIT_OBJECT_0 {
+                        continue;
+                    }
+                    let target = req_bg.load(Ordering::Acquire);
+                    if comp_bg.load(Ordering::Acquire) >= target {
+                        continue;
+                    }
                     // SAFETY: 在独立后台线程执行 `DwmFlush`，绝不阻塞 UI 主线程；无桌面合成环境时忽略错误。
                     let _ = unsafe { DwmFlush() };
-                    // SAFETY: 通知等待方本次 VBlank 已完成。
+                    comp_bg.store(target, Ordering::Release);
+                    // SAFETY: 通知等待方本次请求代际的 VBlank 已完成。
                     let _ = unsafe { SetEvent(done_bg.0) };
                 }
             })
@@ -125,22 +141,39 @@ impl Win10DwmFallback {
         Some(Self {
             wake_worker,
             vblank_done,
+            requested_gen,
+            completed_gen,
+            wait_lock: Mutex::new(()),
             stop,
             worker: Some(worker),
         })
     }
 
     fn wait(&self, timeout_ms: u32) -> ClockWaitOutcome {
-        // SAFETY: 唤醒后台 `DwmFlush` 线程并在 `timeout_ms` 上限内等待完成事件。
+        let _guard = self.wait_lock.lock().expect("dwm clock wait lock");
+        let target = self.requested_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        // SAFETY: 在发出新一轮 VBlank 等待前清掉任何上次超时遗留的陈旧事件信号，再唤醒后台线程。
         unsafe {
+            let _ = ResetEvent(self.vblank_done.0);
             let _ = SetEvent(self.wake_worker.0);
-            let res = WaitForSingleObject(self.vblank_done.0, timeout_ms);
-            if res == WAIT_OBJECT_0 {
-                ClockWaitOutcome::CompositorTick
-            } else if res == WAIT_TIMEOUT {
-                ClockWaitOutcome::Timeout
-            } else {
-                ClockWaitOutcome::Failed
+        }
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            if self.completed_gen.load(Ordering::Acquire) >= target {
+                return ClockWaitOutcome::CompositorTick;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_ms = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+            // SAFETY: 在剩余截止预算内等待后台 `DwmFlush` 完成事件。
+            let res = unsafe { WaitForSingleObject(self.vblank_done.0, wait_ms) };
+            if self.completed_gen.load(Ordering::Acquire) >= target {
+                return ClockWaitOutcome::CompositorTick;
+            }
+            if res == WAIT_TIMEOUT || remaining.is_zero() {
+                return ClockWaitOutcome::Timeout;
+            }
+            if res != WAIT_OBJECT_0 {
+                return ClockWaitOutcome::Failed;
             }
         }
     }

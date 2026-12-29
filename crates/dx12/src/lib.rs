@@ -42,6 +42,8 @@ mod surface;
 
 #[cfg(all(test, windows))]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_regression;
 
 pub use present_state::{
     DEFAULT_MAX_DIRTY_AREA_DEN, DEFAULT_MAX_DIRTY_AREA_NUM, DEFAULT_MAX_DIRTY_RECTS,

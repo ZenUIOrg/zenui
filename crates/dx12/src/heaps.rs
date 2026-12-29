@@ -561,13 +561,13 @@ pub(crate) struct TransientTextureKey {
 
 struct PooledPlacedTexture {
     alloc: PlacedTextureAllocation,
+    last_state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
     retire_after_fence: u64,
 }
 
 /// 严格按 `D3D12_RESOURCE_HEAP_TIER_1` 三类互斥堆隔离管理的瞬态 Placed-Heap 资源池。
 pub(crate) struct TransientPlacedHeapPool {
     slab_min_bytes: u64,
-    slab_max_bytes: u64,
     buffers_only: Vec<Arc<PlacedHeapSlab>>,
     non_rt_ds_textures_only: Vec<Arc<PlacedHeapSlab>>,
     rt_ds_textures_only: Vec<Arc<PlacedHeapSlab>>,
@@ -582,10 +582,8 @@ impl TransientPlacedHeapPool {
         let min_b = suballocated_block_bytes
             .0
             .max(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
-        let max_b = suballocated_block_bytes.1.max(min_b);
         Self {
             slab_min_bytes: min_b,
-            slab_max_bytes: max_b,
             buffers_only: Vec::new(),
             non_rt_ds_textures_only: Vec::new(),
             rt_ds_textures_only: Vec::new(),
@@ -602,10 +600,17 @@ impl TransientPlacedHeapPool {
         role: TransientResourceRole,
         key: TransientTextureKey,
         completed_fence: u64,
-    ) -> Result<(PlacedTextureAllocation, bool), GpuError> {
+    ) -> Result<
+        (
+            PlacedTextureAllocation,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+            bool,
+        ),
+        GpuError,
+    > {
         let heap_class = role.heap_class();
 
-        // 优先从空闲池复用同规格 Placed 纹理（复用时要求调用方以 Clear/Discard 初始化）。
+        // 优先从空闲池复用同规格 Placed 纹理，并原样恢复该 `ID3D12Resource` 释放前的真实 D3D12 资源状态。
         if let Some(bucket) = self.idle_textures.get_mut(&key)
             && let Some(pos) = bucket
                 .iter()
@@ -618,7 +623,7 @@ impl TransientPlacedHeapPool {
             entry.alloc.role = role;
             self.active_count += 1;
             self.active_bytes = self.active_bytes.saturating_add(entry.alloc.byte_size);
-            return Ok((entry.alloc, true));
+            return Ok((entry.alloc, entry.last_state, true));
         }
 
         // 若没有精确命中规格，先释放已完成 GPU 围栏的其他规格空闲 Placed 纹理以复用同一 `ID3D12Heap` 物理区间。
@@ -657,10 +662,7 @@ impl TransientPlacedHeapPool {
         let (slab, offset) = match chosen {
             Some(pair) => pair,
             None => {
-                let slab_size = size
-                    .max(self.slab_min_bytes)
-                    .min(self.slab_max_bytes)
-                    .max(size);
+                let slab_size = size.max(self.slab_min_bytes);
                 let new_slab = PlacedHeapSlab::new(device, heap_class, slab_size)?;
                 let offset = new_slab
                     .alloc(size, align)
@@ -710,6 +712,7 @@ impl TransientPlacedHeapPool {
                 heap_class,
                 byte_size: size,
             },
+            D3D12_RESOURCE_STATE_COMMON,
             false,
         ))
     }
@@ -717,6 +720,7 @@ impl TransientPlacedHeapPool {
     pub(crate) fn release_texture(
         &mut self,
         alloc: PlacedTextureAllocation,
+        last_state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
         retire_after_fence: u64,
     ) {
         self.active_count = self.active_count.saturating_sub(1);
@@ -727,6 +731,7 @@ impl TransientPlacedHeapPool {
             .or_default()
             .push(PooledPlacedTexture {
                 alloc,
+                last_state,
                 retire_after_fence,
             });
     }

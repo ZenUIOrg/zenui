@@ -5,10 +5,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
     D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
-    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
 };
 use zenui_gpu::{
     AliasingBarrier, BarrierResource, BufferId, BufferUsages, ClearColor, Extent3d,
@@ -18,7 +18,7 @@ use zenui_gpu::{
 
 use crate::conv::{to_d3d12_resource_state, to_dxgi_view_format};
 use crate::device_transfer::mip_extent;
-use crate::recorder::{Dx12CommandRecorder, TrackedResourceKind};
+use crate::recorder::{Dx12CommandRecorder, TrackedResourceKind, TrackedState};
 
 impl Dx12CommandRecorder {
     pub(crate) fn copy_buffer_to_buffer_impl(
@@ -39,28 +39,48 @@ impl Dx12CommandRecorder {
                     sb.resource.clone(),
                     sb.logical_size,
                     sb.usage,
+                    sb.state,
                     sb.is_fixed_state,
                     db.resource.clone(),
                     db.logical_size,
                     db.usage,
+                    db.state,
                     db.is_fixed_state,
                 )),
                 (None, _) => Err(format!("unknown copy src buffer {}", src.raw())),
                 (_, None) => Err(format!("unknown copy dst buffer {}", dst.raw())),
             }
         };
-        let (src_res, src_len, src_usage, src_fixed, dst_res, dst_len, dst_usage, dst_fixed) =
-            match resolved {
-                Ok(v) => v,
-                Err(msg) => {
-                    self.latch_invalid(msg);
-                    return;
-                }
-            };
+        let (
+            src_res,
+            src_len,
+            src_usage,
+            src_state,
+            src_fixed,
+            dst_res,
+            dst_len,
+            dst_usage,
+            dst_state,
+            dst_fixed,
+        ) = match resolved {
+            Ok(v) => v,
+            Err(msg) => {
+                self.latch_invalid(msg);
+                return;
+            }
+        };
         if !src_usage.contains(BufferUsages::COPY_SRC)
             || !dst_usage.contains(BufferUsages::COPY_DST)
         {
             self.latch_invalid("copy_buffer_to_buffer missing COPY_SRC or COPY_DST usage");
+            return;
+        }
+        if (src_fixed && src_state != D3D12_RESOURCE_STATE_GENERIC_READ)
+            || (dst_fixed && dst_state != D3D12_RESOURCE_STATE_COPY_DEST)
+        {
+            self.latch_invalid(
+                "copy_buffer_to_buffer incompatible with fixed-state UPLOAD/READBACK heap",
+            );
             return;
         }
         if src == dst {
@@ -223,7 +243,6 @@ impl Dx12CommandRecorder {
             D3D12_RESOURCE_STATE_COPY_DEST,
             false,
         );
-        self.mark_aliasing_initialized(dst.texture, &dst_res, D3D12_RESOURCE_STATE_COPY_DEST);
         self.kept_alive_resources.push(src_res.clone());
         self.kept_alive_resources.push(dst_res.clone());
 
@@ -292,6 +311,7 @@ impl Dx12CommandRecorder {
                     dbuf.resource.clone(),
                     dbuf.logical_size,
                     dbuf.usage,
+                    dbuf.state,
                     dbuf.is_fixed_state,
                 )),
                 (None, _) => Err(format!("unknown copy src texture {}", src.texture.raw())),
@@ -308,6 +328,7 @@ impl Dx12CommandRecorder {
             dst_res,
             dst_len,
             dst_usage,
+            dst_state,
             dst_fixed,
         ) = match resolved {
             Ok(v) => v,
@@ -320,6 +341,10 @@ impl Dx12CommandRecorder {
             || !dst_usage.contains(BufferUsages::COPY_DST)
         {
             self.latch_invalid("copy_texture_to_buffer missing COPY_SRC or COPY_DST usage");
+            return;
+        }
+        if dst_fixed && dst_state != D3D12_RESOURCE_STATE_COPY_DEST {
+            self.latch_invalid("copy_texture_to_buffer cannot copy into an UPLOAD heap buffer");
             return;
         }
         if src.mip_level >= src_mips {
@@ -375,8 +400,10 @@ impl Dx12CommandRecorder {
             return;
         }
         let rows_per_image = layout.rows_per_image.unwrap_or(extent.height);
-        if extent.depth_or_array_layers > 1 && rows_per_image < extent.height {
-            self.latch_invalid("copy_texture_to_buffer rows_per_image < extent.height");
+        if extent.depth_or_array_layers > 1 && rows_per_image != extent.height {
+            self.latch_invalid(
+                "copy_texture_to_buffer for 3D textures requires rows_per_image == extent.height on D3D12",
+            );
             return;
         }
         let needed = layout.offset.checked_add(
@@ -567,10 +594,11 @@ impl Dx12CommandRecorder {
                 Ok((
                     before_res,
                     after_tex.resource().clone(),
+                    after_tex.state,
                     after_tex.format.is_depth(),
                 ))
             })();
-            let (before_res, after_res, is_depth) = match resolved {
+            let (before_res, after_res, after_dev_state, is_depth) = match resolved {
                 Ok(v) => v,
                 Err(msg) => {
                     self.latch_invalid(msg);
@@ -607,6 +635,19 @@ impl Dx12CommandRecorder {
                 }
             }
 
+            // 以设备权威状态 `after_dev_state` 初始化跟踪条目，确保 `fixup_list` 绝不在 `ALIASING` 屏障前
+            // 提前对非活动别名资源发射转换屏障；随后的 `ensure_state` 在主命令列表内紧接别名屏障之后完成转换。
+            self.tracked
+                .entry(TrackedResourceKind::Texture(barrier.after))
+                .or_insert_with(|| TrackedState {
+                    resource: after_res.clone(),
+                    first_state: after_dev_state,
+                    current_state: after_dev_state,
+                    is_fixed_state: false,
+                    requires_aliasing_init: false,
+                    cleared_or_discarded_aliasing: false,
+                });
+
             let target_state = if is_depth {
                 D3D12_RESOURCE_STATE_DEPTH_WRITE
             } else {
@@ -639,6 +680,7 @@ impl Dx12CommandRecorder {
                         .tracked
                         .get_mut(&TrackedResourceKind::Texture(barrier.after))
                     {
+                        entry.requires_aliasing_init = true;
                         entry.cleared_or_discarded_aliasing = false;
                     }
                 }

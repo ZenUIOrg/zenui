@@ -4,10 +4,11 @@
 
 use std::ptr;
 
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT};
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_PRESENT;
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HWND, RECT, S_OK};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION, D3D12_RESOURCE_STATE_PRESENT, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_TYPE, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
@@ -57,11 +58,12 @@ impl Drop for Dx12SurfaceFrame {
 
 /// 原生 DXGI `FLIP_SEQUENTIAL` 呈现表面（支持 DirectComposition 与 HWND 两种创建路径）。
 pub struct Dx12Surface {
-    device: Dx12Device,
+    /// 字段顺序不可调换：`back_buffers` 先于 `swap_chain` 释放，`swap_chain` 先于 `device` 释放。
+    back_buffers: Vec<ID3D12Resource>,
     swap_chain: IDXGISwapChain3,
     config: SurfaceConfig,
-    back_buffers: Vec<ID3D12Resource>,
     damage_tracker: FlipSequentialDamageTracker,
+    device: Dx12Device,
 }
 
 impl Dx12Surface {
@@ -176,6 +178,9 @@ impl Dx12Surface {
 
     /// 按 `FLIP_SEQUENTIAL` 双态协议提交呈现：将精确并集 `r_cur_dirty_rects` 传给 DXGI `Present1`，
     /// 而在呈现成功后仅将本帧 `PersistentTarget` 实际增量 `effective_frame_damage` 写入 `committed_damage_ring`。
+    ///
+    /// 当 `r_cur_dirty_rects` 为空时执行全帧呈现（`DirtyRectsCount = 0`），并在 `effective_frame_damage`
+    /// 为空时自动按全屏范围登记历史增量。
     pub fn present_with_damage(
         &mut self,
         frame: Dx12SurfaceFrame,
@@ -183,11 +188,20 @@ impl Dx12Surface {
         r_cur_dirty_rects: &[RectU32],
         sync_interval: u32,
     ) -> Result<(), GpuError> {
+        let is_full_frame = r_cur_dirty_rects.is_empty();
+        let full_rect = [RectU32::new(0, 0, self.config.width, self.config.height)];
+        let eff = if is_full_frame && effective_frame_damage.is_empty() {
+            &full_rect[..]
+        } else {
+            effective_frame_damage
+        };
         self.present_internal(
             frame,
-            effective_frame_damage,
+            eff,
             r_cur_dirty_rects,
             sync_interval,
+            is_full_frame,
+            true,
         )
     }
 
@@ -197,7 +211,17 @@ impl Dx12Surface {
         effective_frame_damage: &[RectU32],
         r_cur_dirty_rects: &[RectU32],
         sync_interval: u32,
+        is_full_frame: bool,
+        record_in_ring: bool,
     ) -> Result<(), GpuError> {
+        if frame.device.epoch() != self.device.epoch() {
+            frame.release_handles();
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from(
+                    "surface present called with frame from another device epoch",
+                ),
+            });
+        }
         let transition_res = self
             .device
             .ensure_texture_state_on_queue(frame.texture, D3D12_RESOURCE_STATE_PRESENT);
@@ -207,25 +231,41 @@ impl Dx12Surface {
 
         let sw = self.config.width;
         let sh = self.config.height;
-        let rects: Vec<RECT> = r_cur_dirty_rects
-            .iter()
-            .filter_map(|r| {
-                if r.is_empty() || r.x >= sw || r.y >= sh {
-                    return None;
-                }
-                let right = r.x.saturating_add(r.width).min(sw);
-                let bottom = r.y.saturating_add(r.height).min(sh);
-                if right <= r.x || bottom <= r.y {
-                    return None;
-                }
-                Some(RECT {
-                    left: r.x as i32,
-                    top: r.y as i32,
-                    right: right as i32,
-                    bottom: bottom as i32,
+        let force_full_frame = is_full_frame
+            || !self.damage_tracker.is_fully_warmed()
+            || sync_interval == 0
+            || matches!(self.config.alpha_mode, SurfaceAlphaMode::PreMultiplied);
+
+        let rects: Vec<RECT> = if force_full_frame {
+            Vec::new()
+        } else {
+            r_cur_dirty_rects
+                .iter()
+                .filter_map(|r| {
+                    if r.is_empty() || r.x >= sw || r.y >= sh {
+                        return None;
+                    }
+                    let right = r.x.saturating_add(r.width).min(sw);
+                    let bottom = r.y.saturating_add(r.height).min(sh);
+                    if right <= r.x || bottom <= r.y {
+                        return None;
+                    }
+                    Some(RECT {
+                        left: r.x as i32,
+                        top: r.y as i32,
+                        right: right as i32,
+                        bottom: bottom as i32,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
+
+        // 若局部呈现传入非空脏矩形但夹紧至交换链边界后为空，直接跳过 `Present1`（绝不以 `DirtyRectsCount=0` 翻转未更新后备缓冲）。
+        if !force_full_frame && rects.is_empty() {
+            self.damage_tracker
+                .note_present_deferred(effective_frame_damage, (sw, sh));
+            return Ok(());
+        }
 
         let dxgi_params = DXGI_PRESENT_PARAMETERS {
             DirtyRectsCount: rects.len() as u32,
@@ -246,7 +286,7 @@ impl Dx12Surface {
                 &dxgi_params,
             )
         };
-        if hr == DXGI_STATUS_OCCLUDED {
+        if hr == DXGI_STATUS_OCCLUDED || (hr.is_ok() && hr != S_OK) {
             self.damage_tracker
                 .note_present_deferred(effective_frame_damage, (sw, sh));
             return Ok(());
@@ -269,20 +309,23 @@ impl Dx12Surface {
             });
         }
 
-        // 仅在 `Present1` 返回 OK 后推进 `present_seq`，且仅将 `effective_frame_damage` 写入历史环。
-        self.damage_tracker.commit_present_ok(
-            cur_buf,
-            effective_frame_damage,
-            sync_interval,
-            (sw, sh),
-        );
+        // 仅在 `Present1` 返回 `S_OK` 后推进状态机；若经由通用 trait 传入未区分 `R_cur`/增量的局部矩形，重置状态机避免污染环。
+        if record_in_ring {
+            self.damage_tracker.commit_present_ok(
+                cur_buf,
+                effective_frame_damage,
+                sync_interval,
+                (sw, sh),
+            );
+        } else {
+            self.damage_tracker.reset_all();
+        }
         Ok(())
     }
 
-    fn validate_color_space_for(
-        &self,
+    fn validate_static_color_space(
         config: &SurfaceConfig,
-    ) -> Result<windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE, GpuError> {
+    ) -> Result<DXGI_COLOR_SPACE_TYPE, GpuError> {
         let Some(dxgi_cs) = to_dxgi_color_space(config.color_space) else {
             return Err(GpuError::UnsupportedFeature {
                 feature: format!(
@@ -291,12 +334,10 @@ impl Dx12Surface {
                 ),
             });
         };
-        if matches!(config.color_space, ColorSpace::PqBt2020)
-            && !config.pq_bt2020_eligible(self.supports_color_space(ColorSpace::PqBt2020))
-        {
+        if matches!(config.color_space, ColorSpace::PqBt2020) && !config.pq_bt2020_eligible(true) {
             return Err(GpuError::UnsupportedFeature {
                 feature: String::from(
-                    "PqBt2020 requires Opaque surface, WindowsColorMode::Hdr, and DXGI PRESENT support",
+                    "PqBt2020 requires Opaque surface, Rgb10a2Unorm format, and WindowsColorMode::Hdr",
                 ),
             });
         }
@@ -304,7 +345,16 @@ impl Dx12Surface {
     }
 
     fn apply_color_space(&self, config: &SurfaceConfig) -> Result<(), GpuError> {
-        let dxgi_cs = self.validate_color_space_for(config)?;
+        let dxgi_cs = Self::validate_static_color_space(config)?;
+        if matches!(config.color_space, ColorSpace::PqBt2020)
+            && !config.pq_bt2020_eligible(self.supports_color_space(ColorSpace::PqBt2020))
+        {
+            return Err(GpuError::UnsupportedFeature {
+                feature: String::from(
+                    "PqBt2020 requires DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT on current swap chain format",
+                ),
+            });
+        }
         // SAFETY: `self.swap_chain` 为有效 `IDXGISwapChain3`。
         unsafe {
             self.swap_chain
@@ -351,7 +401,7 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
                 ),
             });
         }
-        let dxgi_cs = self.validate_color_space_for(&config)?;
+        let _ = Self::validate_static_color_space(&config)?;
 
         // D3D12 `ResizeBuffers` 要求释放全部旧后备缓冲引用并排空 GPU 队列及延迟回收表。
         if !device.signal_and_wait_fence(5_000)? {
@@ -359,30 +409,48 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
                 message: String::from("timed out draining GPU fence before ResizeBuffers"),
             });
         }
+        let prev_config = self.config;
         self.back_buffers.clear();
 
         // SAFETY: 所有后备缓冲 COM 引用已清空且 GPU 队列已排空，安全调用 `ResizeBuffers`。
-        unsafe {
-            self.swap_chain
-                .ResizeBuffers(
-                    config.buffer_count,
-                    config.width,
-                    config.height,
-                    to_dxgi_view_format(config.format),
+        let resize_res = unsafe {
+            self.swap_chain.ResizeBuffers(
+                config.buffer_count,
+                config.width,
+                config.height,
+                to_dxgi_view_format(config.format),
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+        };
+        if let Err(e) = resize_res {
+            let _ = self.refresh_back_buffers();
+            return Err(map_win32_error("IDXGISwapChain::ResizeBuffers", e));
+        }
+
+        // 在 `ResizeBuffers` 切换到新格式后再执行格式相关的 `CheckColorSpaceSupport` 与 `SetColorSpace1`；
+        // 若失败则回滚至旧配置并恢复后备缓冲引用，保证事务一致性。
+        if let Err(err) = self.apply_color_space(&config) {
+            // SAFETY: 当前 `self.back_buffers` 为空，安全回滚交换链尺寸与格式至 `prev_config`。
+            let _ = unsafe {
+                self.swap_chain.ResizeBuffers(
+                    prev_config.buffer_count,
+                    prev_config.width,
+                    prev_config.height,
+                    to_dxgi_view_format(prev_config.format),
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )
-                .map_err(|e| map_win32_error("IDXGISwapChain::ResizeBuffers", e))?;
+            };
+            let _ = self.apply_color_space(&prev_config);
+            let _ = self.refresh_back_buffers();
+            self.damage_tracker
+                .reset_with_buffer_count(prev_config.buffer_count as usize);
+            return Err(err);
         }
+
         self.config = config;
         self.damage_tracker
             .reset_with_buffer_count(config.buffer_count as usize);
         self.refresh_back_buffers()?;
-        // SAFETY: `self.swap_chain` 为有效 `IDXGISwapChain3`，且 `dxgi_cs` 已提前校验。
-        unsafe {
-            self.swap_chain
-                .SetColorSpace1(dxgi_cs)
-                .map_err(|e| map_win32_error("IDXGISwapChain3::SetColorSpace1", e))?;
-        }
         Ok(())
     }
 
@@ -422,12 +490,22 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
     }
 
     fn present(&mut self, frame: Self::Frame, params: PresentParams<'_>) -> Result<(), GpuError> {
-        self.present_internal(
-            frame,
-            params.dirty_rects,
-            params.dirty_rects,
-            params.sync_interval,
-        )
+        if params.dirty_rects.is_empty() {
+            let full = [RectU32::new(0, 0, self.config.width, self.config.height)];
+            self.present_internal(frame, &full, &[], params.sync_interval, true, true)
+        } else {
+            // 通用 `RenderSurface::present` 仅传单一矩形切片无法区分 `effective_damage` 与 `R_cur`，
+            // 为严守“绝不将合并后 `R_cur` 写回历史环”不变量，成功后重置内部状态机；
+            // 宿主精确局部呈现请使用 `plan_frame_present` + `present_with_damage`。
+            self.present_internal(
+                frame,
+                params.dirty_rects,
+                params.dirty_rects,
+                params.sync_interval,
+                false,
+                false,
+            )
+        }
     }
 
     fn supports_color_space(&self, color_space: ColorSpace) -> bool {
@@ -447,12 +525,19 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
 }
 
 fn validate_surface_config(config: &SurfaceConfig) -> Result<(), GpuError> {
-    if config.width == 0 || config.height == 0 {
+    if config.width == 0
+        || config.height == 0
+        || config.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+        || config.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION
+    {
         return Err(GpuError::InvalidDescriptor {
-            message: String::from("surface width and height must be non-zero"),
+            message: format!(
+                "surface dimensions {}x{} must be within 1..={D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION}",
+                config.width, config.height
+            ),
         });
     }
-    if config.buffer_count < 2 || config.buffer_count > 16 {
+    if !(2..=16).contains(&config.buffer_count) {
         return Err(GpuError::InvalidDescriptor {
             message: format!(
                 "FLIP_SEQUENTIAL buffer_count {} must be in 2..=16",

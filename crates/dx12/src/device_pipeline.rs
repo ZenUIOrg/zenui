@@ -10,11 +10,12 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_FILL_MODE_SOLID,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
-    D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_RASTERIZER_DESC, D3D12_RESOURCE_STATE_GENERIC_READ,
-    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATES, D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D,
-    D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_TEX2D_SRV, D3D12_TEX3D_SRV, ID3D12Resource,
+    D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_RASTERIZER_DESC, D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
+    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_TEX2D_SRV, D3D12_TEX3D_SRV,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -216,9 +217,14 @@ impl Dx12Device {
                             message: String::from("bound buffer lacks STORAGE usage"),
                         });
                     }
-                    if !offset.is_multiple_of(4) || offset > buf.logical_size {
+                    if !offset.is_multiple_of(u64::from(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT))
+                        || offset > buf.logical_size
+                    {
                         return Err(GpuError::InvalidDescriptor {
-                            message: format!("storage buffer offset {offset} invalid"),
+                            message: format!(
+                                "storage buffer RAW SRV offset {offset} must be {D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT}-byte aligned and within {}",
+                                buf.logical_size
+                            ),
                         });
                     }
                     let win = size.unwrap_or(buf.logical_size - offset);
@@ -456,15 +462,14 @@ impl Dx12Device {
         let completed = self.completed_fence_value();
         st.poll_retirements(completed);
         if let Some(bg) = st.bind_groups.remove(&id.raw()) {
-            let fv = st.last_submitted_fence;
             let resources: Vec<ID3D12Resource> = bg
                 .referenced_resources
                 .into_iter()
                 .map(|r| r.resource)
                 .chain(bg.dynamic_ubos.into_iter().map(|u| u.resource))
                 .collect();
-            st.retired.push_back(RetiredEntry {
-                retire_after_fence: fv,
+            st.retire_or_defer(RetiredEntry {
+                retire_after_fence: 0,
                 resources,
                 pipelines: Vec::new(),
                 mapped_chunks: Vec::new(),
@@ -733,9 +738,8 @@ impl Dx12Device {
         let completed = self.completed_fence_value();
         st.poll_retirements(completed);
         if let Some(pipe) = st.render_pipelines.remove(&id.raw()) {
-            let fv = st.last_submitted_fence;
-            st.retired.push_back(RetiredEntry {
-                retire_after_fence: fv,
+            st.retire_or_defer(RetiredEntry {
+                retire_after_fence: 0,
                 resources: Vec::new(),
                 pipelines: vec![pipe.pso],
                 mapped_chunks: Vec::new(),
@@ -819,9 +823,8 @@ impl Dx12Device {
         let completed = self.completed_fence_value();
         st.poll_retirements(completed);
         if let Some(pipe) = st.compute_pipelines.remove(&id.raw()) {
-            let fv = st.last_submitted_fence;
-            st.retired.push_back(RetiredEntry {
-                retire_after_fence: fv,
+            st.retire_or_defer(RetiredEntry {
+                retire_after_fence: 0,
                 resources: Vec::new(),
                 pipelines: vec![pipe.pso],
                 mapped_chunks: Vec::new(),
@@ -834,9 +837,9 @@ impl Dx12Device {
     }
 }
 
-fn extract_graphics_dxil<'a>(
-    source: ShaderSourcePayload<'a>,
-) -> Result<(&'a [u8], Option<&'a [u8]>), GpuError> {
+fn extract_graphics_dxil(
+    source: ShaderSourcePayload<'_>,
+) -> Result<(&[u8], Option<&[u8]>), GpuError> {
     match source {
         ShaderSourcePayload::DxilGraphics { vertex, fragment } => Ok((vertex, fragment)),
         ShaderSourcePayload::Aot(aot) => {
@@ -856,7 +859,7 @@ fn extract_graphics_dxil<'a>(
     }
 }
 
-fn extract_compute_dxil<'a>(source: ShaderSourcePayload<'a>) -> Result<&'a [u8], GpuError> {
+fn extract_compute_dxil(source: ShaderSourcePayload<'_>) -> Result<&[u8], GpuError> {
     match source {
         ShaderSourcePayload::Dxil(cs) => Ok(cs),
         ShaderSourcePayload::Aot(aot) => aot.dxil_cs.ok_or_else(|| GpuError::ShaderBundleInvalid {
@@ -900,9 +903,11 @@ fn compute_graphics_pso_name(
     } else {
         data.push(0);
     }
+    data.push(desc.vertex_buffers.len() as u8);
     for vb in desc.vertex_buffers {
         data.extend_from_slice(&vb.array_stride.to_le_bytes());
         data.push(vb.step_mode as u8);
+        data.push(vb.attributes.len() as u8);
         for a in vb.attributes {
             data.push(a.format as u8);
             data.extend_from_slice(&a.offset.to_le_bytes());

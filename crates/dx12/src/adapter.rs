@@ -4,9 +4,9 @@
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
     DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL,
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SDR_WHITE_LEVEL, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
 };
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_FLOAT;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
     DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter,
-    IDXGIAdapter1, IDXGIFactory4, IDXGIFactory6,
+    IDXGIAdapter1, IDXGIDevice, IDXGIFactory4, IDXGIFactory6,
 };
 use windows::core::Interface;
 use zenui_gpu::{
@@ -322,10 +322,10 @@ fn probe_device_capabilities(device: &ID3D12Device) -> BackendCapabilities {
 }
 
 fn query_driver_version(adapter: &IDXGIAdapter1) -> u64 {
-    // SAFETY: `CheckInterfaceSupport` 查询用户态驱动版本 64 位整数；驱动不支持时回退 0。
+    // SAFETY: DXGI 规范要求 `CheckInterfaceSupport` 传入 `IDXGIDevice::IID` 查询用户态驱动 64 位版本号。
     unsafe {
         adapter
-            .CheckInterfaceSupport(&ID3D12Device::IID)
+            .CheckInterfaceSupport(&IDXGIDevice::IID)
             .map(|v| v as u64)
             .unwrap_or(0)
     }
@@ -401,6 +401,21 @@ pub fn probe_primary_display_color_info() -> DisplayColorInfo {
         return DisplayColorInfo::default();
     }
 
+    // 优先选取桌面主显示器路径（源模式位置 `(0, 0)`），否则回退首条活动路径。
+    let primary_path = paths[..path_count as usize]
+        .iter()
+        .find(|p| {
+            // SAFETY: 仅在索引有效且 `infoType == SOURCE` 时读取 `Anonymous.sourceMode`。
+            unsafe {
+                let idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
+                idx < mode_count as usize
+                    && modes[idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                    && modes[idx].Anonymous.sourceMode.position.x == 0
+                    && modes[idx].Anonymous.sourceMode.position.y == 0
+            }
+        })
+        .unwrap_or(&paths[0]);
+
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct DisplayConfigAdvancedColorInfo {
@@ -410,31 +425,64 @@ pub fn probe_primary_display_color_info() -> DisplayColorInfo {
         bits_per_color_channel: u32,
     }
 
-    let target = paths[0].targetInfo;
-    let mut color_info = DisplayConfigAdvancedColorInfo {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct DisplayConfigAdvancedColorInfo2 {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        value: u32,
+        color_encoding: i32,
+        bits_per_color_channel: u32,
+        active_color_mode: i32,
+    }
+
+    const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: i32 = 15;
+    let target = primary_path.targetInfo;
+    let mut color_info2 = DisplayConfigAdvancedColorInfo2 {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-            size: std::mem::size_of::<DisplayConfigAdvancedColorInfo>() as u32,
+            r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(
+                DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,
+            ),
+            size: std::mem::size_of::<DisplayConfigAdvancedColorInfo2>() as u32,
             adapterId: target.adapterId,
             id: target.id,
         },
         ..Default::default()
     };
-    // SAFETY: `DisplayConfigAdvancedColorInfo` 内存布局与 Windows SDK `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` 逐字节一致。
-    let color_status = unsafe { DisplayConfigGetDeviceInfo(&mut color_info.header) };
-    let color_mode = if color_status == 0 {
-        let bits = color_info.value;
-        let advanced_enabled = (bits & (1 << 1)) != 0;
-        let wide_color_enforced = (bits & (1 << 2)) != 0;
-        if advanced_enabled && !wide_color_enforced {
-            WindowsColorMode::Hdr
-        } else if wide_color_enforced {
-            WindowsColorMode::WideColorGamutSdr
+    // SAFETY: `DisplayConfigAdvancedColorInfo2` 内存布局与 Windows 11 24H2 SDK
+    // `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2` 逐字节一致；旧版 Windows 返回非零并自动回退 v1。
+    let color_status2 = unsafe { DisplayConfigGetDeviceInfo(&mut color_info2.header) };
+    let color_mode = if color_status2 == 0 {
+        match color_info2.active_color_mode {
+            2 => WindowsColorMode::Hdr,
+            1 => WindowsColorMode::WideColorGamutSdr,
+            _ => WindowsColorMode::Sdr,
+        }
+    } else {
+        let mut color_info = DisplayConfigAdvancedColorInfo {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                size: std::mem::size_of::<DisplayConfigAdvancedColorInfo>() as u32,
+                adapterId: target.adapterId,
+                id: target.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: `DisplayConfigAdvancedColorInfo` 内存布局与 Windows SDK `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO` 逐字节一致。
+        let color_status = unsafe { DisplayConfigGetDeviceInfo(&mut color_info.header) };
+        if color_status == 0 {
+            let bits = color_info.value;
+            let advanced_enabled = (bits & (1 << 1)) != 0;
+            let wide_color_enforced = (bits & (1 << 2)) != 0;
+            if advanced_enabled && !wide_color_enforced {
+                WindowsColorMode::Hdr
+            } else if wide_color_enforced {
+                WindowsColorMode::WideColorGamutSdr
+            } else {
+                WindowsColorMode::Sdr
+            }
         } else {
             WindowsColorMode::Sdr
         }
-    } else {
-        WindowsColorMode::Sdr
     };
 
     let mut sdr_white = DISPLAYCONFIG_SDR_WHITE_LEVEL {

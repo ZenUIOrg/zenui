@@ -42,11 +42,11 @@ fn dxil_path(file: &str) -> PathBuf {
         .join(file)
 }
 
-fn load_dxil(file: &str) -> Vec<u8> {
+pub(super) fn load_dxil(file: &str) -> Vec<u8> {
     std::fs::read(dxil_path(file)).unwrap_or_else(|e| panic!("failed to read DXIL `{file}`: {e}"))
 }
 
-fn warp_device() -> Dx12Device {
+pub(super) fn warp_device() -> Dx12Device {
     let backend = Dx12Backend::new();
     assert_eq!(backend.name(), "dx12");
     backend
@@ -58,7 +58,7 @@ fn warp_device() -> Dx12Device {
         .expect("create WARP Dx12Device")
 }
 
-fn f32s_to_bytes(vals: &[f32]) -> Vec<u8> {
+pub(super) fn f32s_to_bytes(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
         out.extend_from_slice(&v.to_le_bytes());
@@ -66,7 +66,7 @@ fn f32s_to_bytes(vals: &[f32]) -> Vec<u8> {
     out
 }
 
-fn make_vp_uniform_bytes(w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
+pub(super) fn make_vp_uniform_bytes(w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
     let mut out = Vec::with_capacity(80);
     // scale_size: [2/w, 2/h, w, h]
     out.extend_from_slice(&f32s_to_bytes(&[
@@ -89,7 +89,7 @@ fn make_vp_uniform_bytes(w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
     out
 }
 
-fn create_vp_group0(
+pub(super) fn create_vp_group0(
     dev: &Dx12Device,
     dynamic_offset: bool,
     ubo_data: &[u8],

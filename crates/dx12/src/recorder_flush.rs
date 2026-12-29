@@ -167,6 +167,8 @@ impl Dx12CommandRecorder {
             }
             self.active_gfx_root_sig = Some(pipe.root_sig.hash);
             self.groups_dirty_mask = u8::MAX;
+            // D3D12 切换根签名会使先前全部根参数失效，必须强制重传新根签名所需的 32-bit 根常量。
+            self.root_constants_dirty = pipe.root_sig.root_constants_param.is_some();
         }
 
         if self.gfx_pipeline_dirty {
@@ -335,6 +337,8 @@ impl Dx12CommandRecorder {
             }
             self.active_cmp_root_sig = Some(pipe.root_sig.hash);
             self.groups_dirty_mask = u8::MAX;
+            // D3D12 切换计算根签名会使先前全部根参数失效，必须强制重传 32-bit 根常量。
+            self.root_constants_dirty = pipe.root_sig.root_constants_param.is_some();
         }
         if self.cmp_pipeline_dirty {
             // SAFETY: 计算 PSO 有效。

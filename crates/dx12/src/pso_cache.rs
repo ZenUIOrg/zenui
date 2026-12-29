@@ -258,13 +258,20 @@ impl Dx12PipelineLibrary {
             }
         }
 
-        // SAFETY: 传入空切片创建新的空 `ID3D12PipelineLibrary1`。
-        let library: ID3D12PipelineLibrary1 = unsafe {
-            device1
-                .CreatePipelineLibrary(&[])
-                .map_err(|err| zenui_gpu::GpuError::Validation {
+        // SAFETY: 传入空切片创建新的空 `ID3D12PipelineLibrary1`；驱动不支持管线库时优雅回退关闭缓存。
+        let library: ID3D12PipelineLibrary1 = match unsafe { device1.CreatePipelineLibrary(&[]) } {
+            Ok(lib) => lib,
+            Err(err)
+                if err.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_UNSUPPORTED
+                    || err.code() == windows::Win32::Foundation::E_NOTIMPL =>
+            {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(zenui_gpu::GpuError::Validation {
                     message: format!("CreatePipelineLibrary(empty) failed: {err}"),
-                })?
+                });
+            }
         };
         Ok(Some(Self {
             library,

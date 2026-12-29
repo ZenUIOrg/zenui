@@ -26,8 +26,9 @@ use windows::core::Interface;
 use zenui_gpu::{
     AliasingBarrier, BindGroupId, BufferId, BufferUsages, ClearColor, CommandRecorder,
     ComputePassDescriptor, ComputePipelineId, Extent3d, GpuError, IndexFormat, LoadOp, RectU32,
-    RenderPassDescriptor, RenderPipelineId, ResourceBarrier, StoreOp, TargetOpacityClass,
-    TextureCopyOrigin, TextureDataLayout, TextureFormat, TextureId, TextureViewId, ViewportRect,
+    RenderDevice, RenderPassDescriptor, RenderPipelineId, ResourceBarrier, StoreOp,
+    TargetOpacityClass, TextureCopyOrigin, TextureDataLayout, TextureFormat, TextureId,
+    TextureViewId, ViewportRect,
 };
 
 use crate::conv::{map_win32_error, to_dxgi_index_format};
@@ -48,6 +49,7 @@ pub(crate) struct TrackedState {
     pub(crate) first_state: D3D12_RESOURCE_STATES,
     pub(crate) current_state: D3D12_RESOURCE_STATES,
     pub(crate) is_fixed_state: bool,
+    pub(crate) requires_aliasing_init: bool,
     pub(crate) cleared_or_discarded_aliasing: bool,
 }
 
@@ -127,7 +129,25 @@ pub(crate) struct BoundIndexBuf {
 
 /// 原生 D3D12 已完成录制、待提交的命令缓冲。
 pub struct Dx12CommandBuffer {
+    /// 字段顺序不可调换：`result`（含全部 COM 命令列表/分配器/Placed 资源）先于 `device` 释放。
     result: Result<ClosedCommandPayload, GpuError>,
+    tracks_unsubmitted: bool,
+    device: Dx12Device,
+}
+
+impl Drop for Dx12CommandBuffer {
+    fn drop(&mut self) {
+        if self.tracks_unsubmitted {
+            self.tracks_unsubmitted = false;
+            if let Ok(mut st) = self.device.inner.state.lock() {
+                st.active_unsubmitted_recorders = st.active_unsubmitted_recorders.saturating_sub(1);
+                if st.active_unsubmitted_recorders == 0 {
+                    let fv = st.last_submitted_fence;
+                    st.flush_deferred_retirements(fv);
+                }
+            }
+        }
+    }
 }
 
 struct ClosedCommandPayload {
@@ -141,8 +161,20 @@ struct ClosedCommandPayload {
 }
 
 impl Dx12CommandBuffer {
-    pub(crate) fn submit_on(self, device: &Dx12Device) -> Result<(), GpuError> {
-        let payload = self.result?;
+    pub(crate) fn submit_on(mut self, device: &Dx12Device) -> Result<(), GpuError> {
+        if self.device.epoch() != device.epoch() {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from(
+                    "submit called with a command buffer recorded on a different Dx12Device epoch",
+                ),
+            });
+        }
+        let payload = std::mem::replace(
+            &mut self.result,
+            Err(GpuError::Validation {
+                message: String::from("command buffer already consumed"),
+            }),
+        )?;
         let _submit_guard = device
             .inner
             .queue_submit_lock
@@ -154,7 +186,7 @@ impl Dx12CommandBuffer {
         let mut st = device.inner.state.lock().expect("dx12 state lock");
         st.poll_retirements(completed);
 
-        // 检查是否有资源的设备权威状态与本命令列表 `first_state` 不一致，若是则生成前置修补屏障列表。
+        // 检查是否有资源的设备权威状态（含录制期销毁资源的墓碑状态）与本命令列表 `first_state` 不一致，若是则生成前置修补屏障列表。
         let mut fixup_specs: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
             Vec::new();
         for (kind, entry) in &payload.tracked {
@@ -162,8 +194,16 @@ impl Dx12CommandBuffer {
                 continue;
             }
             let cur_dev_state = match *kind {
-                TrackedResourceKind::Buffer(id) => st.buffers.get(&id.raw()).map(|b| b.state),
-                TrackedResourceKind::Texture(id) => st.textures.get(&id.raw()).map(|t| t.state),
+                TrackedResourceKind::Buffer(id) => st
+                    .buffers
+                    .get(&id.raw())
+                    .map(|b| b.state)
+                    .or_else(|| st.destroyed_buffer_states.get(&id.raw()).copied()),
+                TrackedResourceKind::Texture(id) => st
+                    .textures
+                    .get(&id.raw())
+                    .map(|t| t.state)
+                    .or_else(|| st.destroyed_texture_states.get(&id.raw()).copied()),
             };
             if let Some(dev_state) = cur_dev_state
                 && dev_state != entry.first_state
@@ -214,22 +254,28 @@ impl Dx12CommandBuffer {
             fv
         };
 
-        // 同步更新全部被触及资源的权威状态与别名首次使用标记。
+        // 同步更新全部被触及资源（含录制期已销毁墓碑）的权威状态与别名首次使用标记。
         for (kind, entry) in payload.tracked {
             match kind {
                 TrackedResourceKind::Buffer(id) => {
-                    if let Some(buf) = st.buffers.get_mut(&id.raw())
-                        && !buf.is_fixed_state
-                    {
-                        buf.state = entry.current_state;
+                    if let Some(buf) = st.buffers.get_mut(&id.raw()) {
+                        if !buf.is_fixed_state {
+                            buf.state = entry.current_state;
+                        }
+                    } else if let Some(state) = st.destroyed_buffer_states.get_mut(&id.raw()) {
+                        *state = entry.current_state;
                     }
                 }
                 TrackedResourceKind::Texture(id) => {
                     if let Some(tex) = st.textures.get_mut(&id.raw()) {
                         tex.state = entry.current_state;
-                        if entry.cleared_or_discarded_aliasing {
+                        if entry.requires_aliasing_init && !entry.cleared_or_discarded_aliasing {
+                            tex.needs_aliasing_first_use = true;
+                        } else if entry.cleared_or_discarded_aliasing {
                             tex.needs_aliasing_first_use = false;
                         }
+                    } else if let Some(state) = st.destroyed_texture_states.get_mut(&id.raw()) {
+                        *state = entry.current_state;
                     }
                 }
             }
@@ -254,14 +300,20 @@ impl Dx12CommandBuffer {
                 sampler_slot: None,
             });
         }
+        if self.tracks_unsubmitted {
+            self.tracks_unsubmitted = false;
+            st.active_unsubmitted_recorders = st.active_unsubmitted_recorders.saturating_sub(1);
+            if st.active_unsubmitted_recorders == 0 {
+                st.flush_deferred_retirements(fv);
+            }
+        }
         Ok(())
     }
 }
 
 /// 原生 D3D12 命令录制器（实现 [`CommandRecorder`]）。
 pub struct Dx12CommandRecorder {
-    pub(crate) device: Dx12Device,
-    /// 字段顺序不可调换：`cmd_list` 先于 `allocator` 释放。
+    /// 字段顺序不可调换：`cmd_list` 先于 `allocator` 释放，全部子资源与管线引用先于末尾 `device` 释放。
     pub(crate) cmd_list: Option<ID3D12GraphicsCommandList>,
     pub(crate) allocator: Option<ID3D12CommandAllocator>,
     pub(crate) space8_gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
@@ -286,6 +338,23 @@ pub struct Dx12CommandRecorder {
     pub(crate) root_constants_dirty: bool,
     pub(crate) kept_alive_resources: Vec<ID3D12Resource>,
     pub(crate) kept_alive_pipelines: Vec<ID3D12PipelineState>,
+    tracks_unsubmitted: bool,
+    pub(crate) device: Dx12Device,
+}
+
+impl Drop for Dx12CommandRecorder {
+    fn drop(&mut self) {
+        if self.tracks_unsubmitted {
+            self.tracks_unsubmitted = false;
+            if let Ok(mut st) = self.device.inner.state.lock() {
+                st.active_unsubmitted_recorders = st.active_unsubmitted_recorders.saturating_sub(1);
+                if st.active_unsubmitted_recorders == 0 {
+                    let fv = st.last_submitted_fence;
+                    st.flush_deferred_retirements(fv);
+                }
+            }
+        }
+    }
 }
 
 impl Dx12CommandRecorder {
@@ -343,8 +412,12 @@ impl Dx12CommandRecorder {
                 ),
             };
 
+        {
+            let mut st = device.inner.state.lock().expect("dx12 state lock");
+            st.active_unsubmitted_recorders = st.active_unsubmitted_recorders.saturating_add(1);
+        }
+
         Self {
-            device,
             cmd_list,
             allocator,
             space8_gpu_handle,
@@ -369,6 +442,8 @@ impl Dx12CommandRecorder {
             root_constants_dirty: false,
             kept_alive_resources: Vec::new(),
             kept_alive_pipelines: Vec::new(),
+            tracks_unsubmitted: true,
+            device,
         }
     }
 
@@ -378,8 +453,14 @@ impl Dx12CommandRecorder {
                 "finish_recorder called while a render or compute pass is still active",
             );
         }
+        let tracks = std::mem::replace(&mut self.tracks_unsubmitted, false);
+        let device = self.device.clone();
         if let Some(err) = self.error.take() {
-            return Dx12CommandBuffer { result: Err(err) };
+            return Dx12CommandBuffer {
+                result: Err(err),
+                tracks_unsubmitted: tracks,
+                device,
+            };
         }
         let (Some(allocator), Some(cmd_list)) = (self.allocator.take(), self.cmd_list.take())
         else {
@@ -387,12 +468,16 @@ impl Dx12CommandRecorder {
                 result: Err(GpuError::Validation {
                     message: String::from("command recorder missing command list"),
                 }),
+                tracks_unsubmitted: tracks,
+                device,
             };
         };
         // SAFETY: 所有渲染/计算通道已关闭，此时调用 `Close` 完成命令列表录制。
         if let Err(err) = unsafe { cmd_list.Close() } {
             return Dx12CommandBuffer {
                 result: Err(map_win32_error("ID3D12GraphicsCommandList::Close", err)),
+                tracks_unsubmitted: tracks,
+                device,
             };
         }
         Dx12CommandBuffer {
@@ -404,6 +489,8 @@ impl Dx12CommandRecorder {
                 kept_alive_resources: std::mem::take(&mut self.kept_alive_resources),
                 kept_alive_pipelines: std::mem::take(&mut self.kept_alive_pipelines),
             }),
+            tracks_unsubmitted: tracks,
+            device,
         }
     }
 
@@ -452,6 +539,7 @@ impl Dx12CommandRecorder {
                     first_state: needed,
                     current_state: needed,
                     is_fixed_state: false,
+                    requires_aliasing_init: false,
                     cleared_or_discarded_aliasing: false,
                 },
             );
@@ -466,6 +554,7 @@ impl Dx12CommandRecorder {
     ) {
         self.ensure_state(TrackedResourceKind::Texture(tex_id), resource, state, false);
         if let Some(entry) = self.tracked.get_mut(&TrackedResourceKind::Texture(tex_id)) {
+            entry.requires_aliasing_init = false;
             entry.cleared_or_discarded_aliasing = true;
         }
     }
@@ -598,11 +687,16 @@ impl CommandRecorder for Dx12CommandRecorder {
                 self.latch_invalid("duplicate texture bound to multiple color attachments");
                 return;
             }
-            let already_init = self
+            let (tracked_requires_init, already_init) = self
                 .tracked
                 .get(&TrackedResourceKind::Texture(tex_id))
-                .is_some_and(|t| t.cleared_or_discarded_aliasing);
-            if needs_aliasing_init && !already_init && matches!(load_op, LoadOp::Load) {
+                .map_or((false, false), |t| {
+                    (t.requires_aliasing_init, t.cleared_or_discarded_aliasing)
+                });
+            if (needs_aliasing_init || tracked_requires_init)
+                && !already_init
+                && matches!(load_op, LoadOp::Load)
+            {
                 self.latch_invalid(
                     "aliased transient texture forbids LoadOp::Load before Clear or Discard",
                 );
@@ -634,11 +728,16 @@ impl CommandRecorder for Dx12CommandRecorder {
         if let Some((tex_id, res, fmt, dsv, load_op, store_op, needs_aliasing_init)) =
             resolved_depth
         {
-            let already_init = self
+            let (tracked_requires_init, already_init) = self
                 .tracked
                 .get(&TrackedResourceKind::Texture(tex_id))
-                .is_some_and(|t| t.cleared_or_discarded_aliasing);
-            if needs_aliasing_init && !already_init && matches!(load_op, LoadOp::Load) {
+                .map_or((false, false), |t| {
+                    (t.requires_aliasing_init, t.cleared_or_discarded_aliasing)
+                });
+            if (needs_aliasing_init || tracked_requires_init)
+                && !already_init
+                && matches!(load_op, LoadOp::Load)
+            {
                 self.latch_invalid(
                     "aliased transient depth texture forbids LoadOp::Load before Clear or Discard",
                 );
@@ -1027,10 +1126,11 @@ impl CommandRecorder for Dx12CommandRecorder {
             self.latch_invalid("set_root_constants requires a bound pipeline");
             return;
         };
+        let data_len_u32 = u32::try_from(data.len()).ok();
         if !offset_bytes.is_multiple_of(4)
             || !data.len().is_multiple_of(4)
-            || offset_bytes
-                .checked_add(data.len() as u32)
+            || data_len_u32
+                .and_then(|len| offset_bytes.checked_add(len))
                 .is_none_or(|end| end > limit)
         {
             self.latch_invalid(format!(

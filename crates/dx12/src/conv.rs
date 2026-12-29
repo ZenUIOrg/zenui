@@ -8,13 +8,13 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BLEND, D3D12_BLEND_DEST_ALPHA, D3D12_BLEND_DEST_COLOR, D3D12_BLEND_INV_DEST_ALPHA,
     D3D12_BLEND_INV_DEST_COLOR, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_INV_SRC_COLOR,
-    D3D12_BLEND_INV_SRC1_COLOR, D3D12_BLEND_ONE, D3D12_BLEND_OP, D3D12_BLEND_OP_ADD,
-    D3D12_BLEND_OP_MAX, D3D12_BLEND_OP_MIN, D3D12_BLEND_OP_REV_SUBTRACT, D3D12_BLEND_OP_SUBTRACT,
-    D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_SRC_COLOR, D3D12_BLEND_SRC1_COLOR, D3D12_BLEND_ZERO,
-    D3D12_COLOR_WRITE_ENABLE_ALPHA, D3D12_COLOR_WRITE_ENABLE_BLUE, D3D12_COLOR_WRITE_ENABLE_GREEN,
-    D3D12_COLOR_WRITE_ENABLE_RED, D3D12_COMPARISON_FUNC, D3D12_COMPARISON_FUNC_ALWAYS,
-    D3D12_COMPARISON_FUNC_EQUAL, D3D12_COMPARISON_FUNC_GREATER,
-    D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_COMPARISON_FUNC_LESS,
+    D3D12_BLEND_INV_SRC1_ALPHA, D3D12_BLEND_INV_SRC1_COLOR, D3D12_BLEND_ONE, D3D12_BLEND_OP,
+    D3D12_BLEND_OP_ADD, D3D12_BLEND_OP_MAX, D3D12_BLEND_OP_MIN, D3D12_BLEND_OP_REV_SUBTRACT,
+    D3D12_BLEND_OP_SUBTRACT, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_SRC_COLOR, D3D12_BLEND_SRC1_ALPHA,
+    D3D12_BLEND_SRC1_COLOR, D3D12_BLEND_ZERO, D3D12_COLOR_WRITE_ENABLE_ALPHA,
+    D3D12_COLOR_WRITE_ENABLE_BLUE, D3D12_COLOR_WRITE_ENABLE_GREEN, D3D12_COLOR_WRITE_ENABLE_RED,
+    D3D12_COMPARISON_FUNC, D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_EQUAL,
+    D3D12_COMPARISON_FUNC_GREATER, D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_COMPARISON_FUNC_LESS,
     D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_NEVER, D3D12_COMPARISON_FUNC_NOT_EQUAL,
     D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DEPTH_WRITE_MASK_ZERO,
     D3D12_FILTER, D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT,
@@ -162,7 +162,7 @@ pub const fn to_d3d12_topology(
     }
 }
 
-/// 将混合因子映射为 D3D12 枚举。
+/// 将颜色通道混合因子映射为 D3D12 枚举。
 pub const fn to_d3d12_blend(factor: BlendFactor) -> D3D12_BLEND {
     match factor {
         BlendFactor::Zero => D3D12_BLEND_ZERO,
@@ -177,6 +177,20 @@ pub const fn to_d3d12_blend(factor: BlendFactor) -> D3D12_BLEND {
         BlendFactor::OneMinusDstAlpha => D3D12_BLEND_INV_DEST_ALPHA,
         BlendFactor::Src1 => D3D12_BLEND_SRC1_COLOR,
         BlendFactor::OneMinusSrc1 => D3D12_BLEND_INV_SRC1_COLOR,
+    }
+}
+
+/// 将 Alpha 通道混合因子映射为合法 D3D12 Alpha 枚举（D3D12 禁止在 `SrcBlendAlpha`/`DestBlendAlpha` 使用 `*_COLOR`）。
+pub const fn to_d3d12_alpha_blend(factor: BlendFactor) -> D3D12_BLEND {
+    match factor {
+        BlendFactor::Zero => D3D12_BLEND_ZERO,
+        BlendFactor::One => D3D12_BLEND_ONE,
+        BlendFactor::Src | BlendFactor::SrcAlpha => D3D12_BLEND_SRC_ALPHA,
+        BlendFactor::OneMinusSrc | BlendFactor::OneMinusSrcAlpha => D3D12_BLEND_INV_SRC_ALPHA,
+        BlendFactor::Dst | BlendFactor::DstAlpha => D3D12_BLEND_DEST_ALPHA,
+        BlendFactor::OneMinusDst | BlendFactor::OneMinusDstAlpha => D3D12_BLEND_INV_DEST_ALPHA,
+        BlendFactor::Src1 => D3D12_BLEND_SRC1_ALPHA,
+        BlendFactor::OneMinusSrc1 => D3D12_BLEND_INV_SRC1_ALPHA,
     }
 }
 
@@ -234,8 +248,8 @@ pub fn to_d3d12_rt_blend(
             SrcBlend: to_d3d12_blend(state.color.src_factor),
             DestBlend: to_d3d12_blend(state.color.dst_factor),
             BlendOp: to_d3d12_blend_op(state.color.operation),
-            SrcBlendAlpha: to_d3d12_blend(state.alpha.src_factor),
-            DestBlendAlpha: to_d3d12_blend(state.alpha.dst_factor),
+            SrcBlendAlpha: to_d3d12_alpha_blend(state.alpha.src_factor),
+            DestBlendAlpha: to_d3d12_alpha_blend(state.alpha.dst_factor),
             BlendOpAlpha: to_d3d12_blend_op(state.alpha.operation),
             RenderTargetWriteMask: mask,
             ..Default::default()

@@ -13,6 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -278,12 +279,48 @@ pub(crate) struct Dx12DeviceState {
     pub(crate) root_sig_cache: RootSignatureCache,
     pub(crate) pso_library: Option<Dx12PipelineLibrary>,
     pub(crate) retired: VecDeque<RetiredEntry>,
+    /// 存在未提交命令录制器/命令缓冲期间暂挂的回收条目（避免热槽位与着色器可见描述符在提交前被覆盖）。
+    pub(crate) deferred_retirements: Vec<RetiredEntry>,
+    /// 存在未提交命令录制器/命令缓冲期间暂挂归还的 Placed-Heap 瞬态纹理。
+    pub(crate) deferred_placed_releases: Vec<(u64, PlacedTextureAllocation)>,
+    /// 在未提交录制器存活期间被销毁的缓冲/纹理最后已知权威状态（供前置修补与待决上传使用）。
+    pub(crate) destroyed_buffer_states: HashMap<u64, D3D12_RESOURCE_STATES>,
+    pub(crate) destroyed_texture_states: HashMap<u64, D3D12_RESOURCE_STATES>,
+    pub(crate) active_unsubmitted_recorders: u64,
     pub(crate) cmd_allocator_pool: Vec<(u64, ID3D12CommandAllocator)>,
     pub(crate) last_submitted_fence: u64,
     pub(crate) submit_count: u64,
 }
 
 impl Dx12DeviceState {
+    /// 当无未提交录制器时立即按当前提交围栏入队延迟回收；存在未提交录制器时暂挂直至其提交或销毁。
+    pub(crate) fn retire_or_defer(&mut self, mut entry: RetiredEntry) {
+        if self.active_unsubmitted_recorders > 0 {
+            self.deferred_retirements.push(entry);
+        } else {
+            entry.retire_after_fence = self.last_submitted_fence;
+            self.retired.push_back(entry);
+        }
+    }
+
+    /// 当最后一个未提交录制器/命令缓冲完成提交或放弃时，将所有暂挂回收与 Placed 纹理统一按 `fence_val` 入队。
+    pub(crate) fn flush_deferred_retirements(&mut self, fence_val: u64) {
+        for mut item in self.deferred_retirements.drain(..) {
+            item.retire_after_fence = fence_val;
+            self.retired.push_back(item);
+        }
+        for (raw_id, alloc) in self.deferred_placed_releases.drain(..) {
+            let final_state = self
+                .destroyed_texture_states
+                .remove(&raw_id)
+                .unwrap_or(D3D12_RESOURCE_STATE_COMMON);
+            self.transient_pool
+                .release_texture(alloc, final_state, fence_val);
+        }
+        self.destroyed_buffer_states.clear();
+        self.destroyed_texture_states.clear();
+    }
+
     pub(crate) fn poll_retirements(&mut self, completed_fence: u64) {
         while let Some(front) = self.retired.front() {
             if front.retire_after_fence > completed_fence {
@@ -440,16 +477,33 @@ impl Drop for Dx12DeviceInner {
             }
         };
         if target_fence > 0 {
-            // SAFETY: 发射最终空闲围栏并有界等待 GPU 排空（设备已丢失时忽略错误继续清理）。
+            // SAFETY: 发射最终空闲围栏并按截止时间循环等待直至 `GetCompletedValue() >= target_fence`，
+            // 吸收之前超时等待可能遗留的陈旧事件信号，防止提前释放仍在使用中的资源或堆。
             unsafe {
-                if self.queue.Signal(&self.fence, target_fence).is_ok()
-                    && self.fence.GetCompletedValue() < target_fence
-                    && self
-                        .fence
-                        .SetEventOnCompletion(target_fence, self.fence_event.0)
-                        .is_ok()
-                {
-                    let _ = WaitForSingleObject(self.fence_event.0, 5_000);
+                if self.queue.Signal(&self.fence, target_fence).is_ok() {
+                    let deadline = Instant::now() + Duration::from_millis(5_000);
+                    loop {
+                        let completed = self.fence.GetCompletedValue();
+                        if completed == u64::MAX || completed >= target_fence {
+                            break;
+                        }
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        if self
+                            .fence
+                            .SetEventOnCompletion(target_fence, self.fence_event.0)
+                            .is_err()
+                        {
+                            break;
+                        }
+                        let wait_ms = rem.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+                        let wait = WaitForSingleObject(self.fence_event.0, wait_ms);
+                        if wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -467,6 +521,10 @@ impl Drop for Dx12DeviceInner {
                 let _ = lib.flush_to_disk();
             }
             st.pso_library = None;
+            st.deferred_retirements.clear();
+            st.deferred_placed_releases.clear();
+            st.destroyed_buffer_states.clear();
+            st.destroyed_texture_states.clear();
             st.retired.clear();
             st.bind_groups.clear();
             st.texture_views.clear();
@@ -586,6 +644,11 @@ impl Dx12Device {
             root_sig_cache: RootSignatureCache::default(),
             pso_library,
             retired: VecDeque::new(),
+            deferred_retirements: Vec::new(),
+            deferred_placed_releases: Vec::new(),
+            destroyed_buffer_states: HashMap::new(),
+            destroyed_texture_states: HashMap::new(),
+            active_unsubmitted_recorders: 0,
             cmd_allocator_pool: Vec::new(),
             last_submitted_fence: 0,
             submit_count: 0,
@@ -757,13 +820,13 @@ impl Dx12Device {
             });
         }
         let view_fmt = desc.format.unwrap_or(tex_fmt);
-        if view_fmt != tex_fmt
-            && !matches!(
+        let allowed_swapchain_srgb_cast = is_surface_frame
+            && matches!(
                 (tex_fmt, view_fmt),
                 (TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb)
                     | (TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm)
-            )
-        {
+            );
+        if view_fmt != tex_fmt && !allowed_swapchain_srgb_cast {
             return Err(GpuError::InvalidDescriptor {
                 message: format!(
                     "texture view format {view_fmt:?} incompatible with texture format {tex_fmt:?}"
@@ -883,6 +946,28 @@ impl RenderDevice for Dx12Device {
                 message: String::from("buffer cannot combine MAP_READ and MAP_WRITE"),
             });
         }
+        if desc.usage.contains(BufferUsages::MAP_WRITE)
+            && desc.usage.contains(BufferUsages::COPY_DST)
+        {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from(
+                    "D3D12 UPLOAD heap (MAP_WRITE) is fixed GENERIC_READ and cannot enable COPY_DST",
+                ),
+            });
+        }
+        if desc.usage.contains(BufferUsages::MAP_READ)
+            && (desc.usage.contains(BufferUsages::COPY_SRC)
+                || desc.usage.contains(BufferUsages::VERTEX)
+                || desc.usage.contains(BufferUsages::INDEX)
+                || desc.usage.contains(BufferUsages::UNIFORM)
+                || desc.usage.contains(BufferUsages::STORAGE))
+        {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from(
+                    "D3D12 READBACK heap (MAP_READ) is fixed COPY_DEST and cannot be read by GPU",
+                ),
+            });
+        }
 
         // CBV 视图要求 256 字节对齐容量；RAW SRV (`ByteAddressBuffer`) 要求 4 字节对齐容量。
         let mut alloc_size = desc.size;
@@ -989,9 +1074,11 @@ impl RenderDevice for Dx12Device {
         let completed = self.completed_fence_value();
         st.poll_retirements(completed);
         if let Some(buf) = st.buffers.remove(&id.raw()) {
-            let fv = st.last_submitted_fence;
-            st.retired.push_back(RetiredEntry {
-                retire_after_fence: fv,
+            if st.active_unsubmitted_recorders > 0 && !buf.is_fixed_state {
+                st.destroyed_buffer_states.insert(id.raw(), buf.state);
+            }
+            st.retire_or_defer(RetiredEntry {
+                retire_after_fence: 0,
                 resources: vec![buf.resource],
                 pipelines: Vec::new(),
                 mapped_chunks: Vec::new(),
@@ -1082,10 +1169,13 @@ impl RenderDevice for Dx12Device {
         let completed = self.completed_fence_value();
         st.poll_retirements(completed);
         if let Some(tex) = st.textures.remove(&id.raw()) {
+            if st.active_unsubmitted_recorders > 0 {
+                st.destroyed_texture_states.insert(id.raw(), tex.state);
+            }
             let fv = st.last_submitted_fence;
             match tex.backing {
                 TextureBacking::Committed(res) | TextureBacking::External(res) => {
-                    st.retired.push_back(RetiredEntry {
+                    st.retire_or_defer(RetiredEntry {
                         retire_after_fence: fv,
                         resources: vec![res],
                         pipelines: Vec::new(),
@@ -1097,7 +1187,11 @@ impl RenderDevice for Dx12Device {
                     });
                 }
                 TextureBacking::Placed(alloc) => {
-                    st.transient_pool.release_texture(alloc, fv);
+                    if st.active_unsubmitted_recorders > 0 {
+                        st.deferred_placed_releases.push((id.raw(), alloc));
+                    } else {
+                        st.transient_pool.release_texture(alloc, tex.state, fv);
+                    }
                 }
             }
         }
@@ -1108,9 +1202,8 @@ impl RenderDevice for Dx12Device {
         let completed = self.completed_fence_value();
         st.poll_retirements(completed);
         if let Some(view) = st.texture_views.remove(&id.raw()) {
-            let fv = st.last_submitted_fence;
-            st.retired.push_back(RetiredEntry {
-                retire_after_fence: fv,
+            st.retire_or_defer(RetiredEntry {
+                retire_after_fence: 0,
                 resources: vec![view.resource],
                 pipelines: Vec::new(),
                 mapped_chunks: Vec::new(),
@@ -1173,9 +1266,8 @@ impl RenderDevice for Dx12Device {
         if let Some(sampler) = st.samplers.remove(&id.raw())
             && sampler.owns_slot
         {
-            let fv = st.last_submitted_fence;
-            st.retired.push_back(RetiredEntry {
-                retire_after_fence: fv,
+            st.retire_or_defer(RetiredEntry {
+                retire_after_fence: 0,
                 resources: Vec::new(),
                 pipelines: Vec::new(),
                 mapped_chunks: Vec::new(),
@@ -1263,7 +1355,7 @@ impl RenderDevice for Dx12Device {
         {
             let mut st = self.inner.state.lock().expect("dx12 state lock");
             st.poll_retirements(completed);
-            let (alloc, reused) =
+            let (alloc, initial_state, _reused) =
                 st.transient_pool
                     .acquire_texture(&self.inner.device, role, key, completed)?;
             st.textures.insert(
@@ -1275,10 +1367,10 @@ impl RenderDevice for Dx12Device {
                     mip_level_count: desc.mip_level_count,
                     format: desc.format,
                     usage: desc.usage,
-                    state: D3D12_RESOURCE_STATE_COMMON,
+                    state: initial_state,
                     heap_class: Some(heap_class),
                     // 凡从 Placed-Heap 分配或复用，首次写入均强制 Clear/Discard，禁止 Load。
-                    needs_aliasing_first_use: true || reused,
+                    needs_aliasing_first_use: true,
                     is_surface_frame: false,
                 },
             );
@@ -1377,31 +1469,7 @@ impl RenderDevice for Dx12Device {
     }
 
     fn signal_and_wait_fence(&self, timeout_ms: u32) -> Result<bool, GpuError> {
-        let _submit_guard = self
-            .inner
-            .queue_submit_lock
-            .lock()
-            .expect("queue submit lock");
-        self.flush_pending_uploads_locked()?;
-
-        let target = {
-            let mut st = self.inner.state.lock().expect("dx12 state lock");
-            st.last_submitted_fence = st.last_submitted_fence.wrapping_add(1);
-            st.last_submitted_fence
-        };
-        // SAFETY: 向主队列发射单调围栏值并在 `timeout_ms` 上限内等待。
-        unsafe {
-            self.inner
-                .queue
-                .Signal(&self.inner.fence, target)
-                .map_err(|e| map_win32_error("CommandQueue::Signal", e))?;
-        }
-        let arrived = self.wait_fence_value_locked(target, timeout_ms)?;
-        if arrived {
-            let mut st = self.inner.state.lock().expect("dx12 state lock");
-            st.poll_retirements(target);
-        }
-        Ok(arrived)
+        self.signal_and_wait_fence_impl(timeout_ms)
     }
 
     fn live_resource_counts(&self) -> LiveResourceCounts {
@@ -1424,43 +1492,6 @@ impl RenderDevice for Dx12Device {
             render_pipelines: st.render_pipelines.len(),
             compute_pipelines: st.compute_pipelines.len(),
             external_textures: st.external_textures.len(),
-        }
-    }
-}
-
-impl Dx12Device {
-    pub(crate) fn wait_fence_value_locked(
-        &self,
-        target: u64,
-        timeout_ms: u32,
-    ) -> Result<bool, GpuError> {
-        let completed = self.completed_fence_value();
-        if completed == u64::MAX {
-            return Err(GpuError::DeviceLost {
-                message: String::from(
-                    "ID3D12Fence::GetCompletedValue returned u64::MAX (device removed)",
-                ),
-            });
-        }
-        if completed >= target {
-            return Ok(true);
-        }
-        // SAFETY: `fence_event` 由设备唯一持有且当前处于 `queue_submit_lock` 串行保护下。
-        unsafe {
-            self.inner
-                .fence
-                .SetEventOnCompletion(target, self.inner.fence_event.0)
-                .map_err(|e| map_win32_error("ID3D12Fence::SetEventOnCompletion", e))?;
-            let wait = WaitForSingleObject(self.inner.fence_event.0, timeout_ms);
-            if wait == WAIT_OBJECT_0 {
-                Ok(true)
-            } else if wait == WAIT_TIMEOUT {
-                Ok(false)
-            } else {
-                Err(GpuError::FenceFailed {
-                    message: format!("WaitForSingleObject returned 0x{:08x}", wait.0),
-                })
-            }
         }
     }
 }

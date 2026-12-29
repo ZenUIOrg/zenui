@@ -1,7 +1,9 @@
 //! `Dx12Device` 数据传输、上传环、同步读回、纹理描述校验与 D3D12 屏障构造辅助。
 
 use std::ptr;
+use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BOX, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_READBACK, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
@@ -16,6 +18,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 use zenui_gpu::{
     BackendCapabilities, BufferId, BufferUsages, Extent3d, GpuError, ReadbackPixels,
@@ -134,20 +137,34 @@ impl Dx12Device {
                     dst_offset,
                     size,
                 } => {
-                    let Some(buf) = st.buffers.get_mut(&dst_id.raw()) else {
-                        continue;
-                    };
-                    if !buf.is_fixed_state && buf.state != D3D12_RESOURCE_STATE_COPY_DEST {
-                        // SAFETY: 目标缓冲状态与跟踪表严格同步，发出合法状态转换。
-                        unsafe {
-                            emit_transition(
-                                &cmd_list,
-                                &dst_res,
-                                buf.state,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                            );
+                    if let Some(buf) = st.buffers.get_mut(&dst_id.raw()) {
+                        if !buf.is_fixed_state && buf.state != D3D12_RESOURCE_STATE_COPY_DEST {
+                            // SAFETY: 目标缓冲状态与跟踪表严格同步，发出合法状态转换。
+                            unsafe {
+                                emit_transition(
+                                    &cmd_list,
+                                    &dst_res,
+                                    buf.state,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                );
+                            }
+                            buf.state = D3D12_RESOURCE_STATE_COPY_DEST;
                         }
-                        buf.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    } else if let Some(state) = st.destroyed_buffer_states.get_mut(&dst_id.raw()) {
+                        if *state != D3D12_RESOURCE_STATE_COPY_DEST {
+                            // SAFETY: 目标缓冲在未提交录制器存活期间销毁，按墓碑权威状态发出转换。
+                            unsafe {
+                                emit_transition(
+                                    &cmd_list,
+                                    &dst_res,
+                                    *state,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                );
+                            }
+                            *state = D3D12_RESOURCE_STATE_COPY_DEST;
+                        }
+                    } else {
+                        continue;
                     }
                     // SAFETY: 源与目标偏移和长度均已通过边界校验，源位于 UPLOAD 堆 `GENERIC_READ`。
                     unsafe {
@@ -162,22 +179,35 @@ impl Dx12Device {
                     dst_subresource,
                     dst_origin,
                 } => {
-                    let Some(tex) = st.textures.get_mut(&dst_id.raw()) else {
-                        continue;
-                    };
-                    if tex.state != D3D12_RESOURCE_STATE_COPY_DEST {
-                        // SAFETY: 纹理状态与跟踪表严格同步。
-                        unsafe {
-                            emit_transition(
-                                &cmd_list,
-                                &dst_res,
-                                tex.state,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                            );
+                    if let Some(tex) = st.textures.get_mut(&dst_id.raw()) {
+                        if tex.state != D3D12_RESOURCE_STATE_COPY_DEST {
+                            // SAFETY: 纹理状态与跟踪表严格同步。
+                            unsafe {
+                                emit_transition(
+                                    &cmd_list,
+                                    &dst_res,
+                                    tex.state,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                );
+                            }
+                            tex.state = D3D12_RESOURCE_STATE_COPY_DEST;
                         }
-                        tex.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    } else if let Some(state) = st.destroyed_texture_states.get_mut(&dst_id.raw()) {
+                        if *state != D3D12_RESOURCE_STATE_COPY_DEST {
+                            // SAFETY: 纹理在未提交录制器存活期间销毁，按墓碑权威状态发出转换。
+                            unsafe {
+                                emit_transition(
+                                    &cmd_list,
+                                    &dst_res,
+                                    *state,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                );
+                            }
+                            *state = D3D12_RESOURCE_STATE_COPY_DEST;
+                        }
+                    } else {
+                        continue;
                     }
-                    tex.needs_aliasing_first_use = false;
                     let src_loc = D3D12_TEXTURE_COPY_LOCATION {
                         pResource: std::mem::ManuallyDrop::new(Some(src_res)),
                         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -244,19 +274,14 @@ impl Dx12Device {
         offset: u64,
         data: &[u8],
     ) -> Result<(), GpuError> {
-        let (dst_res, logical_size, usage, is_upload_heap) = {
+        let (dst_res, logical_size, usage) = {
             let st = self.inner.state.lock().expect("dx12 state lock");
             let Some(buf) = st.buffers.get(&buffer.raw()) else {
                 return Err(GpuError::InvalidDescriptor {
                     message: format!("unknown buffer id {}", buffer.raw()),
                 });
             };
-            (
-                buf.resource.clone(),
-                buf.logical_size,
-                buf.usage,
-                buf.usage.contains(BufferUsages::MAP_WRITE),
-            )
+            (buf.resource.clone(), buf.logical_size, buf.usage)
         };
         if !usage.contains(BufferUsages::COPY_DST) {
             return Err(GpuError::InvalidDescriptor {
@@ -285,28 +310,6 @@ impl Dx12Device {
             });
         }
         if data.is_empty() {
-            return Ok(());
-        }
-
-        if is_upload_heap {
-            // SAFETY: 目标缓冲位于 UPLOAD 堆，映射指定区间拷贝后立即解除映射。
-            unsafe {
-                let mut ptr = ptr::null_mut();
-                let empty_read = D3D12_RANGE { Begin: 0, End: 0 };
-                dst_res
-                    .Map(0, Some(&empty_read), Some(&mut ptr))
-                    .map_err(|e| map_win32_error("Map(write_buffer upload)", e))?;
-                ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    ptr.cast::<u8>().add(offset as usize),
-                    data.len(),
-                );
-                let written = D3D12_RANGE {
-                    Begin: offset as usize,
-                    End: end as usize,
-                };
-                dst_res.Unmap(0, Some(&written));
-            }
             return Ok(());
         }
 
@@ -401,8 +404,7 @@ impl Dx12Device {
                 | BufferUsages::VERTEX
                 | BufferUsages::INDEX
                 | BufferUsages::STORAGE
-                | BufferUsages::COPY_SRC
-                | BufferUsages::COPY_DST;
+                | BufferUsages::COPY_SRC;
             {
                 let mut st = self.inner.state.lock().expect("dx12 state lock");
                 st.buffers.insert(
@@ -673,6 +675,9 @@ impl Dx12Device {
                 message: String::from("readback_texture requires depth_or_array_layers == 1"),
             });
         }
+        if format.is_depth() {
+            return Err(GpuError::UnsupportedFormat { format });
+        }
 
         let _submit_guard = self
             .inner
@@ -851,11 +856,40 @@ impl Dx12Device {
             fv
         };
 
-        let arrived = self.wait_fence_value_locked(target_fence, 10_000)?;
-        if !arrived {
-            return Err(GpuError::ReadbackFailed {
-                message: String::from("readback GPU fence timed out after 10000 ms"),
-            });
+        let wait_res = self.wait_fence_value_locked(target_fence, 10_000);
+        match wait_res {
+            Ok(true) => {}
+            Ok(false) => {
+                // 超时时 GPU 拷贝仍在执行，必须将 `rb_res` 与 `src_res` 挂入延迟回收队列杜绝 UAF。
+                let mut st = self.inner.state.lock().expect("dx12 state lock");
+                st.retired.push_back(RetiredEntry {
+                    retire_after_fence: target_fence,
+                    resources: vec![rb_res, src_res],
+                    pipelines: Vec::new(),
+                    mapped_chunks: Vec::new(),
+                    cbv_srv_range: None,
+                    rtv_slot: None,
+                    dsv_slot: None,
+                    sampler_slot: None,
+                });
+                return Err(GpuError::ReadbackFailed {
+                    message: String::from("readback GPU fence timed out after 10000 ms"),
+                });
+            }
+            Err(err) => {
+                let mut st = self.inner.state.lock().expect("dx12 state lock");
+                st.retired.push_back(RetiredEntry {
+                    retire_after_fence: target_fence,
+                    resources: vec![rb_res, src_res],
+                    pipelines: Vec::new(),
+                    mapped_chunks: Vec::new(),
+                    cbv_srv_range: None,
+                    rtv_slot: None,
+                    dsv_slot: None,
+                    sampler_slot: None,
+                });
+                return Err(err);
+            }
         }
 
         let mut bytes = vec![0u8; total_bytes as usize];
@@ -881,6 +915,96 @@ impl Dx12Device {
             height: extent.height,
             format,
         })
+    }
+
+    pub(crate) fn signal_and_wait_fence_impl(&self, timeout_ms: u32) -> Result<bool, GpuError> {
+        let _submit_guard = self
+            .inner
+            .queue_submit_lock
+            .lock()
+            .expect("queue submit lock");
+        self.flush_pending_uploads_locked()?;
+
+        let target = {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.last_submitted_fence = st.last_submitted_fence.wrapping_add(1);
+            st.last_submitted_fence
+        };
+        // SAFETY: 向主队列发射单调围栏值并在 `timeout_ms` 上限内循环验证完成值。
+        unsafe {
+            self.inner
+                .queue
+                .Signal(&self.inner.fence, target)
+                .map_err(|e| map_win32_error("CommandQueue::Signal", e))?;
+        }
+        let arrived = self.wait_fence_value_locked(target, timeout_ms)?;
+        if arrived {
+            let completed = self.completed_fence_value();
+            if completed != u64::MAX {
+                let mut st = self.inner.state.lock().expect("dx12 state lock");
+                st.poll_retirements(completed);
+            }
+        }
+        Ok(arrived)
+    }
+
+    /// 按截止时间循环等待 `ID3D12Fence::GetCompletedValue() >= target`。
+    ///
+    /// 复用单个自动重置事件时，前一次超时遗留的 `SetEventOnCompletion` 可能稍后触发陈旧信号；
+    /// 通过每次唤醒后复核 `GetCompletedValue() >= target` 彻底消除虚假完成与 GPU UAF，
+    /// 并在 `timeout_ms == 0` 时仅纯轮询而不注册新的事件回调。
+    pub(crate) fn wait_fence_value_locked(
+        &self,
+        target: u64,
+        timeout_ms: u32,
+    ) -> Result<bool, GpuError> {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            let completed = self.completed_fence_value();
+            if completed == u64::MAX {
+                return Err(GpuError::DeviceLost {
+                    message: String::from(
+                        "ID3D12Fence::GetCompletedValue returned u64::MAX (device removed)",
+                    ),
+                });
+            }
+            if completed >= target {
+                return Ok(true);
+            }
+            if timeout_ms == 0 {
+                return Ok(false);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let wait_ms = remaining.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+            // SAFETY: `fence_event` 由设备唯一持有且当前处于 `queue_submit_lock` 串行保护下。
+            let wait = unsafe {
+                self.inner
+                    .fence
+                    .SetEventOnCompletion(target, self.inner.fence_event.0)
+                    .map_err(|e| map_win32_error("ID3D12Fence::SetEventOnCompletion", e))?;
+                WaitForSingleObject(self.inner.fence_event.0, wait_ms)
+            };
+            if wait == WAIT_OBJECT_0 {
+                continue;
+            }
+            if wait == WAIT_TIMEOUT {
+                let final_completed = self.completed_fence_value();
+                if final_completed == u64::MAX {
+                    return Err(GpuError::DeviceLost {
+                        message: String::from(
+                            "ID3D12Fence::GetCompletedValue returned u64::MAX (device removed)",
+                        ),
+                    });
+                }
+                return Ok(final_completed >= target);
+            }
+            return Err(GpuError::FenceFailed {
+                message: format!("WaitForSingleObject returned 0x{:08x}", wait.0),
+            });
+        }
     }
 }
 
@@ -961,10 +1085,13 @@ pub(crate) fn validate_texture_descriptor(
         TextureDimension::D2 => {
             if desc.size.width > caps.max_texture_dimension_2d
                 || desc.size.height > caps.max_texture_dimension_2d
-                || desc.size.depth_or_array_layers > 2_048
+                || desc.size.depth_or_array_layers != 1
             {
                 return Err(GpuError::InvalidDescriptor {
-                    message: format!("2D texture size {:?} exceeds D3D12 limits", desc.size),
+                    message: format!(
+                        "2D texture size {:?} exceeds D3D12 single-layer limits",
+                        desc.size
+                    ),
                 });
             }
         }
