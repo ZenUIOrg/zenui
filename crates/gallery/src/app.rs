@@ -914,9 +914,10 @@ mod tests {
 
     #[test]
     fn gallery_card_and_button_pages_stay_zero_vello_and_zero_scratch() {
+        use zenui_render::zenui_gpu::{RenderDevice, TextureFormat};
         use zenui_render::{
             GpuContext, GpuRenderer, PaintCache, PersistentTarget, RenderError, RenderTargetConfig,
-            SceneCache, wgpu,
+            SceneCache,
         };
 
         let context = match GpuContext::new() {
@@ -939,7 +940,7 @@ mod tests {
         let mut sc_cache = SceneCache::new();
         let mut renderer = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 1280, 840).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 1280, 840).expect("cfg"),
         );
         let mut paint = PaintCache::new();
         let mut persistent = PersistentTarget::new();
@@ -949,11 +950,18 @@ mod tests {
         let card_scene = Scene::build_cached(&card_snap, viewport, &env, &paths, &mut sc_cache)
             .expect("card scene");
         {
-            let mut encoder = context.device().create_command_encoder(&Default::default());
+            let dev = context.backend_device();
+            let mut rec = dev.create_command_recorder(Some("gallery card page"));
             let stats = renderer
-                .render_prepared_persistent(&card_scene, &mut paint, &mut persistent, &mut encoder)
+                .render_prepared_persistent_with_recorder(
+                    &card_scene,
+                    &mut paint,
+                    &mut persistent,
+                    &mut rec,
+                )
                 .expect("render gallery Card page");
-            context.queue().submit([encoder.finish()]);
+            dev.submit(dev.finish_recorder(rec))
+                .expect("submit gallery Card page");
             persistent.commit_submitted(1, !stats.partial_encode());
             paint.commit();
         }
@@ -982,11 +990,18 @@ mod tests {
             }
             let btn_scene = Scene::build_cached(&btn_snap, viewport, &env, &paths, &mut sc_cache)
                 .expect("button scene");
-            let mut encoder = context.device().create_command_encoder(&Default::default());
+            let dev = context.backend_device();
+            let mut rec = dev.create_command_recorder(Some("gallery button page"));
             let stats = renderer
-                .render_prepared_persistent(&btn_scene, &mut paint, &mut persistent, &mut encoder)
+                .render_prepared_persistent_with_recorder(
+                    &btn_scene,
+                    &mut paint,
+                    &mut persistent,
+                    &mut rec,
+                )
                 .expect("render gallery Button page");
-            context.queue().submit([encoder.finish()]);
+            dev.submit(dev.finish_recorder(rec))
+                .expect("submit gallery Button page");
             persistent.commit_submitted(idx as u64 + 2, !stats.partial_encode());
             paint.commit();
             if step_ms == 16 {

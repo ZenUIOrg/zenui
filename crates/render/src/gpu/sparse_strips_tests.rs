@@ -16,12 +16,12 @@ use zenui_gpu::{
 };
 
 use super::*;
+use crate::gpu::PlatformBackend;
 use crate::gpu::clip_mask::{
     ClipMaskPool, ClipMaskShelfPlanner, PendingClipSlotDraw, create_viewport_bgl,
     pack_viewport_uniform_full,
 };
 use crate::gpu::sdf_atlas::SdfMaskAtlas;
-use crate::gpu::wgpu_backend::WgpuBackend;
 
 #[test]
 fn gpu_strip_packs_exact_24_bytes_and_coalesces_vertical_dense_spans() {
@@ -143,7 +143,8 @@ fn gradient_lut_deduplicates_identical_stops_and_supports_all_three_kinds() {
 
 #[test]
 fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
     {
@@ -295,7 +296,8 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
 
 #[test]
 fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
     {

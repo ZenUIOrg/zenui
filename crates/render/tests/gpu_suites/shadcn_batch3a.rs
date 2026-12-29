@@ -121,7 +121,7 @@ fn shadcn_batch3a_selection_toggle_slider_gpu_pixels_across_light_dark_and_high_
     ] {
         let sc = Scene::build_with(&snap, viewport, env, &InteractionPaths::default())
             .expect("build batch3a scene");
-        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 560, 360);
+        let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 560, 360);
         let bg_pixel = px.at(2, 2);
         if name == "light" {
             light_bg = Some(bg_pixel);

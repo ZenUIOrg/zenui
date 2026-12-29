@@ -25,10 +25,10 @@ use zenui_gpu::{
     TransientResourceRole,
 };
 
+use super::PlatformDevice;
 use super::aot_shaders::{self, AotShaderEntry};
 use super::clip_mask::DummyWhiteMask;
 use super::filter_pipeline::{AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, UniformStaging};
-use super::wgpu_backend::WgpuDevice;
 
 const ISO_BLEND_UBO_SIZE: u64 = 96;
 const BLUR_UBO_SIZE: u64 = 288;
@@ -167,7 +167,7 @@ pub(crate) struct LayerCompositeDesc {
 
 /// 经 [`TransientResourceRole::IsolationLayer`] 池化管理的离屏图层纹理。
 pub(super) struct PooledIsoTex {
-    device: WgpuDevice,
+    device: PlatformDevice,
     pub(super) texture: TextureId,
     pub(super) view: TextureViewId,
     pub(super) width: u32,
@@ -183,7 +183,7 @@ impl Drop for PooledIsoTex {
 }
 
 impl PooledIsoTex {
-    fn create(device: &WgpuDevice, format: TextureFormat, w: u32, h: u32, label: &str) -> Self {
+    fn create(device: &PlatformDevice, format: TextureFormat, w: u32, h: u32, label: &str) -> Self {
         let width = w.max(1);
         let height = h.max(1);
         let (texture, view) = device
@@ -222,7 +222,7 @@ impl PooledIsoTex {
 
 /// 任意嵌套深度隔离图层栈、W3C 16 混合模式合成器与槽位安全高斯模糊引擎（严格子先父后析构）。
 pub(crate) struct IsolationLayerEngine {
-    device: WgpuDevice,
+    device: PlatformDevice,
     format: TextureFormat,
     iso_ubo_bgl: BindSlotLayoutId,
     iso_tex_bgl: BindSlotLayoutId,
@@ -308,7 +308,7 @@ impl Drop for IsolationLayerEngine {
 }
 
 impl IsolationLayerEngine {
-    pub(crate) fn new(device: &WgpuDevice, format: TextureFormat) -> Self {
+    pub(crate) fn new(device: &PlatformDevice, format: TextureFormat) -> Self {
         let min_align = device
             .capabilities()
             .min_uniform_buffer_offset_alignment

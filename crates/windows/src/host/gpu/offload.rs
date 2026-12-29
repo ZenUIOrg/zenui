@@ -5,16 +5,16 @@
 //! 以显示器原生刷新率（60–360Hz）独立旋转：
 //!
 //! 1. **零 D3D11 单图集共享交换链**：仅在首次挂载离载图层时惰性创建一张 `128×128`（按需扩至
-//!    `256×256`）的 `Bgra8Unorm` `PreMultiplied` DX12 组合交换链（仅 128–512 KiB VRAM），
-//!    借 `wgpu_hal::api::Dx12::Surface::swap_chain()` 取出底层 `IDXGISwapChain3`，供所有旋转
-//!    视觉经 `SetContent` 共享；仅在精灵内容新增或变化时写入并呈现一次，稳态零重传；
+//!    `256×256`）的 `Bgra8Unorm` `PreMultiplied` 原生 `Dx12Surface` 组合交换链（仅 128–512 KiB VRAM），
+//!    将其锚定于 `DCompWindowState` 根视觉下的 0×0 裁剪锚点视觉并直接经 `raw_swap_chain()` 供所有旋转
+//!    视觉通过 `SetContent` 共享；仅在精灵内容新增或变化时写入并呈现一次，稳态零重传；
 //! 2. **严格 DComp 属性求值序**：`Content -> Clip(瓦片+1px保护环) -> RotateTransform(图集局部枢轴
 //!    pivot_phys - offset_px + IDCompositionAnimation) -> Offset(物理原点)`；`IDCompositionVisual`
 //!    对内容与裁剪先在视觉局部空间施加 `SetTransform`，再叠加 `SetOffsetX`/`SetOffsetY` 平移到父视觉
 //!    坐标系，因此旋转中心必须扣回视觉偏移量，避免精灵绕远点公转；祖先圆角/矩形裁剪挂载于外层
 //!    未旋转 `clip_visual` 上，避免裁剪盒随图标一起旋转；
 //! 3. **原子单 VBlank 切换**：挂载与卸载前若距下一 VBlank 不足 0.6ms 先 `DwmFlush()` 避开边界，
-//!    主交换链绘制并经可复用 `ResizeSyncFence` 确认 VRAM 落地后，紧邻执行 `queue.present` 与
+//!    主交换链绘制并经 `Dx12Device::signal_and_wait_fence` 确认 VRAM 落地后，紧邻执行 `present` 与
 //!    `dcomp.commit()`，消除双绘或空白闪烁；
 //! 4. **严格 COM 析构序**：`WindowHost` 字段顺序保证 `offload` 严格先于 `dcomp` 释放，且每次
 //!    `clear()`/`Drop` 先执行 `SetContent(None)` 与 `RemoveAllVisuals()` 解除视觉对图集交换链引用。
@@ -29,13 +29,20 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-use windows_core::{IUnknown, Interface as _};
+use windows_core::IUnknown;
+#[cfg(test)]
+use windows_core::Interface as _;
+use zenui_dx12::{Dx12Device, Dx12Surface, PresentOutcome};
+use zenui_gpu::{
+    AcquireOutcome, Extent3d, Origin3d, RenderDevice, RenderSurface, SurfaceAlphaMode,
+    SurfaceConfig, TextureCopyOrigin, TextureDataLayout,
+};
 use zenui_render::{
     CompositorAnimation, CompositorAnimationId, CompositorClip, CompositorOffloadLayer,
-    CompositorSpriteSpec, Scene, rasterize_compositor_icon_bgra, wgpu,
+    CompositorSpriteSpec, Scene, rasterize_compositor_icon_bgra,
 };
 
-use crate::host::gpu::{DCompWindowState, create_visual_surface};
+use crate::host::gpu::DCompWindowState;
 use crate::host::window::MOTION_TIMER;
 use crate::host::{Host, WindowHost};
 
@@ -133,7 +140,7 @@ pub(in crate::host) struct OffloadStageResult {
 /// 每窗口 DirectComposition 离载合成器状态。
 ///
 /// 析构安全不变量：在 `WindowHost` 中严格声明于 `dcomp` 之前，内部字段按
-/// `active_layers -> atlas_swap_chain -> atlas_surface -> atlas_anchor_visual` 顺序释放。
+/// `active_layers -> atlas_surface` 顺序释放。
 #[derive(Default)]
 pub(in crate::host) struct CompositorOffloadHost {
     active_layers: Vec<ActiveOffloadLayer>,
@@ -148,10 +155,8 @@ pub(in crate::host) struct CompositorOffloadHost {
     fence_sync_pending: bool,
     #[cfg(test)]
     in_place_updates: usize,
-    atlas_swap_chain: Option<IDXGISwapChain3>,
-    atlas_surface: Option<wgpu::Surface<'static>>,
-    atlas_config: Option<wgpu::SurfaceConfiguration>,
-    atlas_anchor_visual: Option<IDCompositionVisual>,
+    atlas_surface: Option<Dx12Surface>,
+    atlas_config: Option<SurfaceConfig>,
 }
 
 impl CompositorOffloadHost {
@@ -208,14 +213,18 @@ impl CompositorOffloadHost {
         let had_any = !self.active_layers.is_empty()
             || self.atlas_surface.is_some()
             || self.dcomp_commit_pending;
+        if let Some(surface) = self.atlas_surface.as_ref() {
+            surface.drain_gpu_queue(5_000);
+        }
         for layer in &self.active_layers {
             layer.detach_content();
         }
         if let Some(dc) = dcomp {
-            // 安全：`dc` 持有的 `offload_root_visual` 在调用期有效且位于 UI 线程。
+            // SAFETY: `dc` 持有的 `offload_root_visual` 在调用期有效且位于 UI 线程。
             unsafe {
                 let _ = dc.offload_root_visual().RemoveAllVisuals();
             }
+            let _ = dc.set_offload_atlas_anchor(None);
         }
         self.active_layers.clear();
         self.realized_ids.clear();
@@ -231,10 +240,8 @@ impl CompositorOffloadHost {
         {
             self.in_place_updates = 0;
         }
-        self.atlas_swap_chain = None;
         self.atlas_surface = None;
         self.atlas_config = None;
-        self.atlas_anchor_visual = None;
         if had_any && let Some(dc) = dcomp {
             let _ = dc.commit();
         }
@@ -242,13 +249,9 @@ impl CompositorOffloadHost {
 
     /// 按本帧 `Scene::compositor_plan()` 准备 DComp 离载视觉树变更（不提前调用 `dcomp.commit()`），
     /// 返回主交换链应省略的展示项与同步标志。任何 COM 或交换链异常均安全回退为无离载。
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::host) fn sync_stage(
         &mut self,
-        instance: &wgpu::Instance,
-        adapter: &wgpu::Adapter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &Dx12Device,
         dcomp: Option<&DCompWindowState>,
         scene: &Scene,
         allow_offload: bool,
@@ -301,12 +304,16 @@ impl CompositorOffloadHost {
             }
         }
 
-        // 2. 惰性创建或扩容共享 `PreMultiplied` DX12 组合交换链，仅在图集脏时写入并呈现一次。
+        // 2. 惰性创建或扩容共享 `PreMultiplied` 原生 DX12 组合交换链，仅在图集脏时写入并呈现一次。
         let atlas_uploaded = self.atlas_dirty || self.atlas_surface.is_none();
-        if !self.ensure_atlas_swapchain(instance, adapter, device, queue, dc) {
+        if !self.ensure_atlas_swapchain(device, dc) {
             return self.stage_empty(Some(dc));
         }
-        let Some(swap_chain) = self.atlas_swap_chain.clone() else {
+        let Some(swap_chain) = self
+            .atlas_surface
+            .as_ref()
+            .map(|s| s.raw_swap_chain().clone())
+        else {
             return self.stage_empty(Some(dc));
         };
 
@@ -666,14 +673,7 @@ impl CompositorOffloadHost {
         Some((0, y))
     }
 
-    fn ensure_atlas_swapchain(
-        &mut self,
-        instance: &wgpu::Instance,
-        adapter: &wgpu::Adapter,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        dcomp: &DCompWindowState,
-    ) -> bool {
+    fn ensure_atlas_swapchain(&mut self, device: &Dx12Device, dcomp: &DCompWindowState) -> bool {
         let dim = self.atlas_dim.max(INITIAL_ATLAS_DIM);
         let need_create = self.atlas_surface.is_none();
         let need_resize = self
@@ -682,131 +682,152 @@ impl CompositorOffloadHost {
             .is_some_and(|c| c.width != dim || c.height != dim);
 
         if need_create {
-            // 安全：创建仅作 DXGI 组合交换链锚点的未挂树视觉，且在本结构中晚于 `atlas_surface` 释放。
-            let Ok(anchor) = (unsafe { dcomp.device().CreateVisual() }) else {
+            let cfg = SurfaceConfig {
+                buffer_count: 2,
+                alpha_mode: SurfaceAlphaMode::PreMultiplied,
+                ..SurfaceConfig::legacy_srgb8(dim, dim)
+            };
+            let Ok(surface) = Dx12Surface::create_for_composition_discard(device, cfg) else {
                 return false;
             };
-            // 安全：`anchor` 有效且保存在 `self.atlas_anchor_visual`，严格晚于 `atlas_surface` 释放。
-            let Ok(surface) = (unsafe { create_visual_surface(instance, anchor.as_raw()) }) else {
-                return false;
-            };
-            let caps = surface.get_capabilities(adapter);
-            if !caps.formats.contains(&wgpu::TextureFormat::Bgra8Unorm)
-                || !caps
-                    .alpha_modes
-                    .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
-                || !caps.usages.contains(wgpu::TextureUsages::COPY_DST)
+            // 先挂接至 `DCompWindowState` 根视觉下的 0×0 锚点视觉并 `Commit`，确保在首次 `Present1`
+            // 之前该合成交换链已绑定至活动 `IDCompositionTarget`，绝不触发无头 WARP 队列挂死。
+            if dcomp
+                .set_offload_atlas_anchor(Some(surface.raw_swap_chain()))
+                .is_err()
+                || dcomp.commit().is_err()
             {
+                let _ = dcomp.set_offload_atlas_anchor(None);
                 return false;
             }
-            let Some(mut cfg) = surface.get_default_config(adapter, dim, dim) else {
-                return false;
-            };
-            cfg.format = wgpu::TextureFormat::Bgra8Unorm;
-            cfg.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
-            cfg.usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
-            cfg.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
-                wgpu::PresentMode::Mailbox
-            } else {
-                wgpu::PresentMode::Fifo
-            };
-            cfg.desired_maximum_frame_latency = 1;
-            surface.configure(device, &cfg);
-            let Some(sc) = extract_dx12_swap_chain(&surface) else {
-                return false;
-            };
-            self.atlas_anchor_visual = Some(anchor);
             self.atlas_surface = Some(surface);
             self.atlas_config = Some(cfg);
-            self.atlas_swap_chain = Some(sc);
             self.atlas_dirty = true;
         } else if need_resize {
-            // 扩容前先解除所有活跃视觉对旧交换链的绑定。
+            // 扩容解绑前先排空 GPU 命令队列，避免在途图集翻转包在解绑后孤立。
+            if let Some(surface) = self.atlas_surface.as_ref() {
+                surface.drain_gpu_queue(5_000);
+            }
             for layer in &self.active_layers {
                 layer.detach_content();
             }
-            self.atlas_swap_chain = None;
+            let _ = dcomp.set_offload_atlas_anchor(None);
+            let _ = dcomp.commit();
             if let (Some(surface), Some(cfg)) =
-                (self.atlas_surface.as_ref(), self.atlas_config.as_mut())
+                (self.atlas_surface.as_mut(), self.atlas_config.as_mut())
             {
                 cfg.width = dim;
                 cfg.height = dim;
-                surface.configure(device, cfg);
-                let Some(sc) = extract_dx12_swap_chain(surface) else {
-                    self.drop_atlas_swapchain();
+                if surface.configure(device, *cfg).is_err()
+                    || dcomp
+                        .set_offload_atlas_anchor(Some(surface.raw_swap_chain()))
+                        .is_err()
+                    || dcomp.commit().is_err()
+                {
+                    self.drop_atlas_swapchain(Some(dcomp));
                     return false;
-                };
-                self.atlas_swap_chain = Some(sc);
+                }
                 self.atlas_dirty = true;
             }
         }
 
         if !self.atlas_dirty {
-            return self.atlas_swap_chain.is_some();
+            return self.atlas_surface.is_some();
         }
         let mut reconfigured = false;
         let frame = loop {
-            let status = {
-                let Some(surface) = self.atlas_surface.as_ref() else {
+            let outcome = {
+                let Some(surface) = self.atlas_surface.as_mut() else {
                     return false;
                 };
-                surface.get_current_texture()
+                surface.acquire_next_frame()
             };
-            match status {
-                wgpu::CurrentSurfaceTexture::Success(f)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(f) => break f,
-                wgpu::CurrentSurfaceTexture::Outdated if !reconfigured => {
+            match outcome {
+                AcquireOutcome::Ok(f) | AcquireOutcome::Suboptimal(f) => break f,
+                AcquireOutcome::Outdated if !reconfigured => {
+                    if let Some(surface) = self.atlas_surface.as_ref() {
+                        surface.drain_gpu_queue(5_000);
+                    }
                     for layer in &self.active_layers {
                         layer.detach_content();
                     }
-                    self.atlas_swap_chain = None;
-                    if let (Some(surface), Some(cfg)) =
-                        (self.atlas_surface.as_ref(), self.atlas_config.as_ref())
+                    let _ = dcomp.set_offload_atlas_anchor(None);
+                    let _ = dcomp.commit();
+                    let ok = if let (Some(surface), Some(cfg)) =
+                        (self.atlas_surface.as_mut(), self.atlas_config.as_ref())
                     {
-                        surface.configure(device, cfg);
-                        self.atlas_swap_chain = extract_dx12_swap_chain(surface);
-                    }
-                    if self.atlas_swap_chain.is_none() {
-                        self.drop_atlas_swapchain();
+                        surface.configure(device, *cfg).is_ok()
+                            && dcomp
+                                .set_offload_atlas_anchor(Some(surface.raw_swap_chain()))
+                                .is_ok()
+                            && dcomp.commit().is_ok()
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        self.drop_atlas_swapchain(Some(dcomp));
                         return false;
                     }
                     reconfigured = true;
                 }
                 _ => {
-                    self.drop_atlas_swapchain();
+                    self.drop_atlas_swapchain(Some(dcomp));
                     return false;
                 }
             }
         };
-        queue.write_texture(
-            frame.texture.as_image_copy(),
-            &self.atlas_cpu_bgra,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(dim * 4),
-                rows_per_image: Some(dim),
-            },
-            wgpu::Extent3d {
-                width: dim,
-                height: dim,
-                depth_or_array_layers: 1,
-            },
-        );
-        // `queue.write_texture` 仅暂存拷贝指令，必须先 `submit` 冲刷至 DX12 队列再 `present`。
-        queue.submit(std::iter::empty());
-        queue.present(frame);
-        let _ = device.poll(wgpu::PollType::Poll);
-        true
+        let Some(surface) = self.atlas_surface.as_mut() else {
+            return false;
+        };
+        let (tex, _) = surface.frame_handles(&frame);
+        if device
+            .write_texture_region(
+                TextureCopyOrigin {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                },
+                &self.atlas_cpu_bgra,
+                TextureDataLayout {
+                    offset: 0,
+                    bytes_per_row: dim * 4,
+                    rows_per_image: Some(dim),
+                },
+                Extent3d::d2(dim, dim),
+            )
+            .is_err()
+        {
+            drop(frame);
+            self.drop_atlas_swapchain(Some(dcomp));
+            return false;
+        }
+        // `Dx12Surface::present_full` 自动冲刷 `pending_uploads` 并将后备缓冲切回 `PRESENT` 后执行 `Present1`。
+        match surface.present_full(frame, 0) {
+            Ok(PresentOutcome::Presented) => true,
+            Ok(PresentOutcome::Deferred) => {
+                self.atlas_dirty = true;
+                false
+            }
+            Err(_) => {
+                self.drop_atlas_swapchain(Some(dcomp));
+                false
+            }
+        }
     }
 
-    fn drop_atlas_swapchain(&mut self) {
+    fn drop_atlas_swapchain(&mut self, dcomp: Option<&DCompWindowState>) {
+        if let Some(surface) = self.atlas_surface.as_ref() {
+            surface.drain_gpu_queue(5_000);
+        }
         for layer in &self.active_layers {
             layer.detach_content();
         }
-        self.atlas_swap_chain = None;
+        if let Some(dc) = dcomp {
+            let _ = dc.set_offload_atlas_anchor(None);
+            let _ = dc.commit();
+        }
         self.atlas_surface = None;
         self.atlas_config = None;
-        self.atlas_anchor_visual = None;
         self.atlas_dirty = true;
     }
 }
@@ -817,17 +838,7 @@ impl Drop for CompositorOffloadHost {
             layer.detach_content();
         }
         self.active_layers.clear();
-        self.atlas_swap_chain = None;
         self.atlas_surface = None;
-        self.atlas_anchor_visual = None;
-    }
-}
-
-fn extract_dx12_swap_chain(surface: &wgpu::Surface<'_>) -> Option<IDXGISwapChain3> {
-    // 安全：仅在本次调用帧短暂借用底层 DX12 表面并克隆 `IDXGISwapChain3` COM 引用计数。
-    unsafe {
-        let hal_surface = surface.as_hal::<wgpu::hal::api::Dx12>()?;
-        hal_surface.swap_chain()
     }
 }
 

@@ -19,7 +19,7 @@ use zenui_gpu::{
     TextureUsages, TextureViewDescriptor, TextureViewId,
 };
 
-use super::wgpu_backend::WgpuDevice;
+use super::PlatformDevice;
 
 /// 单页图集边长（1024×1024）。
 pub(super) const ATLAS_DIM: u32 = 1024;
@@ -68,13 +68,13 @@ impl AtlasPageKind {
 
 /// 跨全部图集页与原生图像共享的一对非比较采样器（`Nearest` + `Linear`，严格子先父后析构）。
 pub(super) struct SharedAtlasSamplers {
-    device: WgpuDevice,
+    device: PlatformDevice,
     pub(super) nearest: SamplerId,
     pub(super) linear: SamplerId,
 }
 
 impl SharedAtlasSamplers {
-    pub(super) fn new(device: &WgpuDevice) -> Self {
+    pub(super) fn new(device: &PlatformDevice) -> Self {
         let nearest = device
             .create_sampler(&SamplerDescriptor {
                 label: Some("zenui sdf atlas nearest"),
@@ -113,7 +113,7 @@ impl Drop for SharedAtlasSamplers {
 }
 
 struct AtlasPageGpu {
-    device: WgpuDevice,
+    device: PlatformDevice,
     texture: TextureId,
     view: TextureViewId,
     bind_group: BindGroupId,
@@ -359,7 +359,7 @@ impl ShelfLruAtlasPool {
     /// 惰性创建各活跃页 GPU 纹理与绑定组，清空被 LRU 回收的旧页并冲刷全部待上传瓦片。
     pub(super) fn flush_to_gpu(
         &mut self,
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         bgl: BindSlotLayoutId,
         samplers: &SharedAtlasSamplers,
     ) {
@@ -507,8 +507,8 @@ impl ShelfLruAtlasPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::PlatformBackend;
     use crate::gpu::sdf_atlas::SdfMaskAtlas;
-    use crate::gpu::wgpu_backend::WgpuBackend;
     use zenui_gpu::{DeviceRequest, LiveResourceCounts, RenderBackend};
 
     #[test]
@@ -559,7 +559,9 @@ mod tests {
 
     #[test]
     fn gpu_multipage_pool_uploads_evicts_clears_and_drops_to_zero_live_resources() {
-        let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        let Ok(device) =
+            PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+        else {
             return;
         };
         let bgl = SdfMaskAtlas::create_bind_group_layout(&device);

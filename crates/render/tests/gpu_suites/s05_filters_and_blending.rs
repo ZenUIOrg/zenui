@@ -8,9 +8,13 @@ use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_presentation::PresentationSnapshot;
+use zenui_render::zenui_gpu::{
+    Extent3d, RenderDevice, TextureDescriptor, TextureFormat, TextureId, TextureUsages,
+    TextureViewDescriptor,
+};
 use zenui_render::{
     GpuContext, GpuRenderer, HighContrastColors, InteractionPaths, PaintCache, RenderError,
-    RenderTargetConfig, Scene, SceneEnv, Viewport, wgpu,
+    RenderTargetConfig, Scene, SceneEnv, Viewport,
 };
 
 fn gpu_context() -> Option<GpuContext> {
@@ -81,85 +85,51 @@ impl S05Pixels {
 fn render_scene(
     ctx: &GpuContext,
     scene: &Scene,
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> S05Pixels {
     let config = RenderTargetConfig::new(format, width, height).expect("target config");
     let mut renderer = GpuRenderer::new(ctx, config);
-    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("s05 test target"),
-        size: wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    renderer
-        .render(scene, &view, &mut encoder)
-        .expect("render scene");
-    ctx.queue().submit([encoder.finish()]);
-    readback_texture(ctx, &texture, width, height)
+    let dev = ctx.backend_device();
+    let texture = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("s05 test target"),
+            u32::from(width),
+            u32::from(height),
+            format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("create target");
+    let view = dev
+        .create_texture_view(texture, &TextureViewDescriptor::default())
+        .expect("create view");
+    renderer.render_to_view(scene, view).expect("render scene");
+    let px = readback_texture(ctx, texture, format, width, height);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(texture);
+    px
 }
 
 fn readback_texture(
     ctx: &GpuContext,
-    texture: &wgpu::Texture,
+    texture: TextureId,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> S05Pixels {
-    let unpadded = u32::from(width) * 4;
-    let row =
-        unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("s05 readback"),
-        size: u64::from(row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(u32::from(height)),
-            },
-        },
-        wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-    );
-    ctx.queue().submit([encoder.finish()]);
-    buffer
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, |res| res.expect("map readback"));
-    ctx.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("gpu poll");
-    let data = buffer
-        .slice(..)
-        .get_mapped_range()
-        .expect("mapped bytes")
-        .to_vec();
-    buffer.unmap();
+    let rb = ctx
+        .readback_texture(
+            texture,
+            Extent3d::d2(u32::from(width), u32::from(height)),
+            format,
+        )
+        .expect("readback s05 texture");
     S05Pixels {
-        data,
-        row,
-        width: u32::from(width),
-        height: u32::from(height),
+        data: rb.bytes,
+        row: rb.bytes_per_row,
+        width: rb.width,
+        height: rb.height,
     }
 }
 
@@ -211,7 +181,7 @@ fn s05_gpu_all_ten_css_filter_functions_and_per_op_clamping() {
     let snap = rt.presentation().expect("snap");
     let env = SceneEnv::default().with_theme(white_canvas_theme());
     let scene = build_scene(&snap, 480, 240, &env);
-    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 480, 240);
+    let px = render_scene(&ctx, &scene, TextureFormat::Bgra8Unorm, 480, 240);
 
     // 1. blur(4px)
     assert_rgb_near(px.rgba(40, 40), [200, 100, 50], 4, "blur interior");
@@ -289,7 +259,7 @@ fn s05_gpu_filter_chain_order_and_current_color_and_forced_colors() {
     let snap = rt.presentation().expect("snap");
     let env = SceneEnv::default().with_theme(white_canvas_theme());
     let scene = build_scene(&snap, 420, 140, &env);
-    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 420, 140);
+    let px = render_scene(&ctx, &scene, TextureFormat::Bgra8Unorm, 420, 140);
 
     assert_rgb_near(
         px.rgba(40, 40),
@@ -338,7 +308,7 @@ fn s05_gpu_filter_chain_order_and_current_color_and_forced_colors() {
         .with_theme(hc_theme)
         .with_high_contrast(true);
     let hc_scene = build_scene(&snap, 420, 140, &hc_env);
-    let hc_px = render_scene(&ctx, &hc_scene, wgpu::TextureFormat::Bgra8Unorm, 420, 140);
+    let hc_px = render_scene(&ctx, &hc_scene, TextureFormat::Bgra8Unorm, 420, 140);
     assert_rgb_near(
         hc_px.rgba(400, 40),
         [0, 255, 0],
@@ -369,7 +339,7 @@ fn s05_gpu_large_blur_pyramid_tiny_slot_rotated_and_mirrored_shadows() {
     let snap = rt.presentation().expect("snap");
     let env = SceneEnv::default().with_theme(black_canvas_theme());
     let scene = build_scene(&snap, 420, 220, &env);
-    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 420, 220);
+    let px = render_scene(&ctx, &scene, TextureFormat::Bgra8Unorm, 420, 220);
 
     let center = px.rgba(70, 80);
     let far_halo = px.rgba(108, 80);
@@ -445,7 +415,7 @@ fn s05_gpu_w3c_order_offscreen_shadow_and_nested_sibling_isolation() {
     let snap = rt.presentation().expect("snap");
     let env = SceneEnv::default().with_theme(black_canvas_theme());
     let scene = build_scene(&snap, 420, 220, &env);
-    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 420, 220);
+    let px = render_scene(&ctx, &scene, TextureFormat::Bgra8Unorm, 420, 220);
 
     assert_rgb_near(
         px.rgba(35, 40),
@@ -545,7 +515,7 @@ fn s05_gpu_mix_blend_modes_plus_lighter_and_stacking_context_isolation() {
     let env = SceneEnv::default().with_theme(white_canvas_theme());
     let snap = rt.presentation().expect("snap");
     let scene = build_scene(&snap, 540, 90, &env);
-    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 540, 90);
+    let px = render_scene(&ctx, &scene, TextureFormat::Bgra8Unorm, 540, 90);
 
     let expected_modes: [(u32, &str, [u8; 3]); 17] = [
         (15, "normal", [100, 200, 150]),
@@ -588,7 +558,7 @@ fn s05_gpu_mix_blend_modes_plus_lighter_and_stacking_context_isolation() {
         .expect("mount root blend");
     let snap_root = rt_root.presentation().expect("snap");
     let scene_root = build_scene(&snap_root, 60, 60, &env);
-    let px_root = render_scene(&ctx, &scene_root, wgpu::TextureFormat::Bgra8Unorm, 60, 60);
+    let px_root = render_scene(&ctx, &scene_root, TextureFormat::Bgra8Unorm, 60, 60);
     assert_rgb_near(
         px_root.rgba(20, 20),
         [0, 255, 255],
@@ -628,7 +598,7 @@ fn s05_gpu_mix_blend_modes_plus_lighter_and_stacking_context_isolation() {
         .expect("mount iso");
     let snap_iso = rt_iso.presentation().expect("snap");
     let scene_iso = build_scene(&snap_iso, 360, 60, &env);
-    let px_iso = render_scene(&ctx, &scene_iso, wgpu::TextureFormat::Bgra8Unorm, 360, 60);
+    let px_iso = render_scene(&ctx, &scene_iso, TextureFormat::Bgra8Unorm, 360, 60);
 
     assert_rgb_near(
         px_iso.rgba(30, 30),
@@ -673,7 +643,7 @@ fn s05_gpu_background_blend_mode_multi_layer_and_isolation() {
     let snap = rt.presentation().expect("snap");
     let env = SceneEnv::default().with_theme(black_canvas_theme());
     let scene = build_scene(&snap, 240, 80, &env);
-    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 240, 80);
+    let px = render_scene(&ctx, &scene, TextureFormat::Bgra8Unorm, 240, 80);
 
     assert_rgb_near(
         px.rgba(40, 40),
@@ -719,7 +689,7 @@ fn s05_gpu_tailwind_utilities_srgb_target_and_idle_pool_reclaim() {
     let snap_tw = rt_tw.presentation().expect("snap");
     let env = SceneEnv::default().with_theme(black_canvas_theme());
     let scene_tw = build_scene(&snap_tw, 260, 80, &env);
-    let px = render_scene(&ctx, &scene_tw, wgpu::TextureFormat::Bgra8Unorm, 260, 80);
+    let px = render_scene(&ctx, &scene_tw, TextureFormat::Bgra8Unorm, 260, 80);
 
     assert_rgb_near(px.rgba(30, 30), [100, 50, 25], 3, "tw brightness-50");
     assert_rgb_near(px.rgba(80, 30), [118, 118, 118], 3, "tw grayscale");
@@ -732,13 +702,7 @@ fn s05_gpu_tailwind_utilities_srgb_target_and_idle_pool_reclaim() {
     );
     assert_rgb_near(px.rgba(230, 30), [255, 255, 0], 3, "tw bg-blend-screen");
 
-    let srgb_px = render_scene(
-        &ctx,
-        &scene_tw,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        260,
-        80,
-    );
+    let srgb_px = render_scene(&ctx, &scene_tw, TextureFormat::Bgra8UnormSrgb, 260, 80);
     assert!(
         srgb_px.rgba(130, 30)[2] > srgb_px.rgba(130, 30)[0],
         "Bgra8UnormSrgb filtered render should preserve inverted channel order"
@@ -755,37 +719,35 @@ fn s05_gpu_tailwind_utilities_srgb_target_and_idle_pool_reclaim() {
     let snap_idle = rt_idle.presentation().expect("snap idle");
     let scene_idle = build_scene(&snap_idle, 260, 80, &env);
 
-    let config = RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 260, 80).expect("cfg");
+    let config = RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 260, 80).expect("cfg");
     let mut renderer = GpuRenderer::new(&ctx, config);
     let mut paint = PaintCache::new();
-    let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("s05 idle target"),
-        size: wgpu::Extent3d {
-            width: 260,
-            height: 80,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&Default::default());
+    let dev = ctx.backend_device();
+    let tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("s05 idle target"),
+            260,
+            80,
+            TextureFormat::Bgra8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("idle tex");
+    let view = dev
+        .create_texture_view(tex, &TextureViewDescriptor::default())
+        .expect("idle view");
 
     let render_once = |r: &mut GpuRenderer, p: &mut PaintCache, s: &Scene| {
-        let mut enc = ctx.device().create_command_encoder(&Default::default());
-        r.render_prepared(s, p, &view, &mut enc).expect("render");
-        ctx.queue().submit([enc.finish()]);
+        r.render_prepared_to_view(s, p, view).expect("render");
     };
     render_once(&mut renderer, &mut paint, &scene_tw);
-    let before = readback_texture(&ctx, &tex, 260, 80);
+    let before = readback_texture(&ctx, tex, TextureFormat::Bgra8Unorm, 260, 80);
     for _ in 0..65 {
         render_once(&mut renderer, &mut paint, &scene_idle);
     }
     render_once(&mut renderer, &mut paint, &scene_tw);
-    let after = readback_texture(&ctx, &tex, 260, 80);
+    let after = readback_texture(&ctx, tex, TextureFormat::Bgra8Unorm, 260, 80);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(tex);
     assert_eq!(
         before.data, after.data,
         "re-allocating filter pool after 65 idle frames must produce bit-identical pixels"
@@ -837,7 +799,7 @@ fn s05_gpu_clip_filter_order_nested_offscreen_multi_op_and_s03_shadow_isolation(
     let snap = rt.presentation().expect("snap");
     let env = SceneEnv::default().with_theme(black_canvas_theme());
     let scene = build_scene(&snap, 420, 220, &env);
-    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 420, 220);
+    let px = render_scene(&ctx, &scene, TextureFormat::Bgra8Unorm, 420, 220);
 
     // (A) Ancestor overflow: hidden — off-clip box and text cast shadows inside clip.
     assert_rgb_near(
@@ -962,7 +924,7 @@ fn s05_gpu_blurred_drop_shadow_preserves_opposite_side_halo_unclipped_and_clippe
     let snap = rt.presentation().expect("snap");
     let env = SceneEnv::default().with_theme(black_canvas_theme());
     let scene = build_scene(&snap, 320, 180, &env);
-    let px = render_scene(&ctx, &scene, wgpu::TextureFormat::Bgra8Unorm, 320, 180);
+    let px = render_scene(&ctx, &scene, TextureFormat::Bgra8Unorm, 320, 180);
 
     let shadow_core = px.rgba(190, 40);
     let left_halo_near = px.rgba(172, 40);

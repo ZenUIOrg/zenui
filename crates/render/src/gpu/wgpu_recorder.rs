@@ -1,14 +1,12 @@
-//! 过渡 `wgpu` 后端的命令录制器（[`WgpuCommandRecorder`]、[`WgpuBorrowedRecorder`] 与 [`WgpuCommandBuffer`]）。
+//! 过渡 `wgpu` 后端的命令录制器（[`WgpuCommandRecorder`] 与 [`WgpuCommandBuffer`]）。
 //!
 //! 两者共享同一份无 `unsafe` 扁平通道暂存缓冲 [`PassBuffer`]：在录制期即急切解析并克隆底层
 //! `Arc` 计数 `wgpu` 句柄（保证录制后即便宿主销毁句柄表槽位也不会触发悬空或跨锁持有），并在
 //! `end_render_pass` / `end_compute_pass` 时一次性回放至 `wgpu::CommandEncoder`。
 //! 除防御 `wgpu` 客户端侧 Rust panic（空/越界缓冲切片、倒序绘制区间、`NaN` 视口、跨维度纹理拷贝、
 //! 根常量对齐/上限与零上限管线空写入）与严格通道作用域纪律外，全部 WebGPU 规则统一交由 `wgpu-core`
-//! 通过线程局部错误作用域（`with_error_scope`）单源校验并锁存为 [`GpuError`]：自有录制器在
-//! `finish` -> `submit` 阶段捕获并诚实返回全部录制期与 `wgpu-core` 延迟通道/拷贝校验错误；
-//! 借用录制器在 `finish_borrowed` 返回录制期与即时错误，延迟通道/拷贝校验由外部调用方经
-//! [`WgpuDevice::finish_raw_encoder`] / [`WgpuDevice::finish_and_submit_encoder`] 捕获。
+//! 通过线程局部错误作用域（`with_error_scope`）单源校验并锁存为 [`GpuError`]，在
+//! `finish` -> `submit` 阶段捕获并诚实返回全部录制期与 `wgpu-core` 延迟通道/拷贝校验错误。
 
 use std::ops::Range;
 
@@ -39,42 +37,6 @@ impl WgpuCommandRecorder {
             return WgpuCommandBuffer(Err(error));
         }
         WgpuCommandBuffer(self.device.with_error_scope(|| self.encoder.finish()))
-    }
-}
-
-/// 借用外部 `&mut wgpu::CommandEncoder` 的 [`CommandRecorder`] 实现（承接现有公开 API）。
-pub(crate) struct WgpuBorrowedRecorder<'a> {
-    pub(super) device: WgpuDevice,
-    pub(super) encoder: &'a mut wgpu::CommandEncoder,
-    pub(super) pass_buf: PassBuffer,
-}
-
-impl WgpuBorrowedRecorder<'_> {
-    /// 校验已无未闭合通道并取出录制期/即时错误，供借用录制入口诚实上报；
-    /// `wgpu-core` 延迟至 `encoder.finish()` 的通道/拷贝校验由调用方通过
-    /// [`WgpuDevice::finish_raw_encoder`] / [`WgpuDevice::finish_and_submit_encoder`] 捕获。
-    pub(crate) fn finish_borrowed(mut self) -> Result<(), GpuError> {
-        let _ = self.pass_buf.require_no_active_pass("finish_borrowed");
-        if let Some(error) = self.pass_buf.take_error() {
-            return Err(error);
-        }
-        Ok(())
-    }
-}
-
-impl Drop for WgpuBorrowedRecorder<'_> {
-    fn drop(&mut self) {
-        if !std::thread::panicking() {
-            debug_assert!(
-                self.pass_buf.active.is_none(),
-                "borrowed GPU command recording dropped with an unclosed pass"
-            );
-            debug_assert!(
-                self.pass_buf.error.is_none(),
-                "borrowed GPU command recording encountered error: {:?}",
-                self.pass_buf.error
-            );
-        }
     }
 }
 
@@ -1028,4 +990,3 @@ macro_rules! impl_wgpu_command_recorder {
 }
 
 impl_wgpu_command_recorder!(WgpuCommandRecorder);
-impl_wgpu_command_recorder!(WgpuBorrowedRecorder<'_>);

@@ -21,13 +21,13 @@ use zenui_gpu::{
 };
 use zenui_style::cascade::ImageRenderingVal;
 
+use super::PlatformDevice;
 use super::aot_shaders;
 use super::atlas_pool::SharedAtlasSamplers;
 use super::sdf_backdrop::all_rounded_clips_contain;
 use super::sdf_foreground::ForegroundPrim;
 use super::sdf_pipeline::QuadInstance;
 use super::sdf_planner::{circular_phys_radii, intersect_rect4, rgba_to_f32};
-use super::wgpu_backend::WgpuDevice;
 use super::{ImageTextureStats, RenderError, RenderPalette};
 use crate::image::{ImageAsset, ImageElement, ImageHandle};
 use crate::paint::{CornerRadii, PaintFrame};
@@ -304,7 +304,7 @@ pub(super) fn create_lcd_text_pipeline(
 /// 并在 `CommandBuffer` 消费完之后保证 `LiveResourceCounts` 零泄漏。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_external_surface_lease_draw(
-    device: &WgpuDevice,
+    device: &PlatformDevice,
     vp_bg: BindGroupId,
     atlas_bgl: BindSlotLayoutId,
     samplers: &SharedAtlasSamplers,
@@ -599,7 +599,7 @@ pub(super) const fn subpixel_lcd_is_bgr(
 
 /// 一份图像内容上传到当前设备后的纹理（析构时自动经 [`RenderDevice`] 释放句柄）。
 struct CachedImageTexture {
-    device: WgpuDevice,
+    device: PlatformDevice,
     epoch: u64,
     last_used_frame: u64,
     texture: GpuTextureId,
@@ -649,7 +649,7 @@ impl ImageTextureCache {
     }
 
     /// 释放全部缓存图像的 `BindGroupId`（格式重建 `atlas_bgl` 前调用，保留已上传纹理与外部租约避免重传）。
-    pub(super) fn clear_bind_groups(&mut self, backend: &WgpuDevice) {
+    pub(super) fn clear_bind_groups(&mut self, backend: &PlatformDevice) {
         for entry in self.images.values_mut() {
             if let Some(bg) = entry.bind_group.take() {
                 backend.destroy_bind_group(bg);
@@ -660,7 +660,7 @@ impl ImageTextureCache {
     /// 按需为本帧活跃且通过 [`SurfaceLease::validate_for_consume`] 校验的图像建立 `@group(1)` 绑定组。
     pub(super) fn prepare_bind_groups(
         &mut self,
-        backend: &WgpuDevice,
+        backend: &PlatformDevice,
         atlas_bgl: BindSlotLayoutId,
         samplers: &SharedAtlasSamplers,
     ) -> HashMap<u64, BindGroupId> {
@@ -711,7 +711,7 @@ impl ImageTextureCache {
     /// 按需为单个指定图像准备或复用 `@group(1)`/`@group(2)` 绑定组（同步校验设备纪元与租约有效性）。
     pub(super) fn prepare_single_bind_group(
         &mut self,
-        backend: &WgpuDevice,
+        backend: &PlatformDevice,
         atlas_bgl: BindSlotLayoutId,
         samplers: &SharedAtlasSamplers,
         texture_id: u64,
@@ -749,7 +749,7 @@ impl ImageTextureCache {
     /// 为本帧实际绘制到的图像准备 GPU 纹理并登记 [`ExternalTextureHandle`] / [`SurfaceLease`]。
     pub(super) fn sync_frame(
         &mut self,
-        backend: &WgpuDevice,
+        backend: &PlatformDevice,
         frame: &PaintFrame,
     ) -> Result<(), RenderError> {
         self.seen_images.clear();
@@ -809,7 +809,7 @@ impl ImageTextureCache {
 
     fn ensure_image_uploaded(
         &mut self,
-        backend: &WgpuDevice,
+        backend: &PlatformDevice,
         handle: ImageHandle,
         asset: &ImageAsset,
         cur_seq: u64,
@@ -826,7 +826,7 @@ impl ImageTextureCache {
 
     fn upload_image(
         &mut self,
-        backend: &WgpuDevice,
+        backend: &PlatformDevice,
         handle: ImageHandle,
         asset: &ImageAsset,
         cur_seq: u64,

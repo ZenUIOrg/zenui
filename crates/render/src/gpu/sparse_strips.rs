@@ -35,11 +35,11 @@ use zenui_gpu::{
     TextureUsages, TextureViewDescriptor, TextureViewId, VertexBufferLayout, VertexStepMode,
 };
 
+use super::PlatformDevice;
 use super::aot_shaders;
 use super::clip_mask::{ClipMaskSlot, GPU_STRIP_ATTRS, GPU_STRIP_STRIDE};
 use super::sdf_image::external_uv_and_clamp;
 use super::spandrel_lut::f32_to_f16_bits;
-use super::wgpu_backend::WgpuDevice;
 use crate::paint::PaintTextureRegion;
 
 /// `GpuStrip` 精确实例字节步幅（24 字节，与 ADR-0096 契约严格锁定）。
@@ -761,7 +761,7 @@ struct SparseStripUploadSlot {
 }
 
 impl SparseStripUploadSlot {
-    fn destroy(&mut self, device: &WgpuDevice) {
+    fn destroy(&mut self, device: &PlatformDevice) {
         if let Some(bg) = self.res_bg.take() {
             device.destroy_bind_group(bg);
         }
@@ -795,7 +795,7 @@ const UPLOAD_SLOT_TRIM_FRAMES: u32 = 60;
 
 /// GPU 侧内联 `SparseStrips` 管线与单提交安全的多槽位上传池（严格子先父后析构）。
 pub(super) struct SparseStripPipelines {
-    device: WgpuDevice,
+    device: PlatformDevice,
     format: TextureFormat,
     vp_bgl: BindSlotLayoutId,
     atlas_bgl: BindSlotLayoutId,
@@ -838,7 +838,7 @@ pub(super) struct UploadedSparseStrips {
 
 impl SparseStripPipelines {
     pub(super) fn new(
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         format: TextureFormat,
         vp_bgl: BindSlotLayoutId,
         atlas_bgl: BindSlotLayoutId,

@@ -4,11 +4,11 @@
 //! 宿主 API 只在 Windows 上提供；其他平台只转发 `zenui-render` 的文本资产类型，
 //! 因此根 workspace 的 format、Clippy 与测试不需要 Windows SDK。
 //!
-//! 本 crate 依赖 `zenui-runtime`、`zenui-render`、`zenui-host`、
-//! `zenui-presentation` 与 `zenui-style`，不依赖 `zenui` facade；`zenui-render`
-//! 依赖跨平台存在，用于转发文本资产类型；`zenui-style` 提供宿主选择 class
-//! token 主题的取值契约。unsafe 只出现在这个宿主 crate；其余 SDK crate 的
-//! 源码保持 unsafe-free。
+//! 本 crate 依赖 `zenui-gpu`、`zenui-dx12`、`zenui-runtime`、`zenui-render`、
+//! `zenui-host`、`zenui-presentation` 与 `zenui-style`，不依赖 `zenui` facade；
+//! `zenui-render` 依赖跨平台存在，用于转发文本资产类型；`zenui-style` 提供宿主选择
+//! class token 主题的取值契约。平台 `unsafe` 仅允许出现在白名单 crate `zenui-windows`
+//! 与独立 DX12 后端 `zenui-dx12`；其余 SDK crate 的源码保持 `#![forbid(unsafe_code)]`。
 
 #![deny(missing_docs)]
 
@@ -60,6 +60,8 @@ pub use host::{
 pub use image::{ImageDecodeError, decode_image, decode_image_file};
 #[cfg(windows)]
 pub use startup::show_startup_error;
+#[cfg(windows)]
+pub use zenui_dx12::CompositorClockMode;
 #[cfg(windows)]
 pub use zenui_render::HoverOscillationDiagnostic;
 // 平台中立的宿主能力契约；宿主实现这些 trait，嵌入方与测试也可以注入。

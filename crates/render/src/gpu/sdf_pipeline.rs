@@ -36,6 +36,7 @@ use self::builders::{
 };
 pub(super) use self::builders::{SPRITE_ATTRS, SPRITE_STRIDE};
 
+use super::PlatformDevice;
 use super::atlas_pool::AtlasPageKind;
 use super::clip_mask::{
     DummyWhiteMask, VIEWPORT_UNIFORM_SIZE, create_viewport_bgl, pack_viewport_uniform_full,
@@ -46,7 +47,6 @@ use super::sdf_image::{
     create_sprite_pipeline, pack_image,
 };
 use super::spandrel_lut::{SPANDREL_LUT_UV_DIM, SpandrelLutGpu};
-use super::wgpu_backend::WgpuDevice;
 
 /// 圆角矩形渲染管线分流类别（未出现虚线边框时永不编译虚线特化 PSO）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,7 +387,7 @@ fn pack_viewport_uniform(
 
 /// 挂在 [`super::GpuRenderer`] 内的按需懒编译原生 GPU SDF 管线与持久化实例缓冲。
 pub(super) struct SdfPipelines {
-    device: WgpuDevice,
+    device: PlatformDevice,
     format: TextureFormat,
     vp_bgl: BindSlotLayoutId,
     atlas_bgl: BindSlotLayoutId,
@@ -470,7 +470,7 @@ impl Drop for SdfPipelines {
 }
 
 impl SdfPipelines {
-    pub(super) fn new(device: &WgpuDevice, format: TextureFormat) -> Self {
+    pub(super) fn new(device: &PlatformDevice, format: TextureFormat) -> Self {
         let caps = device.capabilities();
         let use_spandrel_lut =
             caps.r16_float_linear_filtering && caps.max_texture_dimension_3d >= SPANDREL_LUT_UV_DIM;
@@ -478,7 +478,7 @@ impl SdfPipelines {
     }
 
     pub(super) fn new_with_spandrel_mode(
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         format: TextureFormat,
         use_spandrel_lut: bool,
     ) -> Self {

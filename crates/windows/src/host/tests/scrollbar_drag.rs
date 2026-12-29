@@ -887,7 +887,7 @@ fn scrollbar_drag_does_not_trust_uncommitted_occluded_build_after_external_env_b
         win.paint_requested = true;
     }
     host.forced_surface_statuses
-        .push_back(wgpu::CurrentSurfaceTexture::Occluded);
+        .push_back(zenui_gpu::AcquireStatus::Occluded);
     host.with_window(MAIN, |h, w| h.render_cached(w))
         .expect("occluded render_cached");
     assert!(

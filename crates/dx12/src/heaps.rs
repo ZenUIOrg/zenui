@@ -809,7 +809,11 @@ pub(crate) fn build_texture_resource_desc(
     if usage.contains(TextureUsages::STORAGE_BINDING) {
         flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
-    if format.is_depth() && !usage.contains(TextureUsages::TEXTURE_BINDING) {
+    // D3D12 规定 `DENY_SHADER_RESOURCE` 仅可与 `ALLOW_DEPTH_STENCIL` 成对出现。
+    if format.is_depth()
+        && usage.contains(TextureUsages::RENDER_ATTACHMENT)
+        && !usage.contains(TextureUsages::TEXTURE_BINDING)
+    {
         flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     }
 

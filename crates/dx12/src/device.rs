@@ -48,9 +48,8 @@ use zenui_gpu::{
 };
 
 use crate::adapter::{Dx12AdapterHardwareIds, select_and_create_device};
-use crate::conv::{
-    classify_device_removed_reason, map_win32_error, to_d3d12_sampler_desc, to_dxgi_view_format,
-};
+use crate::conv::{map_win32_error, to_d3d12_sampler_desc, to_dxgi_view_format};
+use crate::device_loss::{DeviceLossSlot, DeviceRemovalWatcher};
 use crate::device_transfer::validate_texture_descriptor;
 use crate::heaps::{
     DescriptorPool, GlobalSamplerState, MappedUploadChunk, PlacedTextureAllocation,
@@ -247,6 +246,8 @@ pub(crate) struct Dx12ComputePipeline {
 
 pub(crate) struct Dx12ExternalTexture {
     pub(crate) handle: ExternalTextureHandle,
+    pub(crate) desc: ExternalTextureDesc,
+    pub(crate) view: Option<TextureViewId>,
     pub(crate) adopted_texture: Option<TextureId>,
 }
 
@@ -457,12 +458,14 @@ pub(crate) struct Dx12DeviceInner {
     pub(crate) hardware_ids: Dx12AdapterHardwareIds,
     pub(crate) capabilities: BackendCapabilities,
     pub(crate) next_id: AtomicU64,
-    // 严格锁序：1 -> 2 -> 3 -> 4；字段析构顺序确保队列与围栏先于 `fence_event`（防止超时残余事件引用已关闭句柄）
-    // 及全部子 COM 对象先于 `device` 与 `factory` 释放。
+    // 严格锁序：1 -> 2 -> 3 -> 4；字段析构顺序确保异步设备移除监听、队列与围栏先于 `fence_event`
+    // （防止超时残余事件引用已关闭句柄）及全部子 COM 对象先于 `device` 与 `factory` 释放。
     pub(crate) queue_submit_lock: Mutex<()>,
     pub(crate) upload_ring: Mutex<UploadRingState>,
     pub(crate) pending_uploads: Mutex<PendingUploadsState>,
     pub(crate) state: Mutex<Dx12DeviceState>,
+    pub(crate) loss_slot: Arc<DeviceLossSlot>,
+    pub(crate) removal_watcher: Mutex<Option<DeviceRemovalWatcher>>,
     pub(crate) queue: ID3D12CommandQueue,
     pub(crate) fence: ID3D12Fence,
     pub(crate) fence_event: FenceEvent,
@@ -478,6 +481,13 @@ unsafe impl Sync for Dx12DeviceInner {}
 
 impl Drop for Dx12DeviceInner {
     fn drop(&mut self) {
+        {
+            let mut watcher = self
+                .removal_watcher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *watcher = None;
+        }
         // 先排空全部已提交 GPU 工作，确保所有 `ID3D12Resource` 安全先于 `ID3D12Heap` 与设备释放。
         let _guard = self.queue_submit_lock.lock().ok();
         let target_fence = {
@@ -682,6 +692,8 @@ impl Dx12Device {
                 upload_ring: Mutex::new(UploadRingState::default()),
                 pending_uploads: Mutex::new(PendingUploadsState::default()),
                 state: Mutex::new(state),
+                loss_slot: Arc::new(DeviceLossSlot::new()),
+                removal_watcher: Mutex::new(None),
             }),
         })
     }
@@ -732,17 +744,7 @@ impl Dx12Device {
     /// 查询当前设备是否已丢失，若丢失则返回带当前纪元的 [`DeviceLossEvent`]。
     #[must_use]
     pub fn poll_device_loss(&self) -> Option<DeviceLossEvent> {
-        // SAFETY: `GetDeviceRemovedReason` 为无副作用的线程安全查询。
-        let res = unsafe { self.inner.device.GetDeviceRemovedReason() };
-        let Err(err) = res else {
-            return None;
-        };
-        let hr = err.code();
-        Some(DeviceLossEvent {
-            epoch: self.inner.epoch,
-            reason: classify_device_removed_reason(hr),
-            message: format!("ID3D12Device::GetDeviceRemovedReason returned {err}"),
-        })
+        self.poll_device_loss_impl()
     }
 
     /// 采纳外部或交换链已创建的 `ID3D12Resource` 为 [`TextureId`] 与 [`TextureViewId`]（不参与瞬态别名池）。
@@ -985,19 +987,17 @@ impl RenderDevice for Dx12Device {
         // CBV 视图要求 256 字节对齐容量；RAW SRV (`ByteAddressBuffer`) 要求 4 字节对齐容量。
         let mut alloc_size = desc.size;
         if desc.usage.contains(BufferUsages::UNIFORM) {
-            alloc_size =
-                alloc_size
-                    .checked_next_multiple_of(256)
-                    .ok_or_else(|| GpuError::OutOfMemory {
-                        message: String::from("uniform buffer 256B alignment overflow"),
-                    })?;
+            alloc_size = alloc_size.checked_next_multiple_of(256).ok_or_else(|| {
+                GpuError::InvalidDescriptor {
+                    message: String::from("uniform buffer 256B alignment overflow"),
+                }
+            })?;
         } else if desc.usage.contains(BufferUsages::STORAGE) {
-            alloc_size =
-                alloc_size
-                    .checked_next_multiple_of(4)
-                    .ok_or_else(|| GpuError::OutOfMemory {
-                        message: String::from("storage buffer 4B alignment overflow"),
-                    })?;
+            alloc_size = alloc_size.checked_next_multiple_of(4).ok_or_else(|| {
+                GpuError::InvalidDescriptor {
+                    message: String::from("storage buffer 4B alignment overflow"),
+                }
+            })?;
         }
 
         let (heap_type, initial_state, is_fixed_state) =
@@ -1212,6 +1212,12 @@ impl RenderDevice for Dx12Device {
         }
     }
 
+    fn texture_view_info(&self, view: TextureViewId) -> Option<(TextureFormat, u32, u32)> {
+        let st = self.inner.state.lock().expect("dx12 state lock");
+        let v = st.texture_views.get(&view.raw())?;
+        Some((v.format, v.size.width, v.size.height))
+    }
+
     fn write_texture_region(
         &self,
         dst: TextureCopyOrigin,
@@ -1402,6 +1408,8 @@ impl RenderDevice for Dx12Device {
             raw,
             Dx12ExternalTexture {
                 handle,
+                desc,
+                view: None,
                 adopted_texture: None,
             },
         );

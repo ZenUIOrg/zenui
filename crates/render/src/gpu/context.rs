@@ -3,15 +3,12 @@
 use std::error::Error;
 use std::fmt;
 
-use wgpu::{Device, Queue, TextureFormat};
 use zenui_gpu::{
     BackendCapabilities, DeviceRequest, Extent3d, GpuAdapterInfo, GpuError, ReadbackPixels,
-    RenderBackend, RenderDevice, SubpixelLayout, TextureFormat as GpuTextureFormat,
-    TextureId as GpuTextureId,
+    RenderBackend, RenderDevice, SubpixelLayout, TextureFormat, TextureId as GpuTextureId,
 };
 
-use super::wgpu_backend::{WgpuBackend, WgpuDevice};
-use super::wgpu_conv::to_wgpu_format;
+use super::{PlatformBackend, PlatformDevice};
 
 /// 渲染目标的物理像素格式、尺寸与每表面子像素条纹排布。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,13 +52,13 @@ impl RenderTargetConfig {
         self.subpixel_layout
     }
 
-    /// 从后端无关的 [`GpuTextureFormat`] 构造目标配置；仅接受 `Bgra8Unorm` 与 `Bgra8UnormSrgb` 且尺寸非零。
+    /// 从后端无关的 [`TextureFormat`] 构造目标配置；仅接受 `Bgra8Unorm` 与 `Bgra8UnormSrgb` 且尺寸非零。
     pub fn from_gpu_format(
-        format: GpuTextureFormat,
+        format: TextureFormat,
         width: u16,
         height: u16,
     ) -> Result<Self, RenderError> {
-        Self::new(to_wgpu_format(format), width, height)
+        Self::new(format, width, height)
     }
 
     /// 目标视图必须匹配的纹理格式。
@@ -70,11 +67,8 @@ impl RenderTargetConfig {
     }
 
     /// 目标视图必须匹配的后端无关纹理格式。
-    pub const fn gpu_format(self) -> GpuTextureFormat {
-        match self.format {
-            TextureFormat::Bgra8UnormSrgb => GpuTextureFormat::Bgra8UnormSrgb,
-            _ => GpuTextureFormat::Bgra8Unorm,
-        }
+    pub const fn gpu_format(self) -> TextureFormat {
+        self.format
     }
 
     /// 目标视图必须匹配的物理宽度。
@@ -88,16 +82,21 @@ impl RenderTargetConfig {
     }
 }
 
-/// 经 [`WgpuBackend`] 创建的无头 GPU 设备上下文；适配器或设备不可用时返回明确错误。
+/// 经当前平台原生 [`PlatformBackend`] 创建的无头 GPU 设备上下文；适配器或设备不可用时返回明确错误。
 pub struct GpuContext {
-    backend: WgpuDevice,
+    backend: PlatformDevice,
 }
 
 impl GpuContext {
-    /// 请求默认适配器与设备（经 [`WgpuBackend::create_headless_device`]）。没有可用适配器时返回 [`RenderError::NoAdapter`]。
+    /// 请求默认适配器与设备（经 [`PlatformBackend::create_headless_device`]）。没有可用适配器时返回 [`RenderError::NoAdapter`]。
     pub fn new() -> Result<Self, RenderError> {
-        let backend = WgpuBackend
-            .create_headless_device(&DeviceRequest::default())
+        Self::with_request(&DeviceRequest::default())
+    }
+
+    /// 按显式 [`DeviceRequest`] 创建无头 GPU 设备上下文。
+    pub fn with_request(request: &DeviceRequest) -> Result<Self, RenderError> {
+        let backend = PlatformBackend::default()
+            .create_headless_device(request)
             .map_err(|error| match error {
                 GpuError::NoAdapter => RenderError::NoAdapter,
                 GpuError::NoDevice { message } => RenderError::NoDevice { message },
@@ -108,18 +107,8 @@ impl GpuContext {
         Ok(Self { backend })
     }
 
-    /// 创建设备时使用的底层 `wgpu::Device`（供宿主表面与外部互操作使用）。
-    pub fn device(&self) -> &Device {
-        self.backend.wgpu_device()
-    }
-
-    /// 与设备配套的底层 `wgpu::Queue`。
-    pub fn queue(&self) -> &Queue {
-        self.backend.wgpu_queue()
-    }
-
-    /// 后端无关的 [`WgpuDevice`]（实现 [`zenui_gpu::RenderDevice`]）。
-    pub const fn backend_device(&self) -> &WgpuDevice {
+    /// 后端无关的当前平台设备（实现 [`zenui_gpu::RenderDevice`]）。
+    pub const fn backend_device(&self) -> &PlatformDevice {
         &self.backend
     }
 
@@ -138,7 +127,7 @@ impl GpuContext {
         &self,
         texture: GpuTextureId,
         extent: Extent3d,
-        format: GpuTextureFormat,
+        format: TextureFormat,
     ) -> Result<ReadbackPixels, RenderError> {
         self.backend
             .readback_texture(texture, extent, format)
@@ -176,7 +165,7 @@ impl ImageTextureStats {
 /// GPU 渲染失败；没有 panics。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenderError {
-    /// 没有可用的 wgpu 适配器。
+    /// 没有可用的 GPU 适配器。
     NoAdapter,
     /// 适配器拒绝创建设备。
     NoDevice {
@@ -204,7 +193,7 @@ pub enum RenderError {
         /// 当前设备的最大 2D 纹理边长。
         limit: u32,
     },
-    /// vello 或 glifo 渲染失败。
+    /// 原生 GPU 渲染失败。
     Render {
         /// 底层错误描述。
         message: String,
@@ -214,8 +203,8 @@ pub enum RenderError {
 impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoAdapter => f.write_str("no usable wgpu adapter"),
-            Self::NoDevice { message } => write!(f, "wgpu device creation failed: {message}"),
+            Self::NoAdapter => f.write_str("no usable GPU adapter"),
+            Self::NoDevice { message } => write!(f, "GPU device creation failed: {message}"),
             Self::UnsupportedFormat { format } => {
                 write!(f, "unsupported render target format {format:?}")
             }

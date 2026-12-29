@@ -213,6 +213,9 @@ pub trait RenderDevice {
     /// 销毁纹理视图对象。
     fn destroy_texture_view(&self, id: TextureViewId);
 
+    /// 查询指定纹理视图底层纹理的 `(format, width, height)`；句柄无效或已销毁时返回 `None`。
+    fn texture_view_info(&self, view: TextureViewId) -> Option<(TextureFormat, u32, u32)>;
+
     /// 将 CPU 纹理像素写入目标纹理子区域。
     fn write_texture_region(
         &self,

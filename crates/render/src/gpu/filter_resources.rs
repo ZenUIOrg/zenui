@@ -10,7 +10,7 @@ use zenui_gpu::{
 };
 use zenui_style::cascade::FilterOp;
 
-use super::wgpu_backend::WgpuDevice;
+use super::PlatformDevice;
 
 /// 单次色彩滤镜 pass 最多合并执行的连续色彩算子个数（与 WGSL `array<ColorOp, 16>` 对齐）。
 pub(super) const MAX_COLOR_OPS_PER_PASS: usize = 16;
@@ -184,7 +184,7 @@ static NEXT_POOLED_TEXTURE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 经 [`RenderDevice::acquire_transient_texture`] 管理的离屏瞬态纹理（离开作用域自动归还）。
 pub(super) struct PooledTexture {
-    device: WgpuDevice,
+    device: PlatformDevice,
     pub(super) id: u64,
     pub(super) texture: TextureId,
     pub(super) view: TextureViewId,
@@ -202,7 +202,7 @@ impl Drop for PooledTexture {
 
 impl PooledTexture {
     pub(super) fn create(
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         role: TransientResourceRole,
         format: TextureFormat,
         width: u32,
@@ -249,7 +249,7 @@ impl PooledTexture {
 
 /// 按池化纹理代际编号缓存的单/双纹理 `BindGroupId`，稳态帧零驱动分配且帧内替换退役保活、帧初/析构严格子先父后销毁。
 pub(super) struct BindGroupCache {
-    device: WgpuDevice,
+    device: PlatformDevice,
     tex1: HashMap<u64, BindGroupId>,
     tex2: HashMap<(u64, u64), BindGroupId>,
     retired_bgs: Vec<BindGroupId>,
@@ -263,7 +263,7 @@ impl Drop for BindGroupCache {
 }
 
 impl BindGroupCache {
-    pub(super) fn new(device: &WgpuDevice) -> Self {
+    pub(super) fn new(device: &PlatformDevice) -> Self {
         Self {
             device: device.clone(),
             tex1: HashMap::new(),

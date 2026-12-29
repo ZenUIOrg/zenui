@@ -33,7 +33,7 @@ fn read_persistent_rgba(
     w: u16,
     h: u16,
 ) -> Vec<u8> {
-    let px = Pixels::read(ctx, persistent.texture().expect("persistent tex"), w, h);
+    let px = Pixels::read_persistent(ctx, persistent, w, h);
     let mut out = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
     for y in 0..u32::from(h) {
         for x in 0..u32::from(w) {
@@ -51,13 +51,8 @@ fn render_full_rgba(ctx: &GpuContext, sc: &Scene, w: u16, h: u16) -> (Vec<u8>, G
     );
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    let stats = renderer
-        .render_prepared_persistent(sc, &mut paint, &mut persistent, &mut encoder)
+    let stats = render_persistent(ctx, &mut renderer, sc, &mut paint, &mut persistent)
         .expect("render full");
-    ctx.backend_device()
-        .finish_and_submit_encoder(encoder)
-        .expect("submit full");
     persistent.commit_submitted(1, !stats.partial_encode());
     paint.commit();
     let rgba = read_persistent_rgba(ctx, &persistent, w, h);
@@ -287,13 +282,8 @@ fn stage3b2a_shadow_ring_dirty_predicate_skips_outer_shadow_with_0_lsb_parity() 
     )
     .expect("sc1");
     {
-        let mut enc = ctx.device().create_command_encoder(&Default::default());
-        let st = renderer
-            .render_prepared_persistent(&sc1, &mut paint, &mut persistent, &mut enc)
-            .expect("f1");
-        ctx.backend_device()
-            .finish_and_submit_encoder(enc)
-            .expect("submit f1");
+        let st =
+            render_persistent(&ctx, &mut renderer, &sc1, &mut paint, &mut persistent).expect("f1");
         persistent.commit_submitted(1, !st.partial_encode());
         paint.commit();
         assert_eq!(renderer.last_sparse_strip_count(), 0);
@@ -319,13 +309,8 @@ fn stage3b2a_shadow_ring_dirty_predicate_skips_outer_shadow_with_0_lsb_parity() 
     )
     .expect("sc2");
     {
-        let mut enc = ctx.device().create_command_encoder(&Default::default());
-        let st = renderer
-            .render_prepared_persistent(&sc2, &mut paint, &mut persistent, &mut enc)
-            .expect("f2");
-        ctx.backend_device()
-            .finish_and_submit_encoder(enc)
-            .expect("submit f2");
+        let st =
+            render_persistent(&ctx, &mut renderer, &sc2, &mut paint, &mut persistent).expect("f2");
         persistent.commit_submitted(2, !st.partial_encode());
         paint.commit();
         assert!(
@@ -369,13 +354,8 @@ fn stage3b2a_shadow_ring_dirty_predicate_skips_outer_shadow_with_0_lsb_parity() 
     )
     .expect("sc3");
     {
-        let mut enc = ctx.device().create_command_encoder(&Default::default());
-        let st = renderer
-            .render_prepared_persistent(&sc3, &mut paint, &mut persistent, &mut enc)
-            .expect("f3");
-        ctx.backend_device()
-            .finish_and_submit_encoder(enc)
-            .expect("submit f3");
+        let st =
+            render_persistent(&ctx, &mut renderer, &sc3, &mut paint, &mut persistent).expect("f3");
         persistent.commit_submitted(3, !st.partial_encode());
         paint.commit();
         assert!(

@@ -103,12 +103,14 @@ use crate::drag_drop::{DragDropError, DropRegistration, should_register};
 use crate::file_dialog::NativeFileDialog;
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
+use zenui_dx12::{ClockWaitOutcome, CompositorClock, CompositorClockMode, Dx12Device, Dx12Surface};
+use zenui_gpu::{SurfaceConfig, TextureFormat};
 use zenui_render::{
     Cursor, Direction, GpuRenderer, HighContrastColors, HoverConvergence, HoverConvergenceKey,
     HoverOscillationDiagnostic, IconRegistry, ImageRegistry, InteractionPaths, PaintCache,
     PaintStats, PersistentTarget, Point, Rect, RenderTargetConfig, Scene, SceneCache, SceneEnv,
     SceneRowBand, ScrollAxis, ScrollBehaviorVal, ScrollContainer, ScrollOffset, Scrollbar,
-    SmoothScrollTracker, SnapScrollKind, TextAssets, Viewport, Visual, wgpu,
+    SmoothScrollTracker, SnapScrollKind, TextAssets, Viewport, Visual,
 };
 
 pub mod accessibility;
@@ -132,8 +134,7 @@ use self::cursor::CursorResources;
 #[cfg(test)]
 use crate::host::dialog::file_dialog_ole_error;
 use crate::host::gpu::{
-    CompositorOffloadHost, DCompWindowState, DeviceLossSignal, LossPhase, ResizeSyncFence,
-    StagedResizeFrame,
+    CompositorOffloadHost, DCompWindowState, DeviceLossSignal, LossPhase, StagedResizeFrame,
 };
 pub use crate::host::gpu::{DeviceLostError, GpuAdapterInfo};
 #[cfg(test)]
@@ -535,6 +536,11 @@ impl VBlankPacer {
         if let Ok(handle) = std::thread::Builder::new()
             .name(String::from("zenui-dwm-vblank"))
             .spawn(move || {
+                // Win11 动态解析 `DCompositionWaitForCompositorClock`；Win10 已位于独立后台线程
+                // `zenui-dwm-vblank` 中，直接调用 `DwmFlush`，不再额外嵌套第二个 DWM 后台线程。
+                let win11_clock = (CompositorClock::probe_mode()
+                    == CompositorClockMode::Win11CompositorClock)
+                    .then(CompositorClock::new);
                 let mut fast_returns: u8 = 0;
                 loop {
                     {
@@ -553,10 +559,15 @@ impl VBlankPacer {
                             return;
                         }
                     }
-                    // 安全：`DwmFlush` 阻塞至下一次 DWM 垂直同步；无 DWM 环境（如远程/锁屏/容器）
-                    // 返回错误或连续瞬时返回（< 500µs）时退回 4ms 休眠，既不拖慢高刷合法同步，也防止空转。
+                    // 无合成器环境（如远程/锁屏/容器）返回失败或连续瞬时返回（< 500µs）时退回 4ms 休眠，
+                    // 既不拖慢高刷合法同步，也防止空转。
                     let started = Instant::now();
-                    let ok = unsafe { DwmFlush() }.is_ok();
+                    let ok = if let Some(clock) = win11_clock.as_ref() {
+                        clock.wait(100) == ClockWaitOutcome::CompositorTick
+                    } else {
+                        // SAFETY: 在独立后台线程调用 `DwmFlush` 同步 VBlank，绝不阻塞 UI 主线程。
+                        unsafe { DwmFlush() }.is_ok()
+                    };
                     let elapsed = started.elapsed();
                     if ok && elapsed >= Duration::from_micros(500) {
                         fast_returns = 0;
@@ -722,11 +733,11 @@ struct WindowHost {
     // 4. `dcomp` 释放 `IDCompositionTarget` 与视觉节点，必须先于 `native`（`DestroyWindow(hwnd)`）释放。
     staged_resize_frame: Option<StagedResizeFrame>,
     offload: CompositorOffloadHost,
-    surface: Option<wgpu::Surface<'static>>,
-    backdrop_surface: Option<wgpu::Surface<'static>>,
+    surface: Option<Dx12Surface>,
+    backdrop_surface: Option<Dx12Surface>,
     dcomp: Option<DCompWindowState>,
-    surface_config: wgpu::SurfaceConfiguration,
-    backdrop_config: wgpu::SurfaceConfiguration,
+    surface_config: SurfaceConfig,
+    backdrop_config: SurfaceConfig,
     /// 最近一次同步到 4×4 DComp 底衬表面的背景色；变化时才清屏提交。
     backdrop_color: Option<[u8; 4]>,
     /// 最近一次成功呈现的 `(物理宽, 物理高, DPI, 快照版本, 环境代际, 交互代际)`，
@@ -908,6 +919,31 @@ impl WindowHost {
     }
 }
 
+impl Drop for WindowHost {
+    fn drop(&mut self) {
+        // 严格按 D3D12/DComp 依赖顺序排空并解除挂接：先释放暂存帧 -> 在交换链仍挂接于 DComp 视觉树时
+        // 排空 GPU 命令队列（防止无头 WARP 上在途合成翻转包因提前解绑被孤立）-> 清理离载层 ->
+        // 解绑 DComp 视觉内容并提交 -> 释放主/底衬交换链、持久纹理、DComp 视觉树与原生 HWND。
+        self.staged_resize_frame = None;
+        if let Some(surface) = self.surface.as_ref() {
+            surface.drain_gpu_queue(5_000);
+        } else if let Some(backdrop) = self.backdrop_surface.as_ref() {
+            backdrop.drain_gpu_queue(5_000);
+        }
+        self.offload.clear(self.dcomp.as_ref());
+        if let Some(dcomp) = self.dcomp.as_ref() {
+            let _ = dcomp.set_content_swap_chain(None);
+            let _ = dcomp.set_backdrop_swap_chain(None);
+            let _ = dcomp.set_offload_atlas_anchor(None);
+            let _ = dcomp.commit();
+        }
+        self.surface = None;
+        self.backdrop_surface = None;
+        self.persistent_target.drop_texture();
+        self.dcomp = None;
+    }
+}
+
 /// 查询当前系统是否存在活跃的 UIA 客户端监听；无客户端时跳过无障碍树构建与 COM 事件风暴。
 #[inline]
 pub(in crate::host) fn uia_clients_listening() -> bool {
@@ -967,25 +1003,28 @@ struct RenderCounters {
 /// 可恢复诊断的保留上限；最旧的先丢弃。
 const DIAGNOSTIC_LIMIT: usize = 32;
 
-/// Win32 宿主：一个 Runtime、一个消息循环，每个存活窗口一个 HWND/Surface/Scene。
+/// Win32 宿主：一个 Runtime、一个消息循环，每个存活窗口一个 HWND/Dx12Surface/Scene。
 pub struct Host {
     runtime: Runtime,
-    _instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    /// 当前适配器是否为软件 WARP；WARP 与隐藏窗口走常规 `WM_SIZE` 路径不做 `WM_NCCALCSIZE` 围栏等待。
-    adapter_is_warp: bool,
-    /// 绑定当前 DX12 `device` 的可复用缩放围栏；声明在 `device` 之前保证先于设备释放。
-    resize_fence: Option<ResizeSyncFence>,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    /// 字段顺序为严格 COM 释放约束：`windows`（含 `Dx12Surface` 与 `PersistentTarget`）先于 `renderer` 释放，
+    /// `renderer` 先于 `device` 释放，保证 `Dx12DeviceInner::drop` 在零外部引用时排空并回收全部 D3D12 资源。
+    windows: BTreeMap<&'static str, WindowHost>,
     renderer: GpuRenderer,
     renderer_target: RenderTargetConfig,
+    /// 当前适配器是否为软件 WARP；WARP 与隐藏窗口走常规 `WM_SIZE` 路径不做 `WM_NCCALCSIZE` 围栏等待。
+    adapter_is_warp: bool,
+    /// WARP 软件适配器下最近一次主帧提交的命令队列 Fence 值；用于把在途队列深度约束在 ≤ 1 帧，
+    /// 防止连续高速重绘在单线程软件光栅化队列中无限堆积。
+    last_warp_frame_fence: u64,
+    /// 宿主使用的合成器时钟模式（Win11 动态 `DCompositionWaitForCompositorClock` 或 Win10 后台 `DwmFlush`）。
+    clock_mode: CompositorClockMode,
+    device: Dx12Device,
     /// 缓存内建浅色与深色主题，避免每帧重复构造完整 token 表。
     theme_light: zenui_style::theme::Theme,
     theme_dark: zenui_style::theme::Theme,
     /// 建窗之前已校验的文本资产；每个窗口树据此构造自己的场景缓存。
     text_assets: Option<TextAssets>,
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     hinstance: HINSTANCE,
     /// runtime 只安装一个唤醒回调；合并标志与当前投递目标都属于整条交付通道。
     wake: Arc<WakeState>,
@@ -998,7 +1037,6 @@ pub struct Host {
     deadline_revision: u64,
     /// OS 定时器已触发或目标迁移；下一次同步必须重新布置，即使修订号未变。
     deadline_force_sync: bool,
-    windows: BTreeMap<&'static str, WindowHost>,
     /// HWND 值到目录键的路由表；窗口销毁时同步移除。
     hwnds: BTreeMap<isize, &'static str>,
     /// 最近一次同步看到的窗口修订号。
@@ -1030,7 +1068,7 @@ pub struct Host {
     scroll_requests_pending: bool,
     /// 设备丢失后的一次恢复正在进行，避免递归重建。
     recovering: bool,
-    /// 当前设备代的丢失信号；wgpu 回调与宿主之间只通过它通信。
+    /// 当前设备代的丢失信号；DX12 异步设备移除监视器回调与宿主之间只通过它通信。
     loss: Arc<DeviceLossSignal>,
     /// 丢失信号的处理阶段；重建后仍需第一次成功呈现。
     loss_phase: LossPhase,
@@ -1049,15 +1087,21 @@ pub struct Host {
     attempt_adapter: Option<GpuAdapterInfo>,
     /// 达到尝试上限后的终止错误；存在时不再创建设备。
     latched_loss: Option<DeviceLostError>,
-    /// 测试注入的 surface 状态队列；只存在于测试构建。
+    /// 测试注入的 surface 获取状态队列；只存在于测试构建。
     #[cfg(test)]
-    forced_surface_statuses: std::collections::VecDeque<wgpu::CurrentSurfaceTexture>,
+    forced_surface_statuses: std::collections::VecDeque<zenui_gpu::AcquireStatus>,
+    /// 测试注入的 `Present1` 结果队列；用于确定性验证 `PresentOutcome::Deferred` 事务回滚。
+    #[cfg(test)]
+    forced_present_outcomes: std::collections::VecDeque<zenui_dx12::PresentOutcome>,
     /// 测试期场景构建与呈现次数；真实宿主不需要这组计数。
     #[cfg(test)]
     counters: RenderCounters,
     /// 测试注入的重建失败次数；只存在于测试构建。
     #[cfg(test)]
     injected_rebuild_failures: usize,
+    /// 测试注入的 `add_window` 表面创建 `DeviceLost` 次数；只存在于测试构建。
+    #[cfg(test)]
+    injected_surface_init_losses: usize,
     /// 窗口过程不能返回错误；消息循环在派发后取走并返回。
     deferred_error: Option<HostError>,
     /// 可恢复的宿主诊断与运行时开发诊断；致命错误仍走 `deferred_error`。

@@ -3,9 +3,13 @@
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
+use zenui_render::zenui_gpu::{
+    Extent3d, RenderDevice, TextureDescriptor, TextureFormat, TextureId, TextureUsages,
+    TextureViewDescriptor,
+};
 use zenui_render::{
     GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
-    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops_for_target, wgpu,
+    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops_for_target,
 };
 
 fn gpu_context() -> Option<GpuContext> {
@@ -30,69 +34,45 @@ fn dark_theme() -> Theme {
     theme
 }
 
-fn readback_rgba(ctx: &GpuContext, texture: &wgpu::Texture, w: u32, h: u32) -> (Vec<u8>, u32) {
-    let row =
-        (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scroll-ext-readback"),
-        size: u64::from(row) * u64::from(h),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = ctx.device().create_command_encoder(&Default::default());
-    enc.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buf,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(h),
-            },
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
-    ctx.queue().submit([enc.finish()]);
-    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-    ctx.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
-    let mapped = buf.slice(..).get_mapped_range().expect("map").to_vec();
-    buf.unmap();
-    (mapped, row)
+fn readback_rgba(
+    ctx: &GpuContext,
+    texture: TextureId,
+    format: TextureFormat,
+    w: u32,
+    h: u32,
+) -> (Vec<u8>, u32) {
+    let rb = ctx
+        .readback_texture(texture, Extent3d::d2(w, h), format)
+        .expect("scroll-ext readback");
+    (rb.bytes, rb.bytes_per_row)
 }
 
 fn render_offscreen_rgba(ctx: &GpuContext, scene: &Scene, w: u32, h: u32) -> (Vec<u8>, u32) {
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
-    let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("scroll-ext-target"),
-        size: wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: fmt,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&Default::default());
+    let fmt = TextureFormat::Bgra8Unorm;
+    let dev = ctx.backend_device();
+    let tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("scroll-ext-target"),
+            w,
+            h,
+            fmt,
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
+        ))
+        .expect("scroll-ext target");
+    let view = dev
+        .create_texture_view(tex, &TextureViewDescriptor::default())
+        .expect("scroll-ext view");
     let mut renderer = GpuRenderer::new(
         ctx,
         RenderTargetConfig::new(fmt, w as u16, h as u16).expect("cfg"),
     );
-    let mut enc = ctx.device().create_command_encoder(&Default::default());
-    renderer.render(scene, &view, &mut enc).expect("gpu render");
-    ctx.queue().submit([enc.finish()]);
-    readback_rgba(ctx, &tex, w, h)
+    renderer.render_to_view(scene, view).expect("gpu render");
+    let out = readback_rgba(ctx, tex, fmt, w, h);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(tex);
+    out
 }
 
 fn px_at(data: &[u8], row: u32, x: u32, y: u32) -> [u8; 4] {
@@ -295,7 +275,7 @@ fn gpu_scrollbar_color_hover_persistent_partial_encode_zero_pixel_diff() {
     let snap = app.presentation().expect("snap");
     let bar_id = snap.find_label("bar-box").unwrap().id();
     let vp = Viewport::new(240.0, 140.0, 1.0).expect("vp");
-    let fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let fmt = TextureFormat::Bgra8Unorm;
     let mut renderer = GpuRenderer::new(&ctx, RenderTargetConfig::new(fmt, 240, 140).expect("cfg"));
     let mut persistent = PersistentTarget::new();
     let mut paint = PaintCache::new();
@@ -305,11 +285,8 @@ fn gpu_scrollbar_color_hover_persistent_partial_encode_zero_pixel_diff() {
     let env1 = SceneEnv::default().with_theme(dark_theme());
     let s1 = Scene::build_cached(&snap, vp, &env1, &InteractionPaths::default(), &mut cache)
         .expect("s1");
-    let mut enc1 = ctx.device().create_command_encoder(&Default::default());
-    let st1 = renderer
-        .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc1)
+    let st1 = super::render_persistent(&ctx, &mut renderer, &s1, &mut paint, &mut persistent)
         .expect("r1");
-    ctx.queue().submit([enc1.finish()]);
     persistent.commit_submitted(s1.build_id(), !st1.partial_encode());
     paint.commit();
 
@@ -323,11 +300,8 @@ fn gpu_scrollbar_color_hover_persistent_partial_encode_zero_pixel_diff() {
     let _ = paint.prepare(&s2);
     let (planned_ops, planned_partial) =
         planned_encode_ops_for_target(&s2, &paint, &persistent, 1.0);
-    let mut enc2 = ctx.device().create_command_encoder(&Default::default());
-    let st2 = renderer
-        .render_prepared_persistent(&s2, &mut paint, &mut persistent, &mut enc2)
+    let st2 = super::render_persistent(&ctx, &mut renderer, &s2, &mut paint, &mut persistent)
         .expect("r2");
-    ctx.queue().submit([enc2.finish()]);
     persistent.commit_submitted(s2.build_id(), !st2.partial_encode());
     paint.commit();
 
@@ -340,7 +314,8 @@ fn gpu_scrollbar_color_hover_persistent_partial_encode_zero_pixel_diff() {
 
     let (pers_px, pers_row) = readback_rgba(
         &ctx,
-        persistent.texture().expect("persistent tex"),
+        persistent.texture_id().expect("persistent tex"),
+        fmt,
         240,
         140,
     );

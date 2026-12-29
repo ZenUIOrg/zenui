@@ -1,5 +1,7 @@
 //! GPU 与呈现：device-loss 恢复、surface/resize/readback/present、场景构建、字体资产与 DPI 几何。
 
+use zenui_gpu::RenderDevice;
+
 use super::support::*;
 use super::*;
 
@@ -108,7 +110,7 @@ fn scene_signature(host: &Host) -> Vec<(f32, f32, f32, f32, usize)> {
         .collect()
 }
 
-fn assert_skipped_present_keeps_damage(status: wgpu::CurrentSurfaceTexture) {
+fn assert_skipped_present_keeps_damage(status: zenui_gpu::AcquireStatus) {
     let mut host = open_host();
     host.runtime
         .focus("What needs to be done?")
@@ -155,12 +157,12 @@ fn assert_skipped_present_keeps_damage(status: wgpu::CurrentSurfaceTexture) {
 
 #[test]
 fn a_timeout_present_keeps_the_scene_and_paint_pending() {
-    assert_skipped_present_keeps_damage(wgpu::CurrentSurfaceTexture::Timeout);
+    assert_skipped_present_keeps_damage(zenui_gpu::AcquireStatus::Timeout);
 }
 
 #[test]
 fn an_occluded_present_keeps_the_scene_and_paint_pending() {
-    assert_skipped_present_keeps_damage(wgpu::CurrentSurfaceTexture::Occluded);
+    assert_skipped_present_keeps_damage(zenui_gpu::AcquireStatus::Occluded);
 }
 
 #[test]
@@ -177,7 +179,7 @@ fn a_lost_present_rebuilds_and_presents_the_pending_frame() {
         .input("What needs to be done?", "A")
         .expect("change the snapshot");
     host.forced_surface_statuses
-        .push_back(wgpu::CurrentSurfaceTexture::Lost);
+        .push_back(zenui_gpu::AcquireStatus::DeviceLost);
     host.render()
         .expect("the lost surface recovers and presents");
 
@@ -237,7 +239,7 @@ fn a_readback_does_not_consume_the_skipped_damage() {
         .expect("change the snapshot");
 
     host.forced_surface_statuses
-        .push_back(wgpu::CurrentSurfaceTexture::Timeout);
+        .push_back(zenui_gpu::AcquireStatus::Timeout);
     host.render().expect("a skipped present is not an error");
     assert_eq!(
         host.windows.get(MAIN).expect("window").snapshot_revision,
@@ -281,10 +283,10 @@ fn a_transient_paint_survives_a_skipped_present() {
 
     // 消息触发的重绘正好遇到遮挡：hover 请求保留到下一次绘制。
     host.forced_surface_statuses
-        .push_back(wgpu::CurrentSurfaceTexture::Occluded);
+        .push_back(zenui_gpu::AcquireStatus::Occluded);
     // `send_msg` 会跑两遍重绘：窗口过程内一次，返回后再一次。
     host.forced_surface_statuses
-        .push_back(wgpu::CurrentSurfaceTexture::Occluded);
+        .push_back(zenui_gpu::AcquireStatus::Occluded);
     send_msg(
         &mut host,
         MSG {
@@ -563,8 +565,7 @@ fn destroyed_device_recovers_once_and_preserves_ui_state() {
     let before = host.read_frame(MAIN).expect("frame before the loss");
     let generation = host.device_generation;
 
-    host.device.destroy();
-    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.device.notify_device_lost("simulated device loss");
     host.render().expect("render after the device is destroyed");
 
     assert_eq!(
@@ -637,8 +638,7 @@ fn device_destroy_posts_the_loss_message_and_recovers_on_pump() {
     host.render().expect("render before the loss");
     let generation = host.device_generation;
 
-    host.device.destroy();
-    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.device.notify_device_lost("simulated device loss");
     host.pump().expect("pump the pending loss message");
 
     assert_eq!(
@@ -661,8 +661,7 @@ fn a_one_shot_rebuild_failure_recovers_on_the_second_attempt() {
     let generation = host.device_generation;
 
     host.injected_rebuild_failures = 1;
-    host.device.destroy();
-    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.device.notify_device_lost("simulated device loss");
     host.pump()
         .expect("the failure is retried from the message loop");
 
@@ -688,8 +687,7 @@ fn a_permanent_failure_latches_after_three_attempts() {
     let current_adapter = host.adapter_info();
 
     host.injected_rebuild_failures = 99;
-    host.device.destroy();
-    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.device.notify_device_lost("simulated device loss");
     let error = host.pump().expect_err("the bounded recovery gives up");
     let HostError::DeviceLost(lost) = error else {
         panic!("the terminal error is typed: {error}");
@@ -859,18 +857,25 @@ fn a_failed_attempt_keeps_the_episode_open_for_the_next_window_action() {
 fn adapter_info_reports_the_active_adapter() {
     let host = open_host();
     let info = host.adapter_info();
-    let raw = host.adapter.get_info();
+    let raw = host.device.adapter_info();
     assert!(!info.name.is_empty(), "the adapter has a name");
-    assert_eq!(info.name, raw.name);
-    assert_eq!(info.backend, format!("{:?}", raw.backend));
-    assert_eq!(info.device_type, format!("{:?}", raw.device_type));
-    assert_eq!(info.driver, raw.driver);
-    assert_eq!(info.driver_info, raw.driver_info);
+    assert_eq!(info.backend, "Dx12", "Windows host runs natively on Dx12");
+    assert_eq!(&info, raw);
     assert_eq!(
-        info.fallback,
-        raw.device_type == wgpu::DeviceType::Cpu,
+        info.fallback, host.adapter_is_warp,
         "software fallback is observable"
     );
+    assert_eq!(
+        info.name.contains("Basic Render Driver"),
+        info.fallback,
+        "WARP Basic Render Driver must match the fallback flag"
+    );
+    let clock_mode: crate::CompositorClockMode = host.compositor_clock_mode();
+    assert!(matches!(
+        clock_mode,
+        crate::CompositorClockMode::Win11CompositorClock
+            | crate::CompositorClockMode::Win10DwmFlushThread
+    ));
 }
 
 #[test]
@@ -939,8 +944,7 @@ fn a_callback_loss_without_a_target_rebuilds_before_reopening() {
     assert!(host.windows.is_empty());
     let generation = host.device_generation;
 
-    host.device.destroy();
-    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.device.notify_device_lost("simulated device loss");
     assert!(host.loss.is_lost(), "the callback sets the loss signal");
     assert_eq!(
         host.loss_phase,
@@ -969,8 +973,7 @@ fn a_second_loss_after_recovery_rebuilds_before_reopening() {
     assert_eq!(host.loss_phase, LossPhase::AwaitingPresent);
     let generation = host.device_generation;
 
-    host.device.destroy();
-    let _ = host.device.poll(wgpu::PollType::wait_indefinitely());
+    host.device.notify_device_lost("simulated device loss");
     assert!(host.loss.is_lost(), "the rebuilt device reports a loss");
     assert_eq!(
         host.loss_phase,
@@ -1581,7 +1584,7 @@ fn damage_marks_and_clears_the_system_update_region() {
     // 被跳过的呈现保留 damage，并按 damage 标记系统更新区域。隐藏窗口
     // 不维护可读的系统更新区域，测试读取宿主交给 `InvalidateRect` 的矩形。
     host.forced_surface_statuses
-        .push_back(wgpu::CurrentSurfaceTexture::Timeout);
+        .push_back(zenui_gpu::AcquireStatus::Timeout);
     host.render().expect("a skipped present is not an error");
     let window = host.windows.get(MAIN).expect("window");
     let marked = window
@@ -1679,14 +1682,6 @@ fn s07_host_persistent_target_tracks_generation_and_recovers_on_resize_and_loss(
     let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
     host.render().expect("first render");
 
-    let uses_persistent = host.windows[MAIN]
-        .surface_config
-        .usage
-        .contains(wgpu::TextureUsages::COPY_DST);
-    if !uses_persistent {
-        return;
-    }
-
     let g1 = host.windows[MAIN].persistent_target.generation();
     assert!(
         host.windows[MAIN].persistent_target.is_valid(),
@@ -1743,7 +1738,7 @@ fn dcomp_bucket_512_avoids_reconfigure_in_size_move_and_shrinks_on_exit() {
     let hwnd = host.hwnd(MAIN).expect("hwnd");
     let (init_cw, init_ch) = client_size(hwnd).expect("initial client size");
     let scale = host.scene(MAIN).expect("scene").viewport().scale();
-    let max_dim = host.device.limits().max_texture_dimension_2d;
+    let max_dim = host.device.capabilities().max_texture_dimension_2d;
     assert_eq!(
         (
             host.windows[MAIN].surface_config.width,
@@ -1870,16 +1865,10 @@ fn dcomp_bucket_512_avoids_reconfigure_in_size_move_and_shrinks_on_exit() {
             .clipped_size(),
         (final_w, final_h)
     );
-    if host.windows[MAIN]
-        .surface_config
-        .usage
-        .contains(wgpu::TextureUsages::COPY_DST)
-    {
-        assert!(
-            host.windows[MAIN].persistent_target.is_valid(),
-            "post-drag shrink frame must restore valid PersistentTarget for steady-state partial encode"
-        );
-    }
+    assert!(
+        host.windows[MAIN].persistent_target.is_valid(),
+        "post-drag shrink frame must restore valid PersistentTarget for steady-state partial encode"
+    );
 }
 
 #[test]
@@ -2239,8 +2228,10 @@ fn device_loss_rebuilds_dcomp_visual_tree_backdrop_and_fence_without_collision()
     assert!(host.windows[MAIN].dcomp.is_some());
     assert!(host.windows[MAIN].backdrop_surface.is_some());
     assert!(
-        host.resize_fence.is_some(),
-        "DX12 host must construct reusable ResizeSyncFence"
+        host.device
+            .signal_and_wait_fence(1_000)
+            .expect("dx12 fence before loss"),
+        "native DX12 device must support bounded queue fence waits"
     );
 
     host.surface_lost().expect("mark loss");
@@ -2250,8 +2241,10 @@ fn device_loss_rebuilds_dcomp_visual_tree_backdrop_and_fence_without_collision()
     assert!(host.windows[MAIN].dcomp.is_some());
     assert!(host.windows[MAIN].backdrop_surface.is_some());
     assert!(
-        host.resize_fence.is_some(),
-        "device recovery must rebuild ResizeSyncFence on the new DX12 device"
+        host.device
+            .signal_and_wait_fence(1_000)
+            .expect("dx12 fence after recovery"),
+        "device recovery must restore queue fence waits on the new DX12 device"
     );
     assert_eq!(
         host.windows[MAIN].backdrop_color,
@@ -2272,4 +2265,228 @@ fn device_loss_rebuilds_dcomp_visual_tree_backdrop_and_fence_without_collision()
     );
     let frame = host.read_frame(MAIN).expect("readback");
     assert_eq!((frame.width(), frame.height()), (cw, ch));
+}
+
+#[test]
+fn deferred_present_keeps_paint_awaiting_present_and_retries_cleanly() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    let baseline_presents = host.counters.presents;
+    let baseline_geom = host.windows[MAIN].last_presented_geom;
+
+    // 1. 常规脏帧遭遇 `PresentOutcome::Deferred`：不得提交 paint/几何基线或递增 presents，
+    //    且表面保留 `uncommitted_dirty` 以防 idle-skip 吞掉后续重试。
+    host.windows
+        .get_mut(MAIN)
+        .expect("main")
+        .surface_needs_present = true;
+    host.forced_present_outcomes
+        .push_back(zenui_dx12::PresentOutcome::Deferred);
+    host.render().expect("deferred render returns Ok");
+    assert_eq!(
+        host.counters.presents, baseline_presents,
+        "deferred present must not increment counters.presents"
+    );
+    assert!(
+        host.windows[MAIN].surface_needs_present,
+        "deferred present must preserve surface_needs_present"
+    );
+    assert!(
+        host.windows[MAIN].paint_requested,
+        "deferred present must keep paint_requested armed for retry"
+    );
+    assert_eq!(
+        host.windows[MAIN].last_presented_geom, baseline_geom,
+        "deferred present must not advance last_presented_geom"
+    );
+    assert!(
+        !host.windows[MAIN]
+            .surface
+            .as_ref()
+            .expect("surface")
+            .damage_tracker()
+            .uncommitted_dirty()
+            .is_empty(),
+        "deferred present must record uncommitted_dirty on the surface tracker"
+    );
+
+    // 即使 `surface_needs_present` 与 `paint_region` 被清掉，仅凭表面未提交脏区也必须阻断 idle-skip 并重呈。
+    let win = host.windows.get_mut(MAIN).expect("main");
+    win.surface_needs_present = false;
+    win.paint_region = false;
+    host.render().expect("retry render succeeds");
+    assert_eq!(
+        host.counters.presents,
+        baseline_presents + 1,
+        "retry render must complete the real present"
+    );
+    assert!(
+        host.windows[MAIN]
+            .surface
+            .as_ref()
+            .expect("surface")
+            .damage_tracker()
+            .uncommitted_dirty()
+            .is_empty(),
+        "real present must clear uncommitted_dirty"
+    );
+
+    // 2. `LossPhase::AwaitingPresent` 下遭遇 `PresentOutcome::Deferred`：不得提前证明恢复完成。
+    host.surface_lost().expect("mark loss");
+    host.loss_phase = LossPhase::AwaitingPresent;
+    host.loss_epoch = host.loss.epoch();
+    host.recovery_attempts = 1;
+    host.presented_since_rebuild = false;
+    host.forced_present_outcomes
+        .push_back(zenui_dx12::PresentOutcome::Deferred);
+    host.render().expect("deferred proving present");
+    assert_eq!(
+        host.loss_phase,
+        LossPhase::AwaitingPresent,
+        "deferred present must NOT clear LossPhase::AwaitingPresent"
+    );
+    assert_eq!(
+        host.recovery_attempts, 1,
+        "deferred present must NOT reset recovery_attempts"
+    );
+    assert!(
+        !host.presented_since_rebuild,
+        "deferred present must NOT mark presented_since_rebuild"
+    );
+
+    host.render().expect("subsequent proving present succeeds");
+    assert_eq!(
+        host.loss_phase,
+        LossPhase::Clear,
+        "real proving present must clear LossPhase::AwaitingPresent"
+    );
+    assert_eq!(host.recovery_attempts, 0);
+    assert!(host.presented_since_rebuild);
+}
+
+#[test]
+fn resize_device_lost_recovers_via_adr0017_instead_of_fatal_surface_error() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    let gen_before = host.device_generation;
+
+    // 1. 直接验证 `ensure_surface_for_size` 在 `configure` 遭遇 `GpuError::DeviceLost` 时
+    //    返回 `Ok(false)` 并转入 `LossPhase::Pending`，而不是返回致命 `Err(HostError::Surface)`。
+    let (cur_w, cur_h) = client_size(host.windows[MAIN].hwnd()).expect("client size");
+    host.device
+        .notify_device_lost("synthetic resize configure device loss");
+    let mut win = host.windows.remove(MAIN).expect("main");
+    let ready = host
+        .ensure_surface_for_size(&mut win, cur_w.saturating_add(64), cur_h.saturating_add(32))
+        .expect("ensure_surface_for_size must return Ok(false) on DeviceLost, not fatal Err");
+    assert!(!ready, "DeviceLost during configure must report not ready");
+    assert!(win.paint_requested);
+    assert_eq!(host.loss_phase, LossPhase::Pending);
+    // 同理在 `surface == None` 且 `!can_create_surface()` 挂起恢复期间也返回 `Ok(false)` 而非致命错误。
+    win.surface = None;
+    let ready_pending = host
+        .ensure_surface_for_size(&mut win, cur_w, cur_h)
+        .expect("ensure_surface_for_size during pending loss must return Ok(false)");
+    assert!(!ready_pending);
+    host.windows.insert(MAIN, win);
+
+    // 2. 端到端通过 `Host::resize`（内部走 `with_window` -> `recover_device()`）自动恢复并完成新尺寸呈现。
+    host.resize(MAIN, 520, 340)
+        .expect("resize must recover from DeviceLost via ADR-0017 instead of aborting");
+    assert_eq!(host.device_generation, gen_before + 1);
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(host.windows[MAIN].surface.is_some());
+    let (new_w, new_h) = client_size(host.windows[MAIN].hwnd()).expect("resized client size");
+    let frame = host
+        .read_frame(MAIN)
+        .expect("readback after resize recovery");
+    assert_eq!((frame.width(), frame.height()), (new_w, new_h));
+}
+
+#[test]
+fn add_window_device_loss_drives_recovery_and_latches_at_attempt_limit() {
+    // 1. 零窗口 `AwaitingPresent` 重开直接命中 `create_window_surfaces -> DeviceLost`：
+    //    `add_window` 必须释放未入表资源、立即驱动 `recover_device()` 并在新设备上重试建窗成功。
+    let mut host = open_host();
+    host.close(MAIN).expect("close MAIN");
+    assert!(host.windows.is_empty());
+    let gen0 = host.device_generation;
+    host.device
+        .notify_device_lost("synthetic zero-window add_window loss");
+    host.loss_phase = LossPhase::AwaitingPresent;
+    host.loss_epoch = host.loss.epoch();
+    assert!(
+        host.can_create_surface(),
+        "pre-check must be bypassed so create_window_surfaces hits DeviceLost directly"
+    );
+    host.show(MAIN)
+        .expect("reopening MAIN after add_window DeviceLost must recover and succeed");
+    assert_eq!(host.device_generation, gen0 + 1);
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(host.hwnd(MAIN).is_some());
+    assert!(host.windows[MAIN].surface.is_some());
+
+    // 2. 多窗口宿主在现有窗口干净无脏区时打开第二窗口命中 `create_window_surfaces -> DeviceLost`：
+    //    同样必须立即恢复并创建第二窗口，不得将 `LossPhase::Pending` 滞留在空闲循环中。
+    let mut two = open_two_window_host();
+    two.close("second").expect("close second");
+    two.render().expect("keep MAIN clean");
+    let gen_two = two.device_generation;
+    two.device
+        .notify_device_lost("synthetic multi-window add_window loss");
+    two.loss_phase = LossPhase::AwaitingPresent;
+    two.loss_epoch = two.loss.epoch();
+    two.show("second")
+        .expect("opening second window after add_window DeviceLost must recover");
+    assert_eq!(two.device_generation, gen_two + 1);
+    assert_eq!(two.loss_phase, LossPhase::Clear);
+    assert!(two.hwnd("second").is_some());
+    assert!(two.windows["second"].surface.is_some());
+
+    // 3. 处于同一丢失序号的 `LossPhase::AwaitingPresent` 时，重复投递当前代际 `DEVICE_LOSS`
+    //    不得误触发二次重建或消耗恢复配额。
+    host.close(MAIN)
+        .expect("close MAIN for awaiting-present check");
+    host.surface_lost().expect("mark loss for awaiting-present");
+    host.recover_device()
+        .expect("zero-window rebuild enters AwaitingPresent");
+    assert_eq!(host.loss_phase, LossPhase::AwaitingPresent);
+    let gen_await = host.device_generation;
+    let attempts_await = host.recovery_attempts;
+    host.handle_device_loss(WPARAM(gen_await as usize));
+    assert_eq!(host.device_generation, gen_await);
+    assert_eq!(host.recovery_attempts, attempts_await);
+    assert_eq!(host.loss_phase, LossPhase::AwaitingPresent);
+    assert!(host.latched_loss.is_none());
+
+    // 4. 达到 `MAX_RECOVERY_ATTEMPTS` 上限时，`add_window` 必须锁存 `HostError::DeviceLost`
+    //    而绝不静默返回 `Ok` 且遗留 `hwnd == None`。
+    host.device
+        .notify_device_lost("synthetic exhausted add_window loss");
+    host.loss_phase = LossPhase::AwaitingPresent;
+    host.loss_epoch = host.loss.epoch();
+    host.recovery_attempts = MAX_RECOVERY_ATTEMPTS;
+    let err = host
+        .show(MAIN)
+        .expect_err("exhausted attempts during add_window must latch HostError::DeviceLost");
+    assert!(matches!(err, HostError::DeviceLost(_)));
+    assert!(host.latched_loss.is_some());
+
+    // 5. 多窗口宿主下即使已有窗口 `MAIN` 每次恢复都能完成证明呈现并清零 `recovery_attempts`，
+    //    `add_window` 反复遭遇 `SurfaceInitError::DeviceLost` 也必须严格在 `MAX_RECOVERY_ATTEMPTS`
+    //    次重建后终止并锁存 `HostError::DeviceLost`，绝不陷入同步无限循环。
+    two.close("second").expect("close second for storm test");
+    two.render().expect("keep MAIN presentable");
+    let gen_storm = two.device_generation;
+    two.injected_surface_init_losses = usize::from(MAX_RECOVERY_ATTEMPTS as u8) + 2;
+    let storm_err = two
+        .show("second")
+        .expect_err("repeated add_window DeviceLost on multi-window host must bound & latch");
+    assert!(matches!(storm_err, HostError::DeviceLost(_)));
+    assert!(two.latched_loss.is_some());
+    assert_eq!(
+        two.device_generation,
+        gen_storm + u64::from(MAX_RECOVERY_ATTEMPTS),
+        "must stop strictly after MAX_RECOVERY_ATTEMPTS rebuilds without spinning"
+    );
 }

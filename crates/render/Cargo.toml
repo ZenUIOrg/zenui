@@ -26,19 +26,19 @@ icu_properties.workspace = true
 parley.workspace = true
 png.workspace = true
 skrifa.workspace = true
-pollster.workspace = true
 taffy.workspace = true
 vello_common.workspace = true
-wgpu.workspace = true
 zenui-gpu.workspace = true
 zenui-presentation.workspace = true
 zenui-style.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-wgpu = { workspace = true, features = ["dx12"] }
+zenui-dx12.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 parley = { workspace = true, features = ["system"] }
+pollster.workspace = true
+wgpu.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { workspace = true, features = ["metal"] }

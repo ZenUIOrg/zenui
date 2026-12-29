@@ -7,9 +7,12 @@ use std::time::Duration;
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
+use zenui_render::zenui_gpu::{
+    Extent3d, RenderDevice, TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor,
+};
 use zenui_render::{
     GpuContext, GpuRenderer, InteractionPaths, RenderError, RenderTargetConfig, Scene, SceneCache,
-    SceneEnv, Viewport, wgpu,
+    SceneEnv, Viewport,
 };
 
 fn gpu_context() -> Option<GpuContext> {
@@ -64,86 +67,40 @@ fn render_pixels(
     ctx: &GpuContext,
     renderer: &mut GpuRenderer,
     scene: &Scene,
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> S06Pixels {
-    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("s06 test target"),
-        size: wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut render_encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("s06 render encoder"),
-        });
+    let dev = ctx.backend_device();
+    let texture = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("s06 test target"),
+            u32::from(width),
+            u32::from(height),
+            format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("s06 target");
+    let view = dev
+        .create_texture_view(texture, &TextureViewDescriptor::default())
+        .expect("s06 view");
     renderer
-        .render(scene, &view, &mut render_encoder)
+        .render_to_view(scene, view)
         .expect("render s06 scene");
-    ctx.queue().submit([render_encoder.finish()]);
-
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let row = (u32::from(width) * 4).div_ceil(align) * align;
-    let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("s06 readback"),
-        size: u64::from(row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("s06 readback encoder"),
-        });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(u32::from(height)),
-            },
-        },
-        wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-    );
-    ctx.queue().submit(Some(encoder.finish()));
-    let slice = buffer.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    ctx.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll device");
-    rx.recv().expect("recv map").expect("map readback");
-    let data = slice.get_mapped_range().expect("mapped range").to_vec();
-    buffer.unmap();
+    let rb = ctx
+        .readback_texture(
+            texture,
+            Extent3d::d2(u32::from(width), u32::from(height)),
+            format,
+        )
+        .expect("readback s06");
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(texture);
     S06Pixels {
-        data,
-        row,
-        width: u32::from(width),
-        height: u32::from(height),
+        data: rb.bytes,
+        row: rb.bytes_per_row,
+        width: rb.width,
+        height: rb.height,
     }
 }
 
@@ -231,7 +188,7 @@ fn s06_gpu_oklab_transition_layout_animation_keyframes_and_inert_presence_exit_p
         .mount(|| view! { <GpuMotionScene /> })
         .expect("mount");
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let width = 240u16;
     let height = 220u16;
     let vp = Viewport::new(f32::from(width), f32::from(height), 1.0).expect("vp");

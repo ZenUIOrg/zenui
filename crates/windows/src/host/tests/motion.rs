@@ -322,15 +322,10 @@ fn compositor_offload_stage_and_clear_lifecycle_preserves_readback() {
     if !host.adapter_is_warp {
         let hwnd = host.windows[MAIN].hwnd();
         with_main(&mut host, |host, window| {
-            let stage = window.offload.sync_stage(
-                &host._instance,
-                &host.adapter,
-                &host.device,
-                &host.queue,
-                window.dcomp.as_ref(),
-                &scene,
-                true,
-            );
+            let stage =
+                window
+                    .offload
+                    .sync_stage(&host.device, window.dcomp.as_ref(), &scene, true);
             assert_eq!(window.offload.active_count(), 1);
             assert_eq!(stage.omitted_items.len(), 1);
             assert_eq!(scene.cpu_frame_delay(window.offload.realized_ids()), None);
@@ -469,15 +464,9 @@ fn compositor_offload_multi_spinner_local_pivots_and_in_place_updates() {
     let mut geoms0 = Vec::new();
     with_main(&mut host, |host, window| {
         assert_eq!(window.offload.active_count(), 0);
-        let stage = window.offload.sync_stage(
-            &host._instance,
-            &host.adapter,
-            &host.device,
-            &host.queue,
-            window.dcomp.as_ref(),
-            &s0,
-            true,
-        );
+        let stage = window
+            .offload
+            .sync_stage(&host.device, window.dcomp.as_ref(), &s0, true);
         assert_eq!(window.offload.active_count(), 4);
         assert_eq!(window.offload.in_place_update_count(), 0);
         assert_eq!(stage.omitted_items.len(), 4);
@@ -530,15 +519,9 @@ fn compositor_offload_multi_spinner_local_pivots_and_in_place_updates() {
     //    且不得递增 `in_place_update_count`。
     with_main(&mut host, |host, window| {
         assert_eq!(window.offload.active_count(), 4);
-        let stage = window.offload.sync_stage(
-            &host._instance,
-            &host.adapter,
-            &host.device,
-            &host.queue,
-            window.dcomp.as_ref(),
-            &s0,
-            true,
-        );
+        let stage = window
+            .offload
+            .sync_stage(&host.device, window.dcomp.as_ref(), &s0, true);
         assert!(!stage.dcomp_dirty);
         assert!(!stage.needs_fence_sync);
         assert_eq!(window.offload.in_place_update_count(), 0);
@@ -551,15 +534,9 @@ fn compositor_offload_multi_spinner_local_pivots_and_in_place_updates() {
     let mut geoms1 = Vec::new();
     with_main(&mut host, |host, window| {
         assert_eq!(window.offload.active_count(), 4);
-        let stage = window.offload.sync_stage(
-            &host._instance,
-            &host.adapter,
-            &host.device,
-            &host.queue,
-            window.dcomp.as_ref(),
-            &s1,
-            true,
-        );
+        let stage = window
+            .offload
+            .sync_stage(&host.device, window.dcomp.as_ref(), &s1, true);
         assert_eq!(window.offload.active_count(), 4);
         assert_eq!(
             window.offload.in_place_update_count(),
@@ -608,15 +585,9 @@ fn compositor_offload_multi_spinner_local_pivots_and_in_place_updates() {
     let mut geoms2 = Vec::new();
     with_main(&mut host, |host, window| {
         assert_eq!(window.offload.active_count(), 4);
-        let stage = window.offload.sync_stage(
-            &host._instance,
-            &host.adapter,
-            &host.device,
-            &host.queue,
-            window.dcomp.as_ref(),
-            &s2,
-            true,
-        );
+        let stage = window
+            .offload
+            .sync_stage(&host.device, window.dcomp.as_ref(), &s2, true);
         assert_eq!(window.offload.active_count(), 4);
         assert_eq!(
             window.offload.in_place_update_count(),

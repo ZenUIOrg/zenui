@@ -5,8 +5,8 @@
 //!   的清单一致性、`BUNDLE_SHA256`、逐文件 SHA-256、DXBC 零售校验和（拒收 `BYPASS`/`PREVIEW_BYPASS`）、
 //!   `PSV0` 采样器空间与 `ByteAddressBuffer` RAW SRV 约束、MSL 2.3 入口名以及 SPIR-V 1.3 魔数；
 //! - 多片元入口着色器（`isolation_blend`）`payload_for_entries` 精确分流；
-//! - `WgpuDevice` 直接通过 `ShaderSourcePayload::Aot(...)` 编译绘制并严格回收全部 GPU 资源，
-//!   同时对缺少 WGSL 的 `Aot` 载荷及裸 `Dxil` 载荷返回 `GpuError::UnsupportedFeature` 而绝不 panic。
+//! - 当前平台 [`PlatformDevice`]（Windows 为 `Dx12Device`，非 Windows 为过渡 `WgpuDevice`）直接通过
+//!   `ShaderSourcePayload::Aot(...)` 编译绘制并严格回收全部 GPU 资源，同时对不合法载荷返回明确错误而绝不 panic。
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -118,15 +118,24 @@ fn stage3c1_all_22_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
             shader.name
         );
 
-        let wgsl = shader
-            .wgsl
-            .unwrap_or_else(|| panic!("{}: transitional WGSL must be present", shader.name));
-        assert_eq!(
-            compute_sha256(normalize_lf(wgsl).as_bytes()),
-            shader.wgsl_sha256,
-            "{}: embedded WGSL SHA-256 mismatch",
+        #[cfg(target_os = "windows")]
+        assert!(
+            shader.wgsl.is_none(),
+            "{}: Windows binaries must not embed WGSL source strings",
             shader.name
         );
+        #[cfg(not(target_os = "windows"))]
+        {
+            let wgsl = shader
+                .wgsl
+                .unwrap_or_else(|| panic!("{}: transitional WGSL must be present", shader.name));
+            assert_eq!(
+                compute_sha256(normalize_lf(wgsl).as_bytes()),
+                shader.wgsl_sha256,
+                "{}: embedded WGSL SHA-256 mismatch",
+                shader.name
+            );
+        }
 
         // 1. DXIL: verify every entry's retail DXBC checksum, SHA-256, PSV0 contract, and platform embedding.
         assert!(
@@ -342,7 +351,7 @@ fn stage3c1_all_22_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
 }
 
 #[test]
-fn stage3c1_wgpu_device_compiles_and_draws_with_aot_shader_payload_and_rejects_wgsl_less_aot() {
+fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejects_invalid_aot() {
     let Some(ctx) = context() else {
         return;
     };
@@ -371,9 +380,9 @@ fn stage3c1_wgpu_device_compiles_and_draws_with_aot_shader_payload_and_rejects_w
         })
         .expect("vp bgl");
 
-    // 1. Negative contracts: WGSL-less Aot payload and raw Dxil payload must cleanly error without panic.
-    let no_wgsl = AotShaderPayload {
-        name: "sdf_clear_no_wgsl",
+    // 1. Negative contracts: empty Aot payload and wrong-backend shader payloads must cleanly error without panic.
+    let empty_aot = AotShaderPayload {
+        name: "sdf_clear_empty_aot",
         dxil_vs: None,
         dxil_ps: None,
         dxil_cs: None,
@@ -381,14 +390,14 @@ fn stage3c1_wgpu_device_compiles_and_draws_with_aot_shader_payload_and_rejects_w
         spirv: None,
         wgsl: None,
     };
-    let err_no_wgsl = dev
+    let err_empty = dev
         .create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("stage3c1 no wgsl"),
+            label: Some("stage3c1 empty aot"),
             bind_slot_layouts: &[vp_bgl],
             root_constants_bytes: 0,
             shader: ShaderModuleDescriptor {
-                label: Some("stage3c1 no wgsl"),
-                source: ShaderSourcePayload::Aot(no_wgsl),
+                label: Some("stage3c1 empty aot"),
+                source: ShaderSourcePayload::Aot(empty_aot),
                 vertex_entry: Some("vs_clear"),
                 fragment_entry: Some("fs_clear"),
                 compute_entry: None,
@@ -404,38 +413,79 @@ fn stage3c1_wgpu_device_compiles_and_draws_with_aot_shader_payload_and_rejects_w
             depth_stencil: None,
         })
         .unwrap_err();
+    #[cfg(target_os = "windows")]
     assert!(
-        matches!(err_no_wgsl, GpuError::UnsupportedFeature { .. }),
-        "expected UnsupportedFeature for WGSL-less AOT on wgpu adapter, got {err_no_wgsl:?}"
+        matches!(err_empty, GpuError::ShaderBundleInvalid { .. }),
+        "expected ShaderBundleInvalid for DXIL-less AOT on Windows Dx12Device, got {err_empty:?}"
+    );
+    #[cfg(not(target_os = "windows"))]
+    assert!(
+        matches!(err_empty, GpuError::UnsupportedFeature { .. }),
+        "expected UnsupportedFeature for WGSL-less AOT on non-Windows adapter, got {err_empty:?}"
     );
 
-    let err_dxil = dev
-        .create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("stage3c1 raw dxil"),
-            bind_slot_layouts: &[vp_bgl],
-            root_constants_bytes: 0,
-            shader: ShaderModuleDescriptor {
+    #[cfg(target_os = "windows")]
+    {
+        let err_wgsl = dev
+            .create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("stage3c1 raw wgsl"),
+                bind_slot_layouts: &[vp_bgl],
+                root_constants_bytes: 0,
+                shader: ShaderModuleDescriptor {
+                    label: Some("stage3c1 raw wgsl"),
+                    source: ShaderSourcePayload::Wgsl(
+                        "@vertex fn vs_clear() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+                    ),
+                    vertex_entry: Some("vs_clear"),
+                    fragment_entry: None,
+                    compute_entry: None,
+                    sha256: None,
+                },
+                vertex_buffers: &[],
+                topology: PrimitiveTopology::TriangleList,
+                color_targets: &[ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Replace,
+                    write_mask: ColorWrites::ALL,
+                }],
+                depth_stencil: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_wgsl, GpuError::ShaderBundleInvalid { .. }),
+            "expected ShaderBundleInvalid for runtime WGSL on Windows Dx12Device, got {err_wgsl:?}"
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let err_dxil = dev
+            .create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some("stage3c1 raw dxil"),
-                source: ShaderSourcePayload::Dxil(&[]),
-                vertex_entry: Some("vs_clear"),
-                fragment_entry: Some("fs_clear"),
-                compute_entry: None,
-                sha256: None,
-            },
-            vertex_buffers: &[],
-            topology: PrimitiveTopology::TriangleList,
-            color_targets: &[ColorTargetState {
-                format: TextureFormat::Rgba8Unorm,
-                blend: BlendMode::Replace,
-                write_mask: ColorWrites::ALL,
-            }],
-            depth_stencil: None,
-        })
-        .unwrap_err();
-    assert!(
-        matches!(err_dxil, GpuError::UnsupportedFeature { .. }),
-        "expected UnsupportedFeature for raw DXIL on wgpu adapter, got {err_dxil:?}"
-    );
+                bind_slot_layouts: &[vp_bgl],
+                root_constants_bytes: 0,
+                shader: ShaderModuleDescriptor {
+                    label: Some("stage3c1 raw dxil"),
+                    source: ShaderSourcePayload::Dxil(&[]),
+                    vertex_entry: Some("vs_clear"),
+                    fragment_entry: Some("fs_clear"),
+                    compute_entry: None,
+                    sha256: None,
+                },
+                vertex_buffers: &[],
+                topology: PrimitiveTopology::TriangleList,
+                color_targets: &[ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: BlendMode::Replace,
+                    write_mask: ColorWrites::ALL,
+                }],
+                depth_stencil: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_dxil, GpuError::UnsupportedFeature { .. }),
+            "expected UnsupportedFeature for raw DXIL on non-Windows adapter, got {err_dxil:?}"
+        );
+    }
 
     // 2. Positive contract: compile and render with real ShaderSourcePayload::Aot(SDF_CLEAR).
     let pipe = dev

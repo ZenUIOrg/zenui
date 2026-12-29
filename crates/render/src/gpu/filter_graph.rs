@@ -26,6 +26,7 @@ use crate::layout::geometry::Rect;
 use crate::paint::{PaintFrame, ResolvedFilterSlot};
 use crate::scene::{ClipId, DisplayItem, DisplayPayload, EffectId, PropertyTrees};
 
+use super::PlatformDevice;
 use super::filter_pipeline::{AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, FilterPipelines};
 #[cfg(test)]
 use super::filter_pipeline::{FilterPassKind, UniformStaging, compute_gaussian_weights};
@@ -38,7 +39,6 @@ use super::native_paint_sink::NativeGpuPaintSink;
 use super::native_vector_engine::{NativeVectorEngine, collect_external_textures};
 use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::ImageTextureCache;
-use super::wgpu_backend::WgpuDevice;
 
 /// 滤镜离屏图集专用 `TextureId` 高位保留段，与用户图像 `ImageHandle` 单调递增编号永久隔离。
 pub(super) const FILTER_ATLAS_TEXTURE_ID_BASE: u64 = 1_u64 << 63;
@@ -305,7 +305,7 @@ pub(crate) fn planned_resolved_filter_spans(
 /// 为当前帧中全部（或 `allowed_spans` 指定的）活跃 CSS `filter` / `mask` 效果组在单条 `recorder` 内执行自底向上 WGSL Render-Graph v3 合成。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_filter_graph<R: CommandRecorder>(
-    device: &WgpuDevice,
+    device: &PlatformDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
     max_filter_dims: (u32, u32),
@@ -368,7 +368,7 @@ pub(super) fn execute_filter_graph<R: CommandRecorder>(
 /// 供 `execute_filter_graph` 与 `backdrop_graph` 共用的单提交作用域离屏滤波/蒙版执行器。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_filter_graph_into<R: CommandRecorder>(
-    device: &WgpuDevice,
+    device: &PlatformDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
     max_filter_dims: (u32, u32),
