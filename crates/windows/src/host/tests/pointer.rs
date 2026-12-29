@@ -997,3 +997,329 @@ fn non_owner_mouse_down_during_touch_text_drag_does_not_reset_caret_blink() {
         "touch text drag must still complete selection after rejected foreign mouse down"
     );
 }
+
+#[test]
+fn foreign_and_non_primary_pointers_on_capturing_element_cannot_hijack_or_release_capture() {
+    let lost = Rc::new(Cell::new(0usize));
+    let moves = Rc::new(Cell::new(0usize));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows({
+            let lost = Rc::clone(&lost);
+            let moves = Rc::clone(&moves);
+            move |catalog| {
+                let lost = Rc::clone(&lost);
+                let moves = Rc::clone(&moves);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), move |_| {
+                    let lost = Rc::clone(&lost);
+                    let moves = Rc::clone(&moves);
+                    let cap_ref = element_ref();
+                    let down_cap = cap_ref;
+                    let up_rel = cap_ref;
+                    view! {
+                        <view style:padding={once(px(12.0))} style:gap={once(px(8.0))}>
+                            <view
+                                ref={cap_ref}
+                                aria:label="cap-target"
+                                style="height: 44px; width: 180px;"
+                                on:pointerdown={move |_event: &mut PointerEvent| {
+                                    let _ = down_cap.capture_pointer();
+                                }}
+                                on:pointerup={move |_event: &mut PointerEvent| {
+                                    let _ = up_rel.release_pointer();
+                                }}
+                                on:pointermove={move |_event: &mut PointerEvent| {
+                                    moves.set(moves.get() + 1);
+                                }}
+                                on:lostpointercapture={move |_event: &mut PointerEvent| {
+                                    lost.set(lost.get() + 1);
+                                }}
+                            >"Capture"</view>
+                            <view aria:label="outside" style="height: 44px; width: 180px;">"Out"</view>
+                        </view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render");
+    let cap_lp = public_label_center(&host, MAIN, "cap-target");
+    let out_lp = public_label_center(&host, MAIN, "outside");
+    let cap_phys = lparam_point(cap_lp);
+    let cap_id = host
+        .presentation(MAIN)
+        .expect("snapshot")
+        .find_label("cap-target")
+        .expect("cap-target")
+        .id();
+
+    // 1. 鼠标 id=1 按下并捕获 cap-target；异指针触控 id=2 直接命中 cap-target 按下/抬起，
+    //    绝不得劫持、覆盖或释放指针 1 的 Runtime 捕获。
+    mouse_msg(&mut host, WM_LBUTTONDOWN, 1, cap_lp);
+    assert_eq!(
+        host.runtime.pointer_capture_of(host.windows[MAIN].ctx),
+        Some(cap_id)
+    );
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Touch,
+        true,
+        cap_phys,
+        PointerButtons::NONE,
+        None,
+        0.9,
+    );
+    pointer_message(&mut host, WM_POINTERDOWN, 2);
+    pointer_message(&mut host, WM_POINTERUP, 2);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+    assert_eq!(
+        host.runtime.pointer_capture_of(host.windows[MAIN].ctx),
+        Some(cap_id),
+        "foreign pointer down/up on capturing element must not hijack or release owner capture"
+    );
+    assert_eq!(lost.get(), 0);
+
+    // 指针 1 移到 outside 时仍路由到捕获目标 cap-target，抬起后正常释放。
+    moves.set(0);
+    mouse_msg(&mut host, WM_MOUSEMOVE, 1, out_lp);
+    assert_eq!(moves.get(), 1);
+    mouse_msg(&mut host, WM_LBUTTONUP, 0, out_lp);
+    assert!(
+        host.runtime
+            .pointer_capture_of(host.windows[MAIN].ctx)
+            .is_none()
+    );
+
+    // 2. 空闲态下非主触控（primary=false）直接命中 cap-target 按下，绝不得泄漏 Runtime 捕获并冻结鼠标 hover。
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Touch,
+        false,
+        cap_phys,
+        PointerButtons::NONE,
+        None,
+        0.6,
+    );
+    pointer_message(&mut host, WM_POINTERDOWN, 2);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+    assert!(
+        host.runtime
+            .pointer_capture_of(host.windows[MAIN].ctx)
+            .is_none(),
+        "idle non-primary touch must not establish Runtime capture without Host ownership"
+    );
+}
+
+#[test]
+fn wm_cancelmode_routes_pointercancel_and_pancancel_once_and_drops_capture() {
+    let cancels = Rc::new(Cell::new(0usize));
+    let pan_cancels = Rc::new(Cell::new(0usize));
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows({
+            let cancels = Rc::clone(&cancels);
+            let pan_cancels = Rc::clone(&pan_cancels);
+            move |catalog| {
+                let cancels = Rc::clone(&cancels);
+                let pan_cancels = Rc::clone(&pan_cancels);
+                catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), move |_| {
+                    let cancels = Rc::clone(&cancels);
+                    let pan_cancels = Rc::clone(&pan_cancels);
+                    let drag_ref = element_ref();
+                    let down_cap = drag_ref;
+                    view! {
+                        <view
+                            ref={drag_ref}
+                            aria:label="draggable"
+                            style="height: 120px; width: 240px;"
+                            on:click={|| {}}
+                            on:pointerdown={move |_event: &mut PointerEvent| {
+                                let _ = down_cap.capture_pointer();
+                            }}
+                            on:pointercancel={move |_event: &mut PointerEvent| {
+                                cancels.set(cancels.get() + 1);
+                            }}
+                            on:pancancel={move |_event: &mut GestureEvent| {
+                                pan_cancels.set(pan_cancels.get() + 1);
+                            }}
+                        >"Drag"</view>
+                    }
+                })?;
+                Ok(())
+            }
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.render().expect("render");
+    let hwnd = host.hwnd(MAIN).expect("hwnd");
+    let center = public_label_center(&host, MAIN, "draggable");
+    let (cx, cy) = lparam_point(center);
+    let moved = LPARAM((((cy) as u16 as isize) << 16) | ((cx + 30) as u16 as isize));
+
+    mouse_msg(&mut host, WM_LBUTTONDOWN, 1, center);
+    mouse_msg(&mut host, WM_MOUSEMOVE, 1, moved);
+    assert_eq!(unsafe { GetCapture() }, hwnd);
+
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_CANCELMODE,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        cancels.get(),
+        1,
+        "WM_CANCELMODE must deliver pointercancel exactly once"
+    );
+    assert_eq!(
+        pan_cancels.get(),
+        1,
+        "WM_CANCELMODE must deliver pancancel exactly once"
+    );
+    assert!(host.windows[MAIN].active_pointer.is_none());
+    assert!(host.windows[MAIN].pressed.is_none());
+    assert_ne!(unsafe { GetCapture() }, hwnd);
+}
+
+#[test]
+fn multi_window_press_clears_peer_runtime_state_scopes_capture_release_and_hide_drops_capture() {
+    const AUX: &str = "aux";
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 180), |_| {
+                view! {
+                    <view style:padding={once(px(10.0))}>
+                        <text-input
+                            aria:label="main-edit"
+                            value={once("alpha beta".to_string())}
+                            style="height: 32px; width: 240px;"
+                        />
+                    </view>
+                }
+            })?;
+            catalog.window(WindowSpec::new(AUX).sized(320, 180), |_| {
+                view! {
+                    <view style:padding={once(px(10.0))}>
+                        <text-input
+                            aria:label="aux-edit"
+                            value={once("gamma delta".to_string())}
+                            style="height: 32px; width: 240px;"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    host.show(AUX).expect("show aux");
+    host.render().expect("render");
+    let hwnd_main = host.hwnd(MAIN).expect("hwnd main");
+    let hwnd_aux = host.hwnd(AUX).expect("hwnd aux");
+    let main_phys = lparam_point(public_label_center(&host, MAIN, "main-edit"));
+    let aux_scale = host.scene(AUX).expect("aux scene").viewport().scale();
+    let aux_id = host
+        .presentation(AUX)
+        .expect("aux snap")
+        .find_label("aux-edit")
+        .expect("aux-edit")
+        .id();
+    let aux_rect = host
+        .scene(AUX)
+        .expect("aux scene")
+        .node(aux_id)
+        .expect("rect")
+        .rect();
+    let aux_at = |dx: f32| {
+        let x = ((aux_rect.x + dx) * aux_scale).round() as i32;
+        let y = ((aux_rect.y + aux_rect.height * 0.5) * aux_scale).round() as i32;
+        LPARAM(((y as u16 as isize) << 16) | (x as u16 as isize))
+    };
+
+    // 1. Touch id=2 在 MAIN 的输入框建立 text_drag 与 OS 捕获。
+    set_test_pointer_full(
+        &mut host,
+        PointerType::Touch,
+        true,
+        main_phys,
+        PointerButtons::NONE,
+        None,
+        0.9,
+    );
+    pointer_message(&mut host, WM_POINTERDOWN, 2);
+    host.windows.get_mut(MAIN).expect("main").test_pointer = None;
+    assert_eq!(host.windows[MAIN].active_pointer_id(), Some(2));
+    assert_eq!(unsafe { GetCapture() }, hwnd_main);
+
+    // 2. 鼠标 id=1 直接在 AUX 的输入框按下并拖选：MAIN 的 Host/Runtime 状态必须同步收口，
+    //    AUX 必须顺利获得焦点与选区，且绝不因跨窗残留锁死。
+    send_msg_in(
+        &mut host,
+        AUX,
+        MSG {
+            message: WM_LBUTTONDOWN,
+            wParam: WPARAM(1),
+            lParam: aux_at(8.0),
+            ..Default::default()
+        },
+    );
+    assert!(host.windows[MAIN].active_pointer.is_none());
+    assert!(host.windows[MAIN].text_drag.is_none());
+    assert_eq!(host.windows[AUX].active_pointer_id(), Some(1));
+    assert_eq!(unsafe { GetCapture() }, hwnd_aux);
+
+    // 3. 即使 MAIN 带有延迟 release_capture 标志，其后续消息也绝不得误释 AUX 持有的 OS 捕获。
+    host.windows.get_mut(MAIN).expect("main").release_capture = true;
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_TIMER,
+            wParam: WPARAM(0),
+            ..Default::default()
+        },
+    );
+    assert!(
+        !host.windows[MAIN].release_capture,
+        "stale release_capture flag on MAIN must be drained"
+    );
+    assert_eq!(
+        unsafe { GetCapture() },
+        hwnd_aux,
+        "draining stale release_capture on MAIN must never release AUX's active Win32 capture"
+    );
+
+    send_msg_in(
+        &mut host,
+        AUX,
+        MSG {
+            message: WM_MOUSEMOVE,
+            wParam: WPARAM(1),
+            lParam: aux_at(110.0),
+            ..Default::default()
+        },
+    );
+    let aux_sel = host
+        .presentation(AUX)
+        .expect("aux snap")
+        .find_label("aux-edit")
+        .expect("aux-edit")
+        .edit()
+        .expect("edit")
+        .selection();
+    assert!(
+        aux_sel.is_some_and(|(a, b)| b > a),
+        "AUX mouse drag must select text cleanly after taking over from MAIN touch drag"
+    );
+
+    // 4. 隐藏模式下调用 `Host::hide(AUX)` 必须同步释放 AUX 持有的 OS 捕获。
+    host.hide(AUX).expect("hide aux");
+    assert_ne!(
+        unsafe { GetCapture() },
+        hwnd_aux,
+        "Host::hide in hidden mode must release Win32 capture held by the hidden window"
+    );
+}

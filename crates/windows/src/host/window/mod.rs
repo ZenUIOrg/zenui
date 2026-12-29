@@ -392,6 +392,7 @@ impl Host {
         // 隐藏后不再有动画帧唤醒：丢弃退出/保留记录，并丢掉快照基线。
         // 已提交场景仍可读（隐藏诊断与滚动读数），但显示后的第一帧必须
         // 从当前快照重建，不能复用隐藏前的退出记录或旧树。
+        let hide_hwnd = self.windows.get(ctx.key()).map(WindowHost::hwnd);
         if let Some(window) = self.windows.get_mut(ctx.key()) {
             window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
@@ -413,6 +414,15 @@ impl Host {
             window.last_geom_sync = None;
             window.last_interaction_key = None;
             window.paint_requested = true;
+        }
+        if let Some(hwnd) = hide_hwnd {
+            // 隐藏模式下不经过 `ShowWindow(SW_HIDE)`；若该窗口仍持有 OS 捕获，此处显式释放以保持与 `active_pointer` 对称。
+            // 安全：仅当本窗口仍持有线程捕获时释放，且在禁止重入区间执行。
+            self.without_routing(None, |_| unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            });
         }
         self.sync_vblank_state();
         self.redrive_deferred_deliveries()?;
@@ -1053,13 +1063,16 @@ impl Host {
             return;
         };
         let result = self.with_window(key, |host, window| {
-            let active = window.active_pointer.take().is_some();
+            let active = window.active_pointer.take();
             let scrollbar = host.abort_scrollbar_drag(window);
-            let text_drag = window.text_drag.take().is_some();
+            let text_drag = window.text_drag.take();
             let pressed = window.pressed.take().is_some();
-            if active || scrollbar || text_drag || pressed {
+            if active.is_some() || scrollbar || text_drag.is_some() || pressed {
                 window.release_capture = true;
                 window.pointer_buttons = zenui_runtime::PointerButtons::NONE;
+                // 先向 Runtime 派发 `Cancel`（触发 `on:pointercancel` / `on:pancancel` / `on:pinchcancel`），
+                // 再释放捕获；后续 `DefWindowProcW(WM_CANCELMODE)` 补发 `WM_CAPTURECHANGED` 时不会重复取消。
+                host.cancel_aborted_pointer(window, active, pressed, text_drag);
                 let _ = host.runtime.release_pointer_capture_of(window.ctx);
                 window.paint_requested = true;
                 crate::host::gpu::request_repaint(window);
@@ -1224,18 +1237,36 @@ impl Host {
     }
 
     pub(super) fn clear_pressed_except(&mut self, key: &'static str) {
+        let mut stale_peers = Vec::new();
         for (other_key, other) in &mut self.windows {
             if *other_key == key {
                 continue;
             }
-            let active = other.active_pointer.take().is_some();
+            let active = other.active_pointer.take();
             let pressed = other.pressed.take().is_some();
-            let text_drag = other.text_drag.take().is_some();
+            let text_drag = other.text_drag.take();
             let drag = crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, other);
-            if active || pressed || text_drag || drag {
+            let has_rt_capture = self.runtime.pointer_capture_of(other.ctx).is_some();
+            if active.is_some() || pressed || text_drag.is_some() || drag || has_rt_capture {
                 other.pointer_buttons = zenui_runtime::PointerButtons::NONE;
+                other.release_capture = false;
                 other.paint_requested = true;
+                stale_peers.push((*other_key, other.hwnd(), active, pressed, text_drag));
             }
+        }
+        for (other_key, other_hwnd, active, pressed, text_drag) in stale_peers {
+            // 安全：在另一窗口即将接管捕获前，仅释放仍属于旧对端窗口的 OS 捕获，避免抑制 `WM_CAPTURECHANGED` 后留下僵尸状态。
+            self.without_routing(None, |_| unsafe {
+                if GetCapture() == other_hwnd {
+                    let _ = ReleaseCapture();
+                }
+            });
+            let _ = self.with_window(other_key, |host, other| {
+                host.cancel_aborted_pointer(other, active, pressed, text_drag);
+                let _ = host.runtime.release_pointer_capture_of(other.ctx);
+                host.refresh_cursor(other);
+                Ok(())
+            });
         }
     }
 

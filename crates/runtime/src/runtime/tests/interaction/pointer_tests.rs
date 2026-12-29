@@ -584,6 +584,8 @@ fn foreign_pointer_move_preserves_capture_hover_and_foreign_cancel_preserves_pan
     let pan_cancels = Rc::new(Cell::new(0usize));
     let pan_moves = Rc::new(Cell::new(0usize));
     let mut app = Runtime::with_clock(FakeClock::new());
+    let lost_cap = Rc::new(Cell::new(0usize));
+    let lost_cap_h = Rc::clone(&lost_cap);
     app.mount({
         let leaves_a = Rc::clone(&leaves_a);
         let enters_b = Rc::clone(&enters_b);
@@ -594,8 +596,10 @@ fn foreign_pointer_move_preserves_capture_hover_and_foreign_cancel_preserves_pan
             let enters_b = Rc::clone(&enters_b);
             let pan_cancels = Rc::clone(&pan_cancels);
             let pan_moves = Rc::clone(&pan_moves);
+            let lost_cap_h = Rc::clone(&lost_cap_h);
             let target_a = element_ref();
             let down_cap = target_a;
+            let up_rel = target_a;
             view! {
                 <view>
                     <view
@@ -603,6 +607,12 @@ fn foreign_pointer_move_preserves_capture_hover_and_foreign_cancel_preserves_pan
                         aria:label="box-a"
                         on:pointerdown={move |_event: &mut PointerEvent| {
                             let _ = down_cap.capture_pointer();
+                        }}
+                        on:pointerup={move |_event: &mut PointerEvent| {
+                            let _ = up_rel.release_pointer();
+                        }}
+                        on:lostpointercapture={move |_event: &mut PointerEvent| {
+                            lost_cap_h.set(lost_cap_h.get() + 1);
                         }}
                         on:pointerleave={move |_event: &mut PointerEvent| {
                             leaves_a.set(leaves_a.get() + 1);
@@ -643,6 +653,37 @@ fn foreign_pointer_move_preserves_capture_hover_and_foreign_cancel_preserves_pan
         .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
     )
     .expect("pan start");
+
+    // 异指针 2（无论 primary=true/false）在 box-a 按下/抬起：不得覆盖或释放指针 1 的捕获。
+    for primary in [false, true] {
+        app.dispatch_pointer(
+            PointerInput::new(
+                PointerEventKind::Down,
+                2,
+                PointerType::Touch,
+                Point::new(10.0, 10.0),
+            )
+            .with_primary(primary)
+            .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+        )
+        .expect("foreign down on cap");
+        app.dispatch_pointer(
+            PointerInput::new(
+                PointerEventKind::Up,
+                2,
+                PointerType::Touch,
+                Point::new(10.0, 10.0),
+            )
+            .with_primary(primary)
+            .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+        )
+        .expect("foreign up on cap");
+    }
+    assert_eq!(
+        lost_cap.get(),
+        0,
+        "foreign pointer down/up must not steal or release capture"
+    );
 
     // 异指针 2（哪怕 primary=true）移动到 box-b：捕获期间不得触发 box-a leave 或 box-b enter。
     app.dispatch_pointer(

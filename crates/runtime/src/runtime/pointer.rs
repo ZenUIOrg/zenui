@@ -412,8 +412,16 @@ impl State {
         let Some(active) = self.pointer.active.as_ref() else {
             return false;
         };
-        // 捕获只在按下/移动序列内建立；up/cancel 已经结束这次交互。
-        if !matches!(active.kind, PointerEventKind::Down | PointerEventKind::Move) {
+        // 捕获只允许主/归属指针在按下或移动序列内建立，且不得覆盖其它指针持有的有效捕获。
+        if !active.primary
+            || !matches!(active.kind, PointerEventKind::Down | PointerEventKind::Move)
+            || self.pointer.capture.as_ref().is_some_and(|c| {
+                c.pointer_id != active.id
+                    && self.element_is_current(c.element, c.node)
+                    && !self.element_effectively_disabled(c.element)
+                    && !self.element_is_inert_for_pointer(c.element)
+            })
+        {
             return false;
         }
         let Some(element) = self.element_slot(node) else {
@@ -446,18 +454,12 @@ impl State {
         true
     }
 
-    /// 释放指定节点的捕获；只影响当前捕获目标，返回被释放的捕获记录以便派发 `lostpointercapture`。
+    /// 释放指定节点的捕获；指针事件内仅允许当前归属指针释放，返回捕获记录以便派发 `lostpointercapture`。
     pub(crate) fn settle_release_pointer(&mut self, node: NodeId) -> Option<PointerCapture> {
-        if self
-            .pointer
+        let active_id = self.pointer.active.as_ref().map(|active| active.id);
+        self.pointer
             .capture
-            .as_ref()
-            .is_some_and(|capture| capture.node == node)
-        {
-            self.pointer.capture.take()
-        } else {
-            None
-        }
+            .take_if(|c| c.node == node && active_id.is_none_or(|id| id == c.pointer_id))
     }
 }
 

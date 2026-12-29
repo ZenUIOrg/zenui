@@ -192,14 +192,14 @@ impl Host {
         if focus && window.window_focused {
             self.reset_caret_blink(window);
         }
-        // 同指针新的非滚动条按下（含右键/中键）与 Runtime `clear_text_press_for` 同步清除旧按压与拖选。
-        window.active_pointer = None;
+        // 同指针新的非滚动条按下（含右键/中键）与 Runtime `clear_text_press_for` 同步清除旧按压与拖选；
+        // 即将建立线程级捕获，无论主键还是次键/中键都先收口其它窗口的活动会话。
+        if window.active_pointer.take().is_some() {
+            window.release_capture = true;
+        }
         window.pressed = None;
         window.text_drag = None;
-        if focus {
-            // 一次主指针按下只属于一个窗口；其它窗口的按压与拖选瞬态立即结束。
-            self.clear_pressed_except(window.ctx.key());
-        }
+        self.clear_pressed_except(window.ctx.key());
         window.char_suppression = None;
         window.hover_convergence.unlock_if_point_differs(point);
         window.pointer = Some(point);
@@ -718,7 +718,7 @@ impl Host {
             self.refresh_cursor(window);
             self.forward_long_press_menu(window);
         } else if idle_primary {
-            window.hovered = window
+            let next_hovered = window
                 .scene
                 .as_ref()
                 .and_then(|scene| hover_at(scene, point))
@@ -728,6 +728,10 @@ impl Host {
                         .node_effectively_disabled(*node)
                         .unwrap_or(true)
                 });
+            if next_hovered != window.hovered {
+                window.hovered = next_hovered;
+                window.paint_requested = true;
+            }
             self.refresh_cursor(window);
         }
         Ok(())
@@ -1086,15 +1090,15 @@ impl Host {
         Ok(())
     }
 
-    /// `WM_POINTERCAPTURECHANGED`：仅当丢失捕获的指针属于当前活动按压/拖动或当前空闲时才收口。
+    /// `WM_POINTERCAPTURECHANGED`：仅当丢失捕获的指针属于当前活动按压/拖动或存在活动 Runtime 捕获时才收口。
     pub(super) fn pointer_capture_lost(
         &mut self,
         window: &mut WindowHost,
         pointer_id: u32,
     ) -> Result<(), HostError> {
-        if window
-            .active_pointer_id()
-            .is_some_and(|id| id != pointer_id)
+        let active_id = window.active_pointer_id();
+        if active_id.is_some_and(|id| id != pointer_id)
+            || (active_id.is_none() && self.runtime.pointer_capture_of(window.ctx).is_none())
         {
             return Ok(());
         }
@@ -1104,6 +1108,30 @@ impl Host {
     /// 捕获丢失（例如系统抢走指针）：结束活动按压、文本拖选与 thumb 拖动，释放 runtime 捕获。
     pub(super) fn capture_lost(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         self.capture_lost_inner(window, true)
+    }
+
+    /// 异常中止活动按压/拖选时统一向 Runtime 派发 `PointerEventKind::Cancel`（`capture_lost`、`cancel_mode` 与跨窗切换共用）。
+    pub(super) fn cancel_aborted_pointer(
+        &mut self,
+        window: &mut WindowHost,
+        active: Option<ActivePointer>,
+        pressed: bool,
+        text_drag: Option<TextDrag>,
+    ) {
+        if let Some(active) = active.filter(|active| active.routed_to_runtime) {
+            let position = window.pointer.unwrap_or(Point::ZERO);
+            let _ = self.dispatch_pointer_cancel(
+                window,
+                active.id,
+                active.pointer_type,
+                position,
+                true,
+            );
+        } else if pressed || text_drag.is_some() {
+            let id = text_drag.map_or(PointerIdentity::MOUSE.id, |drag| drag.pointer_id);
+            let position = window.pointer.unwrap_or(Point::ZERO);
+            let _ = self.dispatch_pointer_cancel(window, id, PointerType::Mouse, position, true);
+        }
     }
 
     fn capture_lost_inner(
@@ -1129,20 +1157,7 @@ impl Host {
         } else if had_active {
             window.release_capture = true;
         }
-        if let Some(active) = active.filter(|active| active.routed_to_runtime) {
-            let position = window.pointer.unwrap_or(Point::ZERO);
-            let _ = self.dispatch_pointer_cancel(
-                window,
-                active.id,
-                active.pointer_type,
-                position,
-                true,
-            );
-        } else if pressed || text_drag.is_some() {
-            let id = text_drag.map_or(PointerIdentity::MOUSE.id, |drag| drag.pointer_id);
-            let position = window.pointer.unwrap_or(Point::ZERO);
-            let _ = self.dispatch_pointer_cancel(window, id, PointerType::Mouse, position, true);
-        }
+        self.cancel_aborted_pointer(window, active, pressed, text_drag);
         if had_active || had_runtime_capture || had_keyboard_press {
             let _ = self.runtime.release_pointer_capture_of(window.ctx);
             window.paint_requested = true;

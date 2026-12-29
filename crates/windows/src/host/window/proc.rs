@@ -557,8 +557,8 @@ pub(super) unsafe extern "system" fn wndproc(
             let result = unsafe { call_def_window_proc(hwnd, message, wparam, lparam) };
             // 若当前并未持有 OS 捕获（例如触控拖动或系统已提前收回捕获），`DefWindowProcW`
             // 不会补发 `WM_CAPTURECHANGED`；必须在这里排空延迟捕获释放标志，杜绝泄漏到下一次按下。
-            if unsafe { take_capture_release(hwnd) } {
-                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+            if unsafe { take_capture_release(hwnd) && GetCapture() == hwnd } {
+                // 安全：仅当本窗口仍持有线程捕获时释放，防止跨窗延迟标志误杀另一窗口的活动捕获。
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -818,8 +818,8 @@ pub(super) unsafe extern "system" fn wndproc(
                     host.handle_message(hwnd, message, wparam, lparam);
                 });
             }
-            if unsafe { take_capture_release(hwnd) } {
-                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+            if unsafe { take_capture_release(hwnd) && GetCapture() == hwnd } {
+                // 安全：仅当本窗口仍持有线程捕获时释放，防止跨窗延迟标志误杀另一窗口的活动捕获。
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -846,8 +846,8 @@ pub(super) unsafe extern "system" fn wndproc(
                 })
             };
             // 捕获释放在借出结束后进行；`ReleaseCapture` 同步送出 `WM_CAPTURECHANGED`。
-            if unsafe { take_capture_release(hwnd) } {
-                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+            if unsafe { take_capture_release(hwnd) && GetCapture() == hwnd } {
+                // 安全：仅当本窗口仍持有线程捕获时释放，防止跨窗延迟标志误杀另一窗口的活动捕获。
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -865,8 +865,8 @@ pub(super) unsafe extern "system" fn wndproc(
             };
             // 捕获释放在借出结束后进行；`ReleaseCapture` 同步送出
             // `WM_CAPTURECHANGED`，嵌套的 `with_host` 不能与外层引用重叠。
-            if unsafe { take_capture_release(hwnd) } {
-                // 安全：释放本窗口的指针捕获；没有捕获时同样安全。
+            if unsafe { take_capture_release(hwnd) && GetCapture() == hwnd } {
+                // 安全：仅当本窗口仍持有线程捕获时释放，防止跨窗延迟标志误杀另一窗口的活动捕获。
                 unsafe {
                     let _ = ReleaseCapture();
                 }

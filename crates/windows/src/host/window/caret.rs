@@ -159,6 +159,19 @@ impl Host {
                     self.clear_window_focus_without_runtime(&mut window);
                     self.windows.insert(key, window);
                 }
+                // `sync_native_window_focus` 运行在 `wndproc` 之外；立即排空该窗口的延迟释放捕获标志，
+                // 避免句柄保留僵尸捕获或在后续消息中误释另一窗口的活动捕获。
+                let release_hwnd = self.windows.get_mut(key).and_then(|window| {
+                    std::mem::take(&mut window.release_capture).then(|| window.hwnd())
+                });
+                if let Some(hwnd) = release_hwnd {
+                    // 安全：仅当本窗口仍持有线程捕获时释放，且在禁止重入区间避免同步 `WM_CAPTURECHANGED` 重入。
+                    self.without_routing(None, |_| unsafe {
+                        if GetCapture() == hwnd {
+                            let _ = ReleaseCapture();
+                        }
+                    });
+                }
             }
         }
         match first_error {

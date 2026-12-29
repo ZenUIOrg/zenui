@@ -265,13 +265,14 @@ impl Runtime {
                 focusable.map(|element| with_state(|state| state.elements[element].id));
             let tree = with_state(|state| state.tree_for_element(element))
                 .ok_or(DispatchError::StaleNode(node))?;
-            // 并发第二指针按下时不得抢夺或清空第一指针正在进行的文本拖选/焦点序列。
+            // 并发第二指针按下时不得抢夺或清空第一指针在同树存活输入框上正在进行的文本拖选/焦点序列。
             if let Some(pid) = pointer_id
                 && with_state(|state| {
-                    state
-                        .pointer
-                        .text_press
-                        .is_some_and(|press| press.pointer_id.is_some_and(|owner| owner != pid))
+                    state.pointer.text_press.is_some_and(|press| {
+                        press.pointer_id.is_some_and(|owner| owner != pid)
+                            && state.element_is_current(press.element, press.node)
+                            && state.tree_for_element(press.element) == Some(tree)
+                    })
                 })
             {
                 return Ok(TurnReport::default());
