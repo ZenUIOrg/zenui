@@ -151,15 +151,25 @@ impl Drop for Dx12SurfaceFrame {
 
 /// 原生 DXGI `FLIP_SEQUENTIAL` 呈现表面（支持 DirectComposition 与 HWND 两种创建路径）。
 pub struct Dx12Surface {
-    /// 字段顺序不可调换：`back_buffers` 先于 `swap_chain` 释放，`swap_chain` 先于 `waitable` 与 `device` 释放。
+    /// 字段顺序不可调换：`back_buffers` 与 `waitable` 先于 `swap_chain` 释放，`swap_chain` 先于 `device` 释放。
     back_buffers: Vec<ID3D12Resource>,
-    swap_chain: IDXGISwapChain3,
     waitable: WaitableHandle,
+    swap_chain: IDXGISwapChain3,
     /// 当前是否已为下一帧持有 1 枚 DXGI 帧延迟信号量许可（幂等防重入且在 `OCCLUDED`/错误时保留）。
     frame_latency_permit_held: bool,
     config: SurfaceConfig,
     damage_tracker: FlipSequentialDamageTracker,
     device: Dx12Device,
+}
+
+impl Drop for Dx12Surface {
+    fn drop(&mut self) {
+        // 释放后备缓冲、可等待句柄与交换链前先排空设备命令队列，确保在途 `Present1` 与状态迁移不再引用后备缓冲。
+        if self.device.poll_device_loss().is_none() {
+            let _ = self.device.signal_and_wait_fence(5_000);
+        }
+        self.back_buffers.clear();
+    }
 }
 
 impl Dx12Surface {
@@ -219,16 +229,16 @@ impl Dx12Surface {
     ) -> Result<Self, GpuError> {
         let waitable = WaitableHandle::from_swap_chain(&swap_chain, config.buffer_count)?;
         let mut surface = Self {
-            device,
-            swap_chain,
+            back_buffers: Vec::new(),
             waitable,
+            swap_chain,
             frame_latency_permit_held: false,
             config,
-            back_buffers: Vec::new(),
             damage_tracker: FlipSequentialDamageTracker::new(
                 config.buffer_count as usize,
                 FlipSequentialPolicy::default(),
             ),
+            device,
         };
         surface.apply_color_space(&config)?;
         surface.refresh_back_buffers()?;
@@ -778,6 +788,8 @@ mod tests {
 
             mark("1:create_for_composition");
             let Ok(mut surface) = Dx12Surface::create_for_composition(&dev, cfg) else {
+                mark("1:drop_device_after_create_err");
+                drop(dev);
                 mark("done");
                 return;
             };
@@ -955,16 +967,27 @@ mod tests {
             mark("12:drop_surface");
             drop(surface);
             assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
+            mark("13:drop_clock");
+            drop(clock);
+            mark("14:drop_device");
+            drop(dev);
             mark("done");
         });
 
         let mut last_step = String::from("spawn");
+        let mut probe_info = String::from("not_run");
         loop {
             match rx.recv_timeout(Duration::from_secs(15)) {
                 Ok(step) if step == "done" => break,
+                Ok(step) if step.starts_with("8:probe_result ") => {
+                    probe_info = step.clone();
+                    last_step = step;
+                }
                 Ok(step) => last_step = step,
                 Err(RecvTimeoutError::Timeout) => {
-                    panic!("surface_composition test stalled >15s inside step `{last_step}`");
+                    panic!(
+                        "surface_composition test stalled >15s inside step `{last_step}` (probe: `{probe_info}`)"
+                    );
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
