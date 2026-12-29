@@ -46,9 +46,14 @@ const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENC
 /// 封装 `IDXGISwapChain2::GetFrameLatencyWaitableObject` 返回的内核句柄，析构时自动 `CloseHandle`。
 struct WaitableHandle(HANDLE);
 
+// SAFETY: Win32 可等待内核事件/信号量句柄可安全跨线程传递，且其状态访问受 `Dx12Surface` 独占借用保护。
+unsafe impl Send for WaitableHandle {}
+// SAFETY: `WaitForSingleObject` 对只读内核句柄线程安全。
+unsafe impl Sync for WaitableHandle {}
+
 impl WaitableHandle {
     fn from_swap_chain(swap_chain: &IDXGISwapChain3, buffer_count: u32) -> Result<Self, GpuError> {
-        let max_latency = buffer_count.saturating_sub(1).clamp(1, 16);
+        let max_latency = max_frame_latency_for(buffer_count);
         // SAFETY: `swap_chain` 带 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 创建，
         // `SetMaximumFrameLatency` 与 `GetFrameLatencyWaitableObject` 均合法。
         let handle = unsafe {
@@ -96,6 +101,17 @@ impl Drop for WaitableHandle {
     }
 }
 
+const fn max_frame_latency_for(buffer_count: u32) -> u32 {
+    let latency = buffer_count.saturating_sub(1);
+    if latency < 1 {
+        1
+    } else if latency > 16 {
+        16
+    } else {
+        latency
+    }
+}
+
 /// 已获取的单帧交换链后备缓冲句柄；离开作用域前未调用 `present` 时自动回收句柄表槽位。
 pub struct Dx12SurfaceFrame {
     device: Dx12Device,
@@ -138,7 +154,9 @@ pub struct Dx12Surface {
     /// 字段顺序不可调换：`back_buffers` 先于 `swap_chain` 释放，`swap_chain` 先于 `waitable` 与 `device` 释放。
     back_buffers: Vec<ID3D12Resource>,
     swap_chain: IDXGISwapChain3,
-    waitable: Option<WaitableHandle>,
+    waitable: WaitableHandle,
+    /// 当前是否已为下一帧持有 1 枚 DXGI 帧延迟信号量许可（幂等防重入且在 `OCCLUDED`/错误时保留）。
+    frame_latency_permit_held: bool,
     config: SurfaceConfig,
     damage_tracker: FlipSequentialDamageTracker,
     device: Dx12Device,
@@ -203,7 +221,8 @@ impl Dx12Surface {
         let mut surface = Self {
             device,
             swap_chain,
-            waitable: Some(waitable),
+            waitable,
+            frame_latency_permit_held: false,
             config,
             back_buffers: Vec::new(),
             damage_tracker: FlipSequentialDamageTracker::new(
@@ -217,11 +236,18 @@ impl Dx12Surface {
     }
 
     /// 显式有界等待 DXGI 帧延迟信号量（`true` 表示翻转队列已有空闲槽位，`false` 表示超时）。
-    pub fn wait_for_frame_latency(&self, timeout_ms: u32) -> Result<bool, GpuError> {
-        match self.waitable.as_ref() {
-            Some(handle) => handle.wait(timeout_ms),
-            None => Ok(true),
+    ///
+    /// 本方法幂等记录已获取的帧延迟许可；同一帧后续调用 `present` / `present_with_damage`
+    /// 会直接消费该许可而不再重复扣除内核信号量，避免双重等待导致的永久饥饿。
+    pub fn wait_for_frame_latency(&mut self, timeout_ms: u32) -> Result<bool, GpuError> {
+        if self.frame_latency_permit_held {
+            return Ok(true);
         }
+        let acquired = self.waitable.wait(timeout_ms)?;
+        if acquired {
+            self.frame_latency_permit_held = true;
+        }
+        Ok(acquired)
     }
 
     /// 返回底层 `IDXGISwapChain3` 引用（供宿主绑定至 `IDCompositionVisual::SetContent`）。
@@ -311,6 +337,12 @@ impl Dx12Surface {
                 ),
             });
         }
+        if sync_interval > 4 {
+            drop(frame);
+            return Err(GpuError::InvalidDescriptor {
+                message: format!("DXGI sync_interval {sync_interval} exceeds maximum 4"),
+            });
+        }
         let transition_res = self
             .device
             .ensure_texture_state_on_queue(frame.texture, D3D12_RESOURCE_STATE_PRESENT);
@@ -368,7 +400,8 @@ impl Dx12Surface {
         };
 
         // 严格遵守 DXGI 规范：`DXGI_PRESENT_DO_NOT_WAIT` 仅合法于 `sync_interval == 0`；
-        // `sync_interval >= 1` 先经可等待帧延迟对象执行有界门控，再以 `DXGI_PRESENT(0)` 呈现。
+        // `sync_interval >= 1` 先经可等待帧延迟对象执行幂等有界门控，再以 `DXGI_PRESENT(0)` 呈现。
+        // 仅在 `Present1` 返回 `S_OK` 真正入队翻转时才消耗许可，遇 `OCCLUDED`/错误保留许可以防信号量泄漏。
         let hr = if sync_interval == 0 {
             let deadline = Instant::now() + PRESENT_BACKPRESSURE_TIMEOUT_NOSYNC;
             let res = loop {
@@ -383,7 +416,11 @@ impl Dx12Surface {
                 std::thread::sleep(PRESENT_BACKPRESSURE_POLL_SLEEP);
             };
             if res == S_OK {
-                let _ = self.wait_for_frame_latency(0);
+                if self.frame_latency_permit_held {
+                    self.frame_latency_permit_held = false;
+                } else {
+                    let _ = self.waitable.wait(0);
+                }
             }
             res
         } else {
@@ -393,10 +430,14 @@ impl Dx12Surface {
                 return Ok(());
             }
             // SAFETY: `dxgi_params.pDirtyRects` 在 `Present1` 调用期间存活且数量精确匹配。
-            unsafe {
+            let res = unsafe {
                 self.swap_chain
                     .Present1(sync_interval, DXGI_PRESENT(0), &dxgi_params)
+            };
+            if res == S_OK {
+                self.frame_latency_permit_held = false;
             }
+            res
         };
         if hr == DXGI_ERROR_WAS_STILL_DRAWING
             || hr == DXGI_STATUS_OCCLUDED
@@ -528,10 +569,10 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
             });
         }
         let prev_config = self.config;
-        self.waitable = None;
         self.back_buffers.clear();
 
         // SAFETY: 所有后备缓冲 COM 引用已清空且 GPU 队列已排空，保持 `SWAP_CHAIN_FLAGS` 安全调用 `ResizeBuffers`。
+        // `ResizeBuffers` 仅要求释放后备缓冲资源，不要求关闭可等待帧延迟对象句柄。
         let resize_res = unsafe {
             self.swap_chain.ResizeBuffers(
                 config.buffer_count,
@@ -542,15 +583,25 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
             )
         };
         if let Err(e) = resize_res {
-            self.waitable =
-                WaitableHandle::from_swap_chain(&self.swap_chain, prev_config.buffer_count).ok();
             let _ = self.refresh_back_buffers();
             return Err(map_win32_error("IDXGISwapChain::ResizeBuffers", e));
         }
 
-        // 在 `ResizeBuffers` 切换到新格式后再执行格式相关的 `CheckColorSpaceSupport` 与 `SetColorSpace1`；
-        // 若失败则回滚至旧配置并恢复后备缓冲引用，保证事务一致性。
-        if let Err(err) = self.apply_color_space(&config) {
+        // 在 `ResizeBuffers` 切换到新格式后再执行格式相关的 `CheckColorSpaceSupport`、`SetColorSpace1`
+        // 与延迟深度更新；任一失败均回滚至旧配置并恢复后备缓冲引用，保证完全事务一致性。
+        let post_resize = self.apply_color_space(&config).and_then(|()| {
+            if config.buffer_count != prev_config.buffer_count {
+                // SAFETY: `self.swap_chain` 带 `FRAME_LATENCY_WAITABLE_OBJECT` 标志创建，合法更新最大帧延迟。
+                unsafe {
+                    self.swap_chain
+                        .SetMaximumFrameLatency(max_frame_latency_for(config.buffer_count))
+                        .map_err(|e| map_win32_error("IDXGISwapChain2::SetMaximumFrameLatency", e))
+                }
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = post_resize {
             // SAFETY: 当前 `self.back_buffers` 为空，安全回滚交换链尺寸与格式至 `prev_config`。
             let _ = unsafe {
                 self.swap_chain.ResizeBuffers(
@@ -562,8 +613,6 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
                 )
             };
             let _ = self.apply_color_space(&prev_config);
-            self.waitable =
-                WaitableHandle::from_swap_chain(&self.swap_chain, prev_config.buffer_count).ok();
             let _ = self.refresh_back_buffers();
             self.damage_tracker
                 .reset_with_buffer_count(prev_config.buffer_count as usize);
@@ -573,10 +622,6 @@ impl RenderSurface<Dx12Device> for Dx12Surface {
         self.config = config;
         self.damage_tracker
             .reset_with_buffer_count(config.buffer_count as usize);
-        self.waitable = Some(WaitableHandle::from_swap_chain(
-            &self.swap_chain,
-            config.buffer_count,
-        )?);
         self.refresh_back_buffers()?;
         Ok(())
     }

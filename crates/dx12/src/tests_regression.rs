@@ -1131,55 +1131,48 @@ fn surface_composition_configure_rollback_and_full_then_partial_present() {
         .expect("submit unpresented");
     drop(f_dropped);
 
-    // 4. 验证 `sync_interval == 0` 连续非阻塞 `Present1(0, DXGI_PRESENT_DO_NOT_WAIT)`（超过 `BufferCount` 次
-    // 仍绝不阻塞，且每次 `SyncInterval == 0` 后状态机均保持未预热），随后重配复位帧延迟信号量。
+    // 4. 验证 `Dx12Surface: Send`、幂等 `wait_for_frame_latency`、越界 `sync_interval > 4` 拒收不漏许可，
+    // 以及 `BufferCount + 1` 次非阻塞 `Present1(0, DXGI_PRESENT_DO_NOT_WAIT)`（无头 CI 与桌面均绝不阻塞）。
+    fn assert_send<T: Send>() {}
+    assert_send::<Dx12Surface>();
+    let full_params = |sync_interval| PresentParams {
+        dirty_rects: &[],
+        sync_interval,
+    };
+    assert!(surface.wait_for_frame_latency(50).expect("first wait"));
+    assert!(surface.wait_for_frame_latency(0).expect("idempotent wait"));
+    let f_bad_sync = surface.acquire_next_frame().into_frame().expect("bad sync");
+    assert!(matches!(
+        surface.present(f_bad_sync, full_params(5)),
+        Err(GpuError::InvalidDescriptor { .. })
+    ));
     for _ in 0..=resized.buffer_count {
         let f = surface.acquire_next_frame().into_frame().expect("sync0");
-        surface
-            .present(
-                f,
-                PresentParams {
-                    dirty_rects: &[],
-                    sync_interval: 0,
-                },
-            )
-            .expect("sync0 present");
+        surface.present(f, full_params(0)).expect("sync0 present");
         assert!(!surface.damage_tracker().is_fully_warmed());
     }
     surface.configure(&dev, resized).expect("reconfigure reset");
 
     // 5. 仅在存在硬件显示适配器（具备活跃 DWM VBlank）时执行 `sync_interval == 1` 全帧预热 +
-    // `PresentPlan::Partial` 实机 `Present1(1, 0, pDirtyRects)`；纯无头 WARP CI VM 无显示器 VBlank，
-    // 未绑定视觉的 `Present1(1, 0)` 会在内核等待，状态机逻辑已由 `present_state::tests` 完整覆盖。
+    // `PresentPlan::Partial` 实机 `Present1(1, 0, pDirtyRects)`（含外部 `wait_for_frame_latency` 无双重扣减校验）。
     let has_hardware_display = zenui_gpu::RenderBackend::create_headless_device(
         &crate::Dx12Backend::default(),
         &zenui_gpu::DeviceRequest::default(),
     )
     .is_ok_and(|hw| !hw.adapter_info().fallback);
     if has_hardware_display {
-        let step = |surf: &mut Dx12Surface, dmg: &[RectU32], r_cur: &[RectU32]| -> bool {
-            let seq = surf.damage_tracker().present_seq();
-            let f = surf.acquire_next_frame().into_frame().expect("acquire");
-            if dmg.is_empty() && r_cur.is_empty() {
-                surf.present(
-                    f,
-                    PresentParams {
-                        dirty_rects: &[],
-                        sync_interval: 1,
-                    },
-                )
-                .expect("warmup present");
-            } else {
-                surf.present_with_damage(f, dmg, r_cur, 1)
-                    .expect("damage present");
+        let mut active = true;
+        for _ in 0..resized.buffer_count {
+            let _ = surface.wait_for_frame_latency(200).expect("pre-wait");
+            let seq = surface.damage_tracker().present_seq();
+            let f = surface.acquire_next_frame().into_frame().expect("warmup");
+            surface.present(f, full_params(1)).expect("warmup present");
+            if surface.damage_tracker().present_seq() == seq {
+                assert!(!surface.damage_tracker().uncommitted_dirty().is_empty());
+                active = false;
+                break;
             }
-            if surf.damage_tracker().present_seq() == seq {
-                assert!(!surf.damage_tracker().uncommitted_dirty().is_empty());
-                return false;
-            }
-            true
-        };
-        let mut active = (0..resized.buffer_count).all(|_| step(&mut surface, &[], &[]));
+        }
         if active {
             assert!(surface.damage_tracker().is_fully_warmed());
             let d1 = [RectU32::new(8, 8, 16, 16)];
