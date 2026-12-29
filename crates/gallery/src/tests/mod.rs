@@ -1,4 +1,4 @@
-//! 全量 23 页 Gallery 几何、边框、滚动、RTL、100%/125%/150% 缩放、高对比度与 Zero-Vello 回归审计。
+//! 全量 28 页 Gallery 几何、边框、滚动、RTL、100%/125%/150% 缩放、高对比度与 Zero-Vello 回归审计。
 
 use std::collections::HashMap;
 
@@ -65,7 +65,7 @@ fn rect_contains_with_tol(outer: Rect, inner: Rect, tol: f32) -> bool {
 }
 
 #[test]
-fn all_23_gallery_pages_preserve_card_borders_scroll_clearance_and_no_collapse_across_scales_and_rtl()
+fn all_28_gallery_pages_preserve_card_borders_scroll_clearance_and_no_collapse_across_scales_and_rtl()
  {
     let viewport = Viewport::new(1280.0, 840.0, 1.0).expect("viewport");
     let configs = [
@@ -211,7 +211,7 @@ fn all_23_gallery_pages_preserve_card_borders_scroll_clearance_and_no_collapse_a
                 }
             }
 
-            // 3. 全部 22 个使用 GalleryPageScroll 的组件页（含未用 <Card> 的 Button 页）：
+            // 3. 全部 27 个使用 GalleryPageScroll 的组件页（含未用 <Card> 的 Button 页）：
             //    检查外层滚动容器唯一内层列壳的所有直接块级子项，确保起边 >= 3px 保护焦点环、尾边 >= 14px 避让 12px 覆盖式滚动条。
             if page != Page::Icons {
                 let page_scroll = scene
@@ -650,10 +650,48 @@ fn targeted_ui_regressions_card_toggle_group_slider_marker_icons_badge_progress_
             "Button snippet must resolve Direction::Ltr under RTL mode"
         );
     }
+
+    // 6. Page::InputGroup: BlockStart + InputGroupTextarea + BlockEnd 纵向组合容器不能发生 flex-basis: 0%
+    //    高度塌陷，所有子附着槽与文本域必须完整落在外层 InputGroup 边框盒及所属 Card 内部。
+    {
+        runtime
+            .click_label("Input Group page")
+            .expect("input group page");
+        let ig_snap = runtime.presentation_of(window).expect("input group snap");
+        let ig_scene = Scene::build_with(&ig_snap, viewport, &env, &InteractionPaths::default())
+            .expect("input group scene");
+        let ig_parents = build_parent_map(&ig_snap);
+        let cards = find_elements_by_attr(&ig_snap, "data-slot", "card");
+        let groups = find_elements_by_attr(&ig_snap, "data-slot", "input-group");
+        assert!(
+            groups.len() >= 6,
+            "expected at least 6 InputGroup instances on Page::InputGroup"
+        );
+        for grp in &groups {
+            let gr = ig_scene.node(grp.id()).expect("group rect").rect();
+            let owner_card = cards
+                .iter()
+                .find(|c| is_descendant_of(&ig_parents, grp.id(), c.id()))
+                .expect("InputGroup must live inside a Card");
+            let cr = ig_scene.node(owner_card.id()).expect("card rect").rect();
+            assert!(
+                gr.y >= cr.y + 1.0 && gr.bottom() <= cr.bottom() - 1.0,
+                "InputGroup overflowed its Card border (group={gr:?}, card={cr:?})"
+            );
+            for child in grp.children().filter_map(|n| n.as_element()) {
+                let chr = ig_scene.node(child.id()).expect("child rect").rect();
+                assert!(
+                    chr.y >= gr.y + 0.5 && chr.bottom() <= gr.bottom() - 0.5,
+                    "InputGroup child {:?} overflowed InputGroup vertical bounds (child={chr:?}, group={gr:?})",
+                    child.attr("data-slot").and_then(|a| a.as_text())
+                );
+            }
+        }
+    }
 }
 
 #[test]
-fn all_22_non_avatar_gallery_pages_stay_zero_vello_on_real_gpu() {
+fn all_27_non_avatar_gallery_pages_stay_zero_vello_on_real_gpu() {
     use zenui_render::zenui_gpu::{RenderDevice, TextureFormat};
     use zenui_render::{
         GpuContext, GpuRenderer, PaintCache, PersistentTarget, RenderError, RenderTargetConfig,
@@ -704,18 +742,22 @@ fn all_22_non_avatar_gallery_pages_stay_zero_vello_on_real_gpu() {
         if page_renderer.last_sparse_strip_count() > 0
             || page_renderer.last_isolation_layer_count() > 0
         {
-            tier1_pages.push(page);
+            tier1_pages.push((
+                page,
+                page_renderer.last_sparse_strip_count(),
+                page_renderer.last_isolation_layer_count(),
+            ));
         }
     }
-    // 22 / 23 页必须保持 100% Pure Tier-0 SDF；仅 `Page::Avatar` 因刻意保留上游
+    // 27 / 28 页必须保持 100% Pure Tier-0 SDF；仅 `Page::Avatar` 因刻意保留上游
     // `after:mix-blend-darken` / `dark:after:mix-blend-lighten` 内描边而按需进入原生 Tier-1 隔离层合成。
-    let unexpected: Vec<Page> = tier1_pages
+    let unexpected: Vec<(Page, u32, u32)> = tier1_pages
         .iter()
         .copied()
-        .filter(|&p| p != Page::Avatar)
+        .filter(|&(p, _, _)| p != Page::Avatar)
         .collect();
     assert!(
         unexpected.is_empty(),
-        "All non-Avatar gallery pages (22/23) must render 100% Pure Tier-0 SDF; unexpected Tier-1 pages: {unexpected:?}"
+        "All non-Avatar gallery pages (27/28) must render 100% Pure Tier-0 SDF; unexpected Tier-1 pages (page, sparse_strips, isolation_layers): {unexpected:?}"
     );
 }

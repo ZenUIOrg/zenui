@@ -13,7 +13,9 @@ use std::collections::BTreeSet;
 
 use zenui::prelude::*;
 use zenui::shadcn::{
-    Checkbox as ShadcnCheckbox, RadioGroup as ShadcnRadioGroup,
+    Checkbox as ShadcnCheckbox, NativeSelect as ShadcnNativeSelect,
+    NativeSelectOptGroup as ShadcnNativeSelectOptGroup,
+    NativeSelectOption as ShadcnNativeSelectOption, RadioGroup as ShadcnRadioGroup,
     RadioGroupItem as ShadcnRadioGroupItem, Slider as ShadcnSlider, Switch as ShadcnSwitch,
 };
 use zenui::ui::{
@@ -24,13 +26,14 @@ use zenui::ui::{
     CommandPaletteController, CommandPaletteOptions, Dialog, DialogController, DialogOptions,
     DragReorder, DragReorderOptions, Drawer, DropdownMenu, DropdownMenuOptions, ListEntry,
     ListOption, ListSelection, Listbox, ListboxOptions, Menu, MenuEntry, MenuHandle, MenuItem,
-    MenuOptions, MenuSelection, Popconfirm, PopconfirmOptions, Popover, PopoverController,
-    PopoverOptions, Radio, RadioGroup, RadioGroupContext, RadioOrientation, ReorderItem,
-    ReorderOrder, ReorderSelection, Select, SelectHandle, SelectOptions, Sheet, SheetController,
-    SheetOptions, SheetSide, Slider, SliderContext, SliderControl, SliderIndicator, SliderThumb,
-    SliderTrack, Switch, TabEntry, Tabs, TabsOptions, TabsSelection, Toolbar, ToolbarButton,
-    ToolbarGroup, ToolbarIconButton, ToolbarItem, ToolbarOptions, Tree, TreeExpansion, TreeNode,
-    TreeOptions, TreeSelection,
+    MenuOptions, MenuSelection, NativeSelect, NativeSelectContext, NativeSelectOptGroup,
+    NativeSelectOption, Popconfirm, PopconfirmOptions, Popover, PopoverController, PopoverOptions,
+    Radio, RadioGroup, RadioGroupContext, RadioOrientation, ReorderItem, ReorderOrder,
+    ReorderSelection, Select, SelectHandle, SelectOptions, Sheet, SheetController, SheetOptions,
+    SheetSide, Slider, SliderContext, SliderControl, SliderIndicator, SliderThumb, SliderTrack,
+    Switch, TabEntry, Tabs, TabsOptions, TabsSelection, Toolbar, ToolbarButton, ToolbarGroup,
+    ToolbarIconButton, ToolbarItem, ToolbarOptions, Tree, TreeExpansion, TreeNode, TreeOptions,
+    TreeSelection,
 };
 use zenui_test::apg::{self, Pattern, PatternError, PatternProblem, PatternRoot};
 use zenui_test::{TestApp, TestError, TestWindow};
@@ -198,6 +201,20 @@ const CATALOG: &[Fixture] = &[
         name: "Select",
         root: select,
         prepare: Some(open_choice),
+        patterns: &[],
+        pinned: &[],
+    },
+    Fixture {
+        name: "NativeSelect (ui)",
+        root: native_select_ui,
+        prepare: None,
+        patterns: &[],
+        pinned: &[],
+    },
+    Fixture {
+        name: "NativeSelect (shadcn)",
+        root: native_select_shadcn,
+        prepare: None,
         patterns: &[],
         pinned: &[],
     },
@@ -669,6 +686,36 @@ fn select() -> MountResult<MountPlan> {
             options={SelectOptions::new()}
             handle={SelectHandle::new()}
         />
+    }
+}
+
+fn native_select_ui() -> MountResult<MountPlan> {
+    let ctx = NativeSelectContext::builder("alpha")
+        .aria_label("Choice")
+        .build();
+    view! {
+        <NativeSelect context={ctx}>
+            <NativeSelectOption context={ctx} value="alpha" label="Alpha" />
+            <NativeSelectOption context={ctx} value="bravo" label="Bravo" />
+            <NativeSelectOptGroup label="More">
+                <NativeSelectOption context={ctx} value="charlie" label="Charlie" />
+            </NativeSelectOptGroup>
+        </NativeSelect>
+    }
+}
+
+fn native_select_shadcn() -> MountResult<MountPlan> {
+    let ctx = NativeSelectContext::builder("alpha")
+        .aria_label("Choice")
+        .build();
+    view! {
+        <ShadcnNativeSelect context={ctx}>
+            <ShadcnNativeSelectOption context={ctx} value="alpha" label="Alpha" />
+            <ShadcnNativeSelectOption context={ctx} value="bravo" label="Bravo" />
+            <ShadcnNativeSelectOptGroup label="More">
+                <ShadcnNativeSelectOption context={ctx} value="charlie" label="Charlie" />
+            </ShadcnNativeSelectOptGroup>
+        </ShadcnNativeSelect>
     }
 }
 

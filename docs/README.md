@@ -56,7 +56,7 @@
 - [方向与 RTL](reference/方向与RTL.md)：方向环境、逻辑对齐、文本镜像、滚动条侧、锚点 side 与方向性图标规则。
 - [区域设置与格式化](reference/区域设置与格式化.md)：locale 表、标签回退、日期/时间模式、数字分组与解析、周起始、固定偏移与显式错误。
 - [选择控件](reference/选择控件.md)：`Checkbox`、`Switch` 与 `RadioGroup` 的 props、受控/非受控、键盘矩阵、UIA Toggle/Selection 契约与验证入口。
-- [选择与列表组件](reference/选择与列表组件.md)：`Listbox` 与 `Select` 的项/分组、选择与 typeahead、锚定弹层、dismiss 与焦点恢复、UIA 投影与已知边界。
+- [选择与列表组件](reference/选择与列表组件.md)：`Listbox`、`Select` 与无样式/shadcn `NativeSelect` 的项/分组、选择与 typeahead、锚定弹层、dismiss 与焦点恢复、UIA 投影与已知边界。
 - [组合框与自动完成](reference/组合框与自动完成.md)：`Combobox` 与 `Autocomplete` 的文本/选择分离、过滤与异步结果契约、键盘/指针矩阵、提交与取消策略、UIA 与 IME。
 - [命令面板](reference/命令面板.md)：`CommandPalette` 的命令目录、查询/过滤与外部竞态、键盘与执行路径、活动结果与已执行选择、模态焦点、UIA 与已知边界。
 - [图标](reference/图标.md)：`icon` 叶节点、内建矢量图标集、尺寸/颜色/描边、RTL 镜像、自定义注册与辅助功能语义。
@@ -68,7 +68,7 @@
 - [手势](reference/手势.md)：tap、long-press、pan 与 pinch/rotate 的识别矩阵、阈值、事件载荷、取消、long-press 菜单与 runtime 截止接线。
 - [滑块组件](reference/滑块组件.md)：统一多 thumb `Slider` 家族（无样式 6 部件 + `zenui::shadcn::Slider`）的值模型、最小间距、零分配百分比布局、指针/键盘矩阵、方向与 RTL、禁用/只读与 UIA RangeValue。
 - [菜单与下拉菜单](reference/菜单与下拉菜单.md)：`Menu`/`DropdownMenu` 组件、项与选项、键盘/指针/typeahead、勾选值、dismiss 所有权、UIA 与 RTL。
-- [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`SearchInput`、`Textarea`、`NumberInput` 与 `Field` 的值模型、字段组合、密码/搜索/数字/多行策略、助记符与 UIA 映射。
+- [文本字段组件](reference/文本字段组件.md)：`TextField`、`PasswordInput`、`SearchInput`、`Textarea`、`NumberInput`、`Field` 与无样式 `ui::Input` / `shadcn::{Input, Textarea, InputGroup, Field}` 家族的值模型、字段组合、密码/搜索/数字/多行策略、助记符与 UIA 映射。
 - [文件选择、拖放与表单组件](reference/文件选择拖放与表单.md)：`FilePicker`、`DropZone` 与 `Form` 的对话框家族、任务归属、OLE 拖放接受策略、字段登记、提交/取消/重置、错误摘要与 UIA 映射。
 - [日历、日期范围与时间选择器](reference/日历与日期选择器.md)：`Calendar`、`RangeCalendar`、`DatePicker`、`DateRangePicker` 与 `TimePicker` 的日期/月份/范围/时间值模型、六周网格、范围预览与两次提交、时间步进、文本提交策略、locale/RTL 与 UIA Grid/Selection/ExpandCollapse/Value。
 - [基础表格](reference/表格组件.md)：`Table` 的行 Store、列宽与对齐、选择与键盘、窗口化行、吸顶表头、空/加载状态、UIA Table/Grid 与 RTL。

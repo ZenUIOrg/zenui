@@ -38,6 +38,7 @@ mod scene;
 mod scroll_extensions;
 mod segmentation;
 mod shadcn_batch3a;
+mod shadcn_batch3b;
 mod size_conditions;
 mod stacking;
 mod text_assets;

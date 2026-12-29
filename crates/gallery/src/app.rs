@@ -10,9 +10,10 @@ use zenui::ui::behavior::announce::Announcer;
 
 use crate::pages::{
     AlertPage, AspectRatioPage, AvatarPage, BadgePage, ButtonGroupPage, ButtonPage, CardPage,
-    CheckboxPage, EmptyPage, IconsPage, ItemPage, KbdPage, LabelPage, MarkerPage, Page,
-    PageSection, ProgressPage, RadioGroupPage, SeparatorPage, SkeletonPage, SliderPage,
-    SpinnerPage, SwitchPage, ToggleGroupPage, TogglePage,
+    CheckboxPage, EmptyPage, FieldPage, IconsPage, InputGroupPage, InputPage, ItemPage, KbdPage,
+    LabelPage, MarkerPage, NativeSelectPage, Page, PageSection, ProgressPage, RadioGroupPage,
+    SeparatorPage, SkeletonPage, SliderPage, SpinnerPage, SwitchPage, TextareaPage,
+    ToggleGroupPage, TogglePage,
 };
 
 /// 可见 gallery 的窗口目录键。
@@ -158,10 +159,14 @@ pub fn GalleryApp(
     let is_card = memo(move || page.get() == Page::Card);
     let is_checkbox = memo(move || page.get() == Page::Checkbox);
     let is_empty = memo(move || page.get() == Page::Empty);
+    let is_field = memo(move || page.get() == Page::Field);
+    let is_input = memo(move || page.get() == Page::Input);
+    let is_input_group = memo(move || page.get() == Page::InputGroup);
     let is_item = memo(move || page.get() == Page::Item);
     let is_kbd = memo(move || page.get() == Page::Kbd);
     let is_label = memo(move || page.get() == Page::Label);
     let is_marker = memo(move || page.get() == Page::Marker);
+    let is_native_select = memo(move || page.get() == Page::NativeSelect);
     let is_progress = memo(move || page.get() == Page::Progress);
     let is_radio_group = memo(move || page.get() == Page::RadioGroup);
     let is_separator = memo(move || page.get() == Page::Separator);
@@ -169,6 +174,7 @@ pub fn GalleryApp(
     let is_slider = memo(move || page.get() == Page::Slider);
     let is_spinner = memo(move || page.get() == Page::Spinner);
     let is_switch = memo(move || page.get() == Page::Switch);
+    let is_textarea = memo(move || page.get() == Page::Textarea);
     let is_toggle = memo(move || page.get() == Page::Toggle);
     let is_toggle_group = memo(move || page.get() == Page::ToggleGroup);
 
@@ -227,10 +233,14 @@ pub fn GalleryApp(
                             <SidebarNavItem page={Page::Card} active_page={page} />
                             <SidebarNavItem page={Page::Checkbox} active_page={page} />
                             <SidebarNavItem page={Page::Empty} active_page={page} />
+                            <SidebarNavItem page={Page::Field} active_page={page} />
+                            <SidebarNavItem page={Page::Input} active_page={page} />
+                            <SidebarNavItem page={Page::InputGroup} active_page={page} />
                             <SidebarNavItem page={Page::Item} active_page={page} />
                             <SidebarNavItem page={Page::Kbd} active_page={page} />
                             <SidebarNavItem page={Page::Label} active_page={page} />
                             <SidebarNavItem page={Page::Marker} active_page={page} />
+                            <SidebarNavItem page={Page::NativeSelect} active_page={page} />
                             <SidebarNavItem page={Page::Progress} active_page={page} />
                             <SidebarNavItem page={Page::RadioGroup} active_page={page} />
                             <SidebarNavItem page={Page::Separator} active_page={page} />
@@ -238,6 +248,7 @@ pub fn GalleryApp(
                             <SidebarNavItem page={Page::Slider} active_page={page} />
                             <SidebarNavItem page={Page::Spinner} active_page={page} />
                             <SidebarNavItem page={Page::Switch} active_page={page} />
+                            <SidebarNavItem page={Page::Textarea} active_page={page} />
                             <SidebarNavItem page={Page::Toggle} active_page={page} />
                             <SidebarNavItem page={Page::ToggleGroup} active_page={page} />
                         </view>
@@ -324,6 +335,15 @@ pub fn GalleryApp(
                     <Show when={is_empty}>
                         <EmptyPage />
                     </Show>
+                    <Show when={is_field}>
+                        <FieldPage />
+                    </Show>
+                    <Show when={is_input}>
+                        <InputPage />
+                    </Show>
+                    <Show when={is_input_group}>
+                        <InputGroupPage />
+                    </Show>
                     <Show when={is_item}>
                         <ItemPage />
                     </Show>
@@ -335,6 +355,9 @@ pub fn GalleryApp(
                     </Show>
                     <Show when={is_marker}>
                         <MarkerPage />
+                    </Show>
+                    <Show when={is_native_select}>
+                        <NativeSelectPage direction={direction} />
                     </Show>
                     <Show when={is_progress}>
                         <ProgressPage />
@@ -356,6 +379,9 @@ pub fn GalleryApp(
                     </Show>
                     <Show when={is_switch}>
                         <SwitchPage />
+                    </Show>
+                    <Show when={is_textarea}>
+                        <TextareaPage />
                     </Show>
                     <Show when={is_toggle}>
                         <TogglePage />
@@ -855,9 +881,14 @@ mod tests {
                 Page::Icons
                 | Page::Button
                 | Page::Checkbox
+                | Page::Field
+                | Page::Input
+                | Page::InputGroup
+                | Page::NativeSelect
                 | Page::RadioGroup
                 | Page::Slider
                 | Page::Switch
+                | Page::Textarea
                 | Page::Toggle
                 | Page::ToggleGroup => {}
             }

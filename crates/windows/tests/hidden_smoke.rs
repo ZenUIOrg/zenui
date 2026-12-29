@@ -5320,3 +5320,127 @@ fn shadcn_batch3a_selection_toggle_slider_windows_uia_smoke() {
     post_close(&host);
     host.run().expect("close host");
 }
+
+#[test]
+fn shadcn_batch3b_inputs_field_and_native_select_windows_uia_smoke() {
+    use zenui_shadcn::{
+        Field, FieldDescription, FieldError, FieldGroup, FieldLabel, Input, InputGroup,
+        InputGroupAddon, InputGroupAddonAlign, InputGroupInput, InputGroupText, NativeSelect,
+        NativeSelectOptGroup, NativeSelectOption, NativeSelectSize, Textarea,
+    };
+    use zenui_ui::NativeSelectContext;
+
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(
+                WindowSpec::new(MAIN)
+                    .primary()
+                    .titled("Shadcn Batch 3B Smoke")
+                    .sized(640, 520),
+                |_| {
+                    let sel_ctx = NativeSelectContext::builder("doing")
+                        .aria_label("UiaNativeSelect")
+                        .open(true)
+                        .build();
+                    let email_lbl = element_ref();
+                    view! {
+                        <view class="flex flex-col gap-3 p-4 bg-background">
+                            <FieldGroup>
+                                <Field invalid={true}>
+                                    <FieldLabel ref={email_lbl}>"UiaEmailLabel"</FieldLabel>
+                                    <Input
+                                        aria:label="UiaEmailInput"
+                                        labelled-by={email_lbl}
+                                        value="bad@"
+                                        required={true}
+                                        invalid={true}
+                                    />
+                                    <FieldDescription>"Helper text"</FieldDescription>
+                                    <FieldError aria:label="UiaFieldError" errors={vec!["Invalid domain"]} />
+                                </Field>
+                                <Input
+                                    aria:label="UiaPasswordInput"
+                                    value="secret"
+                                    password={true}
+                                />
+                                <Textarea
+                                    aria:label="UiaTextarea"
+                                    value="Line 1\nLine 2"
+                                    rows={3u16}
+                                />
+                                <InputGroup aria:label="UiaInputGroup">
+                                    <InputGroupAddon align={InputGroupAddonAlign::InlineStart}>
+                                        <InputGroupText>"https://"</InputGroupText>
+                                    </InputGroupAddon>
+                                    <InputGroupInput aria:label="UiaGroupInput" value="zenui.dev" />
+                                </InputGroup>
+                                <NativeSelect context={sel_ctx} size={NativeSelectSize::Default} class="w-48">
+                                    <NativeSelectOption context={sel_ctx} value="todo" label="UiaOptTodo" />
+                                    <NativeSelectOptGroup label="Active">
+                                        <NativeSelectOption context={sel_ctx} value="doing" label="UiaOptDoing" />
+                                    </NativeSelectOptGroup>
+                                </NativeSelect>
+                            </FieldGroup>
+                        </view>
+                    }
+                },
+            )?;
+            Ok(())
+        })
+        .expect("declare batch3b smoke window");
+    runtime.show(MAIN).expect("show window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open hidden host");
+    host.render().expect("render batch3b frame");
+
+    let tree = host.accessibility_tree(MAIN).expect("published a11y tree");
+
+    // 1. Input: Edit + Value + Required + Invalid + Password
+    let email = tree.find_name("UiaEmailInput").expect("UiaEmailInput");
+    assert_eq!(email.control_type(), ControlType::Edit);
+    assert_eq!(email.value(), Some("bad@"));
+    assert!(email.required());
+    assert_eq!(email.invalid(), Some(true));
+
+    let pwd = tree
+        .find_name("UiaPasswordInput")
+        .expect("UiaPasswordInput");
+    assert_eq!(pwd.control_type(), ControlType::Edit);
+    assert!(pwd.is_password());
+
+    // 2. Textarea: multiline Edit
+    let area = tree.find_name("UiaTextarea").expect("UiaTextarea");
+    assert_eq!(area.control_type(), ControlType::Edit);
+    assert_eq!(area.value(), Some("Line 1\nLine 2"));
+
+    // 3. InputGroup + inner control + FieldError alert
+    let grp = tree.find_name("UiaInputGroup").expect("UiaInputGroup");
+    assert_eq!(grp.control_type(), ControlType::Group);
+    let grp_in = tree.find_name("UiaGroupInput").expect("UiaGroupInput");
+    assert_eq!(grp_in.control_type(), ControlType::Edit);
+    assert_eq!(grp_in.value(), Some("zenui.dev"));
+
+    let alert = tree.find_name("UiaFieldError").expect("UiaFieldError");
+    assert_eq!(alert.role(), Some(zenui_style::vocabulary::Role::Alert));
+
+    // 4. NativeSelect: ComboBox + ExpandCollapse + Value + open SelectionItem options
+    let sel = tree.find_name("UiaNativeSelect").expect("UiaNativeSelect");
+    assert_eq!(sel.control_type(), ControlType::ComboBox);
+    assert_eq!(sel.expanded(), Some(true));
+    assert_eq!(sel.value(), Some("UiaOptDoing"));
+
+    let opt_todo = tree
+        .iter()
+        .find(|n| n.control_type() == ControlType::ListItem && n.name() == "UiaOptTodo")
+        .expect("UiaOptTodo option");
+    let opt_doing = tree
+        .iter()
+        .find(|n| n.control_type() == ControlType::ListItem && n.name() == "UiaOptDoing")
+        .expect("UiaOptDoing option");
+    assert_eq!(opt_todo.selected(), Some(false));
+    assert_eq!(opt_doing.selected(), Some(true));
+    assert!(opt_todo.is_selection_item() && opt_doing.is_selection_item());
+
+    post_close(&host);
+    host.run().expect("close host");
+}
