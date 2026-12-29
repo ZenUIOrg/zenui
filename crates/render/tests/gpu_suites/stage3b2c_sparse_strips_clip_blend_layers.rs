@@ -35,16 +35,11 @@ fn render_rgba_persistent(ctx: &GpuContext, sc: &Scene, w: u16, h: u16) -> (Vec<
     );
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    let stats = renderer
-        .render_prepared_persistent(sc, &mut paint, &mut persistent, &mut encoder)
+    let stats = render_persistent(ctx, &mut renderer, sc, &mut paint, &mut persistent)
         .expect("render full");
-    ctx.backend_device()
-        .finish_and_submit_encoder(encoder)
-        .expect("submit full");
     persistent.commit_submitted(1, !stats.partial_encode());
     paint.commit();
-    let px = Pixels::read(ctx, persistent.texture().expect("persistent tex"), w, h);
+    let px = Pixels::read_persistent(ctx, &persistent, w, h);
     let mut rgba = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
     for y in 0..u32::from(h) {
         for x in 0..u32::from(w) {
@@ -618,13 +613,8 @@ fn stage3b2c_nested_clip_path_deep_isolation_blurred_text_shadow_and_format_swit
     {
         let mut paint = PaintCache::new();
         let mut persistent = PersistentTarget::new();
-        let mut encoder = ctx.device().create_command_encoder(&Default::default());
-        renderer
-            .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut encoder)
+        render_persistent(&ctx, &mut renderer, &sc, &mut paint, &mut persistent)
             .expect("render srgb");
-        ctx.backend_device()
-            .finish_and_submit_encoder(encoder)
-            .expect("submit srgb");
     }
     assert!(
         renderer.last_sparse_strip_count() > 0,

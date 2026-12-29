@@ -19,7 +19,7 @@ use zenui_gpu::{
     TextureFormat, TextureId, TextureUsages, TextureViewDescriptor, TextureViewId,
 };
 
-use super::wgpu_backend::WgpuDevice;
+use super::PlatformDevice;
 
 /// 3D LUT 的 `u` / `v` 轴纹素尺寸。
 pub(crate) const SPANDREL_LUT_UV_DIM: u32 = 96;
@@ -59,7 +59,7 @@ pub(crate) const GL10_POS_WEIGHTS: [f32; 5] = [
 
 /// GPU 侧 3D LUT 纹理、视图、三线性采样器与绑定组（严格子先父后析构）。
 pub(super) struct SpandrelLutGpu {
-    device: WgpuDevice,
+    device: PlatformDevice,
     texture: TextureId,
     view: TextureViewId,
     sampler: SamplerId,
@@ -98,7 +98,7 @@ impl SpandrelLutGpu {
     }
 
     /// 惰性上传进程级缓存的 `96×96×32 R16Float` 3D LUT 至 GPU。
-    pub(super) fn new(device: &WgpuDevice, bgl: BindSlotLayoutId) -> Self {
+    pub(super) fn new(device: &PlatformDevice, bgl: BindSlotLayoutId) -> Self {
         let bytes = baked_spandrel_lut_bytes();
         let texture = device
             .create_texture(&TextureDescriptor {
@@ -846,15 +846,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn gpu_spandrel_lut_and_gl10_fallback_match_within_1_lsb_and_zero_live_resources() {
+        use crate::gpu::PlatformBackend;
         use crate::gpu::sdf_pipeline::{
             SdfBatchBuffers, SdfPassTarget, SdfPipelines, ShadowInstance, ShadowKind,
         };
-        use crate::gpu::wgpu_backend::WgpuBackend;
         use zenui_gpu::{
             ClearColor, DeviceRequest, LiveResourceCounts, RenderBackend, TargetOpacityClass,
         };
 
-        let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+        let Ok(device) =
+            PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+        else {
             return;
         };
         let w = 256u32;

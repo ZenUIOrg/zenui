@@ -24,6 +24,8 @@ mod conv;
 #[cfg(windows)]
 mod device;
 #[cfg(windows)]
+mod device_loss;
+#[cfg(windows)]
 mod device_pipeline;
 #[cfg(windows)]
 mod device_transfer;

@@ -1,4 +1,4 @@
-//! GPU 渲染层：把 [`Scene`] 经原生解析 SDF、Tier-1 内联 `SparseStrips` 与隔离混合层管线画进任意 [`TextureView`]。
+//! GPU 渲染层：把 [`Scene`] 经原生解析 SDF、Tier-1 内联 `SparseStrips` 与隔离混合层管线画进任意 [`TextureViewId`]。
 //!
 //! 场景几何是逻辑像素；渲染时按 `Scene::viewport().scale()` 变换成物理像素。
 //! 目标视图的格式与尺寸由 [`RenderTargetConfig`] 声明，视图必须匹配。绘制
@@ -33,8 +33,11 @@ mod sdf_pipeline;
 mod sdf_planner;
 mod spandrel_lut;
 mod sparse_strips;
+#[cfg(not(windows))]
 mod wgpu_backend;
+#[cfg(not(windows))]
 mod wgpu_conv;
+#[cfg(not(windows))]
 mod wgpu_recorder;
 
 pub use context::{GpuContext, ImageTextureStats, RenderError, RenderTargetConfig};
@@ -42,19 +45,48 @@ pub use palette::RenderPalette;
 pub use persistent::PersistentTarget;
 pub use sdf_atlas::rasterize_compositor_icon_bgra;
 pub(crate) use sdf_planner::HybridVelloAction;
+
+/// 当前目标平台默认原生 GPU 后端类型（Windows 为 `zenui-dx12`，非 Windows 过渡期为 `WgpuBackend`）。
+#[cfg(windows)]
+pub type PlatformBackend = zenui_dx12::Dx12Backend;
+/// 当前目标平台默认原生 GPU 设备类型（Windows 为 `zenui-dx12::Dx12Device`）。
+#[cfg(windows)]
+pub type PlatformDevice = zenui_dx12::Dx12Device;
+/// 当前目标平台默认原生命令录制器类型（Windows 为 `zenui-dx12::Dx12CommandRecorder`）。
+#[cfg(windows)]
+pub type PlatformCommandRecorder = zenui_dx12::Dx12CommandRecorder;
+/// 当前目标平台默认原生命令缓冲类型（Windows 为 `zenui-dx12::Dx12CommandBuffer`）。
+#[cfg(windows)]
+pub type PlatformCommandBuffer = zenui_dx12::Dx12CommandBuffer;
+
+/// 当前目标平台默认 GPU 后端类型（非 Windows 过渡期为 `WgpuBackend`）。
+#[cfg(not(windows))]
+pub type PlatformBackend = WgpuBackend;
+/// 当前目标平台默认 GPU 设备类型（非 Windows 过渡期为 `WgpuDevice`）。
+#[cfg(not(windows))]
+pub type PlatformDevice = WgpuDevice;
+/// 当前目标平台默认命令录制器类型（非 Windows 过渡期为 `WgpuCommandRecorder`）。
+#[cfg(not(windows))]
+pub type PlatformCommandRecorder = WgpuCommandRecorder;
+/// 当前目标平台默认命令缓冲类型（非 Windows 过渡期为 `WgpuCommandBuffer`）。
+#[cfg(not(windows))]
+pub type PlatformCommandBuffer = WgpuCommandBuffer;
+
+#[cfg(not(windows))]
 pub use wgpu_backend::{
     WgpuBackend, WgpuDevice, WgpuSurface, WgpuSurfaceFrame, adapter_info_from_wgpu,
 };
+#[cfg(not(windows))]
 pub use wgpu_conv::acquire_status_from_wgpu;
+#[cfg(not(windows))]
 pub use wgpu_recorder::{WgpuCommandBuffer, WgpuCommandRecorder};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wgpu::{CommandEncoder, Device, Queue, TextureView};
 use zenui_gpu::{
-    BindGroupId, ClearColor, CommandRecorder, RenderDevice, SurfaceLease, TargetOpacityClass,
-    TextureFormat as GpuTextureFormat, TextureId, TextureViewId,
+    BindGroupId, ClearColor, CommandRecorder, RectU32, RenderDevice, SurfaceLease,
+    TargetOpacityClass, TextureFormat as GpuTextureFormat, TextureId, TextureViewId,
 };
 use zenui_style::Color;
 pub use zenui_style::theme::HighContrastColors;
@@ -75,7 +107,7 @@ static NEXT_DEVICE_EPOCH: AtomicU64 = AtomicU64::new(1);
 /// 单提交 Render-Graph v3 滤镜/蒙版/背景滤镜管线的渲染器；每次渲染完整重放 [`Scene`]。
 pub struct GpuRenderer {
     config: RenderTargetConfig,
-    backend: WgpuDevice,
+    backend: PlatformDevice,
     /// 本实例的设备代际；纹理缓存条目必须与它相同才可复用。
     epoch: u64,
     /// 常驻 2D 图像缓存（声明在 `sdf_atlas` 与 `sdf_pipelines` 之前，确保图像绑定组先于共享采样器与父布局销毁）。
@@ -111,8 +143,8 @@ impl GpuRenderer {
         Self::from_backend_device(context.backend_device().clone(), config)
     }
 
-    /// 用已有的后端无关 [`WgpuDevice`] 创建渲染器。
-    pub fn from_backend_device(backend: WgpuDevice, config: RenderTargetConfig) -> Self {
+    /// 用已有的后端无关 [`PlatformDevice`] 创建渲染器。
+    pub fn from_backend_device(backend: PlatformDevice, config: RenderTargetConfig) -> Self {
         let epoch = NEXT_DEVICE_EPOCH.fetch_add(1, Ordering::Relaxed);
         Self {
             config,
@@ -138,16 +170,8 @@ impl GpuRenderer {
         }
     }
 
-    /// 用已有的 device/queue 创建渲染器；surface 宿主可复用它的适配器。
-    pub fn from_parts(device: &Device, queue: &Queue, config: RenderTargetConfig) -> Self {
-        Self::from_backend_device(
-            WgpuDevice::from_raw_parts(device.clone(), queue.clone(), None),
-            config,
-        )
-    }
-
-    /// 获取本渲染器绑定的 [`WgpuDevice`]（实现 [`zenui_gpu::RenderDevice`]）。
-    pub const fn backend_device(&self) -> &WgpuDevice {
+    /// 获取本渲染器绑定的 [`PlatformDevice`]（实现 [`zenui_gpu::RenderDevice`]）。
+    pub const fn backend_device(&self) -> &PlatformDevice {
         &self.backend
     }
 
@@ -266,25 +290,23 @@ impl GpuRenderer {
         target_view: TextureViewId,
         clear_color: Option<ClearColor>,
     ) -> Result<(), RenderError> {
-        let raw_target =
-            self.backend
-                .raw_texture_view(target_view)
-                .ok_or_else(|| RenderError::Render {
-                    message: format!("unknown target texture view id {}", target_view.raw()),
-                })?;
-        let target_tex = raw_target.texture();
-        let expected_fmt = self.config.format();
-        if target_tex.format() != expected_fmt {
+        let (target_fmt, target_w, target_h) = self
+            .backend
+            .texture_view_info(target_view)
+            .ok_or_else(|| RenderError::Render {
+                message: format!("unknown target texture view id {}", target_view.raw()),
+            })?;
+        let expected_fmt = self.config.gpu_format();
+        if target_fmt != expected_fmt {
             return Err(RenderError::Render {
                 message: format!(
                     "target texture format {:?} does not match renderer config format {:?}",
-                    target_tex.format(),
-                    expected_fmt
+                    target_fmt, expected_fmt
                 ),
             });
         }
-        let target_size = (target_tex.width(), target_tex.height());
-        let gpu_fmt = self.config.gpu_format();
+        let target_size = (target_w, target_h);
+        let gpu_fmt = expected_fmt;
         let (vp_bg, atlas_bgl, img_pipe) = {
             let sdf = self
                 .sdf_pipelines
@@ -565,101 +587,68 @@ impl GpuRenderer {
         Ok(plan.pure_sdf_ops_count)
     }
 
-    /// 经后端无关 [`TextureViewId`] 与 [`WgpuCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`。
+    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`。
     pub fn render_with_recorder(
         &mut self,
         scene: &Scene,
         target: TextureViewId,
-        recorder: &mut WgpuCommandRecorder,
+        recorder: &mut PlatformCommandRecorder,
     ) -> Result<(), RenderError> {
         let mut paint = PaintCache::new();
         self.render_prepared_with_recorder(scene, &mut paint, target, recorder)
             .map(|_| ())
     }
 
-    /// 经后端无关 [`TextureViewId`] 与 [`WgpuCommandRecorder`] 用保留绘制记录编码完整帧。
+    /// 经后端无关 [`TextureViewId`] 直接创建命令录制器、编码完整帧并提交至当前设备队列。
+    pub fn render_to_view(
+        &mut self,
+        scene: &Scene,
+        target: TextureViewId,
+    ) -> Result<(), RenderError> {
+        let mut paint = PaintCache::new();
+        self.render_prepared_to_view(scene, &mut paint, target)
+            .map(|_| ())
+    }
+
+    /// 经后端无关 [`TextureViewId`] 用保留绘制记录编码完整帧并立即提交至当前设备队列。
+    pub fn render_prepared_to_view(
+        &mut self,
+        scene: &Scene,
+        paint: &mut PaintCache,
+        target: TextureViewId,
+    ) -> Result<PaintStats, RenderError> {
+        let mut rec = self.backend.create_command_recorder(Some("zenui render"));
+        let stats = self.render_prepared_with_recorder(scene, paint, target, &mut rec)?;
+        let cmd = self.backend.finish_recorder(rec);
+        self.backend
+            .submit(cmd)
+            .map_err(|error| RenderError::Render {
+                message: error.to_string(),
+            })?;
+        Ok(stats)
+    }
+
+    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 用保留绘制记录编码完整帧。
     pub fn render_prepared_with_recorder(
         &mut self,
         scene: &Scene,
         paint: &mut PaintCache,
         target: TextureViewId,
-        recorder: &mut WgpuCommandRecorder,
+        recorder: &mut PlatformCommandRecorder,
     ) -> Result<PaintStats, RenderError> {
         self.render_prepared_with_omissions_recorder(scene, paint, &[], target, recorder)
     }
 
-    /// 经后端无关 [`TextureViewId`] 与 [`WgpuCommandRecorder`] 编码完整帧，跳过 `omitted_items`。
+    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 编码完整帧，跳过 `omitted_items`。
     pub fn render_prepared_with_omissions_recorder(
         &mut self,
         scene: &Scene,
         paint: &mut PaintCache,
         omitted_items: &[u32],
         target: TextureViewId,
-        recorder: &mut WgpuCommandRecorder,
+        recorder: &mut PlatformCommandRecorder,
     ) -> Result<PaintStats, RenderError> {
         self.render_prepared_with_omissions_inner(scene, paint, omitted_items, target, recorder)
-    }
-
-    /// 把场景编码进 `encoder`；调用方负责提交。
-    ///
-    /// 使用一次性记录缓存：本次调用重建全部记录并编码完整帧，不保留状态。
-    /// 需要跨帧复用记录时使用 [`GpuRenderer::render_prepared`]。
-    pub fn render(
-        &mut self,
-        scene: &Scene,
-        target: &TextureView,
-        encoder: &mut CommandEncoder,
-    ) -> Result<(), RenderError> {
-        let mut paint = PaintCache::new();
-        self.render_prepared(scene, &mut paint, target, encoder)
-            .map(|_| ())
-    }
-
-    /// 用窗口保留的绘制记录编码完整帧；返回本帧的绘制计数。
-    ///
-    /// 调用方通常先 [`PaintCache::prepare`] 检查 damage 并调度重绘，再调用
-    /// 这里编码；同一份场景重复准备不会重建记录。呈现仍是完整帧：记录覆盖
-    /// 场景的全部可见元素，不依赖上一帧后备缓冲。绘制颜色与清屏色都取自
-    /// 场景携带的主题派生调色板。
-    ///
-    /// 当本帧包含非恒等 CSS `filter` / `mask` / `backdrop-filter` 效果组时，全部离屏子图与主场景
-    /// 均在调用方同一条 `encoder` 内按 Render-Graph v3 单次录制完成，无中帧提交。
-    pub fn render_prepared(
-        &mut self,
-        scene: &Scene,
-        paint: &mut PaintCache,
-        target: &TextureView,
-        encoder: &mut CommandEncoder,
-    ) -> Result<PaintStats, RenderError> {
-        self.render_prepared_with_omissions(scene, paint, &[], target, encoder)
-    }
-
-    /// 用窗口保留的绘制记录编码完整帧，并跳过已交由原生硬件合成器绘制的 `omitted_items`。
-    pub fn render_prepared_with_omissions(
-        &mut self,
-        scene: &Scene,
-        paint: &mut PaintCache,
-        omitted_items: &[u32],
-        target: &TextureView,
-        encoder: &mut CommandEncoder,
-    ) -> Result<PaintStats, RenderError> {
-        // 声明顺序确保 `recorder` 先于 `adopted` 结束并释放，随后再回收临时视图句柄。
-        // 无论内部是否返回 `Err`，都先调用 `finish_borrowed()` 校验无未闭合通道并消费锁存错误，避免调试期 `Drop` 误触发断言。
-        let adopted = self.backend.adopt_external_view(target);
-        let mut recorder = self.backend.borrow_recorder(encoder);
-        let res = self.render_prepared_with_omissions_inner(
-            scene,
-            paint,
-            omitted_items,
-            adopted.id(),
-            &mut recorder,
-        );
-        let finish = recorder.finish_borrowed();
-        let stats = res?;
-        finish.map_err(|error| RenderError::Render {
-            message: error.to_string(),
-        })?;
-        Ok(stats)
     }
 
     fn render_prepared_with_omissions_inner<R: CommandRecorder>(
@@ -674,24 +663,22 @@ impl GpuRenderer {
         let frame = paint.frame().ok_or_else(|| RenderError::Render {
             message: String::from("the paint cache has no prepared frame"),
         })?;
-        let raw_target = self
+        let (target_fmt, target_w, target_h) = self
             .backend
-            .raw_texture_view(target_view_id)
+            .texture_view_info(target_view_id)
             .ok_or_else(|| RenderError::Render {
                 message: format!("unknown target texture view id {}", target_view_id.raw()),
             })?;
-        let target_tex = raw_target.texture();
-        let expected_fmt = self.config.format();
-        if target_tex.format() != expected_fmt {
+        let expected_fmt = self.config.gpu_format();
+        if target_fmt != expected_fmt {
             return Err(RenderError::Render {
                 message: format!(
                     "target texture format {:?} does not match renderer config format {:?}",
-                    target_tex.format(),
-                    expected_fmt
+                    target_fmt, expected_fmt
                 ),
             });
         }
-        let target_tex_size = (target_tex.width(), target_tex.height());
+        let target_tex_size = (target_w, target_h);
         let palette = frame.palette;
         let gpu_fmt = self.config.gpu_format();
         self.sync_image_textures(frame)?;
@@ -803,13 +790,13 @@ impl GpuRenderer {
         Ok(stats)
     }
 
-    /// 经后端无关 [`WgpuCommandRecorder`] 使用事务性持久目标 [`PersistentTarget`] 编码本帧。
+    /// 经后端无关 [`PlatformCommandRecorder`] 使用事务性持久目标 [`PersistentTarget`] 编码本帧。
     pub fn render_prepared_persistent_with_recorder(
         &mut self,
         scene: &Scene,
         paint: &mut PaintCache,
         persistent: &mut PersistentTarget,
-        recorder: &mut WgpuCommandRecorder,
+        recorder: &mut PlatformCommandRecorder,
     ) -> Result<PaintStats, RenderError> {
         self.render_prepared_persistent_with_omissions_recorder(
             scene,
@@ -820,14 +807,14 @@ impl GpuRenderer {
         )
     }
 
-    /// 经后端无关 [`WgpuCommandRecorder`] 使用事务性持久目标编码本帧，并跳过 `omitted_items`。
+    /// 经后端无关 [`PlatformCommandRecorder`] 使用事务性持久目标编码本帧，并跳过 `omitted_items`。
     pub fn render_prepared_persistent_with_omissions_recorder(
         &mut self,
         scene: &Scene,
         paint: &mut PaintCache,
         omitted_items: &[u32],
         persistent: &mut PersistentTarget,
-        recorder: &mut WgpuCommandRecorder,
+        recorder: &mut PlatformCommandRecorder,
     ) -> Result<PaintStats, RenderError> {
         self.render_prepared_persistent_with_omissions_inner(
             scene,
@@ -836,48 +823,6 @@ impl GpuRenderer {
             persistent,
             recorder,
         )
-    }
-
-    /// 用事务性持久目标 [`PersistentTarget`] 编码本帧：前置条件全部满足时走 damage-closed 零 `scratch` 局部编码：
-    /// 全部纯 SDF、内联 `SparseStrips`、隔离层与活跃滤镜局部帧均在持久目标上直接通过硬件裁剪
-    /// `LoadOp::Load` `RenderPass` 原位重放，零全屏暂存纹理分配、零 `copy_texture_region`、保留 `OpaqueScanout` LCD 资格；
-    /// 否则无缝回退整帧渲染。
-    ///
-    /// 调用方须在 `queue.submit` 成功后调用 [`PersistentTarget::commit_submitted`]，
-    /// 并在 `present` 失败 / 设备丢失 / 尺寸或缩放变化时调用 [`PersistentTarget::invalidate`]。
-    pub fn render_prepared_persistent(
-        &mut self,
-        scene: &Scene,
-        paint: &mut PaintCache,
-        persistent: &mut PersistentTarget,
-        encoder: &mut CommandEncoder,
-    ) -> Result<PaintStats, RenderError> {
-        self.render_prepared_persistent_with_omissions(scene, paint, &[], persistent, encoder)
-    }
-
-    /// 用事务性持久目标编码本帧，并跳过已交由原生硬件合成器绘制的 `omitted_items`。
-    pub fn render_prepared_persistent_with_omissions(
-        &mut self,
-        scene: &Scene,
-        paint: &mut PaintCache,
-        omitted_items: &[u32],
-        persistent: &mut PersistentTarget,
-        encoder: &mut CommandEncoder,
-    ) -> Result<PaintStats, RenderError> {
-        let mut recorder = self.backend.borrow_recorder(encoder);
-        let res = self.render_prepared_persistent_with_omissions_inner(
-            scene,
-            paint,
-            omitted_items,
-            persistent,
-            &mut recorder,
-        );
-        let finish = recorder.finish_borrowed();
-        let stats = res?;
-        finish.map_err(|error| RenderError::Render {
-            message: error.to_string(),
-        })?;
-        Ok(stats)
     }
 
     fn render_prepared_persistent_with_omissions_inner<R: CommandRecorder>(
@@ -920,6 +865,7 @@ impl GpuRenderer {
             }
             self.sdf_opacity.note_idle_frame();
             self.reset_last_sdf_stats();
+            persistent.set_last_encoded_rects(Vec::new());
             stats.set_ops_encoded(0, true);
             return Ok(stats);
         }
@@ -1004,6 +950,10 @@ impl GpuRenderer {
                     (w > 0 && h > 0).then_some([u32::from(r.x0), u32::from(r.y0), w, h])
                 })
                 .collect();
+            let encoded_phys_rects: Vec<RectU32> = clear_rects
+                .iter()
+                .map(|r| RectU32::new(r[0], r[1], r[2], r[3]))
+                .collect();
             let ops_encoded = self.execute_hybrid_target(
                 frame,
                 scale,
@@ -1021,12 +971,19 @@ impl GpuRenderer {
                 &mut glyph_fallbacks,
                 &mut tile_budget,
             )?;
+            persistent.set_last_encoded_rects(encoded_phys_rects);
             stats.set_glyph_fallbacks(glyph_fallbacks);
             stats.set_ops_encoded(ops_encoded, true);
             return Ok(stats);
         }
 
         // 任一局部编码前置条件未满足：全帧重建写入持久目标。
+        let full_phys_rect = vec![RectU32::new(
+            0,
+            0,
+            u32::from(self.config.width),
+            u32::from(self.config.height),
+        )];
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
@@ -1052,6 +1009,7 @@ impl GpuRenderer {
                 &mut self.filter_pipelines,
                 &mut tile_budget,
             )?;
+            persistent.set_last_encoded_rects(full_phys_rect);
             stats.set_glyph_fallbacks(encoded.glyph_fallbacks);
             stats.set_ops_encoded(encoded.ops_encoded, false);
             return Ok(stats);
@@ -1102,6 +1060,7 @@ impl GpuRenderer {
             &mut glyph_fallbacks,
             &mut tile_budget,
         )?;
+        persistent.set_last_encoded_rects(full_phys_rect);
         stats.set_glyph_fallbacks(glyph_fallbacks);
         stats.set_ops_encoded(ops_encoded, false);
         Ok(stats)

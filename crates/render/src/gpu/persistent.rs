@@ -4,17 +4,14 @@
 //! - 维护与表面同尺寸同格式的持久目标纹理（`RENDER_ATTACHMENT | COPY_SRC | COPY_DST`），
 //!   不参与瞬态 Placed-Heap 别名池；
 //! - 跟踪单调递增的 `generation`、`valid` 有效位与 `uncommitted_dirty` 累积脏区；
-//! - 仅在 GPU `queue.submit` 成功后清空 `uncommitted_dirty` 并标记有效；
+//! - 记录最近一次在持久纹理内实际写入的物理像素矩形切片，供 `FLIP_SEQUENTIAL` 精确 `R_cur` 局部呈现复用；
+//! - 仅在 GPU 命令提交成功后清空 `uncommitted_dirty` 并标记有效；
 //! - 在 `Timeout`/`Occluded` 跳过帧时保留未提交脏区供下一帧合并补齐；
 //! - 在 resize、scale/format/palette 变更、设备丢失或 `present` 失败时立即递增 `generation`
 //!   并标记 `valid = false`，强制下一帧执行完整重建。
 
-use wgpu::{
-    Device, Extent3d, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureView, TextureViewDescriptor,
-};
 use zenui_gpu::{
-    RenderDevice, SubpixelLayout, TextureDescriptor as GpuTextureDescriptor,
+    RectU32, RenderDevice, SubpixelLayout, TextureDescriptor as GpuTextureDescriptor,
     TextureFormat as GpuTextureFormat, TextureId, TextureUsages as GpuTextureUsages,
     TextureViewDescriptor as GpuTextureViewDescriptor, TextureViewId,
 };
@@ -22,9 +19,7 @@ use zenui_gpu::{
 use crate::layout::geometry::Viewport;
 use crate::scene::Damage;
 
-use super::RenderPalette;
-use super::wgpu_backend::WgpuDevice;
-use super::wgpu_conv::{from_wgpu_format, to_wgpu_format};
+use super::{PlatformDevice, RenderPalette};
 
 /// 持久目标纹理分配的步长桶（像素）：拖拽缩放落在同一 256px 桶内时零 GPU 纹理重建。
 const ALLOC_BUCKET_PX: u32 = 256;
@@ -38,16 +33,14 @@ fn bucket_dim(dim: u16, max_dim: u32) -> u16 {
 }
 
 struct OwnedGpuTexture {
-    device: WgpuDevice,
+    device: PlatformDevice,
     id: TextureId,
     view_id: TextureViewId,
-    raw_texture: Texture,
-    raw_view: TextureView,
 }
 
 impl OwnedGpuTexture {
     fn create(
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         label: &str,
         width: u32,
         height: u32,
@@ -66,16 +59,10 @@ impl OwnedGpuTexture {
         let view_id = device
             .create_texture_view(id, &GpuTextureViewDescriptor::default())
             .expect("persistent texture view");
-        let raw_texture = device.raw_texture(id).expect("raw persistent texture");
-        let raw_view = device
-            .raw_texture_view(view_id)
-            .expect("raw persistent view");
         Self {
             device: device.clone(),
             id,
             view_id,
-            raw_texture,
-            raw_view,
         }
     }
 }
@@ -87,48 +74,9 @@ impl Drop for OwnedGpuTexture {
     }
 }
 
-enum BackingTexture {
-    Managed(OwnedGpuTexture),
-    /// 过渡期兼容：直接经外部 `&wgpu::Device` 分配的纹理。
-    Raw {
-        texture: Texture,
-        view: TextureView,
-    },
-}
-
-impl BackingTexture {
-    fn raw_texture(&self) -> &Texture {
-        match self {
-            Self::Managed(m) => &m.raw_texture,
-            Self::Raw { texture, .. } => texture,
-        }
-    }
-
-    fn raw_view(&self) -> &TextureView {
-        match self {
-            Self::Managed(m) => &m.raw_view,
-            Self::Raw { view, .. } => view,
-        }
-    }
-
-    fn texture_id(&self) -> Option<TextureId> {
-        match self {
-            Self::Managed(m) => Some(m.id),
-            Self::Raw { .. } => None,
-        }
-    }
-
-    fn view_id(&self) -> Option<TextureViewId> {
-        match self {
-            Self::Managed(m) => Some(m.view_id),
-            Self::Raw { .. } => None,
-        }
-    }
-}
-
 /// 单窗口 / 单离屏目标的持久纹理与提交事务状态（全帧与局部更新均直接原位渲染，零全屏暂存纹理）。
 pub struct PersistentTarget {
-    primary: Option<BackingTexture>,
+    primary: Option<OwnedGpuTexture>,
     width: u16,
     height: u16,
     alloc_width: u16,
@@ -141,6 +89,7 @@ pub struct PersistentTarget {
     generation: u64,
     valid: bool,
     uncommitted_dirty: Damage,
+    last_encoded_rects: Vec<RectU32>,
     last_committed_scene_id: Option<u64>,
 }
 
@@ -162,6 +111,7 @@ impl PersistentTarget {
             generation: 0,
             valid: false,
             uncommitted_dirty: Damage::none(),
+            last_encoded_rects: Vec::new(),
             last_committed_scene_id: None,
         }
     }
@@ -201,24 +151,28 @@ impl PersistentTarget {
         !self.uncommitted_dirty.is_empty()
     }
 
-    /// 底层持久纹理引用（用于向 swapchain `surface_texture` 拷贝或测试读回）。
-    pub fn texture(&self) -> Option<&Texture> {
-        self.primary.as_ref().map(BackingTexture::raw_texture)
-    }
-
-    /// 底层持久纹理视图引用。
-    pub fn view(&self) -> Option<&TextureView> {
-        self.primary.as_ref().map(BackingTexture::raw_view)
-    }
-
     /// 后端无关持久纹理句柄（经 [`RenderDevice`] 分配时为 `Some`）。
     pub fn texture_id(&self) -> Option<TextureId> {
-        self.primary.as_ref().and_then(BackingTexture::texture_id)
+        self.primary.as_ref().map(|p| p.id)
     }
 
     /// 后端无关持久纹理视图句柄（经 [`RenderDevice`] 分配时为 `Some`）。
     pub fn view_id(&self) -> Option<TextureViewId> {
-        self.primary.as_ref().and_then(BackingTexture::view_id)
+        self.primary.as_ref().map(|p| p.view_id)
+    }
+
+    /// 持久目标当前分配的像素格式（未初始化时为 `None`）。
+    pub const fn format(&self) -> Option<GpuTextureFormat> {
+        self.format
+    }
+
+    /// 最近一次编码写入本持久纹理的物理像素脏矩形切片（供 `FLIP_SEQUENTIAL` 精确 `R_cur` 呈现使用）。
+    pub fn last_encoded_physical_rects(&self) -> &[RectU32] {
+        &self.last_encoded_rects
+    }
+
+    pub(crate) fn set_last_encoded_rects(&mut self, rects: Vec<RectU32>) {
+        self.last_encoded_rects = rects;
     }
 
     /// 底层已分配持久纹理的物理像素尺寸 `(alloc_width, alloc_height)`。
@@ -230,6 +184,7 @@ impl PersistentTarget {
     pub fn invalidate(&mut self) {
         self.valid = false;
         self.uncommitted_dirty = Damage::none();
+        self.last_encoded_rects.clear();
         self.last_committed_scene_id = None;
         self.generation = self.generation.wrapping_add(1).max(1);
     }
@@ -246,77 +201,11 @@ impl PersistentTarget {
         self.invalidate();
     }
 
-    /// 确保底层持久纹理与当前 `(width, height, format, scale, palette)` 完全匹配；
-    /// 任一维度变化都会递增 `generation` 并强制本帧走全帧重建。
-    pub fn ensure_compatible(
-        &mut self,
-        device: &Device,
-        width: u16,
-        height: u16,
-        format: TextureFormat,
-        scale: f32,
-        palette: RenderPalette,
-    ) -> &TextureView {
-        let gpu_fmt = from_wgpu_format(format).unwrap_or(GpuTextureFormat::Bgra8Unorm);
-        let max_dim = device.limits().max_texture_dimension_2d;
-        let need_grow = width > self.alloc_width || height > self.alloc_height;
-        let need_shrink = (self.alloc_width > 512
-            && u32::from(width.max(1)).saturating_mul(2) < u32::from(self.alloc_width))
-            || (self.alloc_height > 512
-                && u32::from(height.max(1)).saturating_mul(2) < u32::from(self.alloc_height));
-        let need_realloc =
-            self.primary.is_none() || self.format != Some(gpu_fmt) || need_grow || need_shrink;
-        if need_realloc {
-            let alloc_w = bucket_dim(width, max_dim);
-            let alloc_h = bucket_dim(height, max_dim);
-            let texture = device.create_texture(&TextureDescriptor {
-                label: Some("zenui persistent render target"),
-                size: Extent3d {
-                    width: u32::from(alloc_w),
-                    height: u32::from(alloc_h),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: to_wgpu_format(gpu_fmt),
-                usage: TextureUsages::RENDER_ATTACHMENT
-                    | TextureUsages::COPY_SRC
-                    | TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&TextureViewDescriptor::default());
-            self.primary = Some(BackingTexture::Raw { texture, view });
-            self.width = width;
-            self.height = height;
-            self.alloc_width = alloc_w;
-            self.alloc_height = alloc_h;
-            self.format = Some(gpu_fmt);
-            self.scale_bits = scale.to_bits();
-            self.palette = Some(palette);
-            self.invalidate();
-        } else if self.width != width
-            || self.height != height
-            || self.scale_bits != scale.to_bits()
-            || self.palette != Some(palette)
-        {
-            self.width = width;
-            self.height = height;
-            self.scale_bits = scale.to_bits();
-            self.palette = Some(palette);
-            self.invalidate();
-        }
-        self.primary
-            .as_ref()
-            .expect("persistent primary initialized")
-            .raw_view()
-    }
-
-    /// 结合渲染器设备代际 `device_epoch` 经 [`WgpuDevice`]（[`RenderDevice`]）分配并校验持久纹理。
+    /// 结合渲染器设备代际 `device_epoch` 经 [`PlatformDevice`]（[`RenderDevice`]）分配并校验持久纹理。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_compatible_for_epoch(
         &mut self,
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         device_epoch: u64,
         width: u16,
         height: u16,
@@ -332,7 +221,6 @@ impl PersistentTarget {
             || (self.alloc_height > 512
                 && u32::from(height.max(1)).saturating_mul(2) < u32::from(self.alloc_height));
         let need_realloc = self.primary.is_none()
-            || self.primary.as_ref().is_some_and(|p| p.view_id().is_none())
             || self.device_epoch != device_epoch
             || self.format != Some(format)
             || need_grow
@@ -341,7 +229,7 @@ impl PersistentTarget {
             let alloc_w = bucket_dim(width, max_dim);
             let alloc_h = bucket_dim(height, max_dim);
             self.primary = None;
-            self.primary = Some(BackingTexture::Managed(OwnedGpuTexture::create(
+            self.primary = Some(OwnedGpuTexture::create(
                 device,
                 "zenui persistent render target",
                 u32::from(alloc_w),
@@ -350,7 +238,7 @@ impl PersistentTarget {
                 GpuTextureUsages::RENDER_ATTACHMENT
                     | GpuTextureUsages::COPY_SRC
                     | GpuTextureUsages::COPY_DST,
-            )));
+            ));
             self.width = width;
             self.height = height;
             self.alloc_width = alloc_w;
@@ -377,8 +265,7 @@ impl PersistentTarget {
         self.primary
             .as_ref()
             .expect("persistent primary initialized")
-            .view_id()
-            .expect("managed persistent view id")
+            .view_id
     }
 
     /// 计算本帧必须重绘的有效脏区：`frame_damage ∪ uncommitted_dirty`。
@@ -396,7 +283,7 @@ impl PersistentTarget {
         self.uncommitted_dirty.absorb(damage, viewport);
     }
 
-    /// 在 `queue.submit` 成功后提交本帧事务：清空未提交脏区并确认持久纹理有效。
+    /// 在命令队列提交成功后提交本帧事务：清空未提交脏区并确认持久纹理有效。
     pub fn commit_submitted(&mut self, scene_id: u64, was_full_frame: bool) {
         if was_full_frame || self.valid {
             self.valid = true;

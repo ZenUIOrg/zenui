@@ -9,7 +9,7 @@ use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_presentation::PresentationSnapshot;
-use zenui_render::gpu::WgpuBackend;
+use zenui_render::gpu::PlatformBackend;
 use zenui_render::zenui_gpu::{
     ClearColor, CommandRecorder, DeviceRequest, Extent3d, LiveResourceCounts, RenderBackend,
     RenderDevice, TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor,
@@ -402,7 +402,7 @@ fn stage3b1_warp_fallback_adapter_creates_valid_headless_device() {
         label: Some(String::from("stage3b1 warp test")),
         ..DeviceRequest::default()
     };
-    let Ok(device) = WgpuBackend.create_headless_device(&req) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&req) else {
         eprintln!("skipping WARP fallback probe: no software adapter");
         return;
     };
@@ -715,19 +715,29 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         },
         Extent3d::d3(4, 4, 2),
     );
-    // 3D 同纹理非重叠 Z 切片拷贝符合 `wgpu-core` 语义（必须成功），重叠 Z 切片必须拒绝，D2<->D3 跨维度必须拒绝。
+    // 3D 同纹理 Z 切片拷贝：D3D12 同一 mip 为单子资源禁止同子资源自拷贝，非 Windows `wgpu` 后端允许非重叠 Z 切片拷贝；
+    // 重叠 Z 切片与 D2<->D3 跨维度在全部后端均必须拒绝。
     let orig = |texture, origin| TextureCopyOrigin {
         texture,
         mip_level: 0,
         origin,
     };
-    let mut ok_3d_z_copy = dev.create_command_recorder(Some("3d disjoint z copy"));
-    ok_3d_z_copy.copy_texture_region(
+    let mut z_copy = dev.create_command_recorder(Some("3d disjoint z copy"));
+    z_copy.copy_texture_region(
         orig(tex_3d, Origin3d::ZERO),
         orig(tex_3d, Origin3d { x: 0, y: 0, z: 1 }),
         Extent3d::d3(4, 4, 1),
     );
-    dev.submit(dev.finish_recorder(ok_3d_z_copy))
+    #[cfg(target_os = "windows")]
+    assert!(
+        matches!(
+            dev.submit(dev.finish_recorder(z_copy)),
+            Err(GpuError::InvalidDescriptor { .. })
+        ),
+        "D3D12 forbids same-subresource 3D texture copy"
+    );
+    #[cfg(not(target_os = "windows"))]
+    dev.submit(dev.finish_recorder(z_copy))
         .expect("disjoint D3 z-slice same-texture copy should succeed");
     for (label, src, dst) in [
         (
@@ -780,23 +790,57 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
             TextureUsages::COPY_SRC,
         ))
         .expect("tex_r8");
-    let mut ok_r8_off = dev.create_command_recorder(Some("r8 offset 1"));
-    ok_r8_off.copy_texture_to_buffer(
-        TextureCopyOrigin {
-            texture: tex_r8,
-            mip_level: 0,
-            origin: Origin3d::ZERO,
-        },
-        buf_rw,
-        TextureDataLayout {
-            offset: 1,
-            bytes_per_row: 256,
-            rows_per_image: Some(1),
-        },
-        Extent3d::d2(4, 1),
-    );
-    dev.submit(dev.finish_recorder(ok_r8_off))
-        .expect("R8Unorm offset 1 should be accepted");
+    #[cfg(target_os = "windows")]
+    {
+        // D3D12 严格要求 `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT = 512` 字节对齐。
+        copy_t2b_err(
+            "r8 unaligned d3d12 offset 1",
+            tex_r8,
+            TextureDataLayout {
+                offset: 1,
+                bytes_per_row: 256,
+                rows_per_image: Some(1),
+            },
+            Extent3d::d2(4, 1),
+        );
+        let mut ok_r8_off = dev.create_command_recorder(Some("r8 offset 512"));
+        ok_r8_off.copy_texture_to_buffer(
+            TextureCopyOrigin {
+                texture: tex_r8,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+            },
+            buf_rw,
+            TextureDataLayout {
+                offset: 512,
+                bytes_per_row: 256,
+                rows_per_image: Some(1),
+            },
+            Extent3d::d2(4, 1),
+        );
+        dev.submit(dev.finish_recorder(ok_r8_off))
+            .expect("R8Unorm 512-byte aligned offset should be accepted on D3D12");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut ok_r8_off = dev.create_command_recorder(Some("r8 offset 1"));
+        ok_r8_off.copy_texture_to_buffer(
+            TextureCopyOrigin {
+                texture: tex_r8,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+            },
+            buf_rw,
+            TextureDataLayout {
+                offset: 1,
+                bytes_per_row: 256,
+                rows_per_image: Some(1),
+            },
+            Extent3d::d2(4, 1),
+        );
+        dev.submit(dev.finish_recorder(ok_r8_off))
+            .expect("R8Unorm offset 1 should be accepted");
+    }
     // `Depth24Plus` 禁止读回拷贝；`Depth32Float` 禁止局部子矩形拷贝。
     let tex_d24 = dev
         .create_texture(&TextureDescriptor::d2(
@@ -872,7 +916,7 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
     ));
     assert!(matches!(
         dev.readback_texture(tex_d24, Extent3d::d2(4, 4), TextureFormat::Depth24Plus),
-        Err(GpuError::InvalidDescriptor { .. })
+        Err(GpuError::InvalidDescriptor { .. } | GpuError::UnsupportedFormat { .. })
     ));
     assert!(matches!(
         dev.readback_texture(tex_rgba, Extent3d::d2(0, 4), TextureFormat::Rgba8Unorm),
@@ -893,6 +937,9 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         PrimitiveTopology, RectU32, RenderPipelineDescriptor, ShaderModuleDescriptor,
         ShaderSourcePayload, VertexBufferLayout, VertexStepMode, ViewportRect,
     };
+    #[cfg(target_os = "windows")]
+    assert!(dev.capabilities().max_root_constants_bytes >= 64);
+    #[cfg(not(target_os = "windows"))]
     assert_eq!(dev.capabilities().max_root_constants_bytes, 0);
     assert!(matches!(
         dev.create_buffer(&BufferDescriptor {
@@ -941,23 +988,42 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         Err(GpuError::InvalidDescriptor { .. })
     ));
 
-    let valid_wgsl = "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
     let color_targets = [ColorTargetState {
         format: TextureFormat::Rgba8Unorm,
         blend: BlendMode::Replace,
         write_mask: ColorWrites::ALL,
     }];
+    let pipe_bgl = dev
+        .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+            label: Some("stage3b1 clear vp bgl"),
+            entries: &[
+                StaticBindSlotEntry {
+                    binding: 0,
+                    visibility: ShaderStageFlags::VERTEX_FRAGMENT,
+                    kind: BindingSlotKind::UniformBuffer {
+                        dynamic_offset: true,
+                        min_size: 80,
+                    },
+                },
+                StaticBindSlotEntry {
+                    binding: 1,
+                    visibility: ShaderStageFlags::FRAGMENT,
+                    kind: BindingSlotKind::Texture2d { filterable: false },
+                },
+            ],
+        })
+        .expect("pipe bgl");
     let valid_shader = ShaderModuleDescriptor {
         label: Some("stage3b1 minimal shader"),
-        source: ShaderSourcePayload::Wgsl(valid_wgsl),
-        vertex_entry: Some("vs"),
-        fragment_entry: Some("fs"),
+        source: ShaderSourcePayload::Aot(zenui_render::gpu::aot_shaders::SDF_CLEAR.payload()),
+        vertex_entry: Some("vs_clear"),
+        fragment_entry: Some("fs_clear"),
         compute_entry: None,
-        sha256: None,
+        sha256: Some(zenui_render::gpu::aot_shaders::SDF_CLEAR.artifact_sha256),
     };
     let base_pipe = RenderPipelineDescriptor {
         label: Some("stage3b1 minimal pipe"),
-        bind_slot_layouts: &[],
+        bind_slot_layouts: &[pipe_bgl],
         root_constants_bytes: 0,
         shader: valid_shader,
         vertex_buffers: &[],
@@ -968,7 +1034,7 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
     let pipe = dev
         .create_render_pipeline(&base_pipe)
         .expect("minimal render pipeline");
-    // 无效 WGSL、超上限 bind_slot_layouts/vertex_buffers、无 `IMMEDIATES` 时非零根常量、`VertexAttribute.offset` 溢出均返回 `InvalidDescriptor`。
+    // 无效着色器载荷、超上限 bind_slot_layouts/vertex_buffers、超上限根常量、`VertexAttribute.offset` 溢出均须明确报错而不 panic。
     let dummy_bgl = dev
         .create_bind_slot_layout(&StaticBindLayoutDescriptor {
             label: Some("stage3b1 dummy bgl"),
@@ -992,15 +1058,26 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         step_mode: VertexStepMode::Vertex,
         attributes: &overflow_attrs,
     }];
-    for bad_desc in [
-        RenderPipelineDescriptor {
-            label: Some("bad wgsl"),
-            shader: ShaderModuleDescriptor {
-                source: ShaderSourcePayload::Wgsl("not valid wgsl @@@"),
-                ..valid_shader
-            },
-            ..base_pipe
+    let bad_shader_desc = RenderPipelineDescriptor {
+        label: Some("bad shader"),
+        shader: ShaderModuleDescriptor {
+            source: ShaderSourcePayload::Wgsl("not valid wgsl @@@"),
+            ..valid_shader
         },
+        ..base_pipe
+    };
+    assert!(
+        matches!(
+            dev.create_render_pipeline(&bad_shader_desc),
+            Err(GpuError::InvalidDescriptor { .. } | GpuError::ShaderBundleInvalid { .. })
+        ),
+        "expected InvalidDescriptor or ShaderBundleInvalid for invalid shader payload"
+    );
+    let over_rc_bytes = dev
+        .capabilities()
+        .max_root_constants_bytes
+        .saturating_add(4);
+    for bad_desc in [
         RenderPipelineDescriptor {
             label: Some("too many bgls"),
             bind_slot_layouts: &too_many_bgls,
@@ -1012,8 +1089,8 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
             ..base_pipe
         },
         RenderPipelineDescriptor {
-            label: Some("rc without feature"),
-            root_constants_bytes: 4,
+            label: Some("rc over limit"),
+            root_constants_bytes: over_rc_bytes,
             ..base_pipe
         },
         RenderPipelineDescriptor {
@@ -1232,7 +1309,7 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         r.clear_resource(pass_view, ClearColor::TRANSPARENT);
         r.end_render_pass();
     });
-    // 借用编码器过渡路径：目标格式不匹配立即返回 `Err(RenderError)`；外部编码器经 `finish_and_submit_encoder` 捕获延迟校验错误。
+    // 目标格式不匹配在录制路径必须立即返回 `Err(RenderError)` 而绝不 panic。
     {
         let mut rt = Runtime::new();
         rt.mount(
@@ -1249,50 +1326,33 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         let cfg = RenderTargetConfig::from_gpu_format(TextureFormat::Bgra8Unorm, 16, 16)
             .expect("bgra cfg");
         let mut renderer = GpuRenderer::new(&ctx, cfg);
-        let wrong_tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some("wrong fmt target"),
-            size: wgpu::Extent3d {
-                width: 16,
-                height: 16,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let wrong_view = wrong_tex.create_view(&Default::default());
-        let mut enc = ctx.device().create_command_encoder(&Default::default());
+        let wrong_tex = dev
+            .create_texture(&TextureDescriptor::d2(
+                Some("wrong fmt target"),
+                16,
+                16,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT,
+            ))
+            .expect("wrong fmt tex");
+        let wrong_view = dev
+            .create_texture_view(wrong_tex, &TextureViewDescriptor::default())
+            .expect("wrong fmt view");
+        let mut rec = dev.create_command_recorder(Some("wrong fmt rec"));
         assert!(
             renderer
-                .render_prepared(&scene, &mut paint, &wrong_view, &mut enc)
+                .render_prepared_with_recorder(&scene, &mut paint, wrong_view, &mut rec)
                 .is_err(),
-            "mismatched target format must return RenderError instead of panicking on finish"
+            "mismatched target format must return RenderError instead of panicking on submit"
         );
-        let mut bad_raw_enc = ctx.device().create_command_encoder(&Default::default());
-        {
-            let mut rp = bad_raw_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bad raw viewport"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &wrong_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations::default(),
-                })],
-                ..Default::default()
-            });
-            rp.set_viewport(0.0, 0.0, -1.0, 4.0, 0.0, 1.0);
-        }
-        assert!(matches!(
-            dev.finish_and_submit_encoder(bad_raw_enc),
-            Err(GpuError::InvalidDescriptor { .. })
-        ));
+        drop(rec);
+        dev.destroy_texture_view(wrong_view);
+        dev.destroy_texture(wrong_tex);
     }
 
     dev.destroy_bind_group(empty_bg);
     dev.destroy_bind_slot_layout(dummy_bgl);
+    dev.destroy_bind_slot_layout(pipe_bgl);
     dev.destroy_buffer(ub);
     dev.destroy_buffer(ib);
     dev.destroy_buffer(vb);

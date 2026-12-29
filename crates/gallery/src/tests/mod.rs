@@ -654,9 +654,10 @@ fn targeted_ui_regressions_card_toggle_group_slider_marker_icons_badge_progress_
 
 #[test]
 fn all_22_non_avatar_gallery_pages_stay_zero_vello_on_real_gpu() {
+    use zenui_render::zenui_gpu::{RenderDevice, TextureFormat};
     use zenui_render::{
         GpuContext, GpuRenderer, PaintCache, PersistentTarget, RenderError, RenderTargetConfig,
-        SceneCache, wgpu,
+        SceneCache,
     };
 
     let context = match GpuContext::new() {
@@ -684,15 +685,22 @@ fn all_22_non_avatar_gallery_pages_stay_zero_vello_on_real_gpu() {
             .unwrap_or_else(|e| panic!("{page:?} scene error: {e:?}"));
         let mut page_renderer = GpuRenderer::new(
             &context,
-            RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 1280, 840).expect("cfg"),
+            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 1280, 840).expect("cfg"),
         );
         let mut page_paint = PaintCache::new();
         let mut page_persistent = PersistentTarget::new();
-        let mut encoder = context.device().create_command_encoder(&Default::default());
+        let dev = context.backend_device();
+        let mut rec = dev.create_command_recorder(Some("gallery page audit"));
         let _stats = page_renderer
-            .render_prepared_persistent(&scene, &mut page_paint, &mut page_persistent, &mut encoder)
+            .render_prepared_persistent_with_recorder(
+                &scene,
+                &mut page_paint,
+                &mut page_persistent,
+                &mut rec,
+            )
             .unwrap_or_else(|e| panic!("{page:?} render error: {e:?}"));
-        context.queue().submit([encoder.finish()]);
+        dev.submit(dev.finish_recorder(rec))
+            .unwrap_or_else(|e| panic!("{page:?} submit error: {e:?}"));
         if page_renderer.last_sparse_strip_count() > 0
             || page_renderer.last_isolation_layer_count() > 0
         {

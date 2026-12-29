@@ -7,11 +7,15 @@ use zenui_demo::*;
 use zenui_presentation::{
     NodeRef, PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotSemantics, SnapshotText,
 };
+use zenui_render::zenui_gpu::{
+    Extent3d, RenderDevice, TextureDescriptor, TextureFormat, TextureId, TextureUsages,
+    TextureViewDescriptor,
+};
 use zenui_render::{
     BuiltinIcon, ColorGlyphFormat, Damage, DecorationKind, FontAsset, GpuContext, GpuRenderer,
     HighContrastColors, IconCommand, IconPath, IconRegistry, IconShape, InteractionPaths,
-    PaintCache, PaintStats, PseudoSlot, RenderError, RenderPalette, RenderTargetConfig, Scene,
-    SceneCache, SceneElement, SceneEnv, TextAssets, Viewport, Visual, wgpu,
+    PaintCache, PaintStats, PersistentTarget, PseudoSlot, RenderError, RenderPalette,
+    RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, TextAssets, Viewport, Visual,
 };
 use zenui_test_support::{COLOR_EMOJI_CBDT, COLOR_EMOJI_COLR, COLOR_EMOJI_UNSUPPORTED, TUFFY};
 
@@ -130,7 +134,7 @@ fn by_text(snapshot: &PresentationSnapshot, tag: &str, text: &'static str) -> No
 fn render(
     context: &GpuContext,
     scene: &Scene,
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> Pixels {
@@ -143,31 +147,28 @@ fn render_into(
     context: &GpuContext,
     renderer: &mut GpuRenderer,
     scene: &Scene,
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> Pixels {
-    let texture = context.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("zenui render test target"),
-        size: wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    let mut encoder = context.device().create_command_encoder(&Default::default());
-    renderer
-        .render(scene, &view, &mut encoder)
-        .expect("render scene");
-    context.queue().submit([encoder.finish()]);
-    Pixels::read(context, &texture, width, height)
+    let dev = context.backend_device();
+    let texture = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("zenui render test target"),
+            u32::from(width),
+            u32::from(height),
+            format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("create test target texture");
+    let view = dev
+        .create_texture_view(texture, &TextureViewDescriptor::default())
+        .expect("create test target view");
+    renderer.render_to_view(scene, view).expect("render scene");
+    let pixels = Pixels::read_texture(context, texture, format, width, height);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(texture);
+    pixels
 }
 
 /// 用保留记录编码一帧并读回像素；返回本帧的绘制计数。
@@ -176,31 +177,49 @@ fn render_records(
     renderer: &mut GpuRenderer,
     scene: &Scene,
     paint: &mut PaintCache,
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> (Pixels, PaintStats) {
-    let texture = context.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("zenui record render target"),
-        size: wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    let mut encoder = context.device().create_command_encoder(&Default::default());
+    let dev = context.backend_device();
+    let texture = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("zenui record render target"),
+            u32::from(width),
+            u32::from(height),
+            format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("create record test texture");
+    let view = dev
+        .create_texture_view(texture, &TextureViewDescriptor::default())
+        .expect("create record test view");
     let stats = renderer
-        .render_prepared(scene, paint, &view, &mut encoder)
+        .render_prepared_to_view(scene, paint, view)
         .expect("render the prepared frame");
-    context.queue().submit([encoder.finish()]);
-    (Pixels::read(context, &texture, width, height), stats)
+    let pixels = Pixels::read_texture(context, texture, format, width, height);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(texture);
+    (pixels, stats)
+}
+
+/// 经持久目标编码一帧并提交至当前设备队列。
+fn render_persistent(
+    context: &GpuContext,
+    renderer: &mut GpuRenderer,
+    scene: &Scene,
+    paint: &mut PaintCache,
+    persistent: &mut PersistentTarget,
+) -> Result<PaintStats, RenderError> {
+    let dev = context.backend_device();
+    let mut rec = dev.create_command_recorder(Some("zenui test persistent"));
+    let stats =
+        renderer.render_prepared_persistent_with_recorder(scene, paint, persistent, &mut rec)?;
+    dev.submit(dev.finish_recorder(rec))
+        .map_err(|error| RenderError::Render {
+            message: error.to_string(),
+        })?;
+    Ok(stats)
 }
 
 struct Pixels {
@@ -211,53 +230,41 @@ struct Pixels {
 }
 
 impl Pixels {
-    fn read(context: &GpuContext, texture: &wgpu::Texture, width: u16, height: u16) -> Self {
-        let unpadded = u32::from(width) * 4;
-        let row = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = context.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("zenui render readback"),
-            size: u64::from(row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = context.device().create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: Some(u32::from(height)),
-                },
-            },
-            wgpu::Extent3d {
-                width: u32::from(width),
-                height: u32::from(height),
-                depth_or_array_layers: 1,
-            },
-        );
-        context.queue().submit([encoder.finish()]);
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |result| result.expect("map readback"));
-        context
-            .device()
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("GPU wait");
-        let data = buffer
-            .slice(..)
-            .get_mapped_range()
-            .expect("mapped bytes")
-            .to_vec();
-        buffer.unmap();
+    fn read_texture(
+        context: &GpuContext,
+        texture: TextureId,
+        format: TextureFormat,
+        width: u16,
+        height: u16,
+    ) -> Self {
+        let rb = context
+            .readback_texture(
+                texture,
+                Extent3d::d2(u32::from(width), u32::from(height)),
+                format,
+            )
+            .expect("readback texture");
         Self {
-            data,
-            row,
-            width: u32::from(width),
-            height: u32::from(height),
+            data: rb.bytes,
+            row: rb.bytes_per_row,
+            width: rb.width,
+            height: rb.height,
         }
+    }
+
+    fn read_persistent(
+        context: &GpuContext,
+        persistent: &PersistentTarget,
+        width: u16,
+        height: u16,
+    ) -> Self {
+        Self::read_texture(
+            context,
+            persistent.texture_id().expect("persistent texture id"),
+            persistent.format().expect("persistent texture format"),
+            width,
+            height,
+        )
     }
 
     fn at(&self, x: u32, y: u32) -> [u8; 4] {
@@ -380,7 +387,7 @@ fn truncated_text_and_its_decoration_stay_inside_the_box() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     let (snapshot, id) = overflowing_text_snapshot("truncate underline");
     let truncated_scene = scene(&snapshot, 240.0, 90.0, 1.0);
@@ -437,7 +444,7 @@ fn resizing_the_renderer_draws_the_new_target_size() {
     };
     let app = runtime();
     let snapshot = app.presentation().expect("snapshot");
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let mut renderer = GpuRenderer::new(
         &context,
         RenderTargetConfig::new(format, 320, 200).expect("target config"),
@@ -468,7 +475,7 @@ fn a_known_color_scene_renders_expected_pixels() {
     let snapshot = app.presentation().expect("snapshot");
     // 256 宽时工具栏换行，视口需要相应增高，行内编辑器才在可见区域内。
     let scene = scene(&snapshot, 256.0, 420.0, 1.0);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 256, 420);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 256, 420);
 
     assert_eq!(
         pixels.at(4, 4),
@@ -556,7 +563,7 @@ fn class_paint_renders_background_text_border_radius_and_opacity() {
     .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
     let scene = scene(&snapshot, 200.0, 200.0, 1.0);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 200, 200);
 
     assert_eq!(
         pixels.at(0, 199),
@@ -680,7 +687,7 @@ fn side_borders_border_style_and_full_radius_paint() {
     .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
     let scene = scene(&snapshot, 120.0, 160.0, 1.0);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 120, 160);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 120, 160);
     let rect = |label: &str| {
         scene
             .node(snapshot.find_label(label).expect(label).id())
@@ -739,13 +746,7 @@ fn text_classes_render_at_both_scales_without_clipping() {
         let width = (120.0 * scale) as u16;
         let height = (60.0 * scale) as u16;
         let scene = scene(&snapshot, 120.0, 60.0, scale);
-        let pixels = render(
-            &context,
-            &scene,
-            wgpu::TextureFormat::Bgra8Unorm,
-            width,
-            height,
-        );
+        let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, width, height);
         let text = scene
             .node(snapshot.find_label("large").expect("text").id())
             .expect("text");
@@ -830,7 +831,7 @@ fn hovering_and_pressing_a_control_change_its_pixels() {
     );
     let rect = plain.node(id).expect("button").rect();
     let center = ((rect.x + 6.0) as u32, (rect.y + 6.0) as u32);
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let base = render(&context, &plain, format, 256, 256);
     let hover = render(&context, &hovered, format, 256, 256);
     let down = render(&context, &pressed, format, 256, 256);
@@ -869,7 +870,7 @@ fn the_dark_palette_paints_dark_surfaces() {
         &paths,
     )
     .expect("dark scene");
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let light = render(&context, &light_scene, format, 128, 128);
     let dark = render(&context, &dark_scene, format, 128, 128);
     assert!(
@@ -891,14 +892,8 @@ fn both_bgra_formats_render_the_same_primary_colors() {
     add(&mut app, "Alpha");
     let snapshot = app.presentation().expect("snapshot");
     let scene = scene(&snapshot, 256.0, 256.0, 1.0);
-    let unorm = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 256, 256);
-    let srgb = render(
-        &context,
-        &scene,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        256,
-        256,
-    );
+    let unorm = render(&context, &scene, TextureFormat::Bgra8Unorm, 256, 256);
+    let srgb = render(&context, &scene, TextureFormat::Bgra8UnormSrgb, 256, 256);
 
     let all = scene
         .node(by_text(&snapshot, "button", "All"))
@@ -932,14 +927,8 @@ fn window_scale_changes_physical_pixels_not_layout() {
         assert_eq!(a.rect(), b.rect(), "layout stays logical across scale");
     }
 
-    let one = render(
-        &context,
-        &logical,
-        wgpu::TextureFormat::Bgra8Unorm,
-        128,
-        128,
-    );
-    let two = render(&context, &scaled, wgpu::TextureFormat::Bgra8Unorm, 256, 256);
+    let one = render(&context, &logical, TextureFormat::Bgra8Unorm, 128, 128);
+    let two = render(&context, &scaled, TextureFormat::Bgra8Unorm, 256, 256);
     assert_eq!(one.at(4, 4), BLUE_BGRA);
     assert_eq!(two.at(8, 8), BLUE_BGRA);
     assert_eq!(
@@ -982,13 +971,7 @@ fn the_scrollbar_thumb_paints_at_top_middle_and_bottom_at_both_scales() {
             )
             .expect("scene");
             let bar = scene.scrollbar().expect("scrollbar");
-            let pixels = render(
-                &context,
-                &scene,
-                wgpu::TextureFormat::Bgra8Unorm,
-                width,
-                height,
-            );
+            let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, width, height);
             let thumb = bar.thumb();
             let track = bar.track();
             let center_x = ((thumb.x + thumb.width / 2.0) * scale).round() as u32;
@@ -1042,7 +1025,7 @@ fn fitting_content_paints_no_scrollbar() {
     let viewport = Viewport::new(900.0, 700.0, 1.0).expect("viewport");
     let scene = Scene::build(&snapshot, viewport).expect("scene");
     assert_eq!(scene.scrollbar(), None);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 900, 700);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 900, 700);
     let canvas_bgra = bgra(scene.palette().background);
     assert!(
         !pixels.any_in(
@@ -1056,13 +1039,13 @@ fn fitting_content_paints_no_scrollbar() {
 #[test]
 fn unsupported_formats_and_sizes_are_explicit_errors() {
     assert!(matches!(
-        RenderTargetConfig::new(wgpu::TextureFormat::Rgba8Unorm, 16, 16),
+        RenderTargetConfig::new(TextureFormat::Rgba8Unorm, 16, 16),
         Err(RenderError::UnsupportedFormat {
-            format: wgpu::TextureFormat::Rgba8Unorm
+            format: TextureFormat::Rgba8Unorm
         })
     ));
     assert!(matches!(
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 0, 16),
+        RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 0, 16),
         Err(RenderError::InvalidTargetSize {
             width: 0,
             height: 16
@@ -1094,20 +1077,14 @@ fn non_srgb_targets_keep_palette_bytes_and_srgb_targets_encode_them() {
     )
     .expect("scene");
 
-    let unorm = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 128, 128);
+    let unorm = render(&context, &scene, TextureFormat::Bgra8Unorm, 128, 128);
     assert_eq!(
         unorm.at(4, 4),
         [128, 128, 128, 255],
         "a non-sRGB view keeps sRGB palette bytes unchanged"
     );
 
-    let srgb = render(
-        &context,
-        &scene,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        128,
-        128,
-    );
+    let srgb = render(&context, &scene, TextureFormat::Bgra8UnormSrgb, 128, 128);
     let red = srgb.at(4, 4)[2];
     assert!(
         (180..=195).contains(&red),
@@ -1142,7 +1119,7 @@ fn render_pair(
     renderer: &mut GpuRenderer,
     scene: &Scene,
     paint: &mut PaintCache,
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> (Pixels, PaintStats, Pixels) {
@@ -1168,10 +1145,7 @@ fn partial_record_repaints_match_full_repaints_for_text_and_insertion() {
     let Some(context) = context() else {
         return;
     };
-    for format in [
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    ] {
+    for format in [TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb] {
         let mut app = runtime();
         app.focus("What needs to be done?")
             .expect("focus the draft");
@@ -1272,10 +1246,7 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
     let Some(context) = context() else {
         return;
     };
-    for format in [
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-    ] {
+    for format in [TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb] {
         let mut app = tall_runtime(60);
         app.focus("What needs to be done?")
             .expect("focus the draft");
@@ -1456,13 +1427,7 @@ fn icon_leaves_render_builtin_and_registered_glyphs() {
     let viewport = Viewport::new(width as f32, height as f32, 1.0).expect("viewport");
     let scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
         .expect("icon grid scene");
-    let pixels = render(
-        &context,
-        &scene,
-        wgpu::TextureFormat::Bgra8Unorm,
-        width,
-        height,
-    );
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, width, height);
     // 根 view 是容器，铺 TEST_PALETTE.surface（绿色）；图标是黑色描边。
     assert_each_icon_drew_a_glyph(&scene, &pixels, GREEN_BGRA, total);
 }
@@ -1539,24 +1504,18 @@ fn tailwind_rtl_scale_x_mirrors_directional_lucide_icons_on_gpu() {
             "{icon_name} must occupy the exact same layout rect in both scenes"
         );
 
-        let px_ltr = render(
-            &context,
-            &scene_ltr,
-            wgpu::TextureFormat::Bgra8Unorm,
-            64,
-            64,
-        );
+        let px_ltr = render(&context, &scene_ltr, TextureFormat::Bgra8Unorm, 64, 64);
         let px_rtl_flipped = render(
             &context,
             &scene_rtl_flipped,
-            wgpu::TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8Unorm,
             64,
             64,
         );
         let px_rtl_plain = render(
             &context,
             &scene_rtl_plain,
-            wgpu::TextureFormat::Bgra8Unorm,
+            TextureFormat::Bgra8Unorm,
             64,
             64,
         );
@@ -1592,7 +1551,7 @@ fn lucide_stroked_dot_icons_render_dots_and_respect_fill_none_and_stroke_zero() 
         let snap = rt_fill_none.presentation().expect("snapshot");
         let scene = Scene::build_with(&snap, viewport, &test_env(), &InteractionPaths::default())
             .expect("stroked icon scene");
-        let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 64, 64);
+        let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 64, 64);
         let icon_el = scene
             .elements()
             .iter()
@@ -1635,13 +1594,7 @@ fn lucide_stroked_dot_icons_render_dots_and_respect_fill_none_and_stroke_zero() 
             &InteractionPaths::default(),
         )
         .expect("stroke-0 icon scene");
-        let zero_pixels = render(
-            &context,
-            &zero_scene,
-            wgpu::TextureFormat::Bgra8Unorm,
-            64,
-            64,
-        );
+        let zero_pixels = render(&context, &zero_scene, TextureFormat::Bgra8Unorm, 64, 64);
         let mut any_non_bg = false;
         for y in 0..64u32 {
             for x in 0..64u32 {
@@ -1683,7 +1636,7 @@ fn an_outline_paints_width_offset_radius_and_scale_outside_the_border_box() {
         (32.0, 32.0, 40.0, 40.0),
         "the outline must not change layout"
     );
-    let pixels = render(&context, &plain, wgpu::TextureFormat::Bgra8Unorm, 100, 100);
+    let pixels = render(&context, &plain, TextureFormat::Bgra8Unorm, 100, 100);
     let ring = bgra(TEST_PALETTE.ring);
     let canvas = bgra(TEST_PALETTE.background);
     assert_eq!(
@@ -1701,7 +1654,7 @@ fn an_outline_paints_width_offset_radius_and_scale_outside_the_border_box() {
 
     // 同一份逻辑几何在 2× scale 下按物理像素放大。
     let scaled = scene(&snapshot, 100.0, 100.0, 2.0);
-    let pixels = render(&context, &scaled, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let pixels = render(&context, &scaled, TextureFormat::Bgra8Unorm, 200, 200);
     assert_eq!(pixels.at(54, 104), ring, "the band doubles with scale");
     assert_eq!(pixels.at(60, 104), canvas, "the gap doubles with scale");
 }
@@ -1744,20 +1697,8 @@ fn a_focus_visible_ring_paints_only_for_keyboard_modality() {
         keyboard.node(id).expect("keyboard").rect(),
         "the focus ring must not move the element"
     );
-    let pointer_pixels = render(
-        &context,
-        &pointer,
-        wgpu::TextureFormat::Bgra8Unorm,
-        100,
-        100,
-    );
-    let keyboard_pixels = render(
-        &context,
-        &keyboard,
-        wgpu::TextureFormat::Bgra8Unorm,
-        100,
-        100,
-    );
+    let pointer_pixels = render(&context, &pointer, TextureFormat::Bgra8Unorm, 100, 100);
+    let keyboard_pixels = render(&context, &keyboard, TextureFormat::Bgra8Unorm, 100, 100);
     assert_eq!(
         pointer_pixels.at(27, 52),
         bgra(TEST_PALETTE.background),
@@ -1804,7 +1745,7 @@ fn the_outline_follows_light_dark_and_high_contrast_themes() {
         let env = SceneEnv::default().with_theme(theme.clone());
         let scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
             .expect("themed ring scene");
-        let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 100, 100);
+        let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 100, 100);
         let ring = theme
             .color(ColorToken::Ring)
             .expect("the theme covers the ring token");
@@ -1878,7 +1819,7 @@ fn images_render_fit_modes_and_rounded_clipping() {
     );
     let env = test_env().with_images(zenui_render::ImageRegistry::new().with("dot", dot));
     let scene = image_scene(&snapshot, &env, 200.0, 200.0);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 200, 200);
     let images = image_nodes(&scene);
     assert_eq!(images.len(), 3, "three image leaves");
 
@@ -1948,7 +1889,7 @@ fn cover_crops_the_image_to_the_content_box() {
     .expect("valid pixels");
     let env = test_env().with_images(zenui_render::ImageRegistry::new().with("pair", pair));
     let scene = image_scene(&snapshot, &env, 200.0, 200.0);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 200, 200);
     let rect = image_nodes(&scene)[0].rect();
     assert_eq!(
         pixels.at((rect.x + 10.0) as u32, (rect.y + rect.height / 2.0) as u32),
@@ -1992,7 +1933,7 @@ fn translucent_images_blend_and_honor_opacity() {
             .with("clear", clear),
     );
     let scene = image_scene(&snapshot, &env, 200.0, 200.0);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 200, 200);
     let node_by_label = |label: &str| {
         scene
             .node(snapshot.find_label(label).expect(label).id())
@@ -2048,7 +1989,7 @@ fn image_textures_follow_the_device_epoch_and_are_shared_per_content() {
     );
     let env = test_env().with_images(zenui_render::ImageRegistry::new().with("dot", dot));
     let scene = image_scene(&snapshot, &env, 100.0, 100.0);
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let config = RenderTargetConfig::new(format, 100, 100).expect("target config");
     let mut first = GpuRenderer::new(&context, config);
     let before = first.image_texture_stats();
@@ -2110,7 +2051,7 @@ fn image_sampling_matches_solid_color_painting_for_midtones() {
     );
     let env = test_env().with_images(zenui_render::ImageRegistry::new().with("gray", gray));
     let scene = image_scene(&snapshot, &env, 200.0, 200.0);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 200, 200);
     let rect = image_nodes(&scene)[0].rect();
     let solid = scene
         .elements()
@@ -2150,7 +2091,7 @@ fn images_scale_with_the_viewport_dpi() {
     let viewport = Viewport::new(100.0, 100.0, 2.0).expect("viewport");
     let scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
         .expect("image scene");
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 200, 200);
     let rect = image_nodes(&scene)[0].rect();
     assert_eq!((rect.width, rect.height), (80.0, 40.0));
     assert_eq!(
@@ -2185,7 +2126,7 @@ fn a_box_shadow_paints_outside_the_box() {
         .node(snapshot.find_label("card").expect("card").id())
         .expect("card geometry");
     let rect = card.rect();
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 160, 160);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 160, 160);
 
     assert_eq!(
         pixels.at(
@@ -2246,7 +2187,7 @@ fn a_paint_transform_moves_pixels_without_moving_geometry() {
         8.0,
         "translate-y-2 is eight logical points"
     );
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 160, 160);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 160, 160);
     let x = (rect.x + rect.width / 2.0) as u32;
     assert_eq!(
         pixels.at(x, (rect.y + 2.0) as u32),
@@ -2381,7 +2322,7 @@ fn colr_layers_paint_color_and_alpha_at_100_and_150_percent() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let (snapshot, id) = color_text_snapshot("\u{1F600}", 64);
     let mut cache =
         SceneCache::with_text_assets(fixture_assets("ZenUI Color Colr", COLOR_EMOJI_COLR))
@@ -2466,7 +2407,7 @@ fn cbdt_png_strike_paints_color_pixels() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let (snapshot, id) = color_text_snapshot("\u{1F600}", 32);
     let mut cache =
         SceneCache::with_text_assets(fixture_assets("ZenUI Color Cbdt", COLOR_EMOJI_CBDT))
@@ -2521,7 +2462,7 @@ fn unsupported_color_glyph_paints_a_marker_and_keeps_other_glyphs() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let (snapshot, id) = color_text_snapshot("A\u{1F600}", 64);
     let mut cache = SceneCache::with_text_assets(fixture_assets(
         "ZenUI Color Unsupported",
@@ -2580,7 +2521,7 @@ fn bitmap_glyphs_above_the_atlas_limit_use_markers_without_panicking() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     // 图集只缓存 128 ppem 以内的字形；更大的 PNG 位图如果进入 glifo 的
     // 直接绘制路径会触碰 Vello GPU 不支持的 Pixmap 图像源。
     let (snapshot, id) = color_text_snapshot("\u{1F600}", 200);
@@ -2623,7 +2564,7 @@ fn bitmap_atlas_limit_follows_the_absorbed_scale() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     // glifo 把 DPI 缩放吸收进字号；图集上限必须按 100×1.5=150 ppem 判断，
     // 而不是只看逻辑字号 100。
     let (snapshot, id) = color_text_snapshot("\u{1F600}", 100);
@@ -2694,7 +2635,7 @@ fn unsupported_bitmap_data_falls_back_to_the_monochrome_outline() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     // U+1F602 映射到 `fallback`：同样带不支持的原始 BGRA 位图，但有轮廓。
     let (snapshot, id) = color_text_snapshot("\u{1F602}", 64);
     let mut cache = SceneCache::with_text_assets(fixture_assets(
@@ -2742,7 +2683,7 @@ fn mixed_monochrome_and_color_runs_paint_both_fonts() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let (snapshot, id) = color_text_snapshot("A\u{1F600}", 64);
     let mut cache = SceneCache::with_text_assets(
         fixture_assets("Tuffy", TUFFY)
@@ -2806,7 +2747,7 @@ fn color_glyph_pixels_survive_renderer_rebuild_and_repeat() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let (snapshot, _) = color_text_snapshot("\u{1F600}", 64);
     let mut cache =
         SceneCache::with_text_assets(fixture_assets("ZenUI Color Colr", COLOR_EMOJI_COLR))
@@ -2872,7 +2813,7 @@ fn a_window_frame_overlay_leaves_the_page_visible() {
     .expect("mount");
     let snapshot = app.presentation().expect("snapshot");
     let scene = scene(&snapshot, 200.0, 200.0, 1.0);
-    let pixels = render(&context, &scene, wgpu::TextureFormat::Bgra8Unorm, 200, 200);
+    let pixels = render(&context, &scene, TextureFormat::Bgra8Unorm, 200, 200);
 
     assert_eq!(
         pixels.at(10, 10),
@@ -2949,7 +2890,7 @@ fn incremental_ancestor_hover_text_color_matches_fresh_scene_pixel_exact() {
     )
     .expect("fresh hover scene");
 
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let inc_pixels = render(&context, &incremental, format, 260, 100);
     let fresh_pixels = render(&context, &fresh, format, 260, 100);
     assert_eq!(
@@ -2982,7 +2923,7 @@ fn s03_multi_layer_and_inset_box_shadows_render_exact_pixels() {
     .expect("mount");
     let snap = app.presentation().expect("snap");
     let sc = scene(&snap, 240.0, 140.0, 1.0);
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 240, 140);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 240, 140);
 
     let white = bgra([255, 255, 255, 255]);
     let red = bgra([255, 0, 0, 255]);
@@ -3080,7 +3021,7 @@ fn s03_gradients_linear_radial_conic_repeating_and_bg_clip_text() {
         &mut cache,
     )
     .expect("scene");
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 320, 200);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 320, 200);
 
     // 1. Linear gradient: left=red, mid=purple, right=blue (BGRA).
     let lin = sc
@@ -3227,7 +3168,7 @@ fn s03_per_corner_elliptical_radius_per_side_inset_borders_and_outline_styles() 
     .expect("mount");
     let snap = app.presentation().expect("snap");
     let sc = scene(&snap, 320.0, 140.0, 1.0);
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 320, 140);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 320, 140);
 
     let white = bgra([255, 255, 255, 255]);
     let red = bgra([255, 0, 0, 255]);
@@ -3356,7 +3297,7 @@ fn s03_2d_transform_skew_matrix_origin_and_transform_box_pixels() {
     .expect("mount");
     let snap = app.presentation().expect("snap");
     let sc = scene(&snap, 300.0, 160.0, 1.0);
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 300, 160);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 300, 160);
 
     let white = bgra([255, 255, 255, 255]);
     let red = bgra([255, 0, 0, 255]);
@@ -3433,7 +3374,7 @@ fn s03_text_shadow_overline_caret_accent_and_icon_fill_stroke_pixels() {
         &mut cache,
     )
     .expect("scene");
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 280, 140);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 280, 140);
 
     // 1. Overline decoration is red, text-shadow below is blue.
     let txt = sc
@@ -3548,7 +3489,7 @@ fn s03_pseudo_before_after_placeholder_and_selection_render_exact_pixels() {
     let viewport = Viewport::new(280.0, 180.0, 1.0).expect("viewport");
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
     let mut cache = SceneCache::with_text_assets(assets.clone()).expect("cache");
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let config = RenderTargetConfig::new(format, 280, 180).expect("config");
     let mut renderer = GpuRenderer::new(&context, config);
     let mut paint_cache = PaintCache::new();
@@ -3670,7 +3611,7 @@ fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let assets = TextAssets::new("Tuffy")
         .with_font(FontAsset::new(TUFFY))
         .with_system_fallback(false);
@@ -3979,7 +3920,7 @@ fn s03_bg_stack_round_space_hint_p3_oblique_offscreen_shadow_and_caret_clip() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let assets = TextAssets::new("Tuffy")
         .with_font(FontAsset::new(TUFFY))
         .with_system_fallback(false);
@@ -4242,7 +4183,7 @@ fn s03_gradient_hard_stops_subpixel_projection_dashed_and_offscreen_input() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let assets = TextAssets::new("Tuffy")
         .with_font(FontAsset::new(TUFFY))
         .with_system_fallback(false);
@@ -4437,7 +4378,7 @@ fn s03_polar_longer_hue_exact_subpixel_projection_oblique90_shadow_blur_and_radi
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let assets = TextAssets::new("Tuffy")
         .with_font(FontAsset::new(TUFFY))
         .with_system_fallback(false);
@@ -4736,7 +4677,7 @@ fn s03_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thick_b
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let assets = TextAssets::new("Tuffy")
         .with_font(FontAsset::new(TUFFY))
         .with_system_fallback(false);
@@ -5166,7 +5107,7 @@ fn s03_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thick_b
 
     // 13. Wide `> 4096px` target after `GpuRenderer::resize` with `background-clip: text`:
     //     must succeed without `IntermediateTextureError::TooLarge` and paint gradient text across full width!
-    if context.device().limits().max_texture_dimension_2d >= 5120 {
+    if context.capabilities().max_texture_dimension_2d >= 5120 {
         #[component]
         fn WideTextClipShowcase() -> MountResult<MountPlan> {
             const WIDE_H_TEXT: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH";
@@ -5200,89 +5141,33 @@ fn s03_filtered_shadow_clipping_wide_bg_clip_text_subpixel_gradients_and_thick_b
         let wide_cfg = RenderTargetConfig::new(format, 5120, 120).expect("wide cfg");
         renderer.resize(wide_cfg);
 
-        let texture = context.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some("wide-bg-clip-text-target"),
-            size: wgpu::Extent3d {
-                width: 5120,
-                height: 120,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut paint = PaintCache::new();
-        let mut encoder =
-            context
-                .device()
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("wide-bg-clip-text-encoder"),
-                });
-        renderer
-            .render_prepared(&wide_scene, &mut paint, &view, &mut encoder)
-            .expect("5120px background-clip: text must render without IntermediateTextureError::TooLarge");
-        let bytes_per_row = (5120 * 4_u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = context.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("wide-bg-clip-text-readback"),
-            size: u64::from(bytes_per_row) * 120,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(120),
-                },
-            },
-            wgpu::Extent3d {
-                width: 5120,
-                height: 120,
-                depth_or_array_layers: 1,
-            },
-        );
-        context.queue().submit(Some(encoder.finish()));
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        let _ = context.device().poll(wgpu::PollType::wait_indefinitely());
-        rx.recv().expect("map recv").expect("map ok");
-        let data = slice.get_mapped_range().expect("mapped range");
+        let wide_px = render_records(
+            &context,
+            &mut renderer,
+            &wide_scene,
+            &mut paint,
+            format,
+            5120,
+            120,
+        )
+        .0;
         let mut found_left_red = false;
         let mut found_right_blue = false;
         for y in 16..76_u32 {
-            let row = (y * bytes_per_row) as usize;
             for x in 16..300_u32 {
-                let off = row + (x as usize) * 4;
-                let p = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+                let p = wide_px.at(x, y);
                 if p[2] > 180 && p[0] < 80 {
                     found_left_red = true;
                 }
             }
             for x in 4200..4780_u32 {
-                let off = row + (x as usize) * 4;
-                let p = [data[off], data[off + 1], data[off + 2], data[off + 3]];
+                let p = wide_px.at(x, y);
                 if p[0] > 180 && p[2] < 80 {
                     found_right_blue = true;
                 }
             }
         }
-        drop(data);
-        readback.unmap();
         assert!(
             found_left_red && found_right_blue,
             "5120px background-clip: text must paint red glyphs near left ({found_left_red}) and blue glyphs near right ({found_right_blue})"
@@ -5295,7 +5180,7 @@ fn s03_calc_zero_axis_radius_dashed_border_subpixel_projection_tile_cap_and_4k_s
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn ZeroAxisRadiusAndTileCapShowcase() -> MountResult<MountPlan> {
@@ -5481,7 +5366,7 @@ fn s03_calc_zero_axis_radius_dashed_border_subpixel_projection_tile_cap_and_4k_s
 
     // 7. Wide 5000px target: repeat-tile cap fallback paints x=4500 (zero blank tail past x=4096)
     //    AND 4096px full-width non-uniform blurred box-shadow keeps blur headroom without vanishing.
-    if context.device().limits().max_texture_dimension_2d >= 5120 {
+    if context.capabilities().max_texture_dimension_2d >= 5120 {
         #[component]
         fn WideTileCapAnd4kShadow() -> MountResult<MountPlan> {
             view! {
@@ -5555,7 +5440,7 @@ fn s03_dashed_border_corner_outline_dos_tiny_period_diagonal_bands_and_near_coni
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn TinyPeriodAndCornerOutlineShowcase() -> MountResult<MountPlan> {
@@ -5734,7 +5619,7 @@ fn s03_asymmetric_dashed_oversized_arc_huge_repeating_hidpi_polar_and_conic_wedg
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn AsymmetricDashAndConicWedgeShowcase() -> MountResult<MountPlan> {
@@ -5962,7 +5847,7 @@ fn s03_composed_scales_lut_trailing_pad_minor_avg_unwrapping_and_closed_dash_pha
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn ComposedScalesAndDashPhaseShowcase() -> MountResult<MountPlan> {
@@ -6214,7 +6099,7 @@ fn s03_srgb_missing_offtile_lut_tiny_conic_border_join_collinear_and_anchored_re
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn SrgbMissingAndAnchoredRepeatShowcase() -> MountResult<MountPlan> {
@@ -6421,7 +6306,7 @@ fn s03_lut_pad_visible_clip_tiny_conic_sibling_repeat_and_far_radial() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn LutPadAndFarRadialShowcase() -> MountResult<MountPlan> {
@@ -6697,7 +6582,7 @@ fn s03_gradient_overlay_far_radial_and_zero_seam_regressions() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     // Scene A: f64 calc lengths, per-layer cull with padding-top, tile_repeat LUT guard,
     //          far-radial adaptive subdivision, and radial/conic lut[0] leading overlays.
@@ -7021,7 +6906,7 @@ fn s03_group_opacity_pill_radius_and_conic_wedge_regressions() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     // Scene 1: Group opacity, ::placeholder background-color, pill 9999px, provable RadialCore,
     // tiled translateX(0.5px) linear/radial/conic, seam-crossing conic, centered narrow radial, and 0.0001% hints.
@@ -7375,7 +7260,7 @@ fn s03_gradient_hard_stop_fan_and_placeholder_opacity_regressions() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     // Scene 1: HugeTileLinear2M, Sub256LinearQuarterPx, SweepFan001Deg,
     // CenteredNonRep135 & MultiTileNonRep135, DenseSpaceSolid & DenseSpaceGrad, FarEllipticalWings.
@@ -7705,7 +7590,7 @@ fn s03_conic_unroll_radial_rings_and_current_color_regressions() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn ConicUnrollAndRadialRingsScene() -> MountResult<MountPlan> {
@@ -7944,7 +7829,7 @@ fn s03_balanced_lut_split_packed_radial_rings_and_composite_current_color_regres
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn PackedRingsAndCompositeCcScene() -> MountResult<MountPlan> {
@@ -8138,7 +8023,7 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     // Scene 1: Light canvas testing multi-run cutout, vertical clip + large offset,
     // tight line-height partial vertical clip, horizontal clip dashed phase, and from-font vs auto thickness.
@@ -8471,7 +8356,7 @@ fn s03_selection_dotted_extent_and_high_contrast_current_color_regressions() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     use zenui::style::theme::Theme;
     use zenui_presentation::Appearance;
 
@@ -8637,7 +8522,7 @@ fn s03_compound_current_color_elongated_radial_and_legacy_pseudo_inherit() {
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
 
     #[component]
@@ -8813,7 +8698,7 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     let Some(context) = context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
 
     #[component]
     fn DecSelCaretScene() -> MountResult<MountPlan> {
@@ -9367,7 +9252,7 @@ fn s04_group_opacity_prevents_overlapping_child_bleed_through() {
     .expect("mount group opacity fixture");
     let snap = app.presentation().expect("snapshot");
     let sc = scene(&snap, 120.0, 120.0, 1.0);
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 120, 120);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 120, 120);
 
     // 重叠区中心 (60, 60)：纯蓝子节点完全覆盖纯绿子节点，随后整组以 0.5 叠到纯红底上。
     // BGRA 排列为 [B, G, R, A]：若按真正的组级不透明度合成，绿通道 G 必须接近 0，R≈128，B≈128。
@@ -9400,7 +9285,7 @@ fn s04_clip_path_shapes_evenodd_hole_and_sr_only_pixels() {
     .expect("mount clip-path fixture");
     let snap = app.presentation().expect("snapshot");
     let sc = scene(&snap, 260.0, 120.0, 1.0);
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 260, 120);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 260, 120);
 
     // 圆形中心为红，四角为绿色底面。
     assert_eq!(px.at(50, 50), [0, 0, 255, 255], "inside circle is red");
@@ -9448,7 +9333,7 @@ fn s04_negative_z_index_paints_between_sc_backdrop_and_foreground_and_clip_barri
     .expect("mount stacking + clip barrier fixture");
     let snap = app.presentation().expect("snapshot");
     let sc = scene(&snap, 260.0, 140.0, 1.0);
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 260, 140);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 260, 140);
 
     // SC 根左上角仅可见蓝色背景。
     assert_eq!(px.at(15, 15), [255, 0, 0, 255], "SC backdrop is blue");
@@ -9504,7 +9389,7 @@ fn container_checkbox_renders_child_icon_without_native_fallback_square() {
     .expect("mount container checkbox fixture");
     let snap = app.presentation().expect("snapshot");
     let sc = scene(&snap, 120.0, 60.0, 1.0);
-    let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 120, 60);
+    let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 120, 60);
 
     let native_rect = sc
         .node(snap.find_label("NativeCb").unwrap().id())
@@ -9606,7 +9491,7 @@ fn shadcn_button_renders_all_six_variants_across_light_dark_high_contrast_and_ri
     ] {
         let sc = Scene::build_with(&snap, viewport, env, &InteractionPaths::default())
             .expect("build shadcn button scene");
-        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 560, 120);
+        let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 560, 120);
         let bg_pixel = px.at(2, 2);
 
         for label in variants {
@@ -9742,7 +9627,7 @@ fn shadcn_display_primitives_render_visible_pixels_across_light_dark_and_high_co
     ] {
         let sc = Scene::build_with(&snap, viewport, env, &InteractionPaths::default())
             .expect("build display primitives scene");
-        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 560, 280);
+        let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 560, 280);
         let bg_pixel = px.at(2, 2);
         if name == "light" {
             light_bg = Some(bg_pixel);
@@ -9941,7 +9826,7 @@ fn shadcn_batch2_structure_and_feedback_render_across_light_dark_and_high_contra
     ] {
         let sc = Scene::build_with(&snap, viewport, env, &InteractionPaths::default())
             .expect("build batch2 scene");
-        let px = render(&context, &sc, wgpu::TextureFormat::Bgra8Unorm, 560, 360);
+        let px = render(&context, &sc, TextureFormat::Bgra8Unorm, 560, 360);
         let bg_pixel = px.at(2, 2);
         if name == "light" {
             light_bg = Some(bg_pixel);

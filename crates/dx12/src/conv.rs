@@ -66,7 +66,10 @@ use zenui_gpu::{
 /// 深度格式同时声明 `TEXTURE_BINDING` 时须以对应的 `TYPELESS` 资源格式创建，
 /// 使 DSV 与 SRV 均可合法绑定同一底层纹理。
 pub fn to_dxgi_resource_format(format: TextureFormat, usage: TextureUsages) -> DXGI_FORMAT {
-    let sampled_depth = format.is_depth() && usage.contains(TextureUsages::TEXTURE_BINDING);
+    // D3D12 禁止非 `ALLOW_DEPTH_STENCIL` 资源直接使用 `DXGI_FORMAT_D*` 深度格式，采样深度亦须使用 `TYPELESS`。
+    let typeless_depth = format.is_depth()
+        && (usage.contains(TextureUsages::TEXTURE_BINDING)
+            || !usage.contains(TextureUsages::RENDER_ATTACHMENT));
     match format {
         TextureFormat::R8Unorm => DXGI_FORMAT_R8_UNORM,
         TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -77,11 +80,11 @@ pub fn to_dxgi_resource_format(format: TextureFormat, usage: TextureUsages) -> D
         TextureFormat::Rgb10a2Unorm => DXGI_FORMAT_R10G10B10A2_UNORM,
         TextureFormat::Rg16Uint => DXGI_FORMAT_R16G16_UINT,
         TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
-        TextureFormat::Depth16Unorm if sampled_depth => DXGI_FORMAT_R16_TYPELESS,
+        TextureFormat::Depth16Unorm if typeless_depth => DXGI_FORMAT_R16_TYPELESS,
         TextureFormat::Depth16Unorm => DXGI_FORMAT_D16_UNORM,
-        TextureFormat::Depth24Plus if sampled_depth => DXGI_FORMAT_R24G8_TYPELESS,
+        TextureFormat::Depth24Plus if typeless_depth => DXGI_FORMAT_R24G8_TYPELESS,
         TextureFormat::Depth24Plus => DXGI_FORMAT_D24_UNORM_S8_UINT,
-        TextureFormat::Depth32Float if sampled_depth => DXGI_FORMAT_R32_TYPELESS,
+        TextureFormat::Depth32Float if typeless_depth => DXGI_FORMAT_R32_TYPELESS,
         TextureFormat::Depth32Float => DXGI_FORMAT_D32_FLOAT,
     }
 }

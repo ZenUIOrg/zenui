@@ -6,12 +6,13 @@
 //! 父模块。
 
 use super::*;
+use zenui_gpu::RenderDevice;
 
 use crate::host::clipboard::NativeClipboard;
 use crate::host::gpu::{
-    CompositorOffloadHost, DCompWindowState, DeviceLossSignal, LossPhase, ResizeSyncFence,
-    backdrop_surface_configuration, create_visual_surface, install_loss_callback, request_backend,
-    schedule_motion_frame, surface_configuration, sync_backdrop_surface, target_config,
+    CompositorOffloadHost, DCompWindowState, DeviceLossSignal, LossPhase, create_window_surfaces,
+    install_loss_callback, request_dx12_device, schedule_motion_frame, sync_backdrop_surface,
+    target_config,
 };
 use crate::host::ime::{focused_composition, focused_input};
 use crate::host::input::host_key;
@@ -123,43 +124,21 @@ impl Host {
         let blink_timer = None;
         visibility::trace_startup("open:native_window");
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            // 宿主经 `SurfaceTargetUnsafe::CompositionVisual` 直接管理 DirectComposition 视觉树，
-            // 并设置 `DontWait` 防止 `get_current_texture()` 在 240Hz 拖拽缩放下阻塞等待帧延迟对象。
-            backend_options: wgpu::BackendOptions {
-                dx12: wgpu::Dx12BackendOptions {
-                    presentation_system: wgpu::Dx12SwapchainKind::DxgiFromVisual,
-                    latency_waitable_object: wgpu::Dx12UseFrameLatencyWaitableObject::DontWait,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let (init_w, init_h) = client_size(hwnd)?;
-        let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
-        // 安全：`dcomp` 最终装入 `WindowHost` 并声明在 `surface`/`backdrop_surface` 之后，严格晚于二者释放。
-        let backdrop_surface =
-            unsafe { create_visual_surface(&instance, dcomp.backdrop_visual_raw()) }?;
-        // 安全：同上。
-        let surface = unsafe { create_visual_surface(&instance, dcomp.content_visual_raw()) }?;
-        let (adapter, device, queue) = request_backend(&instance, &surface)?;
+        let device = request_dx12_device()?;
         visibility::trace_startup("open:request_backend");
-        let adapter_is_warp = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-        let resize_fence = ResizeSyncFence::new(&device);
+        let adapter_is_warp = device.adapter_info().fallback;
+        let clock_mode = CompositorClock::probe_mode();
         // 回调在配置与渲染器创建之前安装：staging 期间的丢失也必须进入信号，
         // 而不是在第一次取纹理时被当成 API misuse。
         let loss = Arc::new(DeviceLossSignal::new());
         install_loss_callback(&device, &loss, 1);
-        let backdrop_config = backdrop_surface_configuration(&adapter, &backdrop_surface)?;
-        backdrop_surface.configure(&device, &backdrop_config);
-        let surface_config = surface_configuration(&adapter, &surface, init_w, init_h)?;
-        surface.configure(&device, &surface_config);
-        dcomp.commit()?;
+        let (init_w, init_h) = client_size(hwnd)?;
+        let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
+        let (backdrop_surface, backdrop_config, surface, surface_config) =
+            create_window_surfaces(&device, &dcomp, init_w, init_h)?;
         let format = surface_config.format;
         let target = target_config(format, surface_config.width, surface_config.height)?;
-        let renderer = GpuRenderer::from_parts(&device, &queue, target);
+        let renderer = GpuRenderer::from_backend_device(device.clone(), target);
         visibility::trace_startup("open:surfaces_configured");
         let theme_light = zenui_style::theme::Theme::light();
         let theme_dark = zenui_style::theme::Theme::dark();
@@ -222,14 +201,12 @@ impl Host {
         ));
         let mut host = Self {
             runtime,
-            _instance: instance,
-            adapter,
-            adapter_is_warp,
-            resize_fence,
-            device,
-            queue,
+            windows: BTreeMap::new(),
             renderer,
             renderer_target: target,
+            adapter_is_warp,
+            clock_mode,
+            device,
             theme_light,
             theme_dark,
             text_assets,
@@ -239,7 +216,6 @@ impl Host {
             deadline_target: None,
             deadline_revision: 0,
             deadline_force_sync: false,
-            windows: BTreeMap::new(),
             hwnds: BTreeMap::new(),
             revision: 0,
             show_windows: config.visible,
@@ -319,12 +295,7 @@ impl Host {
                 }
             };
             if let Ok(pal) = zenui_render::RenderPalette::from_theme(&initial_theme) {
-                sync_backdrop_surface(
-                    &host.device,
-                    &host.queue,
-                    &mut primary_window,
-                    pal.background,
-                );
+                sync_backdrop_surface(&host.device, &mut primary_window, pal.background);
             }
         }
         host.insert_window(primary_window);
@@ -1407,25 +1378,16 @@ impl Host {
         let blink_timer = None;
         let (init_w, init_h) = client_size(hwnd)?;
         let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
-        // 安全：`dcomp` 装入 `WindowHost` 后严格晚于 `backdrop_surface`/`surface` 释放。
-        let backdrop_surface =
-            unsafe { create_visual_surface(&self._instance, dcomp.backdrop_visual_raw()) }?;
-        // 安全：同上。
-        let surface =
-            unsafe { create_visual_surface(&self._instance, dcomp.content_visual_raw()) }?;
-        let backdrop_config = backdrop_surface_configuration(&self.adapter, &backdrop_surface)?;
-        backdrop_surface.configure(&self.device, &backdrop_config);
-        let config = surface_configuration(&self.adapter, &surface, init_w, init_h)?;
+        let (backdrop_surface, backdrop_config, surface, config) =
+            create_window_surfaces(&self.device, &dcomp, init_w, init_h)?;
         if config.format != self.format {
             // 零窗口恢复时用旧格式建了过渡 renderer；窗口的 surface 格式可能
             // 不同，必须在第一次绘制前换到新格式。
             self.format = config.format;
             let target = target_config(self.format, config.width, config.height)?;
-            self.renderer = GpuRenderer::from_parts(&self.device, &self.queue, target);
+            self.renderer = GpuRenderer::from_backend_device(self.device.clone(), target);
             self.renderer_target = target;
         }
-        surface.configure(&self.device, &config);
-        dcomp.commit()?;
         let scene_cache = self.new_scene_cache();
         let initial_dark = self.runtime.appearance() == Appearance::Dark;
         crate::host::preferences::apply_window_dark_title_bar(hwnd, initial_dark);
@@ -1453,7 +1415,7 @@ impl Host {
                 }
             };
             if let Ok(pal) = zenui_render::RenderPalette::from_theme(&initial_theme) {
-                sync_backdrop_surface(&self.device, &self.queue, &mut new_window, pal.background);
+                sync_backdrop_surface(&self.device, &mut new_window, pal.background);
             }
         }
         self.insert_window(new_window);
@@ -1810,10 +1772,10 @@ impl WindowHost {
         ctx: WindowCtx,
         title: String,
         dcomp: DCompWindowState,
-        backdrop_surface: wgpu::Surface<'static>,
-        backdrop_config: wgpu::SurfaceConfiguration,
-        surface: wgpu::Surface<'static>,
-        surface_config: wgpu::SurfaceConfiguration,
+        backdrop_surface: Dx12Surface,
+        backdrop_config: SurfaceConfig,
+        surface: Dx12Surface,
+        surface_config: SurfaceConfig,
         blink_timer: Option<usize>,
         scene_cache: SceneCache,
     ) -> Self {

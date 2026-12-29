@@ -11,7 +11,7 @@ use zenui_gpu::{
     TextureFormat, TextureId, TextureUsages, TextureViewId, TransientResourceRole,
 };
 
-use super::wgpu_backend::WgpuDevice;
+use super::PlatformDevice;
 
 const BUCKET_PX: u32 = 256;
 const MAX_OPACITY_ATLAS_DIM: u32 = 2048;
@@ -34,7 +34,7 @@ pub(super) struct OpacitySlotAlloc {
 }
 
 struct OpacityGpuTexture {
-    device: WgpuDevice,
+    device: PlatformDevice,
     texture: TextureId,
     view: TextureViewId,
     sampler: SamplerId,
@@ -175,7 +175,7 @@ impl SdfOpacityScratch {
     /// 增量规划快路径再次命中不透明度组时也能立即按原槽位尺寸无损重建 GPU 纹理与绑定组。
     pub(super) fn ensure_gpu(
         &mut self,
-        device: &WgpuDevice,
+        device: &PlatformDevice,
         format: TextureFormat,
         bgl: BindSlotLayoutId,
         req_size: (u32, u32),

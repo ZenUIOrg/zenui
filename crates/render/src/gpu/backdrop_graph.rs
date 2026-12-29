@@ -27,6 +27,7 @@ use crate::layout::geometry::Rect;
 use crate::paint::{EncodeStats, PaintFrame, ResolvedFilterSlot};
 use crate::scene::{ClipId, EffectId};
 
+use super::PlatformDevice;
 use super::backdrop_plan::{ScopeStep, collect_scope_steps, plan_backdrop_task};
 use super::filter_graph::{
     FILTER_ATLAS_TEXTURE_ID_BASE, FilterTask, PackedTask, PoolSizes, ScheduledPass, SpanTreeBounds,
@@ -41,7 +42,6 @@ use super::native_vector_engine::{NativeVectorEngine, collect_external_textures}
 use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::ImageTextureCache;
 use super::sdf_pipeline;
-use super::wgpu_backend::WgpuDevice;
 
 /// `backdrop-filter` 离屏图集输出页专用 `TextureId` 高位保留段。
 const BACKDROP_ATLAS_TEXTURE_ID_BASE: u64 = (1_u64 << 63) | (1_u64 << 62);
@@ -49,7 +49,7 @@ const BACKDROP_ATLAS_TEXTURE_ID_BASE: u64 = (1_u64 << 63) | (1_u64 << 62);
 /// 对单张离屏图集页中所有带 CSS `mask-*` 的槽位在同一条 `recorder` 内执行自底向上多层蒙版合成，并写入 `LevelOutput`。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_mask_page<R: CommandRecorder>(
-    device: &WgpuDevice,
+    device: &PlatformDevice,
     scale: f32,
     frame: &PaintFrame,
     packed_tasks: &[PackedTask],
@@ -123,6 +123,8 @@ pub(super) fn execute_mask_page<R: CommandRecorder>(
 
     let empty_ext = HashMap::new();
     let mut final_accum_is_a: Vec<bool> = vec![true; packed_tasks.len()];
+    let mut cleared_accum_a = false;
+    let mut cleared_accum_b = false;
 
     for step in 0..max_layers {
         let dst_is_a = (step % 2) == 0;
@@ -251,7 +253,10 @@ pub(super) fn execute_mask_page<R: CommandRecorder>(
         // 3. Phase B：合并单次 `RenderPass` 录制全部 `MaskComposite` 与末步 `ApplyMask`（复用 `bg_cache`）。
         {
             let ml_tex = pipes.s09.mask_layer_tex.as_ref().expect("mask layer tex");
-            let src_accum_tex = if dst_is_a {
+            let src_accum_tex = if step == 0 {
+                // `step == 0` 恒为 `MaskCompositeOp::Set`，仅读取 `ml_tex`；严禁绑定尚未清屏的 Placed-Heap 别名 `mask_accum_b`。
+                ml_tex
+            } else if dst_is_a {
                 pipes.s09.mask_accum_b.as_ref().unwrap_or(ml_tex)
             } else {
                 pipes.s09.mask_accum_a.as_ref().expect("mask accum A")
@@ -264,11 +269,20 @@ pub(super) fn execute_mask_page<R: CommandRecorder>(
             } else {
                 pipes.s09.mask_accum_b.as_ref().expect("mask accum B").view
             };
+            let clear_accum = if dst_is_a {
+                let first = !cleared_accum_a;
+                cleared_accum_a = true;
+                first
+            } else {
+                let first = !cleared_accum_b;
+                cleared_accum_b = true;
+                first
+            };
             let comp_bg = pipes.bg_cache.get_tex2(comp_key);
             pipes.s09.encode_pass_batch(
                 recorder,
                 dst_accum_view,
-                false,
+                clear_accum,
                 comp_offsets
                     .iter()
                     .map(|&(_, u_off)| (S09PassKind::MaskComposite, comp_bg, u_off)),
@@ -317,7 +331,7 @@ pub(super) fn execute_mask_page<R: CommandRecorder>(
 /// （递归 Backdrop Root + 隔离透传表面 + 依赖波次合批 + 离屏滤镜/蒙版 + 最终 1:1 拷屏或着色器回贴）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_frame_with_backdrops<R: CommandRecorder>(
-    device: &WgpuDevice,
+    device: &PlatformDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
     max_filter_dims: (u32, u32),
@@ -514,7 +528,7 @@ pub(super) fn render_frame_with_backdrops<R: CommandRecorder>(
 }
 
 struct BackdropGraphCtx<'a, R: CommandRecorder> {
-    device: &'a WgpuDevice,
+    device: &'a PlatformDevice,
     format: TextureFormat,
     viewport_phys: (u16, u16),
     max_filter_dims: (u32, u32),

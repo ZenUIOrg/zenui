@@ -74,7 +74,7 @@ fn read_persistent_rgba(
     w: u16,
     h: u16,
 ) -> Vec<u8> {
-    let px = Pixels::read(ctx, persistent.texture().expect("persistent tex"), w, h);
+    let px = Pixels::read_persistent(ctx, persistent, w, h);
     let mut out = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
     for y in 0..u32::from(h) {
         for x in 0..u32::from(w) {
@@ -100,13 +100,8 @@ fn render_with_config(
     let mut renderer = GpuRenderer::new(ctx, cfg);
     let mut paint = PaintCache::new();
     let mut persistent = PersistentTarget::new();
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    let stats = renderer
-        .render_prepared_persistent(sc, &mut paint, &mut persistent, &mut encoder)
+    let stats = render_persistent(ctx, &mut renderer, sc, &mut paint, &mut persistent)
         .expect("render persistent");
-    ctx.backend_device()
-        .finish_and_submit_encoder(encoder)
-        .expect("submit");
     persistent.commit_submitted(1, !stats.partial_encode());
     paint.commit();
     let rgba = read_persistent_rgba(ctx, &persistent, w, h);
@@ -239,13 +234,8 @@ fn stage3b2b_native_images_zero_vello_fit_modes_rounded_opacity_pixelated_and_pl
     );
     let mut paint2 = PaintCache::new();
     let mut persistent2 = PersistentTarget::new();
-    let mut enc2 = ctx.device().create_command_encoder(&Default::default());
-    let _ = renderer
-        .render_prepared_persistent(&sc, &mut paint2, &mut persistent2, &mut enc2)
+    let _ = render_persistent(&ctx, &mut renderer, &sc, &mut paint2, &mut persistent2)
         .expect("render srgb");
-    ctx.backend_device()
-        .finish_and_submit_encoder(enc2)
-        .expect("submit srgb");
     assert_eq!(renderer.last_sparse_strip_count(), 0);
     assert_eq!(
         renderer.image_texture_stats().uploads(),
@@ -924,13 +914,8 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
             let vp = Viewport::new(768.0, 512.0, 1.0).expect("vp");
             let sc = Scene::build_cached(&snap, vp, &env, &InteractionPaths::default(), &mut cache)
                 .expect("sc");
-            let mut enc = ctx.device().create_command_encoder(&Default::default());
-            let stats = renderer
-                .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut enc)
+            let stats = render_persistent(&ctx, &mut renderer, &sc, &mut paint, &mut persistent)
                 .expect("render lru");
-            ctx.backend_device()
-                .finish_and_submit_encoder(enc)
-                .expect("submit lru");
             persistent.commit_submitted(u64::from(frame_i) + 1, !stats.partial_encode());
             paint.commit();
             assert!(
@@ -1190,13 +1175,8 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
             let vp = Viewport::new(768.0, 512.0, 1.0).expect("vp");
             let sc = Scene::build_cached(&snap, vp, &env, &InteractionPaths::default(), &mut cache)
                 .expect("sc");
-            let mut enc = ctx.device().create_command_encoder(&Default::default());
-            let stats = renderer
-                .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut enc)
+            let stats = render_persistent(&ctx, &mut renderer, &sc, &mut paint, &mut persistent)
                 .expect("warm fill");
-            ctx.backend_device()
-                .finish_and_submit_encoder(enc)
-                .expect("submit warm");
             persistent.commit_submitted(u64::from(frame_i) + 1, !stats.partial_encode());
             paint.commit();
         }
@@ -1272,13 +1252,8 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
                 &mut cache,
             )
             .expect("sc base");
-            let mut enc = ctx.device().create_command_encoder(&Default::default());
-            let st = renderer
-                .render_prepared_persistent(&sc, &mut paint, &mut persistent, &mut enc)
+            let st = render_persistent(&ctx, &mut renderer, &sc, &mut paint, &mut persistent)
                 .expect("render base");
-            ctx.backend_device()
-                .finish_and_submit_encoder(enc)
-                .expect("submit base");
             persistent.commit_submitted(100 + step, !st.partial_encode());
             paint.commit();
         }
@@ -1294,9 +1269,7 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
                 &mut cache,
             )
             .expect("sc_k");
-            let mut enc_k = ctx.device().create_command_encoder(&Default::default());
-            let st_k = renderer
-                .render_prepared_persistent(&sc_k, &mut paint, &mut persistent, &mut enc_k)
+            let st_k = render_persistent(&ctx, &mut renderer, &sc_k, &mut paint, &mut persistent)
                 .expect("render patched");
             if st_k.partial_encode() {
                 saw_partial = true;
@@ -1306,9 +1279,6 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
                     && renderer.last_isolation_layer_count() == 0,
                 "patched icon frame {step} must remain pure Tier-0 SDF"
             );
-            ctx.backend_device()
-                .finish_and_submit_encoder(enc_k)
-                .expect("submit patched");
             persistent.commit_submitted(110 + step, !st_k.partial_encode());
             paint.commit();
             let frame_px = read_persistent_rgba(&ctx, &persistent, 768, 512);

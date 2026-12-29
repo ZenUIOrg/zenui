@@ -7,9 +7,13 @@
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
+use zenui_render::zenui_gpu::{
+    Extent3d, RenderDevice, TextureDescriptor, TextureFormat, TextureId, TextureUsages,
+    TextureViewDescriptor,
+};
 use zenui_render::{
     FontAsset, GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget,
-    RenderError, RenderTargetConfig, Scene, SceneCache, SceneEnv, TextAssets, Viewport, wgpu,
+    RenderError, RenderTargetConfig, Scene, SceneCache, SceneEnv, TextAssets, Viewport,
 };
 use zenui_test_support::TUFFY;
 
@@ -73,79 +77,51 @@ impl Frame {
     }
 }
 
-fn readback_texture(ctx: &GpuContext, texture: &wgpu::Texture, width: u16, height: u16) -> Frame {
-    let row = (u32::from(width) * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("s08-readback"),
-        size: u64::from(row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("s08-copy"),
-        });
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(u32::from(height)),
-            },
-        },
-        wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-    );
-    ctx.queue().submit([encoder.finish()]);
-    let slice = buffer.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
-    rx.recv().expect("recv").expect("map");
-    let data = slice.get_mapped_range().expect("mapped range").to_vec();
-    buffer.unmap();
-    Frame { data, row }
+fn readback_texture(
+    ctx: &GpuContext,
+    texture: TextureId,
+    format: TextureFormat,
+    width: u16,
+    height: u16,
+) -> Frame {
+    let rb = ctx
+        .readback_texture(
+            texture,
+            Extent3d::d2(u32::from(width), u32::from(height)),
+            format,
+        )
+        .expect("s08 readback");
+    Frame {
+        data: rb.bytes,
+        row: rb.bytes_per_row,
+    }
 }
 
 fn render_fresh(ctx: &GpuContext, scene: &Scene, width: u16, height: u16) -> Frame {
-    let cfg =
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, width, height).expect("fresh cfg");
+    let format = TextureFormat::Bgra8Unorm;
+    let cfg = RenderTargetConfig::new(format, width, height).expect("fresh cfg");
     let mut renderer = GpuRenderer::new(ctx, cfg);
     let mut paint = PaintCache::new();
-    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("s08-fresh"),
-        size: wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("s08-fresh-enc"),
-        });
+    let dev = ctx.backend_device();
+    let texture = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("s08-fresh"),
+            u32::from(width),
+            u32::from(height),
+            format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("s08 fresh tex");
+    let view = dev
+        .create_texture_view(texture, &TextureViewDescriptor::default())
+        .expect("s08 fresh view");
     let _ = renderer
-        .render_prepared(scene, &mut paint, &view, &mut encoder)
+        .render_prepared_to_view(scene, &mut paint, view)
         .expect("render fresh");
-    ctx.queue().submit([encoder.finish()]);
-    readback_texture(ctx, &texture, width, height)
+    let frame = readback_texture(ctx, texture, format, width, height);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(texture);
+    frame
 }
 
 #[test]
@@ -212,24 +188,22 @@ fn s08_gpu_font_smoothing_typography_and_negative_indent_partial_encode_parity()
     let snap0 = app.presentation().expect("snap0");
     let sc0 = Scene::build_cached(&snap0, vp, &env, &paths0, &mut cache).expect("sc0");
 
-    let cfg =
-        RenderTargetConfig::new(wgpu::TextureFormat::Bgra8Unorm, 320, 280).expect("persist cfg");
+    let cfg = RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 320, 280).expect("persist cfg");
     let mut renderer = GpuRenderer::new(&ctx, cfg);
     let mut paint = PaintCache::new();
     let mut target = PersistentTarget::new();
 
-    let mut enc0 = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("s08-f0"),
-        });
-    let st0 = renderer
-        .render_prepared_persistent(&sc0, &mut paint, &mut target, &mut enc0)
+    let st0 = super::render_persistent(&ctx, &mut renderer, &sc0, &mut paint, &mut target)
         .expect("frame 0");
-    ctx.queue().submit([enc0.finish()]);
     target.commit_submitted(sc0.build_id(), !st0.partial_encode());
     paint.commit();
-    let frame0 = readback_texture(&ctx, target.texture().expect("tex0"), 320, 280);
+    let frame0 = readback_texture(
+        &ctx,
+        target.texture_id().expect("tex0"),
+        TextureFormat::Bgra8Unorm,
+        320,
+        280,
+    );
 
     // 1. `-webkit-font-smoothing: none` produces ONLY binary 0 or 255 ink channels (zero AA gray pixels),
     //    whereas `antialiased` and `auto` produce intermediate anti-aliased edge pixels.
@@ -294,22 +268,21 @@ fn s08_gpu_font_smoothing_typography_and_negative_indent_partial_encode_parity()
     let env1 = env.with_hovered(Some(toggle_id));
     let paths1 = InteractionPaths::new(vec![toggle_id], Vec::new(), Vec::new(), 1);
     let sc1 = Scene::build_cached(&snap0, vp, &env1, &paths1, &mut cache).expect("sc1");
-    let mut enc1 = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("s08-f1"),
-        });
-    let st1 = renderer
-        .render_prepared_persistent(&sc1, &mut paint, &mut target, &mut enc1)
+    let st1 = super::render_persistent(&ctx, &mut renderer, &sc1, &mut paint, &mut target)
         .expect("frame 1");
-    ctx.queue().submit([enc1.finish()]);
     target.commit_submitted(sc1.build_id(), !st1.partial_encode());
     paint.commit();
     assert!(
         st1.partial_encode(),
         "hovering sibling box must hit partial encode"
     );
-    let partial_frame = readback_texture(&ctx, target.texture().expect("tex1"), 320, 280);
+    let partial_frame = readback_texture(
+        &ctx,
+        target.texture_id().expect("tex1"),
+        TextureFormat::Bgra8Unorm,
+        320,
+        280,
+    );
     let fresh_frame = render_fresh(&ctx, &sc1, 320, 280);
     assert_eq!(
         partial_frame.data, fresh_frame.data,

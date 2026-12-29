@@ -11,9 +11,13 @@ use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_presentation::PresentationSnapshot;
+use zenui_render::zenui_gpu::{
+    Extent3d, RenderDevice, TextureDescriptor, TextureFormat, TextureId, TextureUsages,
+    TextureViewDescriptor,
+};
 use zenui_render::{
     GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
-    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops_for_target, wgpu,
+    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops_for_target,
 };
 
 fn gpu_context() -> Option<GpuContext> {
@@ -63,54 +67,23 @@ impl S09Pixels {
 
 fn readback_texture(
     ctx: &GpuContext,
-    texture: &wgpu::Texture,
+    texture: TextureId,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> S09Pixels {
-    let unpadded = u32::from(width) * 4;
-    let row =
-        unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("s09 readback"),
-        size: u64::from(row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(u32::from(height)),
-            },
-        },
-        wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-    );
-    ctx.queue().submit([encoder.finish()]);
-    buffer
-        .slice(..)
-        .map_async(wgpu::MapMode::Read, |res| res.expect("map readback"));
-    ctx.device()
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("gpu poll");
-    let data = buffer
-        .slice(..)
-        .get_mapped_range()
-        .expect("mapped bytes")
-        .to_vec();
-    buffer.unmap();
+    let rb = ctx
+        .readback_texture(
+            texture,
+            Extent3d::d2(u32::from(width), u32::from(height)),
+            format,
+        )
+        .expect("s09 readback");
     S09Pixels {
-        data,
-        row,
-        width: u32::from(width),
-        height: u32::from(height),
+        data: rb.bytes,
+        row: rb.bytes_per_row,
+        width: rb.width,
+        height: rb.height,
     }
 }
 
@@ -124,30 +97,27 @@ fn render_snapshot(
     let vp = Viewport::new(f32::from(width), f32::from(height), 1.0).expect("vp");
     let env = SceneEnv::default().with_theme(theme);
     let scene = Scene::build_with(snap, vp, &env, &InteractionPaths::default()).expect("scene");
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let config = RenderTargetConfig::new(format, width, height).expect("target config");
     let mut renderer = GpuRenderer::new(ctx, config);
-    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("s09 test target"),
-        size: wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    let mut encoder = ctx.device().create_command_encoder(&Default::default());
-    renderer
-        .render(&scene, &view, &mut encoder)
-        .expect("render scene");
-    ctx.queue().submit([encoder.finish()]);
-    readback_texture(ctx, &texture, width, height)
+    let dev = ctx.backend_device();
+    let texture = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("s09 test target"),
+            u32::from(width),
+            u32::from(height),
+            format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("s09 target");
+    let view = dev
+        .create_texture_view(texture, &TextureViewDescriptor::default())
+        .expect("s09 view");
+    renderer.render_to_view(&scene, view).expect("render scene");
+    let px = readback_texture(ctx, texture, format, width, height);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(texture);
+    px
 }
 
 #[test]
@@ -575,7 +545,7 @@ fn s09_gpu_persistent_partial_encode_parity_for_mask_and_backdrop() {
     let env = SceneEnv::default().with_theme(theme.clone());
     let mut scene_cache = SceneCache::new();
     let mut paint = PaintCache::new();
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let config = RenderTargetConfig::new(format, w, h).expect("config");
     let mut renderer = GpuRenderer::new(&ctx, config);
     let mut persistent = PersistentTarget::new();
@@ -598,11 +568,8 @@ fn s09_gpu_persistent_partial_encode_parity_for_mask_and_backdrop() {
         .expect("scene");
         let _ = paint.prepare(&scene);
         let planned = planned_encode_ops_for_target(&scene, paint, persistent, 1.0);
-        let mut encoder = ctx.device().create_command_encoder(&Default::default());
-        let stats = renderer
-            .render_prepared_persistent(&scene, paint, persistent, &mut encoder)
+        let stats = super::render_persistent(&ctx, renderer, &scene, paint, persistent)
             .expect("persistent render");
-        ctx.queue().submit([encoder.finish()]);
         persistent.commit_submitted(scene.build_id(), !stats.partial_encode());
         paint.commit();
         assert_eq!(
@@ -611,7 +578,7 @@ fn s09_gpu_persistent_partial_encode_parity_for_mask_and_backdrop() {
             "CPU planned_encode_ops_for_target must match GPU stats exactly"
         );
         let full_ref = render_snapshot(&ctx, &snap, theme.clone(), w, h);
-        let got = readback_texture(&ctx, persistent.texture().expect("tex"), w, h);
+        let got = readback_texture(&ctx, persistent.texture_id().expect("tex"), format, w, h);
         assert_eq!(
             got.data, full_ref.data,
             "persistent output must match full-frame reference bit-for-bit"
@@ -669,7 +636,7 @@ fn s09_gpu_persistent_partial_encode_parity_for_mask_and_backdrop() {
         !s3.partial_encode(),
         "backdrop-intersecting update must run full wave render"
     );
-    let after = readback_texture(&ctx, persistent.texture().expect("tex"), w, h);
+    let after = readback_texture(&ctx, persistent.texture_id().expect("tex"), format, w, h);
     let glass = after.rgba(40, 40);
     assert!(
         glass[0] >= 250 && glass[1] <= 5 && glass[2] >= 250,

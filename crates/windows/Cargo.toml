@@ -19,13 +19,12 @@ complex-scripts = ["zenui-render/complex-scripts"]
 zenui-render.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-pollster.workspace = true
-wgpu.workspace = true
 # `#[implement]` 展开为 `::windows_core::*` 绝对路径，必须直接依赖且版本一致。
 windows-core.workspace = true
 windows.workspace = true
 # 宿主实现 runtime 的窗口/菜单契约与平台的宿主能力 seam；不再依赖 `zenui`
 # facade，避免宿主经公开 SDK 反向依赖自己的上层。
+zenui-dx12.workspace = true
 zenui-gpu.workspace = true
 zenui-host.workspace = true
 zenui-presentation.workspace = true

@@ -19,8 +19,8 @@ use zenui_gpu::{
     VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
+use super::PlatformDevice;
 use super::aot_shaders;
-use super::wgpu_backend::WgpuDevice;
 
 /// 共享 `ViewportUniform` 结构体字节大小（5 × `vec4` = 80 B）。
 pub(super) const VIEWPORT_UNIFORM_SIZE: u64 = 80;
@@ -127,7 +127,7 @@ pub(super) fn create_viewport_bgl(device: &impl RenderDevice) -> BindSlotLayoutI
 
 /// 常驻 `1×1 R8Unorm` 白色哑掩码（覆盖率 `1.0`），供未启用 `R8Unorm` 裁剪掩码的通道零成本绑定。
 pub(super) struct DummyWhiteMask {
-    device: WgpuDevice,
+    device: PlatformDevice,
     texture: TextureId,
     view: TextureViewId,
 }
@@ -140,7 +140,7 @@ impl Drop for DummyWhiteMask {
 }
 
 impl DummyWhiteMask {
-    pub(super) fn new(device: &WgpuDevice) -> Self {
+    pub(super) fn new(device: &PlatformDevice) -> Self {
         let texture = device
             .create_texture(&TextureDescriptor::d2(
                 Some("zenui dummy white r8 mask"),
@@ -384,7 +384,7 @@ impl ClipMaskShelfPlanner {
 }
 
 struct PooledR8Texture {
-    device: WgpuDevice,
+    device: PlatformDevice,
     texture: TextureId,
     view: TextureViewId,
     width: u32,
@@ -399,7 +399,7 @@ impl Drop for PooledR8Texture {
 }
 
 impl PooledR8Texture {
-    fn create(device: &WgpuDevice, w: u32, h: u32, label: &str) -> Self {
+    fn create(device: &PlatformDevice, w: u32, h: u32, label: &str) -> Self {
         let width = w.max(1);
         let height = h.max(1);
         let (texture, view) = device
@@ -443,7 +443,7 @@ pub(super) struct PendingClipSlotDraw {
 
 /// GPU 侧 `R8Unorm` 裁剪掩码货架图集池与光栅化管线（严格子先父后析构，单提交多次分派安全）。
 pub(super) struct ClipMaskPool {
-    device: WgpuDevice,
+    device: PlatformDevice,
     ubo_bgl: BindSlotLayoutId,
     res_bgl: BindSlotLayoutId,
     pipeline: RenderPipelineId,
@@ -478,7 +478,7 @@ impl Drop for ClipMaskPool {
 }
 
 impl ClipMaskPool {
-    pub(super) fn new(device: &WgpuDevice) -> Self {
+    pub(super) fn new(device: &PlatformDevice) -> Self {
         let ubo_align = u64::from(
             device
                 .capabilities()

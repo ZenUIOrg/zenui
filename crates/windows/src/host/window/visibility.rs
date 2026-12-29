@@ -318,11 +318,8 @@ impl Host {
         }
         trace_startup("pre_render:render_done");
         // 硬件 DX12 下等待极短有界围栏（首帧通常 < 1ms），确保首帧翻转包已落入 DWM 合成再揭幕。
-        if any_presented
-            && !self.adapter_is_warp
-            && let Some(fence) = self.resize_fence.as_mut()
-        {
-            fence.signal_and_wait(&self.queue, 8);
+        if any_presented && !self.adapter_is_warp {
+            let _ = self.device.signal_and_wait_fence(8);
         }
         trace_startup("pre_render:fence_done");
         Ok(())

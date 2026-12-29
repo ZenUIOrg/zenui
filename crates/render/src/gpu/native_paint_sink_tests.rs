@@ -10,9 +10,9 @@ use zenui_gpu::{
 };
 
 use super::*;
+use crate::gpu::PlatformBackend;
 use crate::gpu::native_paint_sink::NativeGpuPaintSink;
 use crate::gpu::sdf_pipeline::SdfPipelines;
-use crate::gpu::wgpu_backend::WgpuBackend;
 
 fn f16_bits_to_f32(bits: u16) -> f32 {
     let sign = u32::from((bits >> 15) & 1);
@@ -41,7 +41,8 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
 
 #[test]
 fn fp16_compose_plus_vs_plus_lighter_enforces_unclamped_rgb_and_clamped_alpha() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
 
@@ -161,7 +162,8 @@ fn fp16_compose_plus_vs_plus_lighter_enforces_unclamped_rgb_and_clamped_alpha() 
 
 #[test]
 fn nested_depth_four_isolation_layers_and_clip_mask_preserve_zero_leaks() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
     {
@@ -260,7 +262,8 @@ fn nested_depth_four_isolation_layers_and_clip_mask_preserve_zero_leaks() {
 
 #[test]
 fn even_odd_fill_and_root_mix_blend_mode_execute_natively() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
     {
@@ -357,7 +360,8 @@ fn even_odd_fill_and_root_mix_blend_mode_execute_natively() {
 
 #[test]
 fn vertical_only_blur_and_rotated_anisotropic_blur_use_row_norms_without_hazard() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
     let run_blur = |xf: Affine, std_dev: f32, draw_rect: Rect| -> zenui_gpu::ReadbackPixels {
@@ -464,7 +468,8 @@ fn vertical_only_blur_and_rotated_anisotropic_blur_use_row_norms_without_hazard(
 
 #[test]
 fn multipage_clip_atlas_and_axis_aligned_rect_clip_fast_path() {
-    let Ok(device) = WgpuBackend.create_headless_device(&DeviceRequest::default()) else {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
         return;
     };
     {

@@ -1,21 +1,32 @@
 //! 设备、交换链与呈现。
 //!
-//! 负责 wgpu instance/adapter/device/queue 的创建与设备丢失后的重建、每个窗口
-//! 的 surface 配置与 resize、命令编码与呈现、离屏读回，以及场景构建入口。
+//! 负责原生 `zenui-dx12` 设备与 DirectComposition `FLIP_SEQUENTIAL` 交换链的创建、
+//! 设备丢失后的异步监测与有界重建、精确 `R_cur` 局部呈现、离屏读回，以及场景构建入口。
 //! 丢失回调只置位信号并投递合并消息，恢复在 UI 线程按代际与丢失序号推进。
 
 #[cfg(test)]
 mod d3d12_aot_pso_tests;
 pub(super) mod dcomp;
+mod loss;
 pub(super) mod offload;
 
 pub(super) use dcomp::{
-    DCompWindowState, ResizeSyncFence, StagedResizeFrame, StagedWindowPresentation,
-    backdrop_surface_configuration, bucket_512, create_visual_surface, surface_configuration,
-    sync_backdrop_surface,
+    DCompWindowState, StagedResizeFrame, StagedWindowPresentation, bucket_512,
+    create_window_surfaces, sync_backdrop_surface,
 };
+pub(super) use loss::{
+    DeviceLossSignal, LossPhase, MAX_RECOVERY_ATTEMPTS, install_loss_callback, request_dx12_device,
+};
+pub use loss::{DeviceLostError, GpuAdapterInfo};
 pub(in crate::host) use offload::schedule_motion_frame;
 pub(super) use offload::{CompositorOffloadHost, schedule_motion_frame_for};
+
+use zenui_dx12::{CompositorClockMode, Dx12Device, Dx12Surface, Dx12SurfaceFrame, PresentPlan};
+use zenui_gpu::{
+    AcquireOutcome, CommandRecorder, Extent3d, GpuError, Origin3d, PresentParams, RectU32,
+    RenderDevice, RenderSurface, TextureCopyOrigin, TextureDescriptor, TextureFormat,
+    TextureUsages, TextureViewDescriptor,
+};
 
 use super::*;
 
@@ -39,10 +50,15 @@ pub(in crate::host) fn request_repaint(window: &WindowHost) {
 impl Host {
     /// 当前 device 使用的适配器；用于日志、验收记录与设备丢失诊断。
     ///
-    /// `fallback` 表示软件回退（WARP），由 `device_type` 为 `Cpu` 判定。该信息
-    /// 不参与渲染能力协商。
+    /// `fallback` 表示软件回退（WARP）；该信息不参与渲染能力协商。
     pub fn adapter_info(&self) -> GpuAdapterInfo {
-        adapter_info_of(&self.adapter)
+        self.device.adapter_info().clone()
+    }
+
+    /// 宿主当前使用的合成器时钟模式（Win11 动态加载 `DCompositionWaitForCompositorClock` 或 Win10 后台 `DwmFlush`）。
+    #[must_use]
+    pub const fn compositor_clock_mode(&self) -> CompositorClockMode {
+        self.clock_mode
     }
 
     /// 处理设备丢失消息；代际不匹配或信号已被呈现清除时忽略该消息，
@@ -469,27 +485,17 @@ impl Host {
             PendingScene { scene, row_windows },
             (width, height),
         )?;
-        sync_backdrop_surface(
-            &self.device,
-            &self.queue,
-            window,
-            scene.palette().background,
-        );
+        sync_backdrop_surface(&self.device, window, scene.palette().background);
         let allow_offload = self.show_windows
             && !self.adapter_is_warp
             && !window.in_size_move
             && window.enabled
             && !window.close_requested
             && self.runtime.window_accepts_input(window.ctx);
-        let offload_stage = window.offload.sync_stage(
-            &self._instance,
-            &self.adapter,
-            &self.device,
-            &self.queue,
-            window.dcomp.as_ref(),
-            &scene,
-            allow_offload,
-        );
+        let offload_stage =
+            window
+                .offload
+                .sync_stage(&self.device, window.dcomp.as_ref(), &scene, allow_offload);
         if !self.presented_since_rebuild {
             crate::host::window::trace_startup("render:offload_sync_done");
         }
@@ -501,12 +507,7 @@ impl Host {
             .prepare_with_omissions(&scene, &offload_stage.omitted_items);
         let swap_exact =
             window.surface_config.width == width && window.surface_config.height == height;
-        let use_persistent = swap_exact
-            && !window.in_size_move
-            && window
-                .surface_config
-                .usage
-                .contains(wgpu::TextureUsages::COPY_DST);
+        let use_persistent = swap_exact && !window.in_size_move;
         if stats.damage().is_empty()
             && !window.paint_region
             && !window.surface_needs_present
@@ -537,7 +538,7 @@ impl Host {
             window.paint.commit();
             window.preserve_press_on_next_rebuild = false;
             window.paint_requested = false;
-            // 安全：画面已与最新场景一致，清除系统更新区域避免重复 `WM_PAINT`。
+            // SAFETY: 画面已与最新场景一致，清除系统更新区域避免重复 `WM_PAINT`。
             unsafe {
                 let _ = ValidateRect(Some(window.hwnd()), None);
             }
@@ -561,82 +562,105 @@ impl Host {
         }
         let mut reconfigured = false;
         loop {
-            let status = self.next_surface_status(window)?;
-            let frame = match status {
-                wgpu::CurrentSurfaceTexture::Success(frame)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-                other => match zenui_render::gpu::acquire_status_from_wgpu(&other) {
-                    zenui_gpu::AcquireStatus::Timeout | zenui_gpu::AcquireStatus::Occluded => {
-                        // 没有拿到可呈现的帧：仅在此类跳过呈现路径标记系统更新区域与未提交脏区，
-                        // 正常成功呈现路径跳过冗余 `InvalidateRect` 内核往返。
-                        self.mark_damage_region(window, &scene, &stats);
-                        window
-                            .persistent_target
-                            .note_uncommitted(stats.damage(), scene.viewport());
-                        window.paint_requested = true;
-                        schedule_motion_frame_for(
-                            self,
-                            window,
-                            scene.cpu_frame_delay(window.offload.realized_ids()),
-                            scene.is_animating(),
-                        );
-                        return Ok(false);
+            let frame = match self.next_surface_status(window)? {
+                AcquireOutcome::Ok(frame) | AcquireOutcome::Suboptimal(frame) => frame,
+                AcquireOutcome::Timeout | AcquireOutcome::Occluded => {
+                    // 没有拿到可呈现的帧：仅在此类跳过呈现路径标记系统更新区域与未提交脏区，
+                    // 正常成功呈现路径跳过冗余 `InvalidateRect` 内核往返。
+                    self.mark_damage_region(window, &scene, &stats);
+                    window
+                        .persistent_target
+                        .note_uncommitted(stats.damage(), scene.viewport());
+                    window.paint_requested = true;
+                    schedule_motion_frame_for(
+                        self,
+                        window,
+                        scene.cpu_frame_delay(window.offload.realized_ids()),
+                        scene.is_animating(),
+                    );
+                    return Ok(false);
+                }
+                AcquireOutcome::Outdated => {
+                    window.persistent_target.invalidate();
+                    window.surface_needs_present = true;
+                    window.last_presented_geom = None;
+                    if reconfigured {
+                        return Err(HostError::Surface(String::from(
+                            "the surface stayed outdated after reconfiguration",
+                        )));
                     }
-                    zenui_gpu::AcquireStatus::Outdated => {
-                        window.persistent_target.invalidate();
-                        window.surface_needs_present = true;
-                        window.last_presented_geom = None;
-                        if reconfigured {
-                            return Err(HostError::Surface(String::from(
-                                "the surface stayed outdated after reconfiguration",
-                            )));
+                    let cfg = window.surface_config;
+                    let device = self.device.clone();
+                    match self.current_surface_mut(window)?.configure(&device, cfg) {
+                        Ok(()) => {}
+                        Err(GpuError::DeviceLost { .. }) => {
+                            window.paint_requested = true;
+                            self.surface_lost()?;
+                            return Ok(false);
                         }
-                        self.current_surface(window)?
-                            .configure(&self.device, &window.surface_config);
-                        if !offload_stage.dcomp_dirty
-                            && let Some(dcomp) = window.dcomp.as_ref()
-                        {
-                            dcomp.commit()?;
-                        }
-                        reconfigured = true;
-                        continue;
+                        Err(error) => return Err(HostError::Surface(error.to_string())),
                     }
-                    zenui_gpu::AcquireStatus::DeviceLost => {
-                        window.persistent_target.invalidate();
-                        window.last_presented_geom = None;
-                        window.paint_requested = true;
-                        self.surface_lost()?;
-                        return Ok(false);
+                    if !offload_stage.dcomp_dirty
+                        && let Some(dcomp) = window.dcomp.as_ref()
+                    {
+                        dcomp.commit()?;
                     }
-                    zenui_gpu::AcquireStatus::Validation => {
-                        window.persistent_target.invalidate();
-                        window.last_presented_geom = None;
-                        window.paint_requested = true;
-                        self.validation_status()?;
-                        return Ok(false);
-                    }
-                    zenui_gpu::AcquireStatus::Ok | zenui_gpu::AcquireStatus::Suboptimal => {
-                        unreachable!("frame variants handled above")
-                    }
-                },
+                    reconfigured = true;
+                    continue;
+                }
+                AcquireOutcome::DeviceLost => {
+                    window.persistent_target.invalidate();
+                    window.last_presented_geom = None;
+                    window.paint_requested = true;
+                    self.surface_lost()?;
+                    return Ok(false);
+                }
+                AcquireOutcome::Validation => {
+                    window.persistent_target.invalidate();
+                    window.last_presented_geom = None;
+                    window.paint_requested = true;
+                    self.validation_status()?;
+                    return Ok(false);
+                }
             };
-            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let (frame_tex, frame_view) = self.current_surface(window)?.frame_handles(&frame);
+            let mut rec = self.device.create_command_recorder(Some("zenui frame"));
             let swap_exact =
                 window.surface_config.width == width && window.surface_config.height == height;
-            let use_persistent = swap_exact
-                && !window.in_size_move
-                && window
-                    .surface_config
-                    .usage
-                    .contains(wgpu::TextureUsages::COPY_DST);
-            let submitted_full_frame = if use_persistent {
-                let render_stats = match self.renderer.render_prepared_persistent_with_omissions(
-                    &scene,
-                    &mut window.paint,
-                    &offload_stage.omitted_items,
-                    &mut window.persistent_target,
-                    &mut encoder,
-                ) {
+            let use_persistent = swap_exact && !window.in_size_move;
+            // 可见硬件稳态使用 `sync_interval = 1` 启用 `FLIP_SEQUENTIAL` 精确 `R_cur` 局部呈现；
+            // 隐藏窗口、WARP 软件适配器与拖拽缩放走 `sync_interval = 0` 非阻塞全帧呈现。
+            let sync_interval =
+                if window.native.shown && !window.in_size_move && !self.adapter_is_warp {
+                    1
+                } else {
+                    0
+                };
+            let must_present_full = window.surface_needs_present
+                || self.loss_phase != LossPhase::Clear
+                || offload_stage.dcomp_dirty
+                || offload_stage.needs_fence_sync;
+
+            enum PresentAction {
+                SkipEmpty(Vec<RectU32>),
+                Persistent {
+                    effective_damage: Vec<RectU32>,
+                    dirty_rects: Vec<RectU32>,
+                    sync_interval: u32,
+                },
+                DirectFull,
+            }
+
+            let (submitted_full_frame, present_action) = if use_persistent {
+                let render_stats = match self
+                    .renderer
+                    .render_prepared_persistent_with_omissions_recorder(
+                        &scene,
+                        &mut window.paint,
+                        &offload_stage.omitted_items,
+                        &mut window.persistent_target,
+                        &mut rec,
+                    ) {
                     Ok(s) => s,
                     Err(error) => {
                         window.persistent_target.invalidate();
@@ -647,27 +671,77 @@ impl Host {
                         return Ok(false);
                     }
                 };
-                if let Some(persistent_tex) = window.persistent_target.texture() {
-                    encoder.copy_texture_to_texture(
-                        persistent_tex.as_image_copy(),
-                        frame.texture.as_image_copy(),
-                        wgpu::Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-                Some(!render_stats.partial_encode())
+                let effective_damage = window
+                    .persistent_target
+                    .last_encoded_physical_rects()
+                    .to_vec();
+                let plan = if must_present_full {
+                    PresentPlan::FullFrame
+                } else {
+                    self.current_surface(window)?.plan_frame_present(
+                        &frame,
+                        &effective_damage,
+                        sync_interval,
+                    )
+                };
+                let action = match plan {
+                    PresentPlan::SkipEmpty => PresentAction::SkipEmpty(effective_damage),
+                    PresentPlan::Partial { dirty_rects } => {
+                        if let Some(persistent_tex) = window.persistent_target.texture_id() {
+                            for rect in &dirty_rects {
+                                rec.copy_texture_region(
+                                    TextureCopyOrigin {
+                                        texture: persistent_tex,
+                                        mip_level: 0,
+                                        origin: Origin3d::d2(rect.x, rect.y),
+                                    },
+                                    TextureCopyOrigin {
+                                        texture: frame_tex,
+                                        mip_level: 0,
+                                        origin: Origin3d::d2(rect.x, rect.y),
+                                    },
+                                    Extent3d::d2(rect.width, rect.height),
+                                );
+                            }
+                        }
+                        PresentAction::Persistent {
+                            effective_damage,
+                            dirty_rects,
+                            sync_interval,
+                        }
+                    }
+                    PresentPlan::FullFrame => {
+                        if let Some(persistent_tex) = window.persistent_target.texture_id() {
+                            rec.copy_texture_region(
+                                TextureCopyOrigin {
+                                    texture: persistent_tex,
+                                    mip_level: 0,
+                                    origin: Origin3d::ZERO,
+                                },
+                                TextureCopyOrigin {
+                                    texture: frame_tex,
+                                    mip_level: 0,
+                                    origin: Origin3d::ZERO,
+                                },
+                                Extent3d::d2(width, height),
+                            );
+                        }
+                        PresentAction::Persistent {
+                            effective_damage,
+                            dirty_rects: Vec::new(),
+                            sync_interval,
+                        }
+                    }
+                };
+                (Some(!render_stats.partial_encode()), action)
             } else {
                 window.persistent_target.invalidate();
-                let view = frame.texture.create_view(&Default::default());
-                if let Err(error) = self.renderer.render_prepared_with_omissions(
+                if let Err(error) = self.renderer.render_prepared_with_omissions_recorder(
                     &scene,
                     &mut window.paint,
                     &offload_stage.omitted_items,
-                    &view,
-                    &mut encoder,
+                    frame_view,
+                    &mut rec,
                 ) {
                     if reconfigured {
                         return Err(HostError::Render(error));
@@ -675,13 +749,16 @@ impl Host {
                     self.surface_lost()?;
                     return Ok(false);
                 }
-                None
+                (None, PresentAction::DirectFull)
             };
-            if let Err(error) = self
-                .renderer
-                .backend_device()
-                .finish_and_submit_encoder(encoder)
-            {
+            if let Err(error) = self.device.submit(self.device.finish_recorder(rec)) {
+                if matches!(error, GpuError::DeviceLost { .. }) {
+                    window.persistent_target.invalidate();
+                    window.last_presented_geom = None;
+                    window.paint_requested = true;
+                    self.surface_lost()?;
+                    return Ok(false);
+                }
                 if reconfigured {
                     return Err(HostError::Render(zenui_render::RenderError::Render {
                         message: error.to_string(),
@@ -698,13 +775,48 @@ impl Host {
                     .persistent_target
                     .commit_submitted(scene.build_id(), was_full);
             }
-            if offload_stage.needs_fence_sync
-                && !self.adapter_is_warp
-                && let Some(fence) = self.resize_fence.as_mut()
-            {
-                fence.signal_and_wait(&self.queue, 4);
+            if offload_stage.needs_fence_sync && !self.adapter_is_warp {
+                let _ = self.device.signal_and_wait_fence(4);
             }
-            self.queue.present(frame);
+            let present_result = match present_action {
+                PresentAction::SkipEmpty(effective_damage) => {
+                    drop(frame);
+                    self.current_surface_mut(window)?
+                        .note_present_deferred(&effective_damage);
+                    Ok(())
+                }
+                PresentAction::Persistent {
+                    effective_damage,
+                    dirty_rects,
+                    sync_interval,
+                } => self.current_surface_mut(window)?.present_with_damage(
+                    frame,
+                    &effective_damage,
+                    &dirty_rects,
+                    sync_interval,
+                ),
+                PresentAction::DirectFull => self.current_surface_mut(window)?.present(
+                    frame,
+                    PresentParams {
+                        dirty_rects: &[],
+                        sync_interval: 0,
+                    },
+                ),
+            };
+            match present_result {
+                Ok(()) => {}
+                Err(GpuError::DeviceLost { .. }) => {
+                    window.persistent_target.invalidate();
+                    window.last_presented_geom = None;
+                    window.paint_requested = true;
+                    self.surface_lost()?;
+                    return Ok(false);
+                }
+                Err(error) => {
+                    window.persistent_target.invalidate();
+                    return Err(HostError::Surface(error.to_string()));
+                }
+            }
             if let Some(dcomp) = window.dcomp.as_mut() {
                 dcomp.update_clip_and_commit_with_force(
                     width,
@@ -713,8 +825,6 @@ impl Host {
                 )?;
                 window.offload.mark_committed();
             }
-            // 立即推进一次非阻塞维护，让 `wgpu-core` 及时回收上一帧延迟释放的临时缓冲与绑定组。
-            let _ = self.device.poll(wgpu::PollType::Poll);
             window.surface_needs_present = false;
             window.last_presented_geom = Some((
                 width,
@@ -801,13 +911,22 @@ impl Host {
     /// 取下一帧的 surface 状态；测试可注入一次状态而不经过真实交换链。
     pub(super) fn next_surface_status(
         &mut self,
-        window: &WindowHost,
-    ) -> Result<wgpu::CurrentSurfaceTexture, HostError> {
+        window: &mut WindowHost,
+    ) -> Result<AcquireOutcome<Dx12SurfaceFrame>, HostError> {
         #[cfg(test)]
         if let Some(status) = self.forced_surface_statuses.pop_front() {
-            return Ok(status);
+            return Ok(match status {
+                zenui_gpu::AcquireStatus::Timeout => AcquireOutcome::Timeout,
+                zenui_gpu::AcquireStatus::Occluded => AcquireOutcome::Occluded,
+                zenui_gpu::AcquireStatus::Outdated => AcquireOutcome::Outdated,
+                zenui_gpu::AcquireStatus::DeviceLost => AcquireOutcome::DeviceLost,
+                zenui_gpu::AcquireStatus::Validation => AcquireOutcome::Validation,
+                zenui_gpu::AcquireStatus::Ok | zenui_gpu::AcquireStatus::Suboptimal => {
+                    return Ok(self.current_surface_mut(window)?.acquire_next_frame());
+                }
+            });
         }
-        Ok(self.current_surface(window)?.get_current_texture())
+        Ok(self.current_surface_mut(window)?.acquire_next_frame())
     }
 
     /// 信号已置位时，`Validation` 是设备移除的级联错误；否则是 API misuse。
@@ -987,74 +1106,45 @@ impl Host {
             self.renderer_target = target;
         }
         let format = self.format;
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("zenui host readback"),
-            size: wgpu::Extent3d {
+        let texture = self
+            .device
+            .create_texture(&TextureDescriptor::d2(
+                Some("zenui host readback"),
                 width,
                 height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+                format,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .map_err(|error| HostError::Readback(error.to_string()))?;
+        let view = match self
+            .device
+            .create_texture_view(texture, &TextureViewDescriptor::default())
+        {
+            Ok(v) => v,
+            Err(error) => {
+                self.device.destroy_texture(texture);
+                return Err(HostError::Readback(error.to_string()));
+            }
+        };
+        let render_res = self.renderer.render_to_view(&scene, view);
+        let rb_res = render_res.and_then(|()| {
+            self.device
+                .readback_texture(texture, Extent3d::d2(width, height), format)
+                .map_err(|error| zenui_render::RenderError::Render {
+                    message: error.to_string(),
+                })
         });
-        let view = texture.create_view(&Default::default());
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        self.renderer
-            .render(&scene, &view, &mut encoder)
-            .map_err(HostError::Render)?;
-
-        let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("zenui host readback buffer"),
-            size: u64::from(row) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.renderer
-            .backend_device()
-            .finish_and_submit_encoder(encoder)
-            .map_err(|error| HostError::Readback(error.to_string()))?;
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, |_result| {});
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| HostError::Readback(error.to_string()))?;
-        let mapped = buffer
-            .slice(..)
-            .get_mapped_range()
-            .map_err(|error| HostError::Readback(error.to_string()))?;
+        self.device.destroy_texture_view(view);
+        self.device.destroy_texture(texture);
+        let rb = rb_res.map_err(HostError::Render)?;
         let width_px = width as usize;
-        let row = row as usize;
+        let row = rb.bytes_per_row as usize;
         let mut pixels = Vec::with_capacity(width_px * height as usize * 4);
         for y in 0..height as usize {
             let start = y * row;
             let end = start + width_px * 4;
-            pixels.extend_from_slice(&mapped[start..end]);
+            pixels.extend_from_slice(&rb.bytes[start..end]);
         }
-        drop(mapped);
-        buffer.unmap();
         // 读回会提交快照、版本与缓存。若文本缩放等偏好留下的 defer 仍然
         // 生效，这次提交不能顺带吞掉行带结构变化：先与读回前的快照比较
         // 行带（身份、顶端 spacer、行高声明、挂载起点与总行数）。行带变化
@@ -1093,15 +1183,25 @@ impl Host {
     pub(super) fn current_surface<'a>(
         &self,
         window: &'a WindowHost,
-    ) -> Result<&'a wgpu::Surface<'static>, HostError> {
+    ) -> Result<&'a Dx12Surface, HostError> {
         window
             .surface
             .as_ref()
             .ok_or_else(|| HostError::Surface(String::from("the surface is not available")))
     }
 
+    pub(super) fn current_surface_mut<'a>(
+        &self,
+        window: &'a mut WindowHost,
+    ) -> Result<&'a mut Dx12Surface, HostError> {
+        window
+            .surface
+            .as_mut()
+            .ok_or_else(|| HostError::Surface(String::from("the surface is not available")))
+    }
+
     /// 为新 device 分配代际并安装丢失回调；每次尝试都消耗一个代际。
-    pub(super) fn install_device_callback(&mut self, device: &wgpu::Device) -> u64 {
+    pub(super) fn install_device_callback(&mut self, device: &Dx12Device) -> u64 {
         let generation = self.next_device_generation.wrapping_add(1).max(1);
         self.next_device_generation = generation;
         install_loss_callback(device, &self.loss, generation);
@@ -1118,96 +1218,61 @@ impl Host {
         Err(HostError::Device(String::from("injected rebuild failure")))
     }
 
-    /// 设备丢失后重建 device/queue/renderer 与每个窗口的 surface。
+    /// 设备丢失后重建原生 `Dx12Device` / `GpuRenderer` 与每个窗口的 `Dx12Surface`。
     ///
-    /// 先释放所有旧交换链；用第一个窗口的 surface 请求新 device，再让其余
-    /// 窗口共享同一 adapter/device/format。失败时保持 surface 为空，由
-    /// [`Host::recover_device`] 在尝试上限内重试；达到上限后锁存终止错误。
+    /// 先释放所有旧交换链与旧 `DCompWindowState`；创建新 `Dx12Device` 后为全部存活窗口重建
+    /// `DCompWindowState` 与 `Dx12Surface`。失败时保持 surface 为空，由 [`Host::recover_device`]
+    /// 在尝试上限内重试；达到上限后锁存终止错误。
     pub(super) fn rebuild_presentations(&mut self) -> Result<(), HostError> {
-        let Some(first_key) = self.windows.keys().next().copied() else {
+        if self.windows.is_empty() {
             // 零窗口的常驻宿主没有 surface 可绑定；仍换掉丢失的 device，
             // 保持旧格式与 1×1 目标，窗口重开时再建 surface。
-            self.resize_fence = None;
             #[cfg(test)]
             self.inject_rebuild_failure()?;
-            let (adapter, device, queue) = request_backend_without_surface(&self._instance)?;
-            self.attempt_adapter = Some(adapter_info_of(&adapter));
+            let device = request_dx12_device()?;
+            self.attempt_adapter = Some(device.adapter_info().clone());
             let generation = self.install_device_callback(&device);
             let format = self.format;
             let target = target_config(format, 1, 1)?;
-            let renderer = GpuRenderer::from_parts(&device, &queue, target);
-            self.adapter_is_warp = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-            self.resize_fence = ResizeSyncFence::new(&device);
-            self.adapter = adapter;
-            self.device = device;
-            self.queue = queue;
+            let renderer = GpuRenderer::from_backend_device(device.clone(), target);
+            self.adapter_is_warp = device.adapter_info().fallback;
             self.renderer = renderer;
             self.renderer_target = target;
+            self.device = device;
             self.device_generation = generation;
             return Ok(());
-        };
-        // 严格析构顺序：先释放暂存后备缓冲、再释放主/底衬交换链、再释放旧 `DCompWindowState`
-        //（销毁旧 `IDCompositionTarget`）与旧围栏，否则同一 HWND 重建目标会报 `WINDOW_ALREADY_COMPOSED`。
+        }
+        // 严格析构顺序：先释放暂存后备缓冲与离载层，再解绑 DComp 视觉内容，再释放主/底衬交换链、
+        // 持久纹理与旧 `DCompWindowState`（销毁旧 `IDCompositionTarget`），避免 `WINDOW_ALREADY_COMPOSED`。
         for window in self.windows.values_mut() {
             window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
+            if let Some(dcomp) = window.dcomp.as_ref() {
+                let _ = dcomp.set_content_swap_chain(None);
+                let _ = dcomp.set_backdrop_swap_chain(None);
+                let _ = dcomp.set_offload_atlas_anchor(None);
+                let _ = dcomp.commit();
+            }
             window.surface = None;
             window.backdrop_surface = None;
+            window.persistent_target.drop_texture();
             window.dcomp = None;
             window.backdrop_color = None;
             window.last_presented_geom = None;
         }
-        self.resize_fence = None;
         // 注入点在释放之后：测试覆盖的是真实失败留下的空 surface，而不是早退。
         #[cfg(test)]
         self.inject_rebuild_failure()?;
-        let first_hwnd = self.windows[&first_key].hwnd();
-        let (first_w, first_h) = client_size(first_hwnd)?;
-        let first_dcomp = DCompWindowState::new(first_hwnd, first_w, first_h)?;
-        // 安全：`first_dcomp` 在本局部作用域及后续 `WindowHost` 字段顺序中均晚于 surface 释放。
-        let first_backdrop =
-            unsafe { create_visual_surface(&self._instance, first_dcomp.backdrop_visual_raw()) }?;
-        // 安全：同上。
-        let first_surface =
-            unsafe { create_visual_surface(&self._instance, first_dcomp.content_visual_raw()) }?;
-        let (adapter, device, queue) = request_backend(&self._instance, &first_surface)?;
-        self.attempt_adapter = Some(adapter_info_of(&adapter));
+        let device = request_dx12_device()?;
+        self.attempt_adapter = Some(device.adapter_info().clone());
         let generation = self.install_device_callback(&device);
-        let first_backdrop_cfg = backdrop_surface_configuration(&adapter, &first_backdrop)?;
-        first_backdrop.configure(&device, &first_backdrop_cfg);
-        let first_config = surface_configuration(&adapter, &first_surface, first_w, first_h)?;
-        first_surface.configure(&device, &first_config);
-        first_dcomp.commit()?;
-        let format = first_config.format;
-        let target = target_config(format, first_config.width, first_config.height)?;
-        let renderer = GpuRenderer::from_parts(&device, &queue, target);
         let mut staged: Vec<StagedWindowPresentation> = Vec::with_capacity(self.windows.len());
-        staged.push(StagedWindowPresentation {
-            surface: first_surface,
-            backdrop_surface: first_backdrop,
-            dcomp: first_dcomp,
-            backdrop_config: first_backdrop_cfg,
-            surface_config: first_config,
-            key: first_key,
-        });
         for key in self.windows.keys().copied().collect::<Vec<_>>() {
-            if key == first_key {
-                continue;
-            }
             let hwnd = self.windows[&key].hwnd();
             let (w, h) = client_size(hwnd)?;
             let dcomp = DCompWindowState::new(hwnd, w, h)?;
-            // 安全：`StagedWindowPresentation` 字段顺序保证 `surface`/`backdrop_surface` 先于 `dcomp` 释放。
-            let backdrop =
-                unsafe { create_visual_surface(&self._instance, dcomp.backdrop_visual_raw()) }?;
-            // 安全：同上。
-            let surface =
-                unsafe { create_visual_surface(&self._instance, dcomp.content_visual_raw()) }?;
-            let backdrop_cfg = backdrop_surface_configuration(&adapter, &backdrop)?;
-            backdrop.configure(&device, &backdrop_cfg);
-            let config = surface_configuration(&adapter, &surface, w, h)?;
-            surface.configure(&device, &config);
-            dcomp.commit()?;
+            let (backdrop, backdrop_cfg, surface, config) =
+                create_window_surfaces(&device, &dcomp, w, h)?;
             staged.push(StagedWindowPresentation {
                 surface,
                 backdrop_surface: backdrop,
@@ -1217,16 +1282,17 @@ impl Host {
                 key,
             });
         }
+        let first_config = staged[0].surface_config;
+        let format = first_config.format;
+        let target = target_config(format, first_config.width, first_config.height)?;
+        let renderer = GpuRenderer::from_backend_device(device.clone(), target);
         // 全部窗口的 surface 都建好后才替换字段；失败时旧 device 仍在，但
         // 丢失信号会阻止任何旧 surface 的创建或呈现。
-        self.adapter_is_warp = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-        self.resize_fence = ResizeSyncFence::new(&device);
-        self.adapter = adapter;
-        self.device = device;
-        self.queue = queue;
+        self.adapter_is_warp = device.adapter_info().fallback;
         self.format = format;
         self.renderer = renderer;
         self.renderer_target = target;
+        self.device = device;
         for entry in staged {
             let window = self
                 .windows
@@ -1265,6 +1331,7 @@ impl Host {
             return Ok(());
         }
         window.staged_resize_frame = None;
+        let max_dim = self.device.capabilities().max_texture_dimension_2d;
         if window.surface.is_none() {
             self.reject_latched_loss()?;
             if !self.can_create_surface() {
@@ -1273,27 +1340,23 @@ impl Host {
                 )));
             }
             window.offload.clear(window.dcomp.as_ref());
+            if let Some(dcomp) = window.dcomp.as_ref() {
+                let _ = dcomp.set_content_swap_chain(None);
+                let _ = dcomp.set_backdrop_swap_chain(None);
+                let _ = dcomp.set_offload_atlas_anchor(None);
+                let _ = dcomp.commit();
+            }
             window.backdrop_surface = None;
             window.dcomp = None;
             window.backdrop_color = None;
             let dcomp = DCompWindowState::new(window.hwnd(), width, height)?;
-            // 安全：`dcomp` 存入 `WindowHost` 后严格晚于 `backdrop_surface`/`surface` 释放。
-            let backdrop =
-                unsafe { create_visual_surface(&self._instance, dcomp.backdrop_visual_raw()) }?;
-            // 安全：同上。
-            let surface =
-                unsafe { create_visual_surface(&self._instance, dcomp.content_visual_raw()) }?;
-            let backdrop_cfg = backdrop_surface_configuration(&self.adapter, &backdrop)?;
-            backdrop.configure(&self.device, &backdrop_cfg);
-            let max_dim = self.device.limits().max_texture_dimension_2d;
             let (cfg_w, cfg_h) = if window.in_size_move {
                 (bucket_512(width, max_dim), bucket_512(height, max_dim))
             } else {
                 (width, height)
             };
-            let config = surface_configuration(&self.adapter, &surface, cfg_w, cfg_h)?;
-            surface.configure(&self.device, &config);
-            dcomp.commit()?;
+            let (backdrop, backdrop_cfg, surface, config) =
+                create_window_surfaces(&self.device, &dcomp, cfg_w, cfg_h)?;
             window.dcomp = Some(dcomp);
             window.backdrop_surface = Some(backdrop);
             window.backdrop_config = backdrop_cfg;
@@ -1303,7 +1366,6 @@ impl Host {
             window.last_presented_geom = None;
             return Ok(());
         }
-        let max_dim = self.device.limits().max_texture_dimension_2d;
         let (want_w, want_h) = if window.in_size_move {
             // 拖拽缩放期间仅在客户区超出当前 512px 桶时才扩容重配，桶内 99% 帧零 `ResizeBuffers`！
             if width <= window.surface_config.width && height <= window.surface_config.height {
@@ -1327,13 +1389,25 @@ impl Host {
             }
             (width, height)
         };
-        window.surface_config.width = want_w;
-        window.surface_config.height = want_h;
+        let mut cfg = window.surface_config;
+        cfg.width = want_w;
+        cfg.height = want_h;
         window.surface_needs_present = true;
         window.last_presented_geom = None;
         window.persistent_target.invalidate();
-        self.current_surface(window)?
-            .configure(&self.device, &window.surface_config);
+        let device = self.device.clone();
+        match self.current_surface_mut(window)?.configure(&device, cfg) {
+            Ok(()) => {
+                window.surface_config = cfg;
+            }
+            Err(GpuError::DeviceLost { .. }) => {
+                self.surface_lost()?;
+                return Err(HostError::Surface(String::from(
+                    "the device was lost while reconfiguring the surface",
+                )));
+            }
+            Err(error) => return Err(HostError::Surface(error.to_string())),
+        }
         if let Some(dcomp) = window.dcomp.as_ref() {
             dcomp.commit()?;
         }
@@ -1669,171 +1743,6 @@ impl Host {
     }
 }
 
-/// 当前设备代的丢失状态；代际、丢失位与丢失序号必须一起读写。
-pub(super) struct DeviceLossState {
-    generation: u64,
-    lost: bool,
-    /// 每次新的丢失递增；恢复只在序号未变时清除信号。
-    epoch: u64,
-}
-
-/// 当前设备代的丢失信号。
-///
-/// wgpu 的设备丢失回调在任意线程运行，只允许置位并投递一条合并消息；
-/// 回调不接触 Host、Runtime、surface 或 scene。代际号让旧设备的迟到回调
-/// 无法触发新设备的恢复。
-pub(super) struct DeviceLossSignal {
-    state: Mutex<DeviceLossState>,
-    pending: AtomicBool,
-    /// 当前接收 `DEVICE_LOSS` 的 HWND 值；零表示没有可投递的窗口。
-    target: AtomicIsize,
-}
-
-impl DeviceLossSignal {
-    pub(super) fn new() -> Self {
-        Self {
-            state: Mutex::new(DeviceLossState {
-                generation: 0,
-                lost: false,
-                epoch: 0,
-            }),
-            pending: AtomicBool::new(false),
-            target: AtomicIsize::new(0),
-        }
-    }
-
-    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, DeviceLossState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub(super) fn set_generation(&self, generation: u64) {
-        self.lock().generation = generation;
-        // 上一代的在途消息不再代表新设备；新回调会重新投递。
-        self.pending.store(false, Ordering::SeqCst);
-    }
-
-    pub(super) fn raise(&self, generation: u64) {
-        let accepted = {
-            let mut state = self.lock();
-            if state.generation != generation {
-                false
-            } else {
-                state.lost = true;
-                state.epoch = state.epoch.wrapping_add(1);
-                true
-            }
-        };
-        if accepted {
-            self.post(generation);
-        }
-    }
-
-    pub(super) fn mark_lost(&self) {
-        let mut state = self.lock();
-        state.lost = true;
-        state.epoch = state.epoch.wrapping_add(1);
-    }
-
-    pub(super) fn epoch(&self) -> u64 {
-        self.lock().epoch
-    }
-
-    /// 回调驱动的投递；旧代设备的迟到回调被信号代际淘汰。
-    pub(super) fn post(&self, generation: u64) {
-        if self.lock().generation != generation {
-            return;
-        }
-        self.post_from_host(generation);
-    }
-
-    /// 宿主驱动的投递；没有存活目标时保留信号，等目标出现。
-    ///
-    /// 失败的 staging 会先把信号代际推进到未发布的设备，因此这里不按信号
-    /// 代际过滤；`generation` 是宿主已发布的代际，派发端用它淘汰重建完成后
-    /// 的迟到消息。
-    pub(super) fn post_from_host(&self, generation: u64) {
-        if self.pending.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let Some(target) = self.target() else {
-            self.pending.store(false, Ordering::SeqCst);
-            return;
-        };
-        // 安全：PostMessageW 是线程安全的；失败只释放合并标志，信号仍在。
-        if unsafe {
-            PostMessageW(
-                Some(target),
-                host_message::DEVICE_LOSS,
-                WPARAM(generation as usize),
-                LPARAM(0),
-            )
-        }
-        .is_err()
-        {
-            self.pending.store(false, Ordering::SeqCst);
-        }
-    }
-
-    pub(super) fn observed(&self) {
-        self.pending.store(false, Ordering::SeqCst);
-    }
-
-    /// 只有丢失序号仍等于 `epoch` 时清除；恢复期间的新丢失不会被吞掉。
-    pub(super) fn clear_if(&self, epoch: u64) -> bool {
-        let mut state = self.lock();
-        if state.epoch != epoch {
-            return false;
-        }
-        state.lost = false;
-        self.observed();
-        true
-    }
-
-    pub(super) fn is_lost(&self) -> bool {
-        self.lock().lost
-    }
-
-    pub(super) fn set_target(&self, hwnd: Option<HWND>) -> bool {
-        let previous = self
-            .target
-            .swap(hwnd.map_or(0, |hwnd| hwnd.0 as isize), Ordering::SeqCst);
-        previous != self.target.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn target(&self) -> Option<HWND> {
-        let value = self.target.load(Ordering::SeqCst);
-        (value != 0).then_some(HWND(value as *mut core::ffi::c_void))
-    }
-}
-
-/// 为新 device 安装丢失回调，并让信号接受这一代。
-///
-/// 调用发生在 surface 配置与渲染器创建之前：staging 期间的丢失也必须进入
-/// 信号。每次尝试安装自己的代际；staging 失败时丢弃设备的迟到回调不会与
-/// 之后发布的设备代际重合。
-pub(super) fn install_loss_callback(
-    device: &wgpu::Device,
-    loss: &Arc<DeviceLossSignal>,
-    generation: u64,
-) {
-    loss.set_generation(generation);
-    let loss = Arc::clone(loss);
-    device.set_device_lost_callback(move |_reason, _message| loss.raise(generation));
-}
-
-/// 设备丢失后的宿主阶段；丢失信号跨重建保留，阶段决定是否还欠一次呈现。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LossPhase {
-    /// 没有未处理的丢失。
-    Clear,
-    /// 信号已置位，等待下一次重建。
-    Pending,
-    /// 已重建但还没有成功呈现；此时不重复创建设备。
-    AwaitingPresent,
-}
-
 /// 新 viewport 是否改变了 Window scale。
 ///
 /// 纯尺寸变化（resize）只重建逻辑视口；只有 scale 变化才推进环境代际，
@@ -1853,100 +1762,6 @@ fn sync_motion_clock(window: &mut WindowHost, now: Instant, delta: Duration) {
     window.motion_clock = Some(now);
 }
 
-pub use zenui_gpu::GpuAdapterInfo;
-
-/// 三次恢复尝试后设备仍不可用时的终止错误。
-#[derive(Clone, Debug)]
-pub struct DeviceLostError {
-    /// 本轮丢失事件消耗的恢复尝试次数。
-    pub attempts: u32,
-    /// 最后一次尝试使用的适配器；没有拿到适配器时是当前 device 的适配器。
-    pub adapter: GpuAdapterInfo,
-    /// 最后一次尝试的错误描述。
-    pub message: String,
-}
-
-impl fmt::Display for DeviceLostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "device lost after {} attempts on {} ({}): {}",
-            self.attempts, self.adapter.name, self.adapter.backend, self.message
-        )
-    }
-}
-
-impl Error for DeviceLostError {}
-
-/// 一次丢失事件允许的恢复尝试次数。
-pub(super) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
-
-/// 先请求硬件适配器；适配器或设备创建失败时整体回退 WARP。
-pub(super) fn request_backend(
-    instance: &wgpu::Instance,
-    surface: &wgpu::Surface<'_>,
-) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), HostError> {
-    request_backend_inner(instance, Some(surface))
-}
-
-/// 零窗口恢复没有 surface 可兼容；仍要换掉已丢失的 device，等窗口重开再建
-/// surface。适配器选择与有 surface 时相同。
-pub(super) fn request_backend_without_surface(
-    instance: &wgpu::Instance,
-) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), HostError> {
-    request_backend_inner(instance, None)
-}
-
-pub(super) fn request_backend_inner(
-    instance: &wgpu::Instance,
-    surface: Option<&wgpu::Surface<'_>>,
-) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), HostError> {
-    let mut options = wgpu::RequestAdapterOptions {
-        // 桌面 UI 优先与 DWM 同卡的低功耗主显适配器，避免唤醒休眠独显（+150–300ms）与跨卡拷贝。
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: surface,
-        force_fallback_adapter: false,
-        ..Default::default()
-    };
-    let mut device_error = None;
-    for force_fallback_adapter in [false, true] {
-        options.force_fallback_adapter = force_fallback_adapter;
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&options)) else {
-            continue;
-        };
-        let adapter_limits = adapter.limits();
-        // 限制非采样器描述符上限，避免 DX12 默认按 1_000_000 槽位预分配 32-64 MB GPU 描述符堆。
-        let required_limits = wgpu::Limits {
-            max_non_sampler_bindings: adapter_limits.max_non_sampler_bindings.min(4_096),
-            ..Default::default()
-        };
-        // 有界子分配块（设备/主机上传均按 `gpu-allocator` 4 MiB 下限起步，上限 8 MiB），
-        // 杜绝默认 `Performance` 预提交 128 MiB 设备块 + 64/128 MiB 主机上传块导致静止与动画内存暴涨。
-        let desc = wgpu::DeviceDescriptor {
-            label: Some("zenui host device"),
-            required_features: wgpu::Features::empty(),
-            required_limits,
-            memory_hints: wgpu::MemoryHints::Manual {
-                suballocated_device_memory_block_size: (4 * 1024 * 1024)..(8 * 1024 * 1024),
-            },
-            ..Default::default()
-        };
-        match pollster::block_on(adapter.request_device(&desc)) {
-            Ok((device, queue)) => return Ok((adapter, device, queue)),
-            Err(error) => device_error = Some(error.to_string()),
-        }
-    }
-    Err(match device_error {
-        Some(message) => HostError::Device(message),
-        None => HostError::NoAdapter,
-    })
-}
-
-/// 读取适配器的诊断信息；`Cpu` 设备类型表示软件回退（WARP）。
-pub(super) fn adapter_info_of(adapter: &wgpu::Adapter) -> GpuAdapterInfo {
-    zenui_render::gpu::adapter_info_from_wgpu(adapter)
-}
-
 /// 第一遍场景与需要随后结算的行窗口目标。
 pub(super) struct PendingScene {
     pub(super) scene: Scene,
@@ -1954,7 +1769,7 @@ pub(super) struct PendingScene {
 }
 
 pub(super) fn target_config(
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     width: u32,
     height: u32,
 ) -> Result<RenderTargetConfig, HostError> {

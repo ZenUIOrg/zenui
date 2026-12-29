@@ -567,6 +567,19 @@ fn generate_aot_rust_module(
     out.push_str("    }};\n");
     out.push_str("}\n\n");
 
+    out.push_str("macro_rules! platform_wgsl {\n");
+    out.push_str("    ($expr:expr) => {{\n");
+    out.push_str("        #[cfg(not(target_os = \"windows\"))]\n");
+    out.push_str("        {\n");
+    out.push_str("            Some($expr)\n");
+    out.push_str("        }\n");
+    out.push_str("        #[cfg(target_os = \"windows\")]\n");
+    out.push_str("        {\n");
+    out.push_str("            None\n");
+    out.push_str("        }\n");
+    out.push_str("    }};\n");
+    out.push_str("}\n\n");
+
     out.push_str("/// 离线 AOT 着色器包整包 SHA-256 摘要（用于磁盘 PSO 缓存联合键）。\n");
     out.push_str(&format!(
         "pub const BUNDLE_SHA256: [u8; 32] = {};\n\n",
@@ -729,7 +742,7 @@ fn generate_aot_rust_module(
         let spv_rel = format!("../../shaders/aot/{}", rec.spirv.path);
         out.push_str(&format!("    msl: platform_msl!({msl_rel:?}),\n"));
         out.push_str(&format!("    spirv: platform_spirv!({spv_rel:?}),\n"));
-        out.push_str(&format!("    wgsl: Some({wgsl_expr}),\n"));
+        out.push_str(&format!("    wgsl: platform_wgsl!({wgsl_expr}),\n"));
         out.push_str("};\n\n");
     }
 

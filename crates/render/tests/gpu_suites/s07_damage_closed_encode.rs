@@ -16,10 +16,14 @@ use zenui::prelude::*;
 use zenui::style::theme::Theme;
 use zenui::style::token::{ColorToken, TokenId, TokenValue};
 use zenui_presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode};
+use zenui_render::zenui_gpu::{
+    Extent3d, RenderDevice, TextureDescriptor, TextureFormat, TextureId, TextureUsages,
+    TextureViewDescriptor,
+};
 use zenui_render::{
     GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
     RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops,
-    planned_encode_ops_for_target, wgpu,
+    planned_encode_ops_for_target,
 };
 
 fn gpu_context() -> Option<GpuContext> {
@@ -95,103 +99,55 @@ impl Readback {
 
 fn readback_texture(
     ctx: &GpuContext,
-    texture: &wgpu::Texture,
+    texture: TextureId,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> Readback {
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let row = (u32::from(width) * 4).div_ceil(align) * align;
-    let buffer = ctx.device().create_buffer(&wgpu::BufferDescriptor {
-        label: Some("s07 readback buffer"),
-        size: u64::from(row) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("s07 readback encoder"),
-        });
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
+    let rb = ctx
+        .readback_texture(
             texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(row),
-                rows_per_image: Some(u32::from(height)),
-            },
-        },
-        wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-    );
-    ctx.queue().submit([encoder.finish()]);
-
-    let slice = buffer.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
-    rx.recv()
-        .expect("readback signal")
-        .expect("map readback buffer");
-    let data = slice
-        .get_mapped_range()
-        .expect("readback mapped range")
-        .to_vec();
-    buffer.unmap();
+            Extent3d::d2(u32::from(width), u32::from(height)),
+            format,
+        )
+        .expect("s07 readback");
     Readback {
-        data,
-        row,
-        width: u32::from(width),
-        height: u32::from(height),
+        data: rb.bytes,
+        row: rb.bytes_per_row,
+        width: rb.width,
+        height: rb.height,
     }
 }
 
 fn render_oracle_full(
     ctx: &GpuContext,
     scene: &Scene,
-    format: wgpu::TextureFormat,
+    format: TextureFormat,
     width: u16,
     height: u16,
 ) -> (Readback, u64) {
     let config = RenderTargetConfig::new(format, width, height).expect("oracle target");
     let mut oracle_renderer = GpuRenderer::new(ctx, config);
-    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("s07 oracle target"),
-        size: wgpu::Extent3d {
-            width: u32::from(width),
-            height: u32::from(height),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("s07 oracle encoder"),
-        });
+    let dev = ctx.backend_device();
+    let texture = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("s07 oracle target"),
+            u32::from(width),
+            u32::from(height),
+            format,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("oracle tex");
+    let view = dev
+        .create_texture_view(texture, &TextureViewDescriptor::default())
+        .expect("oracle view");
     let mut oracle_paint = PaintCache::new();
     let stats = oracle_renderer
-        .render_prepared(scene, &mut oracle_paint, &view, &mut encoder)
+        .render_prepared_to_view(scene, &mut oracle_paint, view)
         .expect("oracle render");
-    ctx.queue().submit([encoder.finish()]);
-    let rb = readback_texture(ctx, &texture, width, height);
+    let rb = readback_texture(ctx, texture, format, width, height);
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(texture);
     (rb, stats.ops_encoded())
 }
 
@@ -246,7 +202,7 @@ fn s07_gpu_differential_pixel_gate_all_scales() {
         let logical_h = 240.0_f32;
         let phys_w = (logical_w * scale).round() as u16;
         let phys_h = (logical_h * scale).round() as u16;
-        let format = wgpu::TextureFormat::Bgra8Unorm;
+        let format = TextureFormat::Bgra8Unorm;
 
         let mut app = Runtime::new();
         let show_badge = app.setup(|| signal(true)).expect("signal");
@@ -457,15 +413,14 @@ fn s07_gpu_differential_pixel_gate_all_scales() {
                 && step != 21;
             let (headless_ops, headless_partial) = planned_encode_ops(&inc_scene, &paint, scale);
 
-            let mut encoder =
-                ctx.device()
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("s07 persistent encoder"),
-                    });
-            let render_stats = renderer
-                .render_prepared_persistent(&inc_scene, &mut paint, &mut persistent, &mut encoder)
-                .expect("render persistent");
-            ctx.queue().submit([encoder.finish()]);
+            let render_stats = super::render_persistent(
+                &ctx,
+                &mut renderer,
+                &inc_scene,
+                &mut paint,
+                &mut persistent,
+            )
+            .expect("render persistent");
             persistent.commit_submitted(inc_scene.build_id(), !render_stats.partial_encode());
             paint.commit();
 
@@ -486,7 +441,8 @@ fn s07_gpu_differential_pixel_gate_all_scales() {
 
             let actual = readback_texture(
                 &ctx,
-                persistent.texture().expect("persistent texture"),
+                persistent.texture_id().expect("persistent texture"),
+                format,
                 phys_w,
                 phys_h,
             );
@@ -528,7 +484,7 @@ fn s07_gpu_root_blend_modes_safely_fallback_to_full_frame() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let width = 160_u16;
     let height = 100_u16;
     let viewport = Viewport::new(f32::from(width), f32::from(height), 1.0).expect("viewport");
@@ -583,11 +539,8 @@ fn s07_gpu_root_blend_modes_safely_fallback_to_full_frame() {
             &mut cache,
         )
         .expect("s0");
-        let mut enc0 = ctx.device().create_command_encoder(&Default::default());
-        let st0 = renderer
-            .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut enc0)
+        let st0 = super::render_persistent(&ctx, &mut renderer, &s0, &mut paint, &mut persistent)
             .expect("r0");
-        ctx.queue().submit([enc0.finish()]);
         persistent.commit_submitted(s0.build_id(), !st0.partial_encode());
         paint.commit();
 
@@ -596,11 +549,8 @@ fn s07_gpu_root_blend_modes_safely_fallback_to_full_frame() {
         let paths1 =
             InteractionPaths::new(path_to_root(&snap, target_id), Vec::new(), Vec::new(), 1);
         let s1 = Scene::build_cached(&snap, viewport, &env1, &paths1, &mut cache).expect("s1");
-        let mut enc1 = ctx.device().create_command_encoder(&Default::default());
-        let st1 = renderer
-            .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc1)
+        let st1 = super::render_persistent(&ctx, &mut renderer, &s1, &mut paint, &mut persistent)
             .expect("r1");
-        ctx.queue().submit([enc1.finish()]);
         persistent.commit_submitted(s1.build_id(), !st1.partial_encode());
         paint.commit();
 
@@ -610,7 +560,8 @@ fn s07_gpu_root_blend_modes_safely_fallback_to_full_frame() {
         );
         let actual = readback_texture(
             &ctx,
-            persistent.texture().expect("persistent"),
+            persistent.texture_id().expect("persistent"),
+            format,
             width,
             height,
         );
@@ -647,7 +598,7 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
     assert!(!persistent.is_valid());
     assert_eq!(persistent.generation(), 0);
 
-    let mut format = wgpu::TextureFormat::Bgra8Unorm;
+    let mut format = TextureFormat::Bgra8Unorm;
     let mut scale = 1.0_f32;
     let mut w = 160_u16;
     let mut h = 90_u16;
@@ -658,11 +609,8 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
     let env0 = SceneEnv::default().with_theme(s07_theme(false));
     let sc0 = Scene::build_cached(&snap, vp1, &env0, &InteractionPaths::default(), &mut cache)
         .expect("sc0");
-    let mut enc = ctx.device().create_command_encoder(&Default::default());
-    let st0 = renderer
-        .render_prepared_persistent(&sc0, &mut paint, &mut persistent, &mut enc)
+    let st0 = super::render_persistent(&ctx, &mut renderer, &sc0, &mut paint, &mut persistent)
         .expect("r0");
-    ctx.queue().submit([enc.finish()]);
     persistent.commit_submitted(sc0.build_id(), !st0.partial_encode());
     paint.commit();
     assert!(persistent.is_valid());
@@ -685,15 +633,12 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
     let env_b = env0.clone().with_hovered(Some(id_b));
     let paths_b = InteractionPaths::new(path_to_root(&snap, id_b), Vec::new(), Vec::new(), 2);
     let sc_b = Scene::build_cached(&snap, vp1, &env_b, &paths_b, &mut cache).expect("sc_b");
-    let mut enc_b = ctx.device().create_command_encoder(&Default::default());
-    let st_b = renderer
-        .render_prepared_persistent(&sc_b, &mut paint, &mut persistent, &mut enc_b)
+    let st_b = super::render_persistent(&ctx, &mut renderer, &sc_b, &mut paint, &mut persistent)
         .expect("r_b");
-    ctx.queue().submit([enc_b.finish()]);
     persistent.commit_submitted(sc_b.build_id(), !st_b.partial_encode());
     paint.commit();
     assert!(!persistent.has_uncommitted_dirty());
-    let actual_b = readback_texture(&ctx, persistent.texture().expect("tex"), w, h);
+    let actual_b = readback_texture(&ctx, persistent.texture_id().expect("tex"), format, w, h);
     let (expected_b, _) = render_oracle_full(
         &ctx,
         &Scene::build_with(&snap, vp1, &env_b, &paths_b).expect("ora_b"),
@@ -711,11 +656,8 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
     persistent.invalidate();
     let g2 = persistent.generation();
     assert!(g2 > g1 && !persistent.is_valid());
-    let mut enc_inv = ctx.device().create_command_encoder(&Default::default());
-    let st_inv = renderer
-        .render_prepared_persistent(&sc_b, &mut paint, &mut persistent, &mut enc_inv)
+    let st_inv = super::render_persistent(&ctx, &mut renderer, &sc_b, &mut paint, &mut persistent)
         .expect("r_inv");
-    ctx.queue().submit([enc_inv.finish()]);
     persistent.commit_submitted(sc_b.build_id(), !st_inv.partial_encode());
     paint.commit();
     assert!(
@@ -730,16 +672,13 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
     renderer.resize(RenderTargetConfig::new(format, w, h).expect("resize cfg"));
     let vp_resize = Viewport::new(f32::from(w), f32::from(h), scale).expect("vp_resize");
     let sc_r = Scene::build_cached(&snap, vp_resize, &env_b, &paths_b, &mut cache).expect("sc_r");
-    let mut enc_r = ctx.device().create_command_encoder(&Default::default());
-    let st_r = renderer
-        .render_prepared_persistent(&sc_r, &mut paint, &mut persistent, &mut enc_r)
+    let st_r = super::render_persistent(&ctx, &mut renderer, &sc_r, &mut paint, &mut persistent)
         .expect("r_r");
-    ctx.queue().submit([enc_r.finish()]);
     persistent.commit_submitted(sc_r.build_id(), !st_r.partial_encode());
     paint.commit();
     let g3 = persistent.generation();
     assert!(g3 > g2 && !st_r.partial_encode());
-    let actual_r = readback_texture(&ctx, persistent.texture().expect("tex"), w, h);
+    let actual_r = readback_texture(&ctx, persistent.texture_id().expect("tex"), format, w, h);
     let (expected_r, _) = render_oracle_full(
         &ctx,
         &Scene::build_with(&snap, vp_resize, &env_b, &paths_b).expect("ora_r"),
@@ -756,16 +695,13 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
     renderer.resize(RenderTargetConfig::new(format, pw, ph).expect("scale cfg"));
     let vp_scale = Viewport::new(f32::from(w), f32::from(h), scale).expect("vp_scale");
     let sc_s = Scene::build_cached(&snap, vp_scale, &env_b, &paths_b, &mut cache).expect("sc_s");
-    let mut enc_s = ctx.device().create_command_encoder(&Default::default());
-    let st_s = renderer
-        .render_prepared_persistent(&sc_s, &mut paint, &mut persistent, &mut enc_s)
+    let st_s = super::render_persistent(&ctx, &mut renderer, &sc_s, &mut paint, &mut persistent)
         .expect("r_s");
-    ctx.queue().submit([enc_s.finish()]);
     persistent.commit_submitted(sc_s.build_id(), !st_s.partial_encode());
     paint.commit();
     let g4 = persistent.generation();
     assert!(g4 > g3 && !st_s.partial_encode());
-    let actual_s = readback_texture(&ctx, persistent.texture().expect("tex"), pw, ph);
+    let actual_s = readback_texture(&ctx, persistent.texture_id().expect("tex"), format, pw, ph);
     let (expected_s, _) = render_oracle_full(
         &ctx,
         &Scene::build_with(&snap, vp_scale, &env_b, &paths_b).expect("ora_s"),
@@ -776,18 +712,15 @@ fn s07_gpu_persistent_target_transaction_invalidation_and_recovery() {
     assert_pixels_identical(&actual_s, &expected_s, "after scale change");
 
     // 6. Format 变更递增 generation 并零偏差重建。
-    format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    format = TextureFormat::Bgra8UnormSrgb;
     renderer.resize(RenderTargetConfig::new(format, pw, ph).expect("fmt cfg"));
-    let mut enc_f = ctx.device().create_command_encoder(&Default::default());
-    let st_f = renderer
-        .render_prepared_persistent(&sc_s, &mut paint, &mut persistent, &mut enc_f)
+    let st_f = super::render_persistent(&ctx, &mut renderer, &sc_s, &mut paint, &mut persistent)
         .expect("r_f");
-    ctx.queue().submit([enc_f.finish()]);
     persistent.commit_submitted(sc_s.build_id(), !st_f.partial_encode());
     paint.commit();
     let g5 = persistent.generation();
     assert!(g5 > g4 && !st_f.partial_encode());
-    let actual_f = readback_texture(&ctx, persistent.texture().expect("tex"), pw, ph);
+    let actual_f = readback_texture(&ctx, persistent.texture_id().expect("tex"), format, pw, ph);
     let (expected_f, _) = render_oracle_full(
         &ctx,
         &Scene::build_with(&snap, vp_scale, &env_b, &paths_b).expect("ora_f"),
@@ -803,7 +736,7 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
     let Some(ctx) = gpu_context() else {
         return;
     };
-    let format = wgpu::TextureFormat::Bgra8Unorm;
+    let format = TextureFormat::Bgra8Unorm;
     let w: u16 = 200;
     let h: u16 = 100;
     let scale = 1.0_f32;
@@ -858,11 +791,8 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
     let _ = paint.prepare(&s0);
     let (planned_ops0, planned_partial0) =
         planned_encode_ops_for_target(&s0, &paint, &persistent, scale);
-    let mut enc0 = ctx.device().create_command_encoder(&Default::default());
-    let st0 = renderer
-        .render_prepared_persistent(&s0, &mut paint, &mut persistent, &mut enc0)
+    let st0 = super::render_persistent(&ctx, &mut renderer, &s0, &mut paint, &mut persistent)
         .expect("r0");
-    ctx.queue().submit([enc0.finish()]);
     persistent.commit_submitted(s0.build_id(), !st0.partial_encode());
     paint.commit();
     assert_eq!(
@@ -878,11 +808,8 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
     let _ = paint.prepare(&s1);
     let (planned_ops1, planned_partial1) =
         planned_encode_ops_for_target(&s1, &paint, &persistent, scale);
-    let mut enc1 = ctx.device().create_command_encoder(&Default::default());
-    let st1 = renderer
-        .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc1)
+    let st1 = super::render_persistent(&ctx, &mut renderer, &s1, &mut paint, &mut persistent)
         .expect("r1");
-    ctx.queue().submit([enc1.finish()]);
     persistent.commit_submitted(s1.build_id(), !st1.partial_encode());
     paint.commit();
     assert!(
@@ -895,7 +822,7 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
         "partial encode planned_ops must match GPU ops_encoded with offscreen filter bleed"
     );
 
-    let actual = readback_texture(&ctx, persistent.texture().expect("tex"), w, h);
+    let actual = readback_texture(&ctx, persistent.texture_id().expect("tex"), format, w, h);
     let (expected, _) = render_oracle_full(
         &ctx,
         &Scene::build_with(&snap, viewport, &env1, &paths1).expect("ora1"),
@@ -931,11 +858,8 @@ fn s07_gpu_offscreen_filter_bleed_partial_encode_and_planned_ops_parity() {
         planned_ops2 > 0 && planned_partial2,
         "target planner must account for uncommitted_dirty even when frame_damage is empty"
     );
-    let mut enc2 = ctx.device().create_command_encoder(&Default::default());
-    let st2 = renderer
-        .render_prepared_persistent(&s1, &mut paint, &mut persistent, &mut enc2)
+    let st2 = super::render_persistent(&ctx, &mut renderer, &s1, &mut paint, &mut persistent)
         .expect("r2");
-    ctx.queue().submit([enc2.finish()]);
     persistent.commit_submitted(s1.build_id(), !st2.partial_encode());
     paint.commit();
     assert_eq!(
