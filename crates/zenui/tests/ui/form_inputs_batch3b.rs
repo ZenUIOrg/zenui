@@ -425,6 +425,28 @@ fn input_and_textarea_reject_zero_rows_and_handle_submit_shortcuts_password_and_
         Some("chat"),
         "EnterWithoutShift submit must consume Enter without inserting a newline"
     );
+    app.dispatch_intent(Intent::keydown_with(
+        plain_id,
+        Key::Enter,
+        Code::Other(0),
+        Modifiers::default(),
+        true,
+    ))
+    .expect("repeated Enter under EnterWithoutShift");
+    assert_eq!(
+        submitted.borrow().len(),
+        3,
+        "repeated Enter must not fire duplicate on_submit"
+    );
+    assert_eq!(
+        app.presentation()
+            .expect("snap")
+            .find_label("PlainEnterArea")
+            .expect("plain after repeat")
+            .text_value(),
+        Some("chat"),
+        "repeated Enter under EnterWithoutShift must still be consumed without inserting a newline"
+    );
     app.dispatch_intent(Intent::keydown(
         plain_id,
         Key::Enter,
@@ -1262,4 +1284,128 @@ fn native_select_for_optgroup_disabled_arrow_up_reentry_sources_and_async_close(
         Some("Beta"),
         "unhandled trigger keys during controlled async OutsidePress close must not clobber pending_close_reason into Imperative focus restore"
     );
+}
+
+#[derive(Clone, Copy)]
+struct PasswordSigSlot(Signal<bool>);
+
+impl PartialEq for PasswordSigSlot {
+    fn eq(&self, _other: &Self) -> bool {
+        false
+    }
+}
+
+#[component]
+fn ShortLivedPasswordSignal(slot: Signal<Option<PasswordSigSlot>>) -> MountResult<MountPlan> {
+    let local_pw = signal(false);
+    view! {
+        <button
+            aria:label="CapturePwSig"
+            on:click={move |_| slot.set(Some(PasswordSigSlot(local_pw)))}
+        >"Capture"</button>
+    }
+}
+
+#[component]
+fn StalePasswordInputs(slot: Signal<Option<PasswordSigSlot>>) -> MountResult<MountPlan> {
+    let stale_pw = slot.try_get_once().ok().flatten().expect("pw signal").0;
+    let poisoned_pw: Memo<bool> = memo(|| panic!("simulated password read fault"));
+    view! {
+        <view>
+            <ShadcnInput
+                aria:label="StalePwInput"
+                value="s3cret"
+                password={Read::from(stale_pw)}
+            />
+            <UiInput
+                aria:label="PoisonedPwInput"
+                value="s3cret"
+                password={poisoned_pw}
+            />
+            <ShadcnInput
+                aria:label="PlainPwBaseline"
+                value="s3cret"
+                password={false}
+            />
+        </view>
+    }
+}
+
+#[test]
+fn input_password_fails_closed_on_disposed_or_poisoned_source() {
+    let mut app = Runtime::new();
+    app.mount(|| {
+        let alive = signal(true);
+        let slot: Signal<Option<PasswordSigSlot>> = signal(None);
+        let mount_inputs = signal(false);
+        view! {
+            <view>
+                <Show when={move || alive.get()}>
+                    <ShortLivedPasswordSignal slot={slot} />
+                </Show>
+                <button
+                    aria:label="DisposePwAndMount"
+                    on:click={move |_| {
+                        alive.set(false);
+                        mount_inputs.set(true);
+                    }}
+                >"Go"</button>
+                <Show when={move || mount_inputs.get()}>
+                    <StalePasswordInputs slot={slot} />
+                </Show>
+            </view>
+        }
+    })
+    .expect("mount");
+
+    app.click_label("CapturePwSig").expect("capture pw signal");
+    app.click_label("DisposePwAndMount")
+        .expect("dispose signal and mount inputs");
+
+    let snap = app.presentation().expect("snap");
+    for name in ["StalePwInput", "PoisonedPwInput"] {
+        let el = snap.find_label(name).expect(name);
+        assert_eq!(
+            el.attr("password").and_then(SnapshotAttr::as_bool),
+            Some(true),
+            "{name} must fail closed to password=true when dynamic source faults"
+        );
+        let id = el.id();
+        app.focus_node(id).expect("focus");
+        app.select_all_node(id).expect("select all");
+        let (_, copied) = app
+            .dispatch_clipboard_node(id, ClipboardAction::Copy, None)
+            .expect("copy");
+        assert_eq!(
+            copied, None,
+            "{name} must block Copy when dynamic password source faults"
+        );
+        let (_, cut) = app
+            .dispatch_clipboard_node(id, ClipboardAction::Cut, None)
+            .expect("cut");
+        assert_eq!(
+            cut, None,
+            "{name} must block Cut when dynamic password source faults"
+        );
+        assert_eq!(
+            app.presentation()
+                .expect("snap after cut")
+                .find_label(name)
+                .expect(name)
+                .text_value(),
+            Some("s3cret")
+        );
+    }
+
+    // Sanity check: explicit password=false baseline allows Copy of the same value.
+    let plain_id = snap
+        .find_label("PlainPwBaseline")
+        .expect("plain baseline")
+        .id();
+    app.focus_node(plain_id).expect("focus plain");
+    app.select_all_node(plain_id).expect("select plain");
+    let (_, plain_copied) = app
+        .dispatch_clipboard_node(plain_id, ClipboardAction::Copy, None)
+        .expect("copy plain");
+    assert_eq!(plain_copied.as_deref(), Some("s3cret"));
 }

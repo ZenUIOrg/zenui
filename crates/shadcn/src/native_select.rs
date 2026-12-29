@@ -91,6 +91,13 @@ pub fn native_select_option_recipe() -> &'static Sheet {
     )
 }
 
+fn native_select_option_check_sheet() -> &'static Sheet {
+    recipe!(
+        root = ::zenui_runtime;
+        "size-3.5 shrink-0 text-primary forced-colors:text-current data-hidden:hidden"
+    )
+}
+
 /// `NativeSelectOptGroup` 选项分组容器的编译期 nova 配方表（`Origin::Components`）。
 #[must_use]
 pub fn native_select_optgroup_recipe() -> &'static Sheet {
@@ -227,6 +234,9 @@ pub fn NativeSelectOption(
                 !selected.clone().read_tracked().unwrap_or(false)
             }));
             let text_label = label.clone();
+            let check_part = PartContext::new()
+                .attr(attr("data-hidden", hide_check))
+                .sheet(native_select_option_check_sheet());
             Children::from(move || {
                 view! {
                     root = ::zenui_runtime;
@@ -234,8 +244,7 @@ pub fn NativeSelectOption(
                     <icon
                         name="check"
                         aria:hidden={true}
-                        data:hidden={hide_check}
-                        class="size-3.5 shrink-0 text-primary data-hidden:hidden"
+                        part={check_part}
                     />
                 }
             })
@@ -312,8 +321,9 @@ mod tests {
 
     use super::{
         NativeSelectSize, native_select_icon_recipe, native_select_optgroup_label_recipe,
-        native_select_optgroup_recipe, native_select_option_recipe, native_select_popup_recipe,
-        native_select_recipe, native_select_wrapper_recipe,
+        native_select_optgroup_recipe, native_select_option_check_sheet,
+        native_select_option_recipe, native_select_popup_recipe, native_select_recipe,
+        native_select_wrapper_recipe,
     };
 
     fn themed_env(theme: Theme) -> Environment {
@@ -461,9 +471,42 @@ mod tests {
         assert_eq!(inv.paint.border_color.top.0, destructive);
         assert!(!inv.paint.box_shadow.as_deref().unwrap_or(&[]).is_empty());
 
-        // Forced-colors unmasked check on focused option.
+        // Forced-colors unmasked check on focused option + child check icon inheritance.
         let opt_set =
             Compose::run(ComposeInput::new().with_recipe(native_select_option_recipe())).unwrap();
+        let check_set =
+            Compose::run(ComposeInput::new().with_recipe(native_select_option_check_sheet()))
+                .unwrap();
+        let primary = theme.color(ColorToken::Primary).expect("primary");
+        let light_opt = Resolve::run_with_written(ResolveInput::new(
+            opt_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view").with_attr("role", "option"),
+                native_select_option_recipe(),
+            )),
+            &Inherited::root(&env),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("light option")
+        .style;
+        let light_check = Resolve::run_with_written(ResolveInput::new(
+            check_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("icon"),
+                native_select_option_check_sheet(),
+            )),
+            &Inherited::from_parent(&light_opt),
+            &env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("light check icon")
+        .style;
+        assert_eq!(
+            light_check.text.color.0, primary,
+            "normal-mode NativeSelectOption check icon must keep text-primary"
+        );
+
         let mut hc_env = env;
         hc_env.forced_colors = ForcedColorsPref::Active;
         let fca_none = InlineDecl::parse_single_property(
@@ -494,5 +537,67 @@ mod tests {
             hc_env.system_colors.highlight
         );
         assert_eq!(hc_opt.text.color, hc_env.system_colors.highlight_text);
+
+        // Default forced-color-adjust: auto — check icon must inherit HighlightText on focused
+        // option and CanvasText on unfocused option (never CanvasText over Highlight).
+        let hc_focused_opt = Resolve::run_with_written(ResolveInput::new(
+            opt_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view")
+                    .with_attr("role", "option")
+                    .with_states(PseudoStateFlags::FOCUS),
+                native_select_option_recipe(),
+            )),
+            &Inherited::root(&hc_env),
+            &hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hc focused option auto")
+        .style;
+        let hc_focused_check = Resolve::run_with_written(ResolveInput::new(
+            check_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("icon"),
+                native_select_option_check_sheet(),
+            )),
+            &Inherited::from_parent(&hc_focused_opt),
+            &hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hc focused check icon")
+        .style;
+        assert_eq!(
+            hc_focused_check.text.color, hc_env.system_colors.highlight_text,
+            "forced-colors check icon inside focused option must inherit HighlightText over Highlight"
+        );
+
+        let hc_idle_opt = Resolve::run_with_written(ResolveInput::new(
+            opt_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("view").with_attr("role", "option"),
+                native_select_option_recipe(),
+            )),
+            &Inherited::root(&hc_env),
+            &hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hc idle option auto")
+        .style;
+        let hc_idle_check = Resolve::run_with_written(ResolveInput::new(
+            check_set,
+            &Facts::standalone(attach(
+                NodeFacts::new("icon"),
+                native_select_option_check_sheet(),
+            )),
+            &Inherited::from_parent(&hc_idle_opt),
+            &hc_env,
+            ThemeGeneration::INITIAL,
+        ))
+        .expect("hc idle check icon")
+        .style;
+        assert_eq!(
+            hc_idle_check.text.color, hc_env.system_colors.canvas_text,
+            "forced-colors check icon inside unfocused option must inherit CanvasText over Canvas"
+        );
     }
 }

@@ -77,7 +77,7 @@ impl BoolProp {
         }
     }
 
-    /// 安全门控（`disabled`/`read_only`）属性与语义绑定使用的 fail-closed 读源。
+    /// 安全门控（`disabled`/`read_only`/`password`）属性与语义绑定使用的 fail-closed 读源。
     ///
     /// 静态常量零开销透传；动态读源经 `memo` 包装，源 owner 释放或读取故障时
     /// 稳定投影为 `true`，确保已发布语义/UIA 与事件门控一致保持 fail-closed。

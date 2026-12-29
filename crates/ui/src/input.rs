@@ -328,7 +328,7 @@ impl InputCore {
         let Some(handler) = &self.on_submit else {
             return;
         };
-        if event.key() != Key::Enter || event.repeat() || self.disabled.read_once_or(true) {
+        if event.key() != Key::Enter || self.disabled.read_once_or(true) {
             return;
         }
         let mods = event.modifiers();
@@ -349,6 +349,9 @@ impl InputCore {
             return;
         }
         event.consume();
+        if event.repeat() {
+            return;
+        }
         let value = self.current_value();
         let reason = ChangeReason::InputCommit;
         let details = ChangeDetails::new(
@@ -455,7 +458,7 @@ pub fn Input(
         part = part.attr(keyed_attr(
             "password",
             AttrKey::Password,
-            password.as_read(),
+            password.as_fail_closed_read(),
         ));
     }
     if multiline {
