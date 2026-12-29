@@ -32,10 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use windows_core::IUnknown;
 #[cfg(test)]
 use windows_core::Interface as _;
-use zenui_dx12::{Dx12Device, Dx12Surface};
+use zenui_dx12::{Dx12Device, Dx12Surface, PresentOutcome};
 use zenui_gpu::{
-    AcquireOutcome, Extent3d, Origin3d, PresentParams, RenderDevice, RenderSurface,
-    SurfaceAlphaMode, SurfaceConfig, TextureCopyOrigin, TextureDataLayout,
+    AcquireOutcome, Extent3d, Origin3d, RenderDevice, RenderSurface, SurfaceAlphaMode,
+    SurfaceConfig, TextureCopyOrigin, TextureDataLayout,
 };
 use zenui_render::{
     CompositorAnimation, CompositorAnimationId, CompositorClip, CompositorOffloadLayer,
@@ -213,6 +213,9 @@ impl CompositorOffloadHost {
         let had_any = !self.active_layers.is_empty()
             || self.atlas_surface.is_some()
             || self.dcomp_commit_pending;
+        if let Some(surface) = self.atlas_surface.as_ref() {
+            surface.drain_gpu_queue(5_000);
+        }
         for layer in &self.active_layers {
             layer.detach_content();
         }
@@ -684,7 +687,7 @@ impl CompositorOffloadHost {
                 alpha_mode: SurfaceAlphaMode::PreMultiplied,
                 ..SurfaceConfig::legacy_srgb8(dim, dim)
             };
-            let Ok(surface) = Dx12Surface::create_for_composition(device, cfg) else {
+            let Ok(surface) = Dx12Surface::create_for_composition_discard(device, cfg) else {
                 return false;
             };
             // 先挂接至 `DCompWindowState` 根视觉下的 0×0 锚点视觉并 `Commit`，确保在首次 `Present1`
@@ -701,7 +704,10 @@ impl CompositorOffloadHost {
             self.atlas_config = Some(cfg);
             self.atlas_dirty = true;
         } else if need_resize {
-            // 扩容前先解除所有活跃视觉与锚点对旧交换链的绑定。
+            // 扩容解绑前先排空 GPU 命令队列，避免在途图集翻转包在解绑后孤立。
+            if let Some(surface) = self.atlas_surface.as_ref() {
+                surface.drain_gpu_queue(5_000);
+            }
             for layer in &self.active_layers {
                 layer.detach_content();
             }
@@ -739,6 +745,9 @@ impl CompositorOffloadHost {
             match outcome {
                 AcquireOutcome::Ok(f) | AcquireOutcome::Suboptimal(f) => break f,
                 AcquireOutcome::Outdated if !reconfigured => {
+                    if let Some(surface) = self.atlas_surface.as_ref() {
+                        surface.drain_gpu_queue(5_000);
+                    }
                     for layer in &self.active_layers {
                         layer.detach_content();
                     }
@@ -792,24 +801,24 @@ impl CompositorOffloadHost {
             self.drop_atlas_swapchain(Some(dcomp));
             return false;
         }
-        // `Dx12Surface::present` 自动冲刷 `pending_uploads` 并将后备缓冲切回 `PRESENT` 后执行 `Present1`。
-        if surface
-            .present(
-                frame,
-                PresentParams {
-                    dirty_rects: &[],
-                    sync_interval: 0,
-                },
-            )
-            .is_err()
-        {
-            self.drop_atlas_swapchain(Some(dcomp));
-            return false;
+        // `Dx12Surface::present_full` 自动冲刷 `pending_uploads` 并将后备缓冲切回 `PRESENT` 后执行 `Present1`。
+        match surface.present_full(frame, 0) {
+            Ok(PresentOutcome::Presented) => true,
+            Ok(PresentOutcome::Deferred) => {
+                self.atlas_dirty = true;
+                false
+            }
+            Err(_) => {
+                self.drop_atlas_swapchain(Some(dcomp));
+                false
+            }
         }
-        true
     }
 
     fn drop_atlas_swapchain(&mut self, dcomp: Option<&DCompWindowState>) {
+        if let Some(surface) = self.atlas_surface.as_ref() {
+            surface.drain_gpu_queue(5_000);
+        }
         for layer in &self.active_layers {
             layer.detach_content();
         }

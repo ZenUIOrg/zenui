@@ -1331,3 +1331,97 @@ fn depth_texture_copies_and_orphaned_views_rejected_and_upload_ring_reset_defers
     dev.destroy_texture(d1);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }
+
+#[test]
+fn composition_discard_fence_wait_placed_external_guard_and_software_loss_drain() {
+    use zenui_gpu::{
+        AcquireOutcome, ColorSpace, ExternalAlphaMode, ExternalOrientation, ExternalSyncKind,
+        ExternalTextureDesc, RectU32, RenderSurface, SurfaceConfig,
+    };
+
+    use crate::{Dx12Surface, PresentPlan};
+
+    let dev = warp_device();
+    assert!(
+        dev.is_hardware_device_alive(),
+        "healthy WARP device must report hardware alive"
+    );
+
+    // 1. 瞬态 Placed-Heap 纹理禁止注册为跨帧外部视图，避免堆重置别名污染外部引用。
+    let (placed, placed_view) = dev
+        .acquire_transient_texture(
+            TransientResourceRole::IsolationLayer,
+            &TextureDescriptor::d2(
+                Some("placed external guard"),
+                16,
+                16,
+                TextureFormat::Rgba8Unorm,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            ),
+        )
+        .expect("placed texture");
+    assert!(matches!(
+        dev.register_external_texture_view(
+            ExternalTextureDesc {
+                width: 16,
+                height: 16,
+                format: TextureFormat::Rgba8Unorm,
+                color_space: ColorSpace::default(),
+                alpha_mode: ExternalAlphaMode::Premultiplied,
+                source_crop: None,
+                orientation: ExternalOrientation::TopLeft,
+                sync: ExternalSyncKind::SameQueue,
+            },
+            placed_view,
+        ),
+        Err(GpuError::ExternalSurfaceInvalid { .. })
+    ));
+    dev.release_transient_texture(placed, placed_view);
+
+    // 2. `FLIP_DISCARD` 合成表面：`plan_frame_present` 恒走 `FullFrame`，`wait_for_frame_latency`
+    //    直接就绪，且 `configure` 在无 `waitable` 模式下正确调整尺寸与缓冲数。
+    let cfg = SurfaceConfig::legacy_srgb8(64, 64);
+    let mut surface = Dx12Surface::create_for_composition_discard(&dev, cfg)
+        .expect("create_for_composition_discard");
+    assert!(surface.wait_for_frame_latency(0).expect("no waitable"));
+    let frame = match surface.acquire_next_frame() {
+        AcquireOutcome::Ok(f) | AcquireOutcome::Suboptimal(f) => f,
+        other => panic!("unexpected acquire outcome: {:?}", other.status()),
+    };
+    assert_eq!(
+        surface.plan_frame_present(&frame, &[RectU32::new(0, 0, 8, 8)], 1),
+        PresentPlan::FullFrame,
+        "FLIP_DISCARD surface must always plan FullFrame"
+    );
+    let (_, view) = surface.frame_handles(&frame);
+    let mut rec = dev.create_command_recorder(Some("discard clear"));
+    rec.clear_resource(view, ClearColor::BLACK);
+    dev.submit(dev.finish_recorder(rec)).expect("submit clear");
+    let fence = dev.last_submitted_fence();
+    assert!(fence > 0);
+    assert!(
+        dev.wait_fence(fence, 2_000).expect("wait submitted fence"),
+        "bounded wait_fence must observe submitted command buffer completion"
+    );
+    // 未呈现直接丢弃帧须恢复 `PRESENT` 且 `configure` 保留 `FLIP_DISCARD` 标志。
+    drop(frame);
+    let mut resized = cfg;
+    resized.width = 96;
+    resized.height = 48;
+    resized.buffer_count = 2;
+    surface
+        .configure(&dev, resized)
+        .expect("configure FLIP_DISCARD");
+
+    // 3. 软件注入 `notify_device_lost` 后 `poll_device_loss()` 立即返回丢失原因，
+    //    但底层 D3D12 硬件设备仍存活，因此 `Dx12Surface::drop` 仍执行队列排空而非跳过。
+    dev.notify_device_lost("synthetic software loss");
+    assert!(dev.poll_device_loss().is_some());
+    assert!(
+        dev.is_hardware_device_alive(),
+        "software-injected loss must keep is_hardware_device_alive() true for safe COM drop draining"
+    );
+    surface.drain_gpu_queue(2_000);
+    drop(surface);
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
+}

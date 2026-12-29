@@ -481,7 +481,11 @@ unsafe impl Sync for Dx12DeviceInner {}
 
 impl Drop for Dx12DeviceInner {
     fn drop(&mut self) {
-        if let Ok(mut watcher) = self.removal_watcher.lock() {
+        {
+            let mut watcher = self
+                .removal_watcher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             *watcher = None;
         }
         // 先排空全部已提交 GPU 工作，确保所有 `ID3D12Resource` 安全先于 `ID3D12Heap` 与设备释放。

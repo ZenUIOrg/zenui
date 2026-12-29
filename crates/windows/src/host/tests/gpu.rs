@@ -865,10 +865,16 @@ fn adapter_info_reports_the_active_adapter() {
         info.fallback, host.adapter_is_warp,
         "software fallback is observable"
     );
+    assert_eq!(
+        info.name.contains("Basic Render Driver"),
+        info.fallback,
+        "WARP Basic Render Driver must match the fallback flag"
+    );
+    let clock_mode: crate::CompositorClockMode = host.compositor_clock_mode();
     assert!(matches!(
-        host.compositor_clock_mode(),
-        zenui_dx12::CompositorClockMode::Win11CompositorClock
-            | zenui_dx12::CompositorClockMode::Win10DwmFlushThread
+        clock_mode,
+        crate::CompositorClockMode::Win11CompositorClock
+            | crate::CompositorClockMode::Win10DwmFlushThread
     ));
 }
 
@@ -2259,4 +2265,140 @@ fn device_loss_rebuilds_dcomp_visual_tree_backdrop_and_fence_without_collision()
     );
     let frame = host.read_frame(MAIN).expect("readback");
     assert_eq!((frame.width(), frame.height()), (cw, ch));
+}
+
+#[test]
+fn deferred_present_keeps_paint_awaiting_present_and_retries_cleanly() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    let baseline_presents = host.counters.presents;
+    let baseline_geom = host.windows[MAIN].last_presented_geom;
+
+    // 1. 常规脏帧遭遇 `PresentOutcome::Deferred`：不得提交 paint/几何基线或递增 presents，
+    //    且表面保留 `uncommitted_dirty` 以防 idle-skip 吞掉后续重试。
+    host.windows
+        .get_mut(MAIN)
+        .expect("main")
+        .surface_needs_present = true;
+    host.forced_present_outcomes
+        .push_back(zenui_dx12::PresentOutcome::Deferred);
+    host.render().expect("deferred render returns Ok");
+    assert_eq!(
+        host.counters.presents, baseline_presents,
+        "deferred present must not increment counters.presents"
+    );
+    assert!(
+        host.windows[MAIN].surface_needs_present,
+        "deferred present must preserve surface_needs_present"
+    );
+    assert!(
+        host.windows[MAIN].paint_requested,
+        "deferred present must keep paint_requested armed for retry"
+    );
+    assert_eq!(
+        host.windows[MAIN].last_presented_geom, baseline_geom,
+        "deferred present must not advance last_presented_geom"
+    );
+    assert!(
+        !host.windows[MAIN]
+            .surface
+            .as_ref()
+            .expect("surface")
+            .damage_tracker()
+            .uncommitted_dirty()
+            .is_empty(),
+        "deferred present must record uncommitted_dirty on the surface tracker"
+    );
+
+    // 即使 `surface_needs_present` 与 `paint_region` 被清掉，仅凭表面未提交脏区也必须阻断 idle-skip 并重呈。
+    let win = host.windows.get_mut(MAIN).expect("main");
+    win.surface_needs_present = false;
+    win.paint_region = false;
+    host.render().expect("retry render succeeds");
+    assert_eq!(
+        host.counters.presents,
+        baseline_presents + 1,
+        "retry render must complete the real present"
+    );
+    assert!(
+        host.windows[MAIN]
+            .surface
+            .as_ref()
+            .expect("surface")
+            .damage_tracker()
+            .uncommitted_dirty()
+            .is_empty(),
+        "real present must clear uncommitted_dirty"
+    );
+
+    // 2. `LossPhase::AwaitingPresent` 下遭遇 `PresentOutcome::Deferred`：不得提前证明恢复完成。
+    host.surface_lost().expect("mark loss");
+    host.loss_phase = LossPhase::AwaitingPresent;
+    host.loss_epoch = host.loss.epoch();
+    host.recovery_attempts = 1;
+    host.presented_since_rebuild = false;
+    host.forced_present_outcomes
+        .push_back(zenui_dx12::PresentOutcome::Deferred);
+    host.render().expect("deferred proving present");
+    assert_eq!(
+        host.loss_phase,
+        LossPhase::AwaitingPresent,
+        "deferred present must NOT clear LossPhase::AwaitingPresent"
+    );
+    assert_eq!(
+        host.recovery_attempts, 1,
+        "deferred present must NOT reset recovery_attempts"
+    );
+    assert!(
+        !host.presented_since_rebuild,
+        "deferred present must NOT mark presented_since_rebuild"
+    );
+
+    host.render().expect("subsequent proving present succeeds");
+    assert_eq!(
+        host.loss_phase,
+        LossPhase::Clear,
+        "real proving present must clear LossPhase::AwaitingPresent"
+    );
+    assert_eq!(host.recovery_attempts, 0);
+    assert!(host.presented_since_rebuild);
+}
+
+#[test]
+fn resize_device_lost_recovers_via_adr0017_instead_of_fatal_surface_error() {
+    let mut host = open_host();
+    host.render().expect("initial render");
+    let gen_before = host.device_generation;
+
+    // 1. 直接验证 `ensure_surface_for_size` 在 `configure` 遭遇 `GpuError::DeviceLost` 时
+    //    返回 `Ok(false)` 并转入 `LossPhase::Pending`，而不是返回致命 `Err(HostError::Surface)`。
+    let (cur_w, cur_h) = client_size(host.windows[MAIN].hwnd()).expect("client size");
+    host.device
+        .notify_device_lost("synthetic resize configure device loss");
+    let mut win = host.windows.remove(MAIN).expect("main");
+    let ready = host
+        .ensure_surface_for_size(&mut win, cur_w.saturating_add(64), cur_h.saturating_add(32))
+        .expect("ensure_surface_for_size must return Ok(false) on DeviceLost, not fatal Err");
+    assert!(!ready, "DeviceLost during configure must report not ready");
+    assert!(win.paint_requested);
+    assert_eq!(host.loss_phase, LossPhase::Pending);
+    // 同理在 `surface == None` 且 `!can_create_surface()` 挂起恢复期间也返回 `Ok(false)` 而非致命错误。
+    win.surface = None;
+    let ready_pending = host
+        .ensure_surface_for_size(&mut win, cur_w, cur_h)
+        .expect("ensure_surface_for_size during pending loss must return Ok(false)");
+    assert!(!ready_pending);
+    host.windows.insert(MAIN, win);
+
+    // 2. 端到端通过 `Host::resize`（内部走 `with_window` -> `recover_device()`）自动恢复并完成新尺寸呈现。
+    host.resize(MAIN, 520, 340)
+        .expect("resize must recover from DeviceLost via ADR-0017 instead of aborting");
+    assert_eq!(host.device_generation, gen_before + 1);
+    assert_eq!(host.loss_phase, LossPhase::Clear);
+    assert!(host.windows[MAIN].surface.is_some());
+    let (new_w, new_h) = client_size(host.windows[MAIN].hwnd()).expect("resized client size");
+    let frame = host
+        .read_frame(MAIN)
+        .expect("readback after resize recovery");
+    assert_eq!((frame.width(), frame.height()), (new_w, new_h));
 }

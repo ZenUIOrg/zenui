@@ -2,7 +2,7 @@
 //! 离线多后端 AOT 着色器制品表与完整性摘要（由 `xtask build-shaders` 自动生成）。
 //!
 //! 按目标平台条件嵌入对应原生字节码（Windows 嵌入 `.dxil`、macOS 嵌入 `.msl`、Linux 嵌入 `.spv`），
-//! 避免跨平台二进制体积膨胀；过渡期保留源 WGSL 供 `WgpuDevice` 消费。
+//! 避免跨平台二进制体积膨胀；非 Windows 过渡期保留源 WGSL 供 `WgpuDevice` 消费（Windows 置 `None`）。
 
 use zenui_gpu::AotShaderPayload;
 

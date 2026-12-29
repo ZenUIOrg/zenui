@@ -175,19 +175,35 @@ impl Dx12Device {
             self.inner.loss_slot.fire(ev.message);
             return;
         }
-        let mut watcher = self
-            .inner
-            .removal_watcher
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if watcher.is_none() {
-            *watcher = DeviceRemovalWatcher::arm(self, Arc::clone(&self.inner.loss_slot));
+        let armed = {
+            let mut watcher = self
+                .inner
+                .removal_watcher
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if watcher.is_none() {
+                *watcher = DeviceRemovalWatcher::arm(self, Arc::clone(&self.inner.loss_slot));
+            }
+            watcher.is_some()
+        };
+        if !armed && let Some(ev) = self.poll_device_loss_impl() {
+            self.inner.loss_slot.fire(ev.message);
         }
     }
 
     /// 显式标记设备丢失并立即触发已注册的一次性丢失回调（供呈现/提交错误级联与 ADR-0017 恢复测试使用）。
     pub fn notify_device_lost(&self, reason: impl Into<String>) {
         self.inner.loss_slot.fire(reason.into());
+    }
+
+    /// 查询底层 `ID3D12Device` 硬件队列是否仍存活（严格检查 `GetDeviceRemovedReason() == S_OK`）。
+    ///
+    /// 与 [`Self::poll_device_loss`] 区分：软件注入的 [`Self::notify_device_lost`] 不会令
+    /// 真实 GPU 队列停止执行，析构与交换链解绑仍须据此排空在途命令防止 `OBJECT_DELETED_WHILE_STILL_IN_USE`。
+    #[must_use]
+    pub fn is_hardware_device_alive(&self) -> bool {
+        // SAFETY: `GetDeviceRemovedReason` 为无副作用的线程安全查询。
+        unsafe { self.inner.device.GetDeviceRemovedReason() }.is_ok()
     }
 
     pub(crate) fn poll_device_loss_impl(&self) -> Option<DeviceLossEvent> {

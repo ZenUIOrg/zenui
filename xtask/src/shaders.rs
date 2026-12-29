@@ -525,7 +525,7 @@ fn generate_aot_rust_module(
     );
     out.push_str("//!\n");
     out.push_str("//! 按目标平台条件嵌入对应原生字节码（Windows 嵌入 `.dxil`、macOS 嵌入 `.msl`、Linux 嵌入 `.spv`），\n");
-    out.push_str("//! 避免跨平台二进制体积膨胀；过渡期保留源 WGSL 供 `WgpuDevice` 消费。\n\n");
+    out.push_str("//! 避免跨平台二进制体积膨胀；非 Windows 过渡期保留源 WGSL 供 `WgpuDevice` 消费（Windows 置 `None`）。\n\n");
     out.push_str("use zenui_gpu::AotShaderPayload;\n\n");
 
     out.push_str("macro_rules! platform_dxil {\n");

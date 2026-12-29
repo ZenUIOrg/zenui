@@ -11,7 +11,7 @@ mod loss;
 pub(super) mod offload;
 
 pub(super) use dcomp::{
-    DCompWindowState, StagedResizeFrame, StagedWindowPresentation, bucket_512,
+    DCompWindowState, StagedResizeFrame, StagedWindowPresentation, SurfaceInitError, bucket_512,
     create_window_surfaces, sync_backdrop_surface,
 };
 pub(super) use loss::{
@@ -21,11 +21,13 @@ pub use loss::{DeviceLostError, GpuAdapterInfo};
 pub(in crate::host) use offload::schedule_motion_frame;
 pub(super) use offload::{CompositorOffloadHost, schedule_motion_frame_for};
 
-use zenui_dx12::{CompositorClockMode, Dx12Device, Dx12Surface, Dx12SurfaceFrame, PresentPlan};
+use zenui_dx12::{
+    CompositorClockMode, Dx12Device, Dx12Surface, Dx12SurfaceFrame, PresentOutcome, PresentPlan,
+};
 use zenui_gpu::{
-    AcquireOutcome, CommandRecorder, Extent3d, GpuError, Origin3d, PresentParams, RectU32,
-    RenderDevice, RenderSurface, TextureCopyOrigin, TextureDescriptor, TextureFormat,
-    TextureUsages, TextureViewDescriptor,
+    AcquireOutcome, CommandRecorder, Extent3d, GpuError, Origin3d, RectU32, RenderDevice,
+    RenderSurface, TextureCopyOrigin, TextureDescriptor, TextureFormat, TextureUsages,
+    TextureViewDescriptor,
 };
 
 use super::*;
@@ -446,7 +448,9 @@ impl Host {
             window.a11y_suppressed = true;
             return Ok(false);
         }
-        self.ensure_surface_for_size(window, width, height)?;
+        if !self.ensure_surface_for_size(window, width, height)? {
+            return Ok(false);
+        }
         // 安全：`hwnd` 由窗口条目持有。
         let dpi = unsafe { GetDpiForWindow(window.hwnd()) };
         // 同步 Win32 DWM 标题栏深浅色，避免深色主题窗口保留亮色标题栏。
@@ -485,7 +489,15 @@ impl Host {
             PendingScene { scene, row_windows },
             (width, height),
         )?;
-        sync_backdrop_surface(&self.device, window, scene.palette().background);
+        if let Err(GpuError::DeviceLost { .. }) =
+            sync_backdrop_surface(&self.device, window, scene.palette().background)
+        {
+            window.persistent_target.invalidate();
+            window.last_presented_geom = None;
+            window.paint_requested = true;
+            self.surface_lost()?;
+            return Ok(false);
+        }
         let allow_offload = self.show_windows
             && !self.adapter_is_warp
             && !window.in_size_move
@@ -508,9 +520,14 @@ impl Host {
         let swap_exact =
             window.surface_config.width == width && window.surface_config.height == height;
         let use_persistent = swap_exact && !window.in_size_move;
+        let surface_has_uncommitted_dirty = window
+            .surface
+            .as_ref()
+            .is_some_and(|s| !s.damage_tracker().uncommitted_dirty().is_empty());
         if stats.damage().is_empty()
             && !window.paint_region
             && !window.surface_needs_present
+            && !surface_has_uncommitted_dirty
             && !offload_stage.needs_fence_sync
             && (!use_persistent
                 || (window.persistent_target.is_valid()
@@ -624,6 +641,11 @@ impl Host {
                 }
             };
             let (frame_tex, frame_view) = self.current_surface(window)?.frame_handles(&frame);
+            if self.adapter_is_warp && self.last_warp_frame_fence > 0 {
+                // 在 WARP 软件适配器下将命令队列在途深度限制在 ≤ 1 帧，避免连续高速重绘
+                // 在单线程软件光栅化队列中堆积并在关闭/重建时引发排空超时。
+                let _ = self.device.wait_fence(self.last_warp_frame_fence, 2_000);
+            }
             let mut rec = self.device.create_command_recorder(Some("zenui frame"));
             let swap_exact =
                 window.surface_config.width == width && window.surface_config.height == height;
@@ -767,6 +789,9 @@ impl Host {
                 self.surface_lost()?;
                 return Ok(false);
             }
+            if self.adapter_is_warp {
+                self.last_warp_frame_fence = self.device.last_submitted_fence();
+            }
             if !self.presented_since_rebuild {
                 crate::host::window::trace_startup("render:encode_submit_done");
             }
@@ -778,33 +803,92 @@ impl Host {
             if offload_stage.needs_fence_sync && !self.adapter_is_warp {
                 let _ = self.device.signal_and_wait_fence(4);
             }
-            let present_result = match present_action {
+
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum FramePresentOutcome {
+                Presented,
+                SkippedEmpty,
+                Deferred,
+            }
+
+            let present_result: Result<FramePresentOutcome, GpuError> = match present_action {
                 PresentAction::SkipEmpty(effective_damage) => {
                     drop(frame);
                     self.current_surface_mut(window)?
                         .note_present_deferred(&effective_damage);
-                    Ok(())
+                    Ok(FramePresentOutcome::SkippedEmpty)
                 }
                 PresentAction::Persistent {
                     effective_damage,
                     dirty_rects,
                     sync_interval,
-                } => self.current_surface_mut(window)?.present_with_damage(
-                    frame,
-                    &effective_damage,
-                    &dirty_rects,
-                    sync_interval,
-                ),
-                PresentAction::DirectFull => self.current_surface_mut(window)?.present(
-                    frame,
-                    PresentParams {
-                        dirty_rects: &[],
-                        sync_interval: 0,
-                    },
-                ),
+                } => {
+                    #[cfg(test)]
+                    let forced = self.forced_present_outcomes.pop_front();
+                    #[cfg(not(test))]
+                    let forced: Option<PresentOutcome> = None;
+                    if matches!(forced, Some(PresentOutcome::Deferred)) {
+                        drop(frame);
+                        let fallback_full = [RectU32::new(0, 0, width, height)];
+                        let deferred_damage = if effective_damage.is_empty() {
+                            &fallback_full[..]
+                        } else {
+                            &effective_damage[..]
+                        };
+                        self.current_surface_mut(window)?
+                            .note_present_deferred(deferred_damage);
+                        Ok(FramePresentOutcome::Deferred)
+                    } else {
+                        self.current_surface_mut(window)?
+                            .present_with_damage(
+                                frame,
+                                &effective_damage,
+                                &dirty_rects,
+                                sync_interval,
+                            )
+                            .map(|o| match o {
+                                PresentOutcome::Presented => FramePresentOutcome::Presented,
+                                PresentOutcome::Deferred => FramePresentOutcome::Deferred,
+                            })
+                    }
+                }
+                PresentAction::DirectFull => {
+                    #[cfg(test)]
+                    let forced = self.forced_present_outcomes.pop_front();
+                    #[cfg(not(test))]
+                    let forced: Option<PresentOutcome> = None;
+                    if matches!(forced, Some(PresentOutcome::Deferred)) {
+                        drop(frame);
+                        let full = [RectU32::new(0, 0, width, height)];
+                        self.current_surface_mut(window)?
+                            .note_present_deferred(&full);
+                        Ok(FramePresentOutcome::Deferred)
+                    } else {
+                        self.current_surface_mut(window)?
+                            .present_full(frame, 0)
+                            .map(|o| match o {
+                                PresentOutcome::Presented => FramePresentOutcome::Presented,
+                                PresentOutcome::Deferred => FramePresentOutcome::Deferred,
+                            })
+                    }
+                }
             };
-            match present_result {
-                Ok(()) => {}
+            let present_outcome = match present_result {
+                Ok(FramePresentOutcome::Deferred) => {
+                    self.mark_damage_region(window, &scene, &stats);
+                    window
+                        .persistent_target
+                        .note_uncommitted(stats.damage(), scene.viewport());
+                    window.paint_requested = true;
+                    schedule_motion_frame_for(
+                        self,
+                        window,
+                        scene.cpu_frame_delay(window.offload.realized_ids()),
+                        scene.is_animating(),
+                    );
+                    return Ok(false);
+                }
+                Ok(outcome) => outcome,
                 Err(GpuError::DeviceLost { .. }) => {
                     window.persistent_target.invalidate();
                     window.last_presented_geom = None;
@@ -816,7 +900,7 @@ impl Host {
                     window.persistent_target.invalidate();
                     return Err(HostError::Surface(error.to_string()));
                 }
-            }
+            };
             if let Some(dcomp) = window.dcomp.as_mut() {
                 dcomp.update_clip_and_commit_with_force(
                     width,
@@ -834,18 +918,21 @@ impl Host {
                 window.env_generation,
                 window.interaction.generation(),
             ));
-            #[cfg(test)]
-            {
-                self.counters.presents += 1;
-            }
-            self.presented_since_rebuild = true;
-            if self.loss_phase == LossPhase::AwaitingPresent && self.loss.clear_if(self.loss_epoch)
-            {
-                self.loss_phase = LossPhase::Clear;
-                self.loss_epoch = 0;
-                // 第一次成功呈现补上了缺失的证明性呈现，本轮尝试到此结束。
-                self.recovery_attempts = 0;
-                self.attempt_adapter = None;
+            if present_outcome == FramePresentOutcome::Presented {
+                #[cfg(test)]
+                {
+                    self.counters.presents += 1;
+                }
+                self.presented_since_rebuild = true;
+                if self.loss_phase == LossPhase::AwaitingPresent
+                    && self.loss.clear_if(self.loss_epoch)
+                {
+                    self.loss_phase = LossPhase::Clear;
+                    self.loss_epoch = 0;
+                    // 第一次成功呈现补上了缺失的证明性呈现，本轮尝试到此结束。
+                    self.recovery_attempts = 0;
+                    self.attempt_adapter = None;
+                }
             }
             let facts_changed = commit_scene(self, window, snapshot, scene);
             // 成功呈现把待编码记录换成已应用基线；系统更新区域由这一帧覆盖
@@ -1084,7 +1171,11 @@ impl Host {
             .map_err(HostError::Snapshot)?;
         let delta = update.delta().cloned();
         let snapshot = update.into_snapshot();
-        self.ensure_surface(window)?;
+        if !self.ensure_surface(window)? {
+            return Err(HostError::Surface(String::from(
+                "the device is lost; readback needs the rebuilt device",
+            )));
+        }
         let (width, height) = client_size(window.hwnd())?;
         if width == 0 || height == 0 {
             return Err(HostError::Readback(String::from(
@@ -1236,14 +1327,18 @@ impl Host {
             let target = target_config(format, 1, 1)?;
             let renderer = GpuRenderer::from_backend_device(device.clone(), target);
             self.adapter_is_warp = device.adapter_info().fallback;
+            self.last_warp_frame_fence = 0;
             self.renderer = renderer;
             self.renderer_target = target;
             self.device = device;
             self.device_generation = generation;
             return Ok(());
         }
-        // 严格析构顺序：先释放暂存后备缓冲与离载层，再解绑 DComp 视觉内容，再释放主/底衬交换链、
-        // 持久纹理与旧 `DCompWindowState`（销毁旧 `IDCompositionTarget`），避免 `WINDOW_ALREADY_COMPOSED`。
+        // 严格排空与析构顺序：先在旧交换链仍挂接于 DComp 视觉树时排空旧设备 GPU 队列（仅当硬件设备
+        // 仍存活时执行），避免无头 WARP 上在途翻转包被孤立；再释放暂存帧与离载层、解绑 DComp 视觉内容、
+        // 释放主/底衬交换链、持久纹理与旧 `DCompWindowState`（销毁旧 `IDCompositionTarget`）。
+        self.device.drain_gpu_queue(5_000);
+        self.last_warp_frame_fence = 0;
         for window in self.windows.values_mut() {
             window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
@@ -1266,13 +1361,15 @@ impl Host {
         let device = request_dx12_device()?;
         self.attempt_adapter = Some(device.adapter_info().clone());
         let generation = self.install_device_callback(&device);
+        let prefer_flip_sequential = self.show_windows && !device.adapter_info().fallback;
         let mut staged: Vec<StagedWindowPresentation> = Vec::with_capacity(self.windows.len());
         for key in self.windows.keys().copied().collect::<Vec<_>>() {
             let hwnd = self.windows[&key].hwnd();
             let (w, h) = client_size(hwnd)?;
             let dcomp = DCompWindowState::new(hwnd, w, h)?;
             let (backdrop, backdrop_cfg, surface, config) =
-                create_window_surfaces(&device, &dcomp, w, h)?;
+                create_window_surfaces(&device, &dcomp, w, h, prefer_flip_sequential)
+                    .map_err(SurfaceInitError::into_host_error)?;
             staged.push(StagedWindowPresentation {
                 surface,
                 backdrop_surface: backdrop,
@@ -1316,29 +1413,36 @@ impl Host {
         Ok(())
     }
 
-    pub(super) fn ensure_surface(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
+    pub(super) fn ensure_surface(&mut self, window: &mut WindowHost) -> Result<bool, HostError> {
         let (width, height) = client_size(window.hwnd())?;
         self.ensure_surface_for_size(window, width, height)
     }
 
+    /// 确保窗口主交换链已按目标物理尺寸就绪。
+    ///
+    /// 返回 `Ok(true)` 表示表面已可用于本帧绘制；返回 `Ok(false)` 表示遭遇可恢复设备丢失或恢复挂起，
+    /// 已标记 `window.paint_requested` 与 `LossPhase::Pending`，由外层 `with_window` 统一驱动设备重建。
     pub(super) fn ensure_surface_for_size(
         &mut self,
         window: &mut WindowHost,
         width: u32,
         height: u32,
-    ) -> Result<(), HostError> {
+    ) -> Result<bool, HostError> {
         if width == 0 || height == 0 {
-            return Ok(());
+            return Ok(true);
         }
         window.staged_resize_frame = None;
         let max_dim = self.device.capabilities().max_texture_dimension_2d;
         if window.surface.is_none() {
             self.reject_latched_loss()?;
             if !self.can_create_surface() {
-                return Err(HostError::Surface(String::from(
-                    "the device is lost; a surface cannot be created on it",
-                )));
+                window.paint_requested = true;
+                if self.loss_phase == LossPhase::Clear && self.loss.is_lost() {
+                    self.loss_phase = LossPhase::Pending;
+                }
+                return Ok(false);
             }
+            self.device.drain_gpu_queue(5_000);
             window.offload.clear(window.dcomp.as_ref());
             if let Some(dcomp) = window.dcomp.as_ref() {
                 let _ = dcomp.set_content_swap_chain(None);
@@ -1355,8 +1459,22 @@ impl Host {
             } else {
                 (width, height)
             };
-            let (backdrop, backdrop_cfg, surface, config) =
-                create_window_surfaces(&self.device, &dcomp, cfg_w, cfg_h)?;
+            let prefer_flip_sequential = self.show_windows && !self.adapter_is_warp;
+            let (backdrop, backdrop_cfg, surface, config) = match create_window_surfaces(
+                &self.device,
+                &dcomp,
+                cfg_w,
+                cfg_h,
+                prefer_flip_sequential,
+            ) {
+                Ok(created) => created,
+                Err(SurfaceInitError::DeviceLost(_)) => {
+                    window.paint_requested = true;
+                    self.surface_lost()?;
+                    return Ok(false);
+                }
+                Err(SurfaceInitError::Other(err)) => return Err(err),
+            };
             window.dcomp = Some(dcomp);
             window.backdrop_surface = Some(backdrop);
             window.backdrop_config = backdrop_cfg;
@@ -1364,12 +1482,12 @@ impl Host {
             window.surface_config = config;
             window.surface_needs_present = true;
             window.last_presented_geom = None;
-            return Ok(());
+            return Ok(true);
         }
         let (want_w, want_h) = if window.in_size_move {
             // 拖拽缩放期间仅在客户区超出当前 512px 桶时才扩容重配，桶内 99% 帧零 `ResizeBuffers`！
             if width <= window.surface_config.width && height <= window.surface_config.height {
-                return Ok(());
+                return Ok(true);
             }
             (
                 if width > window.surface_config.width {
@@ -1385,7 +1503,7 @@ impl Host {
             )
         } else {
             if window.surface_config.width == width && window.surface_config.height == height {
-                return Ok(());
+                return Ok(true);
             }
             (width, height)
         };
@@ -1401,10 +1519,9 @@ impl Host {
                 window.surface_config = cfg;
             }
             Err(GpuError::DeviceLost { .. }) => {
+                window.paint_requested = true;
                 self.surface_lost()?;
-                return Err(HostError::Surface(String::from(
-                    "the device was lost while reconfiguring the surface",
-                )));
+                return Ok(false);
             }
             Err(error) => return Err(HostError::Surface(error.to_string())),
         }
@@ -1415,7 +1532,7 @@ impl Host {
         {
             self.counters.resize_reconfigures += 1;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn build_scene(

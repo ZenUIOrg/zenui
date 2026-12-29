@@ -974,6 +974,58 @@ impl Dx12Device {
         Ok(arrived)
     }
 
+    /// 返回主命令队列最近一次提交（含上传、绘制、屏障与围栏信号）的单调围栏号。
+    #[must_use]
+    pub fn last_submitted_fence(&self) -> u64 {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_submitted_fence
+    }
+
+    /// 在 `timeout_ms` 上限内等待主命令队列执行至指定围栏号 `target`（不额外发射队列信号），
+    /// 到达后顺带回收已完成围栏前的延迟释放资源（供 WARP 限深节拍使用）。
+    pub fn wait_fence(&self, target: u64, timeout_ms: u32) -> Result<bool, GpuError> {
+        if target == 0 {
+            return Ok(true);
+        }
+        let completed = self.completed_fence_value();
+        if completed == u64::MAX {
+            return Err(GpuError::DeviceLost {
+                message: String::from(
+                    "ID3D12Fence::GetCompletedValue returned u64::MAX (device removed)",
+                ),
+            });
+        }
+        if completed >= target {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.poll_retirements(completed);
+            return Ok(true);
+        }
+        let _submit_guard = self
+            .inner
+            .queue_submit_lock
+            .lock()
+            .expect("queue submit lock");
+        let arrived = self.wait_fence_value_locked(target, timeout_ms)?;
+        if arrived {
+            let done = self.completed_fence_value();
+            if done != u64::MAX {
+                let mut st = self.inner.state.lock().expect("dx12 state lock");
+                st.poll_retirements(done);
+            }
+        }
+        Ok(arrived)
+    }
+
+    /// 当底层 D3D12 硬件设备仍存活时执行无 panic 队列排空（用于解绑 DirectComposition 视觉或销毁交换链之前）。
+    pub fn drain_gpu_queue(&self, timeout_ms: u32) {
+        if self.is_hardware_device_alive() {
+            self.drain_queue_for_drop(timeout_ms);
+        }
+    }
+
     /// 面向 `Drop` 路径的无 panic 队列排空：不依赖待上传刷新、不 `.expect` 互斥锁，
     /// 直接向主命令队列发射围栏并在 `timeout_ms` 上限内等待完成并回收已退休资源。
     pub(crate) fn drain_queue_for_drop(&self, timeout_ms: u32) {
@@ -1051,6 +1103,17 @@ impl Dx12Device {
             return Err(GpuError::ExternalSurfaceInvalid {
                 message: String::from(
                     "external texture descriptor dimensions or format do not match backing texture",
+                ),
+            });
+        }
+        if st
+            .textures
+            .get(&v.texture_id.raw())
+            .is_some_and(|tex| tex.heap_class.is_some())
+        {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: String::from(
+                    "transient placed-heap texture cannot be registered as an external texture",
                 ),
             });
         }

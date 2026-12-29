@@ -67,4 +67,4 @@ pub use pso_cache::Dx12PipelineLibrary;
 #[cfg(windows)]
 pub use recorder::{Dx12CommandBuffer, Dx12CommandRecorder};
 #[cfg(windows)]
-pub use surface::{Dx12Surface, Dx12SurfaceFrame};
+pub use surface::{Dx12Surface, Dx12SurfaceFrame, PresentOutcome};

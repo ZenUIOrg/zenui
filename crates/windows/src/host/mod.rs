@@ -14,7 +14,9 @@ use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT,
     POINT, RECT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_BTNFACE, COLOR_BTNHIGHLIGHT, COLOR_BTNSHADOW, COLOR_GRAYTEXT,
     COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWFRAME,
@@ -534,9 +536,11 @@ impl VBlankPacer {
         if let Ok(handle) = std::thread::Builder::new()
             .name(String::from("zenui-dwm-vblank"))
             .spawn(move || {
-                // 优先动态解析 Win11 `DCompositionWaitForCompositorClock`，Win10 自动回退后台 `DwmFlush`；
-                // 严禁静态导入 Win11 符号导致 Win10 启动失败。
-                let clock = CompositorClock::new();
+                // Win11 动态解析 `DCompositionWaitForCompositorClock`；Win10 已位于独立后台线程
+                // `zenui-dwm-vblank` 中，直接调用 `DwmFlush`，不再额外嵌套第二个 DWM 后台线程。
+                let win11_clock = (CompositorClock::probe_mode()
+                    == CompositorClockMode::Win11CompositorClock)
+                    .then(CompositorClock::new);
                 let mut fast_returns: u8 = 0;
                 loop {
                     {
@@ -558,8 +562,12 @@ impl VBlankPacer {
                     // 无合成器环境（如远程/锁屏/容器）返回失败或连续瞬时返回（< 500µs）时退回 4ms 休眠，
                     // 既不拖慢高刷合法同步，也防止空转。
                     let started = Instant::now();
-                    let outcome = clock.wait(100);
-                    let ok = outcome == ClockWaitOutcome::CompositorTick;
+                    let ok = if let Some(clock) = win11_clock.as_ref() {
+                        clock.wait(100) == ClockWaitOutcome::CompositorTick
+                    } else {
+                        // SAFETY: 在独立后台线程调用 `DwmFlush` 同步 VBlank，绝不阻塞 UI 主线程。
+                        unsafe { DwmFlush() }.is_ok()
+                    };
                     let elapsed = started.elapsed();
                     if ok && elapsed >= Duration::from_micros(500) {
                         fast_returns = 0;
@@ -913,9 +921,15 @@ impl WindowHost {
 
 impl Drop for WindowHost {
     fn drop(&mut self) {
-        // 严格按 COM 依赖顺序解除挂接并释放：暂存帧 -> 离载层 -> DComp 视觉内容解绑 ->
-        // 主/底衬交换链 -> 持久纹理 -> DComp 视觉树 -> 原生窗口 HWND。
+        // 严格按 D3D12/DComp 依赖顺序排空并解除挂接：先释放暂存帧 -> 在交换链仍挂接于 DComp 视觉树时
+        // 排空 GPU 命令队列（防止无头 WARP 上在途合成翻转包因提前解绑被孤立）-> 清理离载层 ->
+        // 解绑 DComp 视觉内容并提交 -> 释放主/底衬交换链、持久纹理、DComp 视觉树与原生 HWND。
         self.staged_resize_frame = None;
+        if let Some(surface) = self.surface.as_ref() {
+            surface.drain_gpu_queue(5_000);
+        } else if let Some(backdrop) = self.backdrop_surface.as_ref() {
+            backdrop.drain_gpu_queue(5_000);
+        }
         self.offload.clear(self.dcomp.as_ref());
         if let Some(dcomp) = self.dcomp.as_ref() {
             let _ = dcomp.set_content_swap_chain(None);
@@ -999,6 +1013,9 @@ pub struct Host {
     renderer_target: RenderTargetConfig,
     /// 当前适配器是否为软件 WARP；WARP 与隐藏窗口走常规 `WM_SIZE` 路径不做 `WM_NCCALCSIZE` 围栏等待。
     adapter_is_warp: bool,
+    /// WARP 软件适配器下最近一次主帧提交的命令队列 Fence 值；用于把在途队列深度约束在 ≤ 1 帧，
+    /// 防止连续高速重绘在单线程软件光栅化队列中无限堆积。
+    last_warp_frame_fence: u64,
     /// 宿主使用的合成器时钟模式（Win11 动态 `DCompositionWaitForCompositorClock` 或 Win10 后台 `DwmFlush`）。
     clock_mode: CompositorClockMode,
     device: Dx12Device,
@@ -1073,6 +1090,9 @@ pub struct Host {
     /// 测试注入的 surface 获取状态队列；只存在于测试构建。
     #[cfg(test)]
     forced_surface_statuses: std::collections::VecDeque<zenui_gpu::AcquireStatus>,
+    /// 测试注入的 `Present1` 结果队列；用于确定性验证 `PresentOutcome::Deferred` 事务回滚。
+    #[cfg(test)]
+    forced_present_outcomes: std::collections::VecDeque<zenui_dx12::PresentOutcome>,
     /// 测试期场景构建与呈现次数；真实宿主不需要这组计数。
     #[cfg(test)]
     counters: RenderCounters,

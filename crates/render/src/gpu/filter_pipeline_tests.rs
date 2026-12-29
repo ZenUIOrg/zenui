@@ -3,7 +3,7 @@
 //!    均强制发出 `LoadOp::Clear(TRANSPARENT)`，而同页后续写入复用 `LoadOp::Load`；
 //! 2. 校验 `mask_accum_a`/`mask_accum_b` 均采用单通道 `TextureFormat::R8Unorm`，而 `mask_layer_tex`
 //!    保留目标 RGBA 格式；
-//! 3. 校验析构 `FilterPipelines` 后 `WgpuDevice::live_resource_counts()` 严格归零（零句柄泄漏）。
+//! 3. 校验析构 `FilterPipelines` 后 `RenderDevice::live_resource_counts()` 严格归零（零句柄泄漏）。
 
 use std::ops::Range;
 

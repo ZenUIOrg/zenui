@@ -25,10 +25,10 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_core::IUnknown;
-use zenui_dx12::{Dx12Device, Dx12Surface, Dx12SurfaceFrame};
+use zenui_dx12::{Dx12Device, Dx12Surface, Dx12SurfaceFrame, PresentOutcome};
 use zenui_gpu::{
-    AcquireOutcome, ClearColor, CommandRecorder, GpuError, PresentParams, RenderDevice,
-    RenderSurface, SurfaceConfig,
+    AcquireOutcome, ClearColor, CommandRecorder, GpuError, RenderDevice, RenderSurface,
+    SurfaceConfig,
 };
 use zenui_presentation::PresentationSnapshot;
 use zenui_render::Scene;
@@ -109,7 +109,7 @@ impl DCompWindowState {
         // `topmost = false` 使视觉位于 GDI 重定向位图之上且严格位于原生非客户区标题栏与 HMENU 之下。
         let target = unsafe { device.CreateTargetForHwnd(hwnd, false) }
             .map_err(|error| HostError::Surface(format!("CreateTargetForHwnd failed: {error}")))?;
-        // 安全：`device` 为有效 COM 对象，创建三个视觉节点。
+        // 安全：`device` 为有效 COM 对象，创建五个视觉节点。
         let root_visual = unsafe { device.CreateVisual() }
             .map_err(|error| HostError::Surface(format!("CreateVisual(root) failed: {error}")))?;
         // 安全：`device` 为有效 COM 对象。
@@ -367,19 +367,50 @@ pub(in crate::host) fn backdrop_surface_configuration() -> SurfaceConfig {
     }
 }
 
+/// 创建窗口交换链时的结构化错误，保留 `DeviceLost` 与其他表面错误的区分以便触发恢复流程。
+pub(in crate::host) enum SurfaceInitError {
+    DeviceLost(String),
+    Other(HostError),
+}
+
+impl SurfaceInitError {
+    pub(in crate::host) fn into_host_error(self) -> HostError {
+        match self {
+            Self::DeviceLost(message) => HostError::Surface(message),
+            Self::Other(err) => err,
+        }
+    }
+}
+
+fn map_surface_init_error(error: GpuError) -> SurfaceInitError {
+    match error {
+        GpuError::DeviceLost { message } => SurfaceInitError::DeviceLost(message),
+        other => SurfaceInitError::Other(HostError::Surface(other.to_string())),
+    }
+}
+
 /// 在给定 `DCompWindowState` 上创建并绑定 4×4 底衬与主内容原生 `Dx12Surface`，最后原子提交 `dcomp.commit()`。
+///
+/// 4×4 底衬始终使用 `FLIP_DISCARD`（Mailbox）；主内容表面仅在可见硬件窗口（`prefer_flip_sequential == true`）
+/// 下创建 `FLIP_SEQUENTIAL` 以支持精确 `R_cur` 局部呈现，隐藏窗口与 WARP 适配器则采用 `FLIP_DISCARD`
+/// 避免无合成器环境下的 FIFO 翻转队列饱和。
 pub(in crate::host) fn create_window_surfaces(
     device: &Dx12Device,
     dcomp: &DCompWindowState,
     cfg_w: u32,
     cfg_h: u32,
-) -> Result<(Dx12Surface, SurfaceConfig, Dx12Surface, SurfaceConfig), HostError> {
+    prefer_flip_sequential: bool,
+) -> Result<(Dx12Surface, SurfaceConfig, Dx12Surface, SurfaceConfig), SurfaceInitError> {
     let backdrop_config = backdrop_surface_configuration();
-    let backdrop_surface = Dx12Surface::create_for_composition(device, backdrop_config)
-        .map_err(|error| HostError::Surface(error.to_string()))?;
+    let backdrop_surface = Dx12Surface::create_for_composition_discard(device, backdrop_config)
+        .map_err(map_surface_init_error)?;
     let surface_config = surface_configuration(cfg_w, cfg_h);
-    let surface = Dx12Surface::create_for_composition(device, surface_config)
-        .map_err(|error| HostError::Surface(error.to_string()))?;
+    let surface = if prefer_flip_sequential {
+        Dx12Surface::create_for_composition(device, surface_config)
+    } else {
+        Dx12Surface::create_for_composition_discard(device, surface_config)
+    }
+    .map_err(map_surface_init_error)?;
     if let Err(err) = dcomp
         .set_backdrop_swap_chain(Some(backdrop_surface.raw_swap_chain()))
         .and_then(|()| dcomp.set_content_swap_chain(Some(surface.raw_swap_chain())))
@@ -387,37 +418,47 @@ pub(in crate::host) fn create_window_surfaces(
     {
         let _ = dcomp.set_content_swap_chain(None);
         let _ = dcomp.set_backdrop_swap_chain(None);
-        return Err(err);
+        return Err(SurfaceInitError::Other(err));
     }
     Ok((backdrop_surface, backdrop_config, surface, surface_config))
 }
 
 /// 同步窗口的 4×4 纯色防闪烁底衬颜色；颜色未变时零 GPU/CPU 开销。
+///
+/// 仅在 `Present1` 返回 `PresentOutcome::Presented` 后才锁存 `window.backdrop_color`；
+/// 遭遇 `GpuError::DeviceLost` 时向上传递以便宿主转入设备丢失恢复。
 pub(in crate::host) fn sync_backdrop_surface(
     device: &Dx12Device,
     window: &mut WindowHost,
     bg_rgba: [u8; 4],
-) {
+) -> Result<(), GpuError> {
     if window.backdrop_color == Some(bg_rgba) {
-        return;
+        return Ok(());
     }
     let Some(surface) = window.backdrop_surface.as_mut() else {
-        return;
+        return Ok(());
     };
     let mut reconfigured = false;
     let frame = loop {
         match surface.acquire_next_frame() {
             AcquireOutcome::Ok(frame) | AcquireOutcome::Suboptimal(frame) => break frame,
             AcquireOutcome::Outdated if !reconfigured => {
-                if surface.configure(device, window.backdrop_config).is_err() {
-                    return;
+                match surface.configure(device, window.backdrop_config) {
+                    Ok(()) => {}
+                    Err(err @ GpuError::DeviceLost { .. }) => return Err(err),
+                    Err(_) => return Ok(()),
                 }
                 if let Some(dcomp) = window.dcomp.as_ref() {
                     let _ = dcomp.commit();
                 }
                 reconfigured = true;
             }
-            _ => return,
+            AcquireOutcome::DeviceLost => {
+                return Err(GpuError::DeviceLost {
+                    message: String::from("backdrop surface reported device lost"),
+                });
+            }
+            _ => return Ok(()),
         }
     };
     let (_, view) = surface.frame_handles(&frame);
@@ -426,22 +467,20 @@ pub(in crate::host) fn sync_backdrop_surface(
         view,
         ClearColor::from_premul_rgba8([bg_rgba[0], bg_rgba[1], bg_rgba[2], 255]),
     );
-    if device.submit(device.finish_recorder(rec)).is_err() {
-        return;
+    match device.submit(device.finish_recorder(rec)) {
+        Ok(()) => {}
+        Err(err @ GpuError::DeviceLost { .. }) => return Err(err),
+        Err(_) => return Ok(()),
     }
-    if surface
-        .present(
-            frame,
-            PresentParams {
-                dirty_rects: &[],
-                sync_interval: 0,
-            },
-        )
-        .is_err()
-    {
-        return;
+    match surface.present_full(frame, 0) {
+        Ok(PresentOutcome::Presented) => {
+            window.backdrop_color = Some(bg_rgba);
+            Ok(())
+        }
+        Ok(PresentOutcome::Deferred) => Ok(()),
+        Err(err @ GpuError::DeviceLost { .. }) => Err(err),
+        Err(_) => Ok(()),
     }
-    window.backdrop_color = Some(bg_rgba);
 }
 
 impl Host {
@@ -527,7 +566,9 @@ impl Host {
         };
 
         window.defer_row_window_sync = false;
-        self.ensure_surface_for_size(window, width, height)?;
+        if !self.ensure_surface_for_size(window, width, height)? {
+            return Ok(());
+        }
 
         let dark_bar = snapshot.appearance() == zenui_presentation::Appearance::Dark;
         if window.last_dark_title_bar != Some(dark_bar) {
@@ -551,7 +592,15 @@ impl Host {
             (width, height),
         )?;
 
-        sync_backdrop_surface(&self.device, window, scene.palette().background);
+        if let Err(GpuError::DeviceLost { .. }) =
+            sync_backdrop_surface(&self.device, window, scene.palette().background)
+        {
+            window.persistent_target.invalidate();
+            window.last_presented_geom = None;
+            window.paint_requested = true;
+            self.surface_lost()?;
+            return Ok(());
+        }
 
         // 任何尺寸变更（拖拽缩放、最大化、还原、贴靠或程序化缩放）均在 Phase 1 暂存清空离载层
         // 并按无省略绘制主交换链，待 Phase 2 随 `present` 原子提交，避免旧离载视觉残留与双绘。
@@ -705,14 +754,30 @@ impl Host {
                 return Ok(());
             }
 
-            match host.current_surface_mut(window)?.present(
-                staged.frame,
-                PresentParams {
-                    dirty_rects: &[],
-                    sync_interval: 0,
-                },
-            ) {
-                Ok(()) => {}
+            let present_outcome = {
+                #[cfg(test)]
+                let forced = host.forced_present_outcomes.pop_front();
+                #[cfg(not(test))]
+                let forced: Option<PresentOutcome> = None;
+                if matches!(forced, Some(PresentOutcome::Deferred)) {
+                    drop(staged.frame);
+                    let full = [zenui_gpu::RectU32::new(0, 0, staged.width, staged.height)];
+                    host.current_surface_mut(window)?
+                        .note_present_deferred(&full);
+                    Ok(PresentOutcome::Deferred)
+                } else {
+                    host.current_surface_mut(window)?
+                        .present_full(staged.frame, 0)
+                }
+            };
+            match present_outcome {
+                Ok(PresentOutcome::Presented) => {}
+                Ok(PresentOutcome::Deferred) => {
+                    window.last_presented_geom = None;
+                    window.paint_requested = true;
+                    request_repaint(window);
+                    return Ok(());
+                }
                 Err(GpuError::DeviceLost { .. }) => {
                     window.persistent_target.invalidate();
                     window.last_presented_geom = None;
