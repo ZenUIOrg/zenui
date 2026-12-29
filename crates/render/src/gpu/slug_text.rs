@@ -243,6 +243,7 @@ struct SlugGlyphKey {
 #[derive(Clone, Copy, Debug)]
 enum CachedSlugSlot {
     Empty,
+    NoOutline,
     Ready(SlugGlyphEntry),
 }
 
@@ -407,6 +408,7 @@ impl SlugGlyphCache {
         if let Some(&slot) = self.cache.get(&key) {
             return match slot {
                 CachedSlugSlot::Empty => SlugLookup::Empty,
+                CachedSlugSlot::NoOutline => SlugLookup::NoOutline,
                 CachedSlugSlot::Ready(entry) => SlugLookup::Ready(entry),
             };
         }
@@ -439,7 +441,10 @@ impl SlugGlyphCache {
             &mut self.outline_scratch,
         );
         match extracted {
-            Err(()) => return SlugLookup::NoOutline,
+            Err(()) => {
+                self.cache.insert(key, CachedSlugSlot::NoOutline);
+                return SlugLookup::NoOutline;
+            }
             Ok(false) => {
                 self.cache.insert(key, CachedSlugSlot::Empty);
                 return SlugLookup::Empty;
@@ -462,24 +467,23 @@ impl SlugGlyphCache {
 
         let added_curves = self.curves_scratch.len();
         if is_dynamic_vf {
-            if self.dynamic_curves_this_frame + added_curves > MAX_DYNAMIC_SLUG_CURVES_PER_FRAME
-                && self.dynamic_glyphs_this_frame > 0
-            {
+            if self.dynamic_curves_this_frame + added_curves > MAX_DYNAMIC_SLUG_CURVES_PER_FRAME {
                 self.budget_throttles_total = self.budget_throttles_total.saturating_add(1);
                 return SlugLookup::BudgetThrottled;
             }
-        } else if self.static_curves_this_frame + added_curves > MAX_STATIC_SLUG_CURVES_PER_FRAME
-            && self.static_glyphs_this_frame > 0
-        {
+        } else if self.static_curves_this_frame + added_curves > MAX_STATIC_SLUG_CURVES_PER_FRAME {
             self.budget_throttles_total = self.budget_throttles_total.saturating_add(1);
             return SlugLookup::BudgetThrottled;
         }
 
-        // 帧内绝不清零已发射字形依赖的数组；超硬安全上限时标定下帧重置并优雅节流。
+        // 帧内绝不清零已发射字形依赖的数组；按最坏分带字数预检硬安全上限，超限时标定下帧重置并优雅节流。
         let hard_curve_cap = MAX_CACHED_SLUG_CURVES * 2;
         let hard_band_cap = MAX_CACHED_SLUG_BAND_WORDS * 2;
+        let est_bc =
+            ((added_curves as f32).sqrt().ceil() as usize).clamp(1, MAX_BANDS_PER_GLYPH as usize);
+        let worst_band_words = est_bc + 2 * est_bc * added_curves.div_ceil(4);
         if (self.curves_words.len() / 2) + added_curves > hard_curve_cap
-            || self.bands_words.len() >= hard_band_cap
+            || self.bands_words.len() + worst_band_words > hard_band_cap
         {
             self.needs_reset_next_frame = true;
             self.budget_throttles_total = self.budget_throttles_total.saturating_add(1);
@@ -1070,7 +1074,7 @@ pub(super) fn append_curves_and_bands(
         let c_min_y = c.p0[1].min(c.p1[1]).min(c.p2[1]);
         let c_max_y = c.p0[1].max(c.p1[1]).max(c.p2[1]);
 
-        if c_max_y - c_min_y > 1e-7 {
+        if c.p0[1] != c.p1[1] || c.p1[1] != c.p2[1] {
             let hb0 = (((c_min_y - eps_y) * band_scale_y + band_bias_y).floor() as i32)
                 .clamp(0, (band_count - 1) as i32) as usize;
             let hb1 = (((c_max_y + eps_y) * band_scale_y + band_bias_y).floor() as i32)
@@ -1079,7 +1083,7 @@ pub(super) fn append_curves_and_bands(
                 band.push((c_max_x, gidx));
             }
         }
-        if c_max_x - c_min_x > 1e-7 {
+        if c.p0[0] != c.p1[0] || c.p1[0] != c.p2[0] {
             let vb0 = (((c_min_x - eps_x) * band_scale_x + band_bias_x).floor() as i32)
                 .clamp(0, (band_count - 1) as i32) as usize;
             let vb1 = (((c_max_x + eps_x) * band_scale_x + band_bias_x).floor() as i32)
@@ -1158,30 +1162,36 @@ mod tests {
             for w in quads.windows(2) {
                 assert_eq!(w[0].p2, w[1].p0, "adjacent subdivided quads must connect");
             }
-            // 抽样校验每个二次段中点距原始三次曲线的误差。
+            // 在每段二次曲线误差多项式 `0.5 * u*(1-u)*(1-2u) * D` 的精确峰值点 `u = 0.5 ± 1/(2*sqrt(3))`
+            // 检验三次->二次细分严格满足 `<= 0.0005 em` 一致误差界（中点 `u = 0.5` 误差恒为 0）。
             let n = quads.len();
+            let peak_delta = 1.0 / (2.0 * 3.0_f64.sqrt());
+            let peak_us = [0.5 - peak_delta, 0.5 + peak_delta];
             for (i, q) in quads.iter().enumerate() {
-                let t = (i as f64 + 0.5) / (n as f64);
-                let omt = 1.0 - t;
-                let cx = omt * omt * omt * p0[0]
-                    + 3.0 * omt * omt * t * c1[0]
-                    + 3.0 * omt * t * t * c2[0]
-                    + t * t * t * p3[0];
-                let cy = omt * omt * omt * p0[1]
-                    + 3.0 * omt * omt * t * c1[1]
-                    + 3.0 * omt * t * t * c2[1]
-                    + t * t * t * p3[1];
-                let qx = 0.25 * f64::from(q.p0[0])
-                    + 0.5 * f64::from(q.p1[0])
-                    + 0.25 * f64::from(q.p2[0]);
-                let qy = 0.25 * f64::from(q.p0[1])
-                    + 0.5 * f64::from(q.p1[1])
-                    + 0.25 * f64::from(q.p2[1]);
-                let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
-                assert!(
-                    dist <= 0.002,
-                    "midpoint deviation {dist} exceeds 0.002 em bound"
-                );
+                for u in peak_us {
+                    let t = (i as f64 + u) / (n as f64);
+                    let omt = 1.0 - t;
+                    let cx = omt * omt * omt * p0[0]
+                        + 3.0 * omt * omt * t * c1[0]
+                        + 3.0 * omt * t * t * c2[0]
+                        + t * t * t * p3[0];
+                    let cy = omt * omt * omt * p0[1]
+                        + 3.0 * omt * omt * t * c1[1]
+                        + 3.0 * omt * t * t * c2[1]
+                        + t * t * t * p3[1];
+                    let omu = 1.0 - u;
+                    let qx = omu * omu * f64::from(q.p0[0])
+                        + 2.0 * omu * u * f64::from(q.p1[0])
+                        + u * u * f64::from(q.p2[0]);
+                    let qy = omu * omu * f64::from(q.p0[1])
+                        + 2.0 * omu * u * f64::from(q.p1[1])
+                        + u * u * f64::from(q.p2[1]);
+                    let dist = ((cx - qx).powi(2) + (cy - qy).powi(2)).sqrt();
+                    assert!(
+                        dist <= CUBIC_TO_QUAD_TOLERANCE_EM + 1e-5,
+                        "peak cubic->quad deviation {dist} exceeds {CUBIC_TO_QUAD_TOLERANCE_EM} em bound"
+                    );
+                }
             }
         }
     }
@@ -1209,7 +1219,7 @@ mod tests {
         let entry = append_curves_and_bands(&curves, &mut curves_words, &mut bands_words);
         assert!(entry.band_count >= 1 && entry.band_count <= MAX_BANDS_PER_GLYPH);
 
-        // 校验每条水平分带内曲线索引严格按 max_x 降序排列。
+        // 校验每条水平分带按 max_x 降序、每条垂直分带按 max_y 降序排列。
         for b in 0..entry.band_count {
             let hdr = bands_words[(entry.band_table_base + b) as usize];
             let mut prev_max_x = f32::INFINITY;
@@ -1224,6 +1234,19 @@ mod tests {
                     "H-band {b} curves must be sorted descending by max_x"
                 );
                 prev_max_x = mx;
+            }
+            let mut prev_max_y = f32::INFINITY;
+            for j in 0..hdr[3] {
+                let eidx = (hdr[2] + j) as usize;
+                let cidx = bands_words[eidx >> 2][eidx & 3] as usize;
+                let c01 = curves_words[cidx * 2];
+                let c2 = curves_words[cidx * 2 + 1];
+                let my = c01[1].max(c01[3]).max(c2[1]);
+                assert!(
+                    my <= prev_max_y + 1e-6,
+                    "V-band {b} curves must be sorted descending by max_y"
+                );
+                prev_max_y = my;
             }
         }
 

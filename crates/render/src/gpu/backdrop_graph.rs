@@ -162,6 +162,10 @@ pub(super) fn execute_mask_page<R: CommandRecorder>(
                 let world = pt
                     .transforms
                     .world_with_offset(eff.transform_id, eff.local_offset);
+                sink.set_dither_origin([
+                    pt_task.task.dither_origin[0] - (pt_task.slot.x0 as f32),
+                    pt_task.task.dither_origin[1] - (pt_task.slot.y0 as f32),
+                ]);
                 let slot_base =
                     Affine::translate((f64::from(pt_task.slot.x0), f64::from(pt_task.slot.y0)))
                         * pt_task.task.slot_base_transform;
@@ -734,6 +738,14 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
                 surface_h as u16,
                 self.device_max,
             );
+            let [ra, rb, rc, rd, rtx, rty] = root_base_transform.as_coeffs();
+            if (ra - 1.0).abs() < 1e-5
+                && (rd - 1.0).abs() < 1e-5
+                && rb.abs() < 1e-5
+                && rc.abs() < 1e-5
+            {
+                sink.set_dither_origin([-(rtx as f32), -(rty as f32)]);
+            }
             crate::paint::encode_span_range(
                 root_span_idx,
                 chunk_start,

@@ -69,6 +69,8 @@ pub(super) struct FilterTask {
     pub(super) ops: Vec<FilterOp>,
     /// 该任务是否需要在滤波之后继续执行 CSS `mask-*` 多图层蒙版合成。
     pub(super) has_mask: bool,
+    /// 滤波空间原点 `[x0, y0]`，与图集槽位偏移组合后可还原场景空间 TPDF 抖动坐标（与货架排布无关）。
+    pub(super) dither_origin: [f32; 2],
     /// 该任务是否为非根 Backdrop Root（需由 `backdrop_graph` 递归执行内部波次）。
     pub(super) is_nested_backdrop_root: bool,
 }
@@ -449,6 +451,10 @@ pub(super) fn execute_filter_graph_into<R: CommandRecorder>(
                     device_max,
                 );
                 for pt in &packed_tasks {
+                    sink.set_dither_origin([
+                        pt.task.dither_origin[0] - (pt.slot.x0 as f32),
+                        pt.task.dither_origin[1] - (pt.slot.y0 as f32),
+                    ]);
                     let slot_base =
                         Affine::translate((f64::from(pt.slot.x0), f64::from(pt.slot.y0)))
                             * pt.task.slot_base_transform;
@@ -860,6 +866,7 @@ pub(super) fn plan_filter_task(
         quality,
         ops,
         has_mask,
+        dither_origin: [x0 as f32, y0 as f32],
         is_nested_backdrop_root,
     })
 }

@@ -28,6 +28,7 @@ const SS_PAINT_BLURRED_RRECT: u32 = 5u;
 const SS_PAINT_IMAGE: u32 = 6u;
 
 const SS_FLAG_DENSE: u32 = 1u;
+const SS_GRAD_FLAG_CONSTANT: u32 = 1u << 21u;
 
 const SS_EXTEND_PAD: u32 = 0u;
 const SS_EXTEND_REPEAT: u32 = 1u;
@@ -181,18 +182,21 @@ fn ss_eval_non_image_paint(in: StripVsOut) -> vec4<f32> {
     let pidx = in.paint_idx_and_kind & 0x0fffffffu;
     let scene_px = in.position.xy + u_vp.origin_clip_offset.xy;
 
+    let to_linear = target_is_linear_fp16();
     if kind == SS_PAINT_SOLID_INLINE {
         let straight = unpack4x8unorm(in.layer_meta);
-        return vec4<f32>(straight.rgb * straight.a, straight.a);
+        let rgb = select(straight.rgb, srgb_to_linear_vec3(straight.rgb), to_linear);
+        return vec4<f32>(rgb * straight.a, straight.a);
     }
     if kind == SS_PAINT_SOLID_F32 {
         let v0 = ss_paints[pidx];
-        return vec4<f32>(
+        let pm = vec4<f32>(
             bitcast<f32>(v0.x),
             bitcast<f32>(v0.y),
             bitcast<f32>(v0.z),
             bitcast<f32>(v0.w),
         );
+        return select(pm, premul_srgb_to_linear(pm), to_linear);
     }
     if kind == SS_PAINT_LINEAR_GRAD {
         let v0 = ss_paints[pidx];
@@ -200,7 +204,8 @@ fn ss_eval_non_image_paint(in: StripVsOut) -> vec4<f32> {
         let grad_xy = ss_apply_affine(v0, v1, scene_px);
         let lut_width = v1.w & 0xffffu;
         let extend_mode = (v1.w >> 16u) & 3u;
-        return ss_sample_grad_lut(grad_xy.x + 0.00001, extend_mode, v1.z, lut_width);
+        let pm = ss_sample_grad_lut(grad_xy.x + 0.00001, extend_mode, v1.z, lut_width);
+        return select(pm, premul_srgb_to_linear(pm), to_linear);
     }
     if kind == SS_PAINT_RADIAL_GRAD {
         let v0 = ss_paints[pidx];
@@ -236,7 +241,8 @@ fn ss_eval_non_image_paint(in: StripVsOut) -> vec4<f32> {
             return vec4<f32>(0.0);
         }
         let t_final = scale * t + bias;
-        return ss_sample_grad_lut(t_final, extend_mode, v1.z, lut_width);
+        let pm = ss_sample_grad_lut(t_final, extend_mode, v1.z, lut_width);
+        return select(pm, premul_srgb_to_linear(pm), to_linear);
     }
     if kind == SS_PAINT_SWEEP_GRAD {
         let v0 = ss_paints[pidx];
@@ -250,7 +256,8 @@ fn ss_eval_non_image_paint(in: StripVsOut) -> vec4<f32> {
         let lut_width = v1.w & 0xffffu;
         let extend_mode = (v1.w >> 16u) & 3u;
         let t_val = (angle - start_angle) * inv_delta;
-        return ss_sample_grad_lut(t_val, extend_mode, v1.z, lut_width);
+        let pm = ss_sample_grad_lut(t_val, extend_mode, v1.z, lut_width);
+        return select(pm, premul_srgb_to_linear(pm), to_linear);
     }
     if kind == SS_PAINT_BLURRED_RRECT {
         let v0 = ss_paints[pidx];
@@ -259,7 +266,8 @@ fn ss_eval_non_image_paint(in: StripVsOut) -> vec4<f32> {
         let v3 = ss_paints[pidx + 3u];
         let v4 = ss_paints[pidx + 4u];
         let local_xy = ss_apply_affine(v0, v1, scene_px);
-        let color_pm = unpack4x8unorm(v1.z);
+        let raw_pm = unpack4x8unorm(v1.z);
+        let color_pm = select(raw_pm, premul_srgb_to_linear(raw_pm), to_linear);
         let invert = v1.w;
         let exponent = bitcast<f32>(v2.x);
         let recip_exponent = bitcast<f32>(v2.y);

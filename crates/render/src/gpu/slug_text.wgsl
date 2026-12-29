@@ -74,7 +74,22 @@ fn slug_root_code(y1: f32, y2: f32, y3: f32) -> u32 {
     return (0x2E74u >> shift) & 0x0101u;
 }
 
+// 校验二次曲线在当前射线方向上是否存在真实穿过交点：
+// - 单根情形（`code != 0x0101u`）两端点异号，数学上必有实根；
+// - 双根候选（`code == 0x0101u`，两端同号、中控点越线）仅在 `disc > 0` 时真正穿过射线，
+//   无实根或仅相切时跳过计算，防止向 `xwgt`/`ywgt` 注入虚假权重污染真实边缘覆盖率。
+fn slug_has_real_roots(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>, code: u32) -> bool {
+    if code != 0x0101u {
+        return true;
+    }
+    let a_y = p0.y - 2.0 * p1.y + p2.y;
+    let b_y = p0.y - p1.y;
+    return (b_y * b_y - a_y * p0.y) > 0.0;
+}
+
 // 解水平射线 `y(t) = a*t^2 - 2*b*t + c = 0`，返回两个根处的 x 坐标 `(x1, x2)`（已转换到像素宽度单位前）。
+// 使用尺度无关的相对线性退化门限（`|a.y| <= 1e-4 * |b.y|` 或 `|a.y| < 1e-12`）与 Citardauq 数值稳定求根，
+// 避免极浅二次曲线误入线性分支或遭遇 `b - sqrt(b^2 - ac)` 有效位抵消。
 fn slug_solve_horiz_poly(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> vec2<f32> {
     let a = p0 - 2.0 * p1 + p2;
     let b = p0 - p1;
@@ -83,15 +98,19 @@ fn slug_solve_horiz_poly(p0: vec2<f32>, p1: vec2<f32>, p2: vec2<f32>) -> vec2<f3
     let d = sqrt(disc);
     var t1: f32;
     var t2: f32;
-    if abs(a.y) < 1e-5 {
-        let denom = select(2.0 * b.y, 1.0, abs(b.y) < 1e-7);
+    if abs(a.y) <= 1e-4 * abs(b.y) || abs(a.y) < 1e-12 {
+        let denom = select(2.0 * b.y, 1.0, abs(b.y) < 1e-12);
         let t_lin = c.y / denom;
         t1 = t_lin;
         t2 = t_lin;
+    } else if b.y >= 0.0 {
+        let q = b.y + d;
+        t2 = q / a.y;
+        t1 = select(c.y / q, 0.0, abs(q) < 1e-12);
     } else {
-        let ra = 1.0 / a.y;
-        t1 = (b.y - d) * ra;
-        t2 = (b.y + d) * ra;
+        let q = b.y - d;
+        t1 = q / a.y;
+        t2 = select(c.y / q, 0.0, abs(q) < 1e-12);
     }
     let x1 = (a.x * t1 - 2.0 * b.x) * t1 + c.x;
     let x2 = (a.x * t2 - 2.0 * b.x) * t2 + c.x;
@@ -157,7 +176,7 @@ fn fs_slug_text(in: SlugVsOut) -> @location(0) vec4<f32> {
             break;
         }
         let code = slug_root_code(p0.y, p1.y, p2.y);
-        if code != 0u {
+        if code != 0u && slug_has_real_roots(p0, p1, p2, code) {
             let r = slug_solve_horiz_poly(p0, p1, p2) * pixels_per_em.x;
             if (code & 1u) != 0u {
                 xcov = xcov - clamp(r.x + 0.5, 0.0, 1.0);
@@ -186,7 +205,7 @@ fn fs_slug_text(in: SlugVsOut) -> @location(0) vec4<f32> {
             break;
         }
         let code = slug_root_code(q0.y, q1.y, q2.y);
-        if code != 0u {
+        if code != 0u && slug_has_real_roots(q0, q1, q2, code) {
             let r = slug_solve_horiz_poly(q0, q1, q2) * pixels_per_em.y;
             if (code & 1u) != 0u {
                 ycov = ycov + clamp(r.x + 0.5, 0.0, 1.0);

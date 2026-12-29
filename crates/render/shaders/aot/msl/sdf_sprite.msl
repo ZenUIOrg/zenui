@@ -249,10 +249,45 @@ float shape_coverage_clipped(
     return _e44;
 }
 
-float linear_to_srgb_channel(
+bool target_is_linear_fp16_(
+    constant ViewportUniform& u_vp
+) {
+    uint _e3 = u_vp.params.w;
+    return (_e3 & 1u) != 0u;
+}
+
+float srgb_to_linear_channel(
     float x
 ) {
-    float c = metal::clamp(x, 0.0, 1.0);
+    float ax = metal::abs(x);
+    float lin = (ax <= 0.04045) ? (ax / 12.92) : metal::pow((ax + 0.055) / 1.055, 2.4);
+    return (x < 0.0) ? -(lin) : lin;
+}
+
+metal::float3 srgb_to_linear_vec3_(
+    metal::float3 v
+) {
+    float _e2 = srgb_to_linear_channel(v.x);
+    float _e4 = srgb_to_linear_channel(v.y);
+    float _e6 = srgb_to_linear_channel(v.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+metal::float4 premul_srgb_to_linear(
+    metal::float4 pm
+) {
+    if (pm.w <= 0.000001) {
+        return metal::float4(0.0, 0.0, 0.0, 0.0);
+    }
+    metal::float3 straight = pm.xyz / metal::float3(pm.w);
+    metal::float3 _e13 = srgb_to_linear_vec3_(straight);
+    return metal::float4(_e13 * pm.w, pm.w);
+}
+
+float linear_to_srgb_channel(
+    float x_1
+) {
+    float c = metal::clamp(x_1, 0.0, 1.0);
     if (c <= 0.0031308) {
         return c * 12.92;
     }
@@ -260,11 +295,11 @@ float linear_to_srgb_channel(
 }
 
 metal::float3 linear_to_srgb_vec3_(
-    metal::float3 v
+    metal::float3 v_1
 ) {
-    float _e2 = linear_to_srgb_channel(v.x);
-    float _e4 = linear_to_srgb_channel(v.y);
-    float _e6 = linear_to_srgb_channel(v.z);
+    float _e2 = linear_to_srgb_channel(v_1.x);
+    float _e4 = linear_to_srgb_channel(v_1.y);
+    float _e6 = linear_to_srgb_channel(v_1.z);
     return metal::float3(_e2, _e4, _e6);
 }
 
@@ -272,53 +307,62 @@ float tpdf_dither_8bit(
     metal::float2 scene_px
 ) {
     metal::float2 p = metal::floor(scene_px);
-    float n1_ = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
-    float n2_ = metal::fract(52.982918 * metal::fract(metal::dot(p + metal::float2(17.0, 31.0), metal::float2(0.06711056, 0.00583715))));
-    return (n1_ - n2_) * 0.0019607844;
+    float u = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
+    float tri = (u < 0.5) ? (metal::sqrt(metal::max(2.0 * u, 0.0)) - 1.0) : (1.0 - metal::sqrt(metal::max(2.0 * (1.0 - u), 0.0)));
+    return tri * 0.0019607844;
 }
 
 metal::float4 apply_gradient_tpdf_dither(
-    metal::float4 pm,
+    metal::float4 pm_1,
     metal::float2 scene_px_1,
-    float cov
+    float cov,
+    constant ViewportUniform& u_vp
 ) {
     bool local_9 = {};
     bool local_10 = {};
     bool local_11 = {};
     bool local_12 = {};
-    if (!((cov < 0.999))) {
-        local_9 = pm.w <= 0.0001;
+    bool local_13 = {};
+    bool _e3 = target_is_linear_fp16_(u_vp);
+    if (!(_e3)) {
+        local_9 = cov < 0.999;
     } else {
         local_9 = true;
     }
-    bool _e12 = local_9;
-    if (_e12) {
-        return pm;
-    }
-    float _e13 = tpdf_dither_8bit(scene_px_1);
-    float hi = pm.w - 0.0001;
-    if (pm.x > 0.0001) {
-        local_10 = pm.x < hi;
+    bool _e10 = local_9;
+    if (!(_e10)) {
+        local_10 = pm_1.w <= 0.0001;
     } else {
-        local_10 = false;
+        local_10 = true;
     }
-    bool _e30 = local_10;
-    float r_6 = _e30 ? metal::clamp(pm.x + _e13, 0.0, pm.w) : pm.x;
-    if (pm.y > 0.0001) {
-        local_11 = pm.y < hi;
+    bool _e18 = local_10;
+    if (_e18) {
+        return pm_1;
+    }
+    float _e19 = tpdf_dither_8bit(scene_px_1);
+    float hi = pm_1.w - 0.0001;
+    if (pm_1.x > 0.0001) {
+        local_11 = pm_1.x < hi;
     } else {
         local_11 = false;
     }
-    bool _e45 = local_11;
-    float g = _e45 ? metal::clamp(pm.y + _e13, 0.0, pm.w) : pm.y;
-    if (pm.z > 0.0001) {
-        local_12 = pm.z < hi;
+    bool _e36 = local_11;
+    float r_6 = _e36 ? metal::clamp(pm_1.x + _e19, 0.0, pm_1.w) : pm_1.x;
+    if (pm_1.y > 0.0001) {
+        local_12 = pm_1.y < hi;
     } else {
         local_12 = false;
     }
-    bool _e60 = local_12;
-    float b_1 = _e60 ? metal::clamp(pm.z + _e13, 0.0, pm.w) : pm.z;
-    return metal::float4(r_6, g, b_1, pm.w);
+    bool _e51 = local_12;
+    float g = _e51 ? metal::clamp(pm_1.y + _e19, 0.0, pm_1.w) : pm_1.y;
+    if (pm_1.z > 0.0001) {
+        local_13 = pm_1.z < hi;
+    } else {
+        local_13 = false;
+    }
+    bool _e66 = local_13;
+    float b_1 = _e66 ? metal::clamp(pm_1.z + _e19, 0.0, pm_1.w) : pm_1.z;
+    return metal::float4(r_6, g, b_1, pm_1.w);
 }
 
 struct vs_spriteInput {
@@ -342,15 +386,15 @@ vertex vs_spriteOutput vs_sprite(
 ) {
     const SpriteVsIn in = { vi, {}, varyings.origin_axis_x, varyings.axis_y_flags, varyings.uv_rect, varyings.clip_rect_1, varyings.color };
     SpriteVsOut out = {};
-    float u = static_cast<float>(in.vi & 1u);
-    float v_1 = static_cast<float>((in.vi >> 1u) & 1u);
+    float u_1 = static_cast<float>(in.vi & 1u);
+    float v_2 = static_cast<float>((in.vi >> 1u) & 1u);
     metal::float2 origin = in.origin_axis_x.xy;
     metal::float2 axis_x = in.origin_axis_x.zw;
     metal::float2 axis_y = in.axis_y_flags.xy;
-    metal::float2 px_1 = (origin + (u * axis_x)) + (v_1 * axis_y);
+    metal::float2 px_1 = (origin + (u_1 * axis_x)) + (v_2 * axis_y);
     metal::float4 _e23 = px_to_ndc(px_1, u_vp);
     out.position = _e23;
-    out.uv = metal::mix(in.uv_rect.xy, in.uv_rect.zw, metal::float2(u, v_1));
+    out.uv = metal::mix(in.uv_rect.xy, in.uv_rect.zw, metal::float2(u_1, v_2));
     out.clip_rect = in.clip_rect;
     out.color = in.color;
     out.flags = in.axis_y_flags.zw;
@@ -387,14 +431,17 @@ fragment fs_spriteOutput fs_sprite(
     float _e20 = active_clip_mask_coverage(in_1.position.xy, u_vp, t_clip_mask);
     float clip_cov = _e17 * _e20;
     if (in_1.flags.y >= 0.5) {
-        metal::float4 out_rgba = texel * (in_1.color.w * clip_cov);
+        metal::float4 _e26 = premul_srgb_to_linear(texel);
+        bool _e27 = target_is_linear_fp16_(u_vp);
+        metal::float4 color_pm = _e27 ? _e26 : texel;
+        metal::float4 out_rgba = color_pm * (in_1.color.w * clip_cov);
         if (out_rgba.w <= 0.0) {
             local = metal::max(out_rgba.x, metal::max(out_rgba.y, out_rgba.z)) <= 0.0;
         } else {
             local = false;
         }
-        bool _e43 = local;
-        if (_e43) {
+        bool _e46 = local;
+        if (_e46) {
             metal::discard_fragment();
         }
         return fs_spriteOutput { out_rgba };

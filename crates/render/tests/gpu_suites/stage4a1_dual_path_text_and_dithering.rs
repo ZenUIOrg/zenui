@@ -1113,9 +1113,11 @@ fn stage4a1_tpdf_dithering_breaks_banding_keeps_partial_parity_and_excludes_soli
                     <view style="position: absolute; left: 0px; top: 0px; width: 400px; height: 64px; background-image: linear-gradient(90deg, #101010 0%, #141414 100%)" />
                     // 2. 浅斜率 3-stop 渐变（Tier-1 sparse_strips_main）：16/255 -> 18/255 -> 20/255 跨 400px。
                     <view style="position: absolute; left: 0px; top: 72px; width: 400px; height: 64px; background-image: linear-gradient(90deg, #101010 0%, #121212 50%, #141414 100%)" />
-                    // 3. 纯色与常量渐变排除对照（绝不允许抖动噪点）。
-                    <view style="position: absolute; left: 0px; top: 152px; width: 120px; height: 48px; background-color: #808080" />
-                    <view style="position: absolute; left: 140px; top: 152px; width: 120px; height: 48px; background-image: linear-gradient(90deg, #808080 0%, #808080 100%)" />
+                    // 3. 纯色与 Tier-0/Tier-1 常量渐变排除对照（绝不允许抖动噪点）。
+                    <view style="position: absolute; left: 0px; top: 152px; width: 100px; height: 48px; background-color: #808080" />
+                    <view style="position: absolute; left: 108px; top: 152px; width: 84px; height: 48px; background-image: linear-gradient(90deg, #808080 0%, #808080 100%)" />
+                    <view style="position: absolute; left: 200px; top: 152px; width: 88px; height: 48px; background-image: linear-gradient(90deg, #aaaaaa 0%, #aaaaaa 50%, #aaaaaa 100%)" />
+                    <view style="position: absolute; left: 296px; top: 152px; width: 88px; height: 48px; background-image: radial-gradient(#aaaaaa 0%, #aaaaaa 100%)" />
                     // 4. 跨两条渐变的局部脏区变化徽章（验证 scissor 边界跨渐变重绘 0-LSB 严格一致）。
                     <button
                         aria:label="toggle-badge"
@@ -1168,21 +1170,33 @@ fn stage4a1_tpdf_dithering_breaks_banding_keeps_partial_parity_and_excludes_soli
             "IGN TPDF dithering must be 100% temporally stable"
         );
 
-        // 2. 打破浅梯度色带：对 Tier-0 (y=6..46) 与 Tier-1 (y=90..130) 两段浅渐变，
-        //    在同一列 x 上（相邻行具有完全相同的数学渐变值）必出现跨行 {k, k+1} 抖动调制，且全列单调误差 <= 1 LSB。
+        // 2. 打破浅梯度色带 + 对称 TPDF 平滑过渡检查（杜绝双峰阶跃跳变）：
         for (band_name, y_lo, y_hi) in [
             ("Tier-0 sdf_quad linear-gradient", 6_u32, 46_u32),
             ("Tier-1 sparse_strips multi-stop gradient", 90_u32, 130_u32),
         ] {
             let mut dithered_cols = 0_u32;
+            let mut col_means = Vec::with_capacity(360);
+            let mut mid_low_cols = 0_u32;
+            let mut mid_high_cols = 0_u32;
             for x in 20..380_u32 {
                 let mut col_min = 255_u8;
                 let mut col_max = 0_u8;
+                let mut sum = 0_u32;
                 for y in y_lo..y_hi {
                     let off = ((y * u32::from(w) + x) * 4) as usize;
                     let r = frame1[off];
                     col_min = col_min.min(r);
                     col_max = col_max.max(r);
+                    sum += u32::from(r);
+                }
+                let mean = (sum as f32) / ((y_hi - y_lo) as f32);
+                col_means.push(mean);
+                if (16.15..=16.45).contains(&mean) {
+                    mid_low_cols += 1;
+                }
+                if (16.55..=16.85).contains(&mean) {
+                    mid_high_cols += 1;
                 }
                 assert!(
                     col_max.saturating_sub(col_min) <= 1,
@@ -1196,20 +1210,47 @@ fn stage4a1_tpdf_dithering_breaks_banding_keeps_partial_parity_and_excludes_soli
                 dithered_cols >= 80,
                 "{band_name} must spatially dither transition columns to break 8-bit Mach bands, got only {dithered_cols} dithered cols"
             );
+            assert!(
+                mid_low_cols >= 5 && mid_high_cols >= 5,
+                "{band_name} symmetric TPDF must populate both [16.15,16.45] ({mid_low_cols}) and [16.55,16.85] ({mid_high_cols}) without a cliff"
+            );
+            for win in col_means.windows(5) {
+                let jump = (win[4] - win[0]).abs();
+                assert!(
+                    jump <= 0.45,
+                    "{band_name} 4px mean jump {jump} indicates non-TPDF Mach-band cliff"
+                );
+            }
         }
 
-        // 3. 严格排除纯色与常量渐变：所有内部像素严格等于精确 128，零抖动噪点。
-        for (label, x_lo, x_hi) in [
-            ("solid fill", 8_u32, 112_u32),
-            ("constant gradient", 148_u32, 252_u32),
+        // 3. 严格排除纯色与 Tier-0/Tier-1 常量渐变（含 f16 非精确数 #aaaaaa=170）：内部像素 0 抖动噪点。
+        for (label, x_lo, x_hi, expected) in [
+            ("solid fill", 8_u32, 92_u32, [128_u8, 128, 128, 255]),
+            (
+                "Tier-0 2-stop constant gradient",
+                116,
+                184,
+                [128, 128, 128, 255],
+            ),
+            (
+                "Tier-1 3-stop constant gradient",
+                208,
+                280,
+                [170, 170, 170, 255],
+            ),
+            (
+                "Tier-1 constant radial gradient",
+                304,
+                376,
+                [170, 170, 170, 255],
+            ),
         ] {
             for y in 160..192_u32 {
                 for x in x_lo..x_hi {
                     let off = ((y * u32::from(w) + x) * 4) as usize;
                     let px = &frame1[off..off + 4];
                     assert_eq!(
-                        px,
-                        &[128, 128, 128, 255],
+                        px, &expected,
                         "{label} interior ({x},{y}) must have 0 dither noise, got {px:?}"
                     );
                 }
@@ -1259,3 +1300,6 @@ fn stage4a1_tpdf_dithering_breaks_banding_keeps_partial_parity_and_excludes_soli
 
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
 }
+
+#[path = "stage4a1_fp16_and_slug_edge.rs"]
+mod fp16_and_slug_edge;

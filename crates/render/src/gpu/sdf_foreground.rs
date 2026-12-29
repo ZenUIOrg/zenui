@@ -281,6 +281,7 @@ fn try_build_element_sdf_foreground_inner(
             sy,
             tx,
             ty,
+            target_is_linear_fp16,
             clip_phys,
             rounded_clips,
             style,

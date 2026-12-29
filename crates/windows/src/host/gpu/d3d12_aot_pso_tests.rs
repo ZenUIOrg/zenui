@@ -1,7 +1,7 @@
 //! 真实 D3D12 运行期 PSO 加载验证（Stage 3C-1 硬退出门禁）。
 //!
-//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 22 份离线 AOT 生产着色器的
-//! 23 组 VS+PS 管线（含 `isolation_blend` 双片元入口、`sdf_lcd_text` 双源混合、
+//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 23 份离线 AOT 生产着色器的
+//! 24 组 VS+PS 管线（含 `isolation_blend` 双片元入口、`sdf_lcd_text` 双源混合、`slug_text` 二次贝塞尔、
 //! `sparse_strips_*` `ByteAddressBuffer` RAW SRV 与 `nagaSamplerHeap[2048]` + `space8`
 //! 采样器索引缓冲）构造真实根签名与 `ID3D12PipelineState`，并验证 `CreateGraphicsPipelineState`
 //! 全部返回 `S_OK`；同时验证篡改/BYPASS DXIL 被 D3D12 与 `validate_dxbc_container` 严格拒收。
@@ -79,7 +79,7 @@ fn create_d3d12_warp_device() -> ID3D12Device {
     }
 }
 
-/// 构造覆盖 ZenUI 全部 22 份离线 AOT 着色器寄存器空间（`space0..2` CBV/SRV、`space8` 采样器索引缓冲 SRV、
+/// 构造覆盖 ZenUI 全部 23 份离线 AOT 着色器寄存器空间（`space0..2` CBV/SRV、`space8` 采样器索引缓冲 SRV、
 /// 与 `s0..=s2047, space0` `nagaSamplerHeap[2048]`）的通用测试根签名（故意不含 `space1` 比较采样器堆，
 /// 若任何 DXIL 泄漏 `nagaComparisonSamplerHeap` 将被 D3D12 直接拒收）。
 fn create_zenui_abi_root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
@@ -453,7 +453,7 @@ fn verify_shader_psos(
 }
 
 #[test]
-fn d3d12_loads_all_22_aot_shaders_23_psos_and_rejects_bypass_signature() {
+fn d3d12_loads_all_23_aot_shaders_24_psos_and_rejects_bypass_signature() {
     let device = create_d3d12_warp_device();
     let root_sig = create_zenui_abi_root_signature(&device);
 

@@ -191,9 +191,12 @@ pub(super) fn try_collect_opacity_group(
         shift_rect4(&mut q.bounds, dx, dy);
         shift_rect4(&mut q.clip_rect, dx, dy);
         q.clip_rect = intersect_rect4(q.clip_rect, slot_clip);
-        // Mode 2.0 线性渐变常量 `s0 = p0·g`，平移 `(dx, dy)` 后须同步补偿 `dx*gx + dy*gy`。
+        // Mode 2.0 线性渐变常量 `s0 = p0·g`，平移 `(dx, dy)` 后须同步补偿 `dx*gx + dy*gy`，
+        // 并在未使用的 `border_widths.xy` 中记录 `[-dx, -dy]`，使 TPDF 抖动相位严格保持场景空间不变性。
         if q.extra[0] > 1.5 && q.extra[0] < 2.5 {
             q.extra[3] += dx * q.extra[1] + dy * q.extra[2];
+            q.border_widths[0] -= dx;
+            q.border_widths[1] -= dy;
         }
     }
     for sp in &mut ctx.sprites_arena[sp_start..] {

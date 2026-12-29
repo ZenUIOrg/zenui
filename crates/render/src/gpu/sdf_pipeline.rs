@@ -1,6 +1,6 @@
 //! 原生 GPU 实例化 SDF 渲染管线（`#![forbid(unsafe_code)]`）。
 //!
-//! 按需懒编译十条独立极简实例化管线（零动态数组、零循环展开爆炸）：
+//! 按需懒编译十一条独立极简实例化管线（零动态数组、零循环展开爆炸）：
 //! - `quad_pipeline`：闭式四角独立圆角矩形、实线边框环与 2-stop sRGB 线性渐变；
 //! - `quad_dashed_pipeline`：虚线边框特化管线（仅当帧内存在虚线边框时按需编译，零启动编译开销）；
 //! - `shadow_ring_pipeline`：闭式单调包含锐利内外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
@@ -8,6 +8,7 @@
 //! - `shadow_sharp_offset_pipeline`：偏移圆角锐利外/内阴影（自适应轴无数组求积，仅极罕见场景按需编译）；
 //! - `sprite_pipeline`：多页格式分离 `MaskR8` / `ColorRgba8` 字形与仿射旋转图标精灵管线（最近邻/双线性双采样）；
 //! - `lcd_text_pipeline`：双源混合 `LcdRgba8` 亚像素文本管线（静态门控仅在支持 `dual_source_blending` 且不透明主目标启用）；
+//! - `slug_text_pipeline`：公有领域 `Slug` GPU 二次贝塞尔直接矢量文本管线（大字、旋转/斜切与动态可变字体）；
 //! - `image_pipeline`：原生 2D 图像与外部 [`zenui_gpu::SurfaceLease`] 纹理管线（`object-fit` + 四角精确解析圆角裁剪）；
 //! - `clear_pipeline`：全屏三角形无混合裁剪清屏管线，支撑零 `scratch` 纯 SDF 局部提交；
 //! - `layer_blit_pipeline`：纯 SDF 隔离不透明度组离屏图层贴回管线。
@@ -109,7 +110,7 @@ pub(super) struct SpriteInstance {
     pub(super) page: u16,
     /// `[origin_x, origin_y, axis_x.x, axis_x.y]`（物理像素）。
     pub(super) origin_axis_x: [f32; 4],
-    /// `[axis_y.x, axis_y.y, use_linear (> 0.5 双线性), mode (R8=0 / ColorRgba8=1 / LcdRgba8: 0=RGB, 1=BGR)]`。
+    /// `[axis_y.x, axis_y.y, use_linear (> 0.5 双线性), mode (R8=0 / ColorRgba8=1 / LcdRgba8: 3-bit mode_bits: bit 0=BGR, bit 1=FP16, bit 2=contrast)]`。
     pub(super) axis_y_flags: [f32; 4],
     /// `[u0, v0, u1, v1]`（1024×1024 图集归一化 UV）。
     pub(super) uv_rect: [f32; 4],
@@ -436,23 +437,6 @@ pub(super) fn rgba_to_target_f32(rgba: [u8; 4], is_linear_fp16: bool) -> [f32; 4
     }
 }
 
-fn pack_viewport_uniform_for_format(
-    tw: u32,
-    th: u32,
-    clear_rgba: [u8; 4],
-    format: TextureFormat,
-) -> [u8; VIEWPORT_UNIFORM_SIZE as usize] {
-    let mut out = pack_viewport_uniform_full(tw, th, clear_rgba, [0.0, 0.0], 0, None);
-    if format == TextureFormat::Rgba16Float {
-        let lin = rgba_to_target_f32(clear_rgba, true);
-        let clear_pm = [lin[0] * lin[3], lin[1] * lin[3], lin[2] * lin[3], lin[3]];
-        for (i, v) in clear_pm.iter().enumerate() {
-            out[32 + i * 4..32 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-    }
-    out
-}
-
 /// 挂在 [`super::GpuRenderer`] 内的按需懒编译原生 GPU SDF 管线与持久化实例缓冲。
 pub(super) struct SdfPipelines {
     device: PlatformDevice,
@@ -709,7 +693,8 @@ impl SdfPipelines {
         let th = target_tex_size.1.max(1);
         let vp_key = (tw, th, clear_rgba);
         if self.last_vp_key != vp_key {
-            let vp_bytes = pack_viewport_uniform_for_format(tw, th, clear_rgba, self.format);
+            let vp_bytes =
+                pack_viewport_uniform_full(tw, th, clear_rgba, [0.0, 0.0], 0, None, self.format);
             self.device
                 .write_buffer(self.viewport_buffer, 0, &vp_bytes)
                 .expect("sdf viewport upload");
@@ -864,7 +849,15 @@ impl SdfPipelines {
             let ow = ow.max(1);
             let oh = oh.max(1);
             if self.last_opacity_size != (ow, oh) {
-                let vp_bytes = pack_viewport_uniform_for_format(ow, oh, [0, 0, 0, 0], self.format);
+                let vp_bytes = pack_viewport_uniform_full(
+                    ow,
+                    oh,
+                    [0, 0, 0, 0],
+                    [0.0, 0.0],
+                    0,
+                    None,
+                    self.format,
+                );
                 self.device
                     .write_buffer(
                         self.viewport_buffer,

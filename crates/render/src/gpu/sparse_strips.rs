@@ -141,6 +141,14 @@ pub(crate) struct EncodedStripPaint {
     pub(crate) image_texture_id: Option<u64>,
 }
 
+const SS_GRAD_FLAG_CONSTANT: u32 = 1 << 21;
+
+#[derive(Clone, Copy)]
+enum CachedGradLut {
+    Constant([f32; 4]),
+    Varying { start: u32, width: u32 },
+}
+
 /// 帧内 `SparseStrips` CPU 暂存批次（支持零拷贝多遍上传至 GPU 只读存储缓冲与 1D FP16 梯度 LUT）。
 pub(crate) struct SparseStripBatch {
     simd_level: Level,
@@ -149,9 +157,10 @@ pub(crate) struct SparseStripBatch {
     alphas_u32: Vec<u32>,
     paint_words: Vec<[u32; 4]>,
     grad_lut_f16: Vec<u16>,
-    grad_lut_cache: HashMap<CacheKey<GradientCacheKey>, (u32, u32)>,
+    grad_lut_cache: HashMap<CacheKey<GradientCacheKey>, CachedGradLut>,
     clip_slot_words: Vec<[f32; 4]>,
     tmp_encoded_paints: Vec<EncodedPaint>,
+    dither_offset: [f32; 2],
     /// 纵向合批缓冲：当前活跃行中可向下延伸的实心条带 `(x0, w, y_end, strip_index)`。
     dense_runs_prev: Vec<(u16, u16, u16, u32)>,
     dense_runs_curr: Vec<(u16, u16, u16, u32)>,
@@ -175,6 +184,7 @@ impl SparseStripBatch {
             grad_lut_cache: HashMap::new(),
             clip_slot_words: Vec::with_capacity(32),
             tmp_encoded_paints: Vec::with_capacity(4),
+            dither_offset: [0.0, 0.0],
             dense_runs_prev: Vec::with_capacity(16),
             dense_runs_curr: Vec::with_capacity(16),
         }
@@ -189,8 +199,15 @@ impl SparseStripBatch {
         self.grad_lut_cache.clear();
         self.clip_slot_words.clear();
         self.tmp_encoded_paints.clear();
+        self.dither_offset = [0.0, 0.0];
         self.dense_runs_prev.clear();
         self.dense_runs_curr.clear();
+    }
+
+    /// 设置离屏槽位/模糊层还原场景空间像素坐标所需的 TPDF 抖动偏移 `[scene_x - target_x, scene_y - target_y]`。
+    #[inline]
+    pub(crate) fn set_dither_offset(&mut self, offset: [f32; 2]) {
+        self.dither_offset = offset;
     }
 
     #[inline]
@@ -278,27 +295,67 @@ impl SparseStripBatch {
     }
 
     fn push_encoded_gradient(&mut self, enc: &EncodedGradient) -> EncodedStripPaint {
-        let (lut_start, lut_width) = if let Some(&cached) = self.grad_lut_cache.get(&enc.cache_key)
-        {
-            cached
+        let cached = if let Some(&entry) = self.grad_lut_cache.get(&enc.cache_key) {
+            entry
         } else {
-            let start = (self.grad_lut_f16.len() / 4) as u32;
             let level = self.simd_level;
             let lut_slice: &[[f32; 4]] = dispatch!(level, simd => enc.f32_lut(simd).lut());
-            let width = lut_slice.len().min(u16::MAX as usize) as u32;
-            self.grad_lut_f16.reserve(lut_slice.len() * 4);
-            for rgba in &lut_slice[..width as usize] {
-                self.grad_lut_f16.push(f32_to_f16_bits(rgba[0]));
-                self.grad_lut_f16.push(f32_to_f16_bits(rgba[1]));
-                self.grad_lut_f16.push(f32_to_f16_bits(rgba[2]));
-                self.grad_lut_f16.push(f32_to_f16_bits(rgba[3]));
+            let entry = if let Some(&first) = lut_slice.first()
+                && lut_slice.iter().all(|c| {
+                    (c[0] - first[0]).abs() <= 1e-4
+                        && (c[1] - first[1]).abs() <= 1e-4
+                        && (c[2] - first[2]).abs() <= 1e-4
+                        && (c[3] - first[3]).abs() <= 1e-4
+                }) {
+                CachedGradLut::Constant(first)
+            } else {
+                let start = (self.grad_lut_f16.len() / 4) as u32;
+                let width = lut_slice.len().min(u16::MAX as usize) as u32;
+                self.grad_lut_f16.reserve(lut_slice.len() * 4);
+                for rgba in &lut_slice[..width as usize] {
+                    self.grad_lut_f16.push(f32_to_f16_bits(rgba[0]));
+                    self.grad_lut_f16.push(f32_to_f16_bits(rgba[1]));
+                    self.grad_lut_f16.push(f32_to_f16_bits(rgba[2]));
+                    self.grad_lut_f16.push(f32_to_f16_bits(rgba[3]));
+                }
+                CachedGradLut::Varying { start, width }
+            };
+            self.grad_lut_cache.insert(enc.cache_key.clone(), entry);
+            entry
+        };
+
+        // 常量渐变（全部 LUT 纹素 RGBA 相同）：
+        // - 对全平面有效的线性/锥形/良态径向渐变直接折叠为 `SolidF32`（零 LUT 占用、零 f16 量化偏差、零 TPDF 抖动）；
+        // - 对可能存在锥外透明裁剪的退化径向渐变（`Strip`/`OnCircle`/`General`）保留几何求值并置位 `SS_GRAD_FLAG_CONSTANT` 跳过抖动。
+        let (lut_start, lut_width, const_flag) = match cached {
+            CachedGradLut::Constant(rgba_pm) => {
+                let always_valid = matches!(
+                    enc.kind,
+                    EncodedKind::Linear(_)
+                        | EncodedKind::Sweep(_)
+                        | EncodedKind::Radial(
+                            RadialKind::Radial { .. }
+                                | RadialKind::Focal {
+                                    kind: FocalKind::WellBehaved,
+                                    ..
+                                }
+                        )
+                );
+                if always_valid {
+                    return self.encode_solid_f32_premul(rgba_pm);
+                }
+                let start = (self.grad_lut_f16.len() / 4) as u32;
+                self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[0]));
+                self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[1]));
+                self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[2]));
+                self.grad_lut_f16.push(f32_to_f16_bits(rgba_pm[3]));
+                (start, 1_u32, SS_GRAD_FLAG_CONSTANT)
             }
-            self.grad_lut_cache
-                .insert(enc.cache_key.clone(), (start, width));
-            (start, width)
+            CachedGradLut::Varying { start, width } => (start, width, 0_u32),
         };
 
         let [a, b, c, d, tx, ty] = enc.transform.as_coeffs();
+        let [dither_dx, dither_dy] = self.dither_offset;
         let extend_bits = match enc.extend {
             Extend::Pad => 0_u32,
             Extend::Repeat => 1_u32,
@@ -314,7 +371,7 @@ impl SparseStripBatch {
 
         match &enc.kind {
             EncodedKind::Linear(_) => {
-                let meta = (lut_width & 0xffff) | (extend_bits << 16);
+                let meta = (lut_width & 0xffff) | (extend_bits << 16) | const_flag;
                 self.paint_words.push(v0);
                 self.paint_words.push([
                     (tx as f32).to_bits(),
@@ -322,6 +379,8 @@ impl SparseStripBatch {
                     lut_start,
                     meta,
                 ]);
+                self.paint_words
+                    .push([dither_dx.to_bits(), dither_dy.to_bits(), 0, 0]);
                 EncodedStripPaint {
                     paint_idx_and_kind: GpuStrip::pack_paint_idx_and_kind(
                         StripPaintKind::LinearGradient,
@@ -353,7 +412,8 @@ impl SparseStripBatch {
                 let meta = (lut_width & 0xffff)
                     | (extend_bits << 16)
                     | (radial_kind << 18)
-                    | (negate_root << 20);
+                    | (negate_root << 20)
+                    | const_flag;
                 self.paint_words.push(v0);
                 self.paint_words.push([
                     (tx as f32).to_bits(),
@@ -363,6 +423,8 @@ impl SparseStripBatch {
                 ]);
                 self.paint_words
                     .push([param.to_bits(), scale.to_bits(), bias.to_bits(), 0]);
+                self.paint_words
+                    .push([dither_dx.to_bits(), dither_dy.to_bits(), 0, 0]);
                 EncodedStripPaint {
                     paint_idx_and_kind: GpuStrip::pack_paint_idx_and_kind(
                         StripPaintKind::RadialGradient,
@@ -373,7 +435,7 @@ impl SparseStripBatch {
                 }
             }
             EncodedKind::Sweep(sk) => {
-                let meta = (lut_width & 0xffff) | (extend_bits << 16);
+                let meta = (lut_width & 0xffff) | (extend_bits << 16) | const_flag;
                 self.paint_words.push(v0);
                 self.paint_words.push([
                     (tx as f32).to_bits(),
@@ -384,8 +446,8 @@ impl SparseStripBatch {
                 self.paint_words.push([
                     sk.start_angle.to_bits(),
                     sk.inv_angle_delta.to_bits(),
-                    0,
-                    0,
+                    dither_dx.to_bits(),
+                    dither_dy.to_bits(),
                 ]);
                 EncodedStripPaint {
                     paint_idx_and_kind: GpuStrip::pack_paint_idx_and_kind(
@@ -478,6 +540,7 @@ impl SparseStripBatch {
         alpha: f32,
         use_linear: bool,
         alpha_mode: ExternalAlphaMode,
+        source_is_srgb: bool,
     ) -> Option<EncodedStripPaint> {
         let tw = tex_size.0;
         let th = tex_size.1;
@@ -518,7 +581,7 @@ impl SparseStripBatch {
             ExternalAlphaMode::Straight => 1_u32,
             ExternalAlphaMode::Opaque => 2_u32,
         };
-        let flags = u32::from(use_linear) | (alpha_bits << 1);
+        let flags = u32::from(use_linear) | (alpha_bits << 1) | (u32::from(source_is_srgb) << 3);
         let pidx = self.paint_words.len() as u32;
         self.paint_words.push([
             (a as f32).to_bits(),

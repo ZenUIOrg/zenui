@@ -55,7 +55,7 @@ pub(super) struct ViewportClipParams {
     pub(super) slot_offset: [f32; 2],
 }
 
-/// 打包共享 80 字节 `ViewportUniform`。
+/// 打包共享 80 字节 `ViewportUniform`（`params.w` bit 0 编码 `Rgba16Float` 线性工作空间标志）。
 pub(super) fn pack_viewport_uniform_full(
     tw: u32,
     th: u32,
@@ -63,27 +63,25 @@ pub(super) fn pack_viewport_uniform_full(
     layer_origin: [f32; 2],
     lut_tex_width_bits: u32,
     clip: Option<ViewportClipParams>,
+    format: TextureFormat,
 ) -> [u8; VIEWPORT_UNIFORM_SIZE as usize] {
     let tw = tw.max(1);
     let th = th.max(1);
+    let is_linear_fp16 = format == TextureFormat::Rgba16Float;
     let mut out = [0_u8; VIEWPORT_UNIFORM_SIZE as usize];
     let scale_size = [2.0 / tw as f32, 2.0 / th as f32, tw as f32, th as f32];
     for (i, v) in scale_size.iter().enumerate() {
         out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
     }
     let clip_enabled = u32::from(clip.is_some());
+    let flags = u32::from(is_linear_fp16);
     out[16..20].copy_from_slice(&INTEGRAL_CAP_STEPS.to_le_bytes());
     out[20..24].copy_from_slice(&clip_enabled.to_le_bytes());
     out[24..28].copy_from_slice(&lut_tex_width_bits.to_le_bytes());
-    out[28..32].copy_from_slice(&0_u32.to_le_bytes());
+    out[28..32].copy_from_slice(&flags.to_le_bytes());
 
-    let a = f32::from(clear_rgba[3]) / 255.0;
-    let clear_pm = [
-        (f32::from(clear_rgba[0]) / 255.0) * a,
-        (f32::from(clear_rgba[1]) / 255.0) * a,
-        (f32::from(clear_rgba[2]) / 255.0) * a,
-        a,
-    ];
+    let c = super::sdf_pipeline::rgba_to_target_f32(clear_rgba, is_linear_fp16);
+    let clear_pm = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
     for (i, v) in clear_pm.iter().enumerate() {
         out[32 + i * 4..32 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
     }
