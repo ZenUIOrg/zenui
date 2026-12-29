@@ -63,7 +63,7 @@ impl Host {
         self.clock_mode
     }
 
-    /// 处理设备丢失消息；代际不匹配或信号已被呈现清除时忽略该消息，
+    /// 处理设备丢失消息；代际不匹配、信号已被呈现清除或同丢失序号处于 `AwaitingPresent` 时忽略该消息，
     /// 但仍在等待重建时补发一条已发布代际的恢复消息。
     pub(super) fn handle_device_loss(&mut self, wparam: WPARAM) {
         self.loss.observed();
@@ -1310,6 +1310,24 @@ impl Host {
         }
         self.injected_rebuild_failures -= 1;
         Err(HostError::Device(String::from("injected rebuild failure")))
+    }
+
+    /// 为新窗口创建并挂接 4×4 底衬与主内容交换链（测试构建可注入 `DeviceLost`）。
+    pub(super) fn create_surfaces_for_new_window(
+        &mut self,
+        dcomp: &DCompWindowState,
+        width: u32,
+        height: u32,
+    ) -> Result<(Dx12Surface, SurfaceConfig, Dx12Surface, SurfaceConfig), SurfaceInitError> {
+        #[cfg(test)]
+        if self.injected_surface_init_losses > 0 {
+            self.injected_surface_init_losses -= 1;
+            return Err(SurfaceInitError::DeviceLost(String::from(
+                "injected add_window surface init device loss",
+            )));
+        }
+        let prefer_flip_sequential = self.show_windows && !self.adapter_is_warp;
+        create_window_surfaces(&self.device, dcomp, width, height, prefer_flip_sequential)
     }
 
     /// 设备丢失后重建原生 `Dx12Device` / `GpuRenderer` 与每个窗口的 `Dx12Surface`。

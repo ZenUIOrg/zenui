@@ -252,6 +252,8 @@ impl Host {
             counters: RenderCounters::default(),
             #[cfg(test)]
             injected_rebuild_failures: 0,
+            #[cfg(test)]
+            injected_surface_init_losses: 0,
             deferred_error: None,
             diagnostics: Vec::new(),
             focus_after_sync: false,
@@ -1359,11 +1361,13 @@ impl Host {
 
     pub(super) fn add_window(&mut self, info: &WindowInfo) -> Result<WindowAdd, HostError> {
         self.reject_latched_loss()?;
+        let mut add_attempts = 0u32;
         if !self.can_create_surface() {
             // 丢失信号可能先于 `DEVICE_LOSS` 消息置位，消息也可能随旧目标
             // 丢弃；`AwaitingPresent` 后重建设备再次丢失时同样没有消息推动。
             // 新窗口必须在有效设备上创建 surface，先补一次重建。
             self.loss_phase = LossPhase::Pending;
+            let attempts_before = self.recovery_attempts;
             if let Err(error) = self.recover_device() {
                 if self.latched_loss.is_some() {
                     return Err(error);
@@ -1371,52 +1375,38 @@ impl Host {
                 // 重建失败已排入恢复消息；请求留到下一次同步重试。
                 return Ok(WindowAdd::Deferred);
             }
+            add_attempts = attempts_before.saturating_add(1);
             if !self.can_create_surface() {
                 // 重建期间又发生丢失：信号保持置位，请求留到下一次同步重试。
                 return Ok(WindowAdd::Deferred);
             }
         }
-        let (window, menu, hwnd, dcomp, backdrop_surface, backdrop_config, surface, config) = loop {
+        let (window, menu, hwnd, dcomp, (backdrop_surface, backdrop_config, surface, config)) = loop {
             let menu = build_window_menu(&self.runtime, info.window)?;
             let (window, menu) = NativeWindow::new(info.spec, self.hinstance, menu)?;
             let menu = complete_window_menu(menu)?;
             let hwnd = window.hwnd;
             let (init_w, init_h) = client_size(hwnd)?;
             let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
-            let prefer_flip_sequential = self.show_windows && !self.adapter_is_warp;
-            match create_window_surfaces(
-                &self.device,
-                &dcomp,
-                init_w,
-                init_h,
-                prefer_flip_sequential,
-            ) {
-                Ok((backdrop_surface, backdrop_config, surface, config)) => {
-                    break (
-                        window,
-                        menu,
-                        hwnd,
-                        dcomp,
-                        backdrop_surface,
-                        backdrop_config,
-                        surface,
-                        config,
-                    );
-                }
+            match self.create_surfaces_for_new_window(&dcomp, init_w, init_h) {
+                Ok(surfaces) => break (window, menu, hwnd, dcomp, surfaces),
                 Err(SurfaceInitError::DeviceLost(_)) => {
                     // 先释放未入表的 DComp/菜单/HWND，再按 ADR-0017 立即驱动设备恢复；
-                    // 每次重建消耗一次恢复预算（上限 `MAX_RECOVERY_ATTEMPTS`），健康新设备直接重进建窗，
-                    // 仅在仍需后续重建（`!can_create_surface()`）时才投递 `DEVICE_LOSS`。
+                    // `add_attempts` 单调下界防止多窗口宿主已有窗口证明呈现归零 `recovery_attempts`
+                    // 引发无限循环，最多重建 `MAX_RECOVERY_ATTEMPTS` 次即锁存终止错误。
                     drop(dcomp);
                     drop(menu);
                     drop(window);
                     self.surface_lost()?;
+                    let attempts_before = self.recovery_attempts.max(add_attempts);
+                    self.recovery_attempts = attempts_before;
                     if let Err(error) = self.recover_device() {
                         if self.latched_loss.is_some() {
                             return Err(error);
                         }
                         return Ok(WindowAdd::Deferred);
                     }
+                    add_attempts = attempts_before.saturating_add(1);
                     if self.can_create_surface() {
                         continue;
                     }

@@ -2471,4 +2471,22 @@ fn add_window_device_loss_drives_recovery_and_latches_at_attempt_limit() {
         .expect_err("exhausted attempts during add_window must latch HostError::DeviceLost");
     assert!(matches!(err, HostError::DeviceLost(_)));
     assert!(host.latched_loss.is_some());
+
+    // 5. 多窗口宿主下即使已有窗口 `MAIN` 每次恢复都能完成证明呈现并清零 `recovery_attempts`，
+    //    `add_window` 反复遭遇 `SurfaceInitError::DeviceLost` 也必须严格在 `MAX_RECOVERY_ATTEMPTS`
+    //    次重建后终止并锁存 `HostError::DeviceLost`，绝不陷入同步无限循环。
+    two.close("second").expect("close second for storm test");
+    two.render().expect("keep MAIN presentable");
+    let gen_storm = two.device_generation;
+    two.injected_surface_init_losses = usize::from(MAX_RECOVERY_ATTEMPTS as u8) + 2;
+    let storm_err = two
+        .show("second")
+        .expect_err("repeated add_window DeviceLost on multi-window host must bound & latch");
+    assert!(matches!(storm_err, HostError::DeviceLost(_)));
+    assert!(two.latched_loss.is_some());
+    assert_eq!(
+        two.device_generation,
+        gen_storm + u64::from(MAX_RECOVERY_ATTEMPTS),
+        "must stop strictly after MAX_RECOVERY_ATTEMPTS rebuilds without spinning"
+    );
 }

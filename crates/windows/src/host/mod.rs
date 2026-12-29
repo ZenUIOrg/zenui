@@ -1099,6 +1099,9 @@ pub struct Host {
     /// 测试注入的重建失败次数；只存在于测试构建。
     #[cfg(test)]
     injected_rebuild_failures: usize,
+    /// 测试注入的 `add_window` 表面创建 `DeviceLost` 次数；只存在于测试构建。
+    #[cfg(test)]
+    injected_surface_init_losses: usize,
     /// 窗口过程不能返回错误；消息循环在派发后取走并返回。
     deferred_error: Option<HostError>,
     /// 可恢复的宿主诊断与运行时开发诊断；致命错误仍走 `deferred_error`。
