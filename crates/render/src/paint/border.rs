@@ -648,8 +648,61 @@ fn paint_styled_ring<S: PaintSink>(
                         .inset(half, half, half, half)
                         .clamp_overlap(mid_rect.width(), mid_rect.height());
                     let is_closed = mid_rect.width() > 0.0 && mid_rect.height() > 0.0;
+                    // 凸超椭圆（`K > 1` 有限）拐角法向环厚 `w * 2^(1/2 - 1/p) > w`：
+                    // 仅对需要加粗的 `K > 1` 拐角弧独立按局部环厚描边并配防跨孔角区裁剪，
+                    // 直边与 `K <= 1` / `square` 拐角保持 `stroke_w = w`，兼顾角环满覆与零跨窄孔渗色。
+                    if bs == BorderStyleVal::Dashed && is_closed {
+                        let corner_widen = [
+                            border_dash::uniform_dashed_corner_stroke_width(
+                                outer_clamped,
+                                mid_corners,
+                                w,
+                                0,
+                            ),
+                            border_dash::uniform_dashed_corner_stroke_width(
+                                outer_clamped,
+                                mid_corners,
+                                w,
+                                1,
+                            ),
+                            border_dash::uniform_dashed_corner_stroke_width(
+                                outer_clamped,
+                                mid_corners,
+                                w,
+                                2,
+                            ),
+                            border_dash::uniform_dashed_corner_stroke_width(
+                                outer_clamped,
+                                mid_corners,
+                                w,
+                                3,
+                            ),
+                        ];
+                        if corner_widen.iter().any(Option::is_some) {
+                            border_dash::paint_uniform_dashed_with_widened_corners(
+                                target,
+                                outer_rect,
+                                inner_rect,
+                                mid_rect,
+                                mid_corners,
+                                &outer_path,
+                                &ring_clip,
+                                needs_outer_clip,
+                                w,
+                                &corner_widen,
+                                paint,
+                                dash_pattern,
+                                dash_period,
+                                duty,
+                                cap,
+                                join,
+                                visible_local_clip,
+                                &fill_ring_duty,
+                            );
+                            return;
+                        }
+                    }
                     let pieces = build_uniform_centerline_pieces(outer_rect, mid_rect, mid_corners);
-                    // 统一环保持 `stroke_w = w`，避免直边加粗跨窄内孔渗入对侧虚线空隙。
                     (pieces, w, is_closed)
                 }
             };
@@ -831,6 +884,9 @@ fn compute_side_dash_stroke_width(
     }
     stroke_w
 }
+
+#[path = "border_dash.rs"]
+mod border_dash;
 
 #[derive(Clone, Copy, Debug)]
 enum CenterPiece {
@@ -1070,6 +1126,17 @@ fn clip_center_pieces_with_phase(
     dash_period: f64,
     is_closed: bool,
 ) -> Vec<(BezPath, Option<f64>, f64)> {
+    clip_center_pieces_with_phase_from(pieces, vis, dash_on, dash_period, is_closed, 0.0)
+}
+
+fn clip_center_pieces_with_phase_from(
+    pieces: &[CenterPiece],
+    vis: Option<KurboRect>,
+    dash_on: f64,
+    dash_period: f64,
+    is_closed: bool,
+    start_phase: f64,
+) -> Vec<(BezPath, Option<f64>, f64)> {
     struct ClippedRun {
         path: BezPath,
         start_pt: (f64, f64),
@@ -1103,7 +1170,7 @@ fn clip_center_pieces_with_phase(
         runs.push(curr);
     };
 
-    let mut phase = 0.0_f64;
+    let mut phase = start_phase;
     let emit_axis_line = |len: f64,
                           fixed: f64,
                           a0: f64,

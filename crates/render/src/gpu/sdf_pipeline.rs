@@ -1,7 +1,8 @@
 //! 原生 GPU 实例化 SDF 渲染管线（`#![forbid(unsafe_code)]`）。
 //!
-//! 按需懒编译十一条独立极简实例化管线（零动态数组、零循环展开爆炸）：
+//! 按需懒编译十二条独立极简实例化管线（零动态数组、零循环展开爆炸）：
 //! - `quad_pipeline`：闭式四角独立圆角矩形、实线边框环与 2-stop sRGB 线性渐变；
+//! - `affine_quad_pipeline`：仿射旋转/斜切/镜像圆角与超椭圆卡片（边框、渐变与共享 `ClipChain`）；
 //! - `quad_dashed_pipeline`：虚线边框特化管线（仅当帧内存在虚线边框时按需编译，零启动编译开销）；
 //! - `shadow_ring_pipeline`：闭式单调包含锐利内外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
 //! - `shadow_blur_pipeline`：Spandrel 卷积分解四角圆角模糊外/内阴影（`96×96×32 R16Float` 3D LUT + 八分象限交换 `GL10` 及自动纯 `GL10` 回退）；
@@ -1195,7 +1196,7 @@ impl SdfPipelines {
         layer_bg: Option<BindGroupId>,
     ) {
         recorder.set_bind_slots(0, vp_bg, &[vp_offset]);
-        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText, 10 = SlugText`
+        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText, 10 = SlugText, 11 = AffineQuad`
         let mut active_pipe = 0_u8;
         let mut active_vb = 0_u8;
         let mut active_bg1: Option<BindGroupId> = None;
