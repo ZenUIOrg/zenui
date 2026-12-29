@@ -1376,7 +1376,6 @@ impl Host {
                 return Ok(WindowAdd::Deferred);
             }
         }
-        let mut retried_after_loss = false;
         let (window, menu, hwnd, dcomp, backdrop_surface, backdrop_config, surface, config) = loop {
             let menu = build_window_menu(&self.runtime, info.window)?;
             let (window, menu) = NativeWindow::new(info.spec, self.hinstance, menu)?;
@@ -1405,7 +1404,9 @@ impl Host {
                     );
                 }
                 Err(SurfaceInitError::DeviceLost(_)) => {
-                    // 先释放未入表的 DComp/菜单/HWND，再按 ADR-0017 立即驱动设备恢复与重试上限。
+                    // 先释放未入表的 DComp/菜单/HWND，再按 ADR-0017 立即驱动设备恢复；
+                    // 每次重建消耗一次恢复预算（上限 `MAX_RECOVERY_ATTEMPTS`），健康新设备直接重进建窗，
+                    // 仅在仍需后续重建（`!can_create_surface()`）时才投递 `DEVICE_LOSS`。
                     drop(dcomp);
                     drop(menu);
                     drop(window);
@@ -1416,8 +1417,7 @@ impl Host {
                         }
                         return Ok(WindowAdd::Deferred);
                     }
-                    if !retried_after_loss && self.can_create_surface() {
-                        retried_after_loss = true;
+                    if self.can_create_surface() {
                         continue;
                     }
                     self.loss.post_from_host(self.device_generation);

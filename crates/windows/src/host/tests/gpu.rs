@@ -2443,9 +2443,24 @@ fn add_window_device_loss_drives_recovery_and_latches_at_attempt_limit() {
     assert!(two.hwnd("second").is_some());
     assert!(two.windows["second"].surface.is_some());
 
-    // 3. 达到 `MAX_RECOVERY_ATTEMPTS` 上限时，`add_window` 必须锁存 `HostError::DeviceLost`
+    // 3. 处于同一丢失序号的 `LossPhase::AwaitingPresent` 时，重复投递当前代际 `DEVICE_LOSS`
+    //    不得误触发二次重建或消耗恢复配额。
+    host.close(MAIN)
+        .expect("close MAIN for awaiting-present check");
+    host.surface_lost().expect("mark loss for awaiting-present");
+    host.recover_device()
+        .expect("zero-window rebuild enters AwaitingPresent");
+    assert_eq!(host.loss_phase, LossPhase::AwaitingPresent);
+    let gen_await = host.device_generation;
+    let attempts_await = host.recovery_attempts;
+    host.handle_device_loss(WPARAM(gen_await as usize));
+    assert_eq!(host.device_generation, gen_await);
+    assert_eq!(host.recovery_attempts, attempts_await);
+    assert_eq!(host.loss_phase, LossPhase::AwaitingPresent);
+    assert!(host.latched_loss.is_none());
+
+    // 4. 达到 `MAX_RECOVERY_ATTEMPTS` 上限时，`add_window` 必须锁存 `HostError::DeviceLost`
     //    而绝不静默返回 `Ok` 且遗留 `hwnd == None`。
-    host.close(MAIN).expect("close MAIN for latch test");
     host.device
         .notify_device_lost("synthetic exhausted add_window loss");
     host.loss_phase = LossPhase::AwaitingPresent;

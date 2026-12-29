@@ -76,7 +76,10 @@ impl Host {
             }
             return;
         }
-        if !self.loss.is_lost() {
+        if !self.loss.is_lost()
+            || (self.loss_phase == LossPhase::AwaitingPresent
+                && self.loss.epoch() == self.loss_epoch)
+        {
             return;
         }
         self.loss_phase = LossPhase::Pending;
