@@ -254,6 +254,78 @@ float shape_coverage_clipped(
     return _e44;
 }
 
+float linear_to_srgb_channel(
+    float x
+) {
+    float c = metal::clamp(x, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return (1.055 * metal::pow(c, 0.41666666)) - 0.055;
+}
+
+metal::float3 linear_to_srgb_vec3_(
+    metal::float3 v
+) {
+    float _e2 = linear_to_srgb_channel(v.x);
+    float _e4 = linear_to_srgb_channel(v.y);
+    float _e6 = linear_to_srgb_channel(v.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+float tpdf_dither_8bit(
+    metal::float2 scene_px
+) {
+    metal::float2 p = metal::floor(scene_px);
+    float n1_ = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
+    float n2_ = metal::fract(52.982918 * metal::fract(metal::dot(p + metal::float2(17.0, 31.0), metal::float2(0.06711056, 0.00583715))));
+    return (n1_ - n2_) * 0.0019607844;
+}
+
+metal::float4 apply_gradient_tpdf_dither(
+    metal::float4 pm_1,
+    metal::float2 scene_px_1,
+    float cov
+) {
+    bool local_9 = {};
+    bool local_10 = {};
+    bool local_11 = {};
+    bool local_12 = {};
+    if (!((cov < 0.999))) {
+        local_9 = pm_1.w <= 0.0001;
+    } else {
+        local_9 = true;
+    }
+    bool _e12 = local_9;
+    if (_e12) {
+        return pm_1;
+    }
+    float _e13 = tpdf_dither_8bit(scene_px_1);
+    float hi = pm_1.w - 0.0001;
+    if (pm_1.x > 0.0001) {
+        local_10 = pm_1.x < hi;
+    } else {
+        local_10 = false;
+    }
+    bool _e30 = local_10;
+    float r_6 = _e30 ? metal::clamp(pm_1.x + _e13, 0.0, pm_1.w) : pm_1.x;
+    if (pm_1.y > 0.0001) {
+        local_11 = pm_1.y < hi;
+    } else {
+        local_11 = false;
+    }
+    bool _e45 = local_11;
+    float g = _e45 ? metal::clamp(pm_1.y + _e13, 0.0, pm_1.w) : pm_1.y;
+    if (pm_1.z > 0.0001) {
+        local_12 = pm_1.z < hi;
+    } else {
+        local_12 = false;
+    }
+    bool _e60 = local_12;
+    float b_1 = _e60 ? metal::clamp(pm_1.z + _e13, 0.0, pm_1.w) : pm_1.z;
+    return metal::float4(r_6, g, b_1, pm_1.w);
+}
+
 metal::float2 orient_uv(
     metal::float2 uv,
     float orientation
@@ -353,14 +425,14 @@ fragment fs_imageOutput fs_image(
     metal::float4 eff_clip = metal::float4(metal::max(in_1.bounds.x, in_1.clip_rect.x), metal::max(in_1.bounds.y, in_1.clip_rect.y), metal::min(in_1.bounds.z, in_1.clip_rect.z), metal::min(in_1.bounds.w, in_1.clip_rect.w));
     float _e26 = shape_coverage_clipped(in_1.position.xy, in_1.content_bounds, eff_clip, in_1.radii);
     float _e35 = active_clip_mask_coverage(in_1.position.xy, u_vp, t_clip_mask);
-    float cov = (_e26 * metal::clamp(in_1.params.w, 0.0, 1.0)) * _e35;
+    float cov_1 = (_e26 * metal::clamp(in_1.params.w, 0.0, 1.0)) * _e35;
     metal::float2 _e45 = orient_uv(metal::clamp(in_1.local_uv, metal::float2(0.0), metal::float2(1.0)), in_1.params.z);
     metal::float2 raw_uv = metal::mix(in_1.uv_rect.xy, in_1.uv_rect.zw, _e45);
     metal::float2 clamped_uv = metal::clamp(raw_uv, in_1.uv_clamp.xy, in_1.uv_clamp.zw);
     metal::float4 s_near = t_image.sample(s_nearest, clamped_uv);
     metal::float4 s_lin = t_image.sample(s_linear, clamped_uv);
     metal::float4 texel = (in_1.params.x > 0.5) ? s_lin : s_near;
-    if (cov <= 0.0) {
+    if (cov_1 <= 0.0) {
         metal::discard_fragment();
     }
     if (in_1.params.y < 0.5) {
@@ -373,7 +445,7 @@ fragment fs_imageOutput fs_image(
         }
     }
     metal::float4 _e86 = pm;
-    metal::float4 out_rgba = _e86 * cov;
+    metal::float4 out_rgba = _e86 * cov_1;
     if (out_rgba.w <= 0.0) {
         local = metal::max(out_rgba.x, metal::max(out_rgba.y, out_rgba.z)) <= 0.0;
     } else {

@@ -252,6 +252,78 @@ float shape_coverage_clipped(
     return _e44;
 }
 
+float linear_to_srgb_channel(
+    float x
+) {
+    float c = metal::clamp(x, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return (1.055 * metal::pow(c, 0.41666666)) - 0.055;
+}
+
+metal::float3 linear_to_srgb_vec3_(
+    metal::float3 v
+) {
+    float _e2 = linear_to_srgb_channel(v.x);
+    float _e4 = linear_to_srgb_channel(v.y);
+    float _e6 = linear_to_srgb_channel(v.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+float tpdf_dither_8bit(
+    metal::float2 scene_px
+) {
+    metal::float2 p = metal::floor(scene_px);
+    float n1_ = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
+    float n2_ = metal::fract(52.982918 * metal::fract(metal::dot(p + metal::float2(17.0, 31.0), metal::float2(0.06711056, 0.00583715))));
+    return (n1_ - n2_) * 0.0019607844;
+}
+
+metal::float4 apply_gradient_tpdf_dither(
+    metal::float4 pm,
+    metal::float2 scene_px_1,
+    float cov
+) {
+    bool local_14 = {};
+    bool local_15 = {};
+    bool local_16 = {};
+    bool local_17 = {};
+    if (!((cov < 0.999))) {
+        local_14 = pm.w <= 0.0001;
+    } else {
+        local_14 = true;
+    }
+    bool _e12 = local_14;
+    if (_e12) {
+        return pm;
+    }
+    float _e13 = tpdf_dither_8bit(scene_px_1);
+    float hi = pm.w - 0.0001;
+    if (pm.x > 0.0001) {
+        local_15 = pm.x < hi;
+    } else {
+        local_15 = false;
+    }
+    bool _e30 = local_15;
+    float r_7 = _e30 ? metal::clamp(pm.x + _e13, 0.0, pm.w) : pm.x;
+    if (pm.y > 0.0001) {
+        local_16 = pm.y < hi;
+    } else {
+        local_16 = false;
+    }
+    bool _e45 = local_16;
+    float g = _e45 ? metal::clamp(pm.y + _e13, 0.0, pm.w) : pm.y;
+    if (pm.z > 0.0001) {
+        local_17 = pm.z < hi;
+    } else {
+        local_17 = false;
+    }
+    bool _e60 = local_17;
+    float b_1 = _e60 ? metal::clamp(pm.z + _e13, 0.0, pm.w) : pm.z;
+    return metal::float4(r_7, g, b_1, pm.w);
+}
+
 float arc_inset(
     float r_1,
     float d
@@ -268,63 +340,63 @@ metal::float2 rounded_scanline_interval_exact(
     metal::float4 rect_3,
     metal::float4 radii_2
 ) {
-    bool local_14 = {};
+    bool local_18 = {};
     float lx = {};
     float rx = {};
-    bool local_15 = {};
-    bool local_16 = {};
-    bool local_17 = {};
-    bool local_18 = {};
+    bool local_19 = {};
+    bool local_20 = {};
+    bool local_21 = {};
+    bool local_22 = {};
     if (!((y < rect_3.y))) {
-        local_14 = y > rect_3.w;
+        local_18 = y > rect_3.w;
     } else {
-        local_14 = true;
+        local_18 = true;
     }
-    bool _e13 = local_14;
+    bool _e13 = local_18;
     if (_e13) {
         return metal::float2(xlo_1, xlo_1);
     }
     lx = xlo_1;
     rx = xhi_1;
     if (radii_2.x > 0.000001) {
-        local_15 = y < (rect_3.y + radii_2.x);
+        local_19 = y < (rect_3.y + radii_2.x);
     } else {
-        local_15 = false;
+        local_19 = false;
     }
-    bool _e27 = local_15;
+    bool _e27 = local_19;
     if (_e27) {
         float _e28 = lx;
         float _e35 = arc_inset(radii_2.x, (rect_3.y + radii_2.x) - y);
         lx = metal::max(_e28, rect_3.x + _e35);
     }
     if (radii_2.w > 0.000001) {
-        local_16 = y > (rect_3.w - radii_2.w);
+        local_20 = y > (rect_3.w - radii_2.w);
     } else {
-        local_16 = false;
+        local_20 = false;
     }
-    bool _e48 = local_16;
+    bool _e48 = local_20;
     if (_e48) {
         float _e49 = lx;
         float _e56 = arc_inset(radii_2.w, y - (rect_3.w - radii_2.w));
         lx = metal::max(_e49, rect_3.x + _e56);
     }
     if (radii_2.y > 0.000001) {
-        local_17 = y < (rect_3.y + radii_2.y);
+        local_21 = y < (rect_3.y + radii_2.y);
     } else {
-        local_17 = false;
+        local_21 = false;
     }
-    bool _e69 = local_17;
+    bool _e69 = local_21;
     if (_e69) {
         float _e70 = rx;
         float _e77 = arc_inset(radii_2.y, (rect_3.y + radii_2.y) - y);
         rx = metal::min(_e70, rect_3.z - _e77);
     }
     if (radii_2.z > 0.000001) {
-        local_18 = y > (rect_3.w - radii_2.z);
+        local_22 = y > (rect_3.w - radii_2.z);
     } else {
-        local_18 = false;
+        local_22 = false;
     }
-    bool _e90 = local_18;
+    bool _e90 = local_22;
     if (_e90) {
         float _e91 = rx;
         float _e98 = arc_inset(radii_2.z, y - (rect_3.w - radii_2.z));
@@ -397,8 +469,8 @@ vertex vs_shadowOutput vs_shadow(
         out.position = metal::float4(-2.0, -2.0, 0.0, 1.0);
     } else {
         float u = static_cast<float>(in.vi & 1u);
-        float v = static_cast<float>((in.vi >> 1u) & 1u);
-        metal::float2 px_1 = metal::float2(metal::mix(x0_, x1_, u), metal::mix(y0_, y1_, v));
+        float v_1 = static_cast<float>((in.vi >> 1u) & 1u);
+        metal::float2 px_1 = metal::float2(metal::mix(x0_, x1_, u), metal::mix(y0_, y1_, v_1));
         metal::float4 _e71 = px_to_ndc(px_1, u_vp);
         out.position = _e71;
     }

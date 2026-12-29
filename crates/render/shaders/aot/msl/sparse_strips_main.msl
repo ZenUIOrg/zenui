@@ -17,9 +17,9 @@ struct ViewportUniform {
     metal::float4 origin_clip_offset;
     metal::float4 clip_mask_rect;
 };
-typedef uint type_8[1];
-typedef metal::uint4 type_9[1];
-typedef metal::float4 type_10[1];
+typedef uint type_9[1];
+typedef metal::uint4 type_10[1];
+typedef metal::float4 type_11[1];
 struct StripVsIn {
     uint vi;
     char _pad1[12];
@@ -64,32 +64,32 @@ float active_clip_mask_coverage(
     constant ViewportUniform& u_vp,
     metal::texture2d<float, metal::access::sample> t_clip_mask
 ) {
-    bool local_1 = {};
-    bool local_2 = {};
     bool local_3 = {};
+    bool local_4 = {};
+    bool local_5 = {};
     uint _e4 = u_vp.params.y;
     if (_e4 == 0u) {
         return 1.0;
     }
     metal::float4 r_1 = u_vp.clip_mask_rect;
     if (!((pos.x < r_1.x))) {
-        local_1 = pos.y < r_1.y;
-    } else {
-        local_1 = true;
-    }
-    bool _e21 = local_1;
-    if (!(_e21)) {
-        local_2 = pos.x >= r_1.z;
-    } else {
-        local_2 = true;
-    }
-    bool _e29 = local_2;
-    if (!(_e29)) {
-        local_3 = pos.y >= r_1.w;
+        local_3 = pos.y < r_1.y;
     } else {
         local_3 = true;
     }
-    bool _e37 = local_3;
+    bool _e21 = local_3;
+    if (!(_e21)) {
+        local_4 = pos.x >= r_1.z;
+    } else {
+        local_4 = true;
+    }
+    bool _e29 = local_4;
+    if (!(_e29)) {
+        local_5 = pos.y >= r_1.w;
+    } else {
+        local_5 = true;
+    }
+    bool _e37 = local_5;
     if (_e37) {
         return 0.0;
     }
@@ -128,23 +128,23 @@ float corner_spandrel_area(
     float v0_,
     float r
 ) {
-    bool local_4 = {};
-    bool local_5 = {};
     bool local_6 = {};
+    bool local_7 = {};
+    bool local_8 = {};
     float area = {};
     float seg = {};
     if (!((r <= 0.000001))) {
-        local_4 = s1_ <= s0_;
+        local_6 = s1_ <= s0_;
     } else {
-        local_4 = true;
+        local_6 = true;
     }
-    bool _e14 = local_4;
+    bool _e14 = local_6;
     if (!(_e14)) {
-        local_5 = t1_ <= t0_;
+        local_7 = t1_ <= t0_;
     } else {
-        local_5 = true;
+        local_7 = true;
     }
-    bool _e20 = local_5;
+    bool _e20 = local_7;
     if (_e20) {
         return 0.0;
     }
@@ -156,11 +156,11 @@ float corner_spandrel_area(
     float ct0_ = swap ? s0_ : t0_;
     float ct1_ = swap ? s1_ : t1_;
     if (!((cu1_ <= cu0_))) {
-        local_6 = ct1_ <= ct0_;
+        local_8 = ct1_ <= ct0_;
     } else {
-        local_6 = true;
+        local_8 = true;
     }
-    bool _e41 = local_6;
+    bool _e41 = local_8;
     if (_e41) {
         return 0.0;
     }
@@ -207,14 +207,14 @@ float shape_box_area(
     metal::float4 rect_1,
     metal::float4 radii
 ) {
-    bool local_7 = {};
+    bool local_9 = {};
     float cut = 0.0;
     if (!((xhi <= xlo))) {
-        local_7 = yhi <= ylo;
+        local_9 = yhi <= ylo;
     } else {
-        local_7 = true;
+        local_9 = true;
     }
-    bool _e12 = local_7;
+    bool _e12 = local_9;
     if (_e12) {
         return 0.0;
     }
@@ -256,13 +256,13 @@ float shape_coverage_clipped(
     metal::float4 clip_rect,
     metal::float4 radii_1
 ) {
-    bool local_8 = {};
+    bool local_10 = {};
     if (!((rect_2.z <= rect_2.x))) {
-        local_8 = rect_2.w <= rect_2.y;
+        local_10 = rect_2.w <= rect_2.y;
     } else {
-        local_8 = true;
+        local_10 = true;
     }
-    bool _e14 = local_8;
+    bool _e14 = local_10;
     if (_e14) {
         return 0.0;
     }
@@ -272,6 +272,78 @@ float shape_coverage_clipped(
     float yhi_1 = metal::min(pos_2.y + 0.5, metal::min(rect_2.w, clip_rect.w));
     float _e44 = shape_box_area(xlo_1, xhi_1, ylo_1, yhi_1, rect_2, radii_1);
     return _e44;
+}
+
+float linear_to_srgb_channel(
+    float x
+) {
+    float c = metal::clamp(x, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return (1.055 * metal::pow(c, 0.41666666)) - 0.055;
+}
+
+metal::float3 linear_to_srgb_vec3_(
+    metal::float3 v
+) {
+    float _e2 = linear_to_srgb_channel(v.x);
+    float _e4 = linear_to_srgb_channel(v.y);
+    float _e6 = linear_to_srgb_channel(v.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+float tpdf_dither_8bit(
+    metal::float2 scene_px
+) {
+    metal::float2 p = metal::floor(scene_px);
+    float n1_ = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
+    float n2_ = metal::fract(52.982918 * metal::fract(metal::dot(p + metal::float2(17.0, 31.0), metal::float2(0.06711056, 0.00583715))));
+    return (n1_ - n2_) * 0.0019607844;
+}
+
+metal::float4 apply_gradient_tpdf_dither(
+    metal::float4 pm,
+    metal::float2 scene_px_1,
+    float cov
+) {
+    bool local_11 = {};
+    bool local_12 = {};
+    bool local_13 = {};
+    bool local_14 = {};
+    if (!((cov < 0.999))) {
+        local_11 = pm.w <= 0.0001;
+    } else {
+        local_11 = true;
+    }
+    bool _e12 = local_11;
+    if (_e12) {
+        return pm;
+    }
+    float _e13 = tpdf_dither_8bit(scene_px_1);
+    float hi = pm.w - 0.0001;
+    if (pm.x > 0.0001) {
+        local_12 = pm.x < hi;
+    } else {
+        local_12 = false;
+    }
+    bool _e30 = local_12;
+    float r_6 = _e30 ? metal::clamp(pm.x + _e13, 0.0, pm.w) : pm.x;
+    if (pm.y > 0.0001) {
+        local_13 = pm.y < hi;
+    } else {
+        local_13 = false;
+    }
+    bool _e45 = local_13;
+    float g = _e45 ? metal::clamp(pm.y + _e13, 0.0, pm.w) : pm.y;
+    if (pm.z > 0.0001) {
+        local_14 = pm.z < hi;
+    } else {
+        local_14 = false;
+    }
+    bool _e60 = local_14;
+    float b_1 = _e60 ? metal::clamp(pm.z + _e13, 0.0, pm.w) : pm.z;
+    return metal::float4(r_6, g, b_1, pm.w);
 }
 
 float ss_extend_normalized(
@@ -323,11 +395,11 @@ metal::float2 ss_apply_affine(
 }
 
 float ss_xy_to_unit_angle(
-    float x,
+    float x_1,
     float y
 ) {
     float phi = {};
-    float xabs = metal::abs(x);
+    float xabs = metal::abs(x_1);
     float yabs = metal::abs(y);
     float slope = metal::min(xabs, yabs) / metal::max(xabs, yabs);
     float s = slope * slope;
@@ -337,7 +409,7 @@ float ss_xy_to_unit_angle(
     phi = (xabs < yabs) ? (0.25 - _e21) : _e20;
     float _e26 = phi;
     float _e27 = phi;
-    phi = (x < 0.0) ? (0.5 - _e27) : _e26;
+    phi = (x_1 < 0.0) ? (0.5 - _e27) : _e26;
     float _e33 = phi;
     float _e34 = phi;
     phi = (y < 0.0) ? (1.0 - _e34) : _e33;
@@ -350,9 +422,9 @@ float ss_xy_to_unit_angle(
 }
 
 float ss_erf7_(
-    float x_1
+    float x_2
 ) {
-    float y_1 = metal::clamp(x_1 * 1.1283792, -100.0, 100.0);
+    float y_1 = metal::clamp(x_2 * 1.1283792, -100.0, 100.0);
     float yy = y_1 * y_1;
     float z = y_1 + ((0.24295 + ((0.03395 + (0.0104 * yy)) * yy)) * (y_1 * yy));
     return z / metal::sqrt(1.0 + (z * z));
@@ -362,20 +434,20 @@ float ss_eval_strip_and_clip_cov(
     StripVsOut in_2,
     constant ViewportUniform& u_vp,
     metal::texture2d<float, metal::access::sample> t_clip_mask,
-    device type_8 const& ss_alphas,
-    device type_10 const& ss_clip_slots,
+    device type_9 const& ss_alphas,
+    device type_11 const& ss_clip_slots,
     constant _mslBufferSizes& _buffer_sizes
 ) {
-    float cov = 1.0;
-    bool local_9 = {};
-    bool local_10 = {};
-    bool local_11 = {};
+    float cov_1 = 1.0;
+    bool local_15 = {};
+    bool local_16 = {};
+    bool local_17 = {};
     uint flags = (in_2.clip_slot_and_flags >> 16u) & 65535u;
     if ((flags & SS_FLAG_DENSE) == 0u) {
         uint lx = metal::min(naga_f2u32(metal::max(metal::floor(in_2.local_xy.x), 0.0)), in_2.max_lx);
         uint ly = metal::min(naga_f2u32(metal::max(metal::floor(in_2.local_xy.y), 0.0)), 3u);
         uint word = ss_alphas[in_2.alpha_offset + lx];
-        cov = static_cast<float>((word >> (ly * 8u)) & 255u) * 0.003921569;
+        cov_1 = static_cast<float>((word >> (ly * 8u)) & 255u) * 0.003921569;
     }
     uint clip_slot = in_2.clip_slot_and_flags & 65535u;
     if (clip_slot != 0u) {
@@ -383,56 +455,56 @@ float ss_eval_strip_and_clip_cov(
         metal::float4 s0_1 = ss_clip_slots[base];
         metal::float4 s1_1 = ss_clip_slots[base + 1u];
         metal::float4 _e62 = u_vp.origin_clip_offset;
-        metal::float2 scene_px = in_2.position.xy + _e62.xy;
-        if (!((scene_px.x < s0_1.x))) {
-            local_9 = scene_px.y < s0_1.y;
+        metal::float2 scene_px_2 = in_2.position.xy + _e62.xy;
+        if (!((scene_px_2.x < s0_1.x))) {
+            local_15 = scene_px_2.y < s0_1.y;
         } else {
-            local_9 = true;
+            local_15 = true;
         }
-        bool _e75 = local_9;
+        bool _e75 = local_15;
         if (!(_e75)) {
-            local_10 = scene_px.x >= (s0_1.x + s1_1.x);
+            local_16 = scene_px_2.x >= (s0_1.x + s1_1.x);
         } else {
-            local_10 = true;
+            local_16 = true;
         }
-        bool _e85 = local_10;
+        bool _e85 = local_16;
         if (!(_e85)) {
-            local_11 = scene_px.y >= (s0_1.y + s1_1.y);
+            local_17 = scene_px_2.y >= (s0_1.y + s1_1.y);
         } else {
-            local_11 = true;
+            local_17 = true;
         }
-        bool _e95 = local_11;
+        bool _e95 = local_17;
         if (_e95) {
-            cov = 0.0;
+            cov_1 = 0.0;
         } else {
-            metal::int2 tex_xy_1 = naga_f2i32(metal::floor(scene_px + s0_1.zw));
-            float _e101 = cov;
+            metal::int2 tex_xy_1 = naga_f2i32(metal::floor(scene_px_2 + s0_1.zw));
+            float _e101 = cov_1;
             metal::float4 _e104 = t_clip_mask.read(metal::uint2(tex_xy_1), 0);
-            cov = _e101 * metal::clamp(_e104.x, 0.0, 1.0);
+            cov_1 = _e101 * metal::clamp(_e104.x, 0.0, 1.0);
         }
     }
-    float _e110 = cov;
+    float _e110 = cov_1;
     float _e113 = active_clip_mask_coverage(in_2.position.xy, u_vp, t_clip_mask);
-    cov = _e110 * _e113;
-    float _e115 = cov;
+    cov_1 = _e110 * _e113;
+    float _e115 = cov_1;
     return _e115;
 }
 
 metal::float4 ss_eval_non_image_paint(
     StripVsOut in_3,
     constant ViewportUniform& u_vp,
-    device type_9 const& ss_paints,
+    device type_10 const& ss_paints,
     metal::texture2d<float, metal::access::sample> t_grad_lut,
     constant _mslBufferSizes& _buffer_sizes
 ) {
     float t_1 = 0.0;
     bool valid = true;
-    bool local_12 = {};
-    bool local_13 = {};
+    bool local_18 = {};
+    bool local_19 = {};
     uint kind = (in_3.paint_idx_and_kind >> 28u) & 15u;
     uint pidx = in_3.paint_idx_and_kind & 268435455u;
     metal::float4 _e13 = u_vp.origin_clip_offset;
-    metal::float2 scene_px_1 = in_3.position.xy + _e13.xy;
+    metal::float2 scene_px_3 = in_3.position.xy + _e13.xy;
     if (kind == SS_PAINT_SOLID_INLINE) {
         metal::float4 straight = metal::unpack_unorm4x8_to_float(in_3.layer_meta);
         return metal::float4(straight.xyz * straight.w, straight.w);
@@ -444,7 +516,7 @@ metal::float4 ss_eval_non_image_paint(
     if (kind == SS_PAINT_LINEAR_GRAD) {
         metal::uint4 v0_3 = ss_paints[pidx];
         metal::uint4 v1_2 = ss_paints[pidx + 1u];
-        metal::float2 _e49 = ss_apply_affine(v0_3, v1_2, scene_px_1);
+        metal::float2 _e49 = ss_apply_affine(v0_3, v1_2, scene_px_3);
         uint lut_width_1 = v1_2.w & 65535u;
         uint extend_mode_1 = (v1_2.w >> 16u) & 3u;
         metal::float4 _e62 = ss_sample_grad_lut(_e49.x + 0.00001, extend_mode_1, v1_2.z, lut_width_1, u_vp, t_grad_lut);
@@ -454,7 +526,7 @@ metal::float4 ss_eval_non_image_paint(
         metal::uint4 v0_4 = ss_paints[pidx];
         metal::uint4 v1_3 = ss_paints[pidx + 1u];
         metal::uint4 v2_ = ss_paints[pidx + 2u];
-        metal::float2 _e78 = ss_apply_affine(v0_4, v1_3, scene_px_1);
+        metal::float2 _e78 = ss_apply_affine(v0_4, v1_3, scene_px_3);
         uint lut_width_2 = v1_3.w & 65535u;
         uint extend_mode_2 = (v1_3.w >> 16u) & 3u;
         uint radial_kind = (v1_3.w >> 18u) & 3u;
@@ -474,11 +546,11 @@ metal::float4 ss_eval_non_image_paint(
                     t_1 = _e78.x + ((_e78.y * _e78.y) / ((_e78.x != 0.0) ? _e78.x : 1.0));
                     float _e149 = t_1;
                     if (_e149 >= 0.0) {
-                        local_12 = _e78.x != 0.0;
+                        local_18 = _e78.x != 0.0;
                     } else {
-                        local_12 = false;
+                        local_18 = false;
                     }
-                    bool _e158 = local_12;
+                    bool _e158 = local_18;
                     valid = _e158;
                 } else {
                     float disc = (_e78.x * _e78.x) - (_e78.y * _e78.y);
@@ -486,11 +558,11 @@ metal::float4 ss_eval_non_image_paint(
                     t_1 = (negate_root ? -(root) : root) - (_e78.x * param);
                     if (disc >= 0.0) {
                         float _e178 = t_1;
-                        local_13 = _e178 >= 0.0;
+                        local_19 = _e178 >= 0.0;
                     } else {
-                        local_13 = false;
+                        local_19 = false;
                     }
-                    bool _e182 = local_13;
+                    bool _e182 = local_19;
                     valid = _e182;
                 }
             }
@@ -508,7 +580,7 @@ metal::float4 ss_eval_non_image_paint(
         metal::uint4 v0_5 = ss_paints[pidx];
         metal::uint4 v1_4 = ss_paints[pidx + 1u];
         metal::uint4 v2_1 = ss_paints[pidx + 2u];
-        metal::float2 _e207 = ss_apply_affine(v0_5, v1_4, scene_px_1);
+        metal::float2 _e207 = ss_apply_affine(v0_5, v1_4, scene_px_3);
         metal::float2 gp = metal::select(_e207, metal::float2(0.0), metal::abs(_e207) < metal::float2(0.00024414063));
         float _e217 = ss_xy_to_unit_angle(gp.x, gp.y);
         float angle = _e217 * SS_TWO_PI;
@@ -526,7 +598,7 @@ metal::float4 ss_eval_non_image_paint(
         metal::uint4 v2_2 = ss_paints[pidx + 2u];
         metal::uint4 v3_ = ss_paints[pidx + 3u];
         metal::uint4 v4_ = ss_paints[pidx + 4u];
-        metal::float2 _e261 = ss_apply_affine(v0_6, v1_5, scene_px_1);
+        metal::float2 _e261 = ss_apply_affine(v0_6, v1_5, scene_px_3);
         metal::float4 color_pm = metal::unpack_unorm4x8_to_float(v1_5.z);
         uint invert = v1_5.w;
         float exponent = as_type<float>(v2_2.x);
@@ -542,8 +614,8 @@ metal::float4 ss_eval_non_image_paint(
         float y_2 = _e261.y - (0.5 * height);
         float y0_ = (r1_ + metal::abs(y_2)) - (0.5 * h);
         float y1_ = metal::max(y0_, 0.0);
-        float x_2 = _e261.x - (0.5 * width);
-        float x0_ = (r1_ + metal::abs(x_2)) - (0.5 * w_1);
+        float x_3 = _e261.x - (0.5 * width);
+        float x0_ = (r1_ + metal::abs(x_3)) - (0.5 * w_1);
         float x1_ = metal::max(x0_, 0.0);
         float d_pos = metal::pow(metal::pow(x1_, exponent) + metal::pow(y1_, exponent), recip_exponent);
         float d_neg = metal::min(metal::max(x0_, y0_), 0.0);
@@ -616,27 +688,45 @@ fragment fs_sparse_stripOutput fs_sparse_strip(
 , metal::float4 position [[position]]
 , constant ViewportUniform& u_vp [[buffer(0)]]
 , metal::texture2d<float, metal::access::sample> t_clip_mask [[texture(0)]]
-, device type_8 const& ss_alphas [[buffer(1)]]
-, device type_9 const& ss_paints [[buffer(2)]]
+, device type_9 const& ss_alphas [[buffer(1)]]
+, device type_10 const& ss_paints [[buffer(2)]]
 , metal::texture2d<float, metal::access::sample> t_grad_lut [[texture(1)]]
-, device type_10 const& ss_clip_slots [[buffer(3)]]
+, device type_11 const& ss_clip_slots [[buffer(3)]]
 , constant _mslBufferSizes& _buffer_sizes [[buffer(30)]]
 ) {
     const StripVsOut in_1 = { position, varyings_1.local_xy, varyings_1.alpha_offset, varyings_1.paint_idx_and_kind, varyings_1.clip_slot_and_flags, varyings_1.layer_meta, varyings_1.max_lx };
     bool local = {};
+    bool local_1 = {};
+    bool local_2 = {};
     float _e1 = ss_eval_strip_and_clip_cov(in_1, u_vp, t_clip_mask, ss_alphas, ss_clip_slots, _buffer_sizes);
     if (_e1 <= 0.0) {
         metal::discard_fragment();
     }
-    metal::float4 _e4 = ss_eval_non_image_paint(in_1, u_vp, ss_paints, t_grad_lut, _buffer_sizes);
-    metal::float4 out_pm = _e4 * _e1;
-    if (out_pm.w <= 0.0) {
-        local = metal::max(out_pm.x, metal::max(out_pm.y, out_pm.z)) <= 0.0;
+    uint kind_1 = (in_1.paint_idx_and_kind >> 28u) & 15u;
+    metal::float4 _e9 = ss_eval_non_image_paint(in_1, u_vp, ss_paints, t_grad_lut, _buffer_sizes);
+    if (!((kind_1 == SS_PAINT_LINEAR_GRAD))) {
+        local = kind_1 == SS_PAINT_RADIAL_GRAD;
     } else {
-        local = false;
+        local = true;
     }
-    bool _e19 = local;
-    if (_e19) {
+    bool _e18 = local;
+    if (!(_e18)) {
+        local_1 = kind_1 == SS_PAINT_SWEEP_GRAD;
+    } else {
+        local_1 = true;
+    }
+    bool is_grad = local_1;
+    metal::float4 _e30 = u_vp.origin_clip_offset;
+    metal::float4 _e33 = apply_gradient_tpdf_dither(_e9, in_1.position.xy + _e30.xy, _e1);
+    metal::float4 shaded = is_grad ? _e33 : _e9;
+    metal::float4 out_pm = shaded * _e1;
+    if (out_pm.w <= 0.0) {
+        local_2 = metal::max(out_pm.x, metal::max(out_pm.y, out_pm.z)) <= 0.0;
+    } else {
+        local_2 = false;
+    }
+    bool _e49 = local_2;
+    if (_e49) {
         metal::discard_fragment();
     }
     return fs_sparse_stripOutput { out_pm };

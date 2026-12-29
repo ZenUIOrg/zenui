@@ -216,3 +216,49 @@ fn shape_coverage_clipped(
     let yhi = min(pos.y + 0.5, min(rect.w, clip_rect.w));
     return shape_box_area(xlo, xhi, ylo, yhi, rect, radii);
 }
+
+// 精确 IEC 61966-2-1 线性 -> sRGB 传递函数（输入已夹紧至 [0, 1]）。
+fn linear_to_srgb_channel(x: f32) -> f32 {
+    let c = clamp(x, 0.0, 1.0);
+    if c <= 0.0031308 {
+        return c * 12.92;
+    }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_channel(v.r),
+        linear_to_srgb_channel(v.g),
+        linear_to_srgb_channel(v.b),
+    );
+}
+
+// 时域稳定场景空间 IGN -> 零均值 TPDF（三角分布）8-bit 抖动，严格落于 [-0.5/255, +0.5/255]。
+//
+// 仅依赖场景空间整数像素坐标 `floor(scene_px)`（无帧序种子），因此静态帧零抖动闪烁且
+// 完整帧与局部裁剪提交（ADR-0078）保持严格 0-LSB 一致。
+fn tpdf_dither_8bit(scene_px: vec2<f32>) -> f32 {
+    let p = floor(scene_px);
+    let n1 = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+    let n2 = fract(
+        52.9829189 * fract(dot(p + vec2<f32>(17.0, 31.0), vec2<f32>(0.06711056, 0.00583715))),
+    );
+    return (n1 - n2) * (0.5 / 255.0);
+}
+
+// 仅对平滑渐变内部非端点通道施加 ±0.5 LSB 时域稳定 TPDF 抖动：
+// - 显式排除抗锯齿细边（`cov < 0.999`）、纯透明像素与文本管线；
+// - 保护 0 与 `a` 端点不被扰动，同时严格保持预乘不变量 `0 <= rgb <= a`。
+fn apply_gradient_tpdf_dither(pm: vec4<f32>, scene_px: vec2<f32>, cov: f32) -> vec4<f32> {
+    if cov < 0.999 || pm.a <= 1e-4 {
+        return pm;
+    }
+    let d = tpdf_dither_8bit(scene_px);
+    let eps = 1e-4;
+    let hi = pm.a - eps;
+    let r = select(pm.r, clamp(pm.r + d, 0.0, pm.a), pm.r > eps && pm.r < hi);
+    let g = select(pm.g, clamp(pm.g + d, 0.0, pm.a), pm.g > eps && pm.g < hi);
+    let b = select(pm.b, clamp(pm.b + d, 0.0, pm.a), pm.b > eps && pm.b < hi);
+    return vec4<f32>(r, g, b, pm.a);
+}

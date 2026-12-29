@@ -204,6 +204,7 @@ fn create_zenui_abi_root_signature(device: &ID3D12Device) -> ID3D12RootSignature
 enum InputLayoutKind {
     None,
     Float4x(u32),
+    SlugText,
     GpuStrip,
 }
 
@@ -221,6 +222,29 @@ fn input_elements(kind: InputLayoutKind) -> Vec<D3D12_INPUT_ELEMENT_DESC> {
                 InstanceDataStepRate: 1,
             })
             .collect(),
+        InputLayoutKind::SlugText => {
+            let mut out: Vec<D3D12_INPUT_ELEMENT_DESC> = (0..6)
+                .map(|loc| D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: s!("LOC"),
+                    SemanticIndex: loc,
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    InputSlot: 0,
+                    AlignedByteOffset: loc * 16,
+                    InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                    InstanceDataStepRate: 1,
+                })
+                .collect();
+            out.push(D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: s!("LOC"),
+                SemanticIndex: 6,
+                Format: DXGI_FORMAT_R32G32B32A32_UINT,
+                InputSlot: 0,
+                AlignedByteOffset: 96,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+                InstanceDataStepRate: 1,
+            });
+            out
+        }
         InputLayoutKind::GpuStrip => vec![
             D3D12_INPUT_ELEMENT_DESC {
                 SemanticName: s!("LOC"),
@@ -301,6 +325,11 @@ fn shader_pipeline_spec(
             InputLayoutKind::Float4x(5),
             DXGI_FORMAT_B8G8R8A8_UNORM,
             dual_source_lcd,
+        ),
+        "slug_text" => (
+            InputLayoutKind::SlugText,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            premul_over,
         ),
         "sdf_layer" => (
             InputLayoutKind::Float4x(4),
@@ -433,8 +462,8 @@ fn d3d12_loads_all_22_aot_shaders_23_psos_and_rejects_bypass_signature() {
         total_psos += verify_shader_psos(&device, &root_sig, shader);
     }
     assert_eq!(
-        total_psos, 23,
-        "expected all 23 VS+PS PSOs across 22 AOT shaders (isolation_blend has 2 FS entries)"
+        total_psos, 24,
+        "expected all 24 VS+PS PSOs across 23 AOT shaders (isolation_blend has 2 FS entries)"
     );
 
     // 负向验证 1：即使本机开启 Windows 开发者模式，零售校验函数也必须严格拒收 BYPASS 哨兵。

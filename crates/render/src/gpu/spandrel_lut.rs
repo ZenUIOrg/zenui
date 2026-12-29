@@ -947,6 +947,7 @@ mod tests {
                 &empty_atlas,
                 &empty_images,
                 None,
+                None,
             );
             let cmd = device.finish_recorder(rec);
             device.submit(cmd).expect("submit spandrel");

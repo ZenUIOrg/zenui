@@ -20,11 +20,11 @@ pub struct RenderTargetConfig {
 }
 
 impl RenderTargetConfig {
-    /// 只接受 `Bgra8Unorm` 与 `Bgra8UnormSrgb`，并要求非零尺寸（默认 `SubpixelLayout::Unknown` 灰阶文本）。
+    /// 接受 `Bgra8Unorm`、`Bgra8UnormSrgb` 与 `Rgba16Float`（扩展线性 FP16 轨），并要求非零尺寸（默认 `SubpixelLayout::Unknown` 灰阶文本）。
     pub fn new(format: TextureFormat, width: u16, height: u16) -> Result<Self, RenderError> {
         if !matches!(
             format,
-            TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb
+            TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba16Float
         ) {
             return Err(RenderError::UnsupportedFormat { format });
         }
@@ -37,6 +37,12 @@ impl RenderTargetConfig {
             height,
             subpixel_layout: SubpixelLayout::Unknown,
         })
+    }
+
+    /// 目标是否运行在 `LinearExtendedFP16`（`Rgba16Float` 扩展线性色域）管线轨上。
+    #[must_use]
+    pub const fn is_linear_fp16(self) -> bool {
+        matches!(self.format, TextureFormat::Rgba16Float)
     }
 
     /// 绑定当前表面所在显示器的子像素条纹排布（不透明主目标且设备支持双源混合时启用原生 LCD 文本）。
@@ -52,7 +58,7 @@ impl RenderTargetConfig {
         self.subpixel_layout
     }
 
-    /// 从后端无关的 [`TextureFormat`] 构造目标配置；仅接受 `Bgra8Unorm` 与 `Bgra8UnormSrgb` 且尺寸非零。
+    /// 从后端无关的 [`TextureFormat`] 构造目标配置；接受 `Bgra8Unorm`、`Bgra8UnormSrgb` 与 `Rgba16Float` 且尺寸非零。
     pub fn from_gpu_format(
         format: TextureFormat,
         width: u16,

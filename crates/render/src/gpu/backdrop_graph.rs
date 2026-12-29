@@ -420,7 +420,8 @@ pub(super) fn render_frame_with_backdrops<R: CommandRecorder>(
         };
         ctx.glyph_fallbacks += encoded.glyph_fallbacks;
 
-        let bg_clear = sdf_pipeline::premul_clear_color(frame.palette.background);
+        let bg_clear =
+            sdf_pipeline::premul_clear_color_for_format(frame.palette.background, ctx.format);
         ctx.native.dispatch_plan_onto_target(
             ctx.recorder,
             target_tex_id,
@@ -754,7 +755,8 @@ impl<R: CommandRecorder> BackdropGraphCtx<'_, R> {
         };
         self.glyph_fallbacks += encoded.glyph_fallbacks;
 
-        let clear_target = is_first.then(|| sdf_pipeline::premul_clear_color(clear_rgba));
+        let clear_target =
+            is_first.then(|| sdf_pipeline::premul_clear_color_for_format(clear_rgba, self.format));
         self.native.dispatch_plan_onto_target(
             self.recorder,
             Some(dst_tex_id),

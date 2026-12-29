@@ -20,6 +20,7 @@ use super::super::sdf_opacity::OpacitySlotAlloc;
 use super::super::sdf_pipeline::{
     LayerBlitInstance, QuadInstance, SdfBatchBuffers, SdfPassTarget, ShadowInstance, SpriteInstance,
 };
+use super::super::slug_text::{SlugGlyphCache, SlugGlyphInstance};
 use super::{
     CollectCtx, HybridPlan, ItemLowerResult, OpPhase, OpacityChildItem, PlannedOpKind, SdfPayload,
     SdfPlannerScratch, collect_ancestor_clips, intersect_rect4, scale_rect_to_phys,
@@ -96,6 +97,7 @@ pub(super) fn try_collect_opacity_group(
     let q_start = ctx.quads_arena.len();
     let sp_start = ctx.sprites_arena.len();
     let img_start = ctx.images_arena.len();
+    let sl_start = ctx.slugs_arena.len();
     let bp_start = ctx.backdrop_prims_arena.len();
     let fg_start = ctx.fg_prims_arena.len();
     let child_start = ctx.opacity_children_arena.len();
@@ -117,6 +119,7 @@ pub(super) fn try_collect_opacity_group(
         ctx.quads_arena.truncate(q_start);
         ctx.sprites_arena.truncate(sp_start);
         ctx.images_arena.truncate(img_start);
+        ctx.slugs_arena.truncate(sl_start);
         ctx.backdrop_prims_arena.truncate(bp_start);
         ctx.fg_prims_arena.truncate(fg_start);
         ctx.opacity_children_arena.truncate(child_start);
@@ -161,6 +164,7 @@ pub(super) fn try_collect_opacity_group(
         ctx.quads_arena.truncate(q_start);
         ctx.sprites_arena.truncate(sp_start);
         ctx.images_arena.truncate(img_start);
+        ctx.slugs_arena.truncate(sl_start);
         ctx.backdrop_prims_arena.truncate(bp_start);
         ctx.fg_prims_arena.truncate(fg_start);
         ctx.opacity_children_arena.truncate(child_start);
@@ -203,6 +207,12 @@ pub(super) fn try_collect_opacity_group(
         shift_rect4(&mut img.clip_rect, dx, dy);
         shift_rect4(&mut img.content_bounds, dx, dy);
         img.clip_rect = intersect_rect4(img.clip_rect, slot_clip);
+    }
+    for sl in &mut ctx.slugs_arena[sl_start..] {
+        sl.origin_axis_x[0] += dx;
+        sl.origin_axis_x[1] += dy;
+        shift_rect4(&mut sl.clip_rect, dx, dy);
+        sl.clip_rect = intersect_rect4(sl.clip_rect, slot_clip);
     }
     for child in &mut ctx.opacity_children_arena[child_start..] {
         if let SdfPayload::Scrollbar { quads } = &mut child.payload {
@@ -354,7 +364,7 @@ pub(super) fn item_forces_vello_direct(pt: &PropertyTrees, item: &DisplayItem) -
         match &item.payload {
             DisplayPayload::Element { element, part } => {
                 if matches!(part, ElementPart::BackdropOnly)
-                    || element.icon.is_none()
+                    || (element.icon.is_none() && element.text.is_empty())
                     || (matches!(part, ElementPart::Full)
                         && element_has_visible_backdrop(element, pt, item))
                 {
@@ -378,8 +388,10 @@ pub(super) fn try_plan_partial_incremental(
     palette: RenderPalette,
     vp_rect: [f32; 4],
     opacity_tex_size: (u32, u32),
+    target_is_linear_fp16: bool,
     allow_shadow_ring_skip: bool,
     atlas: &mut SdfMaskAtlas,
+    slug_cache: &mut SlugGlyphCache,
     scratch: &mut SdfPlannerScratch,
     batches: &mut SdfBatchBuffers,
 ) -> Option<HybridPlan> {
@@ -402,6 +414,7 @@ pub(super) fn try_plan_partial_incremental(
     scratch.incremental_tmp_quads.clear();
     scratch.incremental_tmp_sprites.clear();
     scratch.incremental_tmp_images.clear();
+    scratch.incremental_tmp_slugs.clear();
     scratch.incremental_tmp_prims.clear();
 
     // 在重建补丁图标分配图集瓦片前，先预钉本帧全部缓存精灵所引用的图集页并快照图集代数，
@@ -486,12 +499,15 @@ pub(super) fn try_plan_partial_incremental(
                     scale,
                     palette,
                     vp_rect,
+                    target_is_linear_fp16,
                     atlas,
+                    slug_cache,
                     &mut scratch.clip_rect_cache,
                     &mut scratch.rounded_clips_tmp,
                     &mut scratch.incremental_tmp_quads,
                     &mut scratch.incremental_tmp_sprites,
                     &mut scratch.incremental_tmp_images,
+                    &mut scratch.incremental_tmp_slugs,
                     &mut scratch.incremental_tmp_prims,
                 )?;
                 scratch
@@ -568,12 +584,15 @@ pub(super) fn try_plan_partial_incremental(
                     scale,
                     palette,
                     vp_rect,
+                    target_is_linear_fp16,
                     atlas,
+                    slug_cache,
                     &mut scratch.clip_rect_cache,
                     &mut scratch.rounded_clips_tmp,
                     &mut scratch.incremental_tmp_quads,
                     &mut scratch.incremental_tmp_sprites,
                     &mut scratch.incremental_tmp_images,
+                    &mut scratch.incremental_tmp_slugs,
                     &mut scratch.incremental_tmp_prims,
                 )?;
                 // 新旋转外接框必须仍落在既有离屏槽位边界内，避免改变组尺寸或邻居重叠。
@@ -860,6 +879,7 @@ pub(super) fn try_plan_partial_incremental(
                     &scratch.quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
+                    &scratch.slugs_arena,
                     &scratch.backdrop_prims_arena,
                     &scratch.fg_prims_arena,
                     atlas,
@@ -895,6 +915,7 @@ pub(super) fn try_plan_partial_incremental(
                         &scratch.quads_arena,
                         &scratch.sprites_arena,
                         &scratch.images_arena,
+                        &scratch.slugs_arena,
                         &scratch.backdrop_prims_arena,
                         &scratch.fg_prims_arena,
                         atlas,
@@ -911,6 +932,7 @@ pub(super) fn try_plan_partial_incremental(
                     &scratch.quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
+                    &scratch.slugs_arena,
                     &scratch.backdrop_prims_arena,
                     &scratch.fg_prims_arena,
                     atlas,
@@ -952,6 +974,7 @@ pub(super) fn try_plan_partial_incremental(
                     &scratch.quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
+                    &scratch.slugs_arena,
                     &scratch.backdrop_prims_arena,
                     &scratch.fg_prims_arena,
                     atlas,
@@ -987,6 +1010,7 @@ pub(super) fn try_plan_partial_incremental(
                         &scratch.quads_arena,
                         &scratch.sprites_arena,
                         &scratch.images_arena,
+                        &scratch.slugs_arena,
                         &scratch.backdrop_prims_arena,
                         &scratch.fg_prims_arena,
                         atlas,
@@ -1041,12 +1065,15 @@ fn rebuild_single_icon_sprite(
     scale: f32,
     palette: RenderPalette,
     vp_rect: [f32; 4],
+    target_is_linear_fp16: bool,
     atlas: &mut SdfMaskAtlas,
+    slug_cache: &mut SlugGlyphCache,
     clip_rect_cache: &mut [u8],
     rounded_clips_tmp: &mut Vec<([f32; 4], [f32; 4])>,
     tmp_quads: &mut Vec<QuadInstance>,
     tmp_sprites: &mut Vec<SpriteInstance>,
     tmp_images: &mut Vec<ImageInstance>,
+    tmp_slugs: &mut Vec<SlugGlyphInstance>,
     tmp_prims: &mut Vec<ForegroundPrim>,
 ) -> Option<(SpriteInstance, [f32; 4])> {
     let pt = &frame.property_trees;
@@ -1108,21 +1135,25 @@ fn rebuild_single_icon_sprite(
     tmp_quads.clear();
     tmp_sprites.clear();
     tmp_images.clear();
+    tmp_slugs.clear();
     tmp_prims.clear();
     let mut tmp_gf = 0_u64;
     let (range, bounds) = try_build_element_sdf_foreground(
         element,
         frame.caret_visible,
         None,
+        target_is_linear_fp16,
         world_phys,
         is_axis_pos,
         clip_phys,
         rounded_clips_tmp,
         palette,
         atlas,
+        slug_cache,
         tmp_quads,
         tmp_sprites,
         tmp_images,
+        tmp_slugs,
         tmp_prims,
         &mut tmp_gf,
     )?;
@@ -1130,6 +1161,7 @@ fn rebuild_single_icon_sprite(
         || tmp_sprites.len() != 1
         || !tmp_quads.is_empty()
         || !tmp_images.is_empty()
+        || !tmp_slugs.is_empty()
         || tmp_gf != 0
     {
         return None;
@@ -1220,6 +1252,7 @@ pub(super) fn stage_payload(
     quads_arena: &[QuadInstance],
     sprites_arena: &[SpriteInstance],
     images_arena: &[ImageInstance],
+    slugs_arena: &[SlugGlyphInstance],
     backdrop_prims_arena: &[BackdropPrim],
     fg_prims_arena: &[ForegroundPrim],
     atlas: &mut SdfMaskAtlas,
@@ -1253,6 +1286,9 @@ pub(super) fn stage_payload(
                         out.push(StagedSdfDraw::Sprite(sp));
                     }
                     ForegroundPrim::Image(ii) => out.push(StagedSdfDraw::Image(images_arena[ii])),
+                    ForegroundPrim::SlugText(sli) => {
+                        out.push(StagedSdfDraw::SlugText(slugs_arena[sli]));
+                    }
                 }
             }
         }
@@ -1277,6 +1313,7 @@ pub(super) fn stage_opacity_group(
     quads_arena: &[QuadInstance],
     sprites_arena: &[SpriteInstance],
     images_arena: &[ImageInstance],
+    slugs_arena: &[SlugGlyphInstance],
     backdrop_prims_arena: &[BackdropPrim],
     fg_prims_arena: &[ForegroundPrim],
     atlas: &mut SdfMaskAtlas,
@@ -1293,6 +1330,7 @@ pub(super) fn stage_opacity_group(
             quads_arena,
             sprites_arena,
             images_arena,
+            slugs_arena,
             backdrop_prims_arena,
             fg_prims_arena,
             atlas,

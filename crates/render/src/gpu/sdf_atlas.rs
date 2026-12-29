@@ -54,14 +54,14 @@ const MAX_COLOR_PAGES: usize = 4;
 
 /// 轻量可变字体坐标存储（静态字体与 ≤4 轴可变字体零堆分配）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SmallCoords {
+pub(super) struct SmallCoords {
     inline: [i16; 4],
     len: u8,
     overflow: Option<Box<[i16]>>,
 }
 
 impl SmallCoords {
-    fn from_bits_slice(coords: &[i16]) -> Self {
+    pub(super) fn from_bits_slice(coords: &[i16]) -> Self {
         let mut inline = [0_i16; 4];
         if coords.len() <= 4 {
             inline[..coords.len()].copy_from_slice(coords);
@@ -1260,6 +1260,51 @@ impl SdfMaskAtlas {
         self.icon_cache.insert(key, slot);
         Some(slot)
     }
+}
+
+/// 将已落盘图集槽位的字形瓦片发射进前景精灵暂存缓冲并更新边界。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_atlas_glyph_sprite(
+    ar: AtlasRect,
+    px_floor: f64,
+    py_base: f64,
+    mode_flag: f32,
+    text_clip_phys: [f32; 4],
+    rounded_clips: &[([f32; 4], [f32; 4])],
+    color_f32: [f32; 4],
+    sprites: &mut Vec<super::sdf_pipeline::SpriteInstance>,
+    prims: &mut Vec<super::sdf_foreground::ForegroundPrim>,
+    text_stage_bounds: &mut [f32; 4],
+    overall: &mut [f32; 4],
+) -> Option<()> {
+    let gx0 = (px_floor as f32) + f32::from(ar.bearing_x);
+    let gy0 = (py_base as f32) + f32::from(ar.bearing_y);
+    let gw = f32::from(ar.w);
+    let gh = f32::from(ar.h);
+    let gb = [gx0, gy0, gx0 + gw, gy0 + gh];
+    let clipped = super::sdf_planner::intersect_rect4(gb, text_clip_phys);
+    if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
+        return Some(());
+    }
+    if !rounded_clips.is_empty()
+        && !super::sdf_backdrop::all_rounded_clips_contain(rounded_clips, gb, [0.0; 4])
+    {
+        return None;
+    }
+    *text_stage_bounds = super::sdf_planner::union_rect4(*text_stage_bounds, gb);
+    *overall = super::sdf_planner::union_rect4(*overall, clipped);
+    let si = sprites.len();
+    sprites.push(super::sdf_pipeline::SpriteInstance {
+        page_kind: ar.kind,
+        page: ar.page,
+        origin_axis_x: [gx0, gy0, gw, 0.0],
+        axis_y_flags: [0.0, gh, 0.0, mode_flag],
+        uv_rect: ar.uv_tight(),
+        clip_rect: text_clip_phys,
+        color: color_f32,
+    });
+    prims.push(super::sdf_foreground::ForegroundPrim::Sprite(si));
+    Some(())
 }
 
 /// 单色轮廓字形缺失分类。

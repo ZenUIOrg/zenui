@@ -118,6 +118,15 @@
       ]
     },
     {
+      "name": "slug_text",
+      "parts": ["sdf_common.wgsl", "slug_text.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_slug_text" },
+        { "stage": "fragment", "name": "fs_slug_text" }
+      ],
+      "samplers": []
+    },
+    {
       "name": "clip_mask",
       "parts": ["clip_mask.wgsl"],
       "entry_points": [

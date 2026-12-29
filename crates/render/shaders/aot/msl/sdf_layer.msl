@@ -247,6 +247,78 @@ float shape_coverage_clipped(
     return _e44;
 }
 
+float linear_to_srgb_channel(
+    float x
+) {
+    float c = metal::clamp(x, 0.0, 1.0);
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return (1.055 * metal::pow(c, 0.41666666)) - 0.055;
+}
+
+metal::float3 linear_to_srgb_vec3_(
+    metal::float3 v
+) {
+    float _e2 = linear_to_srgb_channel(v.x);
+    float _e4 = linear_to_srgb_channel(v.y);
+    float _e6 = linear_to_srgb_channel(v.z);
+    return metal::float3(_e2, _e4, _e6);
+}
+
+float tpdf_dither_8bit(
+    metal::float2 scene_px
+) {
+    metal::float2 p = metal::floor(scene_px);
+    float n1_ = metal::fract(52.982918 * metal::fract(metal::dot(p, metal::float2(0.06711056, 0.00583715))));
+    float n2_ = metal::fract(52.982918 * metal::fract(metal::dot(p + metal::float2(17.0, 31.0), metal::float2(0.06711056, 0.00583715))));
+    return (n1_ - n2_) * 0.0019607844;
+}
+
+metal::float4 apply_gradient_tpdf_dither(
+    metal::float4 pm,
+    metal::float2 scene_px_1,
+    float cov
+) {
+    bool local_8 = {};
+    bool local_9 = {};
+    bool local_10 = {};
+    bool local_11 = {};
+    if (!((cov < 0.999))) {
+        local_8 = pm.w <= 0.0001;
+    } else {
+        local_8 = true;
+    }
+    bool _e12 = local_8;
+    if (_e12) {
+        return pm;
+    }
+    float _e13 = tpdf_dither_8bit(scene_px_1);
+    float hi = pm.w - 0.0001;
+    if (pm.x > 0.0001) {
+        local_9 = pm.x < hi;
+    } else {
+        local_9 = false;
+    }
+    bool _e30 = local_9;
+    float r_6 = _e30 ? metal::clamp(pm.x + _e13, 0.0, pm.w) : pm.x;
+    if (pm.y > 0.0001) {
+        local_10 = pm.y < hi;
+    } else {
+        local_10 = false;
+    }
+    bool _e45 = local_10;
+    float g = _e45 ? metal::clamp(pm.y + _e13, 0.0, pm.w) : pm.y;
+    if (pm.z > 0.0001) {
+        local_11 = pm.z < hi;
+    } else {
+        local_11 = false;
+    }
+    bool _e60 = local_11;
+    float b_1 = _e60 ? metal::clamp(pm.z + _e13, 0.0, pm.w) : pm.z;
+    return metal::float4(r_6, g, b_1, pm.w);
+}
+
 struct vs_layer_blitInput {
     metal::float4 dst_rect [[attribute(0)]];
     metal::float4 uv_rect [[attribute(1)]];
@@ -267,11 +339,11 @@ vertex vs_layer_blitOutput vs_layer_blit(
     const LayerBlitVsIn in = { vi, {}, varyings.dst_rect, varyings.uv_rect, varyings.clip_rect_1, varyings.params };
     LayerBlitVsOut out = {};
     float u = static_cast<float>(in.vi & 1u);
-    float v = static_cast<float>((in.vi >> 1u) & 1u);
-    metal::float2 px_1 = metal::float2(metal::mix(in.dst_rect.x, in.dst_rect.z, u), metal::mix(in.dst_rect.y, in.dst_rect.w, v));
+    float v_1 = static_cast<float>((in.vi >> 1u) & 1u);
+    metal::float2 px_1 = metal::float2(metal::mix(in.dst_rect.x, in.dst_rect.z, u), metal::mix(in.dst_rect.y, in.dst_rect.w, v_1));
     metal::float4 _e24 = px_to_ndc(px_1, u_vp);
     out.position = _e24;
-    out.uv = metal::mix(in.uv_rect.xy, in.uv_rect.zw, metal::float2(u, v));
+    out.uv = metal::mix(in.uv_rect.xy, in.uv_rect.zw, metal::float2(u, v_1));
     out.clip_rect = in.clip_rect;
     out.opacity = in.params.x;
     LayerBlitVsOut _e37 = out;

@@ -31,6 +31,7 @@ mod sdf_image;
 mod sdf_opacity;
 mod sdf_pipeline;
 mod sdf_planner;
+mod slug_text;
 mod spandrel_lut;
 mod sparse_strips;
 #[cfg(not(windows))]
@@ -118,8 +119,10 @@ pub struct GpuRenderer {
     native_vector: Option<native_vector_engine::NativeVectorEngine>,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
-    /// 多页格式分离图集与隔离不透明度离屏池（声明在 `sdf_pipelines` 之前，确保析构时子 `BindGroupId` 先于父 `BindSlotLayoutId` 销毁）。
+    /// 多页格式分离图集、`Slug` 曲线分带缓存与隔离不透明度离屏池（均声明在 `sdf_pipelines` 之前，
+    /// 确保析构时子 `BindGroupId` 严格先于父 `BindSlotLayoutId` 销毁）。
     sdf_atlas: sdf_atlas::SdfMaskAtlas,
+    slug_cache: slug_text::SlugGlyphCache,
     sdf_opacity: sdf_opacity::SdfOpacityScratch,
     /// 原生 GPU 实例化 SDF 管线与复用规划缓冲。
     sdf_pipelines: Option<sdf_pipeline::SdfPipelines>,
@@ -129,6 +132,7 @@ pub struct GpuRenderer {
     last_sdf_stats: (u32, u32),
     last_sdf_sprites: u32,
     last_sdf_images: u32,
+    last_sdf_slugs: u32,
     last_sdf_draw_runs: u32,
     last_cmdc_culled: u32,
     last_shadow_ring_skipped: u32,
@@ -155,12 +159,14 @@ impl GpuRenderer {
             filter_pipelines: None,
             sdf_pipelines: None,
             sdf_atlas: sdf_atlas::SdfMaskAtlas::new(),
+            slug_cache: slug_text::SlugGlyphCache::new(),
             sdf_opacity: sdf_opacity::SdfOpacityScratch::new(),
             sdf_batches: sdf_pipeline::SdfBatchBuffers::default(),
             sdf_scratch: sdf_planner::SdfPlannerScratch::default(),
             last_sdf_stats: (0, 0),
             last_sdf_sprites: 0,
             last_sdf_images: 0,
+            last_sdf_slugs: 0,
             last_sdf_draw_runs: 0,
             last_cmdc_culled: 0,
             last_shadow_ring_skipped: 0,
@@ -199,10 +205,11 @@ impl GpuRenderer {
         if let Some(sdf) = self.sdf_pipelines.as_mut()
             && sdf.format() != next_gpu_fmt
         {
-            // 先释放引用旧 `vp_bgl` / `atlas_bgl` / `layer_bgl` 的子管线与绑定组，再销毁 `SdfPipelines`。
+            // 先释放引用旧 `vp_bgl` / `atlas_bgl` / `slug_bgl` / `layer_bgl` 的子管线与绑定组，再销毁 `SdfPipelines`。
             self.native_vector = None;
             self.images.clear_bind_groups(&self.backend);
             self.sdf_atlas.clear_gpu_for_layout_change();
+            self.slug_cache.clear_gpu_for_layout_change();
             self.sdf_opacity.clear_for_format_change();
             self.sdf_pipelines = None;
         }
@@ -214,6 +221,7 @@ impl GpuRenderer {
         self.last_sdf_stats = (0, 0);
         self.last_sdf_sprites = 0;
         self.last_sdf_images = 0;
+        self.last_sdf_slugs = 0;
         self.last_sdf_draw_runs = 0;
         self.last_cmdc_culled = 0;
         self.last_shadow_ring_skipped = 0;
@@ -235,6 +243,16 @@ impl GpuRenderer {
     /// 返回最近一帧原生 GPU `sdf_image` 管线发出的 2D 图像实例数（诊断与回归验证用）。
     pub const fn last_sdf_image_count(&self) -> u32 {
         self.last_sdf_images
+    }
+
+    /// 返回最近一帧原生 GPU 公有领域 `Slug` 二次贝塞尔文本管线发出的字形实例数（诊断与回归验证用）。
+    pub const fn last_sdf_slug_count(&self) -> u32 {
+        self.last_sdf_slugs
+    }
+
+    /// 返回 `Slug` 曲线分带缓存统计 `(cached_glyphs, cached_curves, budget_throttles_total)`（诊断与回归验证用）。
+    pub fn slug_cache_stats(&self) -> (usize, usize, u64) {
+        self.slug_cache.stats()
     }
 
     /// 返回三类格式分离图集当前页数 `(mask_r8, lcd_rgba8, color_rgba8)`（诊断与回归验证用）。
@@ -355,14 +373,17 @@ impl GpuRenderer {
         clear_rgba: [u8; 4],
         need_scissor_clear: bool,
     ) -> PreparedSdfGpuResources {
-        let (atlas_bgl, layer_bgl) = {
+        let (atlas_bgl, slug_bgl, layer_bgl) = {
             let sdf = self
                 .sdf_pipelines
                 .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
-            (sdf.atlas_bgl(), sdf.layer_bgl())
+            (sdf.atlas_bgl(), sdf.slug_bgl(), sdf.layer_bgl())
         };
         if self.sdf_batches.total_sprites() > 0 {
             self.sdf_atlas.flush_to_gpu(&self.backend, atlas_bgl);
+        }
+        if self.sdf_batches.total_slugs() > 0 {
+            self.slug_cache.flush_to_gpu(&self.backend, slug_bgl);
         }
         let image_bgs = if self.sdf_batches.total_images() > 0 {
             let samplers = self.sdf_atlas.ensure_shared_samplers(&self.backend);
@@ -451,6 +472,7 @@ impl GpuRenderer {
             partial,
             is_partial_main,
             &mut self.sdf_atlas,
+            &mut self.slug_cache,
             &mut self.sdf_opacity,
             &mut self.sdf_scratch,
             &mut self.sdf_batches,
@@ -488,6 +510,7 @@ impl GpuRenderer {
         );
         self.last_sdf_sprites = self.sdf_batches.total_sprites();
         self.last_sdf_images = self.sdf_batches.total_images();
+        self.last_sdf_slugs = self.sdf_batches.total_slugs();
         self.last_sdf_draw_runs = self.sdf_batches.draw_run_count();
         self.last_cmdc_culled = plan.culling_stats.cmdc_culled_draws;
         self.last_shadow_ring_skipped = plan.culling_stats.shadow_ring_skipped;
@@ -526,7 +549,8 @@ impl GpuRenderer {
             need_scissor_clear,
         );
         let layer_bg = opacity_gpu.map(|(_, bg, _)| bg);
-        let bg_clear = sdf_pipeline::premul_clear_color(palette.background);
+        let slug_bg = self.slug_cache.bind_group();
+        let bg_clear = sdf_pipeline::premul_clear_color_for_format(palette.background, gpu_fmt);
         let has_pre = self.sdf_batches.has_pre();
         let has_post = self.sdf_batches.has_post();
         let pre_handles_clear = has_pre || !has_post;
@@ -541,6 +565,7 @@ impl GpuRenderer {
                     &self.sdf_batches.opacity_runs,
                     &self.sdf_atlas,
                     &image_bgs,
+                    slug_bg,
                 );
             }
             if let Some(rects) = clear_rects {
@@ -553,6 +578,7 @@ impl GpuRenderer {
                     &self.sdf_batches.post_runs,
                     &self.sdf_atlas,
                     &image_bgs,
+                    slug_bg,
                     layer_bg,
                 );
             } else {
@@ -565,6 +591,7 @@ impl GpuRenderer {
                         &self.sdf_batches.pre_runs,
                         &self.sdf_atlas,
                         &image_bgs,
+                        slug_bg,
                         layer_bg,
                     );
                 }
@@ -578,6 +605,7 @@ impl GpuRenderer {
                         &self.sdf_batches.post_runs,
                         &self.sdf_atlas,
                         &image_bgs,
+                        slug_bg,
                         layer_bg,
                     );
                 }
@@ -702,8 +730,9 @@ impl GpuRenderer {
             )
             .min(device_max);
 
-        // 单帧仅推进一次图集帧号并复位原生引擎单调槽位/退役资源，确保跨离屏分派与主通道同帧钉扎不驱逐。
+        // 单帧仅推进一次图集帧号与 `Slug` 流控计数，并复位原生引擎单调槽位/退役资源，确保跨离屏分派与主通道同帧钉扎不驱逐。
         self.sdf_atlas.begin_frame();
+        self.slug_cache.begin_frame();
         if let Some(nv) = self.native_vector.as_mut() {
             nv.begin_frame();
         }
@@ -903,8 +932,9 @@ impl GpuRenderer {
             )
             .min(device_max);
 
-        // 单帧严格推进一次图集帧号并复位原生引擎单调槽位/退役资源。
+        // 单帧严格推进一次图集帧号与 `Slug` 流控计数，并复位原生引擎单调槽位/退役资源。
         self.sdf_atlas.begin_frame();
+        self.slug_cache.begin_frame();
         if let Some(nv) = self.native_vector.as_mut() {
             nv.begin_frame();
         }

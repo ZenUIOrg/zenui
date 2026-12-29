@@ -64,12 +64,20 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     }
 
     let mode = in.extra.x;
-    // Mode 2.0: 2-stop sRGB 预乘线性渐变。
+    // Mode 2.0: 2-stop sRGB 预乘线性渐变（对平滑内部像素施加时域稳定 IGN TPDF 抖动，排除常量渐变与细边）。
     if mode > 1.5 && mode < 2.5 {
         let t = clamp(dot(pos, in.extra.yz) - in.extra.w, 0.0, 1.0);
         let c0_pm = vec4<f32>(in.bg_color.rgb * in.bg_color.a, in.bg_color.a);
         let c1_pm = vec4<f32>(in.border_or_bg2.rgb * in.border_or_bg2.a, in.border_or_bg2.a);
-        return mix(c0_pm, c1_pm, t) * (cov_outer * clip_m);
+        let grad_pm = mix(c0_pm, c1_pm, t);
+        let eff_cov = cov_outer * clip_m;
+        let is_varying = any(abs(c1_pm.rgb - c0_pm.rgb) > vec3<f32>(1e-4));
+        let dithered = select(
+            grad_pm,
+            apply_gradient_tpdf_dither(grad_pm, pos + u_vp.origin_clip_offset.xy, eff_cov),
+            is_varying,
+        );
+        return dithered * eff_cov;
     }
 
     let bw = in.border_widths;

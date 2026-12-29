@@ -35,20 +35,26 @@ use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
 use super::atlas_pool::MAX_TILE_DIM;
 use super::sdf_atlas::{
-    AtlasRect, AtlasSlot, ColorGlyphSlot, GlyphSmoothingMode, MonoGlyphMiss, SdfMaskAtlas,
+    AtlasSlot, ColorGlyphSlot, GlyphSmoothingMode, MonoGlyphMiss, SdfMaskAtlas,
+    push_atlas_glyph_sprite,
 };
 use super::sdf_backdrop::all_rounded_clips_contain;
 use super::sdf_image::{ImageInstance, emit_image_foreground};
-use super::sdf_pipeline::{QuadInstance, SpriteInstance};
-use super::sdf_planner::{circular_phys_radii, intersect_rect4, rgba_to_f32, union_rect4};
+use super::sdf_pipeline::{QuadInstance, SpriteInstance, rgba_to_target_f32};
+use super::sdf_planner::{circular_phys_radii, intersect_rect4, union_rect4};
+use super::slug_text::{
+    AxisSlugEmit, SLUG_PPEM_THRESHOLD, SLUG_VARIABLE_FONT_MIN_PPEM, SlugGlyphCache,
+    SlugGlyphInstance, emit_rotated_slug_text, try_emit_axis_aligned_slug_glyph,
+};
 use super::{RenderPalette, resolve_color};
 
-/// 单条有序前景 SDF 原语索引（指向规划器复用的 `quads_arena` / `sprites_arena` / `images_arena`）。
+/// 单条有序前景 SDF 原语索引（指向规划器复用的 `quads_arena` / `sprites_arena` / `images_arena` / `slugs_arena`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ForegroundPrim {
     Quad(usize),
     Sprite(usize),
     Image(usize),
+    SlugText(usize),
 }
 
 /// 尝试将元素的前景完整降级为原生 GPU SDF 原语序列；失败时无损回滚全部暂存槽位。
@@ -57,42 +63,50 @@ pub(super) fn try_build_element_sdf_foreground(
     element: &PaintElement,
     caret_visible: bool,
     lcd_is_bgr: Option<bool>,
+    target_is_linear_fp16: bool,
     world_phys: [f32; 6],
     is_axis_aligned_positive: bool,
     clip_phys: [f32; 4],
     rounded_clips: &[([f32; 4], [f32; 4])],
     palette: RenderPalette,
     atlas: &mut SdfMaskAtlas,
+    slug_cache: &mut SlugGlyphCache,
     quads_arena: &mut Vec<QuadInstance>,
     sprites_arena: &mut Vec<SpriteInstance>,
     images_arena: &mut Vec<ImageInstance>,
+    slugs_arena: &mut Vec<SlugGlyphInstance>,
     prims_arena: &mut Vec<ForegroundPrim>,
     glyph_fallbacks: &mut u64,
 ) -> Option<(Range<usize>, [f32; 4])> {
     let q_start = quads_arena.len();
     let s_start = sprites_arena.len();
     let i_start = images_arena.len();
+    let sl_start = slugs_arena.len();
     let p_start = prims_arena.len();
     let gf_start = *glyph_fallbacks;
     let Some(overall) = try_build_element_sdf_foreground_inner(
         element,
         caret_visible,
         lcd_is_bgr,
+        target_is_linear_fp16,
         world_phys,
         is_axis_aligned_positive,
         clip_phys,
         rounded_clips,
         palette,
         atlas,
+        slug_cache,
         quads_arena,
         sprites_arena,
         images_arena,
+        slugs_arena,
         prims_arena,
         glyph_fallbacks,
     ) else {
         quads_arena.truncate(q_start);
         sprites_arena.truncate(s_start);
         images_arena.truncate(i_start);
+        slugs_arena.truncate(sl_start);
         prims_arena.truncate(p_start);
         *glyph_fallbacks = gf_start;
         return None;
@@ -105,15 +119,18 @@ fn try_build_element_sdf_foreground_inner(
     element: &PaintElement,
     caret_visible: bool,
     lcd_is_bgr: Option<bool>,
+    target_is_linear_fp16: bool,
     world_phys: [f32; 6],
     is_axis_aligned_positive: bool,
     clip_phys: [f32; 4],
     rounded_clips: &[([f32; 4], [f32; 4])],
     palette: RenderPalette,
     atlas: &mut SdfMaskAtlas,
+    slug_cache: &mut SlugGlyphCache,
     quads: &mut Vec<QuadInstance>,
     sprites: &mut Vec<SpriteInstance>,
     images: &mut Vec<ImageInstance>,
+    slugs: &mut Vec<SlugGlyphInstance>,
     prims: &mut Vec<ForegroundPrim>,
     glyph_fallbacks: &mut u64,
 ) -> Option<[f32; 4]> {
@@ -127,11 +144,12 @@ fn try_build_element_sdf_foreground_inner(
         f32::NEG_INFINITY,
     ];
 
-    // 旋转/镜像正交变换只允许纯单色图标叶节点（覆盖 `animate-spin` 与 `rtl:-scale-x-100`）。
+    // 旋转/斜切/镜像变换支持两类纯前景内联降级：
+    // 1. 纯单色矢量图标叶节点（覆盖 `animate-spin` 与 `rtl:-scale-x-100`）；
+    // 2. 纯单色矢量文本叶节点（经公有领域 `Slug` GPU 二次贝塞尔曲线管线内联绘制）。
     if !is_axis_aligned_positive {
         if element.checkbox_native_indicator
             || element.image.is_some()
-            || !element.text.is_empty()
             || !element.decorations.is_empty()
             || !element.propagated_decorations.is_empty()
             || element.caret.is_some()
@@ -139,21 +157,41 @@ fn try_build_element_sdf_foreground_inner(
         {
             return None;
         }
-        let icon = element.icon.as_ref()?;
-        let icon_bounds = emit_icon_sprite(
-            icon,
-            world_phys,
-            false,
-            clip_phys,
-            rounded_clips,
-            style,
-            visuals,
-            palette,
-            atlas,
-            sprites,
-            prims,
-        )?;
-        return Some(icon_bounds);
+        if let Some(icon) = element.icon.as_ref() {
+            if !element.text.is_empty() {
+                return None;
+            }
+            return emit_icon_sprite(
+                icon,
+                world_phys,
+                false,
+                target_is_linear_fp16,
+                clip_phys,
+                rounded_clips,
+                style,
+                visuals,
+                palette,
+                atlas,
+                sprites,
+                prims,
+            );
+        }
+        if !element.text.is_empty() {
+            return emit_rotated_slug_text(
+                element,
+                style,
+                visuals,
+                world_phys,
+                target_is_linear_fp16,
+                clip_phys,
+                rounded_clips,
+                palette,
+                slug_cache,
+                slugs,
+                prims,
+            );
+        }
+        return None;
     }
 
     let sx = a;
@@ -209,7 +247,7 @@ fn try_build_element_sdf_foreground_inner(
                         clip_rect: clip_phys,
                         radii: [0.0; 4],
                         border_widths: [0.0; 4],
-                        bg_color: rgba_to_f32(accent),
+                        bg_color: rgba_to_target_f32(accent, target_is_linear_fp16),
                         border_or_bg2: [0.0; 4],
                         extra: [0.0; 4],
                     },
@@ -224,6 +262,7 @@ fn try_build_element_sdf_foreground_inner(
             icon,
             world_phys,
             true,
+            target_is_linear_fp16,
             clip_phys,
             rounded_clips,
             style,
@@ -343,7 +382,7 @@ fn try_build_element_sdf_foreground_inner(
                         quads,
                         prims,
                         &mut overall,
-                        solid_quad(b, text_clip_phys, palette.accent),
+                        solid_quad(b, text_clip_phys, palette.accent, target_is_linear_fp16),
                     )?;
                 }
                 _ => {}
@@ -414,7 +453,7 @@ fn try_build_element_sdf_foreground_inner(
                     quads,
                     prims,
                     &mut overall,
-                    solid_quad(b, text_clip_phys, selection_bg),
+                    solid_quad(b, text_clip_phys, selection_bg, target_is_linear_fp16),
                 )?;
             }
         }
@@ -450,7 +489,7 @@ fn try_build_element_sdf_foreground_inner(
                             clip_rect: text_clip_phys,
                             radii: c_radii,
                             border_widths: [0.0; 4],
-                            bg_color: rgba_to_f32(bg),
+                            bg_color: rgba_to_target_f32(bg, target_is_linear_fp16),
                             border_or_bg2: [0.0; 4],
                             extra: [0.0; 4],
                         },
@@ -471,6 +510,7 @@ fn try_build_element_sdf_foreground_inner(
                     dr,
                     draw_rgba,
                     draw.style,
+                    target_is_linear_fp16,
                     sx,
                     sy,
                     tx,
@@ -502,7 +542,7 @@ fn try_build_element_sdf_foreground_inner(
                                 quads,
                                 prims,
                                 &mut overall,
-                                solid_quad(b, text_clip_phys, text_rgba),
+                                solid_quad(b, text_clip_phys, text_rgba, target_is_linear_fp16),
                             )?;
                         }
                     }
@@ -513,6 +553,7 @@ fn try_build_element_sdf_foreground_inner(
                             dr,
                             dec_color,
                             dec_style,
+                            target_is_linear_fp16,
                             sx,
                             sy,
                             tx,
@@ -532,7 +573,10 @@ fn try_build_element_sdf_foreground_inner(
                 }
             }
 
-            // 文本阴影与字形 run（覆盖单色轮廓、`FontEmbolden`、缺字豆腐块与 COLR/CBDT/sbix 彩色字形）。
+            // 文本阴影与双轨字形 run：
+            // - Path A（`<= 64 ppem`）：多页格式分离 `MaskR8` / 能量守恒双源 `LcdRgba8`（极性 Stem Darkening LUT）
+            //   + `ColorRgba8` 原生 `CBDT`/`CBLC`/`sbix`/`COLR`；
+            // - Path B（`> 64 ppem`、可变字体 `>= 24 ppem` 或非等比缩放单色轮廓）：公有领域 `Slug` GPU 二次贝塞尔曲线。
             if !element.text.is_empty() {
                 let active_shadows = if let Some(ph) = placeholder_override
                     && ph.text_shadows_explicit
@@ -544,24 +588,34 @@ fn try_build_element_sdf_foreground_inner(
                 if active_shadows.is_some_and(|sh| sh.iter().any(|layer| layer.color.0[3] > 0)) {
                     return None;
                 }
-                if !uniform_scale {
-                    return None;
-                }
                 if text_rgba[3] > 0 {
-                    let color_f32 = rgba_to_f32(text_rgba);
+                    let color_f32 = rgba_to_target_f32(text_rgba, target_is_linear_fp16);
                     for run in element.text.iter() {
                         if run.font_size() <= 0.0 {
                             continue;
                         }
-                        let phys_size = run.font_size() * sx;
+                        let phys_size = run.font_size() * sx.max(sy);
                         if !(phys_size.is_finite() && phys_size > 0.0) {
                             return None;
                         }
                         let format = run.color_glyph_format();
-                        if format == ColorGlyphFormat::Monochrome && phys_size > 256.0 {
+                        let smoothing = GlyphSmoothingMode::from_style(run.font_smoothing());
+                        let coords = run.normalized_coords();
+                        let prefer_slug = format == ColorGlyphFormat::Monochrome
+                            && smoothing != GlyphSmoothingMode::Aliased
+                            && (!uniform_scale
+                                || phys_size > SLUG_PPEM_THRESHOLD
+                                || (!coords.is_empty()
+                                    && phys_size >= SLUG_VARIABLE_FONT_MIN_PPEM));
+                        if !uniform_scale && !prefer_slug {
                             return None;
                         }
-                        let smoothing = GlyphSmoothingMode::from_style(run.font_smoothing());
+                        if format == ColorGlyphFormat::Monochrome
+                            && !prefer_slug
+                            && phys_size > 256.0
+                        {
+                            return None;
+                        }
                         let raw_skew = run.skew_degrees();
                         let skew_tan = if raw_skew.is_finite() && raw_skew != 0.0 {
                             let clamped = raw_skew
@@ -577,7 +631,12 @@ fn try_build_element_sdf_foreground_inner(
                         } else {
                             0.0
                         };
-                        let coords = run.normalized_coords();
+                        let embolden_em = if run.embolden() {
+                            (crate::paint::font_embolden_logical_amount(run.font_size())
+                                / f64::from(run.font_size())) as f32
+                        } else {
+                            0.0
+                        };
                         for &glyph in run.glyphs() {
                             let px = f64::from(glyph.x) * f64::from(sx) + f64::from(tx);
                             let py = f64::from(glyph.y) * f64::from(sy) + f64::from(ty);
@@ -594,6 +653,53 @@ fn try_build_element_sdf_foreground_inner(
                             };
 
                             if format == ColorGlyphFormat::Monochrome {
+                                if prefer_slug {
+                                    match try_emit_axis_aligned_slug_glyph(
+                                        run,
+                                        glyph,
+                                        world_phys,
+                                        skew_tan,
+                                        embolden_em,
+                                        coords,
+                                        text_clip_phys,
+                                        rounded_clips,
+                                        color_f32,
+                                        slug_cache,
+                                        slugs,
+                                        prims,
+                                        &mut text_stage_bounds,
+                                        &mut overall,
+                                    ) {
+                                        AxisSlugEmit::Handled => continue,
+                                        AxisSlugEmit::NoOutline => {
+                                            *glyph_fallbacks += 1;
+                                            emit_tofu_sprite(
+                                                run,
+                                                glyph,
+                                                sx,
+                                                sy,
+                                                tx,
+                                                ty,
+                                                text_clip_phys,
+                                                rounded_clips,
+                                                color_f32,
+                                                atlas,
+                                                sprites,
+                                                prims,
+                                                &mut text_stage_bounds,
+                                                &mut overall,
+                                            )?;
+                                            continue;
+                                        }
+                                        AxisSlugEmit::BudgetThrottled => {
+                                            if !uniform_scale || phys_size > 256.0 {
+                                                return None;
+                                            }
+                                        }
+                                        AxisSlugEmit::FallbackElement => return None,
+                                    }
+                                }
+
                                 let use_lcd = lcd_is_bgr
                                     .filter(|_| smoothing == GlyphSmoothingMode::HintedSmooth);
                                 let glyph_res = if use_lcd.is_some() {
@@ -622,8 +728,11 @@ fn try_build_element_sdf_foreground_inner(
                                 match glyph_res {
                                     Ok(AtlasSlot::Empty) => continue,
                                     Ok(AtlasSlot::Occupied(ar)) => {
-                                        let mode_flag = if use_lcd == Some(true) {
-                                            1.0_f32
+                                        // 3-bit LCD 模式编码：bit 0 = is_bgr, bit 1 = is_linear_fp16, bit 2 = stem_darkening_contrast。
+                                        let mode_flag = if let Some(is_bgr) = use_lcd {
+                                            4.0_f32
+                                                + if is_bgr { 1.0 } else { 0.0 }
+                                                + if target_is_linear_fp16 { 2.0 } else { 0.0 }
                                         } else {
                                             0.0_f32
                                         };
@@ -848,7 +957,12 @@ fn try_build_element_sdf_foreground_inner(
                         quads,
                         prims,
                         &mut overall,
-                        solid_quad(caret_bounds, text_clip_phys, caret_rgba),
+                        solid_quad(
+                            caret_bounds,
+                            text_clip_phys,
+                            caret_rgba,
+                            target_is_linear_fp16,
+                        ),
                     )?;
                 }
             }
@@ -914,7 +1028,7 @@ fn try_build_element_sdf_foreground_inner(
                         radii: out_radii,
                         border_widths: [phys_w_y, phys_w_x, phys_w_y, phys_w_x],
                         bg_color: [0.0; 4],
-                        border_or_bg2: rgba_to_f32(outline_rgba),
+                        border_or_bg2: rgba_to_target_f32(outline_rgba, target_is_linear_fp16),
                         extra: [extra_mode, 0.0, 0.0, 0.0],
                     },
                 )?;
@@ -1011,6 +1125,7 @@ fn emit_icon_sprite(
     icon: &IconElement,
     world_phys: [f32; 6],
     is_axis_aligned_positive: bool,
+    target_is_linear_fp16: bool,
     clip_phys: [f32; 4],
     rounded_clips: &[([f32; 4], [f32; 4])],
     style: ResolvedStyle,
@@ -1131,52 +1246,10 @@ fn emit_icon_sprite(
         axis_y_flags: [axis_y[0], axis_y[1], use_linear, 0.0],
         uv_rect,
         clip_rect: clip_phys,
-        color: rgba_to_f32(icon_rgba),
+        color: rgba_to_target_f32(icon_rgba, target_is_linear_fp16),
     });
     prims.push(ForegroundPrim::Sprite(si));
     Some(clipped)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_atlas_glyph_sprite(
-    ar: AtlasRect,
-    px_floor: f64,
-    py_base: f64,
-    mode_flag: f32,
-    text_clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
-    color_f32: [f32; 4],
-    sprites: &mut Vec<SpriteInstance>,
-    prims: &mut Vec<ForegroundPrim>,
-    text_stage_bounds: &mut [f32; 4],
-    overall: &mut [f32; 4],
-) -> Option<()> {
-    let gx0 = (px_floor as f32) + f32::from(ar.bearing_x);
-    let gy0 = (py_base as f32) + f32::from(ar.bearing_y);
-    let gw = f32::from(ar.w);
-    let gh = f32::from(ar.h);
-    let gb = [gx0, gy0, gx0 + gw, gy0 + gh];
-    let clipped = intersect_rect4(gb, text_clip_phys);
-    if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
-        return Some(());
-    }
-    if !rounded_clips.is_empty() && !all_rounded_clips_contain(rounded_clips, gb, [0.0; 4]) {
-        return None;
-    }
-    *text_stage_bounds = union_rect4(*text_stage_bounds, gb);
-    *overall = union_rect4(*overall, clipped);
-    let si = sprites.len();
-    sprites.push(SpriteInstance {
-        page_kind: ar.kind,
-        page: ar.page,
-        origin_axis_x: [gx0, gy0, gw, 0.0],
-        axis_y_flags: [0.0, gh, 0.0, mode_flag],
-        uv_rect: ar.uv_tight(),
-        clip_rect: text_clip_phys,
-        color: color_f32,
-    });
-    prims.push(ForegroundPrim::Sprite(si));
-    Some(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1315,6 +1388,7 @@ fn emit_decoration_quads(
     dec_rect: KurboRect,
     paint: [u8; 4],
     dec_style: TextDecorationStyleVal,
+    target_is_linear_fp16: bool,
     sx: f32,
     sy: f32,
     tx: f32,
@@ -1348,7 +1422,7 @@ fn emit_decoration_quads(
         if clipped[2] > clipped[0] && clipped[3] > clipped[1] {
             *overall = union_rect4(*overall, clipped);
             let qi = quads.len();
-            quads.push(solid_quad(b, text_clip_phys, paint));
+            quads.push(solid_quad(b, text_clip_phys, paint, target_is_linear_fp16));
             prims.push(ForegroundPrim::Quad(qi));
         }
         Some(())
@@ -1394,13 +1468,18 @@ fn map_kurbo_rect(r: KurboRect, sx: f32, sy: f32, tx: f32, ty: f32) -> [f32; 4] 
 }
 
 #[inline]
-fn solid_quad(bounds: [f32; 4], clip_rect: [f32; 4], rgba: [u8; 4]) -> QuadInstance {
+fn solid_quad(
+    bounds: [f32; 4],
+    clip_rect: [f32; 4],
+    rgba: [u8; 4],
+    target_is_linear_fp16: bool,
+) -> QuadInstance {
     QuadInstance {
         bounds,
         clip_rect,
         radii: [0.0; 4],
         border_widths: [0.0; 4],
-        bg_color: rgba_to_f32(rgba),
+        bg_color: rgba_to_target_f32(rgba, target_is_linear_fp16),
         border_or_bg2: [0.0; 4],
         extra: [0.0; 4],
     }

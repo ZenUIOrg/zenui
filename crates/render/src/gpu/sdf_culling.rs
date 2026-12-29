@@ -19,6 +19,7 @@ use super::sdf_pipeline::{
     SpriteInstance,
 };
 use super::sdf_planner::intersect_rect4;
+use super::slug_text::SlugGlyphInstance;
 
 /// CDBR 单窗口最大节点数；超限时自动按窗口边界冲刷，兼顾 98%+ 合批压缩率与微秒级有界时延。
 const CDBR_WINDOW_SIZE: usize = 256;
@@ -509,9 +510,10 @@ pub(super) enum CdbrBatchKey {
     LayerBlit = 5,
     Image = 6,
     Sprite = 7,
+    SlugText = 8,
 }
 
-const CDBR_KEY_COUNT: usize = 8;
+const CDBR_KEY_COUNT: usize = 9;
 
 /// 进入 CMDC + CDBR 调度流水线的单个 SDF 原始绘制原语（或显式屏障）。
 #[derive(Clone, Copy, Debug)]
@@ -520,6 +522,7 @@ pub(super) enum StagedSdfDraw {
     Shadow(ShadowInstance),
     Sprite(SpriteInstance),
     Image(ImageInstance),
+    SlugText(SlugGlyphInstance),
     LayerBlit(LayerBlitInstance),
     /// 显式冲突屏障（如回读域 / 跨效应边界）：禁止任意原语跨屏障重排或跨屏障剔除。
     Barrier {
@@ -535,6 +538,7 @@ impl StagedSdfDraw {
             Self::Shadow(s) => pad_1px(split_shadow_bounds(s).shadow_ring_bounds),
             Self::Sprite(sp) => pad_1px(intersect_rect4(sprite_aabb(sp), sp.clip_rect)),
             Self::Image(img) => pad_1px(intersect_rect4(img.bounds, img.clip_rect)),
+            Self::SlugText(sl) => pad_1px(intersect_rect4(slug_aabb(sl), sl.clip_rect)),
             Self::LayerBlit(lb) => pad_1px(intersect_rect4(lb.dst_rect, lb.clip_rect)),
             Self::Barrier { readback_domain } => pad_1px(*readback_domain),
         }
@@ -555,6 +559,7 @@ impl StagedSdfDraw {
             }),
             Self::Sprite(_) => Some(CdbrBatchKey::Sprite),
             Self::Image(_) => Some(CdbrBatchKey::Image),
+            Self::SlugText(_) => Some(CdbrBatchKey::SlugText),
             Self::LayerBlit(_) => Some(CdbrBatchKey::LayerBlit),
             Self::Barrier { .. } => None,
         }
@@ -570,6 +575,21 @@ fn pad_1px(r: [f32; 4]) -> [f32; 4] {
         return [0.0; 4];
     }
     [r[0] - 1.0, r[1] - 1.0, r[2] + 1.0, r[3] + 1.0]
+}
+
+#[inline]
+fn slug_aabb(sl: &SlugGlyphInstance) -> [f32; 4] {
+    let ox = sl.origin_axis_x[0];
+    let oy = sl.origin_axis_x[1];
+    let ax = sl.origin_axis_x[2];
+    let ay = sl.origin_axis_x[3];
+    let bx = sl.axis_y_pad[0];
+    let by = sl.axis_y_pad[1];
+    let x0 = ox.min(ox + ax).min(ox + bx).min(ox + ax + bx);
+    let y0 = oy.min(oy + ay).min(oy + by).min(oy + ay + by);
+    let x1 = ox.max(ox + ax).max(ox + bx).max(ox + ax + bx);
+    let y1 = oy.max(oy + ay).max(oy + by).max(oy + ay + by);
+    [x0, y0, x1, y1]
 }
 
 #[inline]
@@ -700,6 +720,7 @@ impl CdbrScheduler {
                     StagedSdfDraw::Shadow(_)
                     | StagedSdfDraw::Sprite(_)
                     | StagedSdfDraw::Image(_)
+                    | StagedSdfDraw::SlugText(_)
                     | StagedSdfDraw::LayerBlit(_) => {
                         let b = draw.influence_bounds();
                         if self.dominance.is_fully_occluded(b, vp_w, vp_h) {
@@ -874,6 +895,7 @@ fn emit_single_staged(draw: &StagedSdfDraw, target: SdfPassTarget, batches: &mut
         StagedSdfDraw::Shadow(s) => batches.push_shadow_to(target, s),
         StagedSdfDraw::Sprite(sp) => batches.push_sprite_to(target, sp),
         StagedSdfDraw::Image(img) => batches.push_image_to(target, img),
+        StagedSdfDraw::SlugText(sl) => batches.push_slug_to(target, sl),
         StagedSdfDraw::LayerBlit(lb) => batches.push_layer_blit_to(target, lb),
         StagedSdfDraw::Barrier { .. } => {}
     }
