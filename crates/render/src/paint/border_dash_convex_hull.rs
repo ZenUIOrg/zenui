@@ -11,7 +11,7 @@
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use vello_common::kurbo::{
-    CubicBez, ParamCurve, ParamCurveArclen, ParamCurveDeriv, Point as KurboPoint,
+    BezPath, CubicBez, ParamCurve, ParamCurveArclen, ParamCurveDeriv, Point as KurboPoint,
     Rect as KurboRect, Vec2,
 };
 
@@ -725,16 +725,7 @@ impl InnerHull {
                 }
                 1 => {
                     let v = KurboPoint::new(*x_max, *y_mid);
-                    let d = p - v;
-                    let raw = if d.hypot2() > 1e-20 {
-                        d.y.atan2(d.x)
-                    } else if let Some(dir) = pinch_dir
-                        && dir.hypot2() > 1e-20
-                    {
-                        dir.y.atan2(dir.x)
-                    } else {
-                        hint_phi
-                    };
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi);
                     InnerHit {
                         q: v,
                         s_in: segs[0].s1,
@@ -758,16 +749,7 @@ impl InnerHull {
                 }
                 _ => {
                     let v = KurboPoint::new(*x_min, *y_mid);
-                    let d = p - v;
-                    let raw = if d.hypot2() > 1e-20 {
-                        d.y.atan2(d.x)
-                    } else if let Some(dir) = pinch_dir
-                        && dir.hypot2() > 1e-20
-                    {
-                        dir.y.atan2(dir.x)
-                    } else {
-                        hint_phi
-                    };
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi);
                     InnerHit {
                         q: v,
                         s_in: *total_in_len,
@@ -791,16 +773,7 @@ impl InnerHull {
                 0 => {
                     // 顶端点分成左右两半：`s_in = 0`（起点右半，phi ∈ [-π/2, 0]）与 `s_in = total`（环尾左半，phi ∈ [π, 3π/2]）。
                     let v = KurboPoint::new(*x_mid, *y_min);
-                    let d = p - v;
-                    let raw = if d.hypot2() > 1e-20 {
-                        d.y.atan2(d.x)
-                    } else if let Some(dir) = pinch_dir
-                        && dir.hypot2() > 1e-20
-                    {
-                        dir.y.atan2(dir.x)
-                    } else {
-                        hint_phi
-                    };
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi);
                     let phi = unwrap_phi_near(raw, hint_phi);
                     let at_end = phi > FRAC_PI_2;
                     InnerHit {
@@ -826,16 +799,7 @@ impl InnerHull {
                 }
                 2 => {
                     let v = KurboPoint::new(*x_mid, *y_max);
-                    let d = p - v;
-                    let raw = if d.hypot2() > 1e-20 {
-                        d.y.atan2(d.x)
-                    } else if let Some(dir) = pinch_dir
-                        && dir.hypot2() > 1e-20
-                    {
-                        dir.y.atan2(dir.x)
-                    } else {
-                        hint_phi
-                    };
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi);
                     InnerHit {
                         q: v,
                         s_in: segs[0].s1,
@@ -859,12 +823,7 @@ impl InnerHull {
                 }
             },
             (Self::Point { center }, InnerTarget::PointCenter) => {
-                let d = p - *center;
-                let raw = if d.hypot2() > 1e-20 {
-                    d.y.atan2(d.x)
-                } else {
-                    hint_phi
-                };
+                let raw = resolve_pinch_angle(p, *center, pinch_dir, hint_phi);
                 InnerHit {
                     q: *center,
                     s_in: 0.0,
@@ -876,6 +835,71 @@ impl InnerHull {
             }
             _ => unreachable!("InnerTarget always matches InnerHull variant"),
         }
+    }
+}
+
+/// 退化捏点（`HSeg`/`VSeg`/`Point`）处的径向法向角求解：当 `p` 与捏点 `v` 重合于相对尺度容差内时，
+/// 沿外曲线单侧切线 `pinch_dir` 求极限角，保证 `s(t)` 连续单调且无尺度漂移。
+#[inline]
+fn resolve_pinch_angle(
+    p: KurboPoint,
+    v: KurboPoint,
+    pinch_dir: Option<Vec2>,
+    hint_phi: f64,
+) -> f64 {
+    let d = p - v;
+    let scale = v.x.abs().max(v.y.abs()).max(1.0);
+    let tol2 = (1e-10 * scale).powi(2).max(1e-20);
+    if d.hypot2() > tol2 {
+        d.y.atan2(d.x)
+    } else if let Some(dir) = pinch_dir
+        && dir.hypot2() > 1e-20
+    {
+        dir.y.atan2(dir.x)
+    } else {
+        hint_phi
+    }
+}
+
+/// 曲线在起点（`at_start = true`，`t -> 0+`）或终点（`at_start = false`，`t -> 1-`）离开捏点的单侧径向极限方向。
+#[inline]
+pub(super) fn cubic_endpoint_pinch_dir(cb: CubicBez, is_line: bool, at_start: bool) -> Vec2 {
+    if is_line {
+        return if at_start {
+            cb.p3 - cb.p0
+        } else {
+            cb.p0 - cb.p3
+        };
+    }
+    let d = if at_start {
+        cb.deriv().eval(0.0).to_vec2()
+    } else {
+        -cb.deriv().eval(1.0).to_vec2()
+    };
+    if d.hypot2() > 1e-20 {
+        d
+    } else if at_start {
+        cb.eval(1e-4) - cb.p0
+    } else {
+        cb.eval(1.0 - 1e-4) - cb.p3
+    }
+}
+
+/// 将闭合内环按逆时针（CCW）追加到 `path`，用于在 `Fill::NonZero` 下精确挖空内孔。
+pub(super) fn append_inner_loop_ccw(path: &mut BezPath, hull: &InnerHull) {
+    if let InnerHull::Loop { segs, .. } = hull
+        && !segs.is_empty()
+    {
+        let last = segs[segs.len() - 1];
+        path.move_to(last.cubic.p3);
+        for seg in segs.iter().rev() {
+            if seg.is_line {
+                path.line_to(seg.cubic.p0);
+            } else {
+                path.curve_to(seg.cubic.p2, seg.cubic.p1, seg.cubic.p0);
+            }
+        }
+        path.close_path();
     }
 }
 

@@ -1215,99 +1215,173 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
         "viewport strictly inside Tier-1B inner hole must emit zero fill paths"
     );
 
+    let check_ring = |tag: &str,
+                      w0: f64,
+                      h0: f64,
+                      bw: f64,
+                      rads: [(f64, f64); 4],
+                      sh: CornerShapes,
+                      n: usize| {
+        let p = build_dashed_path(w0, h0, bw, rads, sh, None);
+        assert_winding_and_containment(tag, w0, h0, bw, rads, sh, &p, n);
+        p
+    };
+    let z = (0.0, 0.0);
+
     // 8. Tier-1A 尖角 TL 在 `3w < end_phase < 3.5w`（`last_k > 0` 与 `last_k == 0`）无 `winding == 2` 重叠与 8 字自交。
-    let p_tl_overlap_multi = build_dashed_path(
-        112.0,
-        112.0,
-        20.0,
-        [(0.0, 0.0); 4],
-        CornerShapes::all(r),
-        None,
-    );
-    assert_eq!(p_tl_overlap_multi.winding((15.0, 19.0).into()), 1);
-    assert_eq!(p_tl_overlap_multi.winding((5.0, 5.0).into()), 0);
-    assert_eq!(p_tl_overlap_multi.winding((5.0, 17.5).into()), 0);
-    assert_winding_and_containment(
+    let p_tl_overlap_multi = check_ring(
         "tl_sharp_overlap_112",
         112.0,
         112.0,
         20.0,
-        [(0.0, 0.0); 4],
+        [z; 4],
         CornerShapes::all(r),
-        &p_tl_overlap_multi,
         24,
     );
+    assert_eq!(p_tl_overlap_multi.winding((15.0, 19.0).into()), 1);
+    assert_eq!(p_tl_overlap_multi.winding((5.0, 5.0).into()), 0);
+    assert_eq!(p_tl_overlap_multi.winding((5.0, 17.5).into()), 0);
 
-    let p_tl_overlap_single = build_dashed_path(
-        40.01,
-        40.01,
-        20.0,
-        [(0.0, 0.0), (20.0, 20.0), (20.0, 20.0), (20.0, 20.0)],
-        CornerShapes::all(r),
-        None,
-    );
-    assert_eq!(p_tl_overlap_single.winding((15.0, 18.5).into()), 1);
-    assert_eq!(p_tl_overlap_single.winding((5.0, 5.0).into()), 0);
-    assert_winding_and_containment(
+    let p_tl_overlap_single = check_ring(
         "tl_sharp_overlap_single_40_01",
         40.01,
         40.01,
         20.0,
-        [(0.0, 0.0), (20.0, 20.0), (20.0, 20.0), (20.0, 20.0)],
+        [z, (20.0, 20.0), (20.0, 20.0), (20.0, 20.0)],
         CornerShapes::all(r),
-        &p_tl_overlap_single,
         24,
     );
+    assert_eq!(p_tl_overlap_single.winding((15.0, 18.5).into()), 1);
+    assert_eq!(p_tl_overlap_single.winding((5.0, 5.0).into()), 0);
 
-    // 9. `HSeg` 捏点单侧切线极限角：`BL = (180, 40)` 与垂直镜像 `TL = (180, 40)` 保持 `winding ∈ {0, 1}` 且对称。
-    let p_pinch_bl = build_dashed_path(
-        200.0,
-        40.0,
-        20.0,
-        [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (180.0, 40.0)],
-        CornerShapes::all(r),
-        None,
-    );
-    let p_pinch_tl = build_dashed_path(
-        200.0,
-        40.0,
-        20.0,
-        [(180.0, 40.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
-        CornerShapes::all(r),
-        None,
-    );
-    assert_winding_and_containment(
+    // 9. `HSeg`/`VSeg` 捏点单侧切线极限角：非空相位点探针（验证 `BL`/`TL` 水平镜像与 `VSeg` 垂直镜像）。
+    let p_pinch_bl = check_ring(
         "hseg_pinch_bl",
         200.0,
         40.0,
         20.0,
-        [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (180.0, 40.0)],
+        [z, z, z, (180.0, 40.0)],
         CornerShapes::all(r),
-        &p_pinch_bl,
         20,
     );
-    assert_winding_and_containment(
+    let p_pinch_tl = check_ring(
         "hseg_pinch_tl",
         200.0,
         40.0,
         20.0,
-        [(180.0, 40.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        [(180.0, 40.0), z, z, z],
         CornerShapes::all(r),
-        &p_pinch_tl,
         20,
     );
+    assert_eq!(p_pinch_bl.winding((12.0, 5.0).into()), 1);
+    assert_eq!(p_pinch_bl.winding((8.0, 10.0).into()), 1);
+    assert_eq!(p_pinch_tl.winding((12.0, 35.0).into()), 1);
+    assert_eq!(p_pinch_tl.winding((8.0, 30.0).into()), 1);
+    let p_vpinch_tl = check_ring(
+        "vseg_pinch_tl",
+        40.0,
+        200.0,
+        20.0,
+        [(40.0, 180.0), z, z, z],
+        CornerShapes::all(r),
+        20,
+    );
+    let p_vpinch_tr = check_ring(
+        "vseg_pinch_tr",
+        40.0,
+        200.0,
+        20.0,
+        [z, (40.0, 180.0), z, z],
+        CornerShapes::all(r),
+        20,
+    );
+    assert_eq!(p_vpinch_tl.winding((35.0, 12.0).into()), 1);
+    assert_eq!(p_vpinch_tr.winding((5.0, 12.0).into()), 1);
 
-    // 10. `corner-shape: square` 携带非零 `border-radius` 时内缩归零，与 Tier-0 保持零相位分叉。
+    // 10. `corner-shape: square` 携带非零 `border-radius` 时内缩归零，不压迫相邻圆角。
+    let (sq_in_radii, sq_was_clamped) = CornerRadii {
+        tl: (80.0, 80.0),
+        tr: (40.0, 40.0),
+        br: z,
+        bl: z,
+        shapes: CornerShapes {
+            top_left: CornerShapeVal::SQUARE,
+            ..CornerShapes::all(r)
+        },
+    }
+    .inset_clamped(20.0, 20.0, 20.0, 20.0, 60.0, 60.0);
+    assert!(!sq_was_clamped && sq_in_radii.tr == (20.0, 20.0));
     let p_square_r = build_dashed_path(
         100.0,
         100.0,
         20.0,
-        [(80.0, 80.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        [(80.0, 80.0), z, z, z],
         CornerShapes::all(CornerShapeVal::SQUARE),
         None,
     );
     assert_eq!(p_square_r.winding((40.0, 10.0).into()), 1);
     assert_eq!(p_square_r.winding((80.0, 10.0).into()), 0);
+
+    // 11. `HSeg`/`VSeg`/`Point` 捏点径向斜角桥接与单侧极限方向（不丢失有效边框三角形）。
+    let bvl = CornerShapes::all(CornerShapeVal::BEVEL);
+    for (tag, w0, h0, bw, rads, probe) in [
+        (
+            "hseg_tr_bevel",
+            120.0,
+            40.0,
+            20.0,
+            [z, (100.0, 40.0), z, z],
+            (90.0, 35.0),
+        ),
+        (
+            "hseg_bl_bevel",
+            200.0,
+            40.0,
+            20.0,
+            [z, z, z, (180.0, 40.0)],
+            (45.0, 5.0),
+        ),
+        (
+            "vseg_br_bevel",
+            40.0,
+            100.0,
+            20.0,
+            [z, z, (40.0, 80.0), z],
+            (5.0, 82.0),
+        ),
+        (
+            "point_br_bevel_40",
+            40.0,
+            40.0,
+            20.0,
+            [z, z, (40.0, 40.0), z],
+            (18.0, 5.0),
+        ),
+        (
+            "point_br_bevel_100",
+            100.0,
+            100.0,
+            50.0,
+            [z, z, (100.0, 100.0), z],
+            (45.0, 12.0),
+        ),
+    ] {
+        let p = check_ring(tag, w0, h0, bw, rads, bvl, 20);
+        assert_eq!(p.winding(probe.into()), 1, "{tag} active probe {probe:?}");
+    }
+    let mix_sh = CornerShapes {
+        bottom_left: CornerShapeVal::BEVEL,
+        ..CornerShapes::all(r)
+    };
+    let _ = check_ring(
+        "hseg_round_plus_bevel",
+        200.0,
+        40.0,
+        20.0,
+        [(50.0, 10.0), z, z, (180.0, 30.0)],
+        mix_sh,
+        20,
+    );
 }
 
 #[test]

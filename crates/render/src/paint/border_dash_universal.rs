@@ -1275,8 +1275,10 @@ pub(super) fn build_universal_dashed_ring_path(
     let flat_tol = (0.35 / paint_scale.max_scale().max(1.0)).clamp(0.05, 0.35);
 
     let dash_on = dash_pattern[0];
-    // 全圈均为实线（`total_len <= dash_on + 1e-4`，与 Tier-0/Tier-1A 对齐）：直接发射布尔环带边界，跳过测地求值。
-    if total_len <= dash_on + 1e-4 {
+    // 全圈均为实线（`total_len <= dash_on + seam_eps`，与 Tier-0/Tier-1A 对齐并在极小缩放下按 `0.01w` 缩放）：
+    // 直接发射布尔环带边界，跳过测地求值。
+    let seam_eps = (1e-4_f64).min(0.01 * w);
+    if total_len <= dash_on + seam_eps {
         let outer_poly =
             flatten_rounded_rect_poly(outer_rect, outer_clamped, flat_tol, use_vis, origin);
         if outer_poly.len() < 3 {

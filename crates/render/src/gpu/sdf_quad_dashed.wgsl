@@ -282,7 +282,7 @@ fn dash_1d_cov(
     let n_revs = floor(g / total_perim);
     let g_rem = clamp(g - n_revs * total_perim, 0.0, total_perim);
     let is_odd = n_revs - 2.0 * floor(0.5 * n_revs);
-    let s = clamp(s_val, 0.0, total_perim);
+    let s = s_val - floor(s_val / total_perim) * total_perim;
     let a_rem = s + 0.5 * is_odd * total_perim - 0.5 * g_rem;
     let u = clamp(a_rem - floor(a_rem / total_perim) * total_perim, 0.0, total_perim);
     let v = u + g_rem;
@@ -367,17 +367,14 @@ fn superellipse_corner_steiner(
     p: f32,
     w: f32,
     full_in_len: f32,
-    max_zero_r_angle: f32,
 ) -> vec2<f32> {
     let half = 0.5 * w;
 
-    // 0. 精确零内半径点（`R == w * f(p)`）：直接解析求角，并按当前零半径顶点的最大物理角跨度
-    //    （圆/点态 `2π`、胶囊/缝态 `π`、开孔角 `π/2`）夹紧 `grad_s`，防止 `1/r` 奇点跨直边污染远处间隙。
+    // 0. 精确零内半径点（`R == w * f(p)`）：直接解析求角，零迭代且与 `r_in -> 0+` 无缝连续。
     if rx <= 1e-5 || ry <= 1e-5 {
         let phi = safe_atan2(py, px);
         let d_ctr = max(sqrt(px * px + py * py), 1e-4);
-        let grad_cap = half * max_zero_r_angle + select(1.0, 0.0, max_zero_r_angle > 4.0);
-        return vec2<f32>(half * phi, min(half / d_ctr, grad_cap));
+        return vec2<f32>(half * phi, half / d_ctr);
     }
 
     // 1. 精确正圆快路径（零迭代，与原 `sdf_quad_dashed.wgsl` 逐比特对齐）。
@@ -726,6 +723,11 @@ fn dashed_border_coverage(
         var c_p = 2.0;
         var c_s0 = 0.0;
         var c_len = 0.0;
+        var c_span = 0.0;
+        var c_l_prev = 0.0;
+        var c_a_prev = 0.0;
+        var c_l_next = 0.0;
+        var c_a_next = 0.0;
         if best_k == 0 {
             c_px = ax_tl - pos.x;
             c_py = ay_tl - pos.y;
@@ -734,6 +736,11 @@ fn dashed_border_coverage(
             c_p = corner_p.x;
             c_s0 = s_tl;
             c_len = corner_arclens.x;
+            c_span = a_tl;
+            c_l_prev = l_left;
+            c_a_prev = a_bl;
+            c_l_next = l_top;
+            c_a_next = a_tr;
         } else if best_k == 1 {
             c_px = ay_tr - pos.y;
             c_py = pos.x - ax_tr;
@@ -742,6 +749,11 @@ fn dashed_border_coverage(
             c_p = corner_p.y;
             c_s0 = s_tr;
             c_len = corner_arclens.y;
+            c_span = a_tr;
+            c_l_prev = l_top;
+            c_a_prev = a_tl;
+            c_l_next = l_right;
+            c_a_next = a_br;
         } else if best_k == 2 {
             c_px = pos.x - ax_br;
             c_py = pos.y - ay_br;
@@ -750,6 +762,11 @@ fn dashed_border_coverage(
             c_p = corner_p.z;
             c_s0 = s_br;
             c_len = corner_arclens.z;
+            c_span = a_br;
+            c_l_prev = l_right;
+            c_a_prev = a_tr;
+            c_l_next = l_bot;
+            c_a_next = a_bl;
         } else {
             c_px = pos.y - ay_bl;
             c_py = ax_bl - pos.x;
@@ -758,16 +775,44 @@ fn dashed_border_coverage(
             c_p = corner_p.w;
             c_s0 = s_bl;
             c_len = corner_arclens.w;
+            c_span = a_bl;
+            c_l_prev = l_bot;
+            c_a_prev = a_br;
+            c_l_next = l_left;
+            c_a_next = a_tl;
         }
-        let iw_zero = (in_x1 - in_x0) <= 1e-3;
-        let ih_zero = (in_y1 - in_y0) <= 1e-3;
-        let max_zero_r_angle = select(
-            select(DASH_HALF_PI, 3.1415926536, iw_zero || ih_zero),
-            6.2831853072,
-            iw_zero && ih_zero,
-        );
-        let sg = superellipse_corner_steiner(c_px, c_py, c_rx, c_ry, c_p, w, c_len, max_zero_r_angle);
-        return cov_ring * dash_1d_cov(c_s0 + sg.x, sg.y, total_perim, dash_len, period);
+        let sg = superellipse_corner_steiner(c_px, c_py, c_rx, c_ry, c_p, w, c_len);
+        let s_raw = c_s0 + sg.x;
+        var s_eval = s_raw;
+        var g_eval = min(sg.y, total_perim);
+        // 由凸集投影 1-Lipschitz 非扩张性，1×1 像素盒内内曲线弧长变动不超过 `1.0 px`，单角转角
+        // 贡献不超过 `steiner_turn`，因此单象限物理可达弧长相对 `s_raw` 至多延伸 `steiner_turn + 1.0`；
+        // 且仅在距切线 `< 0.5 px` 时跨切线探入相邻直边（直边更短时才探入相邻角至多 `min(c_a_adj, max_corner_step)`），
+        // 杜绝近零半径与极端扁椭圆奇点跨边渗色与间隙灰纹。
+        if (in_x1 - in_x0) > 1.0 || (in_y1 - in_y0) > 1.0 || c_px >= 0.5 || c_py >= 0.5 {
+            let max_corner_step = steiner_turn + 1.0;
+            let reach_in = max(0.5 - c_py, 0.0);
+            let adj_prev = select(0.0, min(c_a_prev, max_corner_step), c_l_prev < reach_in);
+            let s_min_phys = max(
+                c_s0 - adj_prev - reach_in,
+                s_raw - max_corner_step - adj_prev - reach_in,
+            );
+            let reach_out = max(0.5 - c_px, 0.0);
+            let adj_next = select(0.0, min(c_a_next, max_corner_step), c_l_next < reach_out);
+            let s_max_phys = min(
+                c_s0 + c_span + adj_next + reach_out,
+                s_raw + max_corner_step + adj_next + reach_out,
+            );
+            let s_lo = max(s_raw - 0.5 * g_eval, s_min_phys);
+            let s_hi = min(s_raw + 0.5 * g_eval, s_max_phys);
+            if s_hi > s_lo + 1e-5 {
+                s_eval = 0.5 * (s_lo + s_hi);
+                g_eval = min(s_hi - s_lo, total_perim);
+            } else {
+                g_eval = 1e-4;
+            }
+        }
+        return cov_ring * dash_1d_cov(s_eval, g_eval, total_perim, dash_len, period);
     }
 
     // 2. 四条正交直边及尖角区域的精确 2D 容斥面积（对边条带与四个外角斜切方块两两严格互不相交）。

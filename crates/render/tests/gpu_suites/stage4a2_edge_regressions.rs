@@ -1089,5 +1089,90 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         );
     }
 
+    // 4. 统一物理可达弧长区间夹紧回归（覆盖近零正内半径、转置胶囊与跨直边对称窗口间隙）：
+    //    - `80×40 w=19.9995 r=20` @ `(10.58, 10.5)`（近零正圆左帽中心全黑）；
+    //    - `104.5×40 w=19.9995 r=20` @ `(100.58, 10.5)`（间隙内零渗色翻转）；
+    //    - `80×40 w=20 r=20` @ `(10.5, 65.42)`（Y 方向亚像素偏移胶囊）；
+    //    - `520×200.005 w=100 r=100.002` @ `(0.42, 120.51)`（右帽间隙中心 `(420, 220)` 纯白无渗色）；
+    //    - `496×496 w=200 r=200` @ `(0.51, 330)`（`x=200, y=627..649` 纯白零跨边灰纹）。
+    {
+        let run_phys_clamp = |force_tier1: bool| -> (Vec<u8>, u32) {
+            let mut app = Runtime::new();
+            if force_tier1 {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 530px; height: 830px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 10.58px; top: 10.5px; width: 80px; height: 40px; box-sizing: border-box; border: 19.9995px dashed #000000; border-radius: 20px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 100.58px; top: 10.5px; width: 104.5px; height: 40px; box-sizing: border-box; border: 19.9995px dashed #000000; border-radius: 20px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 10.5px; top: 65.42px; width: 80px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 0.42px; top: 120.51px; width: 520px; height: 200.005px; box-sizing: border-box; border: 100px dashed #000000; border-radius: 100.002px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 0.51px; top: 330px; width: 496px; height: 496px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 200px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        </view>
+                    }
+                })
+                .expect("mount phys clamp tier1");
+            } else {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 530px; height: 830px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 10.58px; top: 10.5px; width: 80px; height: 40px; box-sizing: border-box; border: 19.9995px dashed #000000; border-radius: 20px" />
+                            <view style="position: absolute; left: 100.58px; top: 10.5px; width: 104.5px; height: 40px; box-sizing: border-box; border: 19.9995px dashed #000000; border-radius: 20px" />
+                            <view style="position: absolute; left: 10.5px; top: 65.42px; width: 80px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px" />
+                            <view style="position: absolute; left: 0.42px; top: 120.51px; width: 520px; height: 200.005px; box-sizing: border-box; border: 100px dashed #000000; border-radius: 100.002px" />
+                            <view style="position: absolute; left: 0.51px; top: 330px; width: 496px; height: 496px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 200px" />
+                        </view>
+                    }
+                })
+                .expect("mount phys clamp tier0");
+            }
+            let snap = app.presentation().expect("snap");
+            let mut cache = SceneCache::new();
+            let sc = Scene::build_cached(
+                &snap,
+                Viewport::new(530.0, 830.0, 1.0).expect("vp"),
+                &white_env(),
+                &InteractionPaths::default(),
+                &mut cache,
+            )
+            .expect("scene");
+            let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 530, 830);
+            let strips = r.last_sparse_strip_count();
+            drop(r);
+            (rgba, strips)
+        };
+        let (t0, s0) = run_phys_clamp(false);
+        let (t1, s1) = run_phys_clamp(true);
+        assert_eq!(
+            s0, 0,
+            "near-zero r_in & 496x496 cards must stay pure Tier-0 SDF"
+        );
+        assert!(s1 > 0, "forced parity reference must run via Tier-1A");
+        // 近零正圆胶囊左帽 `(30, 30)` 与转置胶囊 `(30, 85)` 须为纯黑 `0`。
+        assert_eq!(t0[(30 * 530 + 30) * 4], 0);
+        assert_eq!(t0[(85 * 530 + 30) * 4], 0);
+        // `520×200.005` 右帽间隙 `(420, 220)` 与 `496×496` `x=200, y=627..649` 须为纯白 `255`。
+        assert_eq!(t0[(220 * 530 + 420) * 4], 255);
+        for y in 627..=649usize {
+            assert_eq!(
+                t0[(y * 530 + 200) * 4],
+                255,
+                "496x496 gap column (200, {y}) must be pure white without cross-edge streak"
+            );
+        }
+        let mut flips = 0usize;
+        for y in 1..829usize {
+            for x in 1..529usize {
+                let off = (y * 530 + x) * 4;
+                if t0[off].abs_diff(t1[off]) >= 128 {
+                    flips += 1;
+                }
+            }
+        }
+        assert_eq!(
+            flips, 0,
+            "physical-extent clamped Tier-0 vs Tier-1A must have 0 dash/gap flips"
+        );
+    }
+
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
 }

@@ -98,7 +98,14 @@ pub(super) fn can_lower_sdf_dashed_ring(
     }
     let ow = bounds[2] - bounds[0];
     let oh = bounds[3] - bounds[1];
-    if !ow.is_finite() || !oh.is_finite() || ow < 2.0 * w0 || oh < 2.0 * w0 {
+    // 盒边长上限 `65536 px` 保证 `f32` 周长相位 ULP `<= 0.016 px`，超巨盒直通 Tier-1A `f64` 视口裁剪路径。
+    if !ow.is_finite()
+        || !oh.is_finite()
+        || ow < 2.0 * w0
+        || oh < 2.0 * w0
+        || ow > 65_536.0
+        || oh > 65_536.0
+    {
         return false;
     }
     let iw = (ow - 2.0 * w0).max(0.0);
