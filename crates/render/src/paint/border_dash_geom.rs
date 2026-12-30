@@ -1,9 +1,9 @@
 //! `border_dash` 纯几何与解析求交/清除辅助（归属 `paint::border::border_dash`）。
 //!
 //! 集中管理与渲染管线解耦的数值几何原语：
-//! - 对角 `pad` 外推精确解析清除判定（凸角 3 端点 + 凹角受限 Hölder 对偶范数，零采样混叠）；
-//! - 单调三次贝塞尔视口与局域盒裁剪、自适应折线细分及可见弧长收紧；
-//! - Voronoi 最近投影、中轴距离、开/闭折线半平面裁剪、三次段格林有向面积与精确子段输出。
+//! - 对角 `pad` 外推精确解析清除判定（凸角 3 端点 + 凹角受限 Hölder 对偶范数分支定界，零采样混叠）；
+//! - 凸切割平面 Voronoi 单元构造辅助（包围盒裁剪最近线段查询、凸多边形半平面裁剪、内点/面积检测）；
+//! - 严格凸内孔 `E_Q` 精确布尔差集（9 区域对称内孔判定、线段与单调三次段精确求交、格林公式有向面积与精确三次输出）。
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -15,13 +15,153 @@ use vello_common::kurbo::{
 };
 use zenui_style::cascade::CornerShapeVal;
 
-use super::super::super::superellipse;
 use super::super::monotonic_cubic_interval_1d;
-use super::{DASH_ACCURACY, MAX_INNER_SUBDIV_DEPTH, to_local_corner};
+use super::{DASH_ACCURACY, to_local_corner};
 
+/// 预展平的中线线段及其包围盒（供 `dist_to_segs` 快速下界剪枝）。
+#[derive(Clone, Copy)]
+pub(super) struct MidSeg {
+    pub a: Point,
+    pub b: Point,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+impl MidSeg {
+    #[inline]
+    pub fn new(a: Point, b: Point) -> Self {
+        Self {
+            a,
+            b,
+            min_x: a.x.min(b.x),
+            min_y: a.y.min(b.y),
+            max_x: a.x.max(b.x),
+            max_y: a.y.max(b.y),
+        }
+    }
+}
+
+/// 活跃段/间隙交界端点与指向活跃段内部的间隙侧单位切向（用于 `Cap::Butt` 半平面裁剪）。
+#[derive(Clone, Copy)]
+pub(super) struct DashEnd {
+    pub pt: Point,
+    pub into_active: Vec2,
+}
+
+/// 经精确 `E_Q` 布尔差集裁剪后的单个顺时针无自交连通分量。
+pub(super) enum SubtractedComp {
+    Poly(Vec<Point>),
+    Curved {
+        chain: Vec<Point>,
+        pa: (usize, f64),
+        pb: (usize, f64),
+    },
+}
+
+/// 裁至当前视口域盒的精确内超椭圆 `q_cubics` 及其角局部坐标系单调包围盒。
+pub(super) struct ClippedInnerQ {
+    pub cubics: Vec<CubicBez>,
+    pub lx_min: f64,
+    pub lx_max: f64,
+    pub ly_min: f64,
+    pub ly_max: f64,
+    pub lx_increasing: bool,
+}
+
+impl ClippedInnerQ {
+    pub fn new(outer_rect: KurboRect, k: usize, cubics: Vec<CubicBez>) -> Self {
+        debug_assert!(!cubics.is_empty());
+        let first = to_local_corner(outer_rect, k, cubics[0].p0);
+        let last = to_local_corner(outer_rect, k, cubics.last().expect("non-empty").p3);
+        let mut lx_min = first.0.min(last.0);
+        let mut lx_max = first.0.max(last.0);
+        let mut ly_min = first.1.min(last.1);
+        let mut ly_max = first.1.max(last.1);
+        for cb in &cubics {
+            let p0 = to_local_corner(outer_rect, k, cb.p0);
+            let p3 = to_local_corner(outer_rect, k, cb.p3);
+            lx_min = lx_min.min(p0.0).min(p3.0);
+            lx_max = lx_max.max(p0.0).max(p3.0);
+            ly_min = ly_min.min(p0.1).min(p3.1);
+            ly_max = ly_max.max(p0.1).max(p3.1);
+        }
+        Self {
+            cubics,
+            lx_min,
+            lx_max,
+            ly_min,
+            ly_max,
+            lx_increasing: last.0 >= first.0,
+        }
+    }
+
+    /// 精确 9 区域对称判定点 `p` 是否严格落入凸内孔 `int(E_Q)`：
+    /// 先检 `< min - eps` 再检 `> max + eps`，随后先检 `<= min + eps` 再检 `>= max - eps`，
+    /// 保证视口截断 `q_cubics` 时贴墙出口/入口点均零误判。
+    pub fn contains_hole_interior(&self, outer_rect: KurboRect, k: usize, p: Point) -> bool {
+        let (lx, ly) = to_local_corner(outer_rect, k, p);
+        const EPS: f64 = 1e-9;
+        if lx < self.lx_min - EPS || ly < self.ly_min - EPS {
+            return false;
+        }
+        if lx > self.lx_max + EPS || ly > self.ly_max + EPS {
+            return true;
+        }
+        if lx <= self.lx_min + EPS || ly <= self.ly_min + EPS {
+            return false;
+        }
+        if lx >= self.lx_max - EPS || ly >= self.ly_max - EPS {
+            return true;
+        }
+        let n = self.cubics.len() as f64;
+        let mut lo = 0.0_f64;
+        let mut hi = n;
+        for _ in 0..44 {
+            let mid = 0.5 * (lo + hi);
+            let q_pt = eval_scalar_param(&self.cubics, mid);
+            let q_lx = to_local_corner(outer_rect, k, q_pt).0;
+            if (self.lx_increasing && q_lx < lx) || (!self.lx_increasing && q_lx > lx) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let q_pt = eval_scalar_param(&self.cubics, 0.5 * (lo + hi));
+        let q_ly = to_local_corner(outer_rect, k, q_pt).1;
+        ly > q_ly + EPS
+    }
+}
+
+/// 与 `superellipse::corner_shape_cubics` 严格同口径（`p <= 1024.0`）的归一化角曲线纵坐标 `φ_K(s)`：
+/// `(0, 0)` 为盒外角顶点，`(1, 0)` 与 `(0, 1)` 为两条盒边切点。
 #[inline]
-pub(super) fn line_cubic(a: Point, b: Point) -> CubicBez {
-    CubicBez::new(a, a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b)
+pub(super) fn superellipse_phi_clamped(s: f64, shape: CornerShapeVal) -> f64 {
+    if s <= 0.0 {
+        return 1.0;
+    }
+    if s >= 1.0 {
+        return 0.0;
+    }
+    if shape.is_square() {
+        return 0.0;
+    }
+    if shape.is_notch() {
+        return 1.0;
+    }
+    let k = shape.k_f64();
+    if k == 0.0 {
+        return (1.0 - s).clamp(0.0, 1.0);
+    }
+    let p = 2.0_f64.powf(k.abs()).clamp(1.0, 1024.0);
+    if k > 0.0 {
+        let one_minus_s = (1.0 - s).clamp(0.0, 1.0);
+        let inner = (1.0 - one_minus_s.powf(p)).max(0.0);
+        (1.0 - inner.powf(1.0 / p)).clamp(0.0, 1.0)
+    } else {
+        (1.0 - s.powf(p)).max(0.0).powf(1.0 / p).clamp(0.0, 1.0)
+    }
 }
 
 pub(super) fn clip_cubic_local_and_screen(
@@ -67,9 +207,9 @@ fn lp_norm(x: f64, y: f64, r: f64) -> f64 {
 
 /// 精确解析判定带 `pad` 外推的内曲线 `Q_padded` 是否侵入或紧贴对角 `opp = k ^ 2` 的内孔环带（零采样混叠）：
 /// - 对角为凸角（`K_opp >= 0`）：差函数 `Y_pad(X) - Y_opp(X)` 在 `[X_lo, pad_x]` 与 `[pad_x, X_hi]`
-///   上分片凸，精确 `O(1)` 3 端点检查即得全局最大值；
+///   上分片凸，精确 `O(1)` 3 端点检查即得全局最大值；且与 `corner_shape_cubics` 对齐 `p <= 1024.0`；
 /// - 对角为凹角（`K_opp < 0` 或 `notch`）：对安全补集 `E_pad` 与 `B_opp'` 用受限 Hölder 对偶范数
-///   支撑函数差求精确像素欧氏最小净距（`z = s^p` 换元彻底消除高阶凹角 `O(1/p)` 尖膝奇异性）。
+///   支撑函数差做单调区间分支定界求精确像素欧氏最小净距。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn padded_inner_curve_intrudes_opposite(
     hole_w: f64,
@@ -98,7 +238,11 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
     if i_x <= 1e-12 || i_y <= 1e-12 {
         return true;
     }
-    // 覆盖两侧贝塞尔逼近的最大径向误差：20 段 G¹ 超椭圆 < 2e-5 * r，1 段 KAPPA `scoop` < 2.73e-4 * r。
+    // 覆盖两侧贝塞尔逼近的最大径向误差：
+    // - 20 段 G¹ 超椭圆径向误差 < 2e-5 * r；
+    // - 1 段 KAPPA 四分之一圆弧相对理想圆有单侧正向鼓出 r_kap - 1 ∈ [0, +2.7253e-4]：
+    //   * 对凸 `ROUND` 对角，该鼓出向对角顶点外移（phi_kap <= phi_true），严格增大净距、属保守方向；
+    //   * 对凹 `SCOOP` 对角，同一鼓出向内孔中心侵近本角，必须显式预留 `3e-4 * r` 裕度。
     let k_err = i_x0.max(i_y0) * 3e-5;
     let opp_err = opp_rx.max(opp_ry)
         * if opp_shape == CornerShapeVal::SCOOP {
@@ -119,10 +263,10 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
                 i_y0
             } else {
                 let s = ((x - pad_x) / i_x).clamp(0.0, 1.0);
-                pad_y + i_y * superellipse::superellipse_phi(s, k_shape)
+                pad_y + i_y * superellipse_phi_clamped(s, k_shape)
             };
             let s_opp = ((hole_w - x) / opp_rx).clamp(0.0, 1.0);
-            let y_opp = hole_h - opp_ry * superellipse::superellipse_phi(s_opp, opp_shape);
+            let y_opp = hole_h - opp_ry * superellipse_phi_clamped(s_opp, opp_shape);
             y_pad - y_opp > -margin
         };
         if check_x(x_lo) || check_x(x_hi) {
@@ -192,8 +336,7 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
         h_opp(a, b) - h_e_pad(a, b)
     };
     // `B_opp'` 与 `E_pad` 均位于非负象限，故 `h_opp(a, b)` 与 `h_e_pad(a, b)` 对 `(a, b)` 分量单调非减；
-    // 任意区间 `[ta, tb] ⊆ [0, π/2]` 上 `cos(tb) <= cos(θ) <= cos(ta)` 且 `sin(ta) <= sin(θ) <= sin(tb)`，
-    // 因此 `h_opp(cos(tb), sin(ta)) - h_e_pad(cos(ta), sin(tb))` 为全局精确下界。
+    // 任意区间 `[ta, tb] ⊆ [0, π/2]` 上 `h_opp(cos(tb), sin(ta)) - h_e_pad(cos(ta), sin(tb))` 为精确下界。
     let lower_bound = |ta: f64, tb: f64| -> f64 {
         let (sa, ca) = ta.sin_cos();
         let (sb, cb) = tb.sin_cos();
@@ -276,104 +419,6 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
     false
 }
 
-/// 求射线 `m_pt + lam * n_in`（`lam >= 0`）与折线 `q_pts` 的最近交点参数及命中段下标 `(lam, seg_idx)`。
-pub(super) fn ray_polyline_crossing(
-    q_pts: &[Point],
-    m_pt: Point,
-    n_in: Vec2,
-) -> Option<(f64, usize)> {
-    let mut best: Option<(f64, usize)> = None;
-    for (seg_idx, seg) in q_pts.windows(2).enumerate() {
-        let s = seg[1] - seg[0];
-        let denom = s.cross(n_in);
-        if denom.abs() <= 1e-12 {
-            continue;
-        }
-        let r = seg[0] - m_pt;
-        let lam = s.cross(r) / denom;
-        let u = n_in.cross(r) / denom;
-        if (-1e-9..=1.0 + 1e-9).contains(&u) && lam >= -1e-9 {
-            let clamped = lam.max(0.0);
-            if best.is_none_or(|(b, _)| clamped < b) {
-                best = Some((clamped, seg_idx));
-            }
-        }
-    }
-    best
-}
-
-pub(super) fn sample_m_cubic_rec(
-    cb: CubicBez,
-    s_start: f64,
-    s_end: f64,
-    flatness_limit: f64,
-    depth: u8,
-    m_pts: &mut Vec<Point>,
-    m_s: &mut Vec<f64>,
-) {
-    if depth < MAX_INNER_SUBDIV_DEPTH {
-        let d1 = cb.p1.distance(cb.p0.lerp(cb.p3, 1.0 / 3.0));
-        let d2 = cb.p2.distance(cb.p0.lerp(cb.p3, 2.0 / 3.0));
-        if d1.max(d2) > flatness_limit {
-            let left = cb.subsegment(0.0..0.5);
-            let right = cb.subsegment(0.5..1.0);
-            let s_mid = (s_start + left.arclen(DASH_ACCURACY)).clamp(s_start, s_end);
-            sample_m_cubic_rec(left, s_start, s_mid, flatness_limit, depth + 1, m_pts, m_s);
-            sample_m_cubic_rec(right, s_mid, s_end, flatness_limit, depth + 1, m_pts, m_s);
-            return;
-        }
-    }
-    if m_pts.last().is_none_or(|p| p.distance(cb.p3) > 1e-9) {
-        m_pts.push(cb.p3);
-        m_s.push(s_end);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_q_cubic_rec(
-    cb: CubicBez,
-    cidx: usize,
-    t0: f64,
-    t1: f64,
-    flatness_limit: f64,
-    depth: u8,
-    q_pts: &mut Vec<Point>,
-    q_params: &mut Vec<(usize, f64)>,
-) {
-    if depth < MAX_INNER_SUBDIV_DEPTH {
-        let d1 = cb.p1.distance(cb.p0.lerp(cb.p3, 1.0 / 3.0));
-        let d2 = cb.p2.distance(cb.p0.lerp(cb.p3, 2.0 / 3.0));
-        if d1.max(d2) > flatness_limit {
-            let tm = 0.5 * (t0 + t1);
-            sample_q_cubic_rec(
-                cb.subsegment(0.0..0.5),
-                cidx,
-                t0,
-                tm,
-                flatness_limit,
-                depth + 1,
-                q_pts,
-                q_params,
-            );
-            sample_q_cubic_rec(
-                cb.subsegment(0.5..1.0),
-                cidx,
-                tm,
-                t1,
-                flatness_limit,
-                depth + 1,
-                q_pts,
-                q_params,
-            );
-            return;
-        }
-    }
-    if t1 >= 1.0 - 1e-12 || q_pts.last().is_none_or(|p| p.distance(cb.p3) > 1e-9) {
-        q_pts.push(cb.p3);
-        q_params.push((cidx, t1));
-    }
-}
-
 pub(super) fn visible_arclen_range(
     cubics: &[CubicBez],
     cum: &[f64],
@@ -415,136 +460,68 @@ pub(super) fn visible_arclen_range(
     (lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
 }
 
-/// 求点 `p` 到 `m_pts` 的中轴判定距离：全部顶点均严格落在光滑曲线 `M` 上（零内凹弦高），
-/// 同时对非邻接非断开直段做线段投影，仅在连续光滑段（`cos θ >= 0.95`）上跳过 `cut_seg ± 2`，
-/// 遇 `C⁰` 邻角折点或视口裁断跳变 `m_gaps` 立刻停止跳过，确保邻角长直臂绝不被忽略且视口跳变不形成伪连线。
-pub(super) fn min_dist_for_medial(
-    m_pts: &[Point],
-    m_gaps: &[usize],
-    cut_seg: usize,
-    p: Point,
-) -> f64 {
+/// 求点 `p` 到预展平线段集 `segs` 的精确欧氏最小距离与最近点（利用线段 AABB 下界剪枝）。
+pub(super) fn dist_to_segs(p: Point, segs: &[MidSeg]) -> (f64, Point) {
     let mut best_d2 = f64::INFINITY;
-    for &v in m_pts {
-        best_d2 = best_d2.min((p - v).hypot2());
-    }
-    let seg_count = m_pts.len().saturating_sub(1);
-    let is_smooth_joint = |v_idx: usize| -> bool {
-        if v_idx == 0
-            || v_idx >= seg_count
-            || m_gaps.contains(&(v_idx - 1))
-            || m_gaps.contains(&v_idx)
-        {
-            return false;
-        }
-        let d0 = m_pts[v_idx] - m_pts[v_idx - 1];
-        let d1 = m_pts[v_idx + 1] - m_pts[v_idx];
-        let l0 = d0.hypot();
-        let l1 = d1.hypot();
-        l0 > 1e-12 && l1 > 1e-12 && d0.dot(d1) >= 0.95 * l0 * l1
-    };
-    let mut skip_lo = cut_seg;
-    while skip_lo > cut_seg.saturating_sub(2) && is_smooth_joint(skip_lo) {
-        skip_lo -= 1;
-    }
-    let mut skip_hi = cut_seg;
-    while skip_hi < (cut_seg + 2).min(seg_count.saturating_sub(1)) && is_smooth_joint(skip_hi + 1) {
-        skip_hi += 1;
-    }
-    for i in 0..seg_count {
-        if (skip_lo..=skip_hi).contains(&i) || m_gaps.contains(&i) {
+    let mut best_pt = Point::ZERO;
+    for seg in segs {
+        let dx_bb = if p.x < seg.min_x {
+            seg.min_x - p.x
+        } else if p.x > seg.max_x {
+            p.x - seg.max_x
+        } else {
+            0.0
+        };
+        let dy_bb = if p.y < seg.min_y {
+            seg.min_y - p.y
+        } else if p.y > seg.max_y {
+            p.y - seg.max_y
+        } else {
+            0.0
+        };
+        if dx_bb * dx_bb + dy_bb * dy_bb >= best_d2 {
             continue;
         }
-        let a = m_pts[i];
-        let b = m_pts[i + 1];
-        let ab = b - a;
+        let ab = seg.b - seg.a;
         let len2 = ab.hypot2();
         let t = if len2 <= 1e-24 {
             0.0
         } else {
-            ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+            ((p - seg.a).dot(ab) / len2).clamp(0.0, 1.0)
         };
-        best_d2 = best_d2.min((p - (a + ab * t)).hypot2());
-    }
-    best_d2.sqrt()
-}
-
-/// 求点 `q` 在折线 `(pts, s_vals)` 上的精确最近投影弧长（跳过视口裁断跳变段 `gaps`）。
-pub(super) fn closest_arclen_on_polyline(
-    pts: &[Point],
-    s_vals: &[f64],
-    gaps: &[usize],
-    q: Point,
-) -> f64 {
-    closest_arclen_from(pts, s_vals, gaps, q, 0).0
-}
-
-/// 从 `start_seg` 起求点 `q` 在折线 `(pts, s_vals)` 上的最近投影弧长、命中段索引、投影点与有符号内侧距离。
-pub(super) fn closest_arclen_from(
-    pts: &[Point],
-    s_vals: &[f64],
-    gaps: &[usize],
-    q: Point,
-    start_seg: usize,
-) -> (f64, usize, Point, f64) {
-    let seg_count = pts.len().saturating_sub(1);
-    let mut best_d2 = f64::INFINITY;
-    let mut best_seg = start_seg.min(seg_count.saturating_sub(1));
-    let mut best_s = s_vals[best_seg];
-    let mut best_proj = pts[best_seg];
-    let mut best_signed_in = 0.0_f64;
-    for i in start_seg.min(seg_count)..seg_count {
-        if gaps.contains(&i) {
-            continue;
-        }
-        let a = pts[i];
-        let b = pts[i + 1];
-        let ab = b - a;
-        let len2 = ab.hypot2();
-        let t = if len2 <= 1e-24 {
-            0.0
-        } else {
-            ((q - a).dot(ab) / len2).clamp(0.0, 1.0)
-        };
-        let proj = a + ab * t;
-        let d2 = (q - proj).hypot2();
+        let proj = seg.a + ab * t;
+        let d2 = (p - proj).hypot2();
         if d2 < best_d2 {
             best_d2 = d2;
-            best_seg = i;
-            best_s = s_vals[i] + (s_vals[i + 1] - s_vals[i]) * t;
-            best_proj = proj;
-            best_signed_in = if len2 > 1e-24 {
-                (ab.x * (q.y - proj.y) - ab.y * (q.x - proj.x)) / len2.sqrt()
-            } else {
-                0.0
-            };
+            best_pt = proj;
         }
     }
-    (best_s, best_seg, best_proj, best_signed_in)
+    (best_d2.sqrt(), best_pt)
 }
 
-/// 在单调非减弧长表 `(pts, s_vals)` 上线性插值 `s`，返回所在段下界索引与插值点。
-pub(super) fn eval_polyline_at_s(pts: &[Point], s_vals: &[f64], s: f64) -> (usize, Point) {
-    let last = pts.len() - 1;
-    if s <= s_vals[0] {
-        return (0, pts[0]);
+/// 屏幕坐标系（`+x` 向右、`+y` 向下）下顺时针凸多边形内点判定（含边界容差）。
+pub(super) fn point_in_convex_cw(p: Point, poly: &[Point]) -> bool {
+    if poly.len() < 3 {
+        return false;
     }
-    if s >= s_vals[last] {
-        return (last, pts[last]);
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let e = b - a;
+        let elen = e.hypot();
+        if elen <= 1e-12 {
+            continue;
+        }
+        if e.cross(p - a) < -1e-7 * elen {
+            return false;
+        }
     }
-    let hi = s_vals.partition_point(|&v| v < s);
-    let lo = hi - 1;
-    let ds = s_vals[hi] - s_vals[lo];
-    let t = if ds <= 1e-15 {
-        0.0
-    } else {
-        ((s - s_vals[lo]) / ds).clamp(0.0, 1.0)
-    };
-    (lo, pts[lo].lerp(pts[hi], t))
+    true
 }
 
 /// 屏幕坐标系（`+x` 向右、`+y` 向下）下多边形的两倍顺时针有向面积（以 `poly[0]` 为原点防大坐标相消）。
-pub(super) fn signed_area_cw(poly: &[Point]) -> f64 {
+pub(super) fn polygon_area2_cw(poly: &[Point]) -> f64 {
     if poly.len() < 3 {
         return 0.0;
     }
@@ -603,44 +580,314 @@ pub(super) fn clip_polygon_halfplane(
     out
 }
 
-/// 用半平面 `signed_dist(p) >= 0` 裁剪两端已落在半平面内的开折线 `qa -> ... -> qb`
-/// （首尾端点数学上位于 `Q ⊆ {lx >= w, ly >= w}`，按 `max(0.0)` 免疫超大坐标 ULP 相消，保证严格保端点）。
-pub(super) fn clip_open_chain_halfplane(
-    chain: &[Point],
-    signed_dist: impl Fn(Point) -> f64,
-) -> Vec<Point> {
-    if chain.len() < 2 {
+#[inline]
+pub(super) fn scalar_to_param(n_cubics: usize, u: f64) -> (usize, f64) {
+    let u_clamped = u.clamp(0.0, n_cubics as f64);
+    if u_clamped >= n_cubics as f64 {
+        return (n_cubics - 1, 1.0);
+    }
+    let idx = (u_clamped.floor() as usize).min(n_cubics - 1);
+    (idx, (u_clamped - idx as f64).clamp(0.0, 1.0))
+}
+
+#[inline]
+pub(super) fn eval_scalar_param(cubics: &[CubicBez], u: f64) -> Point {
+    let p = scalar_to_param(cubics.len(), u);
+    cubics[p.0].eval(p.1)
+}
+
+#[inline]
+fn eval_scalar_deriv(cubics: &[CubicBez], u: f64) -> Vec2 {
+    let p = scalar_to_param(cubics.len(), u);
+    cubics[p.0].deriv().eval(p.1).to_vec2()
+}
+
+/// 求有向线段 `a -> b` 与严格凸单调三次链 `qc` 的全部交点 `(s_seg, u_scalar)`（按 `s_seg` 升序）。
+///
+/// 因 `qc` 严格凸，有向叉积导数 `(b - a) × q'(u)` 最多变号一次，将 `[0, N]` 分为至多两段单调区间；
+/// 每段必须先检查端点/极值点距离容差 `|f| <= 1e-8 * |b - a|`，避免贴墙端点因 `±1e-14` 同号舍入被跳过。
+pub(super) fn intersect_segment_q_cubics(qc: &[CubicBez], a: Point, b: Point) -> Vec<(f64, f64)> {
+    let v = b - a;
+    let len = v.hypot();
+    if qc.is_empty() || len <= 1e-12 {
         return Vec::new();
     }
-    let last = chain.len() - 1;
-    let mut out = Vec::with_capacity(chain.len() + 2);
-    let mut prev = chain[0];
-    let mut prev_d = signed_dist(prev).max(0.0);
-    let mut prev_in = true;
-    out.push(prev);
-    for (i, &curr) in chain.iter().enumerate().skip(1) {
-        let raw_d = signed_dist(curr);
-        let curr_d = if i == last { raw_d.max(0.0) } else { raw_d };
-        let curr_in = i == last || curr_d >= -1e-12;
-        if curr_in != prev_in {
-            let denom = prev_d - curr_d;
-            if denom.abs() > 1e-15 {
-                let t = (prev_d / denom).clamp(0.0, 1.0);
-                let hit = prev.lerp(curr, t);
-                if out.last().is_none_or(|p: &Point| p.distance(hit) > 1e-9) {
-                    out.push(hit);
+    let len2 = len * len;
+    let n = qc.len() as f64;
+    let f = |u: f64| -> f64 { v.cross(eval_scalar_param(qc, u) - a) };
+    let df = |u: f64| -> f64 { v.cross(eval_scalar_deriv(qc, u)) };
+
+    let df0 = df(0.0);
+    let dfn = df(n);
+    let ranges: [(f64, f64); 2];
+    let range_count: usize;
+    if df0 * dfn < 0.0 {
+        let mut lo = 0.0_f64;
+        let mut hi = n;
+        let inc = dfn > df0;
+        for _ in 0..44 {
+            let mid = 0.5 * (lo + hi);
+            let dm = df(mid);
+            if (inc && dm < 0.0) || (!inc && dm > 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let u_ext = 0.5 * (lo + hi);
+        ranges = [(0.0, u_ext), (u_ext, n)];
+        range_count = 2;
+    } else {
+        ranges = [(0.0, n), (0.0, 0.0)];
+        range_count = 1;
+    }
+
+    let tol = 1e-8 * len;
+    let mut raw_u = Vec::with_capacity(4);
+    for &(ra, rb) in &ranges[..range_count] {
+        let fa = f(ra);
+        let fb = f(rb);
+        if fa.abs() <= tol {
+            raw_u.push(ra);
+        }
+        if fb.abs() <= tol {
+            raw_u.push(rb);
+        }
+        if fa * fb < 0.0 {
+            let mut lo = ra;
+            let mut hi = rb;
+            let inc = fb > fa;
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                let fm = f(mid);
+                if (inc && fm < 0.0) || (!inc && fm > 0.0) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            raw_u.push(0.5 * (lo + hi));
+        }
+    }
+
+    raw_u.sort_by(|x, y| x.total_cmp(y));
+    let mut dedup_u: Vec<f64> = Vec::with_capacity(raw_u.len());
+    for u in raw_u {
+        if dedup_u.last().is_none_or(|&prev| (u - prev).abs() >= 1e-5) {
+            dedup_u.push(u);
+        }
+    }
+
+    let mut hits = Vec::with_capacity(dedup_u.len());
+    for u in dedup_u {
+        let q = eval_scalar_param(qc, u);
+        let s = (q - a).dot(v) / len2;
+        if (-1e-7..=1.0 + 1e-7).contains(&s) {
+            hits.push((s.clamp(0.0, 1.0), u));
+        }
+    }
+    hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+    hits
+}
+
+/// 将擦边端点投影至 `qc` 上的精确标量参数 `u ∈ [0, N]`（粗采样 + 32 步黄金分割细化）。
+pub(super) fn project_point_on_q_cubics(qc: &[CubicBez], pt: Point) -> f64 {
+    let n = qc.len();
+    let samples_per = 8usize;
+    let total = n * samples_per;
+    let mut best_u = 0.0_f64;
+    let mut best_d2 = f64::INFINITY;
+    for i in 0..=total {
+        let u = (i as f64) / (samples_per as f64);
+        let d2 = (eval_scalar_param(qc, u) - pt).hypot2();
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_u = u;
+        }
+    }
+    let step = 1.0 / (samples_per as f64);
+    let mut a = (best_u - step).max(0.0);
+    let mut b = (best_u + step).min(n as f64);
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    let mut c = b - INV_PHI * (b - a);
+    let mut d = a + INV_PHI * (b - a);
+    let mut fc = (eval_scalar_param(qc, c) - pt).hypot2();
+    let mut fd = (eval_scalar_param(qc, d) - pt).hypot2();
+    for _ in 0..32 {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - INV_PHI * (b - a);
+            fc = (eval_scalar_param(qc, c) - pt).hypot2();
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + INV_PHI * (b - a);
+            fd = (eval_scalar_param(qc, d) - pt).hypot2();
+        }
+    }
+    0.5 * (a + b)
+}
+
+/// 精确计算顺时针凸多边形 `poly` 与严格凸内孔 `int(E_Q)` 的布尔差集 `poly \ int(E_Q)`：
+/// 每个输出分量均保证严格顺时针（`area2 > 1e-12`）、零自交、零侵入 `int(E_Q)`，
+/// 内边直接复用精确三次子段 `q.cubics[pa..pb]`（零弦高误差）。
+pub(super) fn subtract_eq_from_convex_poly(
+    poly: &[Point],
+    outer_rect: KurboRect,
+    k: usize,
+    q: &ClippedInnerQ,
+) -> Vec<SubtractedComp> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+
+    struct OpenChain {
+        pts: Vec<Point>,
+        qa: Option<f64>,
+        qb: Option<f64>,
+    }
+
+    let mut chains: Vec<OpenChain> = Vec::new();
+    let mut cur: Option<OpenChain> = None;
+    let mut any_inside = false;
+
+    let push_pt = |buf: &mut Vec<Point>, pt: Point| {
+        if buf.last().is_none_or(|p| p.distance(pt) > 1e-9) {
+            buf.push(pt);
+        }
+    };
+
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let hits = intersect_segment_q_cubics(&q.cubics, a, b);
+
+        // 构造升序边界参数表 `(s, Option<u_q>)`，起止端点保留命中的 `u_q`。
+        let mut knots: Vec<(f64, Option<f64>)> = Vec::with_capacity(hits.len() + 2);
+        knots.push((0.0, None));
+        for &(s, u) in &hits {
+            if s <= 1e-9 {
+                knots[0].1 = Some(u);
+            } else if s >= 1.0 - 1e-9 {
+                if knots.last().is_some_and(|&(ks, _)| ks >= 1.0 - 1e-9) {
+                    knots.last_mut().expect("non-empty").1 = Some(u);
+                } else {
+                    knots.push((1.0, Some(u)));
+                }
+            } else if knots.last().is_none_or(|&(ks, _)| s - ks > 1e-9) {
+                knots.push((s, Some(u)));
+            }
+        }
+        if knots.last().is_none_or(|&(ks, _)| 1.0 - ks > 1e-9) {
+            knots.push((1.0, None));
+        }
+
+        for win in knots.windows(2) {
+            let (s0, u0) = win[0];
+            let (s1, u1) = win[1];
+            if s1 - s0 <= 1e-9 {
+                continue;
+            }
+            let mid = a.lerp(b, 0.5 * (s0 + s1));
+            if !q.contains_hole_interior(outer_rect, k, mid) {
+                let p0 = u0.map_or_else(|| a.lerp(b, s0), |u| eval_scalar_param(&q.cubics, u));
+                let p1 = u1.map_or_else(|| a.lerp(b, s1), |u| eval_scalar_param(&q.cubics, u));
+                if let Some(ref mut ch) = cur {
+                    push_pt(&mut ch.pts, p0);
+                    push_pt(&mut ch.pts, p1);
+                    ch.qb = u1;
+                } else {
+                    let mut pts = Vec::with_capacity(8);
+                    pts.push(p0);
+                    push_pt(&mut pts, p1);
+                    cur = Some(OpenChain {
+                        pts,
+                        qa: u0,
+                        qb: u1,
+                    });
+                }
+            } else {
+                any_inside = true;
+                if let Some(ch) = cur.take() {
+                    chains.push(ch);
                 }
             }
         }
-        if curr_in && out.last().is_none_or(|p: &Point| p.distance(curr) > 1e-9) {
-            out.push(curr);
-        }
-        prev = curr;
-        prev_d = curr_d;
-        prev_in = curr_in;
     }
-    if let Some(tail) = out.last_mut() {
-        *tail = chain[last];
+    if let Some(ch) = cur.take() {
+        chains.push(ch);
+    }
+    if chains.is_empty() {
+        return Vec::new();
+    }
+    if !any_inside {
+        return if polygon_area2_cw(poly) > 1e-12 {
+            vec![SubtractedComp::Poly(poly.to_vec())]
+        } else {
+            Vec::new()
+        };
+    }
+
+    if chains.len() >= 2
+        && chains[0].qa.is_none()
+        && chains.last().expect("len >= 2").qb.is_none()
+        && chains
+            .last()
+            .expect("len >= 2")
+            .pts
+            .last()
+            .expect("non-empty")
+            .distance(chains[0].pts[0])
+            <= 1e-6
+    {
+        let tail = chains.pop().expect("len >= 2");
+        let head = &mut chains[0];
+        let mut merged = tail.pts;
+        for &pt in &head.pts {
+            push_pt(&mut merged, pt);
+        }
+        head.pts = merged;
+        head.qa = tail.qa;
+    }
+
+    let n_cubics = q.cubics.len();
+    let mut out = Vec::with_capacity(chains.len());
+    for mut ch in chains {
+        if ch.pts.len() < 2 {
+            continue;
+        }
+        let u_a = ch
+            .qa
+            .unwrap_or_else(|| project_point_on_q_cubics(&q.cubics, ch.pts[0]));
+        let u_b = ch.qb.unwrap_or_else(|| {
+            project_point_on_q_cubics(&q.cubics, *ch.pts.last().expect("len >= 2"))
+        });
+        let pa = scalar_to_param(n_cubics, u_a);
+        let pb = scalar_to_param(n_cubics, u_b);
+        if !param_strictly_less(pa, pb) {
+            continue;
+        }
+        ch.pts[0] = eval_cubic_param(&q.cubics, pa);
+        *ch.pts.last_mut().expect("len >= 2") = eval_cubic_param(&q.cubics, pb);
+        let origin = ch.pts[0];
+        let mut area2 = 0.0_f64;
+        for win in ch.pts.windows(2) {
+            let va = win[0] - origin;
+            let vb = win[1] - origin;
+            area2 += va.x * vb.y - va.y * vb.x;
+        }
+        area2 -= cubics_subrange_area2(&q.cubics, pa, pb, origin);
+        if area2 > 1e-12 {
+            out.push(SubtractedComp::Curved {
+                chain: ch.pts,
+                pa,
+                pb,
+            });
+        }
     }
     out
 }
@@ -719,7 +966,7 @@ pub(super) fn locate_on_cubics(
     ((idx, t), pt, tan)
 }
 
-fn cubic_unit_tangent(cb: CubicBez, t: f64) -> Vec2 {
+pub(super) fn cubic_unit_tangent(cb: CubicBez, t: f64) -> Vec2 {
     let d = cb.deriv().eval(t).to_vec2();
     let len = d.hypot();
     if len > 1e-12 {
@@ -744,6 +991,8 @@ fn cubic_unit_tangent(cb: CubicBez, t: f64) -> Vec2 {
     }
 }
 
+/// 在完整未裁剪的严格单调外角三次链 `cubics` 上求 `(p - m_pt) · t_vec == 0` 的唯一法线交点。
+/// 调用不变量：`cubics` 须为完整单调角链（当前仅由 `append_outer_ribbon` 在 `outer_star` 上调用）。
 pub(super) fn find_cubics_normal_crossing(
     cubics: &[CubicBez],
     m_pt: Point,
