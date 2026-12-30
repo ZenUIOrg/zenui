@@ -381,10 +381,10 @@ fn append_corner_superellipse_supplements(
     let (i_rx, i_ry) = corner_pair(inner_corners, k);
     let has_inner = hole_w > 0.0 && hole_h > 0.0 && i_rx > 0.0 && i_ry > 0.0;
     let (i_x0, i_y0, ext_pre, ext_post, x_dom, y_dom) = if has_inner {
-        let ix = i_rx.clamp(0.0, hole_w);
-        let iy = i_ry.clamp(0.0, hole_h);
-        let x_lim = w + ix;
-        let y_lim = w + iy;
+        let in_x = i_rx.clamp(0.0, hole_w);
+        let in_y = i_ry.clamp(0.0, hole_h);
+        let x_lim = w + in_x;
+        let y_lim = w + in_y;
         let need_x = (x_lim - x_tan).max(0.0);
         let need_y = (y_lim - y_tan).max(0.0);
         let (ep, eq, xm, ym) = if k == 0 || k == 2 {
@@ -396,7 +396,7 @@ fn append_corner_superellipse_supplements(
             let eq = need_y.min(post_edge_len);
             (ep, eq, x_tan + ep, y_tan + eq)
         };
-        (ix, iy, ep, eq, x_lim.min(xm), y_lim.min(ym))
+        (in_x, in_y, ep, eq, x_lim.min(xm), y_lim.min(ym))
     } else {
         (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     };
