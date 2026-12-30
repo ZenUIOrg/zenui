@@ -245,6 +245,29 @@
       "samplers": [
         { "group": 0, "binding": 1, "heap_slot": 1 }
       ]
+    },
+    {
+      "name": "output_pass",
+      "parts": ["output_pass.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_main" }
+      ],
+      "samplers": []
+    },
+    {
+      "name": "optical_material",
+      "parts": ["filter.wgsl", "optical_material.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_main" },
+        { "stage": "fragment", "name": "fs_kawase_prefilter_down" },
+        { "stage": "fragment", "name": "fs_kawase_down" },
+        { "stage": "fragment", "name": "fs_kawase_up" },
+        { "stage": "fragment", "name": "fs_optical_composite" }
+      ],
+      "samplers": [
+        { "group": 0, "binding": 1, "heap_slot": 1 }
+      ]
     }
   ]
 }

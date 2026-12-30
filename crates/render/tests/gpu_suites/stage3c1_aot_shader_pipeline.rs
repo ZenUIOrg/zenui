@@ -1,7 +1,7 @@
 //! Stage 3C-1 离线多后端 AOT 着色器管线完整性与运行期消费回归测试。
 //!
 //! 覆盖：
-//! - 全部 24 份离线 AOT 生产着色器（49 份 DXIL 入口 + 24 份 MSL 2.3 + 24 份 SPIR-V 1.3）
+//! - 全部 26 份离线 AOT 生产着色器（56 份 DXIL 入口 + 26 份 MSL 2.3 + 26 份 SPIR-V 1.3）
 //!   的清单一致性、`BUNDLE_SHA256`、逐文件 SHA-256、DXBC 零售校验和（拒收 `BYPASS`/`PREVIEW_BYPASS`）、
 //!   `PSV0` 采样器空间与 `ByteAddressBuffer` RAW SRV 约束、MSL 2.3 入口名以及 SPIR-V 1.3 魔数；
 //! - 多片元入口着色器（`isolation_blend`）`payload_for_entries` 精确分流；
@@ -89,11 +89,11 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 }
 
 #[test]
-fn stage3c1_all_24_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
+fn stage3c1_all_26_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     assert_eq!(
         aot_shaders::ALL_SHADERS.len(),
-        24,
-        "expected all 24 production AOT shaders"
+        26,
+        "expected all 26 production AOT shaders"
     );
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -245,8 +245,8 @@ fn stage3c1_all_24_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     }
 
     assert_eq!(
-        total_dxil, 49,
-        "24 shaders have 49 total VS+FS DXIL entries"
+        total_dxil, 56,
+        "26 shaders have 56 total VS+FS DXIL entries"
     );
     assert!(
         total_sampler_heaps >= 10,
@@ -285,6 +285,10 @@ fn stage3c1_all_24_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         ("filter_scale", &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)]),
         (
             "mask_affine_sample",
+            &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
+        ),
+        (
+            "optical_material",
             &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
         ),
         (

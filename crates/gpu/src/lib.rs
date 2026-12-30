@@ -39,9 +39,9 @@ pub use external::{
 pub use format::{
     AddressMode, BlendComponent, BlendFactor, BlendMode, BlendOperation, BlendState, BufferUsages,
     ColorSpace, ColorSpaceSupportFlags, ColorWrites, CompareFunction, DepthStencilState, Extent3d,
-    FilterMode, Origin3d, RectU32, SamplerDescriptor, SubpixelLayout, SurfaceAlphaMode,
-    SurfaceConfig, TargetOpacityClass, TextureDimension, TextureFormat, TextureUsages,
-    ViewportRect, WindowsColorMode,
+    FilterMode, Origin3d, OutputColorTransformMode, RectU32, SamplerDescriptor, SubpixelLayout,
+    SurfaceAlphaMode, SurfaceConfig, TargetOpacityClass, TextureDimension, TextureFormat,
+    TextureUsages, ViewportRect, WindowColorTrack, WindowsColorMode,
 };
 pub use handle::{
     BindGroupId, BindSlotLayoutId, BufferId, ComputePipelineId, ExternalTextureHandle,

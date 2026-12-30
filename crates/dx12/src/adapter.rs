@@ -340,8 +340,11 @@ fn probe_device_capabilities(device: &ID3D12Device) -> BackendCapabilities {
         dual_source_blending: true,
         compute_shaders: true,
         placed_heap_aliasing: true,
+        // DXGI `IDXGISwapChain3` 支持 `sRGB8`、`LinearScRgb` 与 `PqBt2020`；
+        // 具体输出是否支持 `PQ_BT2020` 呈现由 `Dx12Surface` 在建链/重配时经 `CheckColorSpaceSupport` 验证并自动回退。
         color_space_support: ColorSpaceSupportFlags::LEGACY_SRGB8
-            | ColorSpaceSupportFlags::LINEAR_SC_RGB,
+            | ColorSpaceSupportFlags::LINEAR_SC_RGB
+            | ColorSpaceSupportFlags::PQ_BT2020,
     }
 }
 
@@ -393,6 +396,15 @@ const fn pack_luid(low: u32, high: i32) -> u64 {
 /// 无头会话或系统无活动显示器时安全返回默认值（`Sdr`, `80.0` nits）。
 #[must_use]
 pub fn probe_primary_display_color_info() -> DisplayColorInfo {
+    probe_display_color_info_for_origin(0, 0)
+}
+
+/// 经 Win32 DisplayConfig 探测指定桌面源坐标 `(origin_x, origin_y)` 对应显示器的高级色彩模式与 SDR 白点亮度。
+///
+/// 多显示器环境下调用方可先由 `GetMonitorInfoW` 读取窗口所在显示器的 `rcMonitor.(left, top)` 再传入本函数；
+/// 未命中目标源坐标时回退主显示器 `(0, 0)` 或首条活动路径，无活动显示器时返回 `(Sdr, 80.0)`。
+#[must_use]
+pub fn probe_display_color_info_for_origin(origin_x: i32, origin_y: i32) -> DisplayColorInfo {
     let mut path_count = 0u32;
     let mut mode_count = 0u32;
     // SAFETY: 查询活动显示路径缓冲区尺寸，返回 `ERROR_SUCCESS` 时计数有效。
@@ -420,20 +432,23 @@ pub fn probe_primary_display_color_info() -> DisplayColorInfo {
         return DisplayColorInfo::default();
     }
 
-    // 优先选取桌面主显示器路径（源模式位置 `(0, 0)`），否则回退首条活动路径。
-    let primary_path = paths[..path_count as usize]
-        .iter()
-        .find(|p| {
+    let active_paths = &paths[..path_count as usize];
+    let find_by_origin = |ox: i32, oy: i32| {
+        active_paths.iter().find(|p| {
             // SAFETY: 仅在索引有效且 `infoType == SOURCE` 时读取 `Anonymous.sourceMode`。
             unsafe {
                 let idx = p.sourceInfo.Anonymous.modeInfoIdx as usize;
                 idx < mode_count as usize
                     && modes[idx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-                    && modes[idx].Anonymous.sourceMode.position.x == 0
-                    && modes[idx].Anonymous.sourceMode.position.y == 0
+                    && modes[idx].Anonymous.sourceMode.position.x == ox
+                    && modes[idx].Anonymous.sourceMode.position.y == oy
             }
         })
-        .unwrap_or(&paths[0]);
+    };
+    // 优先匹配目标显示器源坐标，再回退主显示器 `(0, 0)`，最后回退首条活动路径。
+    let primary_path = find_by_origin(origin_x, origin_y)
+        .or_else(|| find_by_origin(0, 0))
+        .unwrap_or(&active_paths[0]);
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]

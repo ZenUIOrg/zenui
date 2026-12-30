@@ -1,7 +1,8 @@
 //! 真实 D3D12 运行期 PSO 加载验证（Stage 3C-1 硬退出门禁）。
 //!
-//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 24 份离线 AOT 生产着色器的
-//! 25 组 VS+PS 管线（含 `sdf_quad_affine` 仿射圆角/超椭圆、`isolation_blend` 双片元入口、
+//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 26 份离线 AOT 生产着色器的
+//! 30 组 VS+PS 管线（含 `sdf_quad_affine` 仿射圆角/超椭圆、`isolation_blend` 双片元入口、
+//! `output_pass` 双轨 HDR/PQ 输出、`optical_material` 四片元入口、
 //! `sdf_lcd_text` 双源混合、`slug_text` 二次贝塞尔、`sparse_strips_*` `ByteAddressBuffer` RAW SRV
 //! 与 `nagaSamplerHeap[2048]` + `space8` 采样器索引缓冲）构造真实根签名与 `ID3D12PipelineState`，
 //! 并验证 `CreateGraphicsPipelineState` 全部返回 `S_OK`；同时验证篡改/BYPASS DXIL 被 D3D12 与
@@ -80,7 +81,7 @@ fn create_d3d12_warp_device() -> ID3D12Device {
     }
 }
 
-/// 构造覆盖 ZenUI 全部 24 份离线 AOT 着色器寄存器空间（`space0..2` CBV/SRV、`space8` 采样器索引缓冲 SRV、
+/// 构造覆盖 ZenUI 全部 26 份离线 AOT 着色器寄存器空间（`space0..2` CBV/SRV、`space8` 采样器索引缓冲 SRV、
 /// 与 `s0..=s2047, space0` `nagaSamplerHeap[2048]`）的通用测试根签名（故意不含 `space1` 比较采样器堆，
 /// 若任何 DXIL 泄漏 `nagaComparisonSamplerHeap` 将被 D3D12 直接拒收）。
 fn create_zenui_abi_root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
@@ -352,7 +353,8 @@ fn shader_pipeline_spec(
         ),
         "mask_composite" => (InputLayoutKind::None, DXGI_FORMAT_R8_UNORM, replace_red),
         "sdf_clear" | "isolation_blend" | "filter_color" | "filter_blur" | "filter_scale"
-        | "filter_drop_shadow" | "mask_apply" | "mask_affine_sample" => (
+        | "filter_drop_shadow" | "mask_apply" | "mask_affine_sample" | "output_pass"
+        | "optical_material" => (
             InputLayoutKind::None,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             replace_all,
@@ -461,7 +463,7 @@ fn verify_shader_psos(
 }
 
 #[test]
-fn d3d12_loads_all_24_aot_shaders_25_psos_and_rejects_bypass_signature() {
+fn d3d12_loads_all_26_aot_shaders_30_psos_and_rejects_bypass_signature() {
     let device = create_d3d12_warp_device();
     let root_sig = create_zenui_abi_root_signature(&device);
 
@@ -470,8 +472,8 @@ fn d3d12_loads_all_24_aot_shaders_25_psos_and_rejects_bypass_signature() {
         total_psos += verify_shader_psos(&device, &root_sig, shader);
     }
     assert_eq!(
-        total_psos, 25,
-        "expected all 25 VS+PS PSOs across 24 AOT shaders (isolation_blend has 2 FS entries)"
+        total_psos, 30,
+        "expected all 30 VS+PS PSOs across 26 AOT shaders (isolation_blend has 2 FS, optical_material has 4 FS)"
     );
 
     // 负向验证 1：即使本机开启 Windows 开发者模式，零售校验函数也必须严格拒收 BYPASS 哨兵。

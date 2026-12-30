@@ -22,6 +22,8 @@ mod mask_pipeline;
 mod native_dispatch;
 mod native_paint_sink;
 mod native_vector_engine;
+mod optical_material;
+mod output_pass;
 mod palette;
 mod persistent;
 pub(crate) mod sdf_atlas;
@@ -44,6 +46,11 @@ mod wgpu_conv;
 mod wgpu_recorder;
 
 pub use context::{GpuContext, ImageTextureStats, RenderError, RenderTargetConfig};
+pub use optical_material::{
+    KawaseLevelPlan, MAX_KAWASE_LEVELS, OpticalMaterialSpec, PhaseLockedLevel,
+    build_phase_locked_pyramid, kawase_level_plan, optical_safe_gutter_px,
+};
+pub use output_pass::OutputPassParams;
 pub use palette::RenderPalette;
 pub use persistent::PersistentTarget;
 pub use sdf_atlas::rasterize_compositor_icon_bgra;
@@ -121,6 +128,10 @@ pub struct GpuRenderer {
     native_vector: Option<native_vector_engine::NativeVectorEngine>,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
+    /// 按需初始化的双轨宽色域/HDR/EDR/PQ 输出 Pass 管线池。
+    output_pass: Option<output_pass::OutputPassPipeline>,
+    /// 按需初始化的现代光学材质引擎（连续 Dual Kawase / Progressive Blur / Liquid Glass / Acrylic / Mica）。
+    optical_material: Option<optical_material::OpticalMaterialEngine>,
     /// 多页格式分离图集、`Slug` 曲线分带缓存与隔离不透明度离屏池（均声明在 `sdf_pipelines` 之前，
     /// 确保析构时子 `BindGroupId` 严格先于父 `BindSlotLayoutId` 销毁）。
     sdf_atlas: sdf_atlas::SdfMaskAtlas,
@@ -159,6 +170,8 @@ impl GpuRenderer {
             images: sdf_image::ImageTextureCache::new(epoch),
             native_vector: None,
             filter_pipelines: None,
+            output_pass: None,
+            optical_material: None,
             sdf_pipelines: None,
             sdf_atlas: sdf_atlas::SdfMaskAtlas::new(),
             slug_cache: slug_text::SlugGlyphCache::new(),
@@ -203,6 +216,15 @@ impl GpuRenderer {
             && pipes.format() != next_gpu_fmt
         {
             self.filter_pipelines = None;
+        }
+        if let Some(op) = self.output_pass.as_mut() {
+            op.clear_ephemeral_bgs();
+        }
+        if let Some(om) = self.optical_material.as_mut() {
+            om.clear_ephemeral_bgs();
+            if om.format() != next_gpu_fmt {
+                self.optical_material = None;
+            }
         }
         if let Some(sdf) = self.sdf_pipelines.as_mut()
             && sdf.format() != next_gpu_fmt
@@ -295,6 +317,84 @@ impl GpuRenderer {
     /// 返回最近一帧嵌套 `R8Unorm` 裁剪掩码图集分配的槽位数（诊断与回归验证用）。
     pub const fn last_clip_mask_slot_count(&self) -> u32 {
         self.last_clip_mask_slots
+    }
+
+    /// 释放输出 Pass 与光学材质管线在上一帧创建的临时源纹理绑定组（应在对应命令提交完成或帧切换时调用）。
+    pub fn clear_post_ephemeral_bgs(&mut self) {
+        if let Some(op) = self.output_pass.as_mut() {
+            op.clear_ephemeral_bgs();
+        }
+        if let Some(om) = self.optical_material.as_mut() {
+            om.clear_ephemeral_bgs();
+        }
+    }
+
+    /// 录制双轨宽色域/HDR/EDR/PQ 输出 Pass，将扩展线性 `Rgba16Float` 持久目标转换写入交换链后备缓冲。
+    ///
+    /// - `regions` 为空时执行全帧写入；非空时使用 `LoadOp::Load` + 逐块剪裁矩形，严格保全 `R_cur` 以外原像素。
+    /// - 命令队列提交后须调用 [`Self::clear_post_ephemeral_bgs`] 复位帧内单调 Uniform 游标并释放瞬态绑定组。
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_output_pass<R: CommandRecorder>(
+        &mut self,
+        recorder: &mut R,
+        src_view: TextureViewId,
+        dst_view: TextureViewId,
+        dst_format: GpuTextureFormat,
+        dst_width: u32,
+        dst_height: u32,
+        params: output_pass::OutputPassParams,
+        regions: &[RectU32],
+        is_opaque: bool,
+    ) {
+        let pipe = self
+            .output_pass
+            .get_or_insert_with(|| output_pass::OutputPassPipeline::new(&self.backend));
+        pipe.encode(
+            recorder, src_view, dst_view, dst_format, dst_width, dst_height, params, regions,
+            is_opaque,
+        );
+    }
+
+    /// 在同一 [`CommandRecorder`] 内录制现代光学材质（连续 Dual Kawase / Progressive Blur /
+    /// Liquid Glass / Acrylic / Mica），从只读 `backdrop_view` 的合法槽位 `backdrop_rect` 合成至 `dst_view`。
+    ///
+    /// 命令队列提交后须调用 [`Self::clear_post_ephemeral_bgs`] 复位帧内单调 Uniform 游标并释放瞬态资源。
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_optical_material<R: CommandRecorder>(
+        &mut self,
+        recorder: &mut R,
+        backdrop_view: TextureViewId,
+        backdrop_size: (u32, u32),
+        backdrop_rect: RectU32,
+        dst_view: TextureViewId,
+        dst_size: (u32, u32),
+        dst_rect: RectU32,
+        spec: optical_material::OpticalMaterialSpec,
+    ) {
+        let fmt = self.config.gpu_format();
+        let need_new = self
+            .optical_material
+            .as_ref()
+            .is_none_or(|engine| engine.format() != fmt);
+        if need_new {
+            self.optical_material = Some(optical_material::OpticalMaterialEngine::new(
+                &self.backend,
+                fmt,
+            ));
+        }
+        self.optical_material
+            .as_mut()
+            .expect("optical engine initialized")
+            .encode(
+                recorder,
+                backdrop_view,
+                backdrop_size,
+                backdrop_rect,
+                dst_view,
+                dst_size,
+                dst_rect,
+                spec,
+            );
     }
 
     /// 校验并将外部 [`SurfaceLease`]（视频帧、WebView 或 D3D11/DX12 共享纹理）经原生 `sdf_image`

@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "05b9e6fbc26e5ecfd681de8ee7dcfc06738049bd6c968e862642d94f3cbc19cc",
+  "bundle_sha256": "79686a17f216a64629ed26763b4d14a9cb8d86637dc3e9c7690e8a9325d94e14",
   "shaders": [
     {
       "name": "clip_mask",
@@ -1296,6 +1296,419 @@
             {
               "group": 1,
               "binding": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "optical_material",
+      "wgsl_sha256": "dbb7f3e981b6c40d9b97d92b827eb3fa163bf63a1b777588d39f21cfe3a8ddb5",
+      "hlsl_sha256": "077cb42f02002c695cebd328b6d8022058aef78875070fef4f1abbf872e3f5c7",
+      "artifact_sha256": "c93d1a7b1eaad0905debf5ff3920f6033476a884e03bb12355f1f139f9be3f36",
+      "dxil": [
+        {
+          "stage": "vertex",
+          "wgsl_entry": "vs_main",
+          "hlsl_entry": "vs_main",
+          "msl_entry": "vs_main",
+          "path": "dxil/optical_material.vs_main.dxil",
+          "sha256": "e9cb301f8754157c1685904023f79554f7f17f66eef126a49bb2965f71da6820",
+          "byte_len": 1996
+        },
+        {
+          "stage": "fragment",
+          "wgsl_entry": "fs_kawase_prefilter_down",
+          "hlsl_entry": "fs_kawase_prefilter_down",
+          "msl_entry": "fs_kawase_prefilter_down",
+          "path": "dxil/optical_material.fs_kawase_prefilter_down.dxil",
+          "sha256": "bb75fce9a818a47807c8fe2bf44698e5f94b0c5cd697b591b7c44c1a1bbb9296",
+          "byte_len": 10266
+        },
+        {
+          "stage": "fragment",
+          "wgsl_entry": "fs_kawase_down",
+          "hlsl_entry": "fs_kawase_down",
+          "msl_entry": "fs_kawase_down",
+          "path": "dxil/optical_material.fs_kawase_down.dxil",
+          "sha256": "45cd469d976e465f65b7b129c24bc61cc3fe382380d8291bc69c8c18532b5cf9",
+          "byte_len": 5318
+        },
+        {
+          "stage": "fragment",
+          "wgsl_entry": "fs_kawase_up",
+          "hlsl_entry": "fs_kawase_up",
+          "msl_entry": "fs_kawase_up",
+          "path": "dxil/optical_material.fs_kawase_up.dxil",
+          "sha256": "518e8946aaa867b76f1569ea65ce6ec0d2745978f370f5d2a3fb51ba965541af",
+          "byte_len": 6890
+        },
+        {
+          "stage": "fragment",
+          "wgsl_entry": "fs_optical_composite",
+          "hlsl_entry": "fs_optical_composite",
+          "msl_entry": "fs_optical_composite",
+          "path": "dxil/optical_material.fs_optical_composite.dxil",
+          "sha256": "2d08aaf02cdf7b09d80ca4fc0ad23c2ced011f0378581b9e70f642acce12e847",
+          "byte_len": 13358
+        }
+      ],
+      "msl": {
+        "path": "msl/optical_material.msl",
+        "sha256": "2b8012dbd0afec5bf1f85a7fa267c62421556890016cd56e8e5d4d69f1b1a2b9",
+        "byte_len": 21747
+      },
+      "spirv": {
+        "path": "spv/optical_material.spv",
+        "sha256": "0433cba85162297328fe5d9585efb7934b2ad16181e1aaf0e574ebe3c0af210c",
+        "byte_len": 22116
+      },
+      "bindings": {
+        "hlsl": {
+          "bindings": [
+            {
+              "group": 0,
+              "binding": 0,
+              "space": 0,
+              "register": 0
+            },
+            {
+              "group": 1,
+              "binding": 0,
+              "space": 1,
+              "register": 0
+            },
+            {
+              "group": 1,
+              "binding": 1,
+              "space": 1,
+              "register": 1
+            }
+          ],
+          "samplers": [
+            {
+              "group": 0,
+              "binding": 1,
+              "index_buffer_space": 8,
+              "index_buffer_register": 0,
+              "heap_slot": 1
+            }
+          ],
+          "immediates_target": null
+        },
+        "msl_entries": [
+          {
+            "entry_point": "vs_main",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": null,
+                "sampler_slot": 0
+              },
+              {
+                "group": 1,
+                "binding": 0,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": 1,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": null,
+            "dummy_sizes_buffer_min_bytes": 0,
+            "immediates_buffer_slot": null
+          },
+          {
+            "entry_point": "fs_kawase_prefilter_down",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": null,
+                "sampler_slot": 0
+              },
+              {
+                "group": 1,
+                "binding": 0,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": 1,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": null,
+            "dummy_sizes_buffer_min_bytes": 0,
+            "immediates_buffer_slot": null
+          },
+          {
+            "entry_point": "fs_kawase_down",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": null,
+                "sampler_slot": 0
+              },
+              {
+                "group": 1,
+                "binding": 0,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": 1,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": null,
+            "dummy_sizes_buffer_min_bytes": 0,
+            "immediates_buffer_slot": null
+          },
+          {
+            "entry_point": "fs_kawase_up",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": null,
+                "sampler_slot": 0
+              },
+              {
+                "group": 1,
+                "binding": 0,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": 1,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": null,
+            "dummy_sizes_buffer_min_bytes": 0,
+            "immediates_buffer_slot": null
+          },
+          {
+            "entry_point": "fs_optical_composite",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": null,
+                "sampler_slot": 0
+              },
+              {
+                "group": 1,
+                "binding": 0,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": 1,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": null,
+            "dummy_sizes_buffer_min_bytes": 0,
+            "immediates_buffer_slot": null
+          }
+        ],
+        "spirv": {
+          "bindings": [
+            {
+              "group": 0,
+              "binding": 0
+            },
+            {
+              "group": 0,
+              "binding": 1
+            },
+            {
+              "group": 1,
+              "binding": 0
+            },
+            {
+              "group": 1,
+              "binding": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "output_pass",
+      "wgsl_sha256": "20d678c31f907993a4ee6765a486591fc2e78f0f655f338f47ffcb9877c4cece",
+      "hlsl_sha256": "abb951f5c816c444243d4b85e8efa7b4fc253ede784e30e7f60339cc5f52a2ae",
+      "artifact_sha256": "3c4d052a72cc6148be7512d6187103631dc508d27f202280c93dfd543ce7fe7d",
+      "dxil": [
+        {
+          "stage": "vertex",
+          "wgsl_entry": "vs_main",
+          "hlsl_entry": "vs_main",
+          "msl_entry": "vs_main",
+          "path": "dxil/output_pass.vs_main.dxil",
+          "sha256": "1150a76d96aa565f1f5f0be3e407c2f4aa97645003babdd8c9ec63e5378fce87",
+          "byte_len": 1980
+        },
+        {
+          "stage": "fragment",
+          "wgsl_entry": "fs_main",
+          "hlsl_entry": "fs_main",
+          "msl_entry": "fs_main",
+          "path": "dxil/output_pass.fs_main.dxil",
+          "sha256": "3a6425454d1d0337d00c360d59cb28ad0feb913b629a0068b8a883e8d614fd80",
+          "byte_len": 4702
+        }
+      ],
+      "msl": {
+        "path": "msl/output_pass.msl",
+        "sha256": "83dd0d26143a7139bd057f3fe75eaa47fcb6c734d10aa637911868c981e265a3",
+        "byte_len": 6288
+      },
+      "spirv": {
+        "path": "spv/output_pass.spv",
+        "sha256": "e0e0adfbbba99ae1a848ddaa80defbd32836f20ff95459ac435d9299f6ddb089",
+        "byte_len": 7420
+      },
+      "bindings": {
+        "hlsl": {
+          "bindings": [
+            {
+              "group": 0,
+              "binding": 0,
+              "space": 0,
+              "register": 0
+            },
+            {
+              "group": 1,
+              "binding": 0,
+              "space": 1,
+              "register": 0
+            }
+          ],
+          "samplers": [],
+          "immediates_target": null
+        },
+        "msl_entries": [
+          {
+            "entry_point": "vs_main",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 0,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": null,
+            "dummy_sizes_buffer_min_bytes": 0,
+            "immediates_buffer_slot": null
+          },
+          {
+            "entry_point": "fs_main",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 0,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": null,
+            "dummy_sizes_buffer_min_bytes": 0,
+            "immediates_buffer_slot": null
+          }
+        ],
+        "spirv": {
+          "bindings": [
+            {
+              "group": 0,
+              "binding": 0
+            },
+            {
+              "group": 1,
+              "binding": 0
             }
           ]
         }

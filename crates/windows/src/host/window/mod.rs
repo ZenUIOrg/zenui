@@ -11,8 +11,8 @@ use zenui_gpu::RenderDevice;
 use crate::host::clipboard::NativeClipboard;
 use crate::host::gpu::{
     CompositorOffloadHost, DCompWindowState, DeviceLossSignal, LossPhase, SurfaceInitError,
-    create_window_surfaces, install_loss_callback, request_dx12_device, schedule_motion_frame,
-    sync_backdrop_surface, target_config,
+    create_window_surfaces, install_loss_callback, request_dx12_device,
+    resolve_window_surface_config, schedule_motion_frame, sync_backdrop_surface, target_config,
 };
 use crate::host::ime::{focused_caret_blinkable, focused_composition};
 use crate::host::input::host_key;
@@ -140,10 +140,18 @@ impl Host {
         let (init_w, init_h) = client_size(hwnd)?;
         let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
         let prefer_flip_sequential = config.visible && !adapter_is_warp;
+        let initial_surface_cfg = resolve_window_surface_config(
+            &device,
+            hwnd,
+            config.color_track,
+            init_w,
+            init_h,
+            SurfaceAlphaMode::Opaque,
+        );
         let (backdrop_surface, backdrop_config, surface, surface_config) =
-            create_window_surfaces(&device, &dcomp, init_w, init_h, prefer_flip_sequential)
+            create_window_surfaces(&device, &dcomp, initial_surface_cfg, prefer_flip_sequential)
                 .map_err(SurfaceInitError::into_host_error)?;
-        let format = surface_config.format;
+        let format = surface_config.working_target_format();
         let target = target_config(format, surface_config.width, surface_config.height)?;
         let renderer = GpuRenderer::from_backend_device(device.clone(), target);
         visibility::trace_startup("open:surfaces_configured");
@@ -217,6 +225,7 @@ impl Host {
             theme_dark,
             text_assets,
             format,
+            color_track: config.color_track,
             hinstance,
             wake,
             deadline_target: None,
@@ -1361,7 +1370,7 @@ impl Host {
             let hwnd = window.hwnd;
             let (init_w, init_h) = client_size(hwnd)?;
             let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
-            match self.create_surfaces_for_new_window(&dcomp, init_w, init_h) {
+            match self.create_surfaces_for_new_window(hwnd, &dcomp, init_w, init_h) {
                 Ok(surfaces) => break (window, menu, hwnd, dcomp, surfaces),
                 Err(SurfaceInitError::DeviceLost(_)) => {
                     // 先释放未入表的 DComp/菜单/HWND，再按 ADR-0017 立即驱动设备恢复；
@@ -1390,10 +1399,11 @@ impl Host {
             }
         };
         let blink_timer = None;
-        if config.format != self.format {
-            // 零窗口恢复时用旧格式建了过渡 renderer；窗口的 surface 格式可能
+        let working_fmt = config.working_target_format();
+        if working_fmt != self.format {
+            // 零窗口恢复时用旧格式建了过渡 renderer；窗口的 surface 工作格式可能
             // 不同，必须在第一次绘制前换到新格式。
-            self.format = config.format;
+            self.format = working_fmt;
             let target = target_config(self.format, config.width, config.height)?;
             self.renderer = GpuRenderer::from_backend_device(self.device.clone(), target);
             self.renderer_target = target;
