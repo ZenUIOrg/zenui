@@ -780,8 +780,9 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         build_unified_scaled(280.0, 280.0, 20.0, [(100.0, 100.0); 4], se4, scale_2x, None);
     assert!(p_280_2x.winding((256.5, 22.5).into()) >= 1);
 
-    //    - Opposite concave `notch` inner_corners clamp & zero pad overhang:
-    //      * `200x200 w=20 TL=180 squircle + BR=140 notch`: BR notch ring `(46.5, 46.5)` stays `== 0`,
+    //    - Opposite concave `notch` inner_corners clamp, exact zero-sagitta & exact Holder clearance:
+    //      * `200x200 w=20 TL=180 squircle + BR=140 notch`: BR notch ring `(46.5, 46.5)` and sub-pixel
+    //        zero-sagitta probe `(44.6175, 44.6175)` (just past exact tangency) stay `== 0`,
     //        while TL active Part A `(35.5, 35.5)` stays `>= 1`;
     let sq_notch = CornerShapes {
         top_left: CornerShapeVal::SQUIRCLE,
@@ -798,7 +799,49 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         None,
     );
     assert_eq!(p_sq_notch.winding((46.5, 46.5).into()), 0);
+    assert_eq!(p_sq_notch.winding((44.6175, 44.6175).into()), 0);
     assert!(p_sq_notch.winding((35.5, 35.5).into()) >= 1);
+
+    //      * Near-tangent opposite notches & high-order concave `se(-10)` that alias between coarse samples:
+    let p_notch_400a = build_unified(
+        400.0,
+        400.0,
+        20.0,
+        [(344.0, 344.0), (0.0, 0.0), (331.0, 278.0), (0.0, 0.0)],
+        sq_notch,
+        None,
+    );
+    assert_eq!(p_notch_400a.winding((49.05, 102.05).into()), 0);
+    assert_eq!(p_notch_400a.winding((49.5, 102.5).into()), 0);
+    assert!(p_notch_400a.winding((48.5, 101.5).into()) >= 1);
+
+    let p_notch_400b = build_unified(
+        400.0,
+        400.0,
+        20.0,
+        [(380.0, 380.0), (0.0, 0.0), (288.0, 315.0), (0.0, 0.0)],
+        sq_notch,
+        None,
+    );
+    assert_eq!(p_notch_400b.winding((92.5, 65.5).into()), 0);
+    assert!(p_notch_400b.winding((91.5, 64.5).into()) >= 1);
+
+    let sq_se_neg10 = CornerShapes {
+        top_left: CornerShapeVal::SQUIRCLE,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::from_f64(-10.0),
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_se_neg10_400 = build_unified(
+        400.0,
+        400.0,
+        20.0,
+        [(344.0, 344.0), (0.0, 0.0), (336.8618, 283.8618), (0.0, 0.0)],
+        sq_se_neg10,
+        None,
+    );
+    assert_eq!(p_se_neg10_400.winding((49.5, 102.5).into()), 0);
+    assert!(p_se_neg10_400.winding((48.5, 101.5).into()) >= 1);
 
     //      * `200x200 w=20 TL=180 superellipse(10) + BR=160 notch`: BR notch gap `(20.5, 110.5)` stays `== 0`.
     let se10_notch = CornerShapes {
@@ -818,9 +861,9 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert_eq!(p_se10_notch.winding((20.5, 110.5).into()), 0);
     assert!(p_se10_notch.winding((10.5, 110.5).into()) >= 1);
 
-    //    - Opposite non-concave `bevel` (`220x220 w=20 TL=200 squircle + BR=200 bevel`):
-    //      BR bevel passes `(21.0, 199.5)` inside its dash gap (`s ≈ 278.7`) while TL starts active;
-    //      `inner_corners` clamping + exact intrusion guard keep BR bevel gap `(21.0, 199.5) == 0`.
+    //    - Opposite non-concave `bevel`:
+    //      * `220x220 w=20 TL=200 squircle + BR=200 bevel`: `inner_corners` clamping separates TL
+    //        (`y_lim = 192.08 < 199.5`) from BR bevel; BR bevel gap `(21.0, 199.5)` stays `== 0`.
     let sq_bevel = CornerShapes {
         top_left: CornerShapeVal::SQUIRCLE,
         top_right: CornerShapeVal::ROUND,
@@ -837,6 +880,26 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     );
     assert_eq!(p_sq_bevel.winding((21.0, 199.5).into()), 0);
     assert!(p_sq_bevel.winding((15.5, 199.5).into()) >= 1);
+
+    //      * Touching convex opposite corners (`200x200 w=20 TL=180 squircle + BR=180 round`, both
+    //        inner curves meet at `(20, 180)` & `(180, 20)`): exact convex 3-endpoint guard disables
+    //        `pad` so TL does not leak into BR's dash gap near `(179.5, 20.8)` while active TL stays `>= 1`.
+    let sq_round = CornerShapes {
+        top_left: CornerShapeVal::SQUIRCLE,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_touch_convex = build_unified(
+        200.0,
+        200.0,
+        20.0,
+        [(180.0, 180.0), (0.0, 0.0), (180.0, 180.0), (0.0, 0.0)],
+        sq_round,
+        None,
+    );
+    assert_eq!(p_touch_convex.winding((179.5, 20.8).into()), 0);
+    assert!(p_touch_convex.winding((179.5, 15.0).into()) >= 1);
 
     //    - Distant opposite convex corners (`200x200 w=20 TL=120 BR=120 squircle`):
     //      bounding boxes overlap (`100 + 100 > 160`) but inner curves are ~128px apart, so `pad`
@@ -891,8 +954,60 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert!(p_mid_clamp2.winding((139.5, 100.5).into()) >= 1);
     assert!(p_mid_clamp2.winding((138.5, 101.5).into()) >= 1);
 
-    //    - Huge-box viewport-clipped `build_bounded_inner_domain` stays O(viewport) (both circular
-    //      `33_554_432` diagonal and elliptical `(16_777_216, 100)` knee stay strictly bounded).
+    //    - Straight-edge overhang (`f_mid < f_in`) with extended `M_ext` + `k == 0` TL wrap-around:
+    //      * `953x260 w=100 TR=(500,160) se(1.1) BL=(99,260) se(1.1)`: top overhang gap stays `== 0`
+    //        while active overhang stays `>= 1`;
+    let se11 = CornerShapes::all(CornerShapeVal::from_f64(1.1));
+    let p_overhang_tr = build_unified(
+        953.0,
+        260.0,
+        100.0,
+        [(0.0, 0.0), (500.0, 160.0), (0.0, 0.0), (99.0, 260.0)],
+        se11,
+        None,
+    );
+    for &(px, py) in &[(530.5, 100.5), (500.5, 100.5), (549.5, 100.5)] {
+        assert_eq!(
+            p_overhang_tr.winding((px, py).into()),
+            0,
+            "953x260 TR top overhang leaked into gap at ({px}, {py})"
+        );
+    }
+    for &(px, py) in &[(555.0, 101.0), (560.0, 101.5)] {
+        assert!(
+            p_overhang_tr.winding((px, py).into()) >= 1,
+            "953x260 TR active top overhang missed at ({px}, {py})"
+        );
+    }
+
+    //      * Mirrored `k == 0` TL wrap-around (`953x260` & `1100x260`, testing both gap-end and active-end phase reset):
+    for &box_w in &[953.0_f64, 1100.0_f64] {
+        let p_tl_wrap = build_unified(
+            box_w,
+            260.0,
+            100.0,
+            [(500.0, 160.0), (0.0, 0.0), (99.0, 260.0), (0.0, 0.0)],
+            se11,
+            None,
+        );
+        // Post-extension starts at `x_tan = 392.857`, Top `HLine` starts phase `0.0` (ON `[0, 300]`),
+        // so `x ∈ [393..500]` is inside the first Top dash (`d ∈ [0, 107.14] < 300`):
+        assert!(
+            p_tl_wrap.winding((420.0, 100.5).into()) >= 1,
+            "TL wrap {box_w}x260 missed active top overhang"
+        );
+        for x in (40..500).step_by(10) {
+            for y in (40..160).step_by(10) {
+                assert!(
+                    p_tl_wrap.winding((x as f64 + 0.5, y as f64 + 0.5).into()) >= 0,
+                    "TL wrap {box_w}x260 negative winding at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    //    - Huge-box viewport-clipped `build_bounded_inner_domain` stays O(viewport) with decoupled `q_cubics`
+    //      (non-vacuous active + gap winding strictly beyond Part A across circular, tall, and wide huge boxes):
     let p_huge_circ = build_unified(
         33_554_432.0,
         33_554_432.0,
@@ -906,7 +1021,11 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
             2_669_600.0,
         )),
     );
+    assert!(!p_huge_circ.elements().is_empty());
     assert!(p_huge_circ.elements().len() < 4_000);
+    assert!(p_huge_circ.winding((2_669_211.1, 2_669_451.1).into()) >= 1);
+    assert_eq!(p_huge_circ.winding((2_669_241.1, 2_669_421.1).into()), 0);
+
     let p_huge_ellip = build_unified(
         33_554_432.0,
         33_554_432.0,
@@ -917,6 +1036,97 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     );
     assert!(!p_huge_ellip.elements().is_empty());
     assert!(p_huge_ellip.elements().len() < 4_000);
+
+    let p_huge_tall_top = build_unified(
+        300.0,
+        33_554_432.0,
+        60.0,
+        [(200.0, 16_777_216.0), (0.0, 0.0), (300.0, 50.0), (0.0, 0.0)],
+        sq,
+        Some(KurboRect::new(0.0, 0.0, 300.0, 600.0)),
+    );
+    assert!(!p_huge_tall_top.elements().is_empty());
+    assert!(p_huge_tall_top.elements().len() < 4_000);
+
+    let p_huge_tall_mid = build_unified(
+        300.0,
+        33_554_432.0,
+        60.0,
+        [(200.0, 16_777_216.0), (0.0, 0.0), (300.0, 50.0), (0.0, 0.0)],
+        sq,
+        Some(KurboRect::new(0.0, 2_669_000.0, 300.0, 2_669_600.0)),
+    );
+    assert!(!p_huge_tall_mid.elements().is_empty());
+    assert!(p_huge_tall_mid.elements().len() < 4_000);
+    assert!(p_huge_tall_mid.winding((81.8, 2_669_050.0).into()) >= 1);
+    assert_eq!(p_huge_tall_mid.winding((81.8, 2_669_100.0).into()), 0);
+
+    for &(bw, bh, r, vis) in &[
+        (
+            33_554_432.0,
+            200.0,
+            [(16_777_216.0, 100.0), (0.0, 0.0), (50.0, 200.0), (0.0, 0.0)],
+            KurboRect::new(2_669_000.0, 0.0, 2_669_600.0, 200.0),
+        ),
+        (
+            100.0,
+            7_000_000.0,
+            [(60.0, 3_500_000.0), (0.0, 0.0), (100.0, 15.0), (0.0, 0.0)],
+            KurboRect::new(0.0, 500_000.0, 100.0, 500_600.0),
+        ),
+        (
+            4_000_000.0,
+            60.0,
+            [(2_000_000.0, 30.0), (0.0, 0.0), (15.0, 60.0), (0.0, 0.0)],
+            KurboRect::new(400_000.0, 0.0, 400_600.0, 60.0),
+        ),
+    ] {
+        let p_h = build_unified(bw, bh, 20.0, r, sq, Some(vis));
+        assert!(!p_h.elements().is_empty(), "huge {bw}x{bh} emitted empty");
+        assert!(
+            p_h.elements().len() < 4_000,
+            "huge {bw}x{bh} exceeded element budget: {}",
+            p_h.elements().len()
+        );
+    }
+
+    //    - Sibling edge cases:
+    //      * `Q` genuinely crossing to outer side of `M_ext` (`f_in << f_mid` via adjacent `notch`):
+    //        `1000x50 w=20 TL=(1000,35) se(1.05) + BL=(1000,15) notch` must produce zero negative winding;
+    let se105_bl_notch = CornerShapes {
+        top_left: CornerShapeVal::from_f64(1.05),
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::NOTCH,
+    };
+    let p_q_cross_m = build_unified(
+        1000.0,
+        50.0,
+        20.0,
+        [(1000.0, 35.0), (0.0, 0.0), (0.0, 0.0), (1000.0, 15.0)],
+        se105_bl_notch,
+        None,
+    );
+    for x in (20..=160).step_by(4) {
+        for y in 20..=30 {
+            assert!(
+                p_q_cross_m.winding((x as f64 + 0.5, y as f64 + 0.5).into()) >= 0,
+                "1000x50 q_cross_m produced negative winding at ({x}, {y})"
+            );
+        }
+    }
+
+    //      * Tiny `i_x0 = 0.5 < pad = 1.5` must not collapse `i_x` to zero (`200x200 w=20 TL=(20.5, 60.0) sq`):
+    let p_tiny_ix = build_unified(
+        200.0,
+        200.0,
+        20.0,
+        [(20.5, 60.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        sq,
+        None,
+    );
+    assert!(p_tiny_ix.winding((15.0, 10.0).into()) >= 1);
+    assert!(p_tiny_ix.winding((20.2, 22.0).into()) >= 0);
 
     //    - Elliptical `K=3` knee-start partition (`460x400 w=40 TL=(160,50) superellipse(3)`):
     //      mid perimeter before TL = `280 + 360 + 420 + 330 = 1390` (`1390 mod 200 = 190`), so TL
