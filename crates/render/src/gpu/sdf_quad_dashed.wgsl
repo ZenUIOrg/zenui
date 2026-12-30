@@ -90,7 +90,7 @@ fn se_excess_y_gl6(rx: f32, ry: f32, p: f32, t_lo: f32, t_hi: f32) -> f32 {
 }
 
 // 在高斜率子区间 `[v_lo, v_hi] ⊆ [v_split, v_d]` 上以 `sv = sqrt(v)` 换元减去 `r_x * (-du)` 后的余量积分（GL6），
-// 消除 `1 < p < 1.3` 在 `v_split` 附近 `v^(p-1)` 边界层导致的弧长欠积（4 角累计误差 `< 0.001 px`）。
+// 消除 `1 < p < 1.3` 在 `v_split` 附近 `v^(p-1)` 边界层导致的弧长欠积（该高斜率八分象限误差 `< 0.002 px`）。
 fn se_excess_x_gl6(rx: f32, ry: f32, p: f32, v_lo: f32, v_hi: f32) -> f32 {
     if v_hi <= v_lo + 1e-7 {
         return 0.0;
@@ -661,22 +661,21 @@ fn straight_edge_dash_len_1d(
     return clamp(acc, 0.0, q1 - q0);
 }
 
-// 精确点态虚线归属判断：`s_val ∈ [0, total_perim)` 时按 `period` 取余并与 `dash_len` 比较；
-// 对闭环末端 `s_val >= total_perim` 按左极限归属（含 `f32` 舍入下整数倍周期 `total_perim` 归属末端间隙）。
+// 精确点态虚线归属判断：`s_val ∈ [0, total_perim)` 时直接按 `period` 取余并与 `dash_len` 比较；
+// 仅在闭环末端 `s_val >= total_perim` 按与 `seam_fused` 一致的 `seam_eps` 左极限判断（整周期闭环归属间隙，
+// 恰好落在 `k * period + dash_len` 或融合尾段归属实线，绝不提前截断 `s_val < total_perim` 的内部采样）。
 fn dash_point_on(s_val: f32, total_perim: f32, dash_len: f32, period: f32) -> bool {
     if total_perim <= 0.0 {
         return false;
     }
-    let end_tol = min(max(1e-5, 2e-6 * total_perim), 0.1 * max(period - dash_len, 1e-5));
-    if s_val >= total_perim - end_tol {
-        if total_perim < dash_len {
+    if s_val >= total_perim {
+        let seam_eps = min(1e-4, 0.002 * period);
+        if total_perim <= dash_len + seam_eps {
             return true;
         }
-        let ph_end = total_perim - floor(total_perim / period) * period;
-        if ph_end <= end_tol || ph_end >= period - end_tol {
-            return false;
-        }
-        return ph_end < dash_len;
+        let k = max(ceil(total_perim / period) - 1.0, 0.0);
+        let ph_end = total_perim - k * period;
+        return ph_end > seam_eps && ph_end <= dash_len + seam_eps;
     }
     let s = max(s_val, 0.0);
     let ph = s - floor(s / period) * period;

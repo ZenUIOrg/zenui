@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "9e383aa82f493ceb1292a9e5954e7371ef66b283090f07801abf4a10abcaab43",
+  "bundle_sha256": "fbedcc4766723e456829cd67abc45a37a72e3c9a731f0e94a4a257675801890f",
   "shaders": [
     {
       "name": "clip_mask",
@@ -2331,9 +2331,9 @@
     },
     {
       "name": "sdf_quad_dashed",
-      "wgsl_sha256": "5a7e1b85e90c79a62133cf680db3be791a69b5cb6c90183398d578a3b5ede87a",
-      "hlsl_sha256": "c599fc22aa0e9f4dbdcd0a3789303c23b0d5d3cec295e4e9bfe27c49eec4b4bd",
-      "artifact_sha256": "7e294b940b2b1dd8f0d77e86dc10dc2ca4765593c57a0730f18cf4b6a216e795",
+      "wgsl_sha256": "03d824251ffdcb3e8e2e47b931c9f555adfcc413f8068b32b91535f43c5aa20a",
+      "hlsl_sha256": "8efa0544246d31e0db1af672d7676db7726f57f3620755e681ea2ba09f38ff1d",
+      "artifact_sha256": "a12233825bef069a136059f595d6fe152461ed9788313a08ee58a2ac168aab26",
       "dxil": [
         {
           "stage": "vertex",
@@ -2350,19 +2350,19 @@
           "hlsl_entry": "fs_quad",
           "msl_entry": "fs_quad",
           "path": "dxil/sdf_quad_dashed.fs_quad.dxil",
-          "sha256": "e50ce1f45ee83ee3d0357796f6c2920c5c77427a257fc983bffe9169d7632f7d",
-          "byte_len": 67670
+          "sha256": "41e745cd7f94d9ec6fa78a0966ee5efb0f497b55b9f850ee1d7ac501d0c1de01",
+          "byte_len": 67602
         }
       ],
       "msl": {
         "path": "msl/sdf_quad_dashed.msl",
-        "sha256": "ae023dea2265e529ee563063410299012b8c9e28932829d0b80618bedfdb6164",
-        "byte_len": 161197
+        "sha256": "1d0829669c9dfdf89bd1db90385fb34f85b6a5b1121b0ae6ee2f5e0c60be6cb5",
+        "byte_len": 161114
       },
       "spirv": {
         "path": "spv/sdf_quad_dashed.spv",
-        "sha256": "3203fcfdbe33a12f0f4d598582f25a9733f31a6d5b9ac8ed7048f27c5f331a60",
-        "byte_len": 148384
+        "sha256": "f8b53ab1734599bfc8611c08389ace6f3d180216da5ec12e8a742bf5bcb01496",
+        "byte_len": 148232
       },
       "bindings": {
         "hlsl": {

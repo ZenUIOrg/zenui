@@ -2888,22 +2888,20 @@ bool dash_point_on(
     if (total_perim_2 <= 0.0) {
         return false;
     }
-    float end_tol = metal::min(metal::max(0.00001, 0.000002 * total_perim_2), 0.1 * metal::max(period_4 - dash_len_4, 0.00001));
-    if (s_val_1 >= (total_perim_2 - end_tol)) {
-        if (total_perim_2 < dash_len_4) {
+    if (s_val_1 >= total_perim_2) {
+        float seam_eps = metal::min(0.0001, 0.002 * period_4);
+        if (total_perim_2 <= (dash_len_4 + seam_eps)) {
             return true;
         }
-        float ph_end = total_perim_2 - (metal::floor(total_perim_2 / period_4) * period_4);
-        if (!((ph_end <= end_tol))) {
-            local_92 = ph_end >= (period_4 - end_tol);
+        float k_5 = metal::max(metal::ceil(total_perim_2 / period_4) - 1.0, 0.0);
+        float ph_end = total_perim_2 - (k_5 * period_4);
+        if (ph_end > seam_eps) {
+            local_92 = ph_end <= (dash_len_4 + seam_eps);
         } else {
-            local_92 = true;
+            local_92 = false;
         }
-        bool _e32 = local_92;
-        if (_e32) {
-            return false;
-        }
-        return ph_end < dash_len_4;
+        bool _e29 = local_92;
+        return _e29;
     }
     float s_1 = metal::max(s_val_1, 0.0);
     float ph_1 = s_1 - (metal::floor(s_1 / period_4) * period_4);
@@ -2912,8 +2910,8 @@ bool dash_point_on(
     } else {
         local_93 = false;
     }
-    bool _e47 = local_93;
-    return _e47;
+    bool _e42 = local_93;
+    return _e42;
 }
 
 bool point_in_superellipse_box(
@@ -3346,10 +3344,10 @@ float dashed_border_coverage(
     }
     float period_5 = 5.0 * w_1;
     float dash_len_5 = 3.0 * w_1;
-    float seam_eps = metal::min(0.0001, 0.01 * w_1);
+    float seam_eps_1 = metal::min(0.0001, 0.01 * w_1);
     float end_phase_1 = total_perim_3 - (metal::floor(total_perim_3 / period_5) * period_5);
-    if (end_phase_1 > seam_eps) {
-        local_122 = end_phase_1 <= (dash_len_5 + seam_eps);
+    if (end_phase_1 > seam_eps_1) {
+        local_122 = end_phase_1 <= (dash_len_5 + seam_eps_1);
     } else {
         local_122 = false;
     }

@@ -12,7 +12,7 @@ use zenui_style::cascade::CornerShapeVal;
 use super::shape::CornerRadii;
 
 /// 固定 4 段 `22.5°` 四分之一圆弧三次贝塞尔切线手柄长度 `(4/3) * tan(π / 32)`：
-/// 径向误差 `<= 6.66e-8 * r`（`r = 4096` 时 `0.00027 px`），四角累计弧长偏差 `<= 0.00087 px`。
+/// 径向误差 `<= 6.66e-8 * r`（`r = 4096` 时 `0.00027 px`），四角累计弧长偏差 `<= 0.00088 px`。
 const QUARTER_ARC_4SEG_K: f64 = 0.131_321_871_142_885_65;
 const QUARTER_ARC_4SEG_CS: [(f64, f64); 5] = [
     (1.0, 0.0),
@@ -539,7 +539,7 @@ pub(crate) fn append_superellipse_corner(
 /// 构造矩形单角（`0=TL, 1=TR, 2=BR, 3=BL`，顺时针）与 [`append_superellipse_corner`] 严格同源的
 /// 三次贝塞尔段序列（供虚线/点线中心线与不对称斜切描边宽共享）：
 /// - 零半径或退化盒返回空向量；
-/// - `round` / `bevel` / `scoop` 产出 1 段、`square` / `notch` 产出 2 段、其余有限超椭圆产出 20 段。
+/// - `round` / `scoop` 产出 4 段、`bevel` 产出 1 段、`square` / `notch` 产出 2 段、其余有限超椭圆产出 20 段。
 pub(crate) fn corner_shape_cubics(
     rect: KurboRect,
     corners: CornerRadii,
