@@ -90,7 +90,7 @@ fn se_excess_y_gl6(rx: f32, ry: f32, p: f32, t_lo: f32, t_hi: f32) -> f32 {
 }
 
 // 在高斜率子区间 `[v_lo, v_hi] ⊆ [v_split, v_d]` 上以 `sv = sqrt(v)` 换元减去 `r_x * (-du)` 后的余量积分（GL6），
-// 消除 `1 < p < 1.3` 在 `v_split` 附近 `v^(p-1)` 边界层导致的弧长欠积（该高斜率八分象限误差 `< 0.002 px`）。
+// 消除 `1 < p < 1.3` 在 `v_split` 附近 `v^(p-1)` 边界层导致的弧长欠积（该高斜率八分象限误差 `< 0.01 px`）。
 fn se_excess_x_gl6(rx: f32, ry: f32, p: f32, v_lo: f32, v_hi: f32) -> f32 {
     if v_hi <= v_lo + 1e-7 {
         return 0.0;
@@ -588,9 +588,9 @@ fn rect_overlap_area(
     return w * h;
 }
 
-fn corner_dash_crosses(s_corner: f32, period: f32, dash_len: f32) -> bool {
+fn corner_dash_crosses(s_corner: f32, period: f32, dash_len: f32, seam_eps: f32) -> bool {
     let ph = s_corner - floor(s_corner / period) * period;
-    return ph > 1e-4 && ph < dash_len - 1e-4;
+    return ph > seam_eps && ph < dash_len - seam_eps;
 }
 
 // 计算 1D 查询区间 `[u_lo, u_hi]` 与单条直边虚线集合的交集总长度（精确闭式，O(1) 至多 3 段）。
@@ -673,8 +673,7 @@ fn dash_point_on(s_val: f32, total_perim: f32, dash_len: f32, period: f32) -> bo
         if total_perim <= dash_len + seam_eps {
             return true;
         }
-        let k = max(ceil(total_perim / period) - 1.0, 0.0);
-        let ph_end = total_perim - k * period;
+        let ph_end = total_perim - floor(total_perim / period) * period;
         return ph_end > seam_eps && ph_end <= dash_len + seam_eps;
     }
     let s = max(s_val, 0.0);
@@ -809,9 +808,9 @@ fn dashed_border_coverage(
     let end_phase = total_perim - floor(total_perim / period) * period;
     let seam_fused = end_phase > seam_eps && end_phase <= dash_len + seam_eps;
     let miter_tl = !r_tl && seam_fused;
-    let miter_tr = !r_tr && corner_dash_crosses(s_tr, period, dash_len);
-    let miter_br = !r_br && corner_dash_crosses(s_br, period, dash_len);
-    let miter_bl = !r_bl && corner_dash_crosses(s_bl, period, dash_len);
+    let miter_tr = !r_tr && corner_dash_crosses(s_tr, period, dash_len, seam_eps);
+    let miter_br = !r_br && corner_dash_crosses(s_br, period, dash_len, seam_eps);
+    let miter_bl = !r_bl && corner_dash_crosses(s_bl, period, dash_len, seam_eps);
 
     // 1. 曲线角象限认领（取最大正超量，彻底消除对角叶形劫持，并统一到单个投影求积调用点）。
     var best_k = -1;

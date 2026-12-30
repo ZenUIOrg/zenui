@@ -539,7 +539,7 @@ pub(crate) fn append_superellipse_corner(
 /// 构造矩形单角（`0=TL, 1=TR, 2=BR, 3=BL`，顺时针）与 [`append_superellipse_corner`] 严格同源的
 /// 三次贝塞尔段序列（供虚线/点线中心线与不对称斜切描边宽共享）：
 /// - 零半径或退化盒返回空向量；
-/// - `round` / `scoop` 产出 4 段、`bevel` 产出 1 段、`square` / `notch` 产出 2 段、其余有限超椭圆产出 20 段。
+/// - `round` / `scoop` 产出 4 段、`bevel`（及 `p <= 1.0001`）产出 1 段、`square` / `notch` 产出 2 段、其余有限超椭圆产出 20 段。
 pub(crate) fn corner_shape_cubics(
     rect: KurboRect,
     corners: CornerRadii,

@@ -1099,6 +1099,62 @@ fn stage4a2_squircle_asymmetric_inset_containment_and_dashed_dotted_corner_shape
         "dashed squircle TL corner must have visible dash ink along squircle arc"
     );
     drop(r_d);
+
+    // 尖角斜切阈值对齐回归：`597×597 w=50 r_tr=477` 在 BR 尖角处 `ph = 149.99994 ∈ (dash_len - seam_eps, dash_len)`，
+    // Tier-0 与 Tier-1A 共享同一 `seam_eps = min(1e-4, 0.01 * w)` 判据，BR 外角 `25×25` 块零翻转。
+    {
+        let run_br_miter = |force_tier1: bool| -> (Vec<u8>, u32) {
+            let mut app = Runtime::new();
+            if force_tier1 {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 100px; height: 100px; background-color: #ffffff; position: relative; overflow: hidden">
+                            <view style="position: absolute; left: -500px; top: -500px; width: 597px; height: 597px; box-sizing: border-box; border: 50px dashed #000000; border-radius: 0px 477px 0px 0px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        </view>
+                    }
+                })
+                .expect("mount br miter tier1");
+            } else {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 100px; height: 100px; background-color: #ffffff; position: relative; overflow: hidden">
+                            <view style="position: absolute; left: -500px; top: -500px; width: 597px; height: 597px; box-sizing: border-box; border: 50px dashed #000000; border-radius: 0px 477px 0px 0px" />
+                        </view>
+                    }
+                })
+                .expect("mount br miter tier0");
+            }
+            let snap = app.presentation().expect("snap br");
+            let mut cache = SceneCache::new();
+            let sc = Scene::build_cached(
+                &snap,
+                Viewport::new(100.0, 100.0, 1.0).expect("vp"),
+                &white_env(),
+                &InteractionPaths::default(),
+                &mut cache,
+            )
+            .expect("sc br");
+            let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 100, 100);
+            (rgba, r.last_sparse_strip_count())
+        };
+        let (t0, s0) = run_br_miter(false);
+        let (t1, s1) = run_br_miter(true);
+        assert_eq!(s0, 0, "597x597 BR miter regression must stay Tier-0 SDF");
+        assert!(s1 > 0);
+        // 右直边接近 BR 尖角处为实线黑 `(0, 0)`，外角 `25×25` 块中心 `(84, 84)` 为纯白 `(255, 255)`。
+        assert_eq!((t0[(50 * 100 + 72) * 4], t1[(50 * 100 + 72) * 4]), (0, 0));
+        assert_eq!(
+            (t0[(84 * 100 + 84) * 4], t1[(84 * 100 + 84) * 4]),
+            (255, 255)
+        );
+        let flips = (0..100usize).fold(0usize, |acc, y| {
+            acc + (0..100usize)
+                .filter(|&x| t0[(y * 100 + x) * 4].abs_diff(t1[(y * 100 + x) * 4]) >= 128)
+                .count()
+        });
+        assert_eq!(flips, 0, "BR sharp-miter threshold must have 0 flips");
+    }
+
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
 }
 

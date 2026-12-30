@@ -794,7 +794,10 @@ fn emit_dash_polygon(
                         });
                     }
                 }
-                RingPiece::SharpHalf { .. } => {
+                RingPiece::SharpHalf { corner, .. } => {
+                    if corner != 0 && cb <= ca + (1e-4_f64).min(0.01 * w) {
+                        continue;
+                    }
                     slices.push(DashSlice::Sharp {
                         piece,
                         local_a: (ca - ps0).clamp(0.0, half),
