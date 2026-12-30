@@ -20,7 +20,7 @@ cargo run -p xtask --locked -- gate --pr         # 推 PR 前全量门禁（fmt/
 cargo run -p xtask --locked -- gate --ci-mirror  # 全量 CI 镜像（含独立模板与 --features shaders 着色器校验）
 ```
 
-等价的分步命令：
+常用分步命令（在 Windows 本机直接运行含 GPU/UIA 包的 `cargo test` 须追加 `-- --test-threads=1`，完整卫生项见 `xtask gate`）：
 
 ```sh,ignore
 cargo fmt --all -- --check

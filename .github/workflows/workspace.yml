@@ -304,9 +304,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
-        run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (xtask shaders)
+        run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
 
   # Rustdoc 与 Markdown 链接检查的命名 owner。
   docs:
@@ -512,9 +513,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (xtask shaders)
+        run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
 
       - name: Shaders check
         run: cargo run --locked -p xtask --features shaders -- check-shaders

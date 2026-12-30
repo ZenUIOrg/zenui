@@ -35,9 +35,9 @@ description: >-
 `xtask gate` 自动完成以下全部检查并在结尾打印逐阶段耗时与最慢测试排行榜：
 
 1. `cargo fmt --all -- --check`、`typos`、`git diff --check`（工作树 + 分支提交）
-2. 进程内零启动开销执行 `check-docs` 与 `check-architecture`（含依赖边、unsafe、预算与最小 consumer）
+2. 进程内零启动开销执行 `check-docs`（全模式）与 `check-architecture`（`--pr` / `--ci-mirror`，含依赖边、unsafe、预算与最小 consumer）
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`（统一 `--workspace` 特征图）
-4. 单次统一编译 `cargo test --workspace --locked --lib --bins --tests --no-run`（自动设 `CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`、`CARGO_BUILD_JOBS=12` 缺省值，跳过无测试的 `examples/`）
+4. 单次统一编译 `cargo test --workspace --locked --lib --bins --tests --no-run`（自动设 `CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0` 与按核心数夹紧至 `4..=12` 的 `CARGO_BUILD_JOBS` 缺省值，跳过无测试的 `examples/`；低内存本机可用 `--jobs 4` 显式收紧）
 5. **双泳道并发执行已编译测试二进制**：
    - **无头泳道（Lane A）**：多二进制并发运行进程内 `libtest` 与零依赖并行 `compile_fail`（直接注入精确 `ZENUI_UI_TEST_RLIB`、`RUSTC` 与受控并发度 `ZENUI_UI_TEST_JOBS`）；触及 `zenui-css` / `zenui-style` / `zenui-tailwind` 时复用同一可执行文件自动追加 2 轮默认多线程竞态复跑（0 秒重编）；
    - **GPU/UIA 串行泳道（Lane B）**：严格单二进制 `--test-threads=1` 串行运行 `zenui-windows`、`zenui-dx12`、`zenui-render`（除纯 CPU `scene` 外的全部目标，fail-safe）、`zenui-gallery`、`zenui-conformance`、`zenui-platform-tests`，充分复用进程内共享 DX12 设备与 PSO 缓存。

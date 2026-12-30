@@ -92,7 +92,7 @@ impl BuildEnv {
     pub fn cargo_command(&self, workspace: &Workspace) -> Command {
         let mut cmd = if self.nightly_fast {
             let mut c = Command::new("rustup");
-            c.args(["run", "nightly", "cargo"]);
+            c.args(["run", "nightly", "cargo", "-Zchecksum-freshness"]);
             c
         } else {
             Command::new(env!("CARGO"))
@@ -189,9 +189,6 @@ pub fn compile_unified_tests(
 ) -> Result<CompiledTestPlan, String> {
     let started = Instant::now();
     let mut cmd = build_env.cargo_command(workspace);
-    if build_env.nightly_fast {
-        cmd.arg("-Zchecksum-freshness");
-    }
     cmd.args([
         "test",
         "--workspace",

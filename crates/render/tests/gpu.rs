@@ -95,9 +95,12 @@ impl std::ops::Deref for SharedGpuContext {
 
 /// 独占新建的隔离 GPU 上下文守卫：仍受 `serial_gpu_guard` 保护，供需验证初始上传环容量等
 /// 严格依赖全新设备状态的单测使用。
+///
+/// 字段声明顺序不可调换：Rust 按声明顺序依次 drop，将 `context` 置于 `_guard` 之前可确保
+/// 自有 DX12/wgpu 设备在 `SERIAL_LOCK` 释放前完成析构，避免无 `--test-threads=1` 时并发销毁。
 struct FreshGpuContext {
-    _guard: std::sync::MutexGuard<'static, ()>,
     context: GpuContext,
+    _guard: std::sync::MutexGuard<'static, ()>,
 }
 
 impl std::ops::Deref for FreshGpuContext {
@@ -139,8 +142,8 @@ fn fresh_context() -> Option<FreshGpuContext> {
         Err(error) => panic!("unexpected GPU context error: {error}"),
     };
     Some(FreshGpuContext {
-        _guard: guard,
         context,
+        _guard: guard,
     })
 }
 

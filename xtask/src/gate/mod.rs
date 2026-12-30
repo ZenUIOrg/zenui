@@ -90,8 +90,8 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
 
     let mut timings = Vec::new();
 
-    // 1. 仅改文档快速通道（与 CI changes filter 对齐）。
-    if impact.docs_only && options.mode != GateMode::CiMirror {
+    // 1. 仅改文档快速通道（与 CI changes filter 对齐；显式传 `--with-doc` 时不跳过 rustdoc）。
+    if impact.docs_only && options.mode != GateMode::CiMirror && !options.with_doc {
         run_phase(&mut timings, "check-docs", || crate::docs::run(false))?;
         run_phase(&mut timings, "typos", || {
             run_typos_if_installed(&workspace.root)
@@ -134,9 +134,6 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             "cargo clippy --workspace --all-targets",
             || {
                 let mut cmd = build_env.cargo_command(&workspace);
-                if build_env.nightly_fast {
-                    cmd.arg("-Zchecksum-freshness");
-                }
                 cmd.args([
                     "clippy",
                     "--workspace",
@@ -232,19 +229,21 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             ]);
             run_command_status("template fmt", &mut fmt_cmd)?;
 
-            let mut clippy_cmd = build_env.cargo_command(&workspace);
-            clippy_cmd.args([
-                "clippy",
-                "--manifest-path",
-                "templates/minimal-app/Cargo.toml",
-                "--workspace",
-                "--all-targets",
-                "--locked",
-                "--",
-                "-D",
-                "warnings",
-            ]);
-            run_command_status("template clippy", &mut clippy_cmd)?;
+            if !options.skip_clippy {
+                let mut clippy_cmd = build_env.cargo_command(&workspace);
+                clippy_cmd.args([
+                    "clippy",
+                    "--manifest-path",
+                    "templates/minimal-app/Cargo.toml",
+                    "--workspace",
+                    "--all-targets",
+                    "--locked",
+                    "--",
+                    "-D",
+                    "warnings",
+                ]);
+                run_command_status("template clippy", &mut clippy_cmd)?;
+            }
 
             let mut test_cmd = build_env.cargo_command(&workspace);
             test_cmd.args([
@@ -263,8 +262,15 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             "xtask shaders clippy/test/check-shaders",
             || {
                 // 使用独立子目录编译带 `shaders` 特征的 xtask，避免 Windows 上覆盖正在运行的
-                // `target/debug/xtask.exe` 触发 `Access is denied`，同时持久化 `naga` 热缓存。
-                let shader_target_dir = workspace.target_directory.join("xtask-shaders");
+                // `target/debug/xtask.exe` 触发 `Access is denied`，同时按工具链隔离并持久化 `naga` 热缓存。
+                let shader_target_dir = if build_env.nightly_fast {
+                    workspace
+                        .target_directory
+                        .join("nightly-fast")
+                        .join("xtask-shaders")
+                } else {
+                    workspace.target_directory.join("xtask-shaders")
+                };
                 if !options.skip_clippy {
                     let mut clippy_cmd = build_env.cargo_command(&workspace);
                     clippy_cmd.env("CARGO_TARGET_DIR", &shader_target_dir);

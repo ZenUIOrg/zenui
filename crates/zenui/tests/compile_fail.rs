@@ -149,7 +149,7 @@ fn resolve_rustc() -> OsString {
 ///    多特性共享同一 `CARGO_TARGET_DIR` 时仍严格锁定当前测试二进制实际链接的那份 `libzenui`；
 /// 3. 兜底扫描 `deps/` 目录并按不晚于当前可执行文件修改时刻的最新副本选取。
 fn resolve_zenui_rlib() -> (PathBuf, PathBuf) {
-    if let Some(explicit) = std::env::var_os("ZENUI_UI_TEST_RLIB") {
+    if let Some(explicit) = std::env::var_os("ZENUI_UI_TEST_RLIB").filter(|v| !v.is_empty()) {
         let rlib = PathBuf::from(explicit);
         let deps = rlib
             .parent()
@@ -752,7 +752,7 @@ mod normalizer_tests {
         let normalized = normalize_stderr(raw, &prefixes);
         assert!(normalized.contains(" --> tests/compile_fail/bare_bool_attr.rs:5:62"));
         assert!(normalized.contains("\n5 |     let _ = view!"));
-        assert!(normalized.contains("          and $N others"));
+        assert!(normalized.contains("\n          and $N others\n"));
         assert!(normalized.contains("\n --> $WORKSPACE/crates/view/src/plan.rs\n"));
         assert!(
             normalized.contains(

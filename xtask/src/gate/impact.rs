@@ -276,13 +276,19 @@ fn is_doc_only_path(path: &str) -> bool {
 }
 
 /// 生产 WGSL 源码位于 `crates/render/src/gpu/*.wgsl`，清单与制品位于 `crates/render/shaders/`，
-/// 绑定契约位于 `crates/gpu/src/shader_bundle.rs`，离线编译管线位于 `xtask/src/shaders*.rs`。
+/// 绑定契约位于 `crates/gpu/src/shader_bundle.rs`，离线编译管线与 feature 门控位于
+/// `xtask/Cargo.toml`、`xtask/src/main.rs` 与 `xtask/src/shaders*.rs`。
 fn is_shader_path(path: &str) -> bool {
     path.starts_with("crates/render/shaders/")
         || path.ends_with(".wgsl")
         || path.starts_with("xtask/src/shaders")
-        || path == "crates/render/src/gpu/aot_shaders.rs"
-        || path == "crates/gpu/src/shader_bundle.rs"
+        || matches!(
+            path,
+            "crates/render/src/gpu/aot_shaders.rs"
+                | "crates/gpu/src/shader_bundle.rs"
+                | "xtask/Cargo.toml"
+                | "xtask/src/main.rs"
+        )
 }
 
 /// 独立模板自身与 `workspace_drift.rs` 断言对齐的根清单/工具链文件均触发模板检查。
@@ -408,6 +414,10 @@ mod tests {
         let full_wgsl =
             ImpactReport::full(&ws, vec!["crates/render/src/gpu/slug_text.wgsl".to_owned()]);
         assert!(full_wgsl.touches_shaders);
+        let xtask_manifest = compute_impact(&ws, vec!["xtask/Cargo.toml".to_owned()]);
+        assert!(xtask_manifest.touches_shaders);
+        let xtask_main = compute_impact(&ws, vec!["xtask/src/main.rs".to_owned()]);
+        assert!(xtask_main.touches_shaders);
     }
 
     #[test]

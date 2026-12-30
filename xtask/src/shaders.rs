@@ -1,4 +1,4 @@
-//! 离线 AOT 着色器管线编排（`xtask build-shaders` / `xtask check-shaders [--verify-dxc]`）。
+//! 离线 AOT 着色器管线编排（`xtask --features shaders build-shaders` / `check-shaders [--verify-dxc]`）。
 //!
 //! 职责：
 //! - 以 `crates/render/shaders/shader_catalog.json` 为单一真源，组装全部生产 WGSL（统一 LF 规范化）；
@@ -1006,7 +1006,7 @@ pub fn check(verify_dxc: bool) -> Result<(), String> {
         let hlsl_sha = format_sha256_hex(&compute_sha256(hlsl_lf.as_bytes()));
         if rec.hlsl_sha256 != hlsl_sha {
             return Err(format!(
-                "{}: HLSL SM 6.0 输出已漂移（manifest={}，当前={}）；请重跑 `build-shaders`",
+                "{}: HLSL SM 6.0 输出已漂移（manifest={}，当前={}）；请重跑 `cargo run -p xtask --features shaders -- build-shaders`",
                 spec.name, rec.hlsl_sha256, hlsl_sha
             ));
         }
@@ -1014,7 +1014,7 @@ pub fn check(verify_dxc: bool) -> Result<(), String> {
         let expected_bindings = AotBindingManifestJson::from(&lowered.binding_manifest);
         if rec.bindings != expected_bindings {
             return Err(format!(
-                "{}: AOT 绑定清单与当前 Naga 下沉结果不一致；请重跑 `build-shaders`",
+                "{}: AOT 绑定清单与当前 Naga 下沉结果不一致；请重跑 `cargo run -p xtask --features shaders -- build-shaders`",
                 spec.name
             ));
         }
