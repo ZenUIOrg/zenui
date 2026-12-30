@@ -60,6 +60,87 @@ pub(super) enum SubtractedComp {
     },
 }
 
+/// Pass 3 边缘/内弧探针的最大堆候选：按 `margin = dg - da` 降序优先扩展宽幅未覆盖活跃区，
+/// 杜绝亚像素级抛物线扇贝抢占配额导致多像素活跃缺口饥饿。
+#[derive(Clone, Copy)]
+pub(super) struct ProbeCand {
+    pub margin: f64,
+    pub probe: Point,
+    pub active_pt: Point,
+}
+
+impl PartialEq for ProbeCand {
+    fn eq(&self, other: &Self) -> bool {
+        self.margin.to_bits() == other.margin.to_bits()
+    }
+}
+
+impl Eq for ProbeCand {}
+
+impl Ord for ProbeCand {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.margin.total_cmp(&other.margin)
+    }
+}
+
+impl PartialOrd for ProbeCand {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// 沿与 `vis_band` 相交的活跃中线段按等弧长采样种子点，确保每段邻近活跃虚线在 Pass 3 前均有种子覆盖。
+pub(super) fn collect_active_midline_seeds(
+    active_segs: &[MidSeg],
+    vis_band: KurboRect,
+    base_step: f64,
+    max_seeds: usize,
+) -> Vec<Point> {
+    if active_segs.is_empty() || max_seeds == 0 {
+        return Vec::new();
+    }
+    let mut near: Vec<(MidSeg, f64)> = Vec::new();
+    let mut total_len = 0.0_f64;
+    for &seg in active_segs {
+        if seg.max_x < vis_band.x0
+            || seg.min_x > vis_band.x1
+            || seg.max_y < vis_band.y0
+            || seg.min_y > vis_band.y1
+        {
+            continue;
+        }
+        let len = (seg.b - seg.a).hypot();
+        if len > 1e-9 {
+            near.push((seg, len));
+            total_len += len;
+        }
+    }
+    if near.is_empty() || total_len <= 1e-9 {
+        return Vec::new();
+    }
+    let step = base_step.max(total_len / (max_seeds as f64)).max(1e-3);
+    let mut out = Vec::with_capacity(((total_len / step).ceil() as usize + 2).min(max_seeds + 8));
+    let mut dist_since_seed = step * 0.5;
+    let mut prev_end: Option<Point> = None;
+    for (seg, len) in near {
+        // 不同活跃段之间重置相位，使每段短活跃弧中点都能稳定命中采样。
+        if prev_end.is_some_and(|pe| pe.distance(seg.a) > 1e-3) {
+            dist_since_seed = step * 0.5;
+        }
+        let mut s = step - dist_since_seed;
+        while s <= len && out.len() < max_seeds {
+            out.push(seg.a.lerp(seg.b, (s / len).clamp(0.0, 1.0)));
+            s += step;
+        }
+        dist_since_seed = (len - (s - step)).clamp(0.0, step);
+        prev_end = Some(seg.b);
+        if out.len() >= max_seeds {
+            break;
+        }
+    }
+    out
+}
+
 /// 裁至当前视口域盒的精确内超椭圆 `q_cubics` 及其角局部坐标系单调包围盒。
 pub(super) struct ClippedInnerQ {
     pub cubics: Vec<CubicBez>,
@@ -597,7 +678,7 @@ pub(super) fn eval_scalar_param(cubics: &[CubicBez], u: f64) -> Point {
 }
 
 #[inline]
-fn eval_scalar_deriv(cubics: &[CubicBez], u: f64) -> Vec2 {
+pub(super) fn eval_scalar_deriv(cubics: &[CubicBez], u: f64) -> Vec2 {
     let p = scalar_to_param(cubics.len(), u);
     cubics[p.0].deriv().eval(p.1).to_vec2()
 }

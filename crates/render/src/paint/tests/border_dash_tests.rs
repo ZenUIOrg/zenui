@@ -800,8 +800,8 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert!(!p_huge_tall_top.elements().is_empty());
     assert!(p_huge_tall_top.elements().len() < 4_000);
 
-    // Tall scrolled huge box (`f_mid = 8/9`, `xm = 51.24`, `xq = 82.28`, `half = 30.0`):
-    // `(81.8, 2_669_050.0)` sits `0.56 px` strictly beyond Part A (`xm + 30 = 81.24`).
+    // Tall scrolled huge box (`mid_r = (170, 16_777_186)`, `half = 30.0`): verify bounded element
+    // count plus active and gap phase alignment inside the scrolled viewport.
     let p_huge_tall_mid = build_unified(
         300.0,
         33_554_432.0,
@@ -815,9 +815,8 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert!(p_huge_tall_mid.winding((81.8, 2_669_050.0).into()) >= 1);
     assert_eq!(p_huge_tall_mid.winding((81.8, 2_669_100.0).into()), 0);
 
-    // Wide scrolled huge box (exact transpose of `p_huge_tall_mid`: `f_mid = 8/9`, `ym = 51.24`,
-    // `yq = 82.28`, `half = 30.0`): `y = 81.8` sits `0.56 px` strictly beyond Part A (`ym + 30 = 81.24`);
-    // verify both active and gap phases across the scrolled viewport.
+    // Wide scrolled huge box (exact transpose of `p_huge_tall_mid`): verify both active and gap
+    // phases plus non-negative winding across the scrolled viewport.
     let p_huge_wide_mid = build_unified(
         33_554_432.0,
         300.0,
@@ -1013,42 +1012,56 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
             assert!(p_cell_360.winding((x as f64 + 0.25, y as f64 + 0.25).into()) >= 0);
         }
     }
-    //      * Viewport-clipped wall-grazing `Q` subtraction (`420x3000` scrolled U-turn) & `K=12` `p<=1024` clamp:
-    let tl_sq_tr_neg3 = CornerShapes {
-        top_left: CornerShapeVal::SQUIRCLE,
-        top_right: CornerShapeVal::from_f64(-3.0),
+    //      * Viewport-clipped wall-grazing `Q` subtraction (`vis_q` slicing `q_cubics` mid-curve)
+    //        & `K=12` `p <= 1024` opposite-corner clearance parity:
+    let tl_se4 = CornerShapes {
+        top_left: CornerShapeVal::from_f64(4.0),
+        top_right: CornerShapeVal::ROUND,
         bottom_right: CornerShapeVal::ROUND,
         bottom_left: CornerShapeVal::ROUND,
     };
-    let p_vis_uturn = build_unified(
-        420.0,
-        3000.0,
-        124.0,
-        [(200.0, 2000.0), (360.0, 1800.0), (0.0, 0.0), (0.0, 0.0)],
-        tl_sq_tr_neg3,
-        Some(KurboRect::new(0.0, 1200.0, 420.0, 1600.0)),
+    let p_vis_clipped = build_unified(
+        2510.5,
+        1200.0,
+        160.0,
+        [(1600.0, 600.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        tl_se4,
+        Some(KurboRect::new(0.0, 0.0, 260.0, 260.0)),
     );
-    assert!(!p_vis_uturn.elements().is_empty() && p_vis_uturn.elements().len() < 4_000);
-    let se12_pair = CornerShapes {
+    assert!(!p_vis_clipped.elements().is_empty() && p_vis_clipped.elements().len() < 4_000);
+    assert_eq!(p_vis_clipped.winding((183.5, 196.5).into()), 1);
+    assert_eq!(p_vis_clipped.winding((183.5, 197.5).into()), 1);
+    assert_eq!(p_vis_clipped.winding((184.5, 197.5).into()), 1);
+    assert_eq!(p_vis_clipped.winding((192.66, 193.66).into()), 0);
+    for x in (165..=210).step_by(5) {
+        for y in (165..=210).step_by(5) {
+            assert!(p_vis_clipped.winding((x as f64 + 0.5, y as f64 + 0.5).into()) >= 0);
+        }
+    }
+    let tl_se12_br_notch = CornerShapes {
         top_left: CornerShapeVal::from_f64(12.0),
         top_right: CornerShapeVal::ROUND,
-        bottom_right: CornerShapeVal::from_f64(12.0),
+        bottom_right: CornerShapeVal::NOTCH,
         bottom_left: CornerShapeVal::ROUND,
     };
+    // `4055x4055 w=20`: `TL_in` diagonal (`p=1024`) is `22.703`, `BR_in` notch vertex is `23.5`,
+    // `TL_pad` (`p=1024`) reaches `24.202 > 23.5` (disables `pad`), whereas unclamped `p=4096`
+    // would underestimate `22.176 < 23.5` and bleed into `BR`'s gap at `(23.8, 23.8)`.
     let p_se12_kiss = build_unified(
-        400.0,
-        400.0,
+        4055.0,
+        4055.0,
         20.0,
-        [(200.0, 200.0), (0.0, 0.0), (200.0, 200.0), (0.0, 0.0)],
-        se12_pair,
+        [(4015.0, 4015.0), (0.0, 0.0), (4011.5, 4011.5), (0.0, 0.0)],
+        tl_se12_br_notch,
         None,
     );
     assert!(!p_se12_kiss.elements().is_empty());
-    assert!(p_se12_kiss.winding((20.5, 20.5).into()) >= 0);
+    assert_eq!(p_se12_kiss.winding((22.0, 22.0).into()), 1);
+    assert_eq!(p_se12_kiss.winding((23.8, 23.8).into()), 0);
 
-    // 10. Disjoint Voronoi partition invariant: beyond Part A (`dist > w/2`), active inner-corner
-    //     pixels carry exact unit winding `== 1` (zero multi-layer overlap that would saturate
-    //     analytic area anti-aliasing on the dash cut boundary).
+    // 10. Disjoint Voronoi partition & starvation-free / corner-wedge seed discovery invariants:
+    //     a) Beyond Part A (`dist > w/2`), active inner-corner pixels carry exact unit winding `== 1`
+    //        (zero multi-layer overlap saturating analytic area anti-aliasing on dash cuts);
     let p_180_aa = build_unified(
         180.0,
         180.0,
@@ -1060,4 +1073,77 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert_eq!(p_180_aa.winding((157.05, 22.05).into()), 0);
     assert_eq!(p_180_aa.winding((157.5, 22.5).into()), 1);
     assert_eq!(p_180_aa.winding((157.95, 22.95).into()), 1);
+
+    //     b) Parallel adjacent-notch gap must not starve wide active dashes via parabolic-scallop BFS:
+    let tl_notch_bl_se4 = CornerShapes {
+        top_left: CornerShapeVal::NOTCH,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::from_f64(4.0),
+    };
+    let p_notch_par_1x = build_unified(
+        3240.0,
+        498.0,
+        80.0,
+        [(2592.0, 340.0), (0.0, 0.0), (0.0, 0.0), (600.0, 124.0)],
+        tl_notch_bl_se4,
+        None,
+    );
+    for &px in &[94.5_f64, 95.5, 96.5] {
+        assert_eq!(p_notch_par_1x.winding((px, 416.5).into()), 1);
+    }
+    let tl_notch_bl_se6 = CornerShapes {
+        top_left: CornerShapeVal::NOTCH,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::from_f64(6.0),
+    };
+    let p_notch_par_large = build_unified(
+        6480.0,
+        980.0,
+        160.0,
+        [(5184.0, 680.0), (0.0, 0.0), (0.0, 0.0), (5832.0, 248.0)],
+        tl_notch_bl_se6,
+        None,
+    );
+    for &px in &[177.5_f64, 180.5, 184.5] {
+        assert_eq!(p_notch_par_large.winding((px, 818.5).into()), 1);
+    }
+    for &px in &[236.5_f64, 239.5] {
+        assert_eq!(p_notch_par_large.winding((px, 819.5).into()), 1);
+    }
+    let p_notch_par_half = build_unified_scaled(
+        6480.0,
+        996.0,
+        160.0,
+        [(5184.0, 680.0), (0.0, 0.0), (0.0, 0.0), (1200.0, 248.0)],
+        tl_notch_bl_se4,
+        PaintScale::uniform(0.5),
+        None,
+    );
+    assert_eq!(p_notch_par_half.winding((184.5, 832.5).into()), 1);
+
+    //     c) Corner-knee active wedges meeting `Q` strictly beyond Part A (`2510.5x1200` & `1255.3x600`):
+    let p_knee_160 = build_unified(
+        2510.5,
+        1200.0,
+        160.0,
+        [(1600.0, 600.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        tl_se4,
+        None,
+    );
+    assert_eq!(p_knee_160.winding((183.5, 196.5).into()), 1);
+    assert_eq!(p_knee_160.winding((183.5, 197.5).into()), 1);
+    assert_eq!(p_knee_160.winding((184.5, 197.5).into()), 1);
+    assert_eq!(p_knee_160.winding((192.66, 193.66).into()), 0);
+    let p_knee_80 = build_unified(
+        1255.3,
+        600.0,
+        80.0,
+        [(800.0, 300.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        tl_se4,
+        None,
+    );
+    assert_eq!(p_knee_80.winding((91.95, 99.0).into()), 1);
+    assert_eq!(p_knee_80.winding((96.33, 96.83).into()), 0);
 }

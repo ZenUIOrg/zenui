@@ -16,7 +16,7 @@
 //! - 最终仅调用**单次** `target.fill_path(&unified)`（`Fill::NonZero`），零离屏图层、零额外裁剪、
 //!   半透明绝不双倍变暗、小数 DPI 零接缝裂缝。
 
-use std::collections::VecDeque;
+use std::collections::BinaryHeap;
 use std::ops::Range;
 
 use vello_common::kurbo::{
@@ -37,12 +37,12 @@ use super::{
 mod geom;
 
 use geom::{
-    ClippedInnerQ, DashEnd, MidSeg, SubtractedComp, append_cubics_subrange,
+    ClippedInnerQ, DashEnd, MidSeg, ProbeCand, SubtractedComp, append_cubics_subrange,
     append_cubics_subrange_rev, clip_cubic_local_and_screen, clip_polygon_halfplane,
-    cubic_unit_tangent, dist_to_segs, eval_cubic_param, eval_scalar_param,
-    find_cubics_normal_crossing, locate_on_cubics, padded_inner_curve_intrudes_opposite,
-    param_strictly_less, point_in_convex_cw, polygon_area2_cw, subtract_eq_from_convex_poly,
-    superellipse_phi_clamped, visible_arclen_range,
+    collect_active_midline_seeds, cubic_unit_tangent, dist_to_segs, eval_cubic_param,
+    eval_scalar_deriv, eval_scalar_param, find_cubics_normal_crossing, locate_on_cubics,
+    padded_inner_curve_intrudes_opposite, param_strictly_less, point_in_convex_cw,
+    polygon_area2_cw, subtract_eq_from_convex_poly, superellipse_phi_clamped, visible_arclen_range,
 };
 
 /// 与 `kurbo::dash` 内部弧长精度（`1e-6`）对齐，保证角段起止弧长相位零漂移。
@@ -488,8 +488,13 @@ fn extract_visible_midline_partition(
 
     // 与 `kurbo::dash` / `clip_center_pieces_with_phase` 的闭合首尾融合规则逐比特对齐：
     // 当 `total_len % dash_period` 落入 `(phase_tol, dash_on + phase_tol]` 时，
-    // 末段活跃虚线跨过 `s = total_len == 0` 无缝并入首段活跃虚线，此处不存在 `Cap::Butt` 端面。
-    let phase_tol = (dash_period * 1e-6).max(1e-9);
+    // 末段活跃虚线跨过 `s = total_len == 0` 无缝并入首段活跃虚线，此处不存在 `Cap::Butt` 端面，
+    // 且当余量落入 `(dash_on, dash_on + phase_tol]` 时同步忽略末尾极短尾隙与末段 `cyc_mid` 端面。
+    let dash_off = (dash_period - dash_on).max(0.0);
+    let phase_tol = (dash_period * 1e-6)
+        .max(total_len * 1e-12)
+        .max(1e-9)
+        .min(0.25 * dash_off.max(1e-9));
     let rem = total_len.rem_euclid(dash_period);
     let closed_seam_merged = rem > phase_tol && rem <= dash_on + phase_tol;
     let flatness = (w * 0.005).clamp(1e-4, 0.05);
@@ -613,7 +618,8 @@ fn extract_visible_midline_partition(
 
             let gap_a = ga.max(cyc_mid);
             let gap_b = gb.min(cyc_end);
-            if gap_b > gap_a + 1e-12 {
+            let is_merged_tail_gap = closed_seam_merged && cyc_mid >= total_len - phase_tol - eps;
+            if gap_b > gap_a + 1e-12 && !is_merged_tail_gap {
                 flatten_piece_subrange(
                     &piece,
                     len,
@@ -642,7 +648,11 @@ fn extract_visible_midline_partition(
             }
 
             // 活跃段终点（活跃 -> 间隙）：在 `C⁰` 邻段折点处取后继间隙段的反向入射切向。
-            if cyc_mid >= ga - eps && cyc_mid <= gb + eps && cyc_mid < total_len - eps {
+            if cyc_mid >= ga - eps
+                && cyc_mid <= gb + eps
+                && cyc_mid < total_len - eps
+                && !is_merged_tail_gap
+            {
                 let loc = (cyc_mid - s0).clamp(0.0, len);
                 let (pt, into_active) = if loc >= len - 1e-8 {
                     let next_piece = &non_empty[(idx + 1) % n].1;
@@ -681,6 +691,8 @@ fn clip_convex_against_gaps(
     a: Point,
     gap_segs: &[MidSeg],
     tol: f64,
+    max_total_cuts: usize,
+    strict_verify: bool,
 ) -> Vec<Point> {
     if poly.len() < 3 {
         return Vec::new();
@@ -712,21 +724,33 @@ fn clip_convex_against_gaps(
         .collect();
     if !local_gaps.is_empty() {
         let mut total_cuts = 0usize;
-        const MAX_TOTAL_CUTS: usize = 128;
+        let mut viol: Vec<(f64, Point)> = Vec::with_capacity(32);
         let mut cuts: Vec<Point> = Vec::with_capacity(16);
-        for _ in 0..16 {
-            cuts.clear();
+        for _ in 0..24 {
+            viol.clear();
             for &v in &poly {
                 let (dg, g) = dist_to_segs(v, &local_gaps);
-                if v.distance(a) - dg > tol && cuts.iter().all(|&pg| pg.distance(g) > 1e-6) {
+                let ex = v.distance(a) - dg;
+                if ex > tol {
+                    viol.push((ex, g));
+                }
+            }
+            if viol.is_empty() {
+                break;
+            }
+            // 每轮按超量降序优先裁切最大违约顶点，避免细碎顶点抢占切面配额。
+            viol.sort_by(|x, y| y.0.total_cmp(&x.0));
+            cuts.clear();
+            for &(_, g) in &viol {
+                if cuts.len() >= 16 {
+                    break;
+                }
+                if cuts.iter().all(|&pg| pg.distance(g) > 1e-6) {
                     cuts.push(g);
                 }
             }
-            if cuts.is_empty() {
-                break;
-            }
             for &g in &cuts {
-                if total_cuts >= MAX_TOTAL_CUTS {
+                if total_cuts >= max_total_cuts {
                     break;
                 }
                 let diff = a - g;
@@ -742,12 +766,12 @@ fn clip_convex_against_gaps(
                     return Vec::new();
                 }
             }
-            if total_cuts >= MAX_TOTAL_CUTS {
+            if total_cuts >= max_total_cuts {
                 break;
             }
         }
         // 若触及上限仍有残余超量，对残余超量顶点执行保守内缩认证，杜绝任何跨缝渗色。
-        for _ in 0..4 {
+        for _ in 0..8 {
             let mut rem: Vec<(Point, f64)> = Vec::new();
             for &v in &poly {
                 let (dg, g) = dist_to_segs(v, &local_gaps);
@@ -776,6 +800,13 @@ fn clip_convex_against_gaps(
                     return Vec::new();
                 }
             }
+        }
+        if strict_verify
+            && poly
+                .iter()
+                .any(|&v| v.distance(a) - dist_to_segs(v, &local_gaps).0 > tol)
+        {
+            return Vec::new();
         }
     }
     if polygon_area2_cw(&poly) <= 1e-9 {
@@ -813,7 +844,7 @@ fn build_voronoi_cell(
             return Vec::new();
         }
     }
-    clip_convex_against_gaps(poly, a, gap_segs, tol)
+    clip_convex_against_gaps(poly, a, gap_segs, tol, 96, false)
 }
 
 /// 由已闭合的活跃种子集 `seeds` 构造两两内部严格不交的规范 Voronoi 剖分单元 `V_i ∩ Ω(a_i, G)`：
@@ -849,18 +880,24 @@ fn build_disjoint_voronoi_cell(
         }
     }
 
-    let mut neighbors: Vec<(f64, usize)> = seeds
-        .iter()
-        .enumerate()
-        .filter(|&(j, _)| j != idx)
-        .map(|(j, &(a_j, _))| ((a_j - a_i).hypot2(), j))
-        .collect();
-    neighbors.sort_by(|x, y| x.0.total_cmp(&y.0));
-
     let mut max_r2 = poly
         .iter()
         .map(|&v| (v - a_i).hypot2())
         .fold(0.0_f64, f64::max);
+    let init_r2_bound = 4.0 * max_r2 + 1e-9;
+    let mut neighbors: Vec<(f64, usize)> = seeds
+        .iter()
+        .enumerate()
+        .filter_map(|(j, &(a_j, _))| {
+            if j == idx {
+                return None;
+            }
+            let d2 = (a_j - a_i).hypot2();
+            (d2 <= init_r2_bound).then_some((d2, j))
+        })
+        .collect();
+    neighbors.sort_by(|x, y| x.0.total_cmp(&y.0));
+
     for (dist2, j) in neighbors {
         // 若 `||a_j - a_i|| > 2 * max_{v ∈ poly} ||v - a_i||`，由三角不等式该中垂线绝不裁切 `poly`。
         if dist2 > 4.0 * max_r2 + 1e-9 {
@@ -892,7 +929,7 @@ fn build_disjoint_voronoi_cell(
             .fold(0.0_f64, f64::max);
     }
 
-    clip_convex_against_gaps(poly, a_i, gap_segs, tol)
+    clip_convex_against_gaps(poly, a_i, gap_segs, tol, 256, true)
 }
 
 fn emit_subtracted_comp(
@@ -1059,22 +1096,95 @@ fn append_corner_inner_voronoi_cells(
         return;
     }
 
-    let r_clip = 6.0 * w + pad_max;
+    let r_clip = (6.0 * w + pad_max).max(dash_period);
     let cell_tol = (w * 2e-5).clamp(1e-4, 1e-3);
+    let nudge = (w * 1e-3).clamp(1e-4, 0.05);
     let mut seeds: Vec<(Point, Option<Vec2>)> = Vec::new();
     let mut cells: Vec<Vec<Point>> = Vec::new();
-    let mut frontier: VecDeque<SubtractedComp> = VecDeque::new();
+    let mut frontier: BinaryHeap<ProbeCand> = BinaryHeap::new();
 
     let in_eq = |pt: Point| -> bool {
         q_opt
             .as_ref()
             .is_some_and(|q| q.contains_hole_interior(outer_rect, k, pt))
     };
+    let enqueue_comp_probes =
+        |comp: &SubtractedComp, cells: &[Vec<Point>], frontier: &mut BinaryHeap<ProbeCand>| {
+            let mut consider = |q_pt: Point| {
+                if q_pt.x < b_k_vis.x0
+                    || q_pt.x > b_k_vis.x1
+                    || q_pt.y < b_k_vis.y0
+                    || q_pt.y > b_k_vis.y1
+                {
+                    return;
+                }
+                if !in_outer_corner(outer_rect, outer_clamped, k, q_pt) || in_eq(q_pt) {
+                    return;
+                }
+                if cells.iter().any(|c| point_in_convex_cw(q_pt, c)) {
+                    return;
+                }
+                let (da, a_pt) = dist_to_segs(q_pt, &part.active_segs);
+                let (dg, _) = dist_to_segs(q_pt, &part.gap_segs);
+                let margin = dg - da;
+                if margin > 1e-6 {
+                    frontier.push(ProbeCand {
+                        margin,
+                        probe: q_pt,
+                        active_pt: a_pt,
+                    });
+                }
+            };
+            let mut probe_edge = |p0: Point, p1: Point| {
+                let e = p1 - p0;
+                let elen = e.hypot();
+                if elen <= 1e-9 {
+                    return;
+                }
+                let out_n = Vec2::new(e.y, -e.x) / elen;
+                for &frac in &[0.02_f64, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98] {
+                    consider(p0.lerp(p1, frac) + out_n * nudge);
+                }
+            };
+            match comp {
+                SubtractedComp::Poly(poly) => {
+                    let m = poly.len();
+                    for i in 0..m {
+                        probe_edge(poly[i], poly[(i + 1) % m]);
+                    }
+                }
+                SubtractedComp::Curved { chain, pa, pb } => {
+                    for win in chain.windows(2) {
+                        probe_edge(win[0], win[1]);
+                    }
+                    // 沿内弧 `q_cubics` 越过 `[pa, pb]` 端点探查紧贴 `Q` 的相邻活跃楔形（其最宽处恒落于 `Q` 边界）。
+                    if let Some(ref q) = q_opt {
+                        let qn = q.cubics.len() as f64;
+                        let ua = (pa.0 as f64) + pa.1;
+                        let ub = (pb.0 as f64) + pb.1;
+                        for &(u_edge, dir) in &[(ua, -1.0_f64), (ub, 1.0_f64)] {
+                            let d_len = eval_scalar_deriv(&q.cubics, u_edge).hypot().max(1e-6);
+                            let du = (nudge / d_len).clamp(1e-5, 0.25);
+                            let u_p = (u_edge + dir * du).clamp(1e-5, (qn - 1e-5).max(1e-5));
+                            let pt = eval_scalar_param(&q.cubics, u_p);
+                            let d = eval_scalar_deriv(&q.cubics, u_p);
+                            let dl = d.hypot();
+                            let out_pt = if dl > 1e-12 {
+                                pt + Vec2::new(d.y, -d.x) * (nudge * 0.05 / dl)
+                            } else {
+                                pt
+                            };
+                            consider(out_pt);
+                        }
+                    }
+                }
+            }
+        };
     let try_add_cell = |a: Point,
                         butt_dir: Option<Vec2>,
                         seeds: &mut Vec<(Point, Option<Vec2>)>,
                         cells: &mut Vec<Vec<Point>>,
-                        frontier: &mut VecDeque<SubtractedComp>| {
+                        frontier: &mut BinaryHeap<ProbeCand>| {
         if seeds.iter().any(|&(s, _)| s.distance(a) <= 1e-4) {
             return;
         }
@@ -1097,8 +1207,8 @@ fn append_corner_inner_voronoi_cells(
         }
         seeds.push((a, butt_dir));
         cells.push(cell);
-        for comp in comps {
-            frontier.push_back(comp);
+        for comp in &comps {
+            enqueue_comp_probes(comp, cells, frontier);
         }
     };
 
@@ -1113,16 +1223,29 @@ fn append_corner_inner_voronoi_cells(
         );
     }
 
-    // Pass 2：域盒四角、`q_cubics` 均匀采样与四壁采样种子。
-    let mut probes = Vec::with_capacity(50);
+    // Pass 2a：沿邻近 `b_k_vis` 且处于内孔外侧的活跃中线段按等弧长直接铺设种子，确保宽幅活跃虚线无须依赖 BFS 可达。
+    let active_seeds = collect_active_midline_seeds(
+        &part.active_segs,
+        b_k_vis.inflate(1.5 * w, 1.5 * w),
+        (0.25 * w).max(1.0),
+        256,
+    );
+    for a_pt in active_seeds {
+        if !in_eq(a_pt) {
+            try_add_cell(a_pt, None, &mut seeds, &mut cells, &mut frontier);
+        }
+    }
+
+    // Pass 2b：域盒四角、`q_cubics` 采样与四壁采样种子。
+    let mut probes = Vec::with_capacity(68);
     probes.push(Point::new(b_k_vis.x0, b_k_vis.y0));
     probes.push(Point::new(b_k_vis.x1, b_k_vis.y0));
     probes.push(Point::new(b_k_vis.x1, b_k_vis.y1));
     probes.push(Point::new(b_k_vis.x0, b_k_vis.y1));
     if let Some(ref q) = q_opt {
         let qn = q.cubics.len() as f64;
-        for i in 0..=16 {
-            probes.push(eval_scalar_param(&q.cubics, qn * (i as f64) / 16.0));
+        for i in 0..=32 {
+            probes.push(eval_scalar_param(&q.cubics, qn * (i as f64) / 32.0));
         }
     }
     for i in 1..=7 {
@@ -1148,58 +1271,16 @@ fn append_corner_inner_voronoi_cells(
         }
     }
 
-    // Pass 3：裁剪分量直边前沿 BFS 闭合（仅扩展处于 `B_k_vis ∩ E_outer \ int(E_Q)` 的未覆盖活跃区）。
-    let nudge = (w * 1e-3).clamp(1e-4, 0.05);
-    let cap_f = cells.len() + (2 * part.dash_ends.len() + 32).clamp(64, 256);
-    while let Some(comp) = frontier.pop_front() {
+    // Pass 3：按 `dg - da` 余量降序优先闭合全部未覆盖活跃前沿，杜绝亚像素扇贝抢占配额。
+    let cap_f = seeds.len() + (4 * part.dash_ends.len() + 64).clamp(128, 384);
+    while let Some(cand) = frontier.pop() {
         if cells.len() >= cap_f {
             break;
         }
-        let mut probe_edge = |p0: Point, p1: Point| {
-            let e = p1 - p0;
-            let elen = e.hypot();
-            if elen <= 1e-9 {
-                return;
-            }
-            let out_n = Vec2::new(e.y, -e.x) / elen;
-            for &frac in &[0.25_f64, 0.5, 0.75] {
-                if cells.len() >= cap_f {
-                    break;
-                }
-                let q_pt = p0.lerp(p1, frac) + out_n * nudge;
-                if q_pt.x < b_k_vis.x0
-                    || q_pt.x > b_k_vis.x1
-                    || q_pt.y < b_k_vis.y0
-                    || q_pt.y > b_k_vis.y1
-                {
-                    continue;
-                }
-                if !in_outer_corner(outer_rect, outer_clamped, k, q_pt) || in_eq(q_pt) {
-                    continue;
-                }
-                if cells.iter().any(|c| point_in_convex_cw(q_pt, c)) {
-                    continue;
-                }
-                let (da, a_pt) = dist_to_segs(q_pt, &part.active_segs);
-                let (dg, _) = dist_to_segs(q_pt, &part.gap_segs);
-                if da < dg - 1e-6 {
-                    try_add_cell(a_pt, None, &mut seeds, &mut cells, &mut frontier);
-                }
-            }
-        };
-        match &comp {
-            SubtractedComp::Poly(poly) => {
-                let m = poly.len();
-                for i in 0..m {
-                    probe_edge(poly[i], poly[(i + 1) % m]);
-                }
-            }
-            SubtractedComp::Curved { chain, .. } => {
-                for win in chain.windows(2) {
-                    probe_edge(win[0], win[1]);
-                }
-            }
+        if cells.iter().any(|c| point_in_convex_cw(cand.probe, c)) {
+            continue;
         }
+        try_add_cell(cand.active_pt, None, &mut seeds, &mut cells, &mut frontier);
     }
 
     // 阶段 2：基于闭合种子集构造两两内部严格不交的规范 Voronoi 剖分，再执行精确 `E_Q` 差集并输出。
