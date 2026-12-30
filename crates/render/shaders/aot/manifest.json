@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "48d34e809b704aa12d2fa7491569c8dab99b2477f7b45a2591e3b6748ff18a60",
+  "bundle_sha256": "4db1614e32e284622768904d286c3c7ad0b20196e23891fb76b66974ff04960f",
   "shaders": [
     {
       "name": "clip_mask",
@@ -1303,9 +1303,9 @@
     },
     {
       "name": "optical_material",
-      "wgsl_sha256": "0dcf94c868c76377b7e30d84d647c76ecbd86d094026a7c13655960aaa12c73d",
-      "hlsl_sha256": "a6852cb5c373538e78853325a6fa47315487b35ce23cd64587053c37bf8c7605",
-      "artifact_sha256": "6106ec7e55b3cb1a3b0f3235c7503f16e4d784dcea49a8edc0f41b81e3841158",
+      "wgsl_sha256": "8198fe89af8f565819af48336a1380900276750f82b81e3ec07bfcd9277477d2",
+      "hlsl_sha256": "10593f36156a111ddd97a27b4898d60d7a87f9e754b8e5527fef5c847d4638fe",
+      "artifact_sha256": "4e58b5dc8b0319c827b0c6f01c345ec449843308fa1b7f540c9bd534a94a4a8b",
       "dxil": [
         {
           "stage": "vertex",
@@ -1349,19 +1349,19 @@
           "hlsl_entry": "fs_optical_composite",
           "msl_entry": "fs_optical_composite",
           "path": "dxil/optical_material.fs_optical_composite.dxil",
-          "sha256": "effd192f36ca64f0ac29c02b2dd867ff73eeb6c1b2e664805e06e1ad9416f74a",
-          "byte_len": 12898
+          "sha256": "2456d1df2c17fd1717741ce3e7d4c22914ad81b510cdb47af145d1824ba39c4e",
+          "byte_len": 13238
         }
       ],
       "msl": {
         "path": "msl/optical_material.msl",
-        "sha256": "2f7aa10b0ef93bc155133ed734c5ed32463510591f55cd03edf29a01165f0e28",
-        "byte_len": 20908
+        "sha256": "2e8abb567b7ed235c14cda74f60d96e064afa4a7fd225c590f70611ebdfc638c",
+        "byte_len": 21516
       },
       "spirv": {
         "path": "spv/optical_material.spv",
-        "sha256": "830fce1c3c1c268edac2cb971db8053e2c1db367f5fc1d4304058965c890d337",
-        "byte_len": 21376
+        "sha256": "8f3ff0e824be3d3915ae6ed188b20b14b9541276ce393c5b443012f3fae2e586",
+        "byte_len": 21972
       },
       "bindings": {
         "hlsl": {

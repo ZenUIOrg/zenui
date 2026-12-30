@@ -11,14 +11,13 @@ use zenui_render::zenui_gpu::{
     TextureViewDescriptor, WindowColorTrack, WindowsColorMode,
 };
 use zenui_render::{
-    GpuRenderer, HdrOverlayCandidate, HdrOverlayDecision, HdrOverlayRejection, OpticalMaterialSpec,
-    OutputPassParams, RenderTargetConfig, Scene, Viewport, VisualSlice, build_phase_locked_pyramid,
-    kawase_level_plan, optical_safe_gutter_px,
+    GpuRenderer, HdrOverlayCandidate, HdrOverlayDecision, HdrOverlayRejection, OutputPassParams,
+    RenderTargetConfig, Scene, Viewport, VisualSlice,
 };
 
 use super::context;
 
-fn upload_tex<D: RenderDevice>(
+pub(super) fn upload_tex<D: RenderDevice>(
     dev: &D,
     texture: TextureId,
     data: &[u8],
@@ -91,7 +90,7 @@ fn f32_to_f16(v: f32) -> u16 {
     sign | (h_exp + h_mant)
 }
 
-fn pack_rgba16f(rgba: [f32; 4]) -> [u8; 8] {
+pub(super) fn pack_rgba16f(rgba: [f32; 4]) -> [u8; 8] {
     let mut out = [0u8; 8];
     for (i, c) in rgba.into_iter().enumerate() {
         out[i * 2..i * 2 + 2].copy_from_slice(&f32_to_f16(c).to_le_bytes());
@@ -99,7 +98,7 @@ fn pack_rgba16f(rgba: [f32; 4]) -> [u8; 8] {
     out
 }
 
-fn unpack_rgba16f(bytes: &[u8]) -> [f32; 4] {
+pub(super) fn unpack_rgba16f(bytes: &[u8]) -> [f32; 4] {
     [
         f16_to_f32(u16::from_le_bytes([bytes[0], bytes[1]])),
         f16_to_f32(u16::from_le_bytes([bytes[2], bytes[3]])),
@@ -489,6 +488,61 @@ fn stage4b1_output_pass_all_modes_and_partial_r_cur_load_invariance() {
         );
     }
 
+    // 3b. 单 `CommandRecorder` 连续录制两次不同参数的 `encode_output_pass`（零偏移 0 覆写）+ NaN/Inf 参数净化。
+    {
+        let mut rec = dev.create_command_recorder(Some("multi output pass single recorder"));
+        rec.clear_resource(dst_fp16_view, ClearColor::TRANSPARENT);
+        renderer.encode_output_pass(
+            &mut rec,
+            src_view,
+            dst_fp16_view,
+            TextureFormat::Rgba16Float,
+            w,
+            h,
+            OutputPassParams {
+                mode: OutputColorTransformMode::Identity,
+                sdr_white_level_nits: f32::NAN,
+                max_nits_or_edr_headroom: f32::INFINITY,
+            },
+            &[RectU32::new(0, 0, 16, 16)],
+            false,
+        );
+        renderer.encode_output_pass(
+            &mut rec,
+            src_view,
+            dst_fp16_view,
+            TextureFormat::Rgba16Float,
+            w,
+            h,
+            OutputPassParams {
+                mode: OutputColorTransformMode::WindowsHdrScRgb,
+                sdr_white_level_nits: 240.0,
+                max_nits_or_edr_headroom: 1.0,
+            },
+            &[RectU32::new(0, 16, 16, 16)],
+            false,
+        );
+        dev.submit(dev.finish_recorder(rec))
+            .expect("submit multi output pass");
+        renderer.clear_post_ephemeral_bgs();
+        let rb = ctx
+            .readback_texture(dst_fp16, Extent3d::d2(w, h), TextureFormat::Rgba16Float)
+            .expect("rb multi output pass");
+        let bpr = rb.bytes_per_row as usize;
+        let top_px = unpack_rgba16f(&rb.bytes[4 * bpr + 4 * 8..4 * bpr + 4 * 8 + 8]);
+        let bot_px = unpack_rgba16f(&rb.bytes[20 * bpr + 4 * 8..20 * bpr + 4 * 8 + 8]);
+        assert!(
+            top_px.iter().all(|c| c.is_finite()) && (top_px[0] - patch_sdr_alpha[0]).abs() < 0.01,
+            "first OutputPass call clobbered by second call or NaN: top={top_px:?}"
+        );
+        assert!(
+            bot_px.iter().all(|c| c.is_finite())
+                && (bot_px[0] - patch_hdr_peak[0] * 3.0).abs() < 0.05
+                && (bot_px[3] - patch_hdr_peak[3]).abs() < 0.01,
+            "second OutputPass call WindowsHdrScRgb failed: bot={bot_px:?}"
+        );
+    }
+
     // 4. `SurfaceConfig::resolve_for_track` 联动 `OutputPassParams::from_surface_config` 端到端一致性。
     let cfg_wcg = SurfaceConfig::resolve_for_track(
         WindowColorTrack::LinearExtendedFp16 {
@@ -798,462 +852,86 @@ fn stage4b1_hdr_overlay_eligibility_and_visual_slice_invariant() {
             "interleaved slice split must yield bottom MainTarget -> HdrOverlay -> top MainTarget: {:?}",
             plan_split.slices
         );
-    }
-}
-
-#[test]
-fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isolation() {
-    // 1. 纯数学不变量检查：安全保护带与相位锁定格点。
-    assert_eq!(optical_safe_gutter_px(3, 16), 24);
-    assert_eq!(optical_safe_gutter_px(6, 20), 84);
-    let plan_b = kawase_level_plan(6.0);
-    assert_eq!((plan_b.level_lo, plan_b.level_hi), (2, 2));
-    let pyr_a = build_phase_locked_pyramid(RectU32::new(32, 32, 128, 128), (0.0, 0.0), 4, 16);
-    let pyr_b = build_phase_locked_pyramid(RectU32::new(32, 32, 128, 128), (0.0, 16.0), 4, 16);
-    // 滚动整数 `16 = 1 * 2^4` 时，level 4 的相位余量严格保持不变（零亚纹素漂移）。
-    assert!(
-        (pyr_a[4].phase_in_level0.1 - pyr_b[4].phase_in_level0.1).abs() < 1e-4,
-        "2^k phase lock broken: a={:?} b={:?}",
-        pyr_a[4],
-        pyr_b[4]
-    );
-
-    let Some(ctx) = context() else {
-        return;
-    };
-    let dev = ctx.backend_device().clone();
-
-    // 2. 240Hz 1px 细笔画滚动零闪烁回归：1px 黑白交替横纹以小步长滚动，Dual Kawase 内部亮度方差极低。
-    {
-        let w = 128u32;
-        let h = 128u32;
-        let bg_tex = dev
-            .create_texture(&TextureDescriptor::d2(
-                Some("stage4b1 scroll stripes bg"),
-                w,
-                h,
-                TextureFormat::Bgra8Unorm,
-                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            ))
-            .expect("bg tex");
-        let bg_view = dev
-            .create_texture_view(bg_tex, &TextureViewDescriptor::default())
-            .expect("bg view");
-        let dst_tex = dev
-            .create_texture(&TextureDescriptor::d2(
-                Some("stage4b1 scroll stripes dst"),
-                w,
-                h,
-                TextureFormat::Bgra8Unorm,
-                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            ))
-            .expect("dst tex");
-        let dst_view = dev
-            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
-            .expect("dst view");
-
-        let mut renderer = GpuRenderer::new(
-            &ctx,
-            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, w as u16, h as u16).expect("cfg"),
-        );
-        let mut means = Vec::new();
-        for scroll_y in [0i32, 1, 2, 3, 5, 8, 13] {
-            let mut pixels = vec![0u8; (w * h * 4) as usize];
-            for y in 0..h {
-                // 模拟 1px 细笔画文字行（内容空间 `cy = y + scroll_y` 周期 2px 黑白交替）。
-                let cy = (y as i32) + scroll_y;
-                let v = if cy.rem_euclid(2) == 0 { 255u8 } else { 0u8 };
-                for x in 0..w {
-                    let off = ((y * w + x) * 4) as usize;
-                    pixels[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+        let mut cursor = 0usize;
+        for slice in &plan_split.slices {
+            match slice {
+                VisualSlice::MainTarget { item_range } => {
+                    assert_eq!(item_range.start, cursor);
+                    assert!(item_range.end > item_range.start);
+                    cursor = item_range.end;
+                }
+                VisualSlice::HdrOverlay { item_index, .. } => {
+                    assert_eq!(*item_index as usize, cursor);
+                    cursor += 1;
                 }
             }
-            upload_tex(&dev, bg_tex, &pixels, w * 4, w, h);
-            let mut rec = dev.create_command_recorder(Some("scroll kawase"));
-            rec.clear_resource(dst_view, ClearColor::TRANSPARENT);
-            renderer.encode_optical_material(
-                &mut rec,
-                bg_view,
-                (w, h),
-                RectU32::new(0, 0, w, h),
-                dst_view,
-                (w, h),
-                RectU32::new(16, 16, 96, 96),
-                OpticalMaterialSpec::DualKawase {
-                    blur_radius: 12.0,
-                    content_origin: (0.0, scroll_y as f32),
-                    karis_hdr: false,
-                    corner_radius: 8.0,
-                },
-            );
-            dev.submit(dev.finish_recorder(rec)).expect("submit scroll");
-            renderer.clear_post_ephemeral_bgs();
-            let rb = ctx
-                .readback_texture(dst_tex, Extent3d::d2(w, h), TextureFormat::Bgra8Unorm)
-                .expect("rb scroll");
-            let bpr = rb.bytes_per_row as usize;
-            let mut sum = 0.0_f64;
-            let mut count = 0usize;
-            for y in 40..88 {
-                for x in 40..88 {
-                    let off = (y as usize) * bpr + (x as usize) * 4;
-                    sum += f64::from(rb.bytes[off]) / 255.0;
-                    count += 1;
-                }
-            }
-            means.push(sum / (count as f64));
         }
-        let min_m = means.iter().copied().fold(f64::INFINITY, f64::min);
-        let max_m = means.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        assert!(
-            max_m - min_m < 0.015 && (min_m - 0.5).abs() < 0.05,
-            "1px scrolling stripes behind phase-locked 13-tap Dual Kawase must stay flicker-free (~0.5): means={means:?}"
-        );
-
-        drop(renderer);
-        dev.destroy_texture_view(dst_view);
-        dev.destroy_texture(dst_tex);
-        dev.destroy_texture_view(bg_view);
-        dev.destroy_texture(bg_tex);
+        assert!(cursor > 0);
     }
 
-    // 3. Dual Kawase C⁰ 连续性跨边界无跳变（`r = 1.99 vs 2.01`, `5.99 vs 6.01`, `13.99 vs 14.01`）
-    //    + Progressive Blur 单 Pass 方向性渐变模糊。
+    // Case 4: 拆分为 `BackdropOnly` + `ForegroundOnly` 的层叠上下文根不得误判为可独占 HDR 子视觉；
+    //         重复传入同一候选节点时 `decisions` 仅首个获批，严格保持与 `slices`/`omitted_main_items` 1:1 一致。
     {
-        let w = 128u32;
-        let h = 128u32;
-        let mut step_px = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let off = ((y * w + x) * 4) as usize;
-                let v = if x < 64 { 240u8 } else { 16u8 };
-                step_px[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view style="width: 400px; height: 300px; position: relative; background: #101010">
+                    <view label="split-sc" style="position: absolute; left: 10px; top: 10px; width: 120px; height: 80px; z-index: 1; background: #203040; outline: 2px solid #ffffff">
+                        <view style="width: 40px; height: 40px; background: #808080" />
+                    </view>
+                    <view label="dup-hdr" style="position: absolute; left: 200px; top: 20px; width: 100px; height: 80px; background: #000000" />
+                </view>
             }
-        }
-        let bg_tex = dev
-            .create_texture(&TextureDescriptor::d2(
-                Some("stage4b1 cont bg"),
-                w,
-                h,
-                TextureFormat::Bgra8Unorm,
-                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            ))
-            .expect("bg");
-        upload_tex(&dev, bg_tex, &step_px, w * 4, w, h);
-        let bg_view = dev
-            .create_texture_view(bg_tex, &TextureViewDescriptor::default())
-            .expect("bg view");
-        let dst_tex = dev
-            .create_texture(&TextureDescriptor::d2(
-                Some("stage4b1 cont dst"),
-                w,
-                h,
-                TextureFormat::Bgra8Unorm,
-                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            ))
-            .expect("dst");
-        let dst_view = dev
-            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
-            .expect("dst view");
-
-        let mut renderer = GpuRenderer::new(
-            &ctx,
-            RenderTargetConfig::new(TextureFormat::Bgra8Unorm, w as u16, h as u16).expect("cfg"),
-        );
-
-        let mut eval_kawase = |radius: f32| -> Vec<u8> {
-            let mut rec = dev.create_command_recorder(Some("cont kawase"));
-            rec.clear_resource(dst_view, ClearColor::TRANSPARENT);
-            renderer.encode_optical_material(
-                &mut rec,
-                bg_view,
-                (w, h),
-                RectU32::new(0, 0, w, h),
-                dst_view,
-                (w, h),
-                RectU32::new(0, 0, w, h),
-                OpticalMaterialSpec::DualKawase {
-                    blur_radius: radius,
-                    content_origin: (0.0, 0.0),
-                    karis_hdr: false,
-                    corner_radius: 0.0,
+        })
+        .expect("mount");
+        let snap = app.presentation().expect("snap");
+        let scene = Scene::build(&snap, vp).expect("scene");
+        let split_id = find_node_by_role_name(&snap, "split-sc");
+        let dup_id = find_node_by_role_name(&snap, "dup-hdr");
+        let plan = scene.plan_visual_slices(
+            &[
+                HdrOverlayCandidate {
+                    node_id: split_id,
+                    surface_tag: 7,
+                    is_hdr_content: true,
                 },
-            );
-            dev.submit(dev.finish_recorder(rec)).expect("submit cont");
-            renderer.clear_post_ephemeral_bgs();
-            let rb = ctx
-                .readback_texture(dst_tex, Extent3d::d2(w, h), TextureFormat::Bgra8Unorm)
-                .expect("rb cont");
-            let bpr = rb.bytes_per_row as usize;
-            let mut row = Vec::with_capacity(w as usize);
-            for x in 0..w {
-                row.push(rb.bytes[64 * bpr + (x as usize) * 4]);
-            }
-            row
-        };
-
-        for (r_a, r_b) in [(1.99_f32, 2.01), (5.99, 6.01), (13.99, 14.01)] {
-            let row_a = eval_kawase(r_a);
-            let row_b = eval_kawase(r_b);
-            let max_jump = row_a
-                .iter()
-                .zip(row_b.iter())
-                .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
-                .max()
-                .unwrap_or(0);
-            assert!(
-                max_jump <= 3,
-                "Dual Kawase must be C0 continuous across integer boundary {r_a}->{r_b}, max_jump={max_jump}"
-            );
-        }
-
-        // Progressive Blur: 纵向高频黑白条纹，左端清晰(0px) -> 右端重度模糊(16px)。
-        let mut vstripes = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h {
-            let v = if (y / 2) % 2 == 0 { 255u8 } else { 0u8 };
-            for x in 0..w {
-                let off = ((y * w + x) * 4) as usize;
-                vstripes[off..off + 4].copy_from_slice(&[v, v, v, 255]);
-            }
-        }
-        upload_tex(&dev, bg_tex, &vstripes, w * 4, w, h);
-        let mut rec = dev.create_command_recorder(Some("progressive blur"));
-        rec.clear_resource(dst_view, ClearColor::TRANSPARENT);
-        renderer.encode_optical_material(
-            &mut rec,
-            bg_view,
-            (w, h),
-            RectU32::new(0, 0, w, h),
-            dst_view,
-            (w, h),
-            RectU32::new(0, 0, w, h),
-            OpticalMaterialSpec::ProgressiveBlur {
-                min_radius: 0.0,
-                max_radius: 16.0,
-                start: (8.0, 64.0),
-                end: (120.0, 64.0),
-                smooth: true,
-                content_origin: (0.0, 0.0),
-                corner_radius: 0.0,
-            },
+                HdrOverlayCandidate {
+                    node_id: dup_id,
+                    surface_tag: 8,
+                    is_hdr_content: true,
+                },
+                HdrOverlayCandidate {
+                    node_id: dup_id,
+                    surface_tag: 9,
+                    is_hdr_content: true,
+                },
+            ],
+            true,
         );
-        dev.submit(dev.finish_recorder(rec)).expect("submit prog");
-        renderer.clear_post_ephemeral_bgs();
-        let rb = ctx
-            .readback_texture(dst_tex, Extent3d::d2(w, h), TextureFormat::Bgra8Unorm)
-            .expect("rb prog");
-        let bpr = rb.bytes_per_row as usize;
-        let col_contrast = |col: u32| -> i32 {
-            let mut mn = 255i32;
-            let mut mx = 0i32;
-            // 取远离上下 `EdgeMode::Clamp` 边界（±32px 模糊半径）的中心带测量周期条纹平滑度。
-            for y in 44..84 {
-                let v = i32::from(rb.bytes[(y as usize) * bpr + (col as usize) * 4]);
-                mn = mn.min(v);
-                mx = mx.max(v);
-            }
-            mx - mn
-        };
-        let left_c = col_contrast(8);
-        let mid_c = col_contrast(64);
-        let right_c = col_contrast(120);
-        assert!(
-            left_c > 200 && mid_c < left_c - 40 && right_c < 15,
-            "ProgressiveBlur must transition smoothly sharp->blur: left={left_c} mid={mid_c} right={right_c}"
+        assert_eq!(
+            plan.decisions[0].1,
+            HdrOverlayDecision::FallbackToSharedFp16RenderGraph(
+                HdrOverlayRejection::InterleavedWithoutSliceSplit
+            ),
+            "split BackdropOnly/ForegroundOnly stacking context must not be accepted as single HdrOverlay"
         );
-
-        drop(renderer);
-        dev.destroy_texture_view(dst_view);
-        dev.destroy_texture(dst_tex);
-        dev.destroy_texture_view(bg_view);
-        dev.destroy_texture(bg_tex);
+        assert!(matches!(
+            plan.decisions[1].1,
+            HdrOverlayDecision::EligibleTopSlice { .. }
+        ));
+        assert_eq!(
+            plan.decisions[2].1,
+            HdrOverlayDecision::FallbackToSharedFp16RenderGraph(
+                HdrOverlayRejection::InterleavedWithoutSliceSplit
+            ),
+            "duplicate HDR candidate for same node must fall back to preserve 1:1 decisions/slices parity"
+        );
+        assert_eq!(plan.omitted_main_items.len(), 1);
+        let overlay_count = plan
+            .slices
+            .iter()
+            .filter(|s| matches!(s, VisualSlice::HdrOverlay { .. }))
+            .count();
+        assert_eq!(overlay_count, 1);
     }
-
-    // 4. Liquid Glass 安全保护带隔离（四周纯红相邻图集槽位零渗色）+ Fresnel 边缘高光 + Acrylic & Mica（FP16 轨）。
-    {
-        let aw = 192u32;
-        let ah = 192u32;
-        let slot = RectU32::new(32, 32, 128, 128);
-        let mut atlas_bytes = vec![0u8; (aw * ah * 8) as usize];
-        let red_fp16 = pack_rgba16f([1.0, 0.0, 0.0, 1.0]);
-        let blue_fp16 = pack_rgba16f([0.0, 0.25, 0.9, 1.0]);
-        for y in 0..ah {
-            for x in 0..aw {
-                let inside = x >= slot.x
-                    && x < slot.x + slot.width
-                    && y >= slot.y
-                    && y < slot.y + slot.height;
-                let off = ((y * aw + x) * 8) as usize;
-                atlas_bytes[off..off + 8].copy_from_slice(if inside {
-                    &blue_fp16
-                } else {
-                    &red_fp16
-                });
-            }
-        }
-        let atlas_tex = dev
-            .create_texture(&TextureDescriptor::d2(
-                Some("stage4b1 liquid glass atlas"),
-                aw,
-                ah,
-                TextureFormat::Rgba16Float,
-                TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            ))
-            .expect("atlas tex");
-        upload_tex(&dev, atlas_tex, &atlas_bytes, aw * 8, aw, ah);
-        let atlas_view = dev
-            .create_texture_view(atlas_tex, &TextureViewDescriptor::default())
-            .expect("atlas view");
-
-        let dst_tex = dev
-            .create_texture(&TextureDescriptor::d2(
-                Some("stage4b1 liquid glass dst"),
-                aw,
-                ah,
-                TextureFormat::Rgba16Float,
-                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-            ))
-            .expect("dst tex");
-        let dst_view = dev
-            .create_texture_view(dst_tex, &TextureViewDescriptor::default())
-            .expect("dst view");
-
-        let mut renderer = GpuRenderer::new(
-            &ctx,
-            RenderTargetConfig::new(TextureFormat::Rgba16Float, aw as u16, ah as u16).expect("cfg"),
-        );
-
-        // 4a. Liquid Glass（无高光无红调）：即使 refract_px=16 + dispersion=0.2，槽位四周的纯红邻槽绝不允许渗入 1 个像素！
-        {
-            let mut rec = dev.create_command_recorder(Some("liquid glass isolation"));
-            rec.clear_resource(dst_view, ClearColor::TRANSPARENT);
-            renderer.encode_optical_material(
-                &mut rec,
-                atlas_view,
-                (aw, ah),
-                slot,
-                dst_view,
-                (aw, ah),
-                slot,
-                OpticalMaterialSpec::LiquidGlass {
-                    blur_radius: 10.0,
-                    bezel_width: 24.0,
-                    refract_px: 16.0,
-                    dispersion: 0.2,
-                    specular: 0.0,
-                    tint_rgba: [0.0, 0.2, 0.8, 0.1],
-                    corner_radius: 20.0,
-                    content_origin: (0.0, 0.0),
-                },
-            );
-            dev.submit(dev.finish_recorder(rec)).expect("submit lg iso");
-            renderer.clear_post_ephemeral_bgs();
-            let rb = ctx
-                .readback_texture(dst_tex, Extent3d::d2(aw, ah), TextureFormat::Rgba16Float)
-                .expect("rb lg iso");
-            let bpr = rb.bytes_per_row as usize;
-            let mut max_red = 0.0_f32;
-            for y in slot.y..(slot.y + slot.height) {
-                for x in slot.x..(slot.x + slot.width) {
-                    let off = (y as usize) * bpr + (x as usize) * 8;
-                    let px = unpack_rgba16f(&rb.bytes[off..off + 8]);
-                    max_red = max_red.max(px[0]);
-                }
-            }
-            assert!(
-                max_red <= 1e-3,
-                "Liquid Glass refracted sample leaked red from neighboring atlas slot! max_red={max_red}"
-            );
-        }
-
-        // 4b. Liquid Glass 开启 Fresnel 边缘高光：曲面边缘严格亮于内部平坦区。
-        {
-            let mut rec = dev.create_command_recorder(Some("liquid glass fresnel"));
-            rec.clear_resource(dst_view, ClearColor::TRANSPARENT);
-            renderer.encode_optical_material(
-                &mut rec,
-                atlas_view,
-                (aw, ah),
-                slot,
-                dst_view,
-                (aw, ah),
-                slot,
-                OpticalMaterialSpec::LiquidGlass {
-                    blur_radius: 8.0,
-                    bezel_width: 24.0,
-                    refract_px: 12.0,
-                    dispersion: 0.1,
-                    specular: 0.8,
-                    tint_rgba: [0.0, 0.2, 0.8, 0.1],
-                    corner_radius: 20.0,
-                    content_origin: (0.0, 0.0),
-                },
-            );
-            dev.submit(dev.finish_recorder(rec))
-                .expect("submit lg spec");
-            renderer.clear_post_ephemeral_bgs();
-            let rb = ctx
-                .readback_texture(dst_tex, Extent3d::d2(aw, ah), TextureFormat::Rgba16Float)
-                .expect("rb lg spec");
-            let bpr = rb.bytes_per_row as usize;
-            let center = unpack_rgba16f(&rb.bytes[96 * bpr + 96 * 8..96 * bpr + 96 * 8 + 8]);
-            let rim = unpack_rgba16f(&rb.bytes[34 * bpr + 96 * 8..34 * bpr + 96 * 8 + 8]);
-            assert!(
-                rim[0] > center[0] + 0.15,
-                "Liquid Glass Fresnel rim must brighten edge relative to interior: rim={rim:?} center={center:?}"
-            );
-        }
-
-        // 4c. Acrylic 与 Mica 在 FP16 轨上均正确完成光度调和 + 色调混合，零 NaN 与零渗色。
-        for spec in [
-            OpticalMaterialSpec::Acrylic {
-                blur_radius: 18.0,
-                tint_rgba: [0.9, 0.9, 0.95, 0.45],
-                luminosity_opacity: 0.65,
-                noise_strength: 0.02,
-                corner_radius: 12.0,
-                content_origin: (0.0, 0.0),
-            },
-            OpticalMaterialSpec::Mica {
-                blur_radius: 56.0,
-                tint_rgba: [0.15, 0.18, 0.22, 0.55],
-                luminosity_opacity: 0.8,
-                corner_radius: 12.0,
-                content_origin: (0.0, 0.0),
-            },
-        ] {
-            let mut rec = dev.create_command_recorder(Some("acrylic/mica fp16"));
-            rec.clear_resource(dst_view, ClearColor::TRANSPARENT);
-            renderer.encode_optical_material(
-                &mut rec,
-                atlas_view,
-                (aw, ah),
-                slot,
-                dst_view,
-                (aw, ah),
-                slot,
-                spec,
-            );
-            dev.submit(dev.finish_recorder(rec))
-                .expect("submit acrylic/mica");
-            renderer.clear_post_ephemeral_bgs();
-            let rb = ctx
-                .readback_texture(dst_tex, Extent3d::d2(aw, ah), TextureFormat::Rgba16Float)
-                .expect("rb acrylic/mica");
-            let bpr = rb.bytes_per_row as usize;
-            let center = unpack_rgba16f(&rb.bytes[96 * bpr + 96 * 8..96 * bpr + 96 * 8 + 8]);
-            assert!(
-                center.iter().all(|c| c.is_finite() && *c >= 0.0) && center[3] > 0.98,
-                "Acrylic/Mica FP16 center must be finite opaque blended color: {center:?}"
-            );
-        }
-
-        drop(renderer);
-        dev.destroy_texture_view(dst_view);
-        dev.destroy_texture(dst_tex);
-        dev.destroy_texture_view(atlas_view);
-        dev.destroy_texture(atlas_tex);
-    }
-
-    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }

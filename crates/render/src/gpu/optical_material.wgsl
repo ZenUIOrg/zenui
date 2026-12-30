@@ -4,7 +4,7 @@
 // 1. `fs_kawase_prefilter_down`：13-tap Jiménez/Karis 抗闪烁预滤首次降采样（`1× -> 1/2×`），消除 1px 细笔画滚动闪烁；
 // 2. `fs_kawase_down`：5-tap 固定核 Dual Kawase 降采样（按内容空间 `2^k` 相位锁定原点）；
 // 3. `fs_kawase_up`：8-tap 帐篷核 Dual Kawase 升采样；
-// 4. `fs_optical_composite`：单 Pass 合成连续 Dual Kawase / Progressive Blur / Liquid Glass / Acrylic / Mica。
+// 4. `fs_optical_composite`：单 Pass 合成连续 Dual Kawase / 多阶连续 Progressive Blur / Liquid Glass / Acrylic / Mica。
 
 struct OpticalUniform {
     header: SlotHeader,
@@ -12,12 +12,12 @@ struct OpticalUniform {
     // Composite：`src_rect1`（`tex_hi` 合法采样边界 `[x0, y0, x1, y1]`）。
     aux_rect: vec4<f32>,
     // Kawase：`[offset_x, offset_y, edge_mode, karis_hdr_flag]`；
-    // Composite：`[mode_f, blend_or_refract_cap, edge_mode, mix_alpha]`。
+    // Composite：`[mode_f, blend_or_refract_cap_or_band_floor, edge_mode, mix_alpha]`。
     //   mode_f: 0=DualKawase, 1=ProgressiveBlur, 2=LiquidGlass, 3=Acrylic, 4=Mica
     optical_params0: vec4<f32>,
     // ProgressiveBlur：`[start_x, start_y, dir_x, dir_y]`（`t = dot(local - start, dir)`）；
     // LiquidGlass：`[bezel_width, refract_px, dispersion, specular]`；
-    // Acrylic/Mica：`[luminosity_opacity, noise_strength, corner_radius, is_linear_fp16]`。
+    // Acrylic/Mica：`[luminosity_opacity, noise_strength, corner_radius, reserved]`。
     optical_params1: vec4<f32>,
     // 材质色调与覆盖率 `[r, g, b, tint_opacity]`（位于目标工作空间）。
     tint_rgba: vec4<f32>,
@@ -174,7 +174,7 @@ fn sample_blended(local_pos: vec2<f32>, edge: f32, alpha: f32) -> vec4<f32> {
     return mix(c0, c1, alpha);
 }
 
-// 4. 单 Pass 光学材质合成（Dual Kawase / Progressive Blur / Liquid Glass / Acrylic / Mica）。
+// 4. 光学材质合成（Dual Kawase / 多阶连续 Progressive Blur / Liquid Glass / Acrylic / Mica）。
 @fragment
 fn fs_optical_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let local_dst = frag_pos.xy - u_opt.header.dst_rect.xy;
@@ -196,12 +196,13 @@ fn fs_optical_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) 
         discard;
     }
 
-    // Mode 0: 连续 Dual Kawase（按 `mix_alpha ∈ [0, 1]` 在严格独立的 `recon(lo)` 与 `recon(hi)` 间平滑插值，C⁰ 无跳变）。
+    // Mode 0: 连续 Dual Kawase（按 `blend_or_cap ∈ [0, 1]` 在严格独立的 `recon(lo)` 与 `recon(hi)` 间平滑插值，C⁰ 无跳变）。
     if mode == 0u {
         return sample_blended(local_dst, edge, clamp(blend_or_cap, 0.0, 1.0)) * cov;
     }
 
-    // Mode 1: Progressive Blur（单 Pass 方向性渐变模糊，复用金字塔高低两层按距离斜坡平滑插值）。
+    // Mode 1: Progressive Blur（单 RenderPass 逐像素连续层级 `c(t) = mix(c_min, c_max, t)`，
+    //         每个整数区间 `[band_lo, band_hi)` 严格互斥覆盖并精确混合 `recon(b)` 与 `recon(b + 1)`）。
     if mode == 1u {
         let p0 = u_opt.optical_params1.xy;
         let dir = u_opt.optical_params1.zw;
@@ -209,8 +210,14 @@ fn fs_optical_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) 
         if u_opt.shape_params.y > 0.5 {
             t = t * t * (3.0 - 2.0 * t);
         }
-        let t_eff = mix(u_opt.header.params.x, u_opt.header.params.y, t);
-        return sample_blended(local_dst, edge, clamp(t_eff, 0.0, 1.0)) * cov;
+        let c = mix(u_opt.header.params.x, u_opt.header.params.y, t);
+        let band_lo = u_opt.header.params.z;
+        let band_hi = u_opt.header.params.w;
+        if c < band_lo || c >= band_hi {
+            discard;
+        }
+        let frac = clamp(c - blend_or_cap, 0.0, 1.0);
+        return sample_blended(local_dst, edge, frac) * cov;
     }
 
     // Mode 2: Liquid Glass（曲面斜边 Snell 折射 + 色散 + Fresnel 边缘高光 + 槽位保护带内严格夹紧）。
@@ -231,20 +238,23 @@ fn fs_optical_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) 
             let r_c = sample_blended(local_dst + offset * (1.0 - disp), edge, mix_alpha);
             let g_c = sample_blended(local_dst + offset, edge, mix_alpha);
             let b_c = sample_blended(local_dst + offset * (1.0 + disp), edge, mix_alpha);
-            refracted = vec4<f32>(r_c.r, g_c.g, b_c.b, g_c.a);
+            let max_a = clamp(max(r_c.a, max(g_c.a, b_c.a)), 0.0, 1.0);
+            refracted = vec4<f32>(r_c.r, g_c.g, b_c.b, max_a);
         } else {
             refracted = sample_blended(local_dst + offset, edge, mix_alpha);
         }
         let tint_a = clamp(u_opt.tint_rgba.a, 0.0, 1.0);
         let tinted_rgb = u_opt.tint_rgba.rgb * tint_a + refracted.rgb * (1.0 - tint_a);
         let out_a = clamp(tint_a + refracted.a * (1.0 - tint_a), 0.0, 1.0);
-        // 方向性 Fresnel 边缘高光（左上主光 + 右下微弱回光，绝不外溢圆角）。
+        // 方向性 Fresnel 边缘高光以预乘 SrcOver 叠加，严格保持预乘 alpha 合法（绝不产出 rgb > 0 且 a == 0）。
         let light_dir = normalize(vec2<f32>(-0.7071068, -0.7071068));
         let fresnel = rim * rim * rim;
         let rim_lit = max(dot(normal, light_dir), 0.0) * 0.85 + max(dot(normal, -light_dir), 0.0) * 0.25;
         let spec_band = smoothstep(0.0, 1.0, rim) * (0.25 + 0.75 * rim_lit) * fresnel * spec_k;
-        let final_rgb = tinted_rgb + vec3<f32>(spec_band * max(out_a, 0.25));
-        return vec4<f32>(final_rgb, out_a) * cov;
+        let spec_a = clamp(spec_band, 0.0, 1.0);
+        let final_rgb = tinted_rgb * (1.0 - spec_a) + vec3<f32>(spec_band);
+        let final_a = clamp(out_a + spec_a * (1.0 - out_a), 0.0, 1.0);
+        return vec4<f32>(final_rgb, final_a) * cov;
     }
 
     // Mode 3 / 4: Acrylic（光度调和 + 色调层 + 时域稳定微噪点）与 Mica（大半径环境漫反射 + 低对比光度调和）。

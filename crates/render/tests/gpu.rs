@@ -10374,3 +10374,5 @@ mod stage4a1_dual_path_text_and_dithering;
 mod stage4a2_extended_analytic_geometry;
 #[path = "gpu_suites/stage4b1_hdr_and_optical_materials.rs"]
 mod stage4b1_hdr_and_optical_materials;
+#[path = "gpu_suites/stage4b1_optical_materials.rs"]
+mod stage4b1_optical_materials;

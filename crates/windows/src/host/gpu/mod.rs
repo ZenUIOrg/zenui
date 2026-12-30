@@ -523,7 +523,8 @@ impl Host {
             .prepare_with_omissions(&scene, &offload_stage.omitted_items);
         let swap_exact =
             window.surface_config.width == width && window.surface_config.height == height;
-        let use_persistent = swap_exact && !window.in_size_move;
+        let use_persistent = (swap_exact && !window.in_size_move)
+            || !window.surface_config.can_direct_copy_present();
         let surface_has_uncommitted_dirty = window
             .surface
             .as_ref()

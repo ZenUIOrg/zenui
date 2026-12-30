@@ -398,12 +398,30 @@ pub(in crate::host) fn create_window_surfaces(
     let backdrop_config = backdrop_surface_configuration();
     let backdrop_surface = Dx12Surface::create_for_composition_discard(device, backdrop_config)
         .map_err(map_surface_init_error)?;
-    let surface = if prefer_flip_sequential {
-        Dx12Surface::create_for_composition(device, surface_config)
-    } else {
-        Dx12Surface::create_for_composition_discard(device, surface_config)
-    }
-    .map_err(map_surface_init_error)?;
+    let create_main = |cfg: SurfaceConfig| {
+        if prefer_flip_sequential {
+            Dx12Surface::create_for_composition(device, cfg)
+        } else {
+            Dx12Surface::create_for_composition_discard(device, cfg)
+        }
+    };
+    let (surface, actual_surface_config) = match create_main(surface_config) {
+        Ok(surface) => (surface, surface_config),
+        Err(GpuError::UnsupportedFeature { .. })
+            if surface_config.color_space == zenui_gpu::ColorSpace::PqBt2020 =>
+        {
+            // 部分适配器或非 HDR 合成输出拒绝 `Rgb10a2Unorm` + `PqBt2020`：
+            // 自动回退到 `Rgba16Float` + `LinearScRgb` 而不中断窗口创建。
+            let fallback = SurfaceConfig {
+                format: zenui_gpu::TextureFormat::Rgba16Float,
+                color_space: zenui_gpu::ColorSpace::LinearScRgb,
+                ..surface_config
+            };
+            let surface = create_main(fallback).map_err(map_surface_init_error)?;
+            (surface, fallback)
+        }
+        Err(error) => return Err(map_surface_init_error(error)),
+    };
     if let Err(err) = dcomp
         .set_backdrop_swap_chain(Some(backdrop_surface.raw_swap_chain()))
         .and_then(|()| dcomp.set_content_swap_chain(Some(surface.raw_swap_chain())))
@@ -413,7 +431,12 @@ pub(in crate::host) fn create_window_surfaces(
         let _ = dcomp.set_backdrop_swap_chain(None);
         return Err(SurfaceInitError::Other(err));
     }
-    Ok((backdrop_surface, backdrop_config, surface, surface_config))
+    Ok((
+        backdrop_surface,
+        backdrop_config,
+        surface,
+        actual_surface_config,
+    ))
 }
 
 /// 同步窗口的 4×4 纯色防闪烁底衬颜色；颜色未变时零 GPU/CPU 开销。
@@ -537,6 +560,10 @@ impl Host {
         height: u32,
         dpi: u32,
     ) -> Result<(), HostError> {
+        // 仅允许无需 Output Pass 的直拷呈现表面走直写交换链预渲染，避免绕过 HDR/FP16/PQ 转换。
+        if !window.surface_config.can_direct_copy_present() {
+            return Ok(());
+        }
         let rev = self
             .runtime
             .presentation_revision_of(window.ctx)
@@ -600,7 +627,7 @@ impl Host {
         // 并按无省略绘制主交换链，待 Phase 2 随 `present` 原子提交，避免旧离载视觉残留与双绘。
         let offload_stage = window.offload.stage_empty(window.dcomp.as_ref());
         let _stats = window.paint.prepare(&scene);
-        let target = target_config(self.format, width, height)?;
+        let target = target_config(window.surface_config.working_target_format(), width, height)?;
         if self.renderer_target != target {
             self.renderer.resize(target);
             self.renderer_target = target;

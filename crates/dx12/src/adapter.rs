@@ -340,8 +340,11 @@ fn probe_device_capabilities(device: &ID3D12Device) -> BackendCapabilities {
         dual_source_blending: true,
         compute_shaders: true,
         placed_heap_aliasing: true,
+        // DXGI `IDXGISwapChain3` 支持 `sRGB8`、`LinearScRgb` 与 `PqBt2020`；
+        // 具体输出是否支持 `PQ_BT2020` 呈现由 `Dx12Surface` 在建链/重配时经 `CheckColorSpaceSupport` 验证并自动回退。
         color_space_support: ColorSpaceSupportFlags::LEGACY_SRGB8
-            | ColorSpaceSupportFlags::LINEAR_SC_RGB,
+            | ColorSpaceSupportFlags::LINEAR_SC_RGB
+            | ColorSpaceSupportFlags::PQ_BT2020,
     }
 }
 

@@ -55,25 +55,61 @@ pub struct OutputPassParams {
 }
 
 impl OutputPassParams {
-    /// 从 [`SurfaceConfig`] 派生精确的输出 Pass 参数。
+    /// 从 [`SurfaceConfig`] 派生精确的输出 Pass 参数（自动净化非有限浮点输入）。
     #[must_use]
     pub fn from_surface_config(config: &SurfaceConfig) -> Self {
         let mode = config.output_transform_mode();
+        let sdr_white_level_nits =
+            if config.sdr_white_level_nits.is_finite() && config.sdr_white_level_nits > 0.0 {
+                config.sdr_white_level_nits.clamp(1.0, 10_000.0)
+            } else {
+                80.0
+            };
         let max_nits_or_edr_headroom = match mode {
-            OutputColorTransformMode::MacOsLinearEdr => config.edr_headroom.max(1.0),
+            OutputColorTransformMode::MacOsLinearEdr => {
+                if config.edr_headroom.is_finite() {
+                    config.edr_headroom.clamp(1.0, 100.0)
+                } else {
+                    1.0
+                }
+            }
             OutputColorTransformMode::WindowsPqBt2020 => 10_000.0,
             _ => 1.0,
         };
         Self {
             mode,
-            sdr_white_level_nits: if config.sdr_white_level_nits.is_finite()
-                && config.sdr_white_level_nits > 0.0
-            {
-                config.sdr_white_level_nits
-            } else {
-                80.0
-            },
+            sdr_white_level_nits,
             max_nits_or_edr_headroom,
+        }
+    }
+
+    fn sanitized(self) -> Self {
+        let sdr = if self.sdr_white_level_nits.is_finite() && self.sdr_white_level_nits > 0.0 {
+            self.sdr_white_level_nits.clamp(1.0, 10_000.0)
+        } else {
+            80.0
+        };
+        let max_val = match self.mode {
+            OutputColorTransformMode::MacOsLinearEdr => {
+                if self.max_nits_or_edr_headroom.is_finite() {
+                    self.max_nits_or_edr_headroom.clamp(1.0, 100.0)
+                } else {
+                    1.0
+                }
+            }
+            OutputColorTransformMode::WindowsPqBt2020 => {
+                if self.max_nits_or_edr_headroom.is_finite() {
+                    self.max_nits_or_edr_headroom.clamp(sdr, 10_000.0)
+                } else {
+                    10_000.0
+                }
+            }
+            _ => 1.0,
+        };
+        Self {
+            mode: self.mode,
+            sdr_white_level_nits: sdr,
+            max_nits_or_edr_headroom: max_val,
         }
     }
 
@@ -97,6 +133,10 @@ pub(super) struct OutputPassPipeline {
     uniform_bg: BindGroupId,
     uniform_capacity: u64,
     uniform_stride: u32,
+    /// 当前命令录制器内已消耗的动态 Uniform 槽位游标（支持同一录制器多次调用零覆写）。
+    uniform_cursor: usize,
+    /// 动态扩容时退役的旧 `(BufferId, BindGroupId)`，保活至 `clear_ephemeral_bgs()` / `Drop` 销毁。
+    retired_uniform_chunks: Vec<(BufferId, BindGroupId)>,
     pipelines: HashMap<TextureFormat, RenderPipelineId>,
     /// 本帧临时纹理绑定组缓存（析构前统一释放）。
     ephemeral_bgs: Vec<BindGroupId>,
@@ -153,6 +193,8 @@ impl OutputPassPipeline {
             uniform_bg,
             uniform_capacity,
             uniform_stride,
+            uniform_cursor: 0,
+            retired_uniform_chunks: Vec::new(),
             pipelines: HashMap::new(),
             ephemeral_bgs: Vec::new(),
         }
@@ -180,15 +222,20 @@ impl OutputPassPipeline {
             .expect("output pass uniform bg")
     }
 
-    fn ensure_uniform_capacity(&mut self, slot_count: usize) {
-        let needed = u64::from(self.uniform_stride).saturating_mul(slot_count.max(1) as u64);
+    fn reserve_uniform_slots(&mut self, slot_count: usize) -> usize {
+        let count = slot_count.max(1);
+        let end_slot = self.uniform_cursor.saturating_add(count);
+        let needed = u64::from(self.uniform_stride).saturating_mul(end_slot as u64);
         if needed <= self.uniform_capacity {
-            return;
+            let base = self.uniform_cursor;
+            self.uniform_cursor = end_slot;
+            return base;
         }
-        let next_cap = needed.next_power_of_two();
-        self.device.destroy_bind_group(self.uniform_bg);
-        self.device.destroy_buffer(self.uniform_buf);
-        self.uniform_buf = self
+        let next_cap = u64::from(self.uniform_stride)
+            .saturating_mul(count as u64)
+            .max(self.uniform_capacity.saturating_mul(2))
+            .next_power_of_two();
+        let new_buf = self
             .device
             .create_buffer(&BufferDescriptor {
                 label: Some("zenui output pass uniform buffer"),
@@ -196,13 +243,14 @@ impl OutputPassPipeline {
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             })
             .expect("output pass uniform buffer grow");
-        self.uniform_bg = Self::create_uniform_bg(
-            &self.device,
-            self.uniform_bgl,
-            self.uniform_buf,
-            self.uniform_stride,
-        );
+        let new_bg =
+            Self::create_uniform_bg(&self.device, self.uniform_bgl, new_buf, self.uniform_stride);
+        let old_buf = std::mem::replace(&mut self.uniform_buf, new_buf);
+        let old_bg = std::mem::replace(&mut self.uniform_bg, new_bg);
+        self.retired_uniform_chunks.push((old_buf, old_bg));
         self.uniform_capacity = next_cap;
+        self.uniform_cursor = count;
+        0
     }
 
     fn ensure_pipeline(&mut self, dst_format: TextureFormat) -> RenderPipelineId {
@@ -240,14 +288,20 @@ impl OutputPassPipeline {
         pipe
     }
 
-    /// 释放上一帧遗留的临时源纹理绑定组（可在队列排空或下一帧开始前安全调用）。
+    /// 释放上一帧遗留的临时源纹理绑定组与溢出退役缓冲，并复位动态 Uniform 游标。
     pub(super) fn clear_ephemeral_bgs(&mut self) {
         for bg in self.ephemeral_bgs.drain(..) {
             self.device.destroy_bind_group(bg);
         }
+        for (buf, bg) in self.retired_uniform_chunks.drain(..) {
+            self.device.destroy_bind_group(bg);
+            self.device.destroy_buffer(buf);
+        }
+        self.uniform_cursor = 0;
     }
 
     /// 将 `src_view` 按 `params` 转换并写入 `dst_view` 的指定物理区域切片 `regions`：
+    /// - `src_view == dst_view` 时早退避免 RTV/SRV 读写冲突；
     /// - `regions` 为空时执行整帧覆盖 `[0, 0, dst_w, dst_h]`；
     /// - `regions` 非空时仅写入每块 `RectU32`（`LoadOp::Load` + 逐块剪裁矩形），绝不触碰区域外像素。
     #[allow(clippy::too_many_arguments)]
@@ -263,9 +317,10 @@ impl OutputPassPipeline {
         regions: &[RectU32],
         is_opaque: bool,
     ) {
-        if dst_width == 0 || dst_height == 0 {
+        if src_view == dst_view || dst_width == 0 || dst_height == 0 {
             return;
         }
+        let params = params.sanitized();
         let full_region = [RectU32::new(0, 0, dst_width, dst_height)];
         let effective_regions: &[RectU32] = if regions.is_empty() {
             &full_region
@@ -273,7 +328,7 @@ impl OutputPassPipeline {
             regions
         };
 
-        // 预先过滤并夹紧至目标尺寸，并在 `begin_render_pass` 之前一次性定容上传全部 Uniform。
+        // 预先过滤并夹紧至目标尺寸，并在单调游标处一次性上传本批次全部 Uniform。
         let mut clamped: Vec<RectU32> = Vec::with_capacity(effective_regions.len());
         for &r in effective_regions {
             if r.width == 0 || r.height == 0 || r.x >= dst_width || r.y >= dst_height {
@@ -289,7 +344,7 @@ impl OutputPassPipeline {
             return;
         }
 
-        self.ensure_uniform_capacity(clamped.len());
+        let base_slot = self.reserve_uniform_slots(clamped.len());
         let stride = self.uniform_stride as usize;
         let mut staging = vec![0u8; stride * clamped.len()];
         let inv_w = 1.0 / (dst_width as f32);
@@ -314,8 +369,9 @@ impl OutputPassPipeline {
             let base = i * stride;
             u.write_le_bytes(&mut staging[base..base + OutputPassUniform::BYTE_SIZE as usize]);
         }
+        let upload_offset = (base_slot as u64) * u64::from(self.uniform_stride);
         self.device
-            .write_buffer(self.uniform_buf, 0, &staging)
+            .write_buffer(self.uniform_buf, upload_offset, &staging)
             .expect("output pass uniform write");
 
         let pipe = self.ensure_pipeline(dst_format);
@@ -360,7 +416,7 @@ impl OutputPassPipeline {
         });
         recorder.set_bind_slots(1, src_bg, &[]);
         for (i, &r) in clamped.iter().enumerate() {
-            let dyn_off = (i as u32) * self.uniform_stride;
+            let dyn_off = ((base_slot + i) as u32) * self.uniform_stride;
             recorder.set_scissor_rect(r);
             recorder.set_bind_slots(0, self.uniform_bg, &[dyn_off]);
             recorder.draw(0..4, 0..1);

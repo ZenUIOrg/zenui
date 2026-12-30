@@ -1,5 +1,5 @@
 //! 现代光学材质引擎：13-tap Jiménez/Karis 抗闪烁预滤 + `2^k` 内容空间相位锁定连续 Dual Kawase、
-//! Progressive Blur、Liquid Glass、Acrylic 与 Mica（`#![forbid(unsafe_code)]`）。
+//! 多阶连续 Progressive Blur、Liquid Glass、Acrylic 与 Mica（`#![forbid(unsafe_code)]`）。
 //!
 //! 核心不变量（ADR-0097）：
 //! - **首次降采样抗闪烁**：`1× -> 1/2×` 使用 13-tap Jiménez（HDR 可选 Karis 亮度加权），消除 1px 文字滚动闪烁；
@@ -7,10 +7,13 @@
 //!   内容空间 `2^k` 整数倍处，跨帧滚动零亚纹素抖动且零空间相位偏移；
 //! - **全材质 C⁰ 连续半径无跳变**：各层级重建视图 `recon(L)` 仅依赖整数层 `L` 与固定核偏移 `1.0`
 //!   （`L=0 -> 原图`，`L=1 -> 13-tap 预滤 down[0]`，`L>=2 -> up_pool[L-2]` 对 `down[L-1]` 做 8-tap 帐篷升采样），
-//!   相邻层级在 `up_pool` 中槽位互不冲突，确保所有光学材质跨 `r = 2, 6, 14, 30, 62` 边界零跳变；
-//! - **Liquid Glass 安全保护带**：槽位外扩严格 `>= (1 << max_level) + max_refract_px`，且所有采样严格夹紧于
-//!   `backdrop_rect` 内，杜绝图集相邻槽位渗色；
-//! - **单次提交录制**：全部降/升采样与最终合成 Pass 均录制在同一 [`CommandRecorder`] 内，Uniform 录制前一次性定容上传。
+//!   安全保护带按 `5 * 2^max_level + max_refract_px` 完整覆盖 `recon(L)` 含双线性脚印在内的 `4.25 * 2^L` 上游感受野，
+//!   杜绝因 `max_level` 跨层扩容引起的边界截断跳变；`ProgressiveBlur` 在单 `RenderPass` 内按互斥区间
+//!   `[b, b+1)` 逐像素求值连续层级 `c(t) = mix(c_min, c_max, t)`，全区间无跳变；
+//! - **Liquid Glass 安全保护带**：槽位外扩涵盖色散后的最大折射位移 `refract_px * (1 + dispersion)`，且全部采样严格
+//!   夹紧于 `backdrop_rect` 内，杜绝图集相邻槽位渗色；
+//! - **单次提交多材质安全**：动态 Uniform 采用单调递增游标 `uniform_cursor` 与溢出旧块延迟退役，允许在同一
+//!   [`CommandRecorder`] 内连续录制任意数量光学材质面板而不覆写偏移 `0`。
 
 use std::collections::HashMap;
 
@@ -45,7 +48,7 @@ pub enum OpticalMaterialSpec {
         /// 容器圆角半径（物理像素）。
         corner_radius: f32,
     },
-    /// 单 Pass 方向性渐进模糊（复用同一 Dual Kawase 金字塔在 `[min_radius, max_radius]` 间平滑插值）。
+    /// 单 RenderPass 方向性多阶连续渐进模糊（复用同一 Dual Kawase 金字塔逐像素按 `c(t)` 连续插值）。
     ProgressiveBlur {
         /// 起点模糊半径（物理像素）。
         min_radius: f32,
@@ -68,7 +71,7 @@ pub enum OpticalMaterialSpec {
         blur_radius: f32,
         /// 曲面斜边宽度（物理像素）。
         bezel_width: f32,
-        /// 最大折射位移（物理像素，严格受安全保护带 `>= 2^max_level + max_refract_px` 保护）。
+        /// 最大折射位移（物理像素，严格受安全保护带保护）。
         refract_px: f32,
         /// 斜边色散系数（`[0.0, 0.35]`）。
         dispersion: f32,
@@ -124,15 +127,22 @@ pub struct KawaseLevelPlan {
     pub mix_alpha: f32,
 }
 
+/// 将连续模糊半径映射至 `[0.0, MAX_KAWASE_LEVELS]` 的对数连续层级标尺。
+#[inline]
+fn continuous_kawase_level(blur_radius: f32) -> f32 {
+    if !blur_radius.is_finite() || blur_radius <= 0.01 {
+        return 0.0;
+    }
+    (1.0 + 0.5 * blur_radius)
+        .log2()
+        .clamp(0.0, MAX_KAWASE_LEVELS as f32)
+}
+
 /// 将连续模糊半径平滑映射至 Dual Kawase 层级与混合权重（全边界 C⁰ 无离散跳变）。
 #[must_use]
 pub fn kawase_level_plan(blur_radius: f32) -> KawaseLevelPlan {
-    let r = if blur_radius.is_finite() && blur_radius > 0.0 {
-        blur_radius
-    } else {
-        0.0
-    };
-    if r <= 0.01 {
+    let continuous_level = continuous_kawase_level(blur_radius);
+    if continuous_level <= 1e-4 {
         return KawaseLevelPlan {
             max_level: 0,
             level_lo: 0,
@@ -140,8 +150,6 @@ pub fn kawase_level_plan(blur_radius: f32) -> KawaseLevelPlan {
             mix_alpha: 0.0,
         };
     }
-    // 连续对数标尺：`r = 2 -> s = 1`，`r = 6 -> s = 2`，`r = 14 -> s = 3`，`r = 30 -> s = 4`，`r = 62 -> s = 5`，`r = 126 -> s = 6`。
-    let continuous_level = (1.0 + 0.5 * r).log2().clamp(0.0, MAX_KAWASE_LEVELS as f32);
     let lo = (continuous_level.floor() as u32).min(MAX_KAWASE_LEVELS);
     let hi = (lo + 1).min(MAX_KAWASE_LEVELS);
     let frac = (continuous_level - lo as f32).clamp(0.0, 1.0);
@@ -162,7 +170,11 @@ pub fn kawase_level_plan(blur_radius: f32) -> KawaseLevelPlan {
     }
 }
 
-/// Liquid Glass 与 Dual Kawase 槽位安全保护带最小像素宽度：`>= 2^max_level + max_refract_px`。
+/// Liquid Glass 与 Dual Kawase 槽位安全保护带最小像素宽度：`5 * 2^max_level + max_refract_px`。
+///
+/// 完整覆盖 `recon(L)` 含双线性脚印在内的 `4.25 * 2^L` 上游卷积感受野（`0.25 * 2^L` 合成双线性 +
+/// `2.5 * 2^L` 8-tap 升采样 + `1.5 * 2^L` 级联降采样）与最大折射位移，保证 `recon(L)` 在子矩形
+/// 边界同样严格独立于 `max_level`，彻底消除跨层边界跳变。
 #[must_use]
 pub const fn optical_safe_gutter_px(max_level: u32, max_refract_px: u32) -> u32 {
     let clamped = if max_level > MAX_KAWASE_LEVELS {
@@ -170,7 +182,7 @@ pub const fn optical_safe_gutter_px(max_level: u32, max_refract_px: u32) -> u32 
     } else {
         max_level
     };
-    (1u32 << clamped).saturating_add(max_refract_px)
+    (5u32 << clamped).saturating_add(max_refract_px)
 }
 
 /// 单层内容空间 `2^k` 相位锁定网格参数（纯 CPU 数学可测）。
@@ -298,6 +310,24 @@ enum OpticalPassEntry {
     Composite,
 }
 
+fn sanitize_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+fn sanitize_tint(tint: [f32; 4], is_float: bool) -> [f32; 4] {
+    let hi_rgb = if is_float { 100.0 } else { 1.0 };
+    [
+        sanitize_f32(tint[0], -10.0, hi_rgb, 0.0),
+        sanitize_f32(tint[1], -10.0, hi_rgb, 0.0),
+        sanitize_f32(tint[2], -10.0, hi_rgb, 0.0),
+        sanitize_f32(tint[3], 0.0, 1.0, 0.0),
+    ]
+}
+
 /// 惰性初始化的光学材质渲染引擎（支持 `Bgra8Unorm` 与 `Rgba16Float` 双轨）。
 pub(super) struct OpticalMaterialEngine {
     device: PlatformDevice,
@@ -309,11 +339,17 @@ pub(super) struct OpticalMaterialEngine {
     uniform_bg: BindGroupId,
     uniform_capacity: u64,
     uniform_stride: u32,
+    /// 当前命令录制器内已消耗的动态 Uniform 槽位游标（允许同帧单提交连续录制多块光学材质）。
+    uniform_cursor: usize,
+    /// 帧内动态扩容时退役的旧 `(BufferId, BindGroupId)`，保活至 `clear_ephemeral_bgs()` / `Drop` 销毁。
+    retired_uniform_chunks: Vec<(BufferId, BindGroupId)>,
     pipelines: HashMap<OpticalPassEntry, RenderPipelineId>,
     /// 每层级降采样纹理池（索引 `0` 对应 level 1，`MAX_KAWASE_LEVELS - 1` 对应 level 6）。
     down_pool: Vec<Option<PyramidTex>>,
     /// 升采样重建纹理池（索引 `L - 2` 对应 `recon(L)` 的 level `L - 1` 帐篷重建结果，确保 `lo`/`hi` 槽位互斥）。
     up_pool: Vec<Option<PyramidTex>>,
+    /// 同帧单命令录制器扩容时延后销毁的旧金字塔纹理，待提交后在 `clear_ephemeral_bgs` 中统一释放。
+    retired_pyramid_textures: Vec<PyramidTex>,
     ephemeral_bgs: Vec<BindGroupId>,
 }
 
@@ -408,9 +444,12 @@ impl OpticalMaterialEngine {
             uniform_bg,
             uniform_capacity,
             uniform_stride,
+            uniform_cursor: 0,
+            retired_uniform_chunks: Vec::new(),
             pipelines: HashMap::new(),
             down_pool,
             up_pool,
+            retired_pyramid_textures: Vec::new(),
             ephemeral_bgs: Vec::new(),
         }
     }
@@ -448,15 +487,22 @@ impl OpticalMaterialEngine {
             .expect("optical uniform bg")
     }
 
-    fn ensure_uniform_capacity(&mut self, slots: usize) {
-        let needed = u64::from(self.uniform_stride).saturating_mul(slots.max(1) as u64);
+    /// 预留 `slots` 个连续动态 Uniform 槽位并返回本次写入的起始槽位下标；
+    /// 容量不足时分配更大缓冲并将当前缓冲推入 `retired_uniform_chunks` 延迟回收，绝不破坏同帧先前录制。
+    fn reserve_uniform_slots(&mut self, slots: usize) -> usize {
+        let count = slots.max(1);
+        let end_slot = self.uniform_cursor.saturating_add(count);
+        let needed = u64::from(self.uniform_stride).saturating_mul(end_slot as u64);
         if needed <= self.uniform_capacity {
-            return;
+            let base = self.uniform_cursor;
+            self.uniform_cursor = end_slot;
+            return base;
         }
-        let next_cap = needed.next_power_of_two();
-        self.device.destroy_bind_group(self.uniform_bg);
-        self.device.destroy_buffer(self.uniform_buf);
-        self.uniform_buf = self
+        let next_cap = u64::from(self.uniform_stride)
+            .saturating_mul(count as u64)
+            .max(self.uniform_capacity.saturating_mul(2))
+            .next_power_of_two();
+        let new_buf = self
             .device
             .create_buffer(&BufferDescriptor {
                 label: Some("zenui optical material uniform buffer"),
@@ -464,14 +510,19 @@ impl OpticalMaterialEngine {
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             })
             .expect("optical uniform buffer grow");
-        self.uniform_bg = Self::create_uniform_bg(
+        let new_bg = Self::create_uniform_bg(
             &self.device,
             self.uniform_bgl,
-            self.uniform_buf,
+            new_buf,
             self.uniform_stride,
             self.lin_sampler,
         );
+        let old_buf = std::mem::replace(&mut self.uniform_buf, new_buf);
+        let old_bg = std::mem::replace(&mut self.uniform_bg, new_bg);
+        self.retired_uniform_chunks.push((old_buf, old_bg));
         self.uniform_capacity = next_cap;
+        self.uniform_cursor = count;
+        0
     }
 
     fn ensure_pipeline(&mut self, entry: OpticalPassEntry) -> RenderPipelineId {
@@ -521,6 +572,7 @@ impl OpticalMaterialEngine {
         device: &PlatformDevice,
         format: TextureFormat,
         slot: &mut Option<PyramidTex>,
+        retired: &mut Vec<PyramidTex>,
         min_w: u32,
         min_h: u32,
         label: &str,
@@ -533,8 +585,7 @@ impl OpticalMaterialEngine {
             .is_none_or(|t| t.width < req_w || t.height < req_h);
         if need_alloc {
             if let Some(old) = slot.take() {
-                device.destroy_texture_view(old.view);
-                device.destroy_texture(old.tex);
+                retired.push(old);
             }
             let alloc_w = req_w.next_multiple_of(64).min(max_dim).max(req_w);
             let alloc_h = req_h.next_multiple_of(64).min(max_dim).max(req_h);
@@ -565,14 +616,23 @@ impl OpticalMaterialEngine {
         for bg in self.ephemeral_bgs.drain(..) {
             self.device.destroy_bind_group(bg);
         }
+        for (buf, bg) in self.retired_uniform_chunks.drain(..) {
+            self.device.destroy_bind_group(bg);
+            self.device.destroy_buffer(buf);
+        }
+        for old in self.retired_pyramid_textures.drain(..) {
+            self.device.destroy_texture_view(old.view);
+            self.device.destroy_texture(old.tex);
+        }
+        self.uniform_cursor = 0;
     }
 
     /// 将单个光学材质（Dual Kawase / Progressive Blur / Liquid Glass / Acrylic / Mica）
-    /// 以单命令录制器多 Pass 方式从只读 `backdrop_view` 的合法槽位 `backdrop_rect` 合成至
-    /// `dst_view` 的 `dst_rect` 区域。
+    /// 以单命令录制器方式从只读 `backdrop_view` 的合法槽位 `backdrop_rect`（与 `dst_view` 共享物理像素原点）
+    /// 合成至 `dst_view` 的 `dst_rect` 区域。
     ///
-    /// 约束：`backdrop_view` 与 `dst_view` 必须为不同纹理（绝不采样当前绑定的颜色附件）；
-    /// 所有采样坐标严格夹紧在 `backdrop_rect` 与各层安全保护带内，杜绝相邻图集槽位渗色。
+    /// 约束：`backdrop_view` 与 `dst_view` 必须为不同纹理（相同时直接早退防止 RTV/SRV 读写冲突）；
+    /// 所有采样坐标严格夹紧在 `backdrop_rect` 与安全保护带内，杜绝相邻图集槽位渗色。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode<R: CommandRecorder>(
         &mut self,
@@ -585,7 +645,8 @@ impl OpticalMaterialEngine {
         dst_rect: RectU32,
         spec: OpticalMaterialSpec,
     ) {
-        if dst_rect.width == 0
+        if backdrop_view == dst_view
+            || dst_rect.width == 0
             || dst_rect.height == 0
             || backdrop_size.0 == 0
             || backdrop_size.1 == 0
@@ -602,6 +663,7 @@ impl OpticalMaterialEngine {
             return;
         }
         let clamped_backdrop = RectU32::new(bx0, by0, bw, bh);
+
         let dx0 = dst_rect.x.min(dst_size.0);
         let dy0 = dst_rect.y.min(dst_size.1);
         let dw = dst_rect.width.min(dst_size.0 - dx0);
@@ -609,16 +671,11 @@ impl OpticalMaterialEngine {
         if dw == 0 || dh == 0 {
             return;
         }
-        let final_scissor = RectU32::new(dx0, dy0, dw, dh);
-        let sanitize_f32 = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
-            if v.is_finite() {
-                v.clamp(lo, hi)
-            } else {
-                fallback
-            }
-        };
+        // 使用夹紧至目标尺寸的 `clamped_dst` 杜绝 `u32` 加法溢出与越界超大金字塔分配。
+        let clamped_dst = RectU32::new(dx0, dy0, dw, dh);
+        let is_float = self.format.is_float();
 
-        let (plan_lo, plan_hi, raw_origin, max_refract_px, karis_hdr) = match spec {
+        let (raw_origin, max_refract_px, karis_hdr, max_level, up_needed, prog_bands) = match spec {
             OpticalMaterialSpec::DualKawase {
                 blur_radius,
                 content_origin,
@@ -626,7 +683,14 @@ impl OpticalMaterialEngine {
                 ..
             } => {
                 let p = kawase_level_plan(blur_radius);
-                (p, p, content_origin, 0u32, karis_hdr)
+                let mut ups = Vec::with_capacity(2);
+                if p.level_lo >= 2 {
+                    ups.push(p.level_lo);
+                }
+                if p.level_hi >= 2 && p.level_hi != p.level_lo {
+                    ups.push(p.level_hi);
+                }
+                (content_origin, 0u32, karis_hdr, p.max_level, ups, None)
             }
             OpticalMaterialSpec::ProgressiveBlur {
                 min_radius,
@@ -634,19 +698,67 @@ impl OpticalMaterialEngine {
                 content_origin,
                 ..
             } => {
-                let p_lo = kawase_level_plan(min_radius);
-                let p_hi = kawase_level_plan(max_radius.max(min_radius));
-                (p_lo, p_hi, content_origin, 0u32, self.format.is_float())
+                let c_min = continuous_kawase_level(min_radius);
+                let c_max = continuous_kawase_level(max_radius);
+                let c_lo = c_min.min(c_max);
+                let c_hi = c_min.max(c_max);
+                let max_l = if c_hi <= 1e-4 {
+                    0
+                } else {
+                    (c_hi.ceil() as u32).clamp(1, MAX_KAWASE_LEVELS)
+                };
+                let b_first = if max_l == 0 {
+                    0
+                } else {
+                    (c_lo.floor() as u32).min(MAX_KAWASE_LEVELS - 1)
+                };
+                let b_last = if max_l == 0 {
+                    0
+                } else if c_hi <= (b_first as f32) + 1e-4 {
+                    b_first
+                } else {
+                    ((c_hi - 1e-4).floor().max(0.0) as u32)
+                        .min(MAX_KAWASE_LEVELS - 1)
+                        .max(b_first)
+                };
+                let mut ups = Vec::with_capacity(MAX_KAWASE_LEVELS as usize);
+                if max_l >= 2 {
+                    let start_u = b_first.max(2);
+                    let end_u = (b_last + 1).min(max_l);
+                    for lv in start_u..=end_u {
+                        if lv >= 2 {
+                            ups.push(lv);
+                        }
+                    }
+                }
+                (
+                    content_origin,
+                    0u32,
+                    is_float,
+                    max_l,
+                    ups,
+                    Some((c_min, c_max, b_first, b_last)),
+                )
             }
             OpticalMaterialSpec::LiquidGlass {
                 blur_radius,
                 refract_px,
+                dispersion,
                 content_origin,
                 ..
             } => {
                 let p = kawase_level_plan(blur_radius);
-                let r_cap = sanitize_f32(refract_px, 0.0, 64.0, 0.0).ceil() as u32;
-                (p, p, content_origin, r_cap, self.format.is_float())
+                let r_eff = sanitize_f32(refract_px, 0.0, 64.0, 0.0);
+                let d_eff = sanitize_f32(dispersion, 0.0, 0.35, 0.0);
+                let r_cap = (r_eff * (1.0 + d_eff)).ceil() as u32;
+                let mut ups = Vec::with_capacity(2);
+                if p.level_lo >= 2 {
+                    ups.push(p.level_lo);
+                }
+                if p.level_hi >= 2 && p.level_hi != p.level_lo {
+                    ups.push(p.level_hi);
+                }
+                (content_origin, r_cap, is_float, p.max_level, ups, None)
             }
             OpticalMaterialSpec::Acrylic {
                 blur_radius,
@@ -659,9 +771,17 @@ impl OpticalMaterialEngine {
                 ..
             } => {
                 let p = kawase_level_plan(blur_radius);
-                (p, p, content_origin, 0u32, self.format.is_float())
+                let mut ups = Vec::with_capacity(2);
+                if p.level_lo >= 2 {
+                    ups.push(p.level_lo);
+                }
+                if p.level_hi >= 2 && p.level_hi != p.level_lo {
+                    ups.push(p.level_hi);
+                }
+                (content_origin, 0u32, is_float, p.max_level, ups, None)
             }
         };
+
         let content_origin = (
             if raw_origin.0.is_finite() {
                 raw_origin.0
@@ -675,39 +795,9 @@ impl OpticalMaterialEngine {
             },
         );
 
-        let (lo_level, hi_level, prog_range, single_mix_alpha) = match spec {
-            OpticalMaterialSpec::ProgressiveBlur { .. } => {
-                if plan_lo.level_lo == plan_hi.level_lo
-                    && plan_hi.level_hi == plan_lo.level_lo.saturating_add(1)
-                {
-                    (
-                        plan_lo.level_lo,
-                        plan_hi.level_hi,
-                        [plan_lo.mix_alpha, plan_hi.mix_alpha, 0.0, 0.0],
-                        0.0,
-                    )
-                } else {
-                    (
-                        plan_lo.level_lo,
-                        plan_hi.max_level,
-                        [0.0, 1.0, 0.0, 0.0],
-                        0.0,
-                    )
-                }
-            }
-            _ => (
-                plan_lo.level_lo,
-                plan_lo.level_hi,
-                [0.0, 1.0, 0.0, 0.0],
-                plan_lo.mix_alpha,
-            ),
-        };
-
-        let max_level = lo_level.max(hi_level);
         let pyramid =
-            build_phase_locked_pyramid(dst_rect, content_origin, max_level, max_refract_px);
+            build_phase_locked_pyramid(clamped_dst, content_origin, max_level, max_refract_px);
 
-        // 为每层 `k = 1..=max_level` 准备降采样纹理；仅为实际需要的 `recon(L)`（`L >= 2`）分配对应 `up_pool[L - 2]`。
         let mut down_views: Vec<(TextureViewId, u32, u32)> = Vec::with_capacity(max_level as usize);
         for k in 1..=max_level {
             let idx = (k - 1) as usize;
@@ -716,6 +806,7 @@ impl OpticalMaterialEngine {
                 &self.device,
                 self.format,
                 &mut self.down_pool[idx],
+                &mut self.retired_pyramid_textures,
                 lv.width,
                 lv.height,
                 "zenui optical kawase down",
@@ -723,13 +814,6 @@ impl OpticalMaterialEngine {
             down_views.push(dv);
         }
 
-        let mut up_needed: Vec<u32> = Vec::with_capacity(2);
-        if lo_level >= 2 {
-            up_needed.push(lo_level);
-        }
-        if hi_level >= 2 && hi_level != lo_level {
-            up_needed.push(hi_level);
-        }
         let mut up_views: HashMap<u32, (TextureViewId, u32, u32)> =
             HashMap::with_capacity(up_needed.len());
         for &lv_k in &up_needed {
@@ -738,6 +822,7 @@ impl OpticalMaterialEngine {
                 &self.device,
                 self.format,
                 &mut self.up_pool[(lv_k - 2) as usize],
+                &mut self.retired_pyramid_textures,
                 dst_lv.width,
                 dst_lv.height,
                 "zenui optical kawase up",
@@ -745,18 +830,22 @@ impl OpticalMaterialEngine {
             up_views.insert(lv_k, uv);
         }
 
-        struct PassCall {
+        struct PyramidCall {
             entry: OpticalPassEntry,
             src0: TextureViewId,
-            src1: TextureViewId,
             dst_view: TextureViewId,
             dst_size: (u32, u32),
             scissor: RectU32,
             uniform: OpticalUniform,
         }
-        let mut calls: Vec<PassCall> =
-            Vec::with_capacity((max_level as usize) + up_needed.len() + 1);
+        struct CompositeDraw {
+            src0: TextureViewId,
+            src1: TextureViewId,
+            uniform: OpticalUniform,
+        }
 
+        let mut pyramid_calls: Vec<PyramidCall> =
+            Vec::with_capacity((max_level as usize) + up_needed.len());
         let src0_rect = [
             clamped_backdrop.x as f32,
             clamped_backdrop.y as f32,
@@ -764,7 +853,6 @@ impl OpticalMaterialEngine {
             (clamped_backdrop.y + clamped_backdrop.height) as f32,
         ];
         let edge_clamp = 1.0_f32;
-        // 降/升采样核偏移恒定为 `1.0`，保证 `recon(L)` 严格只依赖整数层级 `L`，实现跨层零跳变 C⁰ 连续。
         let fixed_tap = 1.0_f32;
 
         // 1. 降采样金字塔（Level 0 -> 1 使用 13-tap Jiménez/Karis 预滤，Level k-1 -> k 使用 5-tap Kawase）。
@@ -772,7 +860,6 @@ impl OpticalMaterialEngine {
             let lv_dst = pyramid[k as usize];
             let (dst_v, dst_tw, dst_th) = down_views[(k - 1) as usize];
             let (src_v, src_rect, phase_x, phase_y) = if k == 1 {
-                // `base = src_rect.xy + local_dst * 2.0 + phase = local_dst * 2.0 + base_1 * 2 - content_origin`
                 let px = (lv_dst.base_index.0 as f64 * 2.0
                     - f64::from(content_origin.0)
                     - f64::from(clamped_backdrop.x)) as f32;
@@ -799,10 +886,9 @@ impl OpticalMaterialEngine {
             };
             let pass_w = lv_dst.width.min(dst_tw);
             let pass_h = lv_dst.height.min(dst_th);
-            calls.push(PassCall {
+            pyramid_calls.push(PyramidCall {
                 entry,
                 src0: src_v,
-                src1: src_v,
                 dst_view: dst_v,
                 dst_size: (dst_tw, dst_th),
                 scissor: RectU32::new(0, 0, pass_w, pass_h),
@@ -831,21 +917,19 @@ impl OpticalMaterialEngine {
             });
         }
 
-        // 2. 为实际需要混合的每个 `L >= 2` 发射单遍 8-tap 帐篷升采样 `down[L] -> up_pool[L - 2]`（分辨率 `pyramid[L - 1]`）。
+        // 2. 为实际需要混合的每个 `L >= 2` 发射单遍 8-tap 帐篷升采样 `down[L] -> up_pool[L - 2]`。
         for &lv_k in &up_needed {
             let lv_src = pyramid[lv_k as usize];
             let lv_dst = pyramid[(lv_k - 1) as usize];
             let (src_v, _, _) = down_views[(lv_k - 1) as usize];
             let (dst_v, dst_tw, dst_th) = up_views[&lv_k];
-            // `src_pos = local_dst * 0.5 + (base_{L-1} - 2 * base_L) * 0.5`
             let px = (lv_dst.base_index.0 - 2 * lv_src.base_index.0) as f32 * 0.5;
             let py = (lv_dst.base_index.1 - 2 * lv_src.base_index.1) as f32 * 0.5;
             let pass_w = lv_dst.width.min(dst_tw);
             let pass_h = lv_dst.height.min(dst_th);
-            calls.push(PassCall {
+            pyramid_calls.push(PyramidCall {
                 entry: OpticalPassEntry::KawaseUp,
                 src0: src_v,
-                src1: src_v,
                 dst_view: dst_v,
                 dst_size: (dst_tw, dst_th),
                 scissor: RectU32::new(0, 0, pass_w, pass_h),
@@ -869,7 +953,6 @@ impl OpticalMaterialEngine {
             });
         }
 
-        // 解析任意整数层级 `L` 对应的确定性重建视图 `(view, src_rect, inv_stride, phase_in_level0)`。
         let resolve_recon = |level: u32| -> (TextureViewId, [f32; 4], f32, (f32, f32)) {
             if level == 0 {
                 (
@@ -877,8 +960,8 @@ impl OpticalMaterialEngine {
                     src0_rect,
                     1.0,
                     (
-                        (dst_rect.x as f64 - clamped_backdrop.x as f64) as f32,
-                        (dst_rect.y as f64 - clamped_backdrop.y as f64) as f32,
+                        (clamped_dst.x as f64 - clamped_backdrop.x as f64) as f32,
+                        (clamped_dst.y as f64 - clamped_backdrop.y as f64) as f32,
                     ),
                 )
             } else if level == 1 {
@@ -902,144 +985,224 @@ impl OpticalMaterialEngine {
             }
         };
 
-        let (v_lo, rect_lo, inv_s_lo, ph_lo) = resolve_recon(lo_level);
-        let (v_hi, rect_hi, inv_s_hi, ph_hi) = resolve_recon(hi_level);
+        let dst_rect_f = [
+            clamped_dst.x as f32,
+            clamped_dst.y as f32,
+            (clamped_dst.x + clamped_dst.width) as f32,
+            (clamped_dst.y + clamped_dst.height) as f32,
+        ];
+        let dst_inv_size_f = [
+            1.0 / dst_size.0 as f32,
+            1.0 / dst_size.1 as f32,
+            dst_size.0 as f32,
+            dst_size.1 as f32,
+        ];
 
-        // 3. 构造单 Pass 最终光学材质合成。
-        let (mode_f, blend_or_cap, opt1, tint_rgba, corner_r, smooth_flag) = match spec {
-            OpticalMaterialSpec::DualKawase { corner_radius, .. } => (
-                0.0_f32,
-                single_mix_alpha,
-                [0.0; 4],
-                [0.0; 4],
-                corner_radius,
-                0.0_f32,
-            ),
-            OpticalMaterialSpec::ProgressiveBlur {
+        // 3. 构造最终合成绘制列表（普通材质 1 次 draw；`ProgressiveBlur` 在单 RenderPass 内按互斥层级区间发出 1..=6 次 draw）。
+        let mut composite_draws: Vec<CompositeDraw> = Vec::with_capacity(6);
+        if let Some((c_min, c_max, b_first, b_last)) = prog_bands {
+            let OpticalMaterialSpec::ProgressiveBlur {
                 start,
                 end,
                 smooth,
                 corner_radius,
                 ..
-            } => {
-                let dx = end.0 - start.0;
-                let dy = end.1 - start.1;
-                let len2 = (dx * dx + dy * dy).max(1e-4);
-                (
-                    1.0,
-                    0.0,
-                    [start.0, start.1, dx / len2, dy / len2],
-                    [0.0; 4],
-                    corner_radius,
-                    if smooth { 1.0 } else { 0.0 },
-                )
+            } = spec
+            else {
+                unreachable!("prog_bands only set for ProgressiveBlur");
+            };
+            let sx = sanitize_f32(start.0, -65536.0, 65536.0, 0.0);
+            let sy = sanitize_f32(start.1, -65536.0, 65536.0, 0.0);
+            let ex = sanitize_f32(end.0, -65536.0, 65536.0, sx);
+            let ey = sanitize_f32(end.1, -65536.0, 65536.0, sy);
+            let dx = ex - sx;
+            let dy = ey - sy;
+            let len2 = dx * dx + dy * dy;
+            let (dir_x, dir_y) = if len2.is_finite() && len2 > 1e-4 {
+                (dx / len2, dy / len2)
+            } else {
+                (0.0, 0.0)
+            };
+            let corner_r = sanitize_f32(corner_radius, 0.0, 4096.0, 0.0);
+            let smooth_flag = if smooth { 1.0 } else { 0.0 };
+
+            if max_level == 0 {
+                let (v0, r0, s0, ph0) = resolve_recon(0);
+                composite_draws.push(CompositeDraw {
+                    src0: v0,
+                    src1: v0,
+                    uniform: OpticalUniform {
+                        dst_rect: dst_rect_f,
+                        dst_inv_size: dst_inv_size_f,
+                        src_rect: r0,
+                        header_params: [0.0, 0.0, -1.0, 100.0],
+                        aux_rect: r0,
+                        optical_params0: [1.0, 0.0, edge_clamp, 0.0],
+                        optical_params1: [sx, sy, dir_x, dir_y],
+                        tint_rgba: [0.0; 4],
+                        shape_params: [corner_r, smooth_flag, s0, s0],
+                        phase_params: [ph0.0, ph0.1, ph0.0, ph0.1],
+                    },
+                });
+            } else {
+                for b in b_first..=b_last {
+                    let hi_lv = (b + 1).min(max_level);
+                    let (v_lo, rect_lo, inv_s_lo, ph_lo) = resolve_recon(b);
+                    let (v_hi, rect_hi, inv_s_hi, ph_hi) = resolve_recon(hi_lv);
+                    let band_lo = if b == b_first { -1.0 } else { b as f32 };
+                    let band_hi = if b == b_last { 100.0 } else { (b + 1) as f32 };
+                    composite_draws.push(CompositeDraw {
+                        src0: v_lo,
+                        src1: v_hi,
+                        uniform: OpticalUniform {
+                            dst_rect: dst_rect_f,
+                            dst_inv_size: dst_inv_size_f,
+                            src_rect: rect_lo,
+                            header_params: [c_min, c_max, band_lo, band_hi],
+                            aux_rect: rect_hi,
+                            optical_params0: [1.0, b as f32, edge_clamp, 0.0],
+                            optical_params1: [sx, sy, dir_x, dir_y],
+                            tint_rgba: [0.0; 4],
+                            shape_params: [corner_r, smooth_flag, inv_s_lo, inv_s_hi],
+                            phase_params: [ph_lo.0, ph_lo.1, ph_hi.0, ph_hi.1],
+                        },
+                    });
+                }
             }
-            OpticalMaterialSpec::LiquidGlass {
-                bezel_width,
-                refract_px,
-                dispersion,
-                specular,
-                tint_rgba,
-                corner_radius,
-                ..
-            } => (
-                2.0,
-                max_refract_px as f32,
-                [
-                    sanitize_f32(bezel_width, 1.0, 512.0, 16.0),
-                    sanitize_f32(refract_px, 0.0, 64.0, 0.0),
-                    sanitize_f32(dispersion, 0.0, 0.35, 0.0),
-                    sanitize_f32(specular, 0.0, 1.0, 0.0),
-                ],
-                tint_rgba,
-                sanitize_f32(corner_radius, 0.0, 4096.0, 0.0),
-                0.0,
-            ),
-            OpticalMaterialSpec::Acrylic {
-                tint_rgba,
-                luminosity_opacity,
-                noise_strength,
-                corner_radius,
-                ..
-            } => (
-                3.0,
-                0.0,
-                [
-                    sanitize_f32(luminosity_opacity, 0.0, 1.0, 0.0),
-                    sanitize_f32(noise_strength, 0.0, 0.25, 0.0),
-                    sanitize_f32(corner_radius, 0.0, 4096.0, 0.0),
-                    if self.format.is_float() { 1.0 } else { 0.0 },
-                ],
-                tint_rgba,
-                sanitize_f32(corner_radius, 0.0, 4096.0, 0.0),
-                0.0,
-            ),
-            OpticalMaterialSpec::Mica {
-                tint_rgba,
-                luminosity_opacity,
-                corner_radius,
-                ..
-            } => (
-                4.0,
-                0.0,
-                [
-                    sanitize_f32(luminosity_opacity, 0.0, 1.0, 0.0),
-                    0.0,
-                    sanitize_f32(corner_radius, 0.0, 4096.0, 0.0),
-                    if self.format.is_float() { 1.0 } else { 0.0 },
-                ],
-                tint_rgba,
-                sanitize_f32(corner_radius, 0.0, 4096.0, 0.0),
-                0.0,
-            ),
-        };
+        } else {
+            let (plan, mode_f, blend_or_cap, opt1, tint_rgba, corner_r) = match spec {
+                OpticalMaterialSpec::DualKawase {
+                    blur_radius,
+                    corner_radius,
+                    ..
+                } => {
+                    let p = kawase_level_plan(blur_radius);
+                    (
+                        p,
+                        0.0_f32,
+                        p.mix_alpha,
+                        [0.0; 4],
+                        [0.0; 4],
+                        sanitize_f32(corner_radius, 0.0, 4096.0, 0.0),
+                    )
+                }
+                OpticalMaterialSpec::LiquidGlass {
+                    blur_radius,
+                    bezel_width,
+                    refract_px,
+                    dispersion,
+                    specular,
+                    tint_rgba,
+                    corner_radius,
+                    ..
+                } => {
+                    let p = kawase_level_plan(blur_radius);
+                    let r_eff = sanitize_f32(refract_px, 0.0, 64.0, 0.0);
+                    (
+                        p,
+                        2.0,
+                        r_eff,
+                        [
+                            sanitize_f32(bezel_width, 1.0, 512.0, 16.0),
+                            r_eff,
+                            sanitize_f32(dispersion, 0.0, 0.35, 0.0),
+                            sanitize_f32(specular, 0.0, 1.0, 0.0),
+                        ],
+                        sanitize_tint(tint_rgba, is_float),
+                        sanitize_f32(corner_radius, 0.0, 4096.0, 0.0),
+                    )
+                }
+                OpticalMaterialSpec::Acrylic {
+                    blur_radius,
+                    tint_rgba,
+                    luminosity_opacity,
+                    noise_strength,
+                    corner_radius,
+                    ..
+                } => {
+                    let p = kawase_level_plan(blur_radius);
+                    let cr = sanitize_f32(corner_radius, 0.0, 4096.0, 0.0);
+                    (
+                        p,
+                        3.0,
+                        0.0,
+                        [
+                            sanitize_f32(luminosity_opacity, 0.0, 1.0, 0.0),
+                            sanitize_f32(noise_strength, 0.0, 0.25, 0.0),
+                            cr,
+                            0.0,
+                        ],
+                        sanitize_tint(tint_rgba, is_float),
+                        cr,
+                    )
+                }
+                OpticalMaterialSpec::Mica {
+                    blur_radius,
+                    tint_rgba,
+                    luminosity_opacity,
+                    corner_radius,
+                    ..
+                } => {
+                    let p = kawase_level_plan(blur_radius);
+                    let cr = sanitize_f32(corner_radius, 0.0, 4096.0, 0.0);
+                    (
+                        p,
+                        4.0,
+                        0.0,
+                        [
+                            sanitize_f32(luminosity_opacity, 0.0, 1.0, 0.0),
+                            0.0,
+                            cr,
+                            0.0,
+                        ],
+                        sanitize_tint(tint_rgba, is_float),
+                        cr,
+                    )
+                }
+                OpticalMaterialSpec::ProgressiveBlur { .. } => unreachable!(),
+            };
+            let (v_lo, rect_lo, inv_s_lo, ph_lo) = resolve_recon(plan.level_lo);
+            let (v_hi, rect_hi, inv_s_hi, ph_hi) = resolve_recon(plan.level_hi);
+            composite_draws.push(CompositeDraw {
+                src0: v_lo,
+                src1: v_hi,
+                uniform: OpticalUniform {
+                    dst_rect: dst_rect_f,
+                    dst_inv_size: dst_inv_size_f,
+                    src_rect: rect_lo,
+                    header_params: [0.0; 4],
+                    aux_rect: rect_hi,
+                    optical_params0: [mode_f, blend_or_cap, edge_clamp, plan.mix_alpha],
+                    optical_params1: opt1,
+                    tint_rgba,
+                    shape_params: [corner_r, 0.0, inv_s_lo, inv_s_hi],
+                    phase_params: [ph_lo.0, ph_lo.1, ph_hi.0, ph_hi.1],
+                },
+            });
+        }
 
-        calls.push(PassCall {
-            entry: OpticalPassEntry::Composite,
-            src0: v_lo,
-            src1: v_hi,
-            dst_view,
-            dst_size,
-            scissor: final_scissor,
-            uniform: OpticalUniform {
-                dst_rect: [
-                    dst_rect.x as f32,
-                    dst_rect.y as f32,
-                    (dst_rect.x + dst_rect.width) as f32,
-                    (dst_rect.y + dst_rect.height) as f32,
-                ],
-                dst_inv_size: [
-                    1.0 / dst_size.0 as f32,
-                    1.0 / dst_size.1 as f32,
-                    dst_size.0 as f32,
-                    dst_size.1 as f32,
-                ],
-                src_rect: rect_lo,
-                header_params: prog_range,
-                aux_rect: rect_hi,
-                optical_params0: [mode_f, blend_or_cap, edge_clamp, single_mix_alpha],
-                optical_params1: opt1,
-                tint_rgba,
-                shape_params: [corner_r, smooth_flag, inv_s_lo, inv_s_hi],
-                phase_params: [ph_lo.0, ph_lo.1, ph_hi.0, ph_hi.1],
-            },
-        });
-
-        // 4. 录制前一次性定容上传全部 Uniform（零中帧重分配）。
-        self.ensure_uniform_capacity(calls.len());
+        // 4. 在单调游标处预留槽位并一次性上传本批次全部 Uniform（同帧多材质绝不覆写偏移 0）。
+        let total_slots = pyramid_calls.len() + composite_draws.len();
+        let base_slot = self.reserve_uniform_slots(total_slots);
         let stride = self.uniform_stride as usize;
-        let mut staging = vec![0u8; stride * calls.len()];
-        for (i, call) in calls.iter().enumerate() {
+        let mut staging = vec![0u8; stride * total_slots];
+        for (i, call) in pyramid_calls.iter().enumerate() {
             let base = i * stride;
             call.uniform
                 .write_le_bytes(&mut staging[base..base + OpticalUniform::BYTE_SIZE as usize]);
         }
+        for (j, draw) in composite_draws.iter().enumerate() {
+            let base = (pyramid_calls.len() + j) * stride;
+            draw.uniform
+                .write_le_bytes(&mut staging[base..base + OpticalUniform::BYTE_SIZE as usize]);
+        }
+        let upload_offset = (base_slot as u64) * u64::from(self.uniform_stride);
         self.device
-            .write_buffer(self.uniform_buf, 0, &staging)
+            .write_buffer(self.uniform_buf, upload_offset, &staging)
             .expect("optical uniform write");
 
-        // 5. 按序录制进同一 `CommandRecorder`。
-        for (i, call) in calls.iter().enumerate() {
+        // 5a. 录制全部降/升采样金字塔 Pass。
+        for (i, call) in pyramid_calls.iter().enumerate() {
             let pipe = self.ensure_pipeline(call.entry);
             let tex_bg = self
                 .device
@@ -1053,23 +1216,18 @@ impl OpticalMaterialEngine {
                         },
                         BindSlotEntry {
                             binding: 1,
-                            resource: BindSlotResource::TextureView(call.src1),
+                            resource: BindSlotResource::TextureView(call.src0),
                         },
                     ],
                 })
                 .expect("optical tex bg");
             self.ephemeral_bgs.push(tex_bg);
 
-            let is_final = matches!(call.entry, OpticalPassEntry::Composite);
             let pass_desc = RenderPassDescriptor {
-                label: Some("zenui optical material pass"),
+                label: Some("zenui optical pyramid pass"),
                 color_attachments: &[ColorAttachment {
                     view: call.dst_view,
-                    load_op: if is_final {
-                        LoadOp::Load
-                    } else {
-                        LoadOp::Clear(ClearColor::TRANSPARENT)
-                    },
+                    load_op: LoadOp::Clear(ClearColor::TRANSPARENT),
                     store_op: StoreOp::Store,
                 }],
                 depth_stencil_attachment: None,
@@ -1086,12 +1244,61 @@ impl OpticalMaterialEngine {
                 max_depth: 1.0,
             });
             recorder.set_scissor_rect(call.scissor);
-            let dyn_off = (i as u32) * self.uniform_stride;
+            let dyn_off = ((base_slot + i) as u32) * self.uniform_stride;
             recorder.set_bind_slots(0, self.uniform_bg, &[dyn_off]);
             recorder.set_bind_slots(1, tex_bg, &[]);
             recorder.draw(0..4, 0..1);
             recorder.end_render_pass();
         }
+
+        // 5b. 单 `RenderPass` 录制全部最终合成绘制（含 `ProgressiveBlur` 多阶互斥带）。
+        let comp_pipe = self.ensure_pipeline(OpticalPassEntry::Composite);
+        let pass_desc = RenderPassDescriptor {
+            label: Some("zenui optical composite pass"),
+            color_attachments: &[ColorAttachment {
+                view: dst_view,
+                load_op: LoadOp::Load,
+                store_op: StoreOp::Store,
+            }],
+            depth_stencil_attachment: None,
+            opacity_class: TargetOpacityClass::AlphaBearing,
+        };
+        recorder.begin_render_pass(&pass_desc);
+        recorder.set_pipeline(comp_pipe);
+        recorder.set_viewport(ViewportRect {
+            x: 0.0,
+            y: 0.0,
+            width: dst_size.0 as f32,
+            height: dst_size.1 as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        });
+        recorder.set_scissor_rect(clamped_dst);
+        for (j, draw) in composite_draws.iter().enumerate() {
+            let tex_bg = self
+                .device
+                .create_bind_group(&BindGroupDescriptor {
+                    label: Some("zenui optical composite tex bg"),
+                    layout: self.tex_bgl,
+                    entries: &[
+                        BindSlotEntry {
+                            binding: 0,
+                            resource: BindSlotResource::TextureView(draw.src0),
+                        },
+                        BindSlotEntry {
+                            binding: 1,
+                            resource: BindSlotResource::TextureView(draw.src1),
+                        },
+                    ],
+                })
+                .expect("optical composite tex bg");
+            self.ephemeral_bgs.push(tex_bg);
+            let dyn_off = ((base_slot + pyramid_calls.len() + j) as u32) * self.uniform_stride;
+            recorder.set_bind_slots(0, self.uniform_bg, &[dyn_off]);
+            recorder.set_bind_slots(1, tex_bg, &[]);
+            recorder.draw(0..4, 0..1);
+        }
+        recorder.end_render_pass();
     }
 }
 

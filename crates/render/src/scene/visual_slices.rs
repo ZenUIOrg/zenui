@@ -10,6 +10,7 @@
 //! - 凡任一条件不满足，自动返回 [`HdrOverlayDecision::FallbackToSharedFp16RenderGraph`]，
 //!   由宿主导入共享 FP16 Render-Graph 单目标合成；`Scene::display_list` 始终维持命中测试、UIA 与读回的唯一权威。
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use zenui_presentation::NodeId;
@@ -241,6 +242,7 @@ pub(super) fn plan_visual_slices_for_scene(
     let mut decisions: Vec<(HdrOverlayCandidate, HdrOverlayDecision)> =
         Vec::with_capacity(candidates.len());
     let mut accepted: Vec<(u32, NodeId, u64, Rect, Vec<CompositorClip>)> = Vec::new();
+    let mut accepted_items: HashSet<u32> = HashSet::new();
 
     for &cand in candidates {
         if !cand.is_hdr_content {
@@ -252,12 +254,12 @@ pub(super) fn plan_visual_slices_for_scene(
             ));
             continue;
         }
-        // 查找候选叶节点的主真实元素绘制项（排除合成伪元素与退出 overlay）。
-        let Some((idx_usize, item)) =
-            dl.items.iter().enumerate().find(|(_, it)| {
+        // 查找候选叶节点的全部真实元素绘制项（排除合成伪元素与退出 overlay）。
+        let mut matched_real_items =
+            dl.items.iter().enumerate().filter(|(_, it)| {
                 it.owner_id == Some(cand.node_id) && it.scene_element_idx.is_some()
-            })
-        else {
+            });
+        let Some((idx_usize, item)) = matched_real_items.next() else {
             decisions.push((
                 cand,
                 HdrOverlayDecision::FallbackToSharedFp16RenderGraph(
@@ -266,13 +268,30 @@ pub(super) fn plan_visual_slices_for_scene(
             ));
             continue;
         };
-        if let super::paint_record::DisplayPayload::Element { element, .. } = &item.payload
-            && !element.resolved.is_css_visible()
-        {
+        let has_extra_real_item = matched_real_items.next().is_some();
+        let (is_css_visible, is_full_part) = match &item.payload {
+            super::paint_record::DisplayPayload::Element { element, part } => (
+                element.resolved.is_css_visible(),
+                matches!(part, super::paint_record::ElementPart::Full),
+            ),
+            super::paint_record::DisplayPayload::Scrollbar(_) => (false, false),
+        };
+        if !is_css_visible {
             decisions.push((
                 cand,
                 HdrOverlayDecision::FallbackToSharedFp16RenderGraph(
                     HdrOverlayRejection::NotVisibleOrInvalidBounds,
+                ),
+            ));
+            continue;
+        }
+        // 拆分为 `BackdropOnly` / `ForegroundOnly` 的层叠上下文根（或多真实绘制项节点）
+        // 无法由单个独立 HDR 子视觉独占；同一展示项亦不得被重复候选二次认领。
+        if has_extra_real_item || !is_full_part || accepted_items.contains(&(idx_usize as u32)) {
+            decisions.push((
+                cand,
+                HdrOverlayDecision::FallbackToSharedFp16RenderGraph(
+                    HdrOverlayRejection::InterleavedWithoutSliceSplit,
                 ),
             ));
             continue;
@@ -428,6 +447,7 @@ pub(super) fn plan_visual_slices_for_scene(
                 },
             ));
         }
+        accepted_items.insert(item_index);
         accepted.push((
             item_index,
             cand.node_id,

@@ -14,17 +14,27 @@ use windows::Win32::Graphics::Gdi::{
 };
 use zenui_dx12::{DisplayColorInfo, Dx12Device, probe_display_color_info_for_origin};
 use zenui_gpu::{
-    CommandRecorder, Extent3d, GpuError, Origin3d, RectU32, RenderDevice, RenderSurface,
-    SubpixelLayout, SurfaceAlphaMode, SurfaceConfig, TextureCopyOrigin, TextureId, TextureViewId,
-    WindowColorTrack,
+    ColorSpace, CommandRecorder, Extent3d, GpuError, Origin3d, RectU32, RenderDevice,
+    RenderSurface, SubpixelLayout, SurfaceAlphaMode, SurfaceConfig, TextureCopyOrigin,
+    TextureFormat, TextureId, TextureViewId, WindowColorTrack,
 };
 use zenui_render::OutputPassParams;
 
 use crate::host::gpu::request_repaint;
 use crate::host::{Host, HostError, WindowHost};
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DISPLAY_COLOR_OVERRIDE: std::cell::Cell<Option<DisplayColorInfo>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// 查询指定 `HWND` 所在显示器的高级色彩模式与 SDR 白点亮度。
 pub(in crate::host) fn probe_window_display_color_info(hwnd: HWND) -> DisplayColorInfo {
+    #[cfg(test)]
+    if let Some(overridden) = TEST_DISPLAY_COLOR_OVERRIDE.with(std::cell::Cell::get) {
+        return overridden;
+    }
     // SAFETY: `hwnd` 为存活窗口句柄；`MONITOR_DEFAULTTONEAREST` 在无头/脱离桌面时返回有效或空句柄。
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if monitor.is_invalid() {
@@ -207,21 +217,42 @@ impl Host {
         window.paint_requested = true;
         let device = self.device.clone();
         if let Some(surface) = window.surface.as_mut() {
-            match surface.configure(&device, next) {
-                Ok(()) => {
-                    window.surface_config = next;
-                }
+            let applied = match surface.configure(&device, next) {
+                Ok(()) => next,
                 Err(GpuError::DeviceLost { .. }) => {
                     self.surface_lost()?;
                     return Ok(());
                 }
+                Err(GpuError::UnsupportedFeature { .. })
+                    if next.color_space == ColorSpace::PqBt2020 =>
+                {
+                    let fallback = SurfaceConfig {
+                        format: TextureFormat::Rgba16Float,
+                        color_space: ColorSpace::LinearScRgb,
+                        ..next
+                    };
+                    if color_track_config_changed(&cur, &fallback) {
+                        match surface.configure(&device, fallback) {
+                            Ok(()) => {}
+                            Err(GpuError::DeviceLost { .. }) => {
+                                self.surface_lost()?;
+                                return Ok(());
+                            }
+                            Err(error) => return Err(HostError::Surface(error.to_string())),
+                        }
+                    }
+                    fallback
+                }
                 Err(error) => return Err(HostError::Surface(error.to_string())),
-            }
+            };
+            window.surface_config = applied;
+            self.format = applied.working_target_format();
             if let Some(dcomp) = window.dcomp.as_ref() {
                 dcomp.commit()?;
             }
         } else {
             window.surface_config = next;
+            self.format = next.working_target_format();
         }
         request_repaint(window);
         Ok(())
@@ -334,8 +365,95 @@ mod tests {
         );
     }
 
-    #[test]
-    fn host_opens_and_renders_linear_extended_fp16_color_track_end_to_end() {
+    fn f16_to_f32(bits: u16) -> f32 {
+        let sign = ((bits >> 15) & 1) as u32;
+        let exp = ((bits >> 10) & 0x1F) as i32;
+        let mant = (bits & 0x03FF) as u32;
+        let f_bits = if exp == 0 {
+            if mant == 0 {
+                sign << 31
+            } else {
+                let mut m = mant;
+                let mut e = -14i32;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                m &= 0x03FF;
+                (sign << 31) | (((e + 127) as u32) << 23) | (m << 13)
+            }
+        } else if exp == 31 {
+            (sign << 31) | (0xFF << 23) | (mant << 13)
+        } else {
+            (sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13)
+        };
+        f32::from_bits(f_bits)
+    }
+
+    fn srgb_u8_to_linear(v: u8) -> f32 {
+        let x = f32::from(v) / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    struct DisplayColorOverrideGuard(Option<zenui_dx12::DisplayColorInfo>);
+
+    impl DisplayColorOverrideGuard {
+        fn set(info: zenui_dx12::DisplayColorInfo) -> Self {
+            let prev = super::TEST_DISPLAY_COLOR_OVERRIDE.with(|c| c.replace(Some(info)));
+            Self(prev)
+        }
+
+        fn update(&self, info: zenui_dx12::DisplayColorInfo) {
+            super::TEST_DISPLAY_COLOR_OVERRIDE.with(|c| c.set(Some(info)));
+        }
+    }
+
+    impl Drop for DisplayColorOverrideGuard {
+        fn drop(&mut self) {
+            super::TEST_DISPLAY_COLOR_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+
+    fn readback_persistent_fp16_pixel(
+        host: &crate::host::Host,
+        key: &str,
+        x: u32,
+        y: u32,
+    ) -> [f32; 4] {
+        use zenui_gpu::{Extent3d, RenderDevice, TextureFormat};
+
+        let win = host.windows.get(key).expect("window exists");
+        assert!(win.persistent_target.is_valid(), "persistent target valid");
+        assert_eq!(
+            win.persistent_target.format(),
+            Some(TextureFormat::Rgba16Float),
+            "persistent target must be Rgba16Float on LinearExtendedFp16 track"
+        );
+        let tex = win
+            .persistent_target
+            .texture_id()
+            .expect("persistent texture id");
+        let w = win.surface_config.width;
+        let h = win.surface_config.height;
+        let rb = host
+            .device
+            .readback_texture(tex, Extent3d::d2(w, h), TextureFormat::Rgba16Float)
+            .expect("readback persistent fp16 texture");
+        let off = y as usize * rb.bytes_per_row as usize + x as usize * 8;
+        let ch = |i: usize| {
+            f16_to_f32(u16::from_le_bytes([
+                rb.bytes[off + i * 2],
+                rb.bytes[off + i * 2 + 1],
+            ]))
+        };
+        [ch(0), ch(1), ch(2), ch(3)]
+    }
+
+    fn open_color_track_host(track: WindowColorTrack) -> crate::host::Host {
         use crate::host::{Host, HostConfig};
         use zenui_runtime::{Runtime, WindowSpec};
 
@@ -355,24 +473,163 @@ mod tests {
             Ok(())
         })
         .expect("declare window");
-        let cfg = HostConfig::hidden().with_color_track(WindowColorTrack::LinearExtendedFp16 {
+        let cfg = HostConfig::hidden().with_color_track(track);
+        Host::open(rt, cfg).expect("open fp16 host")
+    }
+
+    #[test]
+    fn host_opens_renders_and_hot_switches_linear_extended_fp16_color_tracks() {
+        use zenui_dx12::DisplayColorInfo;
+
+        let guard = DisplayColorOverrideGuard::set(DisplayColorInfo {
+            color_mode: WindowsColorMode::Sdr,
+            sdr_white_level_nits: 80.0,
+        });
+        let mut host = open_color_track_host(WindowColorTrack::LinearExtendedFp16 {
             prefer_pq_bt2020: false,
         });
-        let mut host = Host::open(rt, cfg).expect("open fp16 host");
-        host.render().expect("render fp16 frame via output pass");
-        host.refresh_all_window_color_tracks();
-        host.render().expect("re-render after display change check");
-        let frame = host
-            .read_frame("main")
-            .expect("bgra8 readback on fp16 host");
-        let px = frame.pixel(120, 80).expect("center pixel");
-        // BGRA8: rgb(0x20, 0x40, 0x80) -> B=0x80, G=0x40, R=0x20, A=0xFF
-        assert!(
-            (i32::from(px[0]) - 0x80).abs() <= 2
-                && (i32::from(px[1]) - 0x40).abs() <= 2
-                && (i32::from(px[2]) - 0x20).abs() <= 2
-                && px[3] == 255,
-            "FP16 host BGRA8 readback mismatch: {px:?}"
+        assert_eq!(
+            host.windows["main"].surface_config.color_space,
+            ColorSpace::LinearScRgb
         );
+        assert_eq!(
+            host.windows["main"].surface_config.output_transform_mode(),
+            OutputColorTransformMode::Identity
+        );
+        assert!(
+            host.windows["main"]
+                .surface_config
+                .can_direct_copy_present(),
+            "SDR LinearScRgb uses Identity transform and direct-copy present (no /80 scaling)"
+        );
+        host.render().expect("render SDR LinearScRgb frame");
+        let px_sdr = readback_persistent_fp16_pixel(&host, "main", 120, 80);
+        let exp = [
+            srgb_u8_to_linear(0x20),
+            srgb_u8_to_linear(0x40),
+            srgb_u8_to_linear(0x80),
+            1.0,
+        ];
+        for i in 0..4 {
+            assert!(
+                (px_sdr[i] - exp[i]).abs() <= 0.01,
+                "FP16 persistent target channel {i} mismatch under SDR: got {}, expected {}",
+                px_sdr[i],
+                exp[i]
+            );
+        }
+        // 热切至 HDR 240 nits：触发交换链重配、`PersistentTarget` 失效与 WindowsHdrScRgb OutputPass。
+        let gen_before_hdr = host.windows["main"].persistent_target.generation();
+        guard.update(DisplayColorInfo {
+            color_mode: WindowsColorMode::Hdr,
+            sdr_white_level_nits: 240.0,
+        });
+        host.refresh_all_window_color_tracks();
+        assert!(
+            host.deferred_error.is_none(),
+            "SDR -> HDR hot-switch must not fail: {:?}",
+            host.deferred_error
+        );
+        {
+            let win = &host.windows["main"];
+            assert_eq!(win.surface_config.format, TextureFormat::Rgba16Float);
+            assert_eq!(win.surface_config.color_space, ColorSpace::LinearScRgb);
+            assert_eq!(win.surface_config.windows_color_mode, WindowsColorMode::Hdr);
+            assert_eq!(
+                win.surface_config.output_transform_mode(),
+                OutputColorTransformMode::WindowsHdrScRgb
+            );
+            assert!(!win.surface_config.can_direct_copy_present());
+            assert!(
+                win.persistent_target.generation() > gen_before_hdr
+                    && !win.persistent_target.is_valid(),
+                "display color mode switch must invalidate PersistentTarget"
+            );
+        }
+        host.render()
+            .expect("render HDR 240 nits frame via OutputPass");
+        let px_hdr = readback_persistent_fp16_pixel(&host, "main", 120, 80);
+        for i in 0..4 {
+            assert!(
+                (px_hdr[i] - exp[i]).abs() <= 0.01,
+                "FP16 persistent target channel {i} mismatch under HDR: got {}, expected {}",
+                px_hdr[i],
+                exp[i]
+            );
+        }
+        // 热切至 WCG-SDR（ACM）：输出恒等，可直拷呈现。
+        let gen_before_wcg = host.windows["main"].persistent_target.generation();
+        guard.update(DisplayColorInfo {
+            color_mode: WindowsColorMode::WideColorGamutSdr,
+            sdr_white_level_nits: 240.0,
+        });
+        host.refresh_all_window_color_tracks();
+        assert!(host.deferred_error.is_none());
+        {
+            let win = &host.windows["main"];
+            assert_eq!(
+                win.surface_config.windows_color_mode,
+                WindowsColorMode::WideColorGamutSdr
+            );
+            assert_eq!(
+                win.surface_config.output_transform_mode(),
+                OutputColorTransformMode::Identity
+            );
+            assert!(win.surface_config.can_direct_copy_present());
+            assert!(win.persistent_target.generation() > gen_before_wcg);
+        }
+        host.render().expect("render WCG-SDR frame via direct copy");
+        let px_wcg = readback_persistent_fp16_pixel(&host, "main", 120, 80);
+        for i in 0..4 {
+            assert!((px_wcg[i] - exp[i]).abs() <= 0.01);
+        }
+    }
+
+    #[test]
+    fn host_prefer_pq_bt2020_negotiates_or_falls_back_cleanly_to_linear_sc_rgb() {
+        use zenui_dx12::DisplayColorInfo;
+
+        let guard = DisplayColorOverrideGuard::set(DisplayColorInfo {
+            color_mode: WindowsColorMode::Hdr,
+            sdr_white_level_nits: 240.0,
+        });
+        let mut host = open_color_track_host(WindowColorTrack::LinearExtendedFp16 {
+            prefer_pq_bt2020: true,
+        });
+        {
+            let cfg = host.windows["main"].surface_config;
+            assert_eq!(cfg.working_target_format(), TextureFormat::Rgba16Float);
+            assert!(!cfg.can_direct_copy_present());
+            assert!(
+                (cfg.color_space == ColorSpace::PqBt2020
+                    && cfg.format == TextureFormat::Rgb10a2Unorm)
+                    || (cfg.color_space == ColorSpace::LinearScRgb
+                        && cfg.format == TextureFormat::Rgba16Float),
+                "unexpected negotiated PQ/fallback config: {cfg:?}"
+            );
+        }
+        host.render().expect("render PQ or LinearScRgb HDR frame");
+        let px = readback_persistent_fp16_pixel(&host, "main", 120, 80);
+        assert!(px[2] > px[1] && px[1] > px[0] && (px[3] - 1.0).abs() <= 0.01);
+
+        // 也验证从 SDR 热切到 HDR 时 `prefer_pq_bt2020` 走协商/自动回退而不产生 `deferred_error`。
+        guard.update(DisplayColorInfo {
+            color_mode: WindowsColorMode::Sdr,
+            sdr_white_level_nits: 80.0,
+        });
+        host.refresh_all_window_color_tracks();
+        assert!(host.deferred_error.is_none());
+        guard.update(DisplayColorInfo {
+            color_mode: WindowsColorMode::Hdr,
+            sdr_white_level_nits: 240.0,
+        });
+        host.refresh_all_window_color_tracks();
+        assert!(
+            host.deferred_error.is_none(),
+            "SDR -> HDR PQ hot-switch must fall back cleanly without error: {:?}",
+            host.deferred_error
+        );
+        host.render()
+            .expect("render after SDR -> HDR PQ/fallback hot-switch");
     }
 }
