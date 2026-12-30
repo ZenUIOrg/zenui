@@ -321,7 +321,7 @@ fn eval_proj_z2(z2: f32, px: f32, py: f32, rx: f32, ry: f32, p: f32) -> ProjEval
     let one_m_a = select(
         1.0 - exp2(-inv_p * log2(1.0 + rp)),
         rp * inv_p * (1.0 - rp * ((p + 1.0) * (0.5 * inv_p) - rp * (p + 1.0) * (2.0 * p + 1.0) * (inv_p * inv_p * (1.0 / 6.0)))),
-        rp < 1e-3,
+        rp < 1e-2,
     );
     let a = 1.0 - one_m_a;
     let b = r * a;
@@ -413,7 +413,13 @@ fn superellipse_corner_steiner(
 
     var lo: f32;
     var hi: f32;
-    let is_interior = ux < 1.0 && uy < 1.0 && (safe_pow_pos(ux, p) + safe_pow_pos(uy, p)) < 1.0;
+    var u_norm = 2.0;
+    if ux < 1.1 && uy < 1.1 {
+        u_norm = safe_pow_pos(ux, p) + safe_pow_pos(uy, p);
+    }
+    let is_interior = ux < 1.0 && uy < 1.0 && u_norm < 1.0;
+    var z_rad = 0.0;
+    var z_far = 0.0;
     if is_interior {
         // 内边界抗锯齿像素精确双侧夹逼 `[z_horiz, z_vert]`，消除 183 LSB 符号翻转失效。
         let u_h = safe_pow_pos(max(1.0 - safe_pow_pos(uy, p), 1e-30), inv_p);
@@ -423,8 +429,8 @@ fn superellipse_corner_steiner(
         lo = clamp(min(z_h, z_v), -z_cap, z_cap);
         hi = clamp(max(z_h, z_v), -z_cap, z_cap);
     } else {
-        let z_rad = clamp(log2(max(py * rx, 1e-30)) - log2(max(px * ry, 1e-30)), -z_cap, z_cap);
-        let z_far = clamp(inv_pm1 * (log2(max(py * ry, 1e-30)) - log2(max(px * rx, 1e-30))), -z_cap, z_cap);
+        z_rad = clamp(log2(max(py * rx, 1e-30)) - log2(max(px * ry, 1e-30)), -z_cap, z_cap);
+        z_far = clamp(inv_pm1 * (log2(max(py * ry, 1e-30)) - log2(max(px * rx, 1e-30))), -z_cap, z_cap);
         lo = min(z_rad, z_far);
         hi = max(z_rad, z_far);
     }
@@ -448,17 +454,31 @@ fn superellipse_corner_steiner(
                 hi,
             );
         }
+    } else if !is_interior {
+        if max(px, py) > 4.0 * max(rx, ry) {
+            z = z_far;
+        } else if u_norm < 1.1 {
+            z = z_rad;
+        }
     }
 
     var ev: ProjEval;
+    var best_ev: ProjEval;
+    var best_abs_f = 1e30;
+    let f_tol = 5e-7 * max(max(px, py), max(rx, ry));
     var dx_old = hi - lo;
     var dx = dx_old;
     var prev_f = 0.0;
     let max_evals = min(13u, u_vp.params.x);
     for (var it: u32 = 0u; it < max_evals; it = it + 1u) {
         ev = eval_proj_z2(z, px, py, rx, ry, p);
+        let abs_f = abs(ev.f);
+        if it == 0u || abs_f < best_abs_f {
+            best_abs_f = abs_f;
+            best_ev = ev;
+        }
         let tol = 1e-6 * max(1.0, abs(z));
-        if it + 1u >= max_evals || (abs(ev.df) > 1e-20 && abs(ev.f / ev.df) <= tol) {
+        if it + 1u >= max_evals || abs_f <= f_tol || (abs(ev.df) > 1e-20 && abs(ev.f / ev.df) <= tol) {
             break;
         }
         if ev.f < 0.0 {
@@ -473,8 +493,11 @@ fn superellipse_corner_steiner(
         var used_newton = false;
         if ev.df > 1e-20 {
             let cand = z - ev.f / ev.df;
-            let mono_decay = (ev.f * prev_f) > 0.0 && abs(ev.f) <= 0.6 * abs(prev_f);
-            if cand > lo && cand < hi && (abs(2.0 * ev.f) <= abs(dx_old * ev.df) || mono_decay) {
+            let mono_decay = (ev.f * prev_f) > 0.0 && abs_f < abs(prev_f);
+            let small_step = abs(cand - z) <= 1e-3 * max(1.0, abs(z));
+            if cand > lo && cand < hi
+                && (abs(2.0 * ev.f) <= abs(dx_old * ev.df) || mono_decay || small_step)
+            {
                 z_next = cand;
                 used_newton = true;
             }
@@ -484,6 +507,7 @@ fn superellipse_corner_steiner(
         dx = select(0.5 * (hi - lo), abs(z_next - z), used_newton);
         z = z_next;
     }
+    ev = best_ev;
 
     let vd = exp2(-inv_p);
     let use_u = ev.v > vd;
@@ -866,7 +890,7 @@ fn dashed_border_coverage(
         // - step 1..2：单一角内整像素 2 角点单调包络短路（~97% 非切口像素 2 次求值返回）；
         // - step 3..18：4×4 拉丁超立方 2D 条件积分；step 19：全漏采像素中心回退。
         var step = 3u;
-        if best_k >= 0 && c_px >= 0.55 && c_py >= 0.55 && c_p > 1.25 {
+        if sole_corner && c_p > 1.25 {
             step = 0u;
         } else if full_ring && sole_corner {
             step = 1u;
