@@ -990,8 +990,8 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
             se11,
             None,
         );
-        // Post-extension starts at `x_tan = 392.857`, Top `HLine` starts phase `0.0` (ON `[0, 300]`),
-        // so `x ∈ [393..500]` is inside the first Top dash (`d ∈ [0, 107.14] < 300`):
+        // Post-extension starts at `x_tan = 275.0` (`f_mid = 0.5`), Top `HLine` resets phase to `0.0`
+        // (ON `[0, 300]`), so `x ∈ [275..500]` lies inside the first Top dash (`d ∈ [0, 225] < 300`):
         assert!(
             p_tl_wrap.winding((420.0, 100.5).into()) >= 1,
             "TL wrap {box_w}x260 missed active top overhang"
@@ -1003,6 +1003,157 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
                     "TL wrap {box_w}x260 negative winding at ({x}, {y})"
                 );
             }
+        }
+    }
+
+    //    - Concave opposite-corner branch-and-bound clearance (no single-bracket boundary trap):
+    //      * `7010x110 w=20 TL=(4681.0, 81.3) se(1.1) + BR=(4980.39, 74.52) se(-3.0)`:
+    //        true minimum clearance is `-1.35 px` at `θ = π/2 - 4.76e-3`; branch-and-bound disables
+    //        `pad` so BR's dash gap at `(2850.0, 25.0)` stays `== 0` while active TL stays `>= 1`.
+    let se11_neg3 = CornerShapes {
+        top_left: CornerShapeVal::from_f64(1.1),
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::from_f64(-3.0),
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_bnb_opp = build_unified(
+        7010.0,
+        110.0,
+        20.0,
+        [(4681.0, 81.3), (0.0, 0.0), (4980.39, 74.52), (0.0, 0.0)],
+        se11_neg3,
+        None,
+    );
+    assert_eq!(p_bnb_opp.winding((2850.0, 25.0).into()), 0);
+    assert!(p_bnb_opp.winding((2850.0, 10.0).into()) >= 1);
+
+    //    - Adjacent corner surviving `mid` and collapsing on `inner` (extending `M_ext` onto adjacent corner
+    //      and keeping `x_dom = x_lim` / `y_dom = y_lim`, including `k == 1` TR wrap onto TL):
+    let se105_tr_scoop = CornerShapes {
+        top_left: CornerShapeVal::from_f64(1.05),
+        top_right: CornerShapeVal::SCOOP,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_adj_collapse_1 = build_unified(
+        300.0,
+        500.0,
+        100.0,
+        [(200.0, 300.0), (100.0, 21.0), (0.0, 0.0), (0.0, 0.0)],
+        se105_tr_scoop,
+        None,
+    );
+    assert!(p_adj_collapse_1.winding((181.8, 102.0).into()) >= 1);
+
+    let sq_tr_scoop = CornerShapes {
+        top_left: CornerShapeVal::SQUIRCLE,
+        top_right: CornerShapeVal::SCOOP,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_adj_collapse_2 = build_unified(
+        240.0,
+        300.0,
+        100.0,
+        [(110.0, 200.0), (130.0, 40.0), (0.0, 0.0), (0.0, 0.0)],
+        sq_tr_scoop,
+        None,
+    );
+    assert!(p_adj_collapse_2.winding((103.5, 104.5).into()) >= 1);
+
+    let sq_tr_bevel = CornerShapes {
+        top_left: CornerShapeVal::SQUIRCLE,
+        top_right: CornerShapeVal::BEVEL,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_adj_collapse_3 = build_unified(
+        500.0,
+        500.0,
+        160.0,
+        [(172.0, 320.0), (328.0, 90.0), (0.0, 0.0), (0.0, 0.0)],
+        sq_tr_bevel,
+        None,
+    );
+    assert!(p_adj_collapse_3.winding((165.5, 163.5).into()) >= 1);
+
+    //      * Mirrored `k == 1` TR pre-extension wrapping across `s = -start_s` onto `TL`:
+    let scoop_tr_se105 = CornerShapes {
+        top_left: CornerShapeVal::SCOOP,
+        top_right: CornerShapeVal::from_f64(1.05),
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_tr_adj_wrap = build_unified(
+        300.0,
+        500.0,
+        100.0,
+        [(100.0, 21.0), (200.0, 300.0), (0.0, 0.0), (0.0, 0.0)],
+        scoop_tr_se105,
+        None,
+    );
+    assert!(p_tr_adj_wrap.winding((118.2, 102.0).into()) >= 1);
+
+    //    - Upper-wall `[w, x_dom] x [w, y_dom]` clipping & `medial_corner_pt` domain cap:
+    //      * `192x450 w=62 BR=(72,222) se(1.5) + BL=(120,252) notch`: `cb` must not overshoot `x_dom`
+    //        into BL's dash gap at `(120.5, 381.5)`;
+    let br_se15_bl_notch = CornerShapes {
+        top_left: CornerShapeVal::ROUND,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::from_f64(1.5),
+        bottom_left: CornerShapeVal::NOTCH,
+    };
+    let p_dom_cap_1 = build_unified(
+        192.0,
+        450.0,
+        62.0,
+        [(0.0, 0.0), (0.0, 0.0), (72.0, 222.0), (120.0, 252.0)],
+        br_se15_bl_notch,
+        None,
+    );
+    assert_eq!(p_dom_cap_1.winding((120.5, 381.5).into()), 0);
+    assert!(p_dom_cap_1.winding((160.0, 300.0).into()) >= 1);
+
+    //      * `235x420 w=60 BR=(85,320) se(1.1) + BL=(150,320) notch`: `x_dom = x_lim = 76.43 < x_tan = 76.95`,
+    //        BL notch is in a dash gap on `y ∈ [337.8, 360.0]`; zero bleed past `x_lim` at `(157.5, 355.0)`;
+    let br_se11_bl_notch = CornerShapes {
+        top_left: CornerShapeVal::ROUND,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::from_f64(1.1),
+        bottom_left: CornerShapeVal::NOTCH,
+    };
+    let p_dom_cap_2 = build_unified(
+        235.0,
+        420.0,
+        60.0,
+        [(0.0, 0.0), (0.0, 0.0), (85.0, 320.0), (150.0, 320.0)],
+        br_se11_bl_notch,
+        None,
+    );
+    assert_eq!(p_dom_cap_2.winding((157.5, 355.0).into()), 0);
+
+    //      * Unified smooth `SmoothQ` normal cut (`297x157 w=56.9 TL=(137,69) se(1.2) + BL=(141,65) notch`):
+    //        zero CCW negative-winding slivers along the inner boundary;
+    let se12_bl_notch = CornerShapes {
+        top_left: CornerShapeVal::from_f64(1.2),
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::NOTCH,
+    };
+    let p_smooth_q = build_unified(
+        297.0,
+        157.0,
+        56.9,
+        [(137.0, 69.0), (0.0, 0.0), (0.0, 0.0), (141.0, 65.0)],
+        se12_bl_notch,
+        None,
+    );
+    for x in (56..=140).step_by(2) {
+        for y in (56..=72).step_by(2) {
+            assert!(
+                p_smooth_q.winding((x as f64 + 0.25, y as f64 + 0.25).into()) >= 0,
+                "297x157 smooth_q negative winding at ({x}, {y})"
+            );
         }
     }
 
@@ -1048,6 +1199,8 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert!(!p_huge_tall_top.elements().is_empty());
     assert!(p_huge_tall_top.elements().len() < 4_000);
 
+    // Tall scrolled huge box (`f_mid = 8/9`, `xm = 51.24`, `xq = 82.28`, `half = 30.0`):
+    // `(81.8, 2_669_050.0)` sits `0.56 px` strictly beyond Part A (`xm + 30 = 81.24`).
     let p_huge_tall_mid = build_unified(
         300.0,
         33_554_432.0,
@@ -1061,13 +1214,33 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert!(p_huge_tall_mid.winding((81.8, 2_669_050.0).into()) >= 1);
     assert_eq!(p_huge_tall_mid.winding((81.8, 2_669_100.0).into()), 0);
 
+    // Wide scrolled huge box (exact transpose of `p_huge_tall_mid`: `f_mid = 8/9`, `ym = 51.24`,
+    // `yq = 82.28`, `half = 30.0`): `y = 81.8` sits `0.56 px` strictly beyond Part A (`ym + 30 = 81.24`);
+    // verify both active and gap phases across the scrolled viewport.
+    let p_huge_wide_mid = build_unified(
+        33_554_432.0,
+        300.0,
+        60.0,
+        [(16_777_216.0, 200.0), (0.0, 0.0), (50.0, 300.0), (0.0, 0.0)],
+        sq,
+        Some(KurboRect::new(2_669_000.0, 0.0, 2_669_600.0, 300.0)),
+    );
+    assert!(!p_huge_wide_mid.elements().is_empty());
+    assert!(p_huge_wide_mid.elements().len() < 4_000);
+    let mut wide_active = 0usize;
+    let mut wide_gap = 0usize;
+    for dx in (20..580).step_by(20) {
+        let w_val = p_huge_wide_mid.winding((2_669_000.0 + dx as f64, 81.8).into());
+        assert!(w_val >= 0);
+        if w_val >= 1 {
+            wide_active += 1;
+        } else {
+            wide_gap += 1;
+        }
+    }
+    assert!(wide_active > 0 && wide_gap > 0);
+
     for &(bw, bh, r, vis) in &[
-        (
-            33_554_432.0,
-            200.0,
-            [(16_777_216.0, 100.0), (0.0, 0.0), (50.0, 200.0), (0.0, 0.0)],
-            KurboRect::new(2_669_000.0, 0.0, 2_669_600.0, 200.0),
-        ),
         (
             100.0,
             7_000_000.0,
@@ -1092,7 +1265,8 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
 
     //    - Sibling edge cases:
     //      * `Q` genuinely crossing to outer side of `M_ext` (`f_in << f_mid` via adjacent `notch`):
-    //        `1000x50 w=20 TL=(1000,35) se(1.05) + BL=(1000,15) notch` must produce zero negative winding;
+    //        `1000x50 w=20 TL=(1000,35) se(1.05) + BL=(1000,15) notch` must produce zero negative winding
+    //        while still covering active ring pixels;
     let se105_bl_notch = CornerShapes {
         top_left: CornerShapeVal::from_f64(1.05),
         top_right: CornerShapeVal::ROUND,
@@ -1107,6 +1281,7 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         se105_bl_notch,
         None,
     );
+    assert!(p_q_cross_m.winding((770.0, 10.0).into()) >= 1);
     for x in (20..=160).step_by(4) {
         for y in 20..=30 {
             assert!(
@@ -1116,17 +1291,22 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         }
     }
 
-    //      * Tiny `i_x0 = 0.5 < pad = 1.5` must not collapse `i_x` to zero (`200x200 w=20 TL=(20.5, 60.0) sq`):
-    let p_tiny_ix = build_unified(
-        200.0,
-        200.0,
-        20.0,
-        [(20.5, 60.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
-        sq,
+    //      * Tiny `0 < i_x0 < pad` must not collapse `i_x` to zero:
+    //        `400x400 w=40 TL=(45, 45) se(3)` at `0.25x` scale (`pad = 6.0 > i_x0 = 5.0`), where `Q_0`
+    //        clears Part A by `0.68 px`; TL has a gap on `[0, 10)` (left arm, `y > x`) and is active on
+    //        `[10, 44.9]` (top arm, `x > y`), so `(40.684, 40.225)` stays `>= 1` while gap `(40.225, 40.684)` stays `== 0`.
+    let scale_quarter = PaintScale::from_affine(Affine::scale(0.25));
+    let p_tiny_ix_scaled = build_unified_scaled(
+        400.0,
+        400.0,
+        40.0,
+        [(45.0, 45.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        se3,
+        scale_quarter,
         None,
     );
-    assert!(p_tiny_ix.winding((15.0, 10.0).into()) >= 1);
-    assert!(p_tiny_ix.winding((20.2, 22.0).into()) >= 0);
+    assert!(p_tiny_ix_scaled.winding((40.684, 40.225).into()) >= 1);
+    assert_eq!(p_tiny_ix_scaled.winding((40.225, 40.684).into()), 0);
 
     //    - Elliptical `K=3` knee-start partition (`460x400 w=40 TL=(160,50) superellipse(3)`):
     //      mid perimeter before TL = `280 + 360 + 420 + 330 = 1390` (`1390 mod 200 = 190`), so TL

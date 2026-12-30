@@ -5,6 +5,8 @@
 //! - 单调三次贝塞尔视口与局域盒裁剪、自适应折线细分及可见弧长收紧；
 //! - Voronoi 最近投影、中轴距离、开/闭折线半平面裁剪、三次段格林有向面积与精确子段输出。
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::f64::consts::FRAC_PI_2;
 
 use vello_common::kurbo::{
@@ -81,6 +83,8 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
     opp_ry: f64,
     opp_shape: CornerShapeVal,
 ) -> bool {
+    let opp_rx = opp_rx.min(hole_w);
+    let opp_ry = opp_ry.min(hole_h);
     if opp_rx <= 0.0
         || opp_ry <= 0.0
         || opp_shape.is_square()
@@ -94,6 +98,7 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
     if i_x <= 1e-12 || i_y <= 1e-12 {
         return true;
     }
+    // 覆盖两侧 20 段 G¹ 超椭圆三次逼近的最大径向误差（各自 < 2e-5 * r，合计 < 4e-5 * r）及浮点余量。
     let margin = (i_x0.max(i_y0).max(opp_rx).max(opp_ry) * 5e-5).max(1e-3);
 
     if opp_shape.is_convex() {
@@ -154,9 +159,8 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
         (false, 0.0, 0.0, p, p_dual, z_lo, z_hi)
     };
 
-    let delta = |theta: f64| -> f64 {
-        let (b, a) = theta.sin_cos();
-        let h_opp = if is_notch {
+    let h_opp = |a: f64, b: f64| -> f64 {
+        if is_notch {
             a * x0_opp + b * y0_opp
         } else {
             let big_a = a * opp_rx;
@@ -174,57 +178,120 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
             let s = z.powf(1.0 / p_opp);
             let t = (1.0 - z).max(0.0).powf(1.0 / p_opp);
             a * (hole_w - opp_rx * s) + b * (hole_h - opp_ry * t)
-        };
-        h_opp - h_e_pad(a, b)
+        }
+    };
+    let delta = |theta: f64| -> f64 {
+        let (b, a) = theta.sin_cos();
+        h_opp(a, b) - h_e_pad(a, b)
+    };
+    // `B_opp'` 与 `E_pad` 均位于非负象限，故 `h_opp(a, b)` 与 `h_e_pad(a, b)` 对 `(a, b)` 分量单调非减；
+    // 任意区间 `[ta, tb] ⊆ [0, π/2]` 上 `cos(tb) <= cos(θ) <= cos(ta)` 且 `sin(ta) <= sin(θ) <= sin(tb)`，
+    // 因此 `h_opp(cos(tb), sin(ta)) - h_e_pad(cos(ta), sin(tb))` 为全局精确下界。
+    let lower_bound = |ta: f64, tb: f64| -> f64 {
+        let (sa, ca) = ta.sin_cos();
+        let (sb, cb) = tb.sin_cos();
+        h_opp(cb, sa) - h_e_pad(ca, sb)
     };
 
-    let mut thetas = Vec::with_capacity(44);
-    for i in 0..=32 {
-        thetas.push(FRAC_PI_2 * (i as f64) / 32.0);
+    for &th in &[
+        0.0,
+        FRAC_PI_2,
+        0.5 * FRAC_PI_2,
+        opp_rx.atan2(opp_ry),
+        i_x.atan2(i_y),
+    ] {
+        if delta(th) < margin {
+            return true;
+        }
     }
-    for &eps in &[1e-6, 1e-4, 1e-2] {
-        thetas.push(eps);
-        thetas.push(FRAC_PI_2 - eps);
+
+    #[derive(Copy, Clone)]
+    struct AngleInterval {
+        lb: f64,
+        ta: f64,
+        tb: f64,
     }
-    thetas.push(opp_rx.atan2(opp_ry));
-    thetas.push(i_x.atan2(i_y));
-    if !is_notch && p_opp > 1.0 + 1e-9 {
-        for &zk in &[z_lo, z_hi] {
-            if zk > 1e-12 && zk < 1.0 - 1e-12 {
-                let ratio = ((1.0 - zk) / zk).powf(1.0 / p_dual);
-                let ang = (ratio * opp_rx).atan2(opp_ry);
-                if ang.is_finite() {
-                    thetas.push(ang.clamp(0.0, FRAC_PI_2));
-                }
+    impl PartialEq for AngleInterval {
+        fn eq(&self, other: &Self) -> bool {
+            self.lb.to_bits() == other.lb.to_bits()
+        }
+    }
+    impl Eq for AngleInterval {}
+    impl Ord for AngleInterval {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other.lb.total_cmp(&self.lb)
+        }
+    }
+    impl PartialOrd for AngleInterval {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let mut heap = BinaryHeap::with_capacity(64);
+    const INIT_BINS: usize = 16;
+    for i in 0..INIT_BINS {
+        let ta = FRAC_PI_2 * (i as f64) / (INIT_BINS as f64);
+        let tb = FRAC_PI_2 * ((i + 1) as f64) / (INIT_BINS as f64);
+        let lb = lower_bound(ta, tb);
+        if lb < margin {
+            heap.push(AngleInterval { lb, ta, tb });
+        }
+    }
+
+    let mut iters = 0usize;
+    while let Some(iv) = heap.pop() {
+        if iv.lb >= margin {
+            return false;
+        }
+        let mid = 0.5 * (iv.ta + iv.tb);
+        if delta(mid) < margin {
+            return true;
+        }
+        iters += 1;
+        if iv.tb - iv.ta <= 1e-13 || iters >= 1024 {
+            return true;
+        }
+        let lb_l = lower_bound(iv.ta, mid);
+        if lb_l < margin {
+            heap.push(AngleInterval {
+                lb: lb_l,
+                ta: iv.ta,
+                tb: mid,
+            });
+        }
+        let lb_r = lower_bound(mid, iv.tb);
+        if lb_r < margin {
+            heap.push(AngleInterval {
+                lb: lb_r,
+                ta: mid,
+                tb: iv.tb,
+            });
+        }
+    }
+    false
+}
+
+/// 求射线 `m_pt + lam * n_in`（`lam >= 0`）与折线 `q_pts` 的最近交点参数 `lam`。
+pub(super) fn ray_polyline_crossing(q_pts: &[Point], m_pt: Point, n_in: Vec2) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for seg in q_pts.windows(2) {
+        let s = seg[1] - seg[0];
+        let denom = s.cross(n_in);
+        if denom.abs() <= 1e-12 {
+            continue;
+        }
+        let r = seg[0] - m_pt;
+        let lam = s.cross(r) / denom;
+        let u = n_in.cross(r) / denom;
+        if (-1e-9..=1.0 + 1e-9).contains(&u) && lam >= -1e-9 {
+            let clamped = lam.max(0.0);
+            if best.is_none_or(|b| clamped < b) {
+                best = Some(clamped);
             }
         }
     }
-    thetas.sort_by(f64::total_cmp);
-
-    let mut best_idx = 0usize;
-    let mut best_val = f64::INFINITY;
-    for (idx, &th) in thetas.iter().enumerate() {
-        let v = delta(th);
-        if v < best_val {
-            best_val = v;
-            best_idx = idx;
-        }
-    }
-    let mut lo = thetas[best_idx.saturating_sub(1)];
-    let mut hi = thetas[(best_idx + 1).min(thetas.len() - 1)];
-    for _ in 0..32 {
-        let m1 = lo + 0.381_966_011_25 * (hi - lo);
-        let m2 = lo + 0.618_033_988_75 * (hi - lo);
-        let v1 = delta(m1);
-        let v2 = delta(m2);
-        best_val = best_val.min(v1).min(v2);
-        if v1 < v2 {
-            hi = m2;
-        } else {
-            lo = m1;
-        }
-    }
-    best_val.min(delta(0.5 * (lo + hi))) < margin
+    best
 }
 
 pub(super) fn sample_m_cubic_rec(
@@ -578,12 +645,19 @@ pub(super) fn locate_on_cubics(
     cubics: &[CubicBez],
     cum: &[f64],
     s: f64,
+    prefer_prev: bool,
 ) -> ((usize, f64), Point, Vec2) {
     let last = cubics.len() - 1;
     let total = cum[cubics.len()];
     let s_clamped = s.clamp(cum[0], total);
     let idx = match cum.binary_search_by(|v| v.total_cmp(&s_clamped)) {
-        Ok(i) => i.min(last),
+        Ok(i) => {
+            if prefer_prev && i > 0 {
+                (i - 1).min(last)
+            } else {
+                i.min(last)
+            }
+        }
         Err(i) => i.saturating_sub(1).min(last),
     };
     let cb = cubics[idx];
