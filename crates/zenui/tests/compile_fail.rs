@@ -46,7 +46,7 @@ fn public_macro_inputs_compile_or_emit_expected_diagnostics() {
         .expect("crates/zenui lives two levels below workspace root")
         .to_path_buf();
     let (deps_dir, zenui_rlib) = resolve_zenui_rlib();
-    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let rustc = resolve_rustc();
     let bless = std::env::var_os("ZENUI_BLESS").is_some_and(|v| v == "1" || v == "true")
         || std::env::var_os("TRYBUILD").is_some_and(|v| v == "overwrite");
 
@@ -68,9 +68,15 @@ fn public_macro_inputs_compile_or_emit_expected_diagnostics() {
     let ws_prefixes = workspace_prefixes(&workspace_root);
     let next_index = AtomicUsize::new(0);
     let failures: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
-    let worker_count = std::thread::available_parallelism()
+    let default_workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4)
+        .clamp(1, 16);
+    let worker_count = std::env::var("ZENUI_UI_TEST_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_workers)
         .clamp(1, 16)
         .min(cases.len());
 
@@ -115,10 +121,33 @@ fn public_macro_inputs_compile_or_emit_expected_diagnostics() {
     }
 }
 
+/// 定位与当前测试二进制同工具链的 `rustc`：优先采用 `RUSTC` 环境变量，其次查找 `CARGO`
+/// 同目录下的 `rustc`（确保 `cargo +nightly test` 等显式工具链调用不回落到 `rust-toolchain.toml`
+/// 默认稳定版触发 `E0514`），最后回退到 PATH 中的 `rustc`。
+fn resolve_rustc() -> OsString {
+    if let Some(rustc) = std::env::var_os("RUSTC").filter(|v| !v.is_empty()) {
+        return rustc;
+    }
+    if let Some(cargo) = std::env::var_os("CARGO")
+        && let Some(bin_dir) = Path::new(&cargo).parent()
+    {
+        let exe_name = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+        let sibling = bin_dir.join(exe_name);
+        if sibling.is_file() {
+            return sibling.into_os_string();
+        }
+    }
+    OsString::from("rustc")
+}
+
 /// 定位当前构建产物对应的 `libzenui-*.rlib` 及其 `deps/` 目录。
 ///
-/// 优先采用 `xtask gate` 经 Cargo JSON 输出注入的 `ZENUI_UI_TEST_RLIB`；
-/// 否则直接扫描测试可执行文件所在的 `deps/` 目录，并按最近修改时间选取当前构建的 `libzenui`。
+/// 优先级：
+/// 1. `xtask gate` 经 Cargo JSON 输出注入的 `ZENUI_UI_TEST_RLIB`；
+/// 2. 读取 `<profile>/.fingerprint/zenui-<exe_hash>/test-integration-test-compile_fail.json`
+///    中精确记录的 `zenui` 依赖指纹，反查对应的 `deps/libzenui-<unit_hash>.rlib`，确保多 worktree /
+///    多特性共享同一 `CARGO_TARGET_DIR` 时仍严格锁定当前测试二进制实际链接的那份 `libzenui`；
+/// 3. 兜底扫描 `deps/` 目录并按不晚于当前可执行文件修改时刻的最新副本选取。
 fn resolve_zenui_rlib() -> (PathBuf, PathBuf) {
     if let Some(explicit) = std::env::var_os("ZENUI_UI_TEST_RLIB") {
         let rlib = PathBuf::from(explicit);
@@ -139,6 +168,11 @@ fn resolve_zenui_rlib() -> (PathBuf, PathBuf) {
         .parent()
         .expect("test executable resides in target/<profile>/deps")
         .to_path_buf();
+
+    if let Some(exact) = resolve_zenui_rlib_from_fingerprint(&exe, &deps_dir) {
+        return (deps_dir, exact);
+    }
+
     let exe_mtime = fs::metadata(&exe).and_then(|m| m.modified()).ok();
 
     let mut candidates: Vec<(SystemTime, PathBuf)> = fs::read_dir(&deps_dir)
@@ -181,6 +215,81 @@ fn resolve_zenui_rlib() -> (PathBuf, PathBuf) {
     };
 
     (deps_dir, chosen)
+}
+
+/// 通过 Cargo `.fingerprint` 记录精确解析当前 `compile_fail-<exe_hash>` 实际链接的 `libzenui-*.rlib`。
+fn resolve_zenui_rlib_from_fingerprint(exe: &Path, deps_dir: &Path) -> Option<PathBuf> {
+    let stem = exe.file_stem()?.to_str()?;
+    let exe_hash = stem.strip_prefix("compile_fail-")?;
+    if exe_hash.is_empty() {
+        return None;
+    }
+    let profile_dir = deps_dir.parent()?;
+    let fingerprint_root = profile_dir.join(".fingerprint");
+    let test_fp_path = fingerprint_root
+        .join(format!("zenui-{exe_hash}"))
+        .join("test-integration-test-compile_fail.json");
+    let test_fp_json = fs::read_to_string(test_fp_path).ok()?;
+    let dep_fp = parse_zenui_dep_fingerprint(&test_fp_json)?;
+    let (le_hex, be_hex) = format_fingerprint_hex(dep_fp);
+
+    for entry in fs::read_dir(&fingerprint_root).ok()?.filter_map(Result::ok) {
+        let dir_name = entry.file_name();
+        let Some(dir_str) = dir_name.to_str() else {
+            continue;
+        };
+        let Some(unit_hash) = dir_str.strip_prefix("zenui-") else {
+            continue;
+        };
+        let lib_fp_file = entry.path().join("lib-zenui");
+        let Ok(contents) = fs::read_to_string(lib_fp_file) else {
+            continue;
+        };
+        let trimmed = contents.trim();
+        if trimmed == le_hex || trimmed == be_hex {
+            let candidate = deps_dir.join(format!("libzenui-{unit_hash}.rlib"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// 从 Cargo `.fingerprint/.../test-integration-test-compile_fail.json` 的 `deps` 数组提取
+/// `zenui` 依赖的 64 位指纹值（格式形如 `[<id>,"zenui",false,<u64>]`）。
+fn parse_zenui_dep_fingerprint(json: &str) -> Option<u64> {
+    let needle = ",\"zenui\",";
+    let mut search = json;
+    while let Some(pos) = search.find(needle) {
+        let after = &search[pos + needle.len()..];
+        if let Some(rest) = after
+            .strip_prefix("false,")
+            .or_else(|| after.strip_prefix("true,"))
+        {
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0
+                && rest.as_bytes().get(digits_len) == Some(&b']')
+                && let Ok(val) = rest[..digits_len].parse::<u64>()
+            {
+                return Some(val);
+            }
+        }
+        search = after;
+    }
+    None
+}
+
+fn format_fingerprint_hex(value: u64) -> (String, String) {
+    let to_hex = |bytes: [u8; 8]| {
+        let mut s = String::with_capacity(16);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    (to_hex(value.to_le_bytes()), to_hex(value.to_be_bytes()))
 }
 
 fn collect_cases(manifest_dir: &Path) -> Vec<Case> {
@@ -414,11 +523,13 @@ fn normalize_stderr(raw: &str, ws_prefixes: &[String]) -> String {
 }
 
 /// 当单个诊断块因 `$WORKSPACE/...` 中的大行号（如 4 位数）撑宽了整块左缩进，
-/// 而在隐藏工作区行号后只剩 1–2 位数行号时，按块统一回退多余的公共左缩进，与 `trybuild` 规范完全一致。
+/// 而在隐藏工作区行号后只剩 1–2 位数行号时，按块统一回退多余的公共左缩进；若块内独立子诊断的
+/// `$WORKSPACE/...` 片段本身仍带额外缩进（例如 fixture 用 1 空格而独立 note 用 4 空格），
+/// 再逐片段收敛到同一目标缩进，与既有 `.stderr` 快照完全一致。
 fn unindent_workspace_diagnostics(lines: &mut [String]) {
     let mut i = 0;
     while i < lines.len() {
-        // 以顶级 `error` / `warning` 起始作为一个诊断块，直到空行或下一个顶级诊断。
+        // 以空行切分顶级诊断块。
         let start = i;
         let mut end = i + 1;
         while end < lines.len() && !lines[end].is_empty() {
@@ -429,17 +540,17 @@ fn unindent_workspace_diagnostics(lines: &mut [String]) {
             .iter()
             .any(|l| split_location_line(l).is_some_and(|(_, _, p)| p.starts_with("$WORKSPACE/")));
         if has_workspace {
-            let arrow_indent = block
+            let min_arrow_indent = block
                 .iter()
                 .filter_map(|l| split_location_line(l).map(|(indent, _, _)| indent))
                 .min();
-            let max_visible_digits = block
+            let target_indent = block
                 .iter()
                 .filter_map(|l| visible_gutter_digit_width(l))
                 .max()
                 .unwrap_or(1);
-            if let Some(indent) = arrow_indent {
-                let excess = indent.saturating_sub(max_visible_digits);
+            if let Some(indent) = min_arrow_indent {
+                let excess = indent.saturating_sub(target_indent);
                 if excess > 0 {
                     for line in block.iter_mut() {
                         if line.bytes().take(excess).all(|b| b == b' ')
@@ -452,6 +563,36 @@ fn unindent_workspace_diagnostics(lines: &mut [String]) {
                         {
                             line.drain(..excess);
                         }
+                    }
+                }
+            }
+
+            // 若同块内存在独立 `$WORKSPACE/` 片段的箭头缩进仍宽于 `target_indent`，单独回退该片段。
+            let mut active_ws_excess: usize = 0;
+            for line in block.iter_mut() {
+                if let Some((indent, _, path)) = split_location_line(line) {
+                    if path.starts_with("$WORKSPACE/") {
+                        active_ws_excess = indent.saturating_sub(target_indent);
+                        if active_ws_excess > 0 && line.len() >= active_ws_excess {
+                            line.drain(..active_ws_excess);
+                        }
+                    } else {
+                        active_ws_excess = 0;
+                    }
+                    continue;
+                }
+                if active_ws_excess > 0 {
+                    if line.starts_with("error")
+                        || line.starts_with("warning")
+                        || line.starts_with("note:")
+                        || line.starts_with("help:")
+                    {
+                        active_ws_excess = 0;
+                    } else if line != "..."
+                        && line.len() >= active_ws_excess
+                        && line.bytes().take(active_ws_excess).all(|b| b == b' ')
+                    {
+                        line.drain(..active_ws_excess);
                     }
                 }
             }
@@ -524,10 +665,10 @@ fn normalize_location_path(path_part: &str, ws_prefixes: &[String]) -> String {
             }
             return format!("$WORKSPACE{rest}");
         }
-        // Windows 大小写不敏感匹配驱动器盘符（如 `e:/...` vs `E:/...`）。
-        if forward.len() > prefix.len()
-            && forward.as_bytes()[prefix.len()] == b'/'
-            && forward[..prefix.len()].eq_ignore_ascii_case(prefix)
+        // Windows 大小写不敏感匹配驱动器盘符（如 `e:/...` vs `E:/...`），使用 `get` 保证 UTF-8 边界安全。
+        if let Some(head) = forward.get(..prefix.len())
+            && forward.as_bytes().get(prefix.len()) == Some(&b'/')
+            && head.eq_ignore_ascii_case(prefix)
         {
             let rest = &forward[prefix.len()..];
             if let Some(cf) = rest.strip_prefix("/crates/zenui/tests/compile_fail/") {
@@ -589,18 +730,18 @@ mod normalizer_tests {
     fn normalizes_workspace_paths_line_numbers_and_impl_counts() {
         let raw = concat!(
             "error[E0277]: the trait bound `bool: IntoAttr` is not satisfied\r\n",
-            " --> crates\\zenui\\tests\\compile_fail\\bare_bool_attr.rs:5:62\r\n",
-            "  |\r\n",
-            "5 |     let _ = view! { <button disabled={blocked} /> };\r\n",
-            "  |                                      ^^^^^^^^^\r\n",
-            "  = help: the following other types implement trait `IntoAttr`:\r\n",
-            "            u32\r\n",
-            "          and 14 others\r\n",
+            "    --> crates\\zenui\\tests\\compile_fail\\bare_bool_attr.rs:5:62\r\n",
+            "     |\r\n",
+            "   5 |     let _ = view! { <button disabled={blocked} /> };\r\n",
+            "     |                                      ^^^^^^^^^\r\n",
+            "     = help: the following other types implement trait `IntoAttr`:\r\n",
+            "               u32\r\n",
+            "             and 14 others\r\n",
             "note: required by a bound in `zenui::view::keyed_attr`\r\n",
-            " --> crates\\view\\src\\plan.rs:412:65\r\n",
-            "    |\r\n",
-            "412 | pub fn keyed_attr(name: &'static str, value: impl IntoAttr) -> Attr {\r\n",
-            "    |                                                   ^^^^^^^^ required\r\n",
+            "    --> crates\\view\\src\\plan.rs:1650:65\r\n",
+            "     |\r\n",
+            "1650 | pub fn keyed_attr(name: &'static str, value: impl IntoAttr) -> Attr {\r\n",
+            "     |                                                   ^^^^^^^^ required\r\n",
             "\r\n",
             "error: aborting due to 1 previous error\r\n",
             "\r\n",
@@ -609,9 +750,10 @@ mod normalizer_tests {
 
         let prefixes = vec!["E:/worktree/zenui".to_owned()];
         let normalized = normalize_stderr(raw, &prefixes);
-        assert!(normalized.contains("--> tests/compile_fail/bare_bool_attr.rs:5:62"));
+        assert!(normalized.contains(" --> tests/compile_fail/bare_bool_attr.rs:5:62"));
+        assert!(normalized.contains("\n5 |     let _ = view!"));
         assert!(normalized.contains("          and $N others"));
-        assert!(normalized.contains(" --> $WORKSPACE/crates/view/src/plan.rs\n"));
+        assert!(normalized.contains("\n --> $WORKSPACE/crates/view/src/plan.rs\n"));
         assert!(
             normalized.contains(
                 "  |\n  | pub fn keyed_attr(name: &'static str, value: impl IntoAttr) -> Attr {"
@@ -620,5 +762,34 @@ mod normalizer_tests {
         );
         assert!(!normalized.contains("aborting due to"));
         assert!(!normalized.contains("For more information"));
+    }
+
+    #[test]
+    fn normalizes_mixed_indent_separate_workspace_note_and_parses_fingerprint() {
+        let raw = concat!(
+            "error[E0277]: mismatch\n",
+            " --> crates/zenui/tests/compile_fail/bare_bool_attr.rs:5:10\n",
+            "  |\n",
+            "5 |     bad();\n",
+            "  |     ^^^\n",
+            "note: defined here\n",
+            "    --> crates/view/src/plan.rs:1650:1\n",
+            "     |\n",
+            "1650 | pub fn keyed_attr() {}\n",
+            "     | ^^^^^^^^^^^^^^^^^\n",
+        );
+        let normalized = normalize_stderr(raw, &["/repo".to_owned()]);
+        assert!(
+            normalized.contains(
+                "note: defined here\n --> $WORKSPACE/crates/view/src/plan.rs\n  |\n  | pub fn keyed_attr() {}\n  | ^^^^^^^^^^^^^^^^^"
+            ),
+            "{normalized}"
+        );
+
+        let sample_fp = r#"{"deps":[[13478677583248472123,"zenui_ui",false,1636722699554094334],[17497435030832213366,"zenui",false,17713653520363183395]]}"#;
+        let fp = parse_zenui_dep_fingerprint(sample_fp).expect("parse zenui dep fp");
+        assert_eq!(fp, 17713653520363183395);
+        let (le_hex, _) = format_fingerprint_hex(fp);
+        assert_eq!(le_hex, "235d989b068ad3f5");
     }
 }

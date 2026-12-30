@@ -85,21 +85,29 @@ impl BuildEnv {
     }
 
     /// 构造带统一优化环境变量的 `cargo` 命令。
-    pub fn cargo_command(&self, workspace_root: &Path) -> Command {
+    ///
+    /// 当 `nightly_fast` 启用时，经 `rustup run nightly cargo` 绕开外层 `cargo run` 注入到
+    /// PATH 前端的稳定版 `<toolchain>/bin/cargo`，并将产物隔离到 `<target>/nightly-fast`，
+    /// 避免 nightly `.rlib` 污染稳定版共享 `debug/deps/`。
+    pub fn cargo_command(&self, workspace: &Workspace) -> Command {
         let mut cmd = if self.nightly_fast {
-            let mut c = Command::new("cargo");
-            c.arg("+nightly");
+            let mut c = Command::new("rustup");
+            c.args(["run", "nightly", "cargo"]);
             c
         } else {
             Command::new(env!("CARGO"))
         };
-        cmd.current_dir(workspace_root);
+        cmd.current_dir(&workspace.root);
         cmd.env("CARGO_BUILD_JOBS", self.jobs.to_string());
         if !self.keep_debug {
             cmd.env("CARGO_PROFILE_DEV_DEBUG", "0");
             cmd.env("CARGO_PROFILE_TEST_DEBUG", "0");
         }
         if self.nightly_fast {
+            cmd.env(
+                "CARGO_TARGET_DIR",
+                workspace.target_directory.join("nightly-fast"),
+            );
             let existing = std::env::var("RUSTFLAGS").unwrap_or_default();
             let extra = "-Zunstable-options --jobs-frontend=8";
             let merged = if existing.trim().is_empty() {
@@ -111,20 +119,50 @@ impl BuildEnv {
         }
         cmd
     }
+
+    /// 解析与当前门禁工具链严格匹配的 `rustc` 路径，供 `zenui::compile_fail` 复用同版本 rlib。
+    pub fn resolve_rustc(&self) -> Result<PathBuf, String> {
+        if self.nightly_fast {
+            let output = Command::new("rustup")
+                .args(["which", "--toolchain", "nightly", "rustc"])
+                .output()
+                .map_err(|e| format!("无法通过 rustup 查找 nightly rustc：{e}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "查找 nightly rustc 失败：{}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if raw.is_empty() {
+                return Err("rustup which --toolchain nightly rustc 返回空路径".to_owned());
+            }
+            return Ok(PathBuf::from(raw));
+        }
+        if let Some(bin_dir) = Path::new(env!("CARGO")).parent() {
+            let exe = if cfg!(windows) { "rustc.exe" } else { "rustc" };
+            let sibling = bin_dir.join(exe);
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+        Ok(PathBuf::from("rustc"))
+    }
 }
 
 /// 按包名与目标类型归类执行泳道：所有触及 GPU、HWND、DirectComposition 或 UIA 的目标
 /// 全部收口到串行泳道，杜绝显示资源竞争与偶发驱动超时。
-pub fn classify_lane(package: &str, target: &str, kind: &str) -> TestLane {
+///
+/// 对 `zenui-render` 采用 fail-safe 策略：仅明确纯 CPU 的 `scene` 集成测试进入并行无头泳道，
+/// 其余（`lib`、`gpu`、`renderer_probes` 及未来新增目标）默认归入串行 GPU 泳道。
+pub fn classify_lane(package: &str, target: &str, _kind: &str) -> TestLane {
     match package {
         "zenui-windows"
         | "zenui-dx12"
         | "zenui-conformance"
         | "zenui-platform-tests"
         | "zenui-gallery" => TestLane::GpuUiaSerial,
-        "zenui-render" if target == "gpu" || target == "renderer_probes" || kind == "lib" => {
-            TestLane::GpuUiaSerial
-        }
+        "zenui-render" if target != "scene" => TestLane::GpuUiaSerial,
         _ => TestLane::HeadlessParallel,
     }
 }
@@ -150,7 +188,7 @@ pub fn compile_unified_tests(
     build_env: &BuildEnv,
 ) -> Result<CompiledTestPlan, String> {
     let started = Instant::now();
-    let mut cmd = build_env.cargo_command(&workspace.root);
+    let mut cmd = build_env.cargo_command(workspace);
     if build_env.nightly_fast {
         cmd.arg("-Zchecksum-freshness");
     }
@@ -277,10 +315,12 @@ fn extract_package_name(artifact: &serde_json::Value) -> String {
 /// 并发调度无头泳道（Lane A）与串行 GPU/UIA 泳道（Lane B）执行已编译测试二进制。
 pub fn execute_test_lanes(
     workspace: &Workspace,
+    build_env: &BuildEnv,
     plan: &CompiledTestPlan,
     package_filter: Option<&BTreeSet<String>>,
     extra_global_pool_race_runs: usize,
 ) -> Result<Vec<BinaryRunResult>, String> {
+    let rustc_path = build_env.resolve_rustc()?;
     let mut headless: Vec<TestBinary> = Vec::new();
     let mut gpu_serial: Vec<TestBinary> = Vec::new();
 
@@ -348,6 +388,8 @@ pub fn execute_test_lanes(
                         bin,
                         Some(1),
                         plan.zenui_rlib.as_deref(),
+                        &rustc_path,
+                        None,
                         None,
                     ) {
                         Ok(res) => results.lock().expect("results").push(res),
@@ -365,16 +407,20 @@ pub fn execute_test_lanes(
                     let Some(bin) = next else {
                         break;
                     };
-                    let threads = if bin.package == "zenui" && bin.target == "compile_fail" {
+                    let is_compile_fail = bin.package == "zenui" && bin.target == "compile_fail";
+                    let threads = if is_compile_fail {
                         Some(1)
                     } else {
                         Some(per_binary_threads)
                     };
+                    let ui_test_jobs = is_compile_fail.then_some(per_binary_threads);
                     match run_single_binary(
                         workspace,
                         &bin,
                         threads,
                         plan.zenui_rlib.as_deref(),
+                        &rustc_path,
+                        ui_test_jobs,
                         None,
                     ) {
                         Ok(res) => results.lock().expect("results").push(res),
@@ -395,6 +441,8 @@ pub fn execute_test_lanes(
                     bin,
                     None,
                     plan.zenui_rlib.as_deref(),
+                    &rustc_path,
+                    None,
                     Some(&tag),
                 ) {
                     Ok(res) => results.lock().expect("results").push(res),
@@ -414,11 +462,14 @@ pub fn execute_test_lanes(
     Ok(results)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_binary(
     workspace: &Workspace,
     bin: &TestBinary,
     test_threads: Option<usize>,
     zenui_rlib: Option<&Path>,
+    rustc_path: &Path,
+    ui_test_jobs: Option<usize>,
     tag: Option<&str>,
 ) -> Result<BinaryRunResult, String> {
     let label = match tag {
@@ -436,11 +487,14 @@ fn run_single_binary(
     cmd.current_dir(manifest_dir);
     cmd.env("CARGO_MANIFEST_DIR", manifest_dir);
     cmd.env("CARGO_PKG_NAME", &bin.package);
-    if let Some(rlib) = zenui_rlib
-        && bin.package == "zenui"
-        && bin.target == "compile_fail"
-    {
-        cmd.env("ZENUI_UI_TEST_RLIB", rlib);
+    if bin.package == "zenui" && bin.target == "compile_fail" {
+        cmd.env("RUSTC", rustc_path);
+        if let Some(rlib) = zenui_rlib {
+            cmd.env("ZENUI_UI_TEST_RLIB", rlib);
+        }
+        if let Some(jobs) = ui_test_jobs {
+            cmd.env("ZENUI_UI_TEST_JOBS", jobs.to_string());
+        }
     }
     if let Some(threads) = test_threads {
         cmd.arg(format!("--test-threads={threads}"));
@@ -509,6 +563,10 @@ mod tests {
         assert_eq!(
             classify_lane("zenui-render", "scene", "test"),
             TestLane::HeadlessParallel
+        );
+        assert_eq!(
+            classify_lane("zenui-render", "future_gpu_suite", "test"),
+            TestLane::GpuUiaSerial
         );
         assert_eq!(
             classify_lane("zenui-gallery", "zenui_gallery", "lib"),

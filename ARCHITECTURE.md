@@ -77,7 +77,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui-perf` | 固定负载与性能/内存门禁 | `zenui-macro`、`zenui-render`、`zenui-runtime`、`zenui-ui`；serde、serde_json |
 | `zenui-test-support` | 差分 oracle、trace 重放与共享夹具；dev-only | `zenui-core`、`zenui-macro`、`zenui-presentation`、`zenui-runtime`（`test-support` feature） |
 | `zenui-platform-tests` | 真实 Windows 宿主的公共 API E2E harness | `zenui`、`zenui-demo`、`zenui-windows`（`cfg(windows)`） |
-| `xtask` | workspace 维护命令：`gate [--fast|--pr|--ci-mirror]`（统一特征单次编译 + 双泳道并发本地门禁）、`check-architecture`（依赖边、unsafe、文件与分层测试目标预算、最小 consumer）、`check-docs`、`size-report`（行数热点与分层测试目标占用）与离线多后端 AOT 着色器管线 `build-shaders` / `check-shaders [--verify-dxc]`（`--features shaders`） | `zenui-gpu`；`serde`、`serde_json`；可选 `naga`（仅 `shaders` feature 离线编译期） |
+| `xtask` | workspace 维护命令：`gate`（`--fast` / `--pr` / `--ci-mirror`，统一特征单次编译 + 双泳道并发本地门禁）、`check-architecture`（依赖边、unsafe、文件与分层测试目标预算、最小 consumer）、`check-docs`、`size-report`（行数热点与分层测试目标占用）与离线多后端 AOT 着色器管线 `build-shaders` / `check-shaders [--verify-dxc]`（`--features shaders`） | `zenui-gpu`；`serde`、`serde_json`；可选 `naga`（仅 `shaders` feature 离线编译期） |
 
 补充事实：
 

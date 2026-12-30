@@ -68,9 +68,18 @@ fn add(app: &mut Runtime, title: &str) {
     app.submit("Add task").expect("submit");
 }
 
-/// 进程级共享 GPU 上下文租借守卫：复用单一 DX12/wgpu 设备与已编译 PSO，
-/// 同时经进程内互斥锁确保即使调用方未传 `--test-threads=1`，`live_resource_counts`
-/// 等设备级断言也不会因并发用例互相干扰。
+/// 进程内 GPU 设备串行锁：确保即便未传 `--test-threads=1`，共享上下文复用、独立设备探测与
+/// WARP 回退测试也不会并发初始化适配器或干扰 `live_resource_counts` 断言。
+fn serial_gpu_guard() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 进程级共享 GPU 上下文租借守卫：复用单一 DX12/wgpu 设备与已编译 PSO；
+/// 正常路径下所有渲染器与池在 `Drop` 时归还全部句柄，若某用例中途 panic 且遗留手工创建的
+/// 裸设备句柄，后续断言 `LiveResourceCounts::ZERO` 的用例会作为次级失败暴露该泄漏。
 struct SharedGpuContext {
     _guard: std::sync::MutexGuard<'static, ()>,
     context: &'static GpuContext,
@@ -84,13 +93,25 @@ impl std::ops::Deref for SharedGpuContext {
     }
 }
 
+/// 独占新建的隔离 GPU 上下文守卫：仍受 `serial_gpu_guard` 保护，供需验证初始上传环容量等
+/// 严格依赖全新设备状态的单测使用。
+struct FreshGpuContext {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    context: GpuContext,
+}
+
+impl std::ops::Deref for FreshGpuContext {
+    type Target = GpuContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.context
+    }
+}
+
 fn context() -> Option<SharedGpuContext> {
-    static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static SHARED_CONTEXT: std::sync::OnceLock<Option<GpuContext>> = std::sync::OnceLock::new();
 
-    let guard = SERIAL_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = serial_gpu_guard();
     let context = SHARED_CONTEXT
         .get_or_init(|| match GpuContext::new() {
             Ok(context) => Some(context),
@@ -102,6 +123,22 @@ fn context() -> Option<SharedGpuContext> {
         })
         .as_ref()?;
     Some(SharedGpuContext {
+        _guard: guard,
+        context,
+    })
+}
+
+fn fresh_context() -> Option<FreshGpuContext> {
+    let guard = serial_gpu_guard();
+    let context = match GpuContext::new() {
+        Ok(context) => context,
+        Err(error @ (RenderError::NoAdapter | RenderError::NoDevice { .. })) => {
+            eprintln!("skipping GPU test: {error}");
+            return None;
+        }
+        Err(error) => panic!("unexpected GPU context error: {error}"),
+    };
+    Some(FreshGpuContext {
         _guard: guard,
         context,
     })
@@ -1122,6 +1159,7 @@ fn non_srgb_targets_keep_palette_bytes_and_srgb_targets_encode_them() {
 
 #[test]
 fn an_unusable_adapter_is_an_explicit_error() {
+    let _guard = serial_gpu_guard();
     match GpuContext::new() {
         Ok(_) => {}
         Err(RenderError::NoAdapter | RenderError::NoDevice { .. }) => {}

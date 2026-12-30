@@ -33,6 +33,7 @@ pub struct GateOptions {
     pub nightly_fast: bool,
     pub with_doc: bool,
     pub skip_clippy: bool,
+    pub show_help: bool,
     pub jobs: Option<usize>,
 }
 
@@ -45,10 +46,13 @@ impl Default for GateOptions {
             nightly_fast: false,
             with_doc: false,
             skip_clippy: false,
+            show_help: false,
             jobs: None,
         }
     }
 }
+
+const GATE_USAGE: &str = "用法：cargo run -p xtask --locked -- gate [--fast|--pr|--ci-mirror] [--base <ref>] [--jobs <N>] [--with-doc] [--keep-debug] [--skip-clippy] [--nightly-fast]";
 
 struct PhaseTiming {
     name: String,
@@ -57,6 +61,10 @@ struct PhaseTiming {
 
 pub fn run(args: Vec<String>) -> Result<(), String> {
     let options = parse_args(&args)?;
+    if options.show_help {
+        println!("{GATE_USAGE}");
+        return Ok(());
+    }
     let total_started = Instant::now();
     let workspace = metadata::load()?;
     let build_env = BuildEnv::from_flags(options.keep_debug, options.nightly_fast, options.jobs);
@@ -125,7 +133,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             &mut timings,
             "cargo clippy --workspace --all-targets",
             || {
-                let mut cmd = build_env.cargo_command(&workspace.root);
+                let mut cmd = build_env.cargo_command(&workspace);
                 if build_env.nightly_fast {
                     cmd.arg("-Zchecksum-freshness");
                 }
@@ -143,7 +151,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         )?;
     }
 
-    // 5. 单次统一编译全部测试二进制（零特征撕裂，跳过 25 个无测 examples）。
+    // 5. 单次统一编译全部测试二进制（零特征撕裂，跳过无测试的 `examples/`）。
     let package_filter = match options.mode {
         GateMode::Fast if !impact.full_workspace => Some(&impact.affected_packages),
         _ => None,
@@ -168,7 +176,13 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             0
         };
         let sw = Instant::now();
-        let res = execute_test_lanes(&workspace, &plan, package_filter, extra_race_runs)?;
+        let res = execute_test_lanes(
+            &workspace,
+            &build_env,
+            &plan,
+            package_filter,
+            extra_race_runs,
+        )?;
         let lane_a = res
             .iter()
             .filter(|r| r.lane == TestLane::HeadlessParallel)
@@ -184,10 +198,10 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         res
     };
 
-    // 7. 文档测试与 Rustdoc（`--pr` 按变更触发，`--ci-mirror` / `--with-doc` 强制执行）。
+    // 7. 文档测试（`--pr`/`--ci-mirror` 必跑）与 Rustdoc（`--pr` 按变更触发，`--ci-mirror`/`--with-doc` 必跑）。
     if options.mode != GateMode::Fast {
         run_phase(&mut timings, "cargo test --workspace --doc", || {
-            let mut cmd = build_env.cargo_command(&workspace.root);
+            let mut cmd = build_env.cargo_command(&workspace);
             cmd.args(["test", "--workspace", "--doc", "--locked"]);
             run_command_status("cargo test --doc", &mut cmd)
         })?;
@@ -197,7 +211,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         || (options.mode == GateMode::Pr && impact.touches_docs_or_public_api);
     if need_rustdoc {
         run_phase(&mut timings, "cargo doc --workspace --no-deps", || {
-            let mut cmd = build_env.cargo_command(&workspace.root);
+            let mut cmd = build_env.cargo_command(&workspace);
             cmd.env("RUSTDOCFLAGS", "-D warnings");
             cmd.args(["doc", "--workspace", "--no-deps", "--locked"]);
             run_command_status("cargo doc", &mut cmd)
@@ -218,7 +232,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             ]);
             run_command_status("template fmt", &mut fmt_cmd)?;
 
-            let mut clippy_cmd = build_env.cargo_command(&workspace.root);
+            let mut clippy_cmd = build_env.cargo_command(&workspace);
             clippy_cmd.args([
                 "clippy",
                 "--manifest-path",
@@ -232,7 +246,7 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             ]);
             run_command_status("template clippy", &mut clippy_cmd)?;
 
-            let mut test_cmd = build_env.cargo_command(&workspace.root);
+            let mut test_cmd = build_env.cargo_command(&workspace);
             test_cmd.args([
                 "test",
                 "--manifest-path",
@@ -244,24 +258,51 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         })?;
     }
     if options.mode == GateMode::CiMirror || impact.touches_shaders {
-        run_phase(&mut timings, "xtask check-shaders", || {
-            // 使用独立子目录编译带 `shaders` 特征的 xtask，避免 Windows 上覆盖正在运行的
-            // `target/debug/xtask.exe` 触发 `Access is denied`，同时持久化 `naga` 热缓存。
-            let shader_target_dir = workspace.target_directory.join("xtask-shaders");
-            let mut cmd = build_env.cargo_command(&workspace.root);
-            cmd.env("CARGO_TARGET_DIR", &shader_target_dir);
-            cmd.args([
-                "run",
-                "--locked",
-                "-p",
-                "xtask",
-                "--features",
-                "shaders",
-                "--",
-                "check-shaders",
-            ]);
-            run_command_status("check-shaders", &mut cmd)
-        })?;
+        run_phase(
+            &mut timings,
+            "xtask shaders clippy/test/check-shaders",
+            || {
+                // 使用独立子目录编译带 `shaders` 特征的 xtask，避免 Windows 上覆盖正在运行的
+                // `target/debug/xtask.exe` 触发 `Access is denied`，同时持久化 `naga` 热缓存。
+                let shader_target_dir = workspace.target_directory.join("xtask-shaders");
+                if !options.skip_clippy {
+                    let mut clippy_cmd = build_env.cargo_command(&workspace);
+                    clippy_cmd.env("CARGO_TARGET_DIR", &shader_target_dir);
+                    clippy_cmd.args([
+                        "clippy",
+                        "--locked",
+                        "-p",
+                        "xtask",
+                        "--features",
+                        "shaders",
+                        "--all-targets",
+                        "--",
+                        "-D",
+                        "warnings",
+                    ]);
+                    run_command_status("xtask shaders clippy", &mut clippy_cmd)?;
+                }
+
+                let mut test_cmd = build_env.cargo_command(&workspace);
+                test_cmd.env("CARGO_TARGET_DIR", &shader_target_dir);
+                test_cmd.args(["test", "--locked", "-p", "xtask", "--features", "shaders"]);
+                run_command_status("xtask shaders test", &mut test_cmd)?;
+
+                let mut cmd = build_env.cargo_command(&workspace);
+                cmd.env("CARGO_TARGET_DIR", &shader_target_dir);
+                cmd.args([
+                    "run",
+                    "--locked",
+                    "-p",
+                    "xtask",
+                    "--features",
+                    "shaders",
+                    "--",
+                    "check-shaders",
+                ]);
+                run_command_status("check-shaders", &mut cmd)
+            },
+        )?;
     }
 
     print_summary(&timings, total_started.elapsed(), &binary_results);
@@ -297,10 +338,7 @@ pub fn parse_args(args: &[String]) -> Result<GateOptions, String> {
                 opts.jobs = Some(parsed);
             }
             "-h" | "--help" => {
-                return Err(
-                    "用法：cargo run -p xtask --locked -- gate [--fast|--pr|--ci-mirror] [--base <ref>] [--jobs <N>] [--with-doc] [--keep-debug] [--skip-clippy] [--nightly-fast]"
-                        .to_owned(),
-                );
+                opts.show_help = true;
             }
             other => {
                 return Err(format!(
@@ -408,7 +446,7 @@ fn run_git_diff_check(root: &Path, base: Option<&str>) -> Result<(), String> {
     if !cached_status.success() {
         return Err("git diff --cached --check 发现暂存区尾随空白或冲突标记".to_owned());
     }
-    if let Some(base_ref) = impact::resolve_base_ref(root, base) {
+    if let Some(base_ref) = impact::resolve_base_ref(root, base)? {
         let range = format!("{base_ref}...HEAD");
         let branch_status = Command::new("git")
             .arg("-C")
@@ -471,6 +509,12 @@ mod tests {
         assert_eq!(parsed.jobs, Some(10));
         assert!(parsed.skip_clippy);
         assert!(parsed.nightly_fast);
+    }
+
+    #[test]
+    fn parses_help_flag_as_ok() {
+        let parsed = parse_args(&["--help".to_owned()]).expect("--help succeeds");
+        assert!(parsed.show_help);
     }
 
     #[test]

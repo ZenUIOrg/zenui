@@ -42,14 +42,8 @@ impl ImpactReport {
                     || p.starts_with("crates/style/")
                     || p.starts_with("crates/tailwind/")
             });
-        let touches_shaders = changed_files.iter().any(|p| {
-            p.starts_with("crates/render/shaders/")
-                || p.starts_with("xtask/src/shaders")
-                || p == "crates/render/src/gpu/aot_shaders.rs"
-        });
-        let touches_template = changed_files
-            .iter()
-            .any(|p| p.starts_with("templates/minimal-app/"));
+        let touches_shaders = changed_files.iter().any(|p| is_shader_path(p));
+        let touches_template = changed_files.iter().any(|p| is_template_trigger_path(p));
         let touches_docs_or_public_api = changed_files.is_empty()
             || changed_files
                 .iter()
@@ -71,7 +65,8 @@ impl ImpactReport {
 pub fn collect_changed_files(root: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
     let mut files = BTreeSet::new();
 
-    if let Some(base_ref) = resolve_base_ref(root, base) {
+    if let Some(base_ref) = resolve_base_ref(root, base)? {
+        // 显式关闭重命名折叠，确保跨 crate 移动文件时源路径与目标路径同时进入影响面。
         let output = Command::new("git")
             .arg("-C")
             .arg(root)
@@ -79,17 +74,22 @@ pub fn collect_changed_files(root: &Path, base: Option<&str>) -> Result<Vec<Stri
                 "-c",
                 "core.quotepath=false",
                 "diff",
+                "--no-renames",
                 "--name-only",
                 &format!("{base_ref}...HEAD"),
             ])
             .output()
             .map_err(|e| format!("运行 git diff 失败：{e}"))?;
-        if output.status.success() {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    files.insert(trimmed.replace('\\', "/"));
-                }
+        if !output.status.success() {
+            return Err(format!(
+                "git diff {base_ref}...HEAD 失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                files.insert(trimmed.replace('\\', "/"));
             }
         }
     }
@@ -134,22 +134,42 @@ fn unquote_git_path(raw: &str) -> String {
     raw.trim_matches('"').replace('\\', "/")
 }
 
-pub(super) fn resolve_base_ref(root: &Path, explicit: Option<&str>) -> Option<String> {
-    if let Some(base) = explicit {
-        return Some(base.to_owned());
-    }
-    for candidate in ["origin/main", "main", "HEAD~1"] {
-        let ok = Command::new("git")
+pub(super) fn resolve_base_ref(
+    root: &Path,
+    explicit: Option<&str>,
+) -> Result<Option<String>, String> {
+    let has_merge_base = |candidate: &str| -> bool {
+        let ref_ok = Command::new("git")
             .arg("-C")
             .arg(root)
             .args(["rev-parse", "--verify", "--quiet", candidate])
             .output()
             .is_ok_and(|o| o.status.success());
-        if ok {
-            return Some(candidate.to_owned());
+        if !ref_ok {
+            return false;
+        }
+        Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["merge-base", candidate, "HEAD"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+
+    if let Some(base) = explicit {
+        if has_merge_base(base) {
+            return Ok(Some(base.to_owned()));
+        }
+        return Err(format!(
+            "无效的 --base 引用 `{base}`：引用不存在或与 HEAD 无共同 merge-base"
+        ));
+    }
+    for candidate in ["origin/main", "main", "HEAD~1"] {
+        if has_merge_base(candidate) {
+            return Ok(Some(candidate.to_owned()));
         }
     }
-    None
+    Ok(None)
 }
 
 /// 基于工作区元数据和变更路径列表计算精确反向依赖闭包。
@@ -159,14 +179,8 @@ pub fn compute_impact(workspace: &Workspace, changed_files: Vec<String>) -> Impa
     }
 
     let docs_only = changed_files.iter().all(|path| is_doc_only_path(path));
-    let touches_shaders = changed_files.iter().any(|p| {
-        p.starts_with("crates/render/shaders/")
-            || p.starts_with("xtask/src/shaders")
-            || p == "crates/render/src/gpu/aot_shaders.rs"
-    });
-    let touches_template = changed_files
-        .iter()
-        .any(|p| p.starts_with("templates/minimal-app/"));
+    let touches_shaders = changed_files.iter().any(|p| is_shader_path(p));
+    let touches_template = changed_files.iter().any(|p| is_template_trigger_path(p));
     let touches_docs_or_public_api = changed_files
         .iter()
         .any(|p| p.ends_with(".rs") && !p.contains("/tests/") && !p.ends_with("_tests.rs"));
@@ -214,13 +228,8 @@ pub fn compute_impact(workspace: &Workspace, changed_files: Vec<String>) -> Impa
     let mut roots = BTreeSet::new();
     let mut unknown_code_path = false;
     for path in &changed_files {
-        if path.starts_with("templates/") {
-            if workspace.package("zenui-conformance").is_some() {
-                roots.insert("zenui-conformance".to_owned());
-            }
-            continue;
-        }
         if is_doc_only_path(path)
+            || path.starts_with("templates/")
             || path.starts_with(".github/")
             || path.starts_with(".agents/")
             || path.starts_with(".claude/")
@@ -264,6 +273,22 @@ fn is_doc_only_path(path: &str) -> bool {
     path.ends_with(".md")
         || path.starts_with("docs/")
         || matches!(path, "LICENSE-MIT" | "LICENSE-APACHE")
+}
+
+/// 生产 WGSL 源码位于 `crates/render/src/gpu/*.wgsl`，清单与制品位于 `crates/render/shaders/`，
+/// 绑定契约位于 `crates/gpu/src/shader_bundle.rs`，离线编译管线位于 `xtask/src/shaders*.rs`。
+fn is_shader_path(path: &str) -> bool {
+    path.starts_with("crates/render/shaders/")
+        || path.ends_with(".wgsl")
+        || path.starts_with("xtask/src/shaders")
+        || path == "crates/render/src/gpu/aot_shaders.rs"
+        || path == "crates/gpu/src/shader_bundle.rs"
+}
+
+/// 独立模板自身与 `workspace_drift.rs` 断言对齐的根清单/工具链文件均触发模板检查。
+fn is_template_trigger_path(path: &str) -> bool {
+    path.starts_with("templates/minimal-app/")
+        || matches!(path, "Cargo.toml" | "rust-toolchain.toml")
 }
 
 /// 沿工作区全部依赖边（正常、build、dev）计算 `roots` 的传递反向闭包。
@@ -365,15 +390,37 @@ mod tests {
     }
 
     #[test]
-    fn template_edit_includes_conformance_drift_check() {
+    fn template_edit_triggers_template_phase_without_spurious_workspace_roots() {
         let ws = mock_workspace();
         let report = compute_impact(&ws, vec!["templates/minimal-app/Cargo.toml".to_owned()]);
         assert!(!report.docs_only);
         assert!(report.touches_template);
-        assert_eq!(
-            report.affected_packages,
-            BTreeSet::from(["zenui-conformance".to_owned()])
-        );
+        assert!(report.affected_packages.is_empty());
+    }
+
+    #[test]
+    fn wgsl_and_shader_bundle_edits_trigger_shader_checks() {
+        let ws = mock_workspace();
+        let wgsl = compute_impact(&ws, vec!["crates/render/src/gpu/sdf_quad.wgsl".to_owned()]);
+        assert!(wgsl.touches_shaders);
+        let bundle = compute_impact(&ws, vec!["crates/gpu/src/shader_bundle.rs".to_owned()]);
+        assert!(bundle.touches_shaders);
+        let full_wgsl =
+            ImpactReport::full(&ws, vec!["crates/render/src/gpu/slug_text.wgsl".to_owned()]);
+        assert!(full_wgsl.touches_shaders);
+    }
+
+    #[test]
+    fn root_manifest_and_toolchain_changes_trigger_full_workspace_and_template() {
+        let ws = mock_workspace();
+        let cargo_report = compute_impact(&ws, vec!["Cargo.toml".to_owned()]);
+        assert!(cargo_report.full_workspace);
+        assert!(cargo_report.touches_template);
+        assert_eq!(cargo_report.affected_packages.len(), ws.packages.len());
+
+        let tc_report = compute_impact(&ws, vec!["rust-toolchain.toml".to_owned()]);
+        assert!(tc_report.full_workspace);
+        assert!(tc_report.touches_template);
     }
 
     #[test]

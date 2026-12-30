@@ -117,6 +117,20 @@ fn dev_profiles_match_the_root_workspace() {
 }
 
 #[test]
+fn dev_ui_profile_matches_the_root_workspace() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+    let template = normalized(Path::new("Cargo.toml"));
+    let root_manifest = normalized(&root.join("Cargo.toml"));
+    assert_eq!(
+        profiles(&template, "dev-ui"),
+        profiles(&root_manifest, "dev-ui"),
+        "templates/minimal-app dev-ui profile drifted from the root workspace"
+    );
+}
+
+#[test]
 fn release_profile_matches_the_root_workspace() {
     let Some(root) = repo_root() else {
         return;

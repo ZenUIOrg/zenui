@@ -16,12 +16,12 @@ description: >-
 
 同一时刻只运行一个 `cargo` / `xtask gate` 进程：
 
-- **日常提交前快检（仅测 `git diff` 反向依赖闭包，约 20–60 秒）**：
+- **日常提交前快检（统一特征全仓增量编译与 clippy，仅执行 `git diff` 反向依赖闭包内的测试；热缓存且不触及宿主上游时约 20–60 秒）**：
   ```powershell
   $env:CARGO_TARGET_DIR = 'E:/code/zenui-targets/main'
   cargo run -p xtask --locked -- gate --fast
   ```
-- **推 PR / 更新 PR 前全量门禁（单次统一编译 + 无头并发 ∥ GPU/UIA 串行，约 2–4 分钟）**：
+- **推 PR / 更新 PR 前全量门禁（单次统一编译 + 无头并发 ∥ GPU/UIA 串行，热缓存约 3–4 分钟）**：
   ```powershell
   $env:CARGO_TARGET_DIR = 'E:/code/zenui-targets/main'
   cargo run -p xtask --locked -- gate --pr
@@ -37,14 +37,14 @@ description: >-
 1. `cargo fmt --all -- --check`、`typos`、`git diff --check`（工作树 + 分支提交）
 2. 进程内零启动开销执行 `check-docs` 与 `check-architecture`（含依赖边、unsafe、预算与最小 consumer）
 3. `cargo clippy --workspace --all-targets --locked -- -D warnings`（统一 `--workspace` 特征图）
-4. 单次统一编译 `cargo test --workspace --locked --lib --bins --tests --no-run`（自动设 `CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`、`CARGO_BUILD_JOBS=12` 缺省值，跳过 25 个无测 `examples/`）
+4. 单次统一编译 `cargo test --workspace --locked --lib --bins --tests --no-run`（自动设 `CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`、`CARGO_BUILD_JOBS=12` 缺省值，跳过无测试的 `examples/`）
 5. **双泳道并发执行已编译测试二进制**：
-   - **无头泳道（Lane A）**：多二进制并发运行进程内 `libtest` 与零依赖并行 `compile_fail`（直接注入精确 `ZENUI_UI_TEST_RLIB`）；触及 `zenui-css` / `zenui-style` / `zenui-tailwind` 时复用同一可执行文件自动追加 2 轮默认多线程竞态复跑（0 秒重编）；
-   - **GPU/UIA 串行泳道（Lane B）**：严格单二进制 `--test-threads=1` 串行运行 `zenui-windows`、`zenui-dx12`、`zenui-render`（`lib`/`gpu`/`renderer_probes`）、`zenui-gallery`、`zenui-conformance`、`zenui-platform-tests`，充分复用进程内共享 DX12 设备与 PSO 缓存。
-6. `cargo test --workspace --doc --locked` 与按需 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`（`--with-doc` 或 `--ci-mirror` 强制执行）
-7. 触及 `templates/minimal-app` 时自动运行模板测试；触及着色器源码/管线时自动运行 `cargo run -p xtask --features shaders --locked -- check-shaders`。
+   - **无头泳道（Lane A）**：多二进制并发运行进程内 `libtest` 与零依赖并行 `compile_fail`（直接注入精确 `ZENUI_UI_TEST_RLIB`、`RUSTC` 与受控并发度 `ZENUI_UI_TEST_JOBS`）；触及 `zenui-css` / `zenui-style` / `zenui-tailwind` 时复用同一可执行文件自动追加 2 轮默认多线程竞态复跑（0 秒重编）；
+   - **GPU/UIA 串行泳道（Lane B）**：严格单二进制 `--test-threads=1` 串行运行 `zenui-windows`、`zenui-dx12`、`zenui-render`（除纯 CPU `scene` 外的全部目标，fail-safe）、`zenui-gallery`、`zenui-conformance`、`zenui-platform-tests`，充分复用进程内共享 DX12 设备与 PSO 缓存。
+6. `cargo test --workspace --doc --locked`（`--pr` / `--ci-mirror` 必跑）与按需 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`（`--with-doc` 或 `--ci-mirror` 强制执行）
+7. 触及 `templates/minimal-app`、根 `Cargo.toml` 或 `rust-toolchain.toml` 时自动运行模板 `fmt` / `clippy` / `test`（含 `workspace_drift`）；触及着色器源码（`crates/render/src/gpu/*.wgsl`、`crates/render/shaders/`、`crates/gpu/src/shader_bundle.rs`、`xtask/src/shaders*`）时自动在隔离目标目录运行 `xtask --features shaders` 的 `clippy`、`test` 与 `check-shaders`。
 
-可选提速参数：本地纯开发内环可加 `--nightly-fast`（启用 `+nightly` 多线程前端 `--jobs-frontend=8` + `-Z checksum-freshness`）；推 PR 最终验证固定使用默认锁定工具链 `1.99.1`。
+可选提速参数：本地纯开发内环可加 `--nightly-fast`（经 `rustup run nightly cargo` 启用多线程前端 `--jobs-frontend=8` + `-Z checksum-freshness`，产物隔离于 `<target>/nightly-fast`）；推 PR 最终验证固定使用默认锁定工具链 `1.99.1`。
 
 仅改文档时，`xtask gate --pr` 会自动命中 docs-only 快速通道（仅跑 `check-docs`、`typos` 与 `git diff --check`）。
 
