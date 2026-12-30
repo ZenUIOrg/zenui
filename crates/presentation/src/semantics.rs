@@ -1115,6 +1115,19 @@ impl TextEditState {
         self.selection
     }
 
+    /// 非空选择区间（`start < end`）；未选择或折叠为 `Some((c, c))` 时返回 `None`。
+    pub const fn non_empty_selection(&self) -> Option<(usize, usize)> {
+        match self.selection {
+            Some((start, end)) if start < end => Some((start, end)),
+            _ => None,
+        }
+    }
+
+    /// 是否存在非空选择区间（`start < end`）。
+    pub const fn has_non_empty_selection(&self) -> bool {
+        self.non_empty_selection().is_some()
+    }
+
     /// 组合中的 preedit 文本；未组合时为 `None`。
     pub fn preedit(&self) -> Option<&str> {
         self.preedit.as_deref()

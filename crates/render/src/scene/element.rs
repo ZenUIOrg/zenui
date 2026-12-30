@@ -92,9 +92,17 @@ pub struct SceneElement {
     pub(super) text_origin: Point,
     pub(super) translated_text: OnceLock<Arc<[TextRun]>>,
     pub(super) caret_stops: Option<Arc<[CaretStop]>>,
+    /// 视觉行内各可见字符簇的水平区间与值字符偏移（来自 Parley 视觉簇，供精确双击选词）。
+    pub(super) char_spans: Option<Arc<[CharSpan]>>,
     /// 显示映射下的词区间（值字符偏移，半开、按逻辑顺序）。空白与硬换行
     /// 不属于任何词；截断后的隐藏后缀不产生词。非文本输入或空值时为 `None`。
     pub(super) word_ranges: Option<Arc<[(usize, usize)]>>,
+    /// 逻辑段落区间（相邻硬换行之间，值字符偏移半开、不含硬换行字符，与整形保留的 `\n`/`\r\n`/`\r` 同源）。
+    pub(super) paragraph_ranges: Option<Arc<[(usize, usize)]>>,
+    /// 文本输入合法值字符长度（占位符或非文本输入为 0）；用于截断后缀与 CRLF 内部的边界校验。
+    pub(super) caret_value_len: usize,
+    /// 是否为多行 `<text-input>`（决定点击末行下方空白时是否直接落到文档末尾）。
+    pub(super) multiline_input: bool,
     pub(super) placement: Option<ResolvedPlacement>,
     /// 存活 `<overlay>` 的框架、解析放置与最终测量上限快照，供退出幽灵复现与存活态完全一致的布局。
     pub(super) overlay_ghost_state: Option<OverlayGhostState>,
@@ -125,10 +133,25 @@ pub struct SceneElement {
 }
 
 /// 显示文本的一个字符边界；`value_index` 已换算回编辑器的字符偏移。
+///
+/// `caret` 是紧贴字体内容盒的光标矩形；`line_top..line_bottom` 是所在视觉行的完整行框
+/// 纵向区间，供垂直优先命中测试无盲区定位目标行。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CaretStop {
     pub(super) value_index: usize,
     pub(super) caret: Rect,
+    pub(super) line_top: f32,
+    pub(super) line_bottom: f32,
+}
+
+/// 单个可见字符簇在元素本地坐标下的水平区间与值字符偏移（跳过硬换行与截断后缀）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CharSpan {
+    pub(super) line_top: f32,
+    pub(super) line_bottom: f32,
+    pub(super) x0: f32,
+    pub(super) x1: f32,
+    pub(super) value_index: usize,
 }
 
 impl SceneElement {
@@ -372,29 +395,68 @@ impl SceneElement {
         self.image.as_deref()
     }
 
-    /// 文本输入内离场景坐标 `point` 最近的字符边界；其他元素或奇异变换返回 `None`。
+    /// 文本输入内场景坐标 `point` 对应的字符边界；其他元素或奇异变换返回 `None`。
     ///
-    /// 组合中的 preedit 不属于 value，落在 preedit 内的点击夹到组合起点。
+    /// 采用标准“先行后列”（垂直优先）命中规则，而非 2D 欧氏距离：
+    /// - 落在某视觉行纵向范围内时，只在该行内寻找水平最近停靠位，绝不误跳到上方/下方更长行；
+    /// - 多行输入点击末行下方空白时直接落到文档末尾；拖到元素顶边之上时落到文档开头；
+    /// - 单行输入在上下内边距点击时仍按水平位置落到唯一行；
+    /// - 组合中的 preedit 不属于 value，落在 preedit 内的点击夹到组合起点。
     pub fn caret_index(&self, point: Point) -> Option<usize> {
         let local_point = self.scene_to_local(point)?;
         let stops = self.caret_stops.as_ref()?;
-        stops
-            .iter()
-            .min_by(|left, right| {
-                caret_distance(left.caret, local_point)
-                    .total_cmp(&caret_distance(right.caret, local_point))
-            })
-            .map(|stop| stop.value_index)
+        super::caret::hit_caret_stop(
+            stops,
+            self.char_spans.as_deref(),
+            local_point,
+            self.multiline_input,
+        )
+        .map(|hit| hit.caret_index)
     }
 
-    /// 值偏移处在元素本地坐标系下的 caret 几何（供多行视觉行导航 [`Scene::caret_motion`] 使用）。
-    pub(super) fn local_caret_at_value(&self, value_index: usize) -> Option<Rect> {
-        self.caret_stops
-            .as_ref()?
+    /// 文本输入内场景坐标 `point` 实际覆盖的字符索引与边界命中结果（供精确双击选词复用）。
+    pub(super) fn caret_hit(&self, point: Point) -> Option<super::caret::CaretHit> {
+        let local_point = self.scene_to_local(point)?;
+        let stops = self.caret_stops.as_ref()?;
+        super::caret::hit_caret_stop(
+            stops,
+            self.char_spans.as_deref(),
+            local_point,
+            self.multiline_input,
+        )
+    }
+
+    /// 值偏移处在元素本地坐标系下的 caret stop（供多行视觉行导航 [`Scene::caret_motion`] 与 [`Scene::line_range`] 使用）。
+    ///
+    /// 超过 `caret_value_len` 的越界偏移返回 `None`；落在被截断隐藏后缀或 CRLF 内部的合法偏移
+    /// 回落到其前最近可见停靠位，保持程序查询、UIA 与视觉停靠的一致性。
+    pub(super) fn local_caret_stop_at_value(&self, value_index: usize) -> Option<CaretStop> {
+        if value_index > self.caret_value_len {
+            return None;
+        }
+        let stops = self.caret_stops.as_ref()?;
+        stops
             .iter()
             .filter(|stop| stop.value_index == value_index)
+            .min_by(|left, right| left.caret.x.total_cmp(&right.caret.x))
+            .copied()
+            .or_else(|| {
+                stops
+                    .iter()
+                    .filter(|stop| stop.value_index <= value_index)
+                    .max_by(|left, right| {
+                        left.value_index
+                            .cmp(&right.value_index)
+                            .then_with(|| right.caret.x.total_cmp(&left.caret.x))
+                    })
+                    .copied()
+            })
+    }
+
+    /// 值偏移处在元素本地坐标系下的 caret 几何。
+    pub(super) fn local_caret_at_value(&self, value_index: usize) -> Option<Rect> {
+        self.local_caret_stop_at_value(value_index)
             .map(|stop| stop.caret)
-            .min_by(|left, right| left.x.total_cmp(&right.x))
     }
 
     /// 值偏移处经过变换后的场景坐标 caret 几何；IME 组合窗口用它对齐 preedit 起点。
@@ -402,18 +464,6 @@ impl SceneElement {
         let local = self.local_caret_at_value(value_index)?;
         Some(self.world_transform.map_rect(local))
     }
-}
-
-fn caret_distance(caret: Rect, point: Point) -> f32 {
-    let dx = point.x - caret.x;
-    let dy = if point.y < caret.y {
-        caret.y - point.y
-    } else if point.y > caret.bottom() {
-        point.y - caret.bottom()
-    } else {
-        0.0
-    };
-    dx * dx + dy * dy
 }
 
 /// 一次命中的元素层级；路径按“最深命中 → 根”排列。

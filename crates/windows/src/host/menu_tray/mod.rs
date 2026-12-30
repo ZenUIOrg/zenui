@@ -308,6 +308,7 @@ impl Host {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
             });
+            let _ = self.sync_native_window_focus();
         }
         self.focus_after_sync = true;
         Ok(())
@@ -840,20 +841,25 @@ impl Host {
     /// 指针移动重新建立 hover。
     pub(super) fn menu_loop_entered(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
         self.in_message_batch = false;
+        let active = window.active_pointer.take().is_some();
         let pressed = window.pressed.take().is_some();
+        let text_drag = window.text_drag.take().is_some();
         let dragging = self.abort_scrollbar_drag(window);
         let hovered = window.hovered.take().is_some();
         window.pointer = None;
+        window.hover_pointer = None;
         window.pointer_buttons = PointerButtons::NONE;
         window.tracking_leave = false;
         window.hover_convergence.reset();
-        if pressed || dragging {
+        if active || pressed || text_drag || dragging {
             window.release_capture = true;
         }
+        let _ = self.runtime.release_pointer_capture_of(window.ctx);
         let composing = self.cancel_compositions(window)?;
-        if pressed || dragging || hovered || composing {
+        if active || pressed || text_drag || dragging || hovered || composing {
             window.paint_requested = true;
         }
+        self.refresh_cursor(window);
         Ok(())
     }
 }

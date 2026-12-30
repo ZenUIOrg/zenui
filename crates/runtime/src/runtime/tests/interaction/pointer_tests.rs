@@ -576,3 +576,306 @@ fn hiding_the_window_releases_capture_and_hover() {
         "hiding cleared the hover path and the empty move adds no enter"
     );
 }
+
+#[test]
+fn foreign_pointer_move_preserves_capture_hover_and_foreign_cancel_preserves_pan_gesture() {
+    let leaves_a = Rc::new(Cell::new(0usize));
+    let enters_b = Rc::new(Cell::new(0usize));
+    let pan_cancels = Rc::new(Cell::new(0usize));
+    let pan_moves = Rc::new(Cell::new(0usize));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    let lost_cap = Rc::new(Cell::new(0usize));
+    let lost_cap_h = Rc::clone(&lost_cap);
+    app.mount({
+        let leaves_a = Rc::clone(&leaves_a);
+        let enters_b = Rc::clone(&enters_b);
+        let pan_cancels = Rc::clone(&pan_cancels);
+        let pan_moves = Rc::clone(&pan_moves);
+        move || {
+            let leaves_a = Rc::clone(&leaves_a);
+            let enters_b = Rc::clone(&enters_b);
+            let pan_cancels = Rc::clone(&pan_cancels);
+            let pan_moves = Rc::clone(&pan_moves);
+            let lost_cap_h = Rc::clone(&lost_cap_h);
+            let target_a = element_ref();
+            let down_cap = target_a;
+            let up_rel = target_a;
+            view! {
+                <view>
+                    <view
+                        ref={target_a}
+                        aria:label="box-a"
+                        on:pointerdown={move |_event: &mut PointerEvent| {
+                            let _ = down_cap.capture_pointer();
+                        }}
+                        on:pointerup={move |_event: &mut PointerEvent| {
+                            let _ = up_rel.release_pointer();
+                        }}
+                        on:lostpointercapture={move |_event: &mut PointerEvent| {
+                            lost_cap_h.set(lost_cap_h.get() + 1);
+                        }}
+                        on:pointerleave={move |_event: &mut PointerEvent| {
+                            leaves_a.set(leaves_a.get() + 1);
+                        }}
+                        on:panmove={move |_event: &mut GestureEvent| {
+                            pan_moves.set(pan_moves.get() + 1);
+                        }}
+                        on:pancancel={move |_event: &mut GestureEvent| {
+                            pan_cancels.set(pan_cancels.get() + 1);
+                        }}
+                    >"A"</view>
+                    <view
+                        aria:label="box-b"
+                        on:pointerenter={move |_event: &mut PointerEvent| {
+                            enters_b.set(enters_b.get() + 1);
+                        }}
+                    >"B"</view>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+    let a = labelled(&app, "box-a");
+    let b = labelled(&app, "box-b");
+    let rect_a = Rect::new(0.0, 0.0, 100.0, 60.0);
+    let rect_b = Rect::new(0.0, 80.0, 100.0, 60.0);
+
+    // 指针 1 按下 box-a 并捕获，同时拖过阈值激活 pan 手势。
+    down(&mut app, a, rect_a, PointerType::Mouse, 1);
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            1,
+            PointerType::Mouse,
+            Point::new(40.0, 20.0),
+        )
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+    )
+    .expect("pan start");
+
+    // 异指针 2（无论 primary=true/false）在 box-a 按下/抬起：不得覆盖或释放指针 1 的捕获。
+    for primary in [false, true] {
+        app.dispatch_pointer(
+            PointerInput::new(
+                PointerEventKind::Down,
+                2,
+                PointerType::Touch,
+                Point::new(10.0, 10.0),
+            )
+            .with_primary(primary)
+            .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+        )
+        .expect("foreign down on cap");
+        app.dispatch_pointer(
+            PointerInput::new(
+                PointerEventKind::Up,
+                2,
+                PointerType::Touch,
+                Point::new(10.0, 10.0),
+            )
+            .with_primary(primary)
+            .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+        )
+        .expect("foreign up on cap");
+    }
+    assert_eq!(
+        lost_cap.get(),
+        0,
+        "foreign pointer down/up must not steal or release capture"
+    );
+
+    // 异指针 2（哪怕 primary=true）移动到 box-b：捕获期间不得触发 box-a leave 或 box-b enter。
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            2,
+            PointerType::Touch,
+            Point::new(20.0, 100.0),
+        )
+        .with_primary(true)
+        .with_hit_path(Some(HitPath::new(vec![level(b, rect_b)]))),
+    )
+    .expect("foreign move");
+    assert_eq!(
+        leaves_a.get(),
+        0,
+        "foreign move must not fire leave during tree capture"
+    );
+    assert_eq!(
+        enters_b.get(),
+        0,
+        "foreign move must not fire enter during tree capture"
+    );
+
+    // 异指针 2 取消不得打断指针 1 正在进行的 pan 会话。
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Cancel,
+            2,
+            PointerType::Touch,
+            Point::new(20.0, 100.0),
+        )
+        .with_primary(false)
+        .with_hit_path(Some(HitPath::new(vec![level(b, rect_b)]))),
+    )
+    .expect("foreign cancel");
+    assert_eq!(
+        pan_cancels.get(),
+        0,
+        "foreign pointer cancel must not emit PanCancel"
+    );
+
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            1,
+            PointerType::Mouse,
+            Point::new(60.0, 20.0),
+        )
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+    )
+    .expect("pan continues");
+    assert!(
+        pan_moves.get() >= 1,
+        "pointer 1 pan gesture must continue after foreign cancel"
+    );
+}
+
+#[test]
+fn pointer_down_replaces_capture_by_pointer_id_for_secondary_blank_and_foreign_sequences() {
+    let lost_a = Rc::new(Cell::new(0usize));
+    let lost_b = Rc::new(Cell::new(0usize));
+    let moves_a = Rc::new(Cell::new(0usize));
+    let moves_b = Rc::new(Cell::new(0usize));
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount({
+        let lost_a = Rc::clone(&lost_a);
+        let lost_b = Rc::clone(&lost_b);
+        let moves_a = Rc::clone(&moves_a);
+        let moves_b = Rc::clone(&moves_b);
+        move || {
+            let lost_a = Rc::clone(&lost_a);
+            let lost_b = Rc::clone(&lost_b);
+            let moves_a = Rc::clone(&moves_a);
+            let moves_b = Rc::clone(&moves_b);
+            let ref_a = element_ref();
+            let ref_b = element_ref();
+            let cap_a = ref_a;
+            let cap_b = ref_b;
+            view! {
+                <view>
+                    <view
+                        ref={ref_a}
+                        aria:label="box-a"
+                        on:pointerdown={move |event: &mut PointerEvent| {
+                            if event.button() == Some(MouseButton::Secondary)
+                                || event.pointer_id() == 3
+                            {
+                                let _ = cap_a.capture_pointer();
+                            }
+                        }}
+                        on:pointermove={move |_event: &mut PointerEvent| {
+                            moves_a.set(moves_a.get() + 1);
+                        }}
+                        on:lostpointercapture={move |_event: &mut PointerEvent| {
+                            lost_a.set(lost_a.get() + 1);
+                        }}
+                    >"A"</view>
+                    <view
+                        ref={ref_b}
+                        aria:label="box-b"
+                        on:pointerdown={move |event: &mut PointerEvent| {
+                            if event.pointer_id() == 2 {
+                                let _ = cap_b.capture_pointer();
+                            }
+                        }}
+                        on:pointermove={move |_event: &mut PointerEvent| {
+                            moves_b.set(moves_b.get() + 1);
+                        }}
+                        on:lostpointercapture={move |_event: &mut PointerEvent| {
+                            lost_b.set(lost_b.get() + 1);
+                        }}
+                    >"B"</view>
+                </view>
+            }
+        }
+    })
+    .expect("mount");
+    let a = labelled(&app, "box-a");
+    let b = labelled(&app, "box-b");
+    let rect_a = Rect::new(0.0, 0.0, 100.0, 60.0);
+    let rect_b = Rect::new(0.0, 80.0, 100.0, 60.0);
+
+    // 1. 次键按下在 box-a 建立捕获（无 PointerSequence），同指针主键再按下 box-b 必须释放旧捕获并正常路由到 box-b。
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Down,
+            1,
+            PointerType::Mouse,
+            Point::new(10.0, 10.0),
+        )
+        .with_button(Some(MouseButton::Secondary))
+        .with_buttons(PointerButtons::new(false, true, false))
+        .with_hit_path(Some(HitPath::new(vec![level(a, rect_a)]))),
+    )
+    .expect("secondary down on a");
+    down(&mut app, b, rect_b, PointerType::Mouse, 1);
+    assert_eq!(
+        lost_a.get(),
+        1,
+        "same-pointer primary down must fire lostpointercapture on prior secondary capture"
+    );
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Move,
+            1,
+            PointerType::Mouse,
+            Point::new(15.0, 90.0),
+        )
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![level(b, rect_b)]))),
+    )
+    .expect("move on b");
+    assert_eq!(
+        moves_a.get(),
+        0,
+        "stale secondary capture must not hijack moves"
+    );
+    assert_eq!(moves_b.get(), 1, "move must route to box-b");
+    up(&mut app, b, rect_b, PointerType::Mouse, 1);
+
+    // 2. 指针 1 已有 sequence（无捕获），指针 2 在 box-b 建立捕获；指针 1 再次按下 box-a 不得逐出指针 2 的捕获。
+    down(&mut app, a, rect_a, PointerType::Mouse, 1);
+    down(&mut app, b, rect_b, PointerType::Touch, 2);
+    down(&mut app, a, rect_a, PointerType::Mouse, 1);
+    assert_eq!(
+        lost_b.get(),
+        0,
+        "same-sequence down by pointer 1 must never evict pointer 2's capture"
+    );
+    up(&mut app, b, rect_b, PointerType::Touch, 2);
+    assert_eq!(lost_b.get(), 1, "pointer 2's own up releases its capture");
+    up(&mut app, a, rect_a, PointerType::Mouse, 1);
+
+    // 3. 指针 3 在 box-a 建立捕获后，同指针按下空白区域（hit_path 为空）必须释放旧捕获并派发 lostpointercapture。
+    down(&mut app, a, rect_a, PointerType::Mouse, 3);
+    app.dispatch_pointer(
+        PointerInput::new(
+            PointerEventKind::Down,
+            3,
+            PointerType::Mouse,
+            Point::new(200.0, 200.0),
+        )
+        .with_button(Some(MouseButton::Primary))
+        .with_buttons(PointerButtons::new(true, false, false))
+        .with_hit_path(Some(HitPath::new(vec![]))),
+    )
+    .expect("blank down by pointer 3");
+    assert_eq!(
+        lost_a.get(),
+        2,
+        "same-pointer blank-space down must clear stale capture and fire lostpointercapture"
+    );
+}

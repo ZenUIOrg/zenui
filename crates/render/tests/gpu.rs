@@ -7666,18 +7666,23 @@ fn s03_conic_unroll_radial_rings_and_current_color_regressions() {
     app.select_all_node(dark_id).expect("select dark");
     app.select_all_node(zero_id).expect("select zero");
     app.select_all_node(overlap_id).expect("select overlap");
-    let snap = app.presentation().expect("conic unroll snap");
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
     let mut cache = SceneCache::with_text_assets(assets).expect("cache conic unroll");
-    let sc = Scene::build_cached(
-        &snap,
-        Viewport::new(560.0, 420.0, 1.0).expect("vp conic unroll"),
-        &test_env(),
-        &InteractionPaths::default(),
-        &mut cache,
-    )
-    .expect("sc conic unroll");
-    let px = render(&context, &sc, format, 560, 420);
+    let mut build_focused = |target: NodeId| {
+        app.focus_node(target).expect("focus conic unroll input");
+        let snap = app.presentation().expect("conic unroll snap");
+        let sc = Scene::build_cached(
+            &snap,
+            Viewport::new(560.0, 420.0, 1.0).expect("vp conic unroll"),
+            &test_env(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("sc conic unroll");
+        let px = render(&context, &sc, format, 560, 420);
+        (snap, sc, px)
+    };
+    let (snap, sc, px) = build_focused(dark_id);
 
     // 1. SmoothRamp200k: multi-tile (`background-position: 20px 0; repeat`) forces `AdaptivePlan::LinearBands`:
     //    Tile -1 `[0, 20]` is pure blue, Tile 0 `[20, 120]` is a true smooth ramp at x=45, 70, 95 (zero 2-texel banding).
@@ -7769,7 +7774,8 @@ fn s03_conic_unroll_radial_rings_and_current_color_regressions() {
 
     // 5. SelOverrideFromZeroThick: base `decoration-0` + `::selection` thickness 4px offset 10px paints blue underline
     //    AND expands `paint_bounds` to cover it.
-    let z_el = sc.node(zero_id).unwrap();
+    let (_z_snap, z_sc, z_px) = build_focused(zero_id);
+    let z_el = z_sc.node(zero_id).unwrap();
     let z_r = z_el.rect();
     let z_base = z_el.text()[0].baseline();
     assert!(
@@ -7780,7 +7786,7 @@ fn s03_conic_unroll_radial_rings_and_current_color_regressions() {
     let mut found_blue_ul = false;
     for y in ((z_base + 9.0) as u32)..=((z_base + 16.0) as u32) {
         for x in ((z_r.x as u32) + 4)..((z_r.right() as u32).saturating_sub(4)) {
-            let p = px.at(x, y);
+            let p = z_px.at(x, y);
             if p[0] > 200 && p[2] < 40 && p[1] < 40 {
                 found_blue_ul = true;
             }
@@ -7793,9 +7799,10 @@ fn s03_conic_unroll_radial_rings_and_current_color_regressions() {
 
     // 6. SelOverlapLineHeight: multiline `line-height: 0.6` fully selected must have overlapping selection rects,
     //    paint blue glyphs inside the overlap band, and have ZERO red glyph leak across the selected union!
-    let o_el = sc.node(overlap_id).unwrap();
+    let (_o_snap, o_sc, o_px) = build_focused(overlap_id);
+    let o_el = o_sc.node(overlap_id).unwrap();
     let o_r = o_el.rect();
-    let o_sel_rects: Vec<zenui_render::Rect> = sc
+    let o_sel_rects: Vec<zenui_render::Rect> = o_sc
         .decorations()
         .iter()
         .filter(|d| d.node() == overlap_id && d.kind() == zenui_render::DecorationKind::Selection)
@@ -7815,7 +7822,7 @@ fn s03_conic_unroll_radial_rings_and_current_color_regressions() {
         let ry1 = (r.bottom().floor() as u32).min(o_r.bottom() as u32);
         for y in ry0..ry1 {
             for x in rx0..rx1 {
-                let p = px.at(x, y);
+                let p = o_px.at(x, y);
                 if y >= overlap_y0 && y < overlap_y1 && p[0] > 180 && p[2] < 80 && p[1] < 80 {
                     found_blue_in_overlap = true;
                 }
@@ -7906,6 +7913,7 @@ fn s03_balanced_lut_split_packed_radial_rings_and_composite_current_color_regres
     let ph_id = pre.find_label("CompositeCcPlaceholder").unwrap().id();
     let sel_id = pre.find_label("CompositeCcSelection").unwrap().id();
     app.select_all_node(sel_id).expect("select packed rings");
+    app.focus_node(sel_id).expect("focus packed rings");
     let snap = app.presentation().expect("packed rings snap");
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
     let mut cache = SceneCache::with_text_assets(assets).expect("cache packed rings");
@@ -8136,19 +8144,24 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
         .expect("sel line0 only");
     app.select_all_node(dr_id).expect("sel dr");
     app.select_all_node(ds_id).expect("sel ds");
-    let snap = app.presentation().expect("snap aniso light");
 
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
     let mut cache = SceneCache::with_text_assets(assets).expect("cache aniso light");
-    let sc = Scene::build_cached(
-        &snap,
-        Viewport::new(560.0, 420.0, 1.0).expect("vp aniso light"),
-        &test_env(),
-        &InteractionPaths::default(),
-        &mut cache,
-    )
-    .expect("sc aniso light");
-    let px = render(&context, &sc, format, 560, 420);
+    let mut build_focused = |target: NodeId| {
+        app.focus_node(target).expect("focus aniso light input");
+        let snap = app.presentation().expect("snap aniso light");
+        let sc = Scene::build_cached(
+            &snap,
+            Viewport::new(560.0, 420.0, 1.0).expect("vp aniso light"),
+            &test_env(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("sc aniso light");
+        let px = render(&context, &sc, format, 560, 420);
+        (snap, sc, px)
+    };
+    let (snap, sc, px) = build_focused(mr_id);
 
     // 1. MultiRunCutout: bidi line produces >= 2 runs on the same baseline; `::selection { text-decoration-color: rgb(0, 0, 255) }`
     //    cuts out the entire base red underline with zero red bleed and repaints a clean blue underline.
@@ -8180,15 +8193,16 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
 
     // 2. LargeOffsetInput: line box is above clip y0, underline at baseline+20 is inside clip ->
     //     base blue underline is cut out and `::selection` red underline paints cleanly!
-    let lo_box = sc
-        .node(snap.find_label("ClipLargeOffset").unwrap().id())
+    let (lo_snap, lo_sc, lo_px) = build_focused(lo_id);
+    let lo_box = lo_sc
+        .node(lo_snap.find_label("ClipLargeOffset").unwrap().id())
         .unwrap()
         .rect();
     let mut found_lo_red = false;
     let mut found_lo_blue = false;
     for y in (lo_box.y as u32)..(lo_box.bottom() as u32) {
         for x in ((lo_box.x as u32) + 2)..((lo_box.right() as u32).saturating_sub(2)) {
-            let p = px.at(x, y);
+            let p = lo_px.at(x, y);
             if p[2] > 200 && p[0] < 40 && p[1] < 40 {
                 found_lo_red = true;
             }
@@ -8204,9 +8218,10 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
 
     // 3. TightLHInput: only line 0 ("AA") is selected; clipped line 0 must NOT misassign to line 1 ("BBBBBB"),
     //     so line 1's underline stays blue (uncut) and has zero red ::selection underline on line 1's baseline!
-    let tlh_el = sc.node(tlh_id).unwrap();
-    let tlh_box = sc
-        .node(snap.find_label("ClipTightLH").unwrap().id())
+    let (tlh_snap, tlh_sc, tlh_px) = build_focused(tlh_id);
+    let tlh_el = tlh_sc.node(tlh_id).unwrap();
+    let tlh_box = tlh_sc
+        .node(tlh_snap.find_label("ClipTightLH").unwrap().id())
         .unwrap()
         .rect();
     assert!(tlh_el.text().len() >= 2);
@@ -8215,7 +8230,7 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
     let mut found_line1_red = false;
     for y in line1_ul_y..=(line1_ul_y + 3).min((tlh_box.bottom() as u32).saturating_sub(1)) {
         for x in ((tlh_box.x as u32) + 2)..((tlh_box.x as u32) + 30) {
-            let p = px.at(x, y);
+            let p = tlh_px.at(x, y);
             if p[0] > 200 && p[2] < 40 && p[1] < 40 {
                 found_line1_blue = true;
             }
@@ -8230,23 +8245,25 @@ fn s03_anisotropic_ring_collapse_dark_current_color_and_from_font_regressions() 
     );
 
     // 4. DashRefBox vs DashShiftBox (`margin-left: -13px`): pixel-exact dash phase match in overlapping region!
-    let dr_box = sc
-        .node(snap.find_label("DashRefBox").unwrap().id())
+    let (dr_snap, dr_sc, dr_px) = build_focused(dr_id);
+    let (ds_snap, ds_sc, ds_px) = build_focused(ds_id);
+    let dr_box = dr_sc
+        .node(dr_snap.find_label("DashRefBox").unwrap().id())
         .unwrap()
         .rect();
-    let ds_box = sc
-        .node(snap.find_label("DashShiftBox").unwrap().id())
+    let ds_box = ds_sc
+        .node(ds_snap.find_label("DashShiftBox").unwrap().id())
         .unwrap()
         .rect();
-    let dr_base = sc.node(dr_id).unwrap().text()[0].baseline();
-    let ds_base = sc.node(ds_id).unwrap().text()[0].baseline();
+    let dr_base = dr_sc.node(dr_id).unwrap().text()[0].baseline();
+    let ds_base = ds_sc.node(ds_id).unwrap().text()[0].baseline();
     let dr_y = (dr_base + 7.0) as u32;
     let ds_y = (ds_base + 7.0) as u32;
     let mut red_hits = 0usize;
     let mut white_hits = 0usize;
     for dx in 0u32..80 {
-        let p_ref = px.at((dr_box.x as u32) + 13 + dx, dr_y);
-        let p_shf = px.at((ds_box.x as u32) + dx, ds_y);
+        let p_ref = dr_px.at((dr_box.x as u32) + 13 + dx, dr_y);
+        let p_shf = ds_px.at((ds_box.x as u32) + dx, ds_y);
         let ref_is_red = p_ref[2] > 180 && p_ref[0] < 80;
         let shf_is_red = p_shf[2] > 180 && p_shf[0] < 80;
         if ref_is_red {
@@ -8426,21 +8443,27 @@ fn s03_selection_dotted_extent_and_high_contrast_current_color_regressions() {
         let id = s0.find_label(label).unwrap().id();
         rt.select_all_node(id).expect(label);
     }
-    let snap = rt.presentation().expect("snap");
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
     let mut cache = SceneCache::with_text_assets(assets).expect("cache sel dotted");
-    let sc = Scene::build_cached(
-        &snap,
-        Viewport::new(320.0, 260.0, 1.0).expect("vp"),
-        &test_env(),
-        &InteractionPaths::default(),
-        &mut cache,
-    )
-    .expect("sc");
-    let px = render(&context, &sc, format, 320, 260);
+    let mut render_focused = |label: &str| {
+        let id = s0.find_label(label).unwrap().id();
+        rt.focus_node(id).expect(label);
+        let snap = rt.presentation().expect("snap");
+        let sc = Scene::build_cached(
+            &snap,
+            Viewport::new(320.0, 260.0, 1.0).expect("vp"),
+            &test_env(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("sc");
+        let px = render(&context, &sc, format, 320, 260);
+        (id, sc, px)
+    };
 
-    let red_ul_cov = |label: &str| -> u64 {
-        let el = sc.node(snap.find_label(label).unwrap().id()).unwrap();
+    let mut red_ul_cov = |label: &str| -> u64 {
+        let (id, sc, px) = render_focused(label);
+        let el = sc.node(id).unwrap();
         let r = el.rect();
         let base = el.text()[0].baseline();
         let mut cov = 0_u64;
@@ -8460,14 +8483,13 @@ fn s03_selection_dotted_extent_and_high_contrast_current_color_regressions() {
     );
 
     // `rgb(from currentColor calc(r * 0.5) g b)` with `::selection { color: rgb(200 0 0) }` -> dark red `(100, 0, 0)` (BGRA `[0, 0, 100, 255]`).
-    let rel_el = sc
-        .node(snap.find_label("SelRelMath").unwrap().id())
-        .unwrap();
+    let (rel_id, rel_sc, rel_px) = render_focused("SelRelMath");
+    let rel_el = rel_sc.node(rel_id).unwrap();
     let rel_base = rel_el.text()[0].baseline();
     let mut found_half_red = false;
     for y in ((rel_base + 7.0) as u32)..=((rel_base + 14.0) as u32) {
         for x in ((rel_el.rect().x as u32) + 8)..((rel_el.rect().x as u32) + 80) {
-            let p = px.at(x, y);
+            let p = rel_px.at(x, y);
             if (85..=115).contains(&p[2]) && p[1] < 20 && p[0] < 20 {
                 found_half_red = true;
             }
@@ -8609,6 +8631,7 @@ fn s03_compound_current_color_elongated_radial_and_legacy_pseudo_inherit() {
     let pre = rt.presentation().expect("pre snap");
     let sel_id = pre.find_label("InheritShadowSel").unwrap().id();
     rt.select_all_node(sel_id).expect("select all shadow input");
+    rt.focus_node(sel_id).expect("focus shadow input");
     let snap = rt.presentation().expect("snap");
     let mut cache = SceneCache::with_text_assets(assets).expect("cache");
     let sc = Scene::build_cached(
@@ -8828,26 +8851,30 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     app.select_all_node(so_id).expect("sel over");
     app.select_all_node(ao_id).expect("sel parent only");
     app.select_all_node(pr_id).expect("sel parent restyle");
-    app.focus_node(cc_id).expect("focus caret");
-    let snap = app.presentation().expect("snap");
 
     let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
     let mut cache = SceneCache::with_text_assets(assets).expect("cache");
-    let sc = Scene::build_cached(
-        &snap,
-        Viewport::new(560.0, 480.0, 1.0).expect("vp"),
-        &test_env(),
-        &InteractionPaths::default(),
-        &mut cache,
-    )
-    .expect("scene");
-    let px = render(&context, &sc, format, 560, 480);
+    let mut render_dec_focused = |target: NodeId| {
+        app.focus_node(target).expect("focus dec sel input");
+        let snap = app.presentation().expect("snap");
+        let sc = Scene::build_cached(
+            &snap,
+            Viewport::new(560.0, 480.0, 1.0).expect("vp"),
+            &test_env(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene");
+        let px = render(&context, &sc, format, 560, 480);
+        (snap, sc, px)
+    };
+    let (snap, sc, px) = render_dec_focused(cc_id);
 
-    let count_red = |r: zenui_render::Rect, y0: u32, y1: u32| -> u32 {
+    let count_red = |img: &Pixels, r: zenui_render::Rect, y0: u32, y1: u32| -> u32 {
         let mut n = 0_u32;
         for y in y0..=y1 {
             for x in (r.x as u32)..(r.right() as u32) {
-                let p = px.at(x, y);
+                let p = img.at(x, y);
                 if p[2] > 180 && p[1] < 80 && p[0] < 80 {
                     n += 1;
                 }
@@ -8855,11 +8882,11 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         }
         n
     };
-    let count_green = |r: zenui_render::Rect, y0: u32, y1: u32| -> u32 {
+    let count_green = |img: &Pixels, r: zenui_render::Rect, y0: u32, y1: u32| -> u32 {
         let mut n = 0_u32;
         for y in y0..=y1 {
             for x in (r.x as u32)..(r.right() as u32) {
-                let p = px.at(x, y);
+                let p = img.at(x, y);
                 if p[1] > 180 && p[0] < 80 && p[2] < 80 {
                     n += 1;
                 }
@@ -8873,7 +8900,7 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         let el = sc.node(snap.find_label(label).unwrap().id()).unwrap();
         let base = el.text()[0].baseline();
         assert!(
-            count_red(el.rect(), (base + 4.0) as u32, (base + 9.0) as u32) >= 40,
+            count_red(&px, el.rect(), (base + 4.0) as u32, (base + 9.0) as u32) >= 40,
             "{label} must paint ancestor red underline"
         );
     }
@@ -8881,7 +8908,7 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         let el = sc.node(snap.find_label(label).unwrap().id()).unwrap();
         let base = el.text()[0].baseline();
         assert_eq!(
-            count_red(el.rect(), (base + 4.0) as u32, (base + 9.0) as u32),
+            count_red(&px, el.rect(), (base + 4.0) as u32, (base + 9.0) as u32),
             0,
             "{label} must have zero ancestor red underline pixels"
         );
@@ -8889,10 +8916,11 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
 
     // 2. `::selection { text-decoration-line: none }` 与简写 `text-decoration: none` 均不抑制基线红色下划线。
     for id in [sn_id, ss_id] {
-        let el = sc.node(id).unwrap();
+        let (_, f_sc, f_px) = render_dec_focused(id);
+        let el = f_sc.node(id).unwrap();
         let base = el.text()[0].baseline();
         assert!(
-            count_red(el.rect(), (base + 3.0) as u32, (base + 11.0) as u32) >= 30,
+            count_red(&f_px, el.rect(), (base + 3.0) as u32, (base + 11.0) as u32) >= 30,
             "selection none must not suppress base red underline"
         );
     }
@@ -8900,14 +8928,16 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     // 3. `::selection { text-decoration-line: overline; text-decoration-color: rgb(0, 255, 0) }` 对自身装饰与纯祖先传播装饰
     //    均保留基线红色下划线并叠加绿色上划线。
     for id in [so_id, ao_id] {
-        let el = sc.node(id).unwrap();
+        let (_, f_sc, f_px) = render_dec_focused(id);
+        let el = f_sc.node(id).unwrap();
         let base = el.text()[0].baseline();
         assert!(
-            count_red(el.rect(), (base + 4.0) as u32, (base + 9.0) as u32) >= 30,
+            count_red(&f_px, el.rect(), (base + 4.0) as u32, (base + 9.0) as u32) >= 30,
             "selection overline must keep base/propagated red underline intact"
         );
         assert!(
             count_green(
+                &f_px,
                 el.rect(),
                 (base - 19.0).max(0.0) as u32,
                 (base - 12.0).max(0.0) as u32
@@ -8918,10 +8948,12 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
 
     // 3b. `::selection { text-decoration-color: rgb(0, 255, 0); text-underline-offset: 14px }`（未声明线型）
     //     作用于纯祖先红色下划线时，须扣减原 5px 红色下划线并在 14px 偏移处以祖先 4px 粗细重绘绿色下划线。
-    let pr_el = sc.node(pr_id).unwrap();
+    let (_, pr_sc, pr_px) = render_dec_focused(pr_id);
+    let pr_el = pr_sc.node(pr_id).unwrap();
     let pr_base = pr_el.text()[0].baseline();
     assert_eq!(
         count_red(
+            &pr_px,
             pr_el.rect(),
             (pr_base + 4.0) as u32,
             (pr_base + 10.0) as u32
@@ -8931,6 +8963,7 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     );
     assert!(
         count_green(
+            &pr_px,
             pr_el.rect(),
             (pr_base + 13.0) as u32,
             (pr_base + 19.0) as u32
@@ -8942,7 +8975,7 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     let cc_el = sc.node(cc_id).unwrap();
     let cc_r = cc_el.rect();
     assert!(
-        count_green(cc_r, cc_r.y as u32, cc_r.bottom() as u32) >= 8,
+        count_green(&px, cc_r, cc_r.y as u32, cc_r.bottom() as u32) >= 8,
         "caret-color: auto must follow explicit green input color rather than red placeholder"
     );
 
@@ -9140,22 +9173,27 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     s_app
         .select_all_node(recolor_id)
         .expect("select all dot recolor");
-    let s_snap = s_app.presentation().expect("s snap");
-    let s_sc = Scene::build_cached(
-        &s_snap,
-        Viewport::new(320.0, 280.0, 1.0).expect("vp"),
-        &test_env(),
-        &InteractionPaths::default(),
-        &mut SceneCache::new(),
-    )
-    .expect("s sc");
-    let s_px = render(&context, &s_sc, format, 320, 280);
+    let mut s_cache = SceneCache::new();
+    let mut render_slice_focused = |target: NodeId| {
+        s_app.focus_node(target).expect("focus slice input");
+        let s_snap = s_app.presentation().expect("s snap");
+        let s_sc = Scene::build_cached(
+            &s_snap,
+            Viewport::new(320.0, 280.0, 1.0).expect("vp"),
+            &test_env(),
+            &InteractionPaths::default(),
+            &mut s_cache,
+        )
+        .expect("s sc");
+        let s_px = render(&context, &s_sc, format, 320, 280);
+        (s_sc, s_px)
+    };
 
-    let count_red_box = |x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
+    let count_red_box = |img: &Pixels, x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
         let mut n = 0usize;
         for y in y0.min(280)..y1.min(280) {
             for x in x0.min(320)..x1.min(320) {
-                let p = s_px.at(x, y);
+                let p = img.at(x, y);
                 if p[2] > 180 && p[1] < 80 && p[0] < 80 {
                     n += 1;
                 }
@@ -9163,11 +9201,11 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         }
         n
     };
-    let count_green_box = |x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
+    let count_green_box = |img: &Pixels, x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
         let mut n = 0usize;
         for y in y0.min(280)..y1.min(280) {
             for x in x0.min(320)..x1.min(320) {
-                let p = s_px.at(x, y);
+                let p = img.at(x, y);
                 if p[1] > 180 && p[2] < 80 && p[0] < 80 {
                     n += 1;
                 }
@@ -9177,8 +9215,9 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
     };
 
     // 6a. 离屏输入经组合祖先偏移 + 选区粗双线重绘的绿色下划线必须真实渲染入视口顶部 `[0, 48]`。
+    let (_off_sc, off_px) = render_slice_focused(off_id);
     assert!(
-        count_green_box(0, 180, 0, 48) >= 40,
+        count_green_box(&off_px, 0, 180, 0, 48) >= 40,
         "offscreen combined ancestor+selection restyled underline must paint green pixels into visible viewport"
     );
 
@@ -9187,6 +9226,7 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         (dot_id, "DotPartial", 4.0_f32, 18.0_f32),
         (wavy_id, "WavyPartial", 0.0_f32, 24.0_f32),
     ] {
+        let (s_sc, s_px) = render_slice_focused(id);
         let el = s_sc.node(id).unwrap();
         let sel_r = s_sc
             .decorations()
@@ -9199,9 +9239,16 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         let y1 = (base + band_hi).min(280.0) as u32;
         let sx0 = sel_r.x.floor().max(0.0) as u32;
         let sx1 = sel_r.right().ceil().min(320.0) as u32;
-        let inside = count_red_box(sx0, sx1, y0, y1);
-        let left_bleed = count_red_box(el.rect().x.max(0.0) as u32, sx0.saturating_sub(1), y0, y1);
+        let inside = count_red_box(&s_px, sx0, sx1, y0, y1);
+        let left_bleed = count_red_box(
+            &s_px,
+            el.rect().x.max(0.0) as u32,
+            sx0.saturating_sub(1),
+            y0,
+            y1,
+        );
         let right_bleed = count_red_box(
+            &s_px,
             (sx1 + 1).min(320),
             el.rect().right().min(320.0) as u32,
             y0,
@@ -9223,6 +9270,7 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
 
     // 6c. 全选重染色自身 8px 红色 `dotted` 下划线时，绿色选区点线完整绘制且左右首尾不残留任何红色圆帽残影。
     {
+        let (s_sc, s_px) = render_slice_focused(recolor_id);
         let el = s_sc.node(recolor_id).unwrap();
         let base = el.text()[0].baseline();
         let y0 = (base + 4.0).max(0.0) as u32;
@@ -9230,11 +9278,11 @@ fn s03_decoration_propagation_selection_non_inhibition_caret_and_budget_exhausti
         let x0 = el.rect().x.max(0.0) as u32;
         let x1 = el.rect().right().min(320.0) as u32;
         assert!(
-            count_green_box(x0, x1, y0, y1) >= 24,
+            count_green_box(&s_px, x0, x1, y0, y1) >= 24,
             "full selection over own dotted underline must render green dots"
         );
         assert_eq!(
-            count_red_box(x0, x1, y0, y1),
+            count_red_box(&s_px, x0, x1, y0, y1),
             0,
             "full selection over own 8px dotted underline must cut out red end-cap stubs completely"
         );
@@ -9886,6 +9934,336 @@ fn shadcn_batch2_structure_and_feedback_render_across_light_dark_and_high_contra
     assert_ne!(
         light_bg, dark_bg,
         "Light and Dark themes must paint distinct backgrounds"
+    );
+}
+
+#[test]
+fn caret_visibility_selection_states_and_pixel_snapped_caret_pixels() {
+    let Some(context) = context() else {
+        return;
+    };
+    let format = TextureFormat::Bgra8Unorm;
+
+    #[component]
+    fn CaretSelectionMatrixScene() -> MountResult<MountPlan> {
+        view! {
+            <view style="width: 320px; height: 220px; background-color: #ffffff; display: flex; flex-direction: column; gap: 10px; padding: 10px">
+                <text-input
+                    aria:label="EditInput"
+                    value="Hello world"
+                    class="selection:bg-[#0000ff] selection:text-[#ffffff]"
+                    style="width: 240px; height: 42px; padding: 8px; border: none; font-size: 18px; background-color: #ffffff; color: #000000; caret-color: #ff0000"
+                />
+                <text-input
+                    aria:label="ReadOnlyInput"
+                    value="Read only text"
+                    read-only={true}
+                    class="selection:bg-[#0000ff] selection:text-[#ffffff]"
+                    style="width: 240px; height: 42px; padding: 8px; border: none; font-size: 18px; background-color: #ffffff; color: #000000; caret-color: #ff0000"
+                />
+                <button aria:label="OtherFocus" style="width: 100px; height: 32px">"Blur"</button>
+            </view>
+        }
+    }
+
+    let mut app = Runtime::new();
+    app.mount(|| view! { <CaretSelectionMatrixScene /> })
+        .expect("mount caret matrix");
+    let pre = app.presentation().expect("pre");
+    let edit_id = pre.find_label("EditInput").unwrap().id();
+    let ro_id = pre.find_label("ReadOnlyInput").unwrap().id();
+    let btn_id = pre.find_label("OtherFocus").unwrap().id();
+
+    let assets = TextAssets::new("Tuffy").with_font(FontAsset::new(TUFFY));
+    let mut cache = SceneCache::with_text_assets(assets).expect("cache");
+    let vp = Viewport::new(320.0, 220.0, 1.0).expect("vp");
+
+    let count_in = |px: &Pixels, r: zenui_render::Rect, pred: fn([u8; 4]) -> bool| -> u32 {
+        let mut n = 0u32;
+        for y in (r.y.max(0.0) as u32)..(r.bottom().min(220.0) as u32) {
+            for x in (r.x.max(0.0) as u32)..(r.right().min(320.0) as u32) {
+                if pred(px.at(x, y)) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    let is_red = |p: [u8; 4]| p[2] > 200 && p[1] < 40 && p[0] < 40;
+    let is_blue = |p: [u8; 4]| p[0] > 200 && p[1] < 40 && p[2] < 40;
+    let is_inactive_bg = |p: [u8; 4]| {
+        (220..=234).contains(&p[0]) && p[0].abs_diff(p[1]) <= 2 && p[1].abs_diff(p[2]) <= 2
+    };
+
+    // 0. 基线：未聚焦且无选区时的干净像素，供后续与“未聚焦但保留内部选区”逐像素比对。
+    app.focus_node(btn_id)
+        .expect("focus blur button for baseline");
+    let snap_clean = app.presentation().expect("snap clean");
+    let sc_clean = Scene::build_cached(
+        &snap_clean,
+        vp,
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc clean");
+    let px_clean = render(&context, &sc_clean, format, 320, 220);
+
+    // 1. 聚焦折叠可编辑输入绘制像素对齐红色光标；系统光标宽度 2px 时像素数约为 1px 的两倍。
+    app.focus_node(edit_id).expect("focus edit");
+    app.set_caret_node(edit_id, 5).expect("collapsed caret");
+    let snap1 = app.presentation().expect("snap1");
+    let sc_w1 = Scene::build_cached(
+        &snap1,
+        vp,
+        &test_env().with_caret_width(1.0),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc w1");
+    let px_w1 = render(&context, &sc_w1, format, 320, 220);
+    let edit_r = sc_w1.node(edit_id).unwrap().rect();
+    let red_w1 = count_in(&px_w1, edit_r, is_red);
+    assert!(
+        red_w1 >= 10,
+        "focused collapsed editable input must paint crisp red caret pixels (got {red_w1})"
+    );
+
+    let sc_w2 = Scene::build_cached(
+        &snap1,
+        vp,
+        &test_env().with_caret_width(2.0),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc w2");
+    let px_w2 = render(&context, &sc_w2, format, 320, 220);
+    let red_w2 = count_in(&px_w2, edit_r, is_red);
+    assert!(
+        red_w2 >= red_w1 + 8,
+        "caret_width(2.0) must paint ~2x red caret pixels vs 1.0: w1={red_w1} w2={red_w2}"
+    );
+
+    // 2. 聚焦且存在非空选区：绘制蓝色选区底色，且绝不叠画红色插入光标！
+    app.select_all_node(edit_id).expect("select all edit");
+    let snap_sel = app.presentation().expect("snap sel");
+    let sc_sel = Scene::build_cached(
+        &snap_sel,
+        vp,
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc sel");
+    let px_sel = render(&context, &sc_sel, format, 320, 220);
+    assert!(
+        count_in(&px_sel, edit_r, is_blue) >= 80,
+        "focused active selection must paint blue selection highlight"
+    );
+    assert_eq!(
+        count_in(&px_sel, edit_r, is_red),
+        0,
+        "non-empty selection must hide caret beam completely"
+    );
+
+    // 3. 失活后台窗口（`window_active(false)`）：保留柔化中性灰选区底色、隐藏蓝色激活底色与红色光标。
+    let sc_inactive = Scene::build_cached(
+        &snap_sel,
+        vp,
+        &test_env().with_window_active(false),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc inactive");
+    let px_inactive = render(&context, &sc_inactive, format, 320, 220);
+    assert_eq!(
+        count_in(&px_inactive, edit_r, is_blue),
+        0,
+        "inactive window must not paint active blue selection color"
+    );
+    assert_eq!(
+        count_in(&px_inactive, edit_r, is_red),
+        0,
+        "inactive window must hide caret beam"
+    );
+    let mut inactive_gray_over_white = 0u32;
+    for y in (edit_r.y.max(0.0) as u32)..(edit_r.bottom().min(220.0) as u32) {
+        for x in (edit_r.x.max(0.0) as u32)..(edit_r.right().min(320.0) as u32) {
+            if px_clean.at(x, y) == [255, 255, 255, 255] && is_inactive_bg(px_inactive.at(x, y)) {
+                inactive_gray_over_white += 1;
+            }
+        }
+    }
+    assert!(
+        inactive_gray_over_white >= 300,
+        "inactive window must paint muted neutral gray selection highlight over white background (got {inactive_gray_over_white})"
+    );
+
+    // 4. 控件自身失焦后（焦点移到按钮）：即使内部保留选区，视觉像素必须与无选区未聚焦基线逐像素完全一致！
+    app.focus_node(btn_id).expect("blur edit to button");
+    let snap_blur = app.presentation().expect("snap blur");
+    let sc_blur = Scene::build_cached(
+        &snap_blur,
+        vp,
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc blur");
+    let px_blur = render(&context, &sc_blur, format, 320, 220);
+    let mut blur_diff = 0u32;
+    for y in (edit_r.y.max(0.0) as u32)..(edit_r.bottom().min(220.0) as u32) {
+        for x in (edit_r.x.max(0.0) as u32)..(edit_r.right().min(320.0) as u32) {
+            if px_blur.at(x, y) != px_clean.at(x, y) {
+                blur_diff += 1;
+            }
+        }
+    }
+    assert_eq!(
+        blur_diff, 0,
+        "unfocused input with stored selection must match unselected baseline pixel-for-pixel"
+    );
+
+    // 5. 聚焦只读输入框：允许聚焦但绝不绘制插入光标。
+    app.focus_node(ro_id).expect("focus read-only");
+    app.set_caret_node(ro_id, 2).expect("caret in read-only");
+    let snap_ro = app.presentation().expect("snap ro");
+    let sc_ro = Scene::build_cached(
+        &snap_ro,
+        vp,
+        &test_env(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc ro");
+    let px_ro = render(&context, &sc_ro, format, 320, 220);
+    let ro_r = sc_ro.node(ro_id).unwrap().rect();
+    assert_eq!(
+        count_in(&px_ro, ro_r, is_red),
+        0,
+        "read-only focused input must paint zero caret pixels"
+    );
+
+    // 6. 分数 DPI（1.5x）：`caret_width = 1.0` 对齐到精确 2 个物理像素宽，零抗锯齿半透明毛边。
+    app.focus_node(edit_id).expect("refocus edit for 1.5x dpi");
+    app.set_caret_node(edit_id, 3).expect("caret at 3 for 1.5x");
+    let snap_hi = app.presentation().expect("snap hi dpi");
+    let vp_hi = Viewport::new(320.0, 220.0, 1.5).expect("1.5x viewport");
+    let sc_hi = Scene::build_cached(
+        &snap_hi,
+        vp_hi,
+        &test_env().with_caret_width(1.0),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc 1.5x");
+    let px_hi = render(&context, &sc_hi, format, 480, 330);
+    let mut sc_hi_hidden = sc_hi.clone();
+    sc_hi_hidden.set_caret_visible(false);
+    let px_hi_hidden = render(&context, &sc_hi_hidden, format, 480, 330);
+    let edit_hi = sc_hi.node(edit_id).unwrap().rect();
+    let mut rows_with_caret = 0u32;
+    let mut non_solid_diff = 0u32;
+    let y0 = ((edit_hi.y * 1.5).floor().max(0.0)) as u32;
+    let y1 = ((edit_hi.bottom() * 1.5).ceil().min(330.0)) as u32;
+    let x0 = ((edit_hi.x * 1.5).floor().max(0.0)) as u32;
+    let x1 = ((edit_hi.right() * 1.5).ceil().min(480.0)) as u32;
+    for y in y0..y1 {
+        let mut row_diff = 0u32;
+        for x in x0..x1 {
+            let p = px_hi.at(x, y);
+            if p != px_hi_hidden.at(x, y) {
+                row_diff += 1;
+                if !is_red(p) {
+                    non_solid_diff += 1;
+                }
+            }
+        }
+        if row_diff > 0 {
+            assert_eq!(
+                row_diff, 2,
+                "1.5x DPI snapped 1px caret must change exactly 2 physical pixels on row {y}, got {row_diff}"
+            );
+            rows_with_caret += 1;
+        }
+    }
+    assert!(
+        rows_with_caret >= 12,
+        "1.5x DPI snapped caret must span >= 12 physical rows, got {rows_with_caret}"
+    );
+    assert_eq!(
+        non_solid_diff, 0,
+        "1.5x DPI snapped caret must produce zero anti-aliased fringe pixels relative to hidden-caret baseline"
+    );
+
+    // 7. 分数 DPI（1.5x）内容盒右缘物理夹取：即使 `overflow: hidden` 且光标贴在 100px 宽盒子右缘，
+    //    设备像素夹取后仍保持完整 2px 宽度且绝不越过 `100 * 1.5 = 150` 物理像素边界。
+    let mut edge_app = Runtime::new();
+    edge_app
+        .mount(|| {
+            let v = signal(String::from("WWWWWWWW"));
+            view! {
+                <view style="width: 120px; height: 60px; background-color: rgb(255, 255, 255)">
+                    <text-input
+                        aria:label="edge_edit"
+                        value={v}
+                        style="width: 100px; height: 32px; padding: 0px; border-width: 0px; overflow: hidden; text-align: right; color: rgb(20, 20, 20); caret-color: rgb(255, 0, 0)"
+                    />
+                </view>
+            }
+        })
+        .expect("mount edge caret");
+    let edge_id = edge_app
+        .presentation()
+        .expect("snap edge")
+        .find_label("edge_edit")
+        .expect("edge_edit")
+        .id();
+    edge_app.focus_node(edge_id).expect("focus edge");
+    edge_app.set_caret_node(edge_id, 8).expect("caret at eof");
+    let snap_edge = edge_app.presentation().expect("snap edge eof");
+    let vp_edge = Viewport::new(120.0, 60.0, 1.5).expect("1.5x edge viewport");
+    let sc_edge = Scene::build_cached(
+        &snap_edge,
+        vp_edge,
+        &test_env().with_caret_width(1.0),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("sc edge");
+    let px_edge = render(&context, &sc_edge, format, 180, 90);
+    let mut sc_edge_hidden = sc_edge.clone();
+    sc_edge_hidden.set_caret_visible(false);
+    let px_edge_hidden = render(&context, &sc_edge_hidden, format, 180, 90);
+    let mut edge_rows = 0u32;
+    let mut edge_overflow = 0u32;
+    for y in 0..90u32 {
+        let mut row_diff = 0u32;
+        for x in 0..180u32 {
+            let p = px_edge.at(x, y);
+            if p != px_edge_hidden.at(x, y) {
+                assert!(
+                    is_red(p),
+                    "1.5x right-edge caret diff pixel at ({x},{y}) must be solid red, got {p:?}"
+                );
+                if x >= 150 {
+                    edge_overflow += 1;
+                }
+                row_diff += 1;
+            }
+        }
+        if row_diff > 0 {
+            assert_eq!(
+                row_diff, 2,
+                "1.5x right-edge clamped caret must keep full 2 physical pixel width on row {y} (not clipped to 1px), got {row_diff}"
+            );
+            edge_rows += 1;
+        }
+    }
+    assert!(edge_rows >= 12, "right-edge caret must span >= 12 rows");
+    assert_eq!(
+        edge_overflow, 0,
+        "1.5x right-edge clamped caret must never overdraw past content right edge x=150"
     );
 }
 

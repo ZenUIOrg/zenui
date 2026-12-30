@@ -637,6 +637,8 @@ pub struct PointerInput {
     hit_path: Option<HitPath>,
     window: Option<crate::WindowTarget>,
     caret: Option<usize>,
+    drag_word: Option<(usize, usize)>,
+    drag_line: Option<(usize, usize)>,
     timestamp_ms: u64,
 }
 
@@ -661,6 +663,8 @@ impl PointerInput {
             hit_path: None,
             window: None,
             caret: None,
+            drag_word: None,
+            drag_line: None,
             timestamp_ms: 0,
         }
     }
@@ -721,6 +725,18 @@ impl PointerInput {
         self
     }
 
+    /// 设置拖选移动时指针所在词的字符区间（半开），供双击按词拖选扩展。
+    pub const fn with_drag_word(mut self, word: Option<(usize, usize)>) -> Self {
+        self.drag_word = word;
+        self
+    }
+
+    /// 设置拖选移动时指针所在段落/行的字符区间（半开），供三击按段拖选扩展。
+    pub const fn with_drag_line(mut self, line: Option<(usize, usize)>) -> Self {
+        self.drag_line = line;
+        self
+    }
+
     /// 设置主指针标志。
     pub const fn with_primary(mut self, primary: bool) -> Self {
         self.primary = primary;
@@ -730,6 +746,16 @@ impl PointerInput {
     /// 宿主算出的拖选字符偏移；不在文本拖选中时为空。
     pub const fn caret(&self) -> Option<usize> {
         self.caret
+    }
+
+    /// 拖选移动时指针所在词的字符区间；不在词粒度拖选中或无词时为空。
+    pub const fn drag_word(&self) -> Option<(usize, usize)> {
+        self.drag_word
+    }
+
+    /// 拖选移动时指针所在段落/行的字符区间；不在段/行粒度拖选中时为空。
+    pub const fn drag_line(&self) -> Option<(usize, usize)> {
+        self.drag_line
     }
 
     /// 事件类别。

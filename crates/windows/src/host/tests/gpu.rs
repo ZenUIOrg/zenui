@@ -365,16 +365,16 @@ fn caret_blinking_requires_focus_composition_and_foreground() {
     assert!(!blinked(true, true, false, true), "a blink hides the caret");
     assert!(blinked(false, true, false, true), "the next tick shows it");
     assert!(
-        blinked(false, false, false, true),
-        "no focused input keeps the caret visible"
+        !blinked(true, false, false, true),
+        "no focused editable input hides the caret"
     );
     assert!(
-        blinked(false, true, true, true),
-        "composition keeps the caret visible"
+        !blinked(true, true, true, true),
+        "composition hides the caret"
     );
     assert!(
-        blinked(false, true, false, false),
-        "a background window keeps the caret visible"
+        !blinked(true, true, false, false),
+        "a background window hides the caret instead of freezing it visible"
     );
 }
 
@@ -2488,5 +2488,606 @@ fn add_window_device_loss_drives_recovery_and_latches_at_attempt_limit() {
         two.device_generation,
         gen_storm + u64::from(MAX_RECOVERY_ATTEMPTS),
         "must stop strictly after MAX_RECOVERY_ATTEMPTS rebuilds without spinning"
+    );
+}
+
+#[test]
+fn caret_blink_timer_lifecycle_mouse_move_isolation_and_window_focus() {
+    use crate::host::preferences::caret_blink_ms_from_raw;
+    use crate::host::window::CARET_BLINK_MS;
+
+    // 1. Windows `GetCaretBlinkTime()` 映射：INFINITE -> None（0 Hz 常亮）、0 -> 默认、其余夹取。
+    assert_eq!(caret_blink_ms_from_raw(u32::MAX), None);
+    assert_eq!(caret_blink_ms_from_raw(0), Some(CARET_BLINK_MS));
+    assert_eq!(caret_blink_ms_from_raw(50), Some(100));
+    assert_eq!(caret_blink_ms_from_raw(530), Some(530));
+    assert_eq!(caret_blink_ms_from_raw(9_000), Some(5_000));
+
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), |_| {
+                view! {
+                    <view>
+                        <text-input aria:label="editable" value="hello world" />
+                        <text-input aria:label="readonly" value="fixed note" read-only={true} />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare caret lifecycle window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open caret lifecycle host");
+    host.render().expect("initial render");
+    let hwnd = host.hwnd(MAIN).expect("main hwnd");
+    let snap0 = host.presentation(MAIN).expect("snap0");
+    let edit_id = snap0.find_label("editable").unwrap().id();
+    let ro_id = snap0.find_label("readonly").unwrap().id();
+    host.windows.get_mut(MAIN).unwrap().foreground = Some(true);
+
+    // 2. 聚焦可编辑折叠输入：启用闪烁定时器且光标可见；翻转到隐藏态后 `WM_MOUSEMOVE` 绝不唤醒。
+    host.runtime.focus_node(edit_id).expect("focus editable");
+    host.runtime
+        .set_caret_node(edit_id, 3)
+        .expect("collapsed caret");
+    host.render().expect("render focused editable");
+    assert!(
+        host.windows[MAIN].blink_timer.is_some(),
+        "focused collapsed editable input must arm caret blink timer"
+    );
+    assert!(host.windows[MAIN].caret_visible);
+
+    host.with_window(MAIN, |host, window| host.blink_caret(window))
+        .expect("blink off");
+    assert!(
+        !host.windows[MAIN].caret_visible,
+        "blink tick hides caret in foreground focused window"
+    );
+
+    host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(0), LPARAM(0));
+    assert!(
+        !host.windows[MAIN].caret_visible,
+        "WM_MOUSEMOVE must never wake hidden caret or reset blink phase"
+    );
+
+    // 真实键盘输入立即令光标恢复常亮并重设闪烁相位。
+    host.handle_message(hwnd, WM_KEYDOWN, WPARAM(usize::from(VK_RIGHT.0)), LPARAM(0));
+    assert!(
+        host.windows[MAIN].caret_visible,
+        "WM_KEYDOWN must immediately show caret"
+    );
+
+    // 3. 选中文本时停用闪烁定时器（0 Hz 空闲）；折叠回单点后重新武装。
+    host.runtime.select_all_node(edit_id).expect("select all");
+    host.render().expect("render selected");
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "non-empty selection must disarm caret blink timer"
+    );
+    host.runtime
+        .set_caret_node(edit_id, 2)
+        .expect("collapse selection");
+    host.render().expect("render collapsed again");
+    assert!(host.windows[MAIN].blink_timer.is_some());
+
+    // 4. `WM_KILLFOCUS` 立即置 `window_focused = false`、隐藏光标并停止定时器；`WM_SETFOCUS` 恢复。
+    host.handle_message(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+    assert!(!host.windows[MAIN].window_focused);
+    assert!(!host.windows[MAIN].caret_visible);
+    assert!(host.windows[MAIN].blink_timer.is_none());
+    host.with_window(MAIN, |host, window| host.blink_caret(window))
+        .expect("blink while unfocused");
+    assert!(
+        !host.windows[MAIN].caret_visible,
+        "blink_caret must stay hidden while window_focused is false"
+    );
+
+    host.handle_message(hwnd, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+    assert!(host.windows[MAIN].window_focused);
+    assert!(host.windows[MAIN].caret_visible);
+    host.render().expect("render after WM_SETFOCUS");
+    assert!(host.windows[MAIN].blink_timer.is_some());
+
+    // 5. 系统设置禁用闪烁（`caret_blink_ms == None`）：常亮且 0 Hz 无定时器。
+    host.caret_blink_ms = None;
+    host.render().expect("render with blink disabled");
+    assert!(host.windows[MAIN].caret_visible);
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "INFINITE caret blink setting must keep caret visible with zero timer wakeups"
+    );
+    host.caret_blink_ms = Some(CARET_BLINK_MS);
+
+    // 6. 聚焦只读输入：停用闪烁定时器，但仍完整保留 Ctrl+A、Ctrl+C、Ctrl+Right 与多行方向/Home 导航。
+    #[derive(Default)]
+    struct LocalClip {
+        writes: Arc<Mutex<Vec<String>>>,
+    }
+    impl ClipboardProvider for LocalClip {
+        fn read_text(&mut self) -> Result<Option<String>, ClipboardError> {
+            Ok(None)
+        }
+        fn write_text(&mut self, text: &str) -> Result<(), ClipboardError> {
+            self.writes.lock().expect("writes").push(text.to_owned());
+            Ok(())
+        }
+    }
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    host.set_clipboard_provider(LocalClip {
+        writes: Arc::clone(&writes),
+    });
+
+    host.runtime.focus_node(ro_id).expect("focus readonly");
+    host.render().expect("render readonly");
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "read-only focused input must never arm caret blink timer"
+    );
+    host.with_window(MAIN, |host, window| {
+        host.key_down_with(window, VK_A, false, true)?;
+        host.key_down_with(window, VK_C, false, true)
+    })
+    .expect("Ctrl+A and Ctrl+C on read-only input");
+    assert_eq!(
+        host.presentation(MAIN)
+            .unwrap()
+            .node(ro_id)
+            .unwrap()
+            .edit()
+            .unwrap()
+            .selection(),
+        Some((0, 10)),
+        "Ctrl+A must select all inside focused read-only input"
+    );
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        &[String::from("fixed note")],
+        "Ctrl+C must copy selection from focused read-only input"
+    );
+    // 聚焦到另一只读/可编辑或回到 editable：先切到隐藏闪烁态，再验证跨输入切换与 INFINITE 立刻在同一帧可见！
+    host.runtime
+        .focus_node(edit_id)
+        .expect("focus editable again");
+    host.runtime.set_caret_node(edit_id, 1).expect("collapse");
+    host.render().expect("render editable again");
+    host.with_window(MAIN, |host, window| host.blink_caret(window))
+        .expect("blink off before INFINITE");
+    assert!(!host.windows[MAIN].caret_visible);
+    host.caret_blink_ms = None;
+    host.render()
+        .expect("render after switching to INFINITE blink");
+    assert!(
+        host.scene(MAIN).expect("scene").caret_visible(),
+        "switching to INFINITE blink from hidden phase must make caret visible on the very same frame"
+    );
+    host.with_window(MAIN, |host, window| host.blink_caret(window))
+        .expect("blink_caret under INFINITE stays solid");
+    assert!(host.windows[MAIN].caret_visible);
+    host.caret_blink_ms = Some(CARET_BLINK_MS);
+
+    // 7. 禁用窗口与 `!window_accepts_input` 期间到达 `WM_KILLFOCUS`、`SW_SHOWNA` 均必须清焦点与定时器。
+    host.render().expect("re-arm blink timer");
+    assert!(host.windows[MAIN].blink_timer.is_some());
+    host.set_native_enabled(MAIN, false)
+        .expect("disable main window");
+    assert!(!host.windows[MAIN].window_focused);
+    assert!(!host.windows[MAIN].caret_visible);
+    assert!(host.windows[MAIN].blink_timer.is_none());
+    host.set_native_enabled(MAIN, true)
+        .expect("re-enable main window");
+    assert!(
+        host.windows[MAIN].window_focused,
+        "re-enabling a hidden host focused window must restore window_focused"
+    );
+
+    // `close_requested == true`（`!window_accepts_input`）期间 `WM_KILLFOCUS` 仍清除激活态，
+    // 且迟到的 `WM_TIMER(blink_timer)` 也必须主动撤销定时器避免泄漏。
+    host.render().expect("re-arm timer before close gate");
+    assert!(host.windows[MAIN].blink_timer.is_some());
+    let late_timer = host.windows[MAIN].blink_timer.unwrap();
+    host.windows.get_mut(MAIN).unwrap().window_focused = true;
+    host.windows.get_mut(MAIN).unwrap().caret_visible = true;
+    host.windows.get_mut(MAIN).unwrap().close_requested = true;
+    host.handle_message(hwnd, WM_TIMER, WPARAM(late_timer), LPARAM(0));
+    assert!(
+        host.windows[MAIN].blink_timer.is_none(),
+        "late blink WM_TIMER while close_requested must kill blink_timer"
+    );
+    host.handle_message(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+    assert!(
+        !host.windows[MAIN].window_focused && !host.windows[MAIN].caret_visible,
+        "WM_KILLFOCUS must still clear window_focused while close_requested is set"
+    );
+    host.windows.get_mut(MAIN).unwrap().close_requested = false;
+}
+
+#[test]
+fn text_drag_clears_across_focus_capture_menu_cancel_disable_and_buttonless_hover() {
+    let mut runtime = Runtime::new();
+    let injected_settings = zenui_runtime::PointerSettings::new(Duration::from_secs(30), 8.0);
+    runtime.set_pointer_settings(injected_settings);
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 180), |_| {
+                view! {
+                    <view style="padding: 12px">
+                        <text-input
+                            aria:label="plain"
+                            style="width: 240px; height: 32px; padding: 4px 8px"
+                            value="alpha beta gamma"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare plain input window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open host");
+    assert_eq!(
+        host.runtime.pointer_settings(),
+        injected_settings,
+        "Host::open(HostConfig::hidden()) must preserve caller-injected PointerSettings instead of overwriting with live OS metrics"
+    );
+    host.render().expect("initial render");
+    let hwnd = host.windows[MAIN].hwnd();
+    let id = host
+        .presentation(MAIN)
+        .unwrap()
+        .find_label("plain")
+        .unwrap()
+        .id();
+    let (scale, pt0, pt_mid, pt_end) = {
+        let scene = host.scene(MAIN).expect("scene");
+        let scale = scene.viewport().scale();
+        let el = scene.node(id).expect("plain element");
+        let c1 = el.caret_at_value(1).expect("c1");
+        let c6 = el.caret_at_value(6).expect("c6");
+        let c14 = el.caret_at_value(14).expect("c14");
+        let pack = |c: Rect| {
+            let x = ((c.x + 1.0) * scale).round() as i16 as u16 as isize;
+            let y = ((c.y + c.height * 0.5) * scale).round() as i16 as u16 as isize;
+            LPARAM((y << 16) | x)
+        };
+        (scale, pack(c1), pack(c6), pack(c14))
+    };
+    let _ = scale;
+    let selection_of = |host: &Host| {
+        host.presentation(MAIN)
+            .unwrap()
+            .node(id)
+            .unwrap()
+            .edit()
+            .unwrap()
+            .selection()
+    };
+
+    // 针对无 `on:click` 的普通 `<text-input>`（`window.pressed == None`），逐一验证 6 种中止路径：
+    for abort_case in 0..6 {
+        host.handle_message(hwnd, WM_LBUTTONDOWN, WPARAM(1), pt0);
+        assert!(
+            host.windows[MAIN].text_drag.is_some(),
+            "case {abort_case}: press on text-input must arm text_drag"
+        );
+        assert!(
+            host.windows[MAIN].pressed.is_none(),
+            "plain text-input has no click target so pressed is None"
+        );
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_mid);
+        let dragged_sel = selection_of(&host);
+        assert!(
+            dragged_sel.is_some_and(|(a, b)| a < b),
+            "case {abort_case}: primary-held drag must select text"
+        );
+
+        match abort_case {
+            0 => host.handle_message(hwnd, WM_KILLFOCUS, WPARAM(0), LPARAM(0)),
+            1 => host.handle_message(hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0)),
+            2 => host.handle_message(hwnd, WM_ENTERMENULOOP, WPARAM(0), LPARAM(0)),
+            3 => host.cancel_mode(hwnd),
+            4 => {
+                host.set_native_enabled(MAIN, false)
+                    .expect("disable during drag");
+                host.set_native_enabled(MAIN, true)
+                    .expect("re-enable after drag");
+            }
+            5 => {
+                // 无主键按下标志的 WM_MOUSEMOVE 必须立刻清除残留 text_drag 且不扩选。
+                host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(0), pt_end);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            host.windows[MAIN].text_drag.is_none(),
+            "case {abort_case}: text_drag must be cleared"
+        );
+        // 恢复窗口激活后再发无键悬停移动，绝不得修改选区。
+        host.handle_message(hwnd, WM_SETFOCUS, WPARAM(0), LPARAM(0));
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(0), pt_end);
+        assert_eq!(
+            selection_of(&host),
+            dragged_sel,
+            "case {abort_case}: buttonless hover move after drag abort must not alter selection"
+        );
+    }
+
+    // 7. 并发非主指针（pointer_id = 2, primary = false）的 WM_POINTERDOWN / WM_POINTERUP
+    //    绝不清除第一指针（pointer_id = 1）的 `TextDrag`，后续主指针拖动继续扩选至末尾。
+    host.handle_message(hwnd, WM_LBUTTONDOWN, WPARAM(1), pt0);
+    host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_mid);
+    let mid_sel = selection_of(&host).expect("mid drag selection");
+    assert!(mid_sel.1 > mid_sel.0);
+    host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
+        pointer_type: zenui_runtime::PointerType::Touch,
+        primary: false,
+        physical_x: (pt_mid.0 & 0xFFFF) as i16 as i32,
+        physical_y: ((pt_mid.0 >> 16) & 0xFFFF) as i16 as i32,
+        buttons: zenui_runtime::PointerButtons::NONE,
+        button: None,
+        pressure: 0.8,
+    });
+    host.handle_message(hwnd, WM_POINTERDOWN, WPARAM(2), LPARAM(0));
+    host.handle_message(hwnd, WM_POINTERUP, WPARAM(2), LPARAM(0));
+    host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+    assert_eq!(
+        host.windows[MAIN].text_drag.map(|d| d.pointer_id),
+        Some(1),
+        "non-primary second pointer down/up must not clear pointer 1's TextDrag"
+    );
+    host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_end);
+    let end_sel = selection_of(&host).expect("end drag selection");
+    assert_eq!(
+        end_sel.0, mid_sel.0,
+        "pointer 1 drag anchor must remain unchanged after second pointer down/up"
+    );
+    assert!(
+        end_sel.1 > mid_sel.1,
+        "pointer 1 drag must still extend after second pointer down/up: mid={mid_sel:?}, end={end_sel:?}"
+    );
+    host.handle_message(hwnd, WM_LBUTTONUP, WPARAM(0), pt_end);
+    assert!(host.windows[MAIN].text_drag.is_none());
+
+    // 8. 并发另一设备的 primary 触控（pointer_id = 2, primary = true）在鼠标拖选期间按下/移动/抬起
+    //    （分别命中输入框内与输入框外空白区）绝不得造成 Host/Runtime 分裂或取消输入焦点。
+    for outside in [false, true] {
+        host.handle_message(hwnd, WM_LBUTTONDOWN, WPARAM(1), pt0);
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_mid);
+        let mid = selection_of(&host).expect("mid drag selection");
+        assert!(mid.1 > mid.0);
+        let (px, py) = if outside {
+            (280, 150)
+        } else {
+            (
+                (pt_mid.0 & 0xFFFF) as i16 as i32,
+                ((pt_mid.0 >> 16) & 0xFFFF) as i16 as i32,
+            )
+        };
+        host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
+            pointer_type: zenui_runtime::PointerType::Touch,
+            primary: true,
+            physical_x: px,
+            physical_y: py,
+            buttons: zenui_runtime::PointerButtons::NONE,
+            button: None,
+            pressure: 0.8,
+        });
+        host.handle_message(hwnd, WM_POINTERDOWN, WPARAM(2), LPARAM(0));
+        host.handle_message(hwnd, WM_POINTERUPDATE, WPARAM(2), LPARAM(0));
+        host.handle_message(hwnd, WM_POINTERUP, WPARAM(2), LPARAM(0));
+        host.handle_message(hwnd, WM_POINTERLEAVE, WPARAM(2), LPARAM(0));
+        host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+        assert_eq!(
+            host.windows[MAIN].text_drag.map(|d| d.pointer_id),
+            Some(1),
+            "concurrent primary touch (outside={outside}) must not overwrite pointer 1's TextDrag"
+        );
+        assert!(
+            host.windows[MAIN].pointer_buttons.primary(),
+            "concurrent primary touch leave (outside={outside}) must not clear pointer 1's buttons"
+        );
+        assert!(
+            !host.windows[MAIN].release_capture,
+            "concurrent primary touch up (outside={outside}) must not schedule ReleaseCapture"
+        );
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_end);
+        let extended = selection_of(&host).expect("extended drag selection");
+        assert_eq!(extended.0, mid.0);
+        assert!(
+            extended.1 > mid.1,
+            "pointer 1 drag must still extend after concurrent primary touch (outside={outside}): mid={mid:?}, end={extended:?}"
+        );
+        host.handle_message(hwnd, WM_LBUTTONUP, WPARAM(0), pt_end);
+    }
+
+    // 9. 并发异指针收到 `POINTER_MESSAGE_FLAG_CANCELED` 取消消息（含 primary = false / true）
+    //    绝不得设置 `release_capture = true` 经 `ReleaseCapture -> WM_CAPTURECHANGED` 杀掉第一指针拖选。
+    const POINTER_MSG_FLAG_CANCELED: usize = 0x8000 << 16;
+    for primary in [false, true] {
+        host.handle_message(hwnd, WM_LBUTTONDOWN, WPARAM(1), pt0);
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_mid);
+        let mid = selection_of(&host).expect("mid drag selection");
+        host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
+            pointer_type: zenui_runtime::PointerType::Touch,
+            primary,
+            physical_x: (pt_mid.0 & 0xFFFF) as i16 as i32,
+            physical_y: ((pt_mid.0 >> 16) & 0xFFFF) as i16 as i32,
+            buttons: zenui_runtime::PointerButtons::NONE,
+            button: None,
+            pressure: 0.0,
+        });
+        host.handle_message(
+            hwnd,
+            WM_POINTERUP,
+            WPARAM(POINTER_MSG_FLAG_CANCELED | 2),
+            LPARAM(0),
+        );
+        host.handle_message(
+            hwnd,
+            WM_POINTERLEAVE,
+            WPARAM(POINTER_MSG_FLAG_CANCELED | 2),
+            LPARAM(0),
+        );
+        host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+        assert!(
+            !host.windows[MAIN].release_capture,
+            "cancelled non-owner pointer (primary={primary}) must never request ReleaseCapture"
+        );
+        assert_eq!(
+            host.windows[MAIN].text_drag.map(|d| d.pointer_id),
+            Some(1),
+            "cancelled non-owner pointer (primary={primary}) must preserve pointer 1's TextDrag"
+        );
+        host.handle_message(hwnd, WM_MOUSEMOVE, WPARAM(1), pt_end);
+        let extended = selection_of(&host).expect("extended after cancel");
+        assert!(
+            extended.1 > mid.1,
+            "pointer 1 drag must still extend after pointer 2 cancel (primary={primary})"
+        );
+        host.handle_message(hwnd, WM_LBUTTONUP, WPARAM(0), pt_end);
+    }
+
+    // 10. 孤立非主触点（`primary = false`）按下后抬起不得建立或滞留 OS 捕获。
+    assert!(host.windows[MAIN].text_drag.is_none());
+    host.without_routing(None, |_| {
+        // 安全：清空先前 `handle_message` 直调遗留的测试线程捕获，验证孤立非主触点自身不建立捕获。
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    });
+    host.windows.get_mut(MAIN).unwrap().release_capture = false;
+    assert_ne!(
+        // 安全：只读查询测试线程当前捕获窗口。
+        unsafe { GetCapture() },
+        hwnd,
+        "precondition: OS capture must not be held before lone non-primary touch"
+    );
+    host.windows.get_mut(MAIN).unwrap().test_pointer = Some(TestPointer {
+        pointer_type: zenui_runtime::PointerType::Touch,
+        primary: false,
+        physical_x: 20,
+        physical_y: 20,
+        buttons: zenui_runtime::PointerButtons::NONE,
+        button: None,
+        pressure: 0.5,
+    });
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_POINTERDOWN,
+            wParam: WPARAM(2),
+            ..Default::default()
+        },
+    );
+    assert_ne!(
+        // 安全：只读查询测试线程当前捕获窗口。
+        unsafe { GetCapture() },
+        hwnd,
+        "lone non-primary touch down must not acquire Win32 SetCapture"
+    );
+    assert!(
+        host.windows[MAIN].active_pointer.is_none(),
+        "lone non-primary touch down must not take active_pointer"
+    );
+    send_msg(
+        &mut host,
+        MSG {
+            message: WM_POINTERUP,
+            wParam: WPARAM(2),
+            ..Default::default()
+        },
+    );
+    host.windows.get_mut(MAIN).unwrap().test_pointer = None;
+    assert_ne!(
+        // 安全：只读查询测试线程当前捕获窗口。
+        unsafe { GetCapture() },
+        hwnd,
+        "lone non-primary touch up must keep OS capture unheld"
+    );
+    assert!(
+        !host.windows[MAIN].release_capture,
+        "lone non-primary touch must never trigger asymmetric capture acquisition/release"
+    );
+}
+
+#[test]
+fn read_only_multiline_input_keeps_visual_line_and_word_keyboard_navigation() {
+    let mut runtime = Runtime::new();
+    runtime
+        .declare_windows(|catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(320, 200), |_| {
+                view! {
+                    <view>
+                        <text-input
+                            aria:label="ro_multi"
+                            multiline={true}
+                            rows={3}
+                            read-only={true}
+                            value="alpha beta\ngamma delta"
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare readonly multiline window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open readonly multiline host");
+    host.render().expect("initial render");
+    let ro_id = host
+        .presentation(MAIN)
+        .unwrap()
+        .find_label("ro_multi")
+        .unwrap()
+        .id();
+    host.runtime.focus_node(ro_id).expect("focus ro_multi");
+    host.runtime.set_caret_node(ro_id, 0).expect("caret 0");
+    host.render().expect("render focused ro_multi");
+    assert!(host.windows[MAIN].blink_timer.is_none());
+
+    host.with_window(MAIN, |host, window| {
+        host.key_down_with(window, VK_RIGHT, false, true)
+    })
+    .expect("Ctrl+Right word jump");
+    assert_eq!(
+        host.presentation(MAIN)
+            .unwrap()
+            .node(ro_id)
+            .unwrap()
+            .edit()
+            .unwrap()
+            .caret(),
+        5,
+        "Ctrl+Right must jump to word end in read-only multiline input"
+    );
+
+    host.with_window(MAIN, |host, window| {
+        host.key_down_with(window, VK_DOWN, false, false)
+    })
+    .expect("ArrowDown line move");
+    let after_down = host
+        .presentation(MAIN)
+        .unwrap()
+        .node(ro_id)
+        .unwrap()
+        .edit()
+        .unwrap()
+        .caret();
+    assert!(
+        after_down >= 11,
+        "ArrowDown must move to line 2 in read-only multiline input, got {after_down}"
+    );
+
+    host.with_window(MAIN, |host, window| {
+        host.key_down_with(window, VK_HOME, false, false)
+    })
+    .expect("Home to line 2 start");
+    assert_eq!(
+        host.presentation(MAIN)
+            .unwrap()
+            .node(ro_id)
+            .unwrap()
+            .edit()
+            .unwrap()
+            .caret(),
+        11,
+        "Home must move to visual line 2 start in read-only multiline input"
     );
 }

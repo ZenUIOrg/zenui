@@ -33,6 +33,10 @@ pub struct SceneEnv {
     drag_over: Option<NodeId>,
     focus_visible: bool,
     access_keys_visible: bool,
+    /// 宿主窗口是否处于前台激活状态；失焦时隐藏光标并将聚焦选区降为低对比度背景。
+    window_active: bool,
+    /// 系统或测试配置的光标逻辑宽度（以 0.1px 为步进整数存储以保持 `Eq`，默认 10 = `1.0px`）。
+    caret_width_tenths: u16,
     scroll_offset: i32,
     scroll_offsets: Arc<[(NodeId, ScrollOffset)]>,
     text_scale_percent: u16,
@@ -58,6 +62,8 @@ impl Default for SceneEnv {
             drag_over: None,
             focus_visible: false,
             access_keys_visible: false,
+            window_active: true,
+            caret_width_tenths: 10,
             scroll_offset: 0,
             scroll_offsets: Arc::default(),
             text_scale_percent: 100,
@@ -84,6 +90,8 @@ impl SceneEnv {
             drag_over: None,
             focus_visible: false,
             access_keys_visible: false,
+            window_active: true,
+            caret_width_tenths: 10,
             scroll_offset: 0,
             scroll_offsets: Arc::default(),
             text_scale_percent: 100,
@@ -131,6 +139,38 @@ impl SceneEnv {
     pub const fn with_access_keys_visible(mut self, visible: bool) -> Self {
         self.access_keys_visible = visible;
         self
+    }
+
+    /// 宿主窗口是否处于前台激活状态；后台窗口隐藏插入光标并柔化聚焦选区高亮。
+    pub const fn with_window_active(mut self, active: bool) -> Self {
+        self.window_active = active;
+        self
+    }
+
+    /// 宿主窗口是否处于前台激活状态（默认 `true`）。
+    pub const fn window_active(&self) -> bool {
+        self.window_active
+    }
+
+    /// 文本插入光标的逻辑像素宽度（默认 `1.0`，夹取到 `1.0..=20.0`；Windows 宿主来自 `SPI_GETCARETWIDTH`）。
+    pub fn with_caret_width(mut self, width: f32) -> Self {
+        let clamped = if width.is_finite() {
+            width.clamp(1.0, 20.0)
+        } else {
+            1.0
+        };
+        self.caret_width_tenths = (clamped * 10.0).round() as u16;
+        self
+    }
+
+    /// 文本插入光标的逻辑像素宽度（`1.0..=20.0`）。
+    pub fn caret_width(&self) -> f32 {
+        f32::from(self.caret_width_tenths) / 10.0
+    }
+
+    /// 内部精确等价比较键（0.1px 整数步进）。
+    pub(super) const fn caret_width_tenths(&self) -> u16 {
+        self.caret_width_tenths
     }
 
     /// 宿主请求的逻辑像素滚动偏移；正值让内容向上移动。

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use super::gesture::GestureState;
 use super::input::*;
+use super::text_pointer::TextPress;
 use super::turn::*;
 use super::*;
 use zenui_view::{
@@ -69,12 +70,12 @@ pub(crate) struct PointerState {
     capture: Option<PointerCapture>,
     /// 当前按键序列；松开时据此合成 click。
     sequence: Option<PointerSequence>,
-    /// 最近一次释放的 click 计数；双击判定使用。
+    /// 最近一次主键按下的连击记录；在 Down 时刻按系统双击时间与容差盒递增。
     last_click: Option<LastClick>,
     /// 正在派发的指针；能力命令在这里校验捕获目标。
     active: Option<ActivePointer>,
-    /// 最近一次按下在文本输入上的提示；抬起合成点击时按次数取用，
-    /// 移动时按保存的 anchor 扩展 selection。
+    /// 最近一次按下在文本输入上的多击与拖选锚点；按下即应用词/段选区，
+    /// 移动时按对应粒度扩展，抬起若被 `on:click`/`on:dblclick` 消费则回滚。
     pub(crate) text_press: Option<TextPress>,
     /// 键盘 Space 在原生 `<button>` 上按住期间的瞬态按压记录；`keyup` 时激活，
     /// 失焦、Escape、禁用或卸载时取消且不激活。
@@ -83,30 +84,23 @@ pub(crate) struct PointerState {
     pub(crate) gesture: GestureState,
 }
 
+impl PointerState {
+    pub(crate) fn clear_text_press_for(&mut self, pointer_id: u32) {
+        if self
+            .text_press
+            .is_some_and(|p| p.pointer_id.is_none_or(|id| id == pointer_id))
+        {
+            self.text_press = None;
+        }
+    }
+}
+
 /// 键盘 Space 按住原生 `<button>` 期间的瞬态记录；不进入快照。
 #[derive(Clone, Copy)]
 pub(crate) struct KeyboardPress {
     pub(crate) tree: TreeSlot,
     pub(crate) element: usize,
     pub(crate) node: NodeId,
-}
-
-/// 一次文本输入按下保存的编辑提示；不进入快照。
-///
-/// `caret` 是按下位置，`anchor` 是这次按下之后的 selection 锚点（Shift
-/// 扩展时保留原 anchor）。`word`/`line` 由宿主按已提交场景算好；拖选把
-/// `dragged` 置位，让抬起时不再用多击区间覆盖拖选结果。
-#[derive(Clone, Copy)]
-pub(crate) struct TextPress {
-    /// 按下序列的指针身份；没有指针序列（直接 Press intent）时为空。
-    pub(crate) pointer_id: Option<u32>,
-    pub(crate) node: NodeId,
-    pub(crate) element: usize,
-    pub(crate) caret: usize,
-    pub(crate) anchor: usize,
-    pub(crate) word: Option<(usize, usize)>,
-    pub(crate) line: Option<(usize, usize)>,
-    pub(crate) dragged: bool,
 }
 
 /// 一次指针捕获；目标、捕获几何与来源指针元数据一起保存。
@@ -134,18 +128,21 @@ struct PointerSequence {
     tree: TreeSlot,
     click_target: Option<NodeId>,
     dblclick_target: Option<NodeId>,
+    /// 按下时刻按系统双击时间与距离盒判定的连击次数（1=单点、2=双击、3=三击、4+ 递增）。
+    click_count: u32,
     /// down 事件被消费或跳过默认时为真；合成 click 被整体抑制。
     suppress_click: bool,
 }
 
-/// 最近一次释放产生的 click 计数。
+/// 最近一次主指针按下产生的连击历史；按按下时间与距离盒判定连击。
 struct LastClick {
     /// runtime 时钟读数；与行为计时器共用同一来源，不使用进程级 `Instant`。
     at: Duration,
     position: Point,
-    count: u8,
+    count: u32,
     node: NodeId,
     tree: TreeSlot,
+    pointer_type: PointerType,
 }
 
 /// 正在派发的指针；用于校验捕获能力与登记捕获几何及来源元数据。
@@ -172,10 +169,16 @@ impl Drop for ActivePointerGuard {
     }
 }
 
-fn distance(left: Point, right: Point) -> f32 {
-    let dx = left.x() - right.x();
-    let dy = left.y() - right.y();
-    (dx * dx + dy * dy).sqrt()
+fn within_double_click_box(left: Point, right: Point, tolerance: f32) -> bool {
+    (left.x() - right.x()).abs() <= tolerance && (left.y() - right.y()).abs() <= tolerance
+}
+
+fn is_primary_click_input(input: &PointerInput) -> bool {
+    match input.button() {
+        Some(MouseButton::Primary) => true,
+        None => matches!(input.pointer_type(), PointerType::Touch | PointerType::Pen),
+        Some(MouseButton::Secondary | MouseButton::Middle | MouseButton::Other) => false,
+    }
 }
 
 fn origin_rect(position: Point) -> ViewRect {
@@ -381,12 +384,27 @@ impl State {
         self.pointer.active.is_some()
     }
 
-    /// 当前按压序列的指针身份；没有进行中的按下时为空。
-    pub(crate) fn sequence_pointer_id(&self) -> Option<u32> {
-        self.pointer
-            .sequence
-            .as_ref()
-            .map(|sequence| sequence.pointer_id)
+    /// 若当前按压序列命中（或位于其子树内）`element` 且与 `pointer_id` 匹配（`Some` 时要求严格相等），
+    /// 返回 `(click_count, pointer_id)`；序列已被 `PointerDown` 抑制时 `click_count` 降为 `1`。
+    pub(crate) fn sequence_for_element(
+        &self,
+        element: usize,
+        pointer_id: Option<u32>,
+    ) -> Option<(u32, u32)> {
+        let sequence = self.pointer.sequence.as_ref()?;
+        if pointer_id.is_some_and(|pid| sequence.pointer_id != pid) {
+            return None;
+        }
+        if sequence.element == element || self.element_path(sequence.element).contains(&element) {
+            let count = if sequence.suppress_click {
+                1
+            } else {
+                sequence.click_count
+            };
+            Some((count, sequence.pointer_id))
+        } else {
+            None
+        }
     }
 
     /// 结算一次捕获能力；目标不在当前按键序列的树内时忽略。
@@ -394,8 +412,16 @@ impl State {
         let Some(active) = self.pointer.active.as_ref() else {
             return false;
         };
-        // 捕获只在按下/移动序列内建立；up/cancel 已经结束这次交互。
-        if !matches!(active.kind, PointerEventKind::Down | PointerEventKind::Move) {
+        // 捕获只允许主/归属指针在按下或移动序列内建立，且不得覆盖其它指针持有的有效捕获。
+        if !active.primary
+            || !matches!(active.kind, PointerEventKind::Down | PointerEventKind::Move)
+            || self.pointer.capture.as_ref().is_some_and(|c| {
+                c.pointer_id != active.id
+                    && self.element_is_current(c.element, c.node)
+                    && !self.element_effectively_disabled(c.element)
+                    && !self.element_is_inert_for_pointer(c.element)
+            })
+        {
             return false;
         }
         let Some(element) = self.element_slot(node) else {
@@ -428,18 +454,12 @@ impl State {
         true
     }
 
-    /// 释放指定节点的捕获；只影响当前捕获目标，返回被释放的捕获记录以便派发 `lostpointercapture`。
+    /// 释放指定节点的捕获；指针事件内仅允许当前归属指针释放，返回捕获记录以便派发 `lostpointercapture`。
     pub(crate) fn settle_release_pointer(&mut self, node: NodeId) -> Option<PointerCapture> {
-        if self
-            .pointer
+        let active_id = self.pointer.active.as_ref().map(|active| active.id);
+        self.pointer
             .capture
-            .as_ref()
-            .is_some_and(|capture| capture.node == node)
-        {
-            self.pointer.capture.take()
-        } else {
-            None
-        }
+            .take_if(|c| c.node == node && active_id.is_none_or(|id| id == c.pointer_id))
     }
 }
 
@@ -672,21 +692,18 @@ impl Runtime {
             // 路径按空处理，保证禁用元素仍会收到离开事件。
             let target_element = hit_element.filter(|_| !disabled_or_inert);
             let kind = input.kind();
-            // 捕获只匹配同一指针；目标在 turn 之间可能被卸载或复用，失效时释放。
-            let capture = with_state(|state| {
-                state.pointer.capture.as_ref().and_then(|capture| {
-                    if capture.pointer_id != input.pointer_id() {
-                        return None;
-                    }
-                    if state.element_is_current(capture.element, capture.node)
-                        && !state.element_effectively_disabled(capture.element)
-                        && !state.element_is_inert_for_pointer(capture.element)
-                    {
-                        Some((capture.element, capture.node, capture.rect, capture.level))
-                    } else {
-                        None
-                    }
-                })
+            // 捕获只匹配同一指针，同时记录同树是否存在其他指针的有效捕获以冻结 hover。
+            let (capture, tree_captured) = with_state(|state| {
+                let Some(c) = state.pointer.capture.as_ref().filter(|c| {
+                    state.element_is_current(c.element, c.node)
+                        && !state.element_effectively_disabled(c.element)
+                        && !state.element_is_inert_for_pointer(c.element)
+                }) else {
+                    return (None, false);
+                };
+                let owned = (c.pointer_id == input.pointer_id())
+                    .then_some((c.element, c.node, c.rect, c.level));
+                (owned, c.tree == tree)
             });
             let stale_capture = if capture.is_none()
                 && with_state(|state| {
@@ -761,6 +778,7 @@ impl Runtime {
 
             // hover 只在非捕获时更新；捕获期间边界事件冻结在捕获目标上。
             if capture.is_none()
+                && !tree_captured
                 && (input.primary() || kind == PointerEventKind::Leave)
                 && matches!(
                     kind,
@@ -784,30 +802,26 @@ impl Runtime {
                 | PointerEventKind::Leave
                 | PointerEventKind::LostCapture => {}
                 PointerEventKind::Down => {
-                    with_state(|state| state.set_focus_visible_in(tree, false));
-                    // 新的按下取代上一次的多击/拖选提示；Press intent 在
-                    // 这次 down 之后重新写入。
-                    with_state(|state| state.pointer.text_press = None);
+                    if input.primary() {
+                        with_state(|state| state.set_focus_visible_in(tree, false));
+                    }
+                    // 按 `pointer_id` 独立清理同一指针遗留的旧序列、旧捕获与旧文本拖选（含次键捕获与空白处按下）；
+                    // 并发异指针保留既有归属者的序列、捕获与拖选。
+                    let replaced_capture = with_state(|state| {
+                        state.pointer.clear_text_press_for(input.pointer_id());
+                        let _ = state
+                            .pointer
+                            .sequence
+                            .take_if(|seq| seq.pointer_id == input.pointer_id());
+                        state
+                            .pointer
+                            .capture
+                            .take_if(|cap| cap.pointer_id == input.pointer_id())
+                    });
+                    if let Some(lost) = replaced_capture {
+                        let _ = self.fire_lost_pointer_capture(lost, &mut report);
+                    }
                     if let (Some(node), Some(element)) = (hit_node, target_element) {
-                        // 新的按下序列只取代同一指针的旧序列与捕获；并发的
-                        // 第二个触点保留第一个指针的捕获与 click 合成状态。
-                        let same_sequence =
-                            with_state(|state| {
-                                state.pointer.sequence.as_ref().is_some_and(|sequence| {
-                                    sequence.pointer_id == input.pointer_id()
-                                })
-                            });
-                        let replaced_capture = with_state(|state| {
-                            if same_sequence {
-                                state.pointer.sequence = None;
-                                state.pointer.capture.take()
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some(lost) = replaced_capture {
-                            let _ = self.fire_lost_pointer_capture(lost, &mut report);
-                        }
                         let click_target = with_state(|state| state.closest_click_target(node))
                             .ok()
                             .flatten()
@@ -815,10 +829,16 @@ impl Runtime {
                         let dblclick_target =
                             with_state(|state| state.closest_dblclick_target(element))
                                 .map(|target| with_state(|state| state.elements[target].id));
-                        if input.primary()
-                            && (same_sequence
-                                || with_state(|state| state.pointer.sequence.is_none()))
-                        {
+                        let primary_click = input.primary() && is_primary_click_input(&input);
+                        if primary_click && with_state(|state| state.pointer.sequence.is_none()) {
+                            let count_node = click_target.or(dblclick_target).unwrap_or(node);
+                            let click_count = self.next_pointer_click_count(
+                                count_node,
+                                tree,
+                                input.position(),
+                                input.pointer_type(),
+                                now,
+                            );
                             with_state(|state| {
                                 state.pointer.sequence = Some(PointerSequence {
                                     pointer_id: input.pointer_id(),
@@ -827,9 +847,13 @@ impl Runtime {
                                     tree,
                                     click_target,
                                     dblclick_target,
+                                    click_count,
                                     suppress_click: false,
                                 });
                             });
+                        } else if input.primary() && !is_primary_click_input(&input) {
+                            // 右键/中键按下打断主键连击链，防止「左-右-左」误判为双击。
+                            with_state(|state| state.pointer.last_click = None);
                         }
                         let mut event =
                             pointer_event(&input, node, geometry(&input).1, None, now_ms);
@@ -844,12 +868,18 @@ impl Runtime {
                         let suppressed =
                             event.is_consumed() || event.prevents_default() || !report.is_ok();
                         if suppressed {
-                            with_state(|state| {
-                                if let Some(sequence) = state.pointer.sequence.as_mut() {
-                                    sequence.suppress_click = true;
+                            with_state(|state| match state.pointer.sequence.as_mut() {
+                                Some(seq) if seq.pointer_id == input.pointer_id() => {
+                                    seq.suppress_click = true;
+                                    state.pointer.last_click = None;
                                 }
+                                None if primary_click => state.pointer.last_click = None,
+                                None | Some(_) => {}
                             });
                         }
+                    } else if input.primary() {
+                        // 点击空白区域打断连击链。
+                        with_state(|state| state.pointer.last_click = None);
                     }
                 }
                 PointerEventKind::Move => {
@@ -969,6 +999,7 @@ impl Runtime {
                                 .is_some_and(|sequence| sequence.pointer_id == input.pointer_id())
                             {
                                 state.pointer.sequence = None;
+                                state.pointer.last_click = None;
                             }
                         });
                     }
@@ -976,10 +1007,9 @@ impl Runtime {
             }
             with_state(|state| state.phase = Phase::Idle);
             let committed = self.finish_turn_committed(&mut report);
-            // 抬起/取消结束这次文本交互；合成 click 的排队 turn 已经在
-            // finish 的 drain 里取走了多击提示。
+            // 抬起/取消只结束匹配指针的文本交互，避免并发第二触点抬起清掉第一指针的拖选。
             if matches!(kind, PointerEventKind::Up | PointerEventKind::Cancel) {
-                with_state(|state| state.pointer.text_press = None);
+                with_state(|state| state.pointer.clear_text_press_for(input.pointer_id()));
             }
             let handler_wrote = with_state(State::write_witness) != writes_before;
             let diff = frames.diff_since(Some(tree));
@@ -1334,20 +1364,27 @@ impl Runtime {
         suppressed: bool,
         report: &mut TurnReport,
     ) -> Result<(), DispatchError> {
-        let primary = match input.button() {
-            Some(MouseButton::Primary) => true,
-            None => matches!(input.pointer_type(), PointerType::Touch | PointerType::Pen),
-            Some(MouseButton::Secondary | MouseButton::Middle | MouseButton::Other) => false,
-        };
-        let Some(sequence) = with_state(|state| state.pointer.sequence.take()) else {
+        let primary = is_primary_click_input(input);
+        let Some(sequence) = with_state(|state| {
+            state
+                .pointer
+                .sequence
+                .take_if(|seq| seq.pointer_id == input.pointer_id())
+        }) else {
             return Ok(());
         };
-        if !primary
-            || sequence.pointer_id != input.pointer_id()
-            || sequence.suppress_click
-            || suppressed
-            || !report.is_ok()
-        {
+        // 本次按下发生了文本拖选时，释放不再延续连击链，避免拖选后紧接着单击误触发双击。
+        let text_dragged = with_state(|state| {
+            state.pointer.text_press.is_some_and(|press| {
+                press.pointer_id.is_none_or(|id| id == input.pointer_id()) && press.dragged
+            })
+        });
+        if text_dragged {
+            with_state(|state| state.pointer.last_click = None);
+        }
+        if !primary || sequence.suppress_click || suppressed || !report.is_ok() {
+            // 被消费或抑制的释放不能保留连击基线，防止下一次独立单击误升格为双击。
+            with_state(|state| state.pointer.last_click = None);
             return Ok(());
         }
         let (target, fallback_dbl) = match sequence.click_target {
@@ -1371,15 +1408,16 @@ impl Runtime {
                 .contains(&press.element)
                 .then_some(press.node)
         });
-        let Some(count_node) = target.or(text) else {
+        let Some(_count_node) = target.or(text) else {
+            with_state(|state| state.pointer.last_click = None);
             return Ok(());
         };
-        let count = self.next_pointer_click_count(count_node, sequence.tree, input.position());
+        let count = sequence.click_count.min(u32::from(u8::MAX)) as u8;
         // 只有 dblclick 目标的元素在单击时没有可激活对象；第一次按下不派发。
         if fallback_dbl && count < 2 {
             return Ok(());
         }
-        // 没有 click 目标时只有多击文本选择需要一次 click 路由。
+        // 没有 click 目标时只有多击文本选择需要一次 click 路由（供 dblclick 拦截或兜底）。
         if target.is_none() && count < 2 {
             return Ok(());
         }
@@ -1410,17 +1448,28 @@ impl Runtime {
         Ok(())
     }
 
-    fn next_pointer_click_count(&self, node: NodeId, tree: TreeSlot, position: Point) -> u8 {
+    fn next_pointer_click_count(
+        &self,
+        node: NodeId,
+        tree: TreeSlot,
+        position: Point,
+        pointer_type: PointerType,
+        now: Duration,
+    ) -> u32 {
         let settings = with_state(|state| state.pointer_settings());
-        let now = with_state(|state| state.runtime_now());
         let count = with_state(|state| match state.pointer.last_click.as_ref() {
             Some(last)
                 if last.node == node
                     && last.tree == tree
+                    && last.pointer_type == pointer_type
                     && now.saturating_sub(last.at) <= settings.double_click_time()
-                    && distance(last.position, position) <= settings.double_click_distance() =>
+                    && within_double_click_box(
+                        last.position,
+                        position,
+                        settings.double_click_distance(),
+                    ) =>
             {
-                last.count.saturating_add(1).min(3)
+                last.count.checked_add(1).unwrap_or(1)
             }
             _ => 1,
         });
@@ -1431,6 +1480,7 @@ impl Runtime {
                 count,
                 node,
                 tree,
+                pointer_type,
             });
         });
         count

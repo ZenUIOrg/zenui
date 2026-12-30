@@ -336,6 +336,15 @@ pub(crate) fn prepare_text(
         if source_to_display_byte[src_idx] == usize::MAX {
             source_to_display_byte[src_idx] = out_start;
         }
+        // 多源字符折叠出的硬换行（如 `\r\n`）内部偏移必须锚定到该换行起点（行尾），
+        // 避免末尾向右回填把 `\r|\n` 推入下一行首字节而拆裂 CRLF。
+        if ch == '\n' && src_end > src_idx + 1 {
+            for slot in &mut source_to_display_byte[src_idx..src_end] {
+                if *slot == usize::MAX {
+                    *slot = out_start;
+                }
+            }
+        }
 
         // 软连字符 `\u{00AD}`：绝不留入未断行的显示文本（避免零宽扰动与多余字形），
         // 仅在 `manual` / `auto` 下记录候选断词点。

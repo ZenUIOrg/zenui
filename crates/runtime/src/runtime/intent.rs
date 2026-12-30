@@ -126,7 +126,7 @@ impl Intent {
 
     /// 带多击选择提示与修饰键的指针按下（默认鼠标指针）。
     ///
-    /// 宿主在按下时用已提交场景算出 caret、词区间与视觉行区间；`Shift`
+    /// 宿主在按下时用已提交场景算出 caret、词区间与逻辑段落区间；`Shift`
     /// 在输入已聚焦时保留 anchor，形成 Shift+click 扩展。
     pub const fn press_hinted(target: NodeId, hint: TextPressHint, modifiers: Modifiers) -> Self {
         Self::press_with_pointer(
@@ -144,10 +144,25 @@ impl Intent {
         modifiers: Modifiers,
         pointer_type: Option<zenui_view::PointerType>,
     ) -> Self {
+        Self::press_with_pointer_id(target, hint, modifiers, pointer_type, None)
+    }
+
+    /// 带指针身份、指针种类、多击选择提示与修饰键的指针按下；多指针并发时据此隔离按压/拖选归属。
+    pub const fn press_with_pointer_id(
+        target: NodeId,
+        hint: TextPressHint,
+        modifiers: Modifiers,
+        pointer_type: Option<zenui_view::PointerType>,
+        pointer_id: Option<u32>,
+    ) -> Self {
         Self::new(
             EventSource::Pointer,
             EventTarget::Node(target),
-            IntentPayload::Press { hint, pointer_type },
+            IntentPayload::Press {
+                hint,
+                pointer_type,
+                pointer_id,
+            },
             modifiers,
         )
     }

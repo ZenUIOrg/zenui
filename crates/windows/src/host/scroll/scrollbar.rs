@@ -46,6 +46,17 @@ impl Host {
                 .scene
                 .as_ref()
                 .map_or(window.env_generation, |s| s.cache_key().env_generation());
+            let pointer_type = window
+                .hover_pointer
+                .filter(|hover| hover.id == pointer_id)
+                .map_or(zenui_runtime::PointerType::Mouse, |hover| {
+                    hover.pointer_type
+                });
+            window.active_pointer = Some(ActivePointer {
+                id: pointer_id,
+                pointer_type,
+                routed_to_runtime: false,
+            });
             window.scrollbar_drag = Some(ScrollbarDrag {
                 target: bar.container(),
                 axis: bar.axis(),
@@ -173,6 +184,12 @@ impl Host {
         let Some(drag) = window.scrollbar_drag.take() else {
             return false;
         };
+        if window
+            .active_pointer
+            .is_some_and(|active| active.id == drag.pointer_id && !active.routed_to_runtime)
+        {
+            window.active_pointer = None;
+        }
         let mut snapped = false;
         if let Some((container, current, dest)) = window.scene.as_ref().and_then(|scene| {
             let container = scene.scroll_container(drag.target).copied()?;
@@ -223,6 +240,12 @@ pub(in crate::host) fn abort_scrollbar_drag_with(
     let Some(drag) = window.scrollbar_drag.take() else {
         return false;
     };
+    if window
+        .active_pointer
+        .is_some_and(|active| active.id == drag.pointer_id && !active.routed_to_runtime)
+    {
+        window.active_pointer = None;
+    }
     if !window.close_requested && runtime.window_visible(window.ctx) {
         if drag.scrolled
             && let Some(node) = drag.target

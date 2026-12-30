@@ -15,7 +15,7 @@ impl Host {
             .runtime
             .presentation_of(window.ctx)
             .map_err(HostError::Snapshot)?;
-        let Some(node) = focused_input(&snapshot) else {
+        let Some(node) = focused_editable_input(&snapshot) else {
             return Ok(());
         };
         if !is_composing(&snapshot, node) {
@@ -39,7 +39,7 @@ impl Host {
             .runtime
             .presentation_of(window.ctx)
             .map_err(HostError::Snapshot)?;
-        let Some(node) = focused_input(&snapshot) else {
+        let Some(node) = focused_editable_input(&snapshot) else {
             return Ok(());
         };
         let commit = if request.commit {
@@ -244,7 +244,7 @@ impl Host {
     /// `COMPOSITIONFORM` 仍参与候选窗定位。两个结构的坐标相对窗口左上角，不是屏幕坐标。
     /// 组合起点 caret 离开视口时把两个窗口移出工作区，隐藏候选窗；锚点未变化时跳过系统调用。
     pub(super) fn position_ime(&self, window: &mut WindowHost, snapshot: &PresentationSnapshot) {
-        let Some(node) = focused_input(snapshot) else {
+        let Some(node) = focused_editable_input(snapshot) else {
             window.last_ime_point = None;
             return;
         };
@@ -312,12 +312,32 @@ pub(super) fn ime_request(flags: u32) -> ImeRequest {
     }
 }
 
+/// 当前聚焦的未禁用文本输入（含 `read-only`，供复制、全选、词/行导航与快捷键遮蔽使用）。
 pub(super) fn focused_input(snapshot: &PresentationSnapshot) -> Option<NodeId> {
     snapshot
         .focus()
         .and_then(|node| snapshot.node(node))
         .filter(|element| element.tag() == "text-input" && !element.disabled())
         .map(SnapshotElement::id)
+}
+
+/// 当前聚焦且可编辑的文本输入（排除禁用与 `read-only`，仅用于 IME 组合与插入光标闪烁）。
+pub(super) fn focused_editable_input(snapshot: &PresentationSnapshot) -> Option<NodeId> {
+    let node = focused_input(snapshot)?;
+    let element = snapshot.node(node)?;
+    (!element.read_only()).then_some(node)
+}
+
+/// 当前需要闪烁插入光标的聚焦节点：聚焦 ∧ 可编辑（非禁用、非只读） ∧ 非 IME 组合 ∧ 选区折叠。
+pub(super) fn focused_caret_blinkable(snapshot: &PresentationSnapshot) -> Option<NodeId> {
+    let node = focused_editable_input(snapshot)?;
+    let element = snapshot.node(node)?;
+    if let Some(edit) = element.edit()
+        && (edit.composition().is_some() || edit.has_non_empty_selection())
+    {
+        return None;
+    }
+    Some(node)
 }
 
 pub(super) fn is_composing(snapshot: &PresentationSnapshot, node: NodeId) -> bool {

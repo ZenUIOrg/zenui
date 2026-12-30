@@ -958,17 +958,14 @@ fn caret_rects(items: &PagedItems, pt: &PropertyTrees, visible: bool) -> Vec<Rec
                 .transforms
                 .world_with_offset(item.transform_id, item.local_offset);
             let mapped = world.map_rect(caret);
-            let aa = world.world_aa_margin();
-            let inflated = if aa > 0.0 {
-                Rect::new(
-                    mapped.x - aa,
-                    mapped.y - aa,
-                    mapped.width + 2.0 * aa,
-                    mapped.height + 2.0 * aa,
-                )
-            } else {
-                mapped
-            };
+            // 像素吸附最多引入半像素物理偏移，damage 至少留出 1px 逻辑余量避免局部呈现残留边缘。
+            let aa = world.world_aa_margin().max(1.0);
+            let inflated = Rect::new(
+                mapped.x - aa,
+                mapped.y - aa,
+                mapped.width + 2.0 * aa,
+                mapped.height + 2.0 * aa,
+            );
             Some(pt.propagate_rect_through_effects(
                 inflated,
                 item.clip_id,
