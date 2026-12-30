@@ -147,7 +147,6 @@ syn = { version = "3", features = ["full", "visit-mut"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-trybuild = "1.0"
 
 # 分词与 Unicode 大小写上下文属性：版本与 feature 与 parley_engine 保持一致，
 # 不引入新的依赖图节点，且保证 `DictionaryProvider` 的 blanket 实现兼容。
@@ -170,28 +169,45 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-# 开发构建只优化依赖：布局、文本整形与 GPU 栈在未优化时慢一个数量级，
-# 拖拽 resize 会明显卡顿；本地 crate 仍保持快速增量编译。
+# 日常开发与测试默认快速增量编译：本地 crate 保持 opt-level = 0 与行号级调试信息
+#（保留 panic 栈文件名与行号，产物与链接体积比全量 debug = 2 缩小一个数量级）；
+# 第三方依赖保持 opt-level = 3 与 debug = false，编一次即可长期复用且运行不卡顿。
+# 需要手动交互体验 gallery / todo_host 的完整优化帧率时使用 `--profile dev-ui`。
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 3
+debug = false
 
-# 场景 builder、级联引擎、运行时与宿主热路径在 debug 下同样需要基础优化，
-# 否则 gallery 与大型交互页面会被未优化的热循环额外放大一个数量级。
-[profile.dev.package.zenui-core]
-opt-level = 2
-[profile.dev.package.zenui-css]
-opt-level = 2
-[profile.dev.package.zenui-style]
-opt-level = 2
+# `zenui-tailwind`（3,747 向量与 10,000 候选冲突/层叠压力单测）与 `zenui-render`（梯度、布局与
+# 场景光栅热循环，含 < 200ms DoS 上界单测）：opt-level = 1 比 opt-level = 0 将热循环运行速度提升
+# 5–10×，同时避开 opt-level = 2 的重型 LLVM 优化编译耗时。
 [profile.dev.package.zenui-tailwind]
-opt-level = 2
-[profile.dev.package.zenui-presentation]
-opt-level = 2
-[profile.dev.package.zenui-runtime]
-opt-level = 2
+opt-level = 1
 [profile.dev.package.zenui-render]
+opt-level = 1
+
+# 交互运行 profile：继承 dev，对 8 个本地热路径 crate 开启 opt-level = 2，
+# 让可见交互应用保持丝滑帧率，而不拖慢日常 `cargo test` / `cargo check` 增量编译。
+[profile.dev-ui]
+inherits = "dev"
+
+[profile.dev-ui.package.zenui-core]
 opt-level = 2
-[profile.dev.package.zenui-windows]
+[profile.dev-ui.package.zenui-css]
+opt-level = 2
+[profile.dev-ui.package.zenui-style]
+opt-level = 2
+[profile.dev-ui.package.zenui-tailwind]
+opt-level = 2
+[profile.dev-ui.package.zenui-presentation]
+opt-level = 2
+[profile.dev-ui.package.zenui-runtime]
+opt-level = 2
+[profile.dev-ui.package.zenui-render]
+opt-level = 2
+[profile.dev-ui.package.zenui-windows]
 opt-level = 2
 
 # release 产物统一优化：thin LTO 兼顾链接时间，单 codegen unit 换取更快的

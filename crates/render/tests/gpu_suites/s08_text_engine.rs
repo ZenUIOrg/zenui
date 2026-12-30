@@ -13,19 +13,12 @@ use zenui_render::zenui_gpu::{
 };
 use zenui_render::{
     FontAsset, GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget,
-    RenderError, RenderTargetConfig, Scene, SceneCache, SceneEnv, TextAssets, Viewport,
+    RenderTargetConfig, Scene, SceneCache, SceneEnv, TextAssets, Viewport,
 };
 use zenui_test_support::TUFFY;
 
-fn gpu_context() -> Option<GpuContext> {
-    match GpuContext::new() {
-        Ok(ctx) => Some(ctx),
-        Err(error @ (RenderError::NoAdapter | RenderError::NoDevice { .. })) => {
-            eprintln!("skipping S08 GPU test: {error}");
-            None
-        }
-        Err(error) => panic!("unexpected GPU context error: {error}"),
-    }
+fn gpu_context() -> Option<super::SharedGpuContext> {
+    super::context()
 }
 
 fn white_theme() -> Theme {

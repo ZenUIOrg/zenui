@@ -212,8 +212,21 @@ pub(in crate::host) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
 
 /// 构造宿主原生 DX12 设备的 PSO 磁盘缓存与 AOT 着色器包校验配置。
 pub(in crate::host) fn host_dx12_options() -> Dx12DeviceOptions {
+    let bundle_sha256 = zenui_render::gpu::aot_shaders::BUNDLE_SHA256;
     let pso_cache_path = if cfg!(test) {
-        None
+        // 测试期改用系统临时目录下按着色器包摘要分桶的独立缓存文件：不污染生产
+        // `%LOCALAPPDATA%`，避免跨分支着色器摘要不同时互相驱逐，同时让数百个 `Host::open`
+        // 用例共享驱动级 `ID3D12PipelineLibrary1` PSO 缓存（WARP 自动绕过磁盘）。
+        let mut prefix = String::with_capacity(16);
+        for byte in &bundle_sha256[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut prefix, "{byte:02x}");
+        }
+        Some(
+            std::env::temp_dir()
+                .join("zenui-test-pso-cache")
+                .join(format!("dx12-{prefix}.bin")),
+        )
     } else {
         std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
@@ -226,7 +239,7 @@ pub(in crate::host) fn host_dx12_options() -> Dx12DeviceOptions {
             })
     };
     Dx12DeviceOptions {
-        shader_bundle_sha256: zenui_render::gpu::aot_shaders::BUNDLE_SHA256,
+        shader_bundle_sha256: bundle_sha256,
         pso_cache_policy: PsoCachePolicy::default(),
         pso_cache_path,
     }
