@@ -558,22 +558,19 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
             "160x160 w=8 squircle inner diagonal ({lx},{ly}) expected ~71 AA coverage (not 255 white), got {p:?}"
         );
     }
-    // For `180x180 w=20 r=60 superellipse(3)` TR dash `[40, 93.47]`:
-    // - `(157, 22)` straddles the exact `Cap::Butt` start cut at `s=40` (`cut_cov = 0.828`, gray `≈ 44`);
-    // - `(158, 21)` and `(158, 22)` lie strictly past the cut, inside `ring_clip`, and beyond Part A's `10px` stroke.
-    let p_tr_cut = px_rgba(&rgba_in, 660, 190 + 157, 10 + 22);
-    assert!(
-        (36..=52).contains(&p_tr_cut[0])
-            && p_tr_cut[0] == p_tr_cut[1]
-            && p_tr_cut[1] == p_tr_cut[2]
-            && p_tr_cut[3] == 255,
-        "180x180 w=20 superellipse(3) TR start-cut AA pixel (157,22) expected ~44, got {p_tr_cut:?}"
+    // For `180x180 w=20 r=60 superellipse(3)` TR Steiner dash start at `s_tr = 40.0`:
+    // exact inner normal ray passes through `Q=(154.82, 21.95)` -> `(160.98, 10.5)` (`phi = 28.26deg`),
+    // so `(159, 10)` stays pure white gap while `(162, 10)` and inner diagonal `(157, 22)/(158, 21)/(158, 22)` are solid black.
+    assert_eq!(
+        px_rgba(&rgba_in, 660, 190 + 159, 10 + 10),
+        [255, 255, 255, 255],
+        "180x180 w=20 superellipse(3) TR gap (159,10) before Steiner cut must remain white"
     );
-    for &(lx, ly) in &[(158u16, 21u16), (158, 22)] {
+    for &(lx, ly) in &[(162u16, 10u16), (157, 22), (158, 21), (158, 22)] {
         assert_eq!(
             px_rgba(&rgba_in, 660, 190 + lx, 10 + ly),
             [0, 0, 0, 255],
-            "180x180 w=20 superellipse(3) TR inner diagonal ({lx},{ly}) missing ink"
+            "180x180 w=20 superellipse(3) TR active Steiner dash ({lx},{ly}) missing ink"
         );
     }
     // `405x405 w=20 r=200 superellipse(10)`: active border pixel stays black while TR top-arm dash gaps remain pure white.
@@ -768,6 +765,129 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
         );
         drop(r_w);
         assert_eq!(warp_ctx.backend_device().live_resource_counts(), warp_base);
+    }
+
+    assert_eq!(ctx.backend_device().live_resource_counts(), baseline);
+}
+
+#[test]
+fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
+    let Some(ctx) = context() else {
+        return;
+    };
+    let baseline = ctx.backend_device().live_resource_counts();
+
+    let run_scene = |force_tier1: bool, scale: f32| -> (Vec<u8>, u32) {
+        let mut app = Runtime::new();
+        if force_tier1 {
+            app.mount(|| {
+                view! {
+                    <view style="width: 470px; height: 320px; background-color: #ffffff; position: relative">
+                        <view style="position: absolute; left: 10px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: bevel; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        <view style="position: absolute; left: 165px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: superellipse(0.5); background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        <view style="position: absolute; left: 320px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        <view style="position: absolute; left: 10px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: superellipse(3); background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        <view style="position: absolute; left: 165px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 70px / 32px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        <view style="position: absolute; left: 320px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 80px 0px 80px 0px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                    </view>
+                }
+            })
+            .expect("mount tier1a parity");
+        } else {
+            app.mount(|| {
+                view! {
+                    <view style="width: 470px; height: 320px; background-color: #ffffff; position: relative">
+                        <view style="position: absolute; left: 10px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: bevel" />
+                        <view style="position: absolute; left: 165px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: superellipse(0.5)" />
+                        <view style="position: absolute; left: 320px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: squircle" />
+                        <view style="position: absolute; left: 10px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: superellipse(3)" />
+                        <view style="position: absolute; left: 165px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 70px / 32px; corner-shape: squircle" />
+                        <view style="position: absolute; left: 320px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 80px 0px 80px 0px; corner-shape: squircle" />
+                    </view>
+                }
+            })
+            .expect("mount tier0 parity");
+        }
+        let snap = app.presentation().expect("snap");
+        let mut cache = SceneCache::new();
+        let sc = Scene::build_cached(
+            &snap,
+            Viewport::new(470.0, 320.0, scale).expect("vp"),
+            &white_env(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene");
+        let pw = (470.0 * scale).round() as u16;
+        let ph = (320.0 * scale).round() as u16;
+        let (rgba, r) = render_rgba_with_stats(&ctx, &sc, pw, ph);
+        let strips = r.last_sparse_strip_count();
+        drop(r);
+        (rgba, strips)
+    };
+
+    for scale in [1.0_f32, 1.25_f32] {
+        let (t0, s0) = run_scene(false, scale);
+        let (t1, s1) = run_scene(true, scale);
+        assert_eq!(
+            s0, 0,
+            "all 6 convex elliptical/superellipse/mixed-sharp dashed cards at {scale}x must stay pure Tier-0 SDF (0 sparse strips)"
+        );
+        assert!(
+            s1 > 0,
+            "backdrop-filter forced parity reference at {scale}x must execute via Tier-1A SparseStrips"
+        );
+        let pw = (470.0 * scale).round() as usize;
+        let ph = (320.0 * scale).round() as usize;
+        let mut max_diff = 0u8;
+        let mut worst_xy = (0usize, 0usize);
+        let mut flips_ge128 = 0usize;
+        let mut interior_mismatches = 0usize;
+        let mut edge_gt28 = 0usize;
+        for y in 1..(ph - 1) {
+            for x in 1..(pw - 1) {
+                let off = (y * pw + x) * 4;
+                let a = t0[off];
+                let b = t1[off];
+                let d = a.abs_diff(b);
+                if d > max_diff {
+                    max_diff = d;
+                    worst_xy = (x, y);
+                }
+                if d >= 128 {
+                    flips_ge128 += 1;
+                }
+                if d > 28 {
+                    edge_gt28 += 1;
+                }
+                // 非 1px 抗锯齿边缘（`t1` 3×3 邻域全实墨 `0` 或全白隙 `255`）须逐像素 0 LSB 一致。
+                let all_same_solid = (b == 0 || b == 255)
+                    && (-1i32..=1).all(|dy| {
+                        (-1i32..=1).all(|dx| {
+                            let no = ((y as i32 + dy) as usize * pw + (x as i32 + dx) as usize) * 4;
+                            t1[no] == b
+                        })
+                    });
+                if all_same_solid && a != b {
+                    interior_mismatches += 1;
+                }
+            }
+        }
+        // Tier-0 解析 SDF + Steiner 弧长与 Tier-1A 凸环切片 + `vello_cpu` 0.25px 弦高扁平化在全图
+        // 6 张卡片上零相位跳变、非边缘像素 0 LSB 一致、绝大多数边缘差 <= 28 LSB（仅少数虚线切口与曲线交汇的
+        // 2D 拐角像素受可分离乘积 `cov_ring * dash_1d_cov` 理论上限 0.25 约束，<= 66 LSB）。
+        assert_eq!(
+            flips_ge128, 0,
+            "Tier-0 vs Tier-1A at {scale}x had {flips_ge128} dash/gap flips (worst={max_diff} at {worst_xy:?})"
+        );
+        assert_eq!(
+            interior_mismatches, 0,
+            "Tier-0 vs Tier-1A at {scale}x had {interior_mismatches} interior (non-AA-edge) pixel mismatches"
+        );
+        assert!(
+            edge_gt28 <= 16 && max_diff <= 66,
+            "Tier-0 vs Tier-1A dashed superellipse edge AA at {scale}x drifted: max_diff={max_diff} at {worst_xy:?}, edge_gt28={edge_gt28}"
+        );
     }
 
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);

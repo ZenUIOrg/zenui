@@ -44,7 +44,7 @@ use super::sdf_atlas::{
 pub(crate) use super::sdf_image::resolve_icon_sprite_paint;
 use super::sdf_image::{ImageInstance, emit_icon_sprite, emit_image_foreground};
 use super::sdf_pipeline::{QuadInstance, SpriteInstance, rgba_to_target_f32};
-use super::sdf_planner::{circular_phys_radii, intersect_rect4, union_rect4};
+use super::sdf_planner::{intersect_rect4, union_rect4};
 use super::slug_text::{
     AxisSlugEmit, SLUG_PPEM_THRESHOLD, SLUG_VARIABLE_FONT_MIN_PPEM, SlugGlyphCache,
     SlugGlyphInstance, emit_rotated_slug_text, try_emit_axis_aligned_slug_glyph,
@@ -1099,11 +1099,12 @@ fn try_build_element_sdf_foreground_inner(
                         0.0_f32
                     }
                     BorderStyleVal::Dashed => {
-                        let circ_r = circular_phys_radii(outer_corners, sx, sy)?;
                         if (phys_w_x - phys_w_y).abs() > 1e-4
                             || !super::sdf_backdrop::can_lower_sdf_dashed_ring(
                                 ob,
-                                circ_r,
+                                out_rx,
+                                out_ry,
+                                out_p,
                                 phys_w_x,
                                 uniform_scale,
                             )

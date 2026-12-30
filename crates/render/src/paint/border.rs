@@ -648,65 +648,45 @@ fn paint_styled_ring<S: PaintSink>(
                         .inset(half, half, half, half)
                         .clamp_overlap(mid_rect.width(), mid_rect.height());
                     let is_closed = mid_rect.width() > 0.0 && mid_rect.height() > 0.0;
-                    // 凸超椭圆（`K > 1` 有限）拐角法向环厚 `w * 2^(1/2 - 1/p) > w`：
-                    // 保留完整闭合宽 `w` 基底路径并叠加精确顺时针外/内超椭圆双带，单次 `Fill::NonZero` 绘制，
-                    // 同时守住角环满覆、零跨窄孔渗色、半透明零双倍混合、锐角 `Join::Miter` 与小数 DPI 零裂缝。
+                    // 闭合均匀 `Dashed` 边框全面走双轨直接环切片（单次 `Fill::NonZero`，零 `ring_clip`、零 `pad`、零二次抗锯齿）：
+                    // - 含凹角或内盒叠角越界（`needs_outer_clip`）走 Tier-1B 精确扫描带布尔 + 测地切片；
+                    // - 其余全凸无越界环走 Tier-1A 凸外法向锥直接切片（Steiner 弧长与 Tier-0 GPU 误差 <= 1 LSB）。
                     if bs == BorderStyleVal::Dashed && is_closed {
-                        let needs_supplement = [
-                            border_dash::corner_needs_superellipse_supplement(
-                                outer_clamped,
-                                mid_corners,
-                                0,
-                            ),
-                            border_dash::corner_needs_superellipse_supplement(
-                                outer_clamped,
-                                mid_corners,
-                                1,
-                            ),
-                            border_dash::corner_needs_superellipse_supplement(
-                                outer_clamped,
-                                mid_corners,
-                                2,
-                            ),
-                            border_dash::corner_needs_superellipse_supplement(
-                                outer_clamped,
-                                mid_corners,
-                                3,
-                            ),
-                        ];
-                        if needs_supplement.iter().any(|&v| v) {
-                            let (pieces, corner_ranges) =
-                                build_uniform_centerline_pieces_with_corners(
-                                    outer_rect,
-                                    mid_rect,
-                                    mid_corners,
-                                );
-                            border_dash::paint_uniform_dashed_with_superellipse_corners(
+                        if outer_clamped.shapes.has_concave() || needs_outer_clip {
+                            border_dash_universal::paint_uniform_dashed_universal(
                                 target,
                                 outer_rect,
                                 outer_clamped,
                                 mid_rect,
                                 mid_corners,
+                                inner_rect,
                                 inner_corners,
-                                &pieces,
-                                &corner_ranges,
-                                &needs_supplement,
-                                &outer_path,
-                                &ring_clip,
-                                needs_outer_clip,
                                 w,
                                 paint,
                                 dash_pattern,
                                 dash_period,
                                 duty,
-                                cap,
-                                join,
                                 paint_scale,
                                 visible_local_clip,
                                 &fill_ring_duty,
                             );
-                            return;
+                        } else {
+                            border_dash_convex::paint_uniform_dashed_convex(
+                                target,
+                                outer_rect,
+                                outer_clamped,
+                                inner_rect,
+                                inner_corners,
+                                w,
+                                paint,
+                                dash_pattern,
+                                dash_period,
+                                duty,
+                                visible_local_clip,
+                                &fill_ring_duty,
+                            );
                         }
+                        return;
                     }
                     let pieces = build_uniform_centerline_pieces(outer_rect, mid_rect, mid_corners);
                     (pieces, w, is_closed)
@@ -891,8 +871,10 @@ fn compute_side_dash_stroke_width(
     stroke_w
 }
 
-#[path = "border_dash.rs"]
-mod border_dash;
+#[path = "border_dash_convex.rs"]
+mod border_dash_convex;
+#[path = "border_dash_universal.rs"]
+mod border_dash_universal;
 
 #[derive(Clone, Copy, Debug)]
 enum CenterPiece {
@@ -1408,93 +1390,67 @@ fn clip_center_pieces_with_phase(
         .collect()
 }
 
-/// 构造统一四边（或塌缩单轴）虚线/点线中心线段序列（用于超大盒可见裁剪与塌缩 `outline` 降级）。
+/// 构造统一四边（或塌缩单轴）虚线/点线中心线段序列（用于超大盒可见裁剪、塌缩 `outline` 降级与 Tier-1B 中线抽取）。
 fn build_uniform_centerline_pieces(
     outer: KurboRect,
     mid: KurboRect,
     mid_corners: CornerRadii,
 ) -> Vec<CenterPiece> {
-    build_uniform_centerline_pieces_with_corners(outer, mid, mid_corners).0
-}
-
-/// 构造统一中心线段序列并同步返回四角（`0=TL, 1=TR, 2=BR, 3=BL`）对应弧段在序列中的精确下标区间，
-/// 供 `border_dash` 与 `Part A` 共享同一段序列与累计弧长起点。
-fn build_uniform_centerline_pieces_with_corners(
-    outer: KurboRect,
-    mid: KurboRect,
-    mid_corners: CornerRadii,
-) -> (Vec<CenterPiece>, [std::ops::Range<usize>; 4]) {
-    let empty_ranges = [0..0, 0..0, 0..0, 0..0];
     if mid.height() <= 0.0 && mid.width() > 0.0 {
         let y = (outer.y0 + outer.y1) * 0.5;
-        return (
-            vec![CenterPiece::HLine {
-                y,
-                x0: outer.x0,
-                x1: outer.x1,
-            }],
-            empty_ranges,
-        );
+        return vec![CenterPiece::HLine {
+            y,
+            x0: outer.x0,
+            x1: outer.x1,
+        }];
     }
     if mid.width() <= 0.0 && mid.height() > 0.0 {
         let x = (outer.x0 + outer.x1) * 0.5;
-        return (
-            vec![CenterPiece::VLine {
-                x,
-                y0: outer.y0,
-                y1: outer.y1,
-            }],
-            empty_ranges,
-        );
+        return vec![CenterPiece::VLine {
+            x,
+            y0: outer.y0,
+            y1: outer.y1,
+        }];
     }
     if mid.width() <= 0.0 || mid.height() <= 0.0 {
-        return (Vec::new(), empty_ranges);
+        return Vec::new();
     }
     let c = mid_corners.clamp_overlap(mid.width(), mid.height());
     let (mx0, my0, mx1, my1) = (mid.x0, mid.y0, mid.x1, mid.y1);
     let mut pieces = Vec::with_capacity(16);
-    let mut ranges = empty_ranges;
     pieces.push(CenterPiece::HLine {
         y: my0,
         x0: mx0 + c.tl.0,
         x1: mx1 - c.tr.0,
     });
-    let s1 = pieces.len();
     for cb in super::superellipse::corner_shape_cubics(mid, c, 1) {
         pieces.push(CenterPiece::from_cubic(cb));
     }
-    ranges[1] = s1..pieces.len();
     pieces.push(CenterPiece::VLine {
         x: mx1,
         y0: my0 + c.tr.1,
         y1: my1 - c.br.1,
     });
-    let s2 = pieces.len();
     for cb in super::superellipse::corner_shape_cubics(mid, c, 2) {
         pieces.push(CenterPiece::from_cubic(cb));
     }
-    ranges[2] = s2..pieces.len();
     pieces.push(CenterPiece::HLine {
         y: my1,
         x0: mx1 - c.br.0,
         x1: mx0 + c.bl.0,
     });
-    let s3 = pieces.len();
     for cb in super::superellipse::corner_shape_cubics(mid, c, 3) {
         pieces.push(CenterPiece::from_cubic(cb));
     }
-    ranges[3] = s3..pieces.len();
     pieces.push(CenterPiece::VLine {
         x: mx0,
         y0: my1 - c.bl.1,
         y1: my0 + c.tl.1,
     });
-    let s0 = pieces.len();
     for cb in super::superellipse::corner_shape_cubics(mid, c, 0) {
         pieces.push(CenterPiece::from_cubic(cb));
     }
-    ranges[0] = s0..pieces.len();
-    (pieces, ranges)
+    pieces
 }
 
 /// 构造单边开放中心线段序列（仅含当前 `side` 直线段及内外 `corner-shape` 精确逐点中线弧，不含其余三边）：

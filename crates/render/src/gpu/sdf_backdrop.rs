@@ -80,69 +80,106 @@ pub(super) fn check_solid_border_inner_clamp(
     }
 }
 
-/// 虚线边框与虚线外轮廓共享的单一真源准入校验（严格匹配 `sdf_quad.wgsl::dashed_border_coverage` 前置条件）：
+/// 虚线边框与虚线外轮廓共享的单一真源准入校验（严格匹配 `sdf_quad_dashed.wgsl` 前置条件）：
 /// - 各向同性缩放、非亚像素周期（`5w >= 1.5`）、对边条带严格互不相交（`ow, oh >= 2w`）；
-/// - 每个非零圆角满足 `mr >= half`（无 `0 < r < w` 微圆角）且不对称大圆角绝不侵入对边直边或对角圆弧象限；
-/// - 含四角弧长在内的总周长不超过 `MAX_BORDER_DASHES` 预算。
+/// - 椭圆与凸超椭圆 `p ∈ {0.0} ∪ [1.0, 8.0]`，单角最大半径 `<= 4096 px`（零 `f32` 相消与 `KAPPA` 偏差）；
+/// - 每个非零曲线角均满足内半径严格大于零（无 `0 < R <= w*f(p)` 微角且内宽高比 `<= 100:1`）、
+///   内盒未触发叠角夹紧、对角内曲线间距 `>= 2 px` 且总周长不超过 `MAX_BORDER_DASHES` 预算。
 pub(super) fn can_lower_sdf_dashed_ring(
     bounds: [f32; 4],
-    phys_radii: [f32; 4],
+    phys_rx: [f32; 4],
+    phys_ry: [f32; 4],
+    phys_p: [f32; 4],
     w0: f32,
     uniform_scale: bool,
 ) -> bool {
     if !uniform_scale || !w0.is_finite() || w0 * 5.0 < 1.5 {
         return false;
     }
-    let half = 0.5 * w0;
-    let mid_w = (bounds[2] - bounds[0]) - w0;
-    let mid_h = (bounds[3] - bounds[1]) - w0;
-    if !mid_w.is_finite() || !mid_h.is_finite() || mid_w < w0 || mid_h < w0 {
+    let ow = bounds[2] - bounds[0];
+    let oh = bounds[3] - bounds[1];
+    if !ow.is_finite() || !oh.is_finite() || ow < 2.0 * w0 || oh < 2.0 * w0 {
         return false;
     }
-    let mut mr = phys_radii.map(|r| (r - half).max(0.0));
-    let s_top = mr[0] + mr[1];
-    let s_bot = mr[3] + mr[2];
-    let s_lft = mr[0] + mr[3];
-    let s_rgt = mr[1] + mr[2];
-    let mf = [
-        if s_top > 0.0 { mid_w / s_top } else { 1.0 },
-        if s_bot > 0.0 { mid_w / s_bot } else { 1.0 },
-        if s_lft > 0.0 { mid_h / s_lft } else { 1.0 },
-        if s_rgt > 0.0 { mid_h / s_rgt } else { 1.0 },
-    ]
-    .into_iter()
-    .fold(1.0_f32, f32::min)
-    .clamp(0.0, 1.0);
-    for r in &mut mr {
-        *r *= mf;
-    }
+    let iw = (ow - 2.0 * w0).max(0.0);
+    let ih = (oh - 2.0 * w0).max(0.0);
+    let mut irx = [0.0_f32; 4];
+    let mut iry = [0.0_f32; 4];
     for i in 0..4 {
-        if phys_radii[i] > 1e-6 && mr[i] < half - 1e-4 {
+        let rx = phys_rx[i];
+        let ry = phys_ry[i];
+        let p = phys_p[i];
+        if !rx.is_finite() || !ry.is_finite() || !p.is_finite() || rx > 4096.0 || ry > 4096.0 {
             return false;
         }
-        // 不对称大圆角超过盒半宽/半高时，必须与对边内边界保持至少 1px 隔离，防止象限越界劫持对边像素。
-        if mr[i] > 0.5 * mid_w + 1e-4 && mr[i] > mid_w - half - 1.0 {
+        if rx <= 1e-6 && ry <= 1e-6 {
+            continue;
+        }
+        if p <= 0.5 {
+            continue;
+        }
+        if !(1.0 - 1e-4..=8.0 + 1e-4).contains(&p) {
             return false;
         }
-        if mr[i] > 0.5 * mid_h + 1e-4 && mr[i] > mid_h - half - 1.0 {
+        let f = if (p - 2.0).abs() < 1e-4 {
+            1.0_f32
+        } else {
+            let h = 1.0 - 2.0_f32.powf(-1.0 / p);
+            if h <= 1e-6 {
+                0.0
+            } else {
+                ((1.0 - std::f32::consts::FRAC_1_SQRT_2) / h).clamp(0.0, 1.0)
+            }
+        };
+        let x_in = rx - w0 * f;
+        let y_in = ry - w0 * f;
+        if x_in < -1e-4 || y_in < -1e-4 {
             return false;
         }
+        if x_in < 1e-3 || y_in < 1e-3 {
+            // 仅接纳 `R == w * f(p)`（双轴同步落于零内半径边界点，如 `r == w` 正圆），
+            // 其余偏心退化微角（一轴 > 0 另一轴 == 0）交由 Tier-1A 精确切分。
+            if x_in.max(y_in) > 1e-3 {
+                return false;
+            }
+            continue;
+        }
+        if x_in.max(y_in) > 100.0 * x_in.min(y_in) {
+            return false;
+        }
+        irx[i] = x_in;
+        iry[i] = y_in;
     }
-    if (mr[0] + mr[2] > mid_w + 1e-4 && mr[0] + mr[2] > mid_h + 1e-4)
-        || (mr[1] + mr[3] > mid_w + 1e-4 && mr[1] + mr[3] > mid_h + 1e-4)
+    if irx[0] + irx[1] > iw + 1e-4
+        || irx[3] + irx[2] > iw + 1e-4
+        || iry[0] + iry[3] > ih + 1e-4
+        || iry[1] + iry[2] > ih + 1e-4
     {
         return false;
     }
-    let l_top = (mid_w - mr[0] - mr[1]).max(0.0);
-    let l_right = (mid_h - mr[1] - mr[2]).max(0.0);
-    let l_bot = (mid_w - mr[2] - mr[3]).max(0.0);
-    let l_left = (mid_h - mr[3] - mr[0]).max(0.0);
-    let total_perim = l_top
-        + l_right
-        + l_bot
-        + l_left
-        + std::f32::consts::FRAC_PI_2 * (mr[0] + mr[1] + mr[2] + mr[3]);
-    total_perim.is_finite() && total_perim <= 4096.0 * 5.0 * w0
+    for (a, b) in [(0usize, 2usize), (1, 3)] {
+        if irx[a] > 0.0
+            && irx[b] > 0.0
+            && irx[a] + irx[b] > iw + 1e-4
+            && iry[a] + iry[b] > ih + 1e-4
+        {
+            let ha = 1.0 - 2.0_f32.powf(-1.0 / phys_p[a]);
+            let hb = 1.0 - 2.0_f32.powf(-1.0 / phys_p[b]);
+            if ha * irx[a] + hb * irx[b] > iw - 2.0 && ha * iry[a] + hb * iry[b] > ih - 2.0 {
+                return false;
+            }
+        }
+    }
+    // 周长保守上界检验（直边 + 曲线角 Manhattan 上界 + Steiner 法向转角），杜绝超预算展开。
+    let mut perim_ub = 2.0 * (iw + ih);
+    for i in 0..4 {
+        if irx[i] > 0.0 {
+            perim_ub += (irx[i] + iry[i]) + std::f32::consts::FRAC_PI_4 * w0;
+        } else {
+            perim_ub += w0;
+        }
+    }
+    perim_ub.is_finite() && perim_ub <= 4096.0 * 5.0 * w0
 }
 
 /// 尝试将元素的背景/椭圆及凸超椭圆圆角/边框/内外阴影降级为原生 GPU SDF 原语序列并追加至复用暂存缓冲；
@@ -446,13 +483,19 @@ fn try_build_element_sdf_backdrop_inner(
                 border_widths[3] * sx,
             ];
             if saw_dashed {
-                let circ_radii = circular_phys_radii(corners, sx, sy)?;
                 let w0 = phys_bw[0];
                 if active_count != 4
                     || (phys_bw[1] - w0).abs() > 1e-4
                     || (phys_bw[2] - w0).abs() > 1e-4
                     || (phys_bw[3] - w0).abs() > 1e-4
-                    || !can_lower_sdf_dashed_ring(border_bounds, circ_radii, w0, uniform_scale)
+                    || !can_lower_sdf_dashed_ring(
+                        border_bounds,
+                        phys_rx,
+                        phys_ry,
+                        phys_p,
+                        w0,
+                        uniform_scale,
+                    )
                 {
                     return None;
                 }
