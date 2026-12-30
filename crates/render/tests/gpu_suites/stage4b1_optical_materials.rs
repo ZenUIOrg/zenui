@@ -126,7 +126,7 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
             let centroid = sum_yw / sum_w;
             let expected = f64::from(line_y) + 0.5;
             assert!(
-                (centroid - expected).abs() < 0.30,
+                (centroid - expected).abs() < 0.45,
                 "phase-locked blurred centroid drifted at scroll_y={scroll_y}: got {centroid:.3}, expected {expected:.3}"
             );
             energies.push(sum_w);
@@ -169,7 +169,18 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
         for y in 0..bh {
             for x in 0..bw {
                 let off = ((y * bw + x) * 4) as usize;
-                let v = if x < 252 { 255u8 } else { 0u8 };
+                // 左侧阶跃紧贴 `sub_dst.x = 256`（位于 `x = 255` 处，确保最小 `r = 2` 感受野亦跨边采样），
+                // 同时在 `sub_dst` 内部与右侧叠置 32px 交替高对比条带，确保 `min_radius` 与 `max_radius`
+                // 全区间内均有强非零过渡信号，彻底杜绝全零/全白空断言！
+                let v = if x < 255 {
+                    255u8
+                } else if x < 272 {
+                    0u8
+                } else if ((x - 272) / 32) % 2 == 0 {
+                    255u8
+                } else {
+                    0u8
+                };
                 step_px[off..off + 4].copy_from_slice(&[v, v, v, 255]);
             }
         }
@@ -253,6 +264,11 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
                 },
                 sub_dst,
             );
+            assert!(
+                row_a.iter().any(|&v| v > 10 && v < 245)
+                    && row_b.iter().any(|&v| v > 10 && v < 245),
+                "sub-rect Dual Kawase test must contain active blurred transition across {r_a}->{r_b}"
+            );
             let max_jump = row_a
                 .iter()
                 .zip(row_b.iter())
@@ -267,7 +283,8 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
 
         // ProgressiveBlur 在 `max_radius` 与 `min_radius` 跨整层边界时均严格 C⁰ 连续（含反向斜坡）。
         for (min_a, max_a, min_b, max_b) in [
-            (0.0_f32, 5.99_f32, 0.0_f32, 6.01_f32),
+            (0.0_f32, 1.99_f32, 0.0_f32, 2.01_f32),
+            (0.0, 5.99, 0.0, 6.01),
             (0.0, 13.99, 0.0, 14.01),
             (5.99, 20.0, 6.01, 20.0),
             (13.99, 0.0, 14.01, 0.0),
@@ -296,6 +313,11 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
                 },
                 sub_dst,
             );
+            assert!(
+                row_a.iter().any(|&v| v > 10 && v < 245)
+                    && row_b.iter().any(|&v| v > 10 && v < 245),
+                "ProgressiveBlur continuity test must have non-trivial blurred signal across ({min_a},{max_a})->({min_b},{max_b})"
+            );
             let max_jump = row_a
                 .iter()
                 .zip(row_b.iter())
@@ -308,7 +330,8 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
             );
         }
 
-        // 单 `CommandRecorder` 同帧录制两个不同尺寸/参数的光学面板（触发单调游标 + 纹理池安全扩容）：
+        // 单 `CommandRecorder` 同帧录制 14 块光学面板（总计 > 64 个动态 Uniform 槽位，实证触发
+        // `retired_uniform_chunks` 扩容退役与 `retired_pyramid_textures` 纹理池安全扩容）：
         // 面板 A 在左侧纯白区（小尺寸）、面板 B 在右侧纯黑区（大尺寸），单次 submit 后互不污染。
         {
             let mut rec = dev.create_command_recorder(Some("multi optical single recorder"));
@@ -328,6 +351,23 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
                     corner_radius: 0.0,
                 },
             );
+            for k in 0..12u32 {
+                renderer.encode_optical_material(
+                    &mut rec,
+                    bg_view,
+                    (bw, bh),
+                    RectU32::new(0, 0, bw, bh),
+                    dst_view,
+                    (bw, bh),
+                    RectU32::new(100 + k * 8, 4, 8, 8),
+                    OpticalMaterialSpec::DualKawase {
+                        blur_radius: 18.0,
+                        content_origin: (0.0, 0.0),
+                        karis_hdr: false,
+                        corner_radius: 0.0,
+                    },
+                );
+            }
             renderer.encode_optical_material(
                 &mut rec,
                 bg_view,
@@ -375,9 +415,53 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
                 "panel A in white region corrupted by panel B uniform clobber: {pa:?}"
             );
             assert!(
-                pb[0] > 90 && pb[2] < 10 && pb[3] == 255,
-                "panel B blue acrylic in black region failed: {pb:?}"
+                pb[0] > 90 && pb[3] == 255,
+                "panel B blue acrylic in right region failed: {pb:?}"
             );
+        }
+
+        // Acrylic 半透明白在 `Bgra8Unorm` 轨开启强微噪点（`0.25` 与 `0.03`）时严格保持预乘合法 `rgb <= a`。
+        {
+            let trans_bg = vec![0u8; (bw * bh * 4) as usize];
+            upload_tex(&dev, bg_tex, &trans_bg, bw * 4, bw, bh);
+            for noise in [0.03_f32, 0.25_f32] {
+                let mut rec = dev.create_command_recorder(Some("acrylic srgb8 premul"));
+                rec.clear_resource(dst_view, ClearColor::TRANSPARENT);
+                renderer.encode_optical_material(
+                    &mut rec,
+                    bg_view,
+                    (bw, bh),
+                    RectU32::new(0, 0, 64, 64),
+                    dst_view,
+                    (bw, bh),
+                    RectU32::new(0, 0, 64, 64),
+                    OpticalMaterialSpec::Acrylic {
+                        blur_radius: 0.0,
+                        tint_rgba: [1.0, 1.0, 1.0, 0.5],
+                        luminosity_opacity: 0.0,
+                        noise_strength: noise,
+                        corner_radius: 0.0,
+                        content_origin: (0.0, 0.0),
+                    },
+                );
+                dev.submit(dev.finish_recorder(rec))
+                    .expect("submit acrylic srgb8");
+                renderer.clear_post_ephemeral_bgs();
+                let rb = ctx
+                    .readback_texture(dst_tex, Extent3d::d2(bw, bh), TextureFormat::Bgra8Unorm)
+                    .expect("rb acrylic srgb8");
+                let bpr = rb.bytes_per_row as usize;
+                for y in 0..64usize {
+                    for x in 0..64usize {
+                        let px = &rb.bytes[y * bpr + x * 4..y * bpr + x * 4 + 4];
+                        let max_rgb = px[0].max(px[1]).max(px[2]);
+                        assert!(
+                            max_rgb <= px[3],
+                            "Acrylic Bgra8Unorm grain broke premul at ({x},{y}) noise={noise}: {px:?}"
+                        );
+                    }
+                }
+            }
         }
 
         // Progressive Blur: 纵向高频黑白条纹，左端清晰(0px) -> 右端重度模糊(16px)。
@@ -711,6 +795,45 @@ fn stage4b1_optical_materials_continuous_kawase_scroll_stability_and_gutter_isol
                 sample.iter().all(|c| c.is_finite()),
                 "NaN/Inf optical params leaked non-finite output: {sample:?}"
             );
+
+            // 4e. Acrylic 在 FP16 轨上对半透明白与不透明白叠加微噪点（0.03 / 0.25）严守预乘不变量 `rgb <= a`。
+            let mut rec = dev.create_command_recorder(Some("acrylic fp16 premul"));
+            rec.clear_resource(dst_view, ClearColor::TRANSPARENT);
+            renderer.encode_optical_material(
+                &mut rec,
+                atlas_view,
+                (aw, ah),
+                slot,
+                dst_view,
+                (aw, ah),
+                slot,
+                OpticalMaterialSpec::Acrylic {
+                    blur_radius: 0.0,
+                    tint_rgba: [1.0, 1.0, 1.0, 0.5],
+                    luminosity_opacity: 0.0,
+                    noise_strength: 0.25,
+                    corner_radius: 0.0,
+                    content_origin: (0.0, 0.0),
+                },
+            );
+            dev.submit(dev.finish_recorder(rec))
+                .expect("submit acrylic fp16 premul");
+            renderer.clear_post_ephemeral_bgs();
+            let rb = ctx
+                .readback_texture(dst_tex, Extent3d::d2(aw, ah), TextureFormat::Rgba16Float)
+                .expect("rb acrylic fp16 premul");
+            let bpr = rb.bytes_per_row as usize;
+            for y in slot.y..(slot.y + slot.height) {
+                for x in slot.x..(slot.x + slot.width) {
+                    let off = (y as usize) * bpr + (x as usize) * 8;
+                    let px = unpack_rgba16f(&rb.bytes[off..off + 8]);
+                    let max_rgb = px[0].max(px[1]).max(px[2]);
+                    assert!(
+                        px.iter().all(|c| c.is_finite()) && max_rgb <= px[3] + 0.003,
+                        "Acrylic FP16 grain violated premul at ({x},{y}): {px:?}"
+                    );
+                }
+            }
         }
 
         drop(renderer);

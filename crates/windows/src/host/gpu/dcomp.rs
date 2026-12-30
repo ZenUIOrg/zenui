@@ -590,6 +590,10 @@ impl Host {
         if !self.ensure_surface_for_size(window, width, height)? {
             return Ok(());
         }
+        // `ensure_surface_for_size` 重建表面后再次确认仍满足直拷直写资格（防止新建 HDR/PQ 表面误入直写分支）。
+        if !window.surface_config.can_direct_copy_present() {
+            return Ok(());
+        }
 
         let dark_bar = snapshot.appearance() == zenui_presentation::Appearance::Dark;
         if window.last_dark_title_bar != Some(dark_bar) {

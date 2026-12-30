@@ -319,11 +319,12 @@ fn sanitize_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 fn sanitize_tint(tint: [f32; 4], is_float: bool) -> [f32; 4] {
+    let lo_rgb = if is_float { -10.0 } else { 0.0 };
     let hi_rgb = if is_float { 100.0 } else { 1.0 };
     [
-        sanitize_f32(tint[0], -10.0, hi_rgb, 0.0),
-        sanitize_f32(tint[1], -10.0, hi_rgb, 0.0),
-        sanitize_f32(tint[2], -10.0, hi_rgb, 0.0),
+        sanitize_f32(tint[0], lo_rgb, hi_rgb, 0.0),
+        sanitize_f32(tint[1], lo_rgb, hi_rgb, 0.0),
+        sanitize_f32(tint[2], lo_rgb, hi_rgb, 0.0),
         sanitize_f32(tint[3], 0.0, 1.0, 0.0),
     ]
 }
@@ -966,19 +967,24 @@ impl OpticalMaterialEngine {
                 )
             } else if level == 1 {
                 let lv = pyramid[1];
-                let (dv, _, _) = down_views[0];
+                let (dv, tw, th) = down_views[0];
                 (
                     dv,
-                    [0.0, 0.0, lv.width as f32, lv.height as f32],
+                    [0.0, 0.0, lv.width.min(tw) as f32, lv.height.min(th) as f32],
                     0.5,
                     lv.phase_in_level0,
                 )
             } else {
                 let lv_dst = pyramid[(level - 1) as usize];
-                let (uv, _, _) = up_views[&level];
+                let (uv, tw, th) = up_views[&level];
                 (
                     uv,
-                    [0.0, 0.0, lv_dst.width as f32, lv_dst.height as f32],
+                    [
+                        0.0,
+                        0.0,
+                        lv_dst.width.min(tw) as f32,
+                        lv_dst.height.min(th) as f32,
+                    ],
                     1.0 / ((1u32 << (level - 1)) as f32),
                     lv_dst.phase_in_level0,
                 )

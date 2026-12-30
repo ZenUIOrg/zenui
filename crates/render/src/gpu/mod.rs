@@ -332,6 +332,7 @@ impl GpuRenderer {
     /// 录制双轨宽色域/HDR/EDR/PQ 输出 Pass，将扩展线性 `Rgba16Float` 持久目标转换写入交换链后备缓冲。
     ///
     /// - `regions` 为空时执行全帧写入；非空时使用 `LoadOp::Load` + 逐块剪裁矩形，严格保全 `R_cur` 以外原像素。
+    /// - 命令队列提交后须调用 [`Self::clear_post_ephemeral_bgs`] 复位帧内单调 Uniform 游标并释放瞬态绑定组。
     #[allow(clippy::too_many_arguments)]
     pub fn encode_output_pass<R: CommandRecorder>(
         &mut self,
@@ -356,6 +357,8 @@ impl GpuRenderer {
 
     /// 在同一 [`CommandRecorder`] 内录制现代光学材质（连续 Dual Kawase / Progressive Blur /
     /// Liquid Glass / Acrylic / Mica），从只读 `backdrop_view` 的合法槽位 `backdrop_rect` 合成至 `dst_view`。
+    ///
+    /// 命令队列提交后须调用 [`Self::clear_post_ephemeral_bgs`] 复位帧内单调 Uniform 游标并释放瞬态资源。
     #[allow(clippy::too_many_arguments)]
     pub fn encode_optical_material<R: CommandRecorder>(
         &mut self,

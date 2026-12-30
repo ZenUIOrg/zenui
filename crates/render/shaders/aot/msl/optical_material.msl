@@ -133,7 +133,7 @@ float opt_ign_tpdf(
     metal::float2 px
 ) {
     float f1_ = metal::fract(52.982918 * metal::fract(metal::dot(px, metal::float2(0.06711056, 0.00583715))));
-    float f2_ = metal::fract(52.982918 * metal::fract(metal::dot(px + metal::float2(17.0, 31.0), metal::float2(0.06711056, 0.00583715))));
+    float f2_ = metal::fract(52.982918 * metal::fract(metal::dot(px.yx + metal::float2(17.0, 31.0), metal::float2(0.06711056, 0.00583715))));
     return f1_ - f2_;
 }
 
@@ -492,8 +492,12 @@ fragment fs_optical_compositeOutput fs_optical_composite(
         float _e349 = opt_ign_tpdf(metal::floor(frag_pos_3.xy));
         float grain = (_e349 * noise_k) * out_a_1;
         metal::float3 _e352 = out_rgb;
-        out_rgb = metal::max(_e352 + metal::float3(grain), metal::float3(0.0));
+        metal::float3 lo_bound = metal::min(_e352, metal::float3(0.0));
+        metal::float3 _e356 = out_rgb;
+        metal::float3 hi_bound = metal::max(_e356, metal::float3(out_a_1));
+        metal::float3 _e359 = out_rgb;
+        out_rgb = metal::clamp(_e359 + metal::float3(grain), lo_bound, hi_bound);
     }
-    metal::float3 _e358 = out_rgb;
-    return fs_optical_compositeOutput { metal::float4(_e358, out_a_1) * cov };
+    metal::float3 _e363 = out_rgb;
+    return fs_optical_compositeOutput { metal::float4(_e363, out_a_1) * cov };
 }

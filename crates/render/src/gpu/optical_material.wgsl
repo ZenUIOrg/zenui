@@ -50,7 +50,7 @@ fn opt_luma(rgb: vec3<f32>) -> f32 {
 
 fn opt_ign_tpdf(px: vec2<f32>) -> f32 {
     let f1 = fract(52.9829189 * fract(dot(px, vec2<f32>(0.06711056, 0.00583715))));
-    let f2 = fract(52.9829189 * fract(dot(px + vec2<f32>(17.0, 31.0), vec2<f32>(0.06711056, 0.00583715))));
+    let f2 = fract(52.9829189 * fract(dot(px.yx + vec2<f32>(17.0, 31.0), vec2<f32>(0.06711056, 0.00583715))));
     return f1 - f2;
 }
 
@@ -273,7 +273,9 @@ fn fs_optical_composite(@builtin(position) frag_pos: vec4<f32>) -> @location(0) 
     let out_a = clamp(tint_a + base_a * (1.0 - tint_a), 0.0, 1.0);
     if mode == 3u && noise_k > 1e-5 {
         let grain = opt_ign_tpdf(floor(frag_pos.xy)) * noise_k * out_a;
-        out_rgb = max(out_rgb + vec3<f32>(grain), vec3<f32>(0.0));
+        let lo_bound = min(out_rgb, vec3<f32>(0.0));
+        let hi_bound = max(out_rgb, vec3<f32>(out_a));
+        out_rgb = clamp(out_rgb + vec3<f32>(grain), lo_bound, hi_bound);
     }
     return vec4<f32>(out_rgb, out_a) * cov;
 }

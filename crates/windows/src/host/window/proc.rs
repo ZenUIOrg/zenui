@@ -541,11 +541,12 @@ pub(super) unsafe extern "system" fn wndproc(
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_EXITSIZEMOVE => {
-            // 安全：派发期间不持有宿主引用，退出模态缩放时复位标志、补发无障碍树并核对跨显示器色彩轨（覆盖同 DPI 的 SDR/HDR 跨屏拖动）。
+            // 安全：派发期间不持有宿主引用，先核对跨显示器色彩轨（覆盖同 DPI 的 SDR/HDR 跨屏拖动）
+            // 再退出模态缩放收缩 512px 分桶并补发无障碍树，避免跨屏合并拖拽二次重绘。
             unsafe {
                 with_host(hwnd, |host| {
-                    host.set_in_size_move(hwnd, false);
                     host.refresh_window_color_track(hwnd);
+                    host.set_in_size_move(hwnd, false);
                 });
             }
             // 安全：默认窗口过程完成模式退出。
