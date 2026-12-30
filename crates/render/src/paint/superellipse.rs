@@ -11,7 +11,16 @@ use zenui_style::cascade::CornerShapeVal;
 
 use super::shape::CornerRadii;
 
-const KAPPA: f64 = 0.552_284_749_830_793_6;
+/// 固定 4 段 `22.5°` 四分之一圆弧三次贝塞尔切线手柄长度 `(4/3) * tan(π / 32)`：
+/// 径向误差 `<= 6.66e-8 * r`（`r = 4096` 时 `0.00027 px`），四角累计弧长偏差 `<= 0.00087 px`。
+const QUARTER_ARC_4SEG_K: f64 = 0.131_321_871_142_885_65;
+const QUARTER_ARC_4SEG_CS: [(f64, f64); 5] = [
+    (1.0, 0.0),
+    (0.923_879_532_511_286_7, 0.382_683_432_365_089_8),
+    (FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+    (0.382_683_432_365_089_8, 0.923_879_532_511_286_7),
+    (0.0, 1.0),
+];
 
 /// 计算单角曲线在归一化角坐标系 `(s, t) ∈ [0, 1]²` 中给定横坐标 `s` 对应的纵坐标 `t = φ_K(s)`：
 /// `(0, 0)` 为盒外角顶点，`(1, 0)` 与 `(0, 1)` 为两条盒边切点。
@@ -341,27 +350,38 @@ pub(crate) fn append_superellipse_corner(
         path.line_to(map_st(end_st.0, end_st.1));
         return;
     }
-    if shape.is_round() {
-        if forward_to_horizontal {
-            path.curve_to(
-                map_st(0.0, 1.0 - KAPPA),
-                map_st(1.0 - KAPPA, 0.0),
-                map_st(1.0, 0.0),
-            );
-        } else {
-            path.curve_to(
-                map_st(1.0 - KAPPA, 0.0),
-                map_st(0.0, 1.0 - KAPPA),
-                map_st(0.0, 1.0),
-            );
-        }
-        return;
-    }
-    if shape == CornerShapeVal::SCOOP {
-        if forward_to_horizontal {
-            path.curve_to(map_st(KAPPA, 1.0), map_st(1.0, KAPPA), map_st(1.0, 0.0));
-        } else {
-            path.curve_to(map_st(1.0, KAPPA), map_st(KAPPA, 1.0), map_st(0.0, 1.0));
+    if shape.is_round() || shape == CornerShapeVal::SCOOP {
+        let is_round = shape.is_round();
+        let emit = |s: f64, t: f64| -> KurboPoint {
+            if forward_to_horizontal {
+                map_st(s, t)
+            } else {
+                map_st(t, s)
+            }
+        };
+        for seg in 0..4usize {
+            let (c0, s0) = QUARTER_ARC_4SEG_CS[seg];
+            let (c1, s1) = QUARTER_ARC_4SEG_CS[seg + 1];
+            let (p1, p2, p3) = if is_round {
+                (
+                    emit(
+                        (1.0 - c0) + QUARTER_ARC_4SEG_K * s0,
+                        (1.0 - s0) - QUARTER_ARC_4SEG_K * c0,
+                    ),
+                    emit(
+                        (1.0 - c1) - QUARTER_ARC_4SEG_K * s1,
+                        (1.0 - s1) + QUARTER_ARC_4SEG_K * c1,
+                    ),
+                    emit(1.0 - c1, 1.0 - s1),
+                )
+            } else {
+                (
+                    emit(s0 + QUARTER_ARC_4SEG_K * c0, c0 - QUARTER_ARC_4SEG_K * s0),
+                    emit(s1 - QUARTER_ARC_4SEG_K * c1, c1 + QUARTER_ARC_4SEG_K * s1),
+                    emit(s1, c1),
+                )
+            };
+            path.curve_to(p1, p2, p3);
         }
         return;
     }
@@ -1186,20 +1206,18 @@ mod tests {
                             (-1e-9..=1.0 + 1e-9).contains(&s) && (-1e-9..=1.0 + 1e-9).contains(&tt),
                             "curve sample ({s},{tt}) outside [0,1]^2 for k={k} corner={corner}"
                         );
-                        if shape != CornerShapeVal::ROUND && shape != CornerShapeVal::SCOOP {
-                            let (u, v) = if is_convex {
-                                (1.0 - s, 1.0 - tt)
-                            } else {
-                                (s, tt)
-                            };
-                            let norm = (u.clamp(0.0, 1.0).powf(p) + v.clamp(0.0, 1.0).powf(p))
-                                .powf(1.0 / p);
-                            let err = (norm - 1.0).abs();
-                            assert!(
-                                err < 2e-5,
-                                "curve radial error {err} exceeded 2e-5 for k={k} corner={corner} at ({u},{v})"
-                            );
-                        }
+                        let (u, v) = if is_convex {
+                            (1.0 - s, 1.0 - tt)
+                        } else {
+                            (s, tt)
+                        };
+                        let norm =
+                            (u.clamp(0.0, 1.0).powf(p) + v.clamp(0.0, 1.0).powf(p)).powf(1.0 / p);
+                        let err = (norm - 1.0).abs();
+                        assert!(
+                            err < 2e-5,
+                            "curve radial error {err} exceeded 2e-5 for k={k} corner={corner} at ({u},{v})"
+                        );
                     }
                 }
             }

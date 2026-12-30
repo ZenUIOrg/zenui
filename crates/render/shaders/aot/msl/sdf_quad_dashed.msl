@@ -1907,44 +1907,47 @@ float se_excess_x_gl6_(
     if (v_hi <= (v_lo + 0.0000001)) {
         return 0.0;
     }
-    float mid_3 = 0.5 * (v_lo + v_hi);
-    float half_3 = 0.5 * (v_hi - v_lo);
+    float s_lo_1 = metal::sqrt(metal::max(v_lo, 0.0));
+    float s_hi = metal::sqrt(metal::max(v_hi, 0.0));
+    float mid_3 = 0.5 * (s_lo_1 + s_hi);
+    float half_3 = 0.5 * (s_hi - s_lo_1);
     float inv_p_4 = 1.0 / p_10;
     float e_om_1 = inv_p_4 - 1.0;
     float aspect_1 = rx_9 / metal::max(ry_9, 0.000001);
-    uint _e26 = u_vp.params.x;
-    uint loop6_1 = metal::min(6u, _e26);
+    uint _e32 = u_vp.params.x;
+    uint loop6_1 = metal::min(6u, _e32);
     bool loop_init_12 = true;
     while(true) {
         if (!loop_init_12) {
-            uint _e91 = gi_2;
-            gi_2 = _e91 + 1u;
+            uint _e101 = gi_2;
+            gi_2 = _e101 + 1u;
         }
         loop_init_12 = false;
-        uint _e32 = gi_2;
-        if (_e32 < loop6_1) {
+        uint _e38 = gi_2;
+        if (_e38 < loop6_1) {
         } else {
             break;
         }
         {
-            uint _e34 = gi_2;
-            uint pair_1 = _e34 >> 1u;
+            uint _e40 = gi_2;
+            uint pair_1 = _e40 >> 1u;
             float xk_3 = (pair_1 == 2u) ? DASH_GL6_X2_ : ((pair_1 == 1u) ? DASH_GL6_X1_ : DASH_GL6_X0_);
             float wk_3 = (pair_1 == 2u) ? DASH_GL6_W2_ : ((pair_1 == 1u) ? DASH_GL6_W1_ : DASH_GL6_W0_);
-            uint _e55 = gi_2;
-            float sgn_3 = ((_e55 & 1u) != 0u) ? 1.0 : -1.0;
-            float v_4 = metal::clamp(mid_3 + ((sgn_3 * half_3) * xk_3), 0.000001, 0.999999);
-            float _e69 = safe_pow_pos(v_4, p_10);
-            float om_2 = metal::max(1.0 - _e69, 0.5);
-            float _e76 = safe_pow_pos(v_4, p_10 - 1.0);
-            float _e78 = safe_pow_pos(om_2, e_om_1);
-            float q_3 = (aspect_1 * _e76) * _e78;
-            float _e80 = sum_1;
-            sum_1 = _e80 + (wk_3 * (ry_9 / metal::max(q_3 + metal::sqrt(1.0 + (q_3 * q_3)), 0.000001)));
+            uint _e61 = gi_2;
+            float sgn_3 = ((_e61 & 1u) != 0u) ? 1.0 : -1.0;
+            float sv = metal::clamp(mid_3 + ((sgn_3 * half_3) * xk_3), 0.0001, 0.9999995);
+            float v_4 = sv * sv;
+            float _e76 = safe_pow_pos(v_4, p_10);
+            float om_2 = metal::max(1.0 - _e76, 0.5);
+            float _e83 = safe_pow_pos(v_4, p_10 - 1.0);
+            float _e85 = safe_pow_pos(om_2, e_om_1);
+            float q_3 = (aspect_1 * _e83) * _e85;
+            float _e87 = sum_1;
+            sum_1 = _e87 + (wk_3 * (((2.0 * sv) * ry_9) / metal::max(q_3 + metal::sqrt(1.0 + (q_3 * q_3)), 0.000001)));
         }
     }
-    float _e94 = sum_1;
-    return half_3 * _e94;
+    float _e104 = sum_1;
+    return half_3 * _e104;
 }
 
 float se_arc_octant(
@@ -2023,21 +2026,22 @@ float se_arc_octant(
         acc = _e105 + (rx_10 * metal::max(_e104 - _e102, 0.0));
         if (metal::max(rx_10, ry_10) > 512.0) {
             float _e114 = v_split;
-            float v_mid = 0.5 * (_e114 + v_end);
-            float _e118 = acc;
-            float _e119 = v_split;
-            float _e120 = se_excess_x_gl6_(rx_10, ry_10, p_11, _e119, v_mid, u_vp);
-            float _e122 = se_excess_x_gl6_(rx_10, ry_10, p_11, v_mid, v_end, u_vp);
-            acc = (_e118 + _e120) + _e122;
+            float sv_mid = 0.5 * (metal::sqrt(metal::max(_e114, 0.0)) + metal::sqrt(metal::max(v_end, 0.0)));
+            float v_mid = sv_mid * sv_mid;
+            float _e125 = acc;
+            float _e126 = v_split;
+            float _e127 = se_excess_x_gl6_(rx_10, ry_10, p_11, _e126, v_mid, u_vp);
+            float _e129 = se_excess_x_gl6_(rx_10, ry_10, p_11, v_mid, v_end, u_vp);
+            acc = (_e125 + _e127) + _e129;
         } else {
-            float _e124 = acc;
-            float _e125 = v_split;
-            float _e126 = se_excess_x_gl6_(rx_10, ry_10, p_11, _e125, v_end, u_vp);
-            acc = _e124 + _e126;
+            float _e131 = acc;
+            float _e132 = v_split;
+            float _e133 = se_excess_x_gl6_(rx_10, ry_10, p_11, _e132, v_end, u_vp);
+            acc = _e131 + _e133;
         }
     }
-    float _e128 = acc;
-    return _e128;
+    float _e135 = acc;
+    return _e135;
 }
 
 float se_quadrant_arclen(
@@ -2265,14 +2269,13 @@ metal::float2 superellipse_corner_steiner(
     bool local_68 = {};
     bool local_69 = {};
     bool local_70 = {};
-    bool local_71 = {};
     float z_next = {};
     bool used_newton = {};
+    bool local_71 = {};
     bool local_72 = {};
     bool local_73 = {};
     bool local_74 = {};
     bool local_75 = {};
-    bool local_76 = {};
     float grad_s_1 = 1.0;
     float half_4 = 0.5 * w;
     if (!((rx_13 <= 0.00001))) {
@@ -2430,201 +2433,194 @@ metal::float2 superellipse_corner_steiner(
             }
         }
     }
-    float f_tol = 0.0000005 * metal::max(metal::max(px_2, py_1), metal::max(rx_13, ry_13));
-    float _e322 = hi;
-    float _e323 = lo;
-    dx_old = _e322 - _e323;
-    float _e326 = dx_old;
-    dx_1 = _e326;
-    uint _e334 = u_vp.params.x;
-    uint max_evals = metal::min(13u, _e334);
+    float _e317 = hi;
+    float _e318 = lo;
+    dx_old = _e317 - _e318;
+    float _e321 = dx_old;
+    dx_1 = _e321;
+    uint _e329 = u_vp.params.x;
+    uint max_evals = metal::min(13u, _e329);
     bool loop_init_13 = true;
     while(true) {
         if (!loop_init_13) {
-            uint _e494 = it;
-            it = _e494 + 1u;
+            uint _e483 = it;
+            it = _e483 + 1u;
         }
         loop_init_13 = false;
-        uint _e338 = it;
-        if (_e338 < max_evals) {
+        uint _e333 = it;
+        if (_e333 < max_evals) {
         } else {
             break;
         }
         {
-            float _e340 = z;
-            ProjEval _e341 = eval_proj_z2_(_e340, px_2, py_1, rx_13, ry_13, p_14);
-            ev = _e341;
-            float _e343 = ev.f;
-            float abs_f = metal::abs(_e343);
-            uint _e345 = it;
-            if (!((_e345 == 0u))) {
-                float _e351 = best_abs_f;
-                local_68 = abs_f < _e351;
+            float _e335 = z;
+            ProjEval _e336 = eval_proj_z2_(_e335, px_2, py_1, rx_13, ry_13, p_14);
+            ev = _e336;
+            float _e338 = ev.f;
+            float abs_f = metal::abs(_e338);
+            uint _e340 = it;
+            if (!((_e340 == 0u))) {
+                float _e346 = best_abs_f;
+                local_68 = abs_f < _e346;
             } else {
                 local_68 = true;
             }
-            bool _e354 = local_68;
-            if (_e354) {
+            bool _e349 = local_68;
+            if (_e349) {
                 best_abs_f = abs_f;
-                ProjEval _e355 = ev;
-                best_ev = _e355;
+                ProjEval _e350 = ev;
+                best_ev = _e350;
             }
-            float _e356 = z;
-            float tol = 0.000001 * metal::max(1.0, metal::abs(_e356));
-            uint _e362 = it;
-            if (!(((_e362 + 1u) >= max_evals))) {
-                local_69 = abs_f <= f_tol;
+            float _e351 = z;
+            float tol = 0.000001 * metal::max(1.0, metal::abs(_e351));
+            uint _e357 = it;
+            if (!(((_e357 + 1u) >= max_evals))) {
+                float _e365 = ev.df;
+                if (metal::abs(_e365) > 0.00000000000000000001) {
+                    float _e372 = ev.f;
+                    float _e374 = ev.df;
+                    local_70 = metal::abs(_e372 / _e374) <= tol;
+                } else {
+                    local_70 = false;
+                }
+                bool _e379 = local_70;
+                local_69 = _e379;
             } else {
                 local_69 = true;
             }
-            bool _e371 = local_69;
-            if (!(_e371)) {
-                float _e376 = ev.df;
-                if (metal::abs(_e376) > 0.00000000000000000001) {
-                    float _e383 = ev.f;
-                    float _e385 = ev.df;
-                    local_71 = metal::abs(_e383 / _e385) <= tol;
+            bool _e381 = local_69;
+            if (_e381) {
+                break;
+            }
+            float _e383 = ev.f;
+            if (_e383 < 0.0) {
+                float _e386 = z;
+                lo = _e386;
+            } else {
+                float _e387 = z;
+                hi = _e387;
+            }
+            float _e388 = hi;
+            float _e389 = lo;
+            if ((_e388 - _e389) <= tol) {
+                break;
+            }
+            float _e392 = lo;
+            float _e393 = hi;
+            z_next = 0.5 * (_e392 + _e393);
+            used_newton = false;
+            float _e401 = ev.df;
+            if (_e401 > 0.00000000000000000001) {
+                float _e404 = z;
+                float _e406 = ev.f;
+                float _e408 = ev.df;
+                float cand = _e404 - (_e406 / _e408);
+                float _e412 = ev.f;
+                float _e413 = prev_f;
+                if ((_e412 * _e413) > 0.0) {
+                    float _e419 = prev_f;
+                    local_71 = abs_f < metal::abs(_e419);
                 } else {
                     local_71 = false;
                 }
-                bool _e390 = local_71;
-                local_70 = _e390;
-            } else {
-                local_70 = true;
-            }
-            bool _e392 = local_70;
-            if (_e392) {
-                break;
-            }
-            float _e394 = ev.f;
-            if (_e394 < 0.0) {
-                float _e397 = z;
-                lo = _e397;
-            } else {
-                float _e398 = z;
-                hi = _e398;
-            }
-            float _e399 = hi;
-            float _e400 = lo;
-            if ((_e399 - _e400) <= tol) {
-                break;
-            }
-            float _e403 = lo;
-            float _e404 = hi;
-            z_next = 0.5 * (_e403 + _e404);
-            used_newton = false;
-            float _e412 = ev.df;
-            if (_e412 > 0.00000000000000000001) {
-                float _e415 = z;
-                float _e417 = ev.f;
-                float _e419 = ev.df;
-                float cand = _e415 - (_e417 / _e419);
-                float _e423 = ev.f;
-                float _e424 = prev_f;
-                if ((_e423 * _e424) > 0.0) {
-                    float _e430 = prev_f;
-                    local_72 = abs_f < metal::abs(_e430);
+                bool mono_decay = local_71;
+                float _e424 = z;
+                float _e427 = z;
+                bool small_step = metal::abs(cand - _e424) <= (0.001 * metal::max(1.0, metal::abs(_e427)));
+                float _e434 = lo;
+                if (cand > _e434) {
+                    float _e438 = hi;
+                    local_72 = cand < _e438;
                 } else {
                     local_72 = false;
                 }
-                bool mono_decay = local_72;
-                float _e435 = z;
-                float _e438 = z;
-                bool small_step = metal::abs(cand - _e435) <= (0.001 * metal::max(1.0, metal::abs(_e438)));
-                float _e445 = lo;
-                if (cand > _e445) {
-                    float _e449 = hi;
-                    local_73 = cand < _e449;
-                } else {
-                    local_73 = false;
-                }
-                bool _e452 = local_73;
-                if (_e452) {
-                    float _e456 = ev.f;
-                    float _e460 = dx_old;
-                    float _e462 = ev.df;
-                    if (!((metal::abs(2.0 * _e456) <= metal::abs(_e460 * _e462)))) {
-                        local_75 = mono_decay;
+                bool _e441 = local_72;
+                if (_e441) {
+                    float _e445 = ev.f;
+                    float _e449 = dx_old;
+                    float _e451 = ev.df;
+                    if (!((metal::abs(2.0 * _e445) <= metal::abs(_e449 * _e451)))) {
+                        local_74 = mono_decay;
+                    } else {
+                        local_74 = true;
+                    }
+                    bool _e459 = local_74;
+                    if (!(_e459)) {
+                        local_75 = small_step;
                     } else {
                         local_75 = true;
                     }
-                    bool _e470 = local_75;
-                    if (!(_e470)) {
-                        local_76 = small_step;
-                    } else {
-                        local_76 = true;
-                    }
-                    bool _e475 = local_76;
-                    local_74 = _e475;
+                    bool _e464 = local_75;
+                    local_73 = _e464;
                 } else {
-                    local_74 = false;
+                    local_73 = false;
                 }
-                bool _e477 = local_74;
-                if (_e477) {
+                bool _e466 = local_73;
+                if (_e466) {
                     z_next = cand;
                     used_newton = true;
                 }
             }
-            float _e480 = ev.f;
-            prev_f = _e480;
-            float _e481 = dx_1;
-            dx_old = _e481;
-            float _e482 = hi;
-            float _e483 = lo;
-            float _e487 = z_next;
-            float _e488 = z;
-            bool _e491 = used_newton;
-            dx_1 = _e491 ? metal::abs(_e487 - _e488) : (0.5 * (_e482 - _e483));
-            float _e493 = z_next;
-            z = _e493;
+            float _e469 = ev.f;
+            prev_f = _e469;
+            float _e470 = dx_1;
+            dx_old = _e470;
+            float _e471 = hi;
+            float _e472 = lo;
+            float _e476 = z_next;
+            float _e477 = z;
+            bool _e480 = used_newton;
+            dx_1 = _e480 ? metal::abs(_e476 - _e477) : (0.5 * (_e471 - _e472));
+            float _e482 = z_next;
+            z = _e482;
         }
     }
-    ProjEval _e497 = best_ev;
-    ev = _e497;
+    ProjEval _e486 = best_ev;
+    ev = _e486;
     float vd_2 = metal::exp2(-(inv_p_6));
-    float _e501 = ev.v;
-    bool use_u = _e501 > vd_2;
-    float _e506 = ev.v;
-    float _e508 = ev.u;
-    float _e510 = se_arc_octant(use_u ? ry_13 : rx_13, use_u ? rx_13 : ry_13, p_14, use_u ? _e508 : _e506, u_vp);
-    float s_in_1 = use_u ? metal::max(full_in_len - _e510, 0.0) : _e510;
-    float _e516 = ev.ny;
-    float _e518 = ev.nx;
-    float _e519 = safe_atan2_(_e516, _e518);
-    float _e521 = ev.u;
+    float _e490 = ev.v;
+    bool use_u = _e490 > vd_2;
+    float _e495 = ev.v;
+    float _e497 = ev.u;
+    float _e499 = se_arc_octant(use_u ? ry_13 : rx_13, use_u ? rx_13 : ry_13, p_14, use_u ? _e497 : _e495, u_vp);
+    float s_in_1 = use_u ? metal::max(full_in_len - _e499, 0.0) : _e499;
+    float _e505 = ev.ny;
+    float _e507 = ev.nx;
+    float _e508 = safe_atan2_(_e505, _e507);
+    float _e510 = ev.u;
+    float _e513 = safe_pow_pos(_e510, p_14 - 1.0);
+    float _e515 = ev.u;
+    float u_pm1_ = (_e515 > 0.000000000000000000000000000001) ? _e513 : 0.0;
+    float _e521 = ev.v;
     float _e524 = safe_pow_pos(_e521, p_14 - 1.0);
-    float _e526 = ev.u;
-    float u_pm1_ = (_e526 > 0.000000000000000000000000000001) ? _e524 : 0.0;
-    float _e532 = ev.v;
-    float _e535 = safe_pow_pos(_e532, p_14 - 1.0);
-    float _e537 = ev.v;
-    float v_pm1_ = (_e537 > 0.000000000000000000000000000001) ? _e535 : 0.0;
+    float _e526 = ev.v;
+    float v_pm1_ = (_e526 > 0.000000000000000000000000000001) ? _e524 : 0.0;
     float gx = u_pm1_ / metal::max(rx_13, 0.000001);
     float gy = v_pm1_ / metal::max(ry_13, 0.000001);
     float gt = metal::max(metal::sqrt((gx * gx) + (gy * gy)), 0.000000000000000000000000000001);
     float a_gt = rx_13 * gt;
     float b_gt = ry_13 * gt;
     float ab2_ = (a_gt * b_gt) * (a_gt * b_gt);
-    float _e560 = ev.u;
-    float _e562 = ev.v;
-    float uv = _e560 * _e562;
+    float _e549 = ev.u;
+    float _e551 = ev.v;
+    float uv = _e549 * _e551;
     if (p_14 >= 2.0) {
-        float _e570 = safe_pow_pos(uv, p_14 - 2.0);
-        float uv_pm2_ = (p_14 > 2.0001) ? ((uv > 0.000000000000000000000000000001) ? _e570 : 0.0) : 1.0;
+        float _e559 = safe_pow_pos(uv, p_14 - 2.0);
+        float uv_pm2_ = (p_14 > 2.0001) ? ((uv > 0.000000000000000000000000000001) ? _e559 : 0.0) : 1.0;
         float kappa = (((p_14 - 1.0) * uv_pm2_) * gt) / metal::max(ab2_, 0.000000000000000000000000000001);
-        float _e587 = ev.d_signed;
-        float d_safe = metal::max(_e587, -0.5);
+        float _e576 = ev.d_signed;
+        float d_safe = metal::max(_e576, -0.5);
         grad_s_1 = (1.0 + (half_4 * kappa)) / metal::max(1.0 + (d_safe * kappa), 0.25);
     } else {
-        float _e601 = safe_pow_pos(uv, 2.0 - p_14);
-        float uv_2mp = (uv > 0.000000000000000000000000000001) ? _e601 : 0.0;
+        float _e590 = safe_pow_pos(uv, 2.0 - p_14);
+        float uv_2mp = (uv > 0.000000000000000000000000000001) ? _e590 : 0.0;
         float rho = (ab2_ * uv_2mp) / metal::max(gt * (p_14 - 1.0), 0.000000000000000000000000000001);
-        float _e614 = ev.d_signed;
-        float d_safe_1 = metal::max(_e614, 0.0);
+        float _e603 = ev.d_signed;
+        float d_safe_1 = metal::max(_e603, 0.0);
         grad_s_1 = (rho + half_4) / metal::max(rho + d_safe_1, 0.0001);
     }
-    float _e624 = grad_s_1;
-    return metal::float2(s_in_1 + (half_4 * _e519), _e624);
+    float _e613 = grad_s_1;
+    return metal::float2(s_in_1 + (half_4 * _e508), _e613);
 }
 
 float corner_claim_excess(
@@ -2634,35 +2630,35 @@ float corner_claim_excess(
     float ry_14,
     float p_15
 ) {
+    bool local_76 = {};
     bool local_77 = {};
     bool local_78 = {};
-    bool local_79 = {};
     if (!((dx_2 < 0.0))) {
-        local_77 = dy_2 < 0.0;
+        local_76 = dy_2 < 0.0;
     } else {
-        local_77 = true;
+        local_76 = true;
     }
-    bool _e13 = local_77;
+    bool _e13 = local_76;
     if (_e13) {
         return -1000000000.0;
     }
     if (!((rx_14 <= 0.00001))) {
-        local_78 = ry_14 <= 0.00001;
+        local_77 = ry_14 <= 0.00001;
     } else {
-        local_78 = true;
+        local_77 = true;
     }
-    bool _e23 = local_78;
+    bool _e23 = local_77;
     if (_e23) {
         return metal::max(dx_2, dy_2) + 10.0;
     }
     float ux_2 = dx_2 / rx_14;
     float uy_1 = dy_2 / ry_14;
     if (!((ux_2 >= 1.0))) {
-        local_79 = uy_1 >= 1.0;
+        local_78 = uy_1 >= 1.0;
     } else {
-        local_79 = true;
+        local_78 = true;
     }
-    bool _e37 = local_79;
+    bool _e37 = local_78;
     if (_e37) {
         return metal::max(dx_2 - rx_14, dy_2 - ry_14) + 10.0;
     }
@@ -2696,14 +2692,14 @@ bool corner_dash_crosses(
     float period_2,
     float dash_len_2
 ) {
-    bool local_80 = {};
+    bool local_79 = {};
     float ph = s_corner - (metal::floor(s_corner / period_2) * period_2);
     if (ph > 0.0001) {
-        local_80 = ph < (dash_len_2 - 0.0001);
+        local_79 = ph < (dash_len_2 - 0.0001);
     } else {
-        local_80 = false;
+        local_79 = false;
     }
-    bool _e15 = local_80;
+    bool _e15 = local_79;
     return _e15;
 }
 
@@ -2723,20 +2719,20 @@ float straight_edge_dash_len_1d(
 ) {
     float acc_1 = 0.0;
     int di = 0;
+    bool local_80 = {};
     bool local_81 = {};
     bool local_82 = {};
     bool local_83 = {};
     bool local_84 = {};
     bool local_85 = {};
-    bool local_86 = {};
     float a = {};
     float b = {};
+    bool local_86 = {};
     bool local_87 = {};
     bool local_88 = {};
     bool local_89 = {};
     bool local_90 = {};
     bool local_91 = {};
-    bool local_92 = {};
     if (u_hi <= u_lo) {
         return 0.0;
     }
@@ -2772,23 +2768,23 @@ float straight_edge_dash_len_1d(
             float s_a = k_4 * period_3;
             if (k_4 < 0.0) {
                 if (k_4 > -1.5) {
-                    local_81 = start_is_rounded;
+                    local_80 = start_is_rounded;
+                } else {
+                    local_80 = false;
+                }
+                bool _e61 = local_80;
+                if (_e61) {
+                    local_81 = is_loop_start;
                 } else {
                     local_81 = false;
                 }
-                bool _e61 = local_81;
-                if (_e61) {
-                    local_82 = is_loop_start;
+                bool _e65 = local_81;
+                if (_e65) {
+                    local_82 = !(seam_fused);
                 } else {
                     local_82 = false;
                 }
-                bool _e65 = local_82;
-                if (_e65) {
-                    local_83 = !(seam_fused);
-                } else {
-                    local_83 = false;
-                }
-                bool _e70 = local_83;
+                bool _e70 = local_82;
                 if (_e70) {
                     float s_last = metal::floor(metal::max(total_perim_1 - 0.0001, 0.0) / period_3) * period_3;
                     float a_5 = s_last - total_perim_1;
@@ -2800,23 +2796,23 @@ float straight_edge_dash_len_1d(
             }
             if (s_a >= (total_perim_1 - 0.0001)) {
                 if (s_a < ((total_perim_1 + period_3) - 0.0001)) {
-                    local_84 = end_is_rounded;
+                    local_83 = end_is_rounded;
+                } else {
+                    local_83 = false;
+                }
+                bool _e99 = local_83;
+                if (_e99) {
+                    local_84 = is_loop_end;
                 } else {
                     local_84 = false;
                 }
-                bool _e99 = local_84;
-                if (_e99) {
-                    local_85 = is_loop_end;
+                bool _e103 = local_84;
+                if (_e103) {
+                    local_85 = !(seam_fused);
                 } else {
                     local_85 = false;
                 }
-                bool _e103 = local_85;
-                if (_e103) {
-                    local_86 = !(seam_fused);
-                } else {
-                    local_86 = false;
-                }
-                bool _e108 = local_86;
+                bool _e108 = local_85;
                 if (_e108) {
                     float b_7 = edge_len + dash_len_3;
                     float _e110 = acc_1;
@@ -2828,45 +2824,45 @@ float straight_edge_dash_len_1d(
             a = s_a - s_edge_start;
             b = s_b - s_edge_start;
             if (start_is_rounded) {
-                local_87 = is_loop_start;
+                local_86 = is_loop_start;
+            } else {
+                local_86 = false;
+            }
+            bool _e126 = local_86;
+            if (_e126) {
+                local_87 = seam_fused;
             } else {
                 local_87 = false;
             }
-            bool _e126 = local_87;
-            if (_e126) {
-                local_88 = seam_fused;
+            bool _e130 = local_87;
+            if (_e130) {
+                local_88 = k_4 < 0.5;
             } else {
                 local_88 = false;
             }
-            bool _e130 = local_88;
-            if (_e130) {
-                local_89 = k_4 < 0.5;
-            } else {
-                local_89 = false;
-            }
-            bool _e136 = local_89;
+            bool _e136 = local_88;
             if (_e136) {
                 float _e137 = a;
                 a = metal::min(_e137, -(end_phase));
             }
             if (end_is_rounded) {
-                local_90 = is_loop_end;
+                local_89 = is_loop_end;
+            } else {
+                local_89 = false;
+            }
+            bool _e143 = local_89;
+            if (_e143) {
+                local_90 = seam_fused;
             } else {
                 local_90 = false;
             }
-            bool _e143 = local_90;
-            if (_e143) {
-                local_91 = seam_fused;
+            bool _e147 = local_90;
+            if (_e147) {
+                local_91 = s_b >= (total_perim_1 - 0.0001);
             } else {
                 local_91 = false;
             }
-            bool _e147 = local_91;
-            if (_e147) {
-                local_92 = s_b >= (total_perim_1 - 0.0001);
-            } else {
-                local_92 = false;
-            }
-            bool _e154 = local_92;
+            bool _e154 = local_91;
             if (_e154) {
                 float _e155 = b;
                 b = metal::max(_e155, edge_len + dash_len_3);
@@ -2887,9 +2883,37 @@ bool dash_point_on(
     float dash_len_4,
     float period_4
 ) {
-    float s_1 = metal::clamp(s_val_1, 0.0, total_perim_2);
+    bool local_92 = {};
+    bool local_93 = {};
+    if (total_perim_2 <= 0.0) {
+        return false;
+    }
+    float end_tol = metal::min(metal::max(0.00001, 0.000002 * total_perim_2), 0.1 * metal::max(period_4 - dash_len_4, 0.00001));
+    if (s_val_1 >= (total_perim_2 - end_tol)) {
+        if (total_perim_2 < dash_len_4) {
+            return true;
+        }
+        float ph_end = total_perim_2 - (metal::floor(total_perim_2 / period_4) * period_4);
+        if (!((ph_end <= end_tol))) {
+            local_92 = ph_end >= (period_4 - end_tol);
+        } else {
+            local_92 = true;
+        }
+        bool _e32 = local_92;
+        if (_e32) {
+            return false;
+        }
+        return ph_end < dash_len_4;
+    }
+    float s_1 = metal::max(s_val_1, 0.0);
     float ph_1 = s_1 - (metal::floor(s_1 / period_4) * period_4);
-    return ph_1 < dash_len_4;
+    if (ph_1 >= 0.0) {
+        local_93 = ph_1 < dash_len_4;
+    } else {
+        local_93 = false;
+    }
+    bool _e47 = local_93;
+    return _e47;
 }
 
 bool point_in_superellipse_box(
@@ -2899,7 +2923,6 @@ bool point_in_superellipse_box(
     metal::float4 ry_15,
     metal::float4 corner_p_1
 ) {
-    bool local_93 = {};
     bool local_94 = {};
     bool local_95 = {};
     bool local_96 = {};
@@ -2918,155 +2941,156 @@ bool point_in_superellipse_box(
     bool local_109 = {};
     bool local_110 = {};
     bool local_111 = {};
+    bool local_112 = {};
     if (!((q.x < rect_9.x))) {
-        local_93 = q.x > rect_9.z;
-    } else {
-        local_93 = true;
-    }
-    bool _e15 = local_93;
-    if (!(_e15)) {
-        local_94 = q.y < rect_9.y;
+        local_94 = q.x > rect_9.z;
     } else {
         local_94 = true;
     }
-    bool _e23 = local_94;
-    if (!(_e23)) {
-        local_95 = q.y > rect_9.w;
+    bool _e15 = local_94;
+    if (!(_e15)) {
+        local_95 = q.y < rect_9.y;
     } else {
         local_95 = true;
     }
-    bool _e31 = local_95;
+    bool _e23 = local_95;
+    if (!(_e23)) {
+        local_96 = q.y > rect_9.w;
+    } else {
+        local_96 = true;
+    }
+    bool _e31 = local_96;
     if (_e31) {
         return false;
     }
     if (rx_15.x > 0.00001) {
-        local_96 = ry_15.x > 0.00001;
-    } else {
-        local_96 = false;
-    }
-    bool _e42 = local_96;
-    if (_e42) {
-        local_97 = corner_p_1.x > 0.5;
+        local_97 = ry_15.x > 0.00001;
     } else {
         local_97 = false;
     }
-    bool _e49 = local_97;
+    bool _e42 = local_97;
+    if (_e42) {
+        local_98 = corner_p_1.x > 0.5;
+    } else {
+        local_98 = false;
+    }
+    bool _e49 = local_98;
     if (_e49) {
         float dx_5 = (rect_9.x + rx_15.x) - q.x;
         float dy_6 = (rect_9.y + ry_15.x) - q.y;
         if (dx_5 > 0.0) {
-            local_98 = dy_6 > 0.0;
-        } else {
-            local_98 = false;
-        }
-        bool _e67 = local_98;
-        if (_e67) {
-            float _e73 = safe_pow_pos(dx_5 / rx_15.x, corner_p_1.x);
-            float _e77 = safe_pow_pos(dy_6 / ry_15.x, corner_p_1.x);
-            local_99 = (_e73 + _e77) > 1.0;
+            local_99 = dy_6 > 0.0;
         } else {
             local_99 = false;
         }
-        bool _e82 = local_99;
+        bool _e67 = local_99;
+        if (_e67) {
+            float _e73 = safe_pow_pos(dx_5 / rx_15.x, corner_p_1.x);
+            float _e77 = safe_pow_pos(dy_6 / ry_15.x, corner_p_1.x);
+            local_100 = (_e73 + _e77) > 1.0;
+        } else {
+            local_100 = false;
+        }
+        bool _e82 = local_100;
         if (_e82) {
             return false;
         }
     }
     if (rx_15.y > 0.00001) {
-        local_100 = ry_15.y > 0.00001;
-    } else {
-        local_100 = false;
-    }
-    bool _e93 = local_100;
-    if (_e93) {
-        local_101 = corner_p_1.y > 0.5;
+        local_101 = ry_15.y > 0.00001;
     } else {
         local_101 = false;
     }
-    bool _e100 = local_101;
+    bool _e93 = local_101;
+    if (_e93) {
+        local_102 = corner_p_1.y > 0.5;
+    } else {
+        local_102 = false;
+    }
+    bool _e100 = local_102;
     if (_e100) {
         float dx_6 = q.x - (rect_9.z - rx_15.y);
         float dy_7 = (rect_9.y + ry_15.y) - q.y;
         if (dx_6 > 0.0) {
-            local_102 = dy_7 > 0.0;
-        } else {
-            local_102 = false;
-        }
-        bool _e118 = local_102;
-        if (_e118) {
-            float _e124 = safe_pow_pos(dx_6 / rx_15.y, corner_p_1.y);
-            float _e128 = safe_pow_pos(dy_7 / ry_15.y, corner_p_1.y);
-            local_103 = (_e124 + _e128) > 1.0;
+            local_103 = dy_7 > 0.0;
         } else {
             local_103 = false;
         }
-        bool _e133 = local_103;
+        bool _e118 = local_103;
+        if (_e118) {
+            float _e124 = safe_pow_pos(dx_6 / rx_15.y, corner_p_1.y);
+            float _e128 = safe_pow_pos(dy_7 / ry_15.y, corner_p_1.y);
+            local_104 = (_e124 + _e128) > 1.0;
+        } else {
+            local_104 = false;
+        }
+        bool _e133 = local_104;
         if (_e133) {
             return false;
         }
     }
     if (rx_15.z > 0.00001) {
-        local_104 = ry_15.z > 0.00001;
-    } else {
-        local_104 = false;
-    }
-    bool _e144 = local_104;
-    if (_e144) {
-        local_105 = corner_p_1.z > 0.5;
+        local_105 = ry_15.z > 0.00001;
     } else {
         local_105 = false;
     }
-    bool _e151 = local_105;
+    bool _e144 = local_105;
+    if (_e144) {
+        local_106 = corner_p_1.z > 0.5;
+    } else {
+        local_106 = false;
+    }
+    bool _e151 = local_106;
     if (_e151) {
         float dx_7 = q.x - (rect_9.z - rx_15.z);
         float dy_8 = q.y - (rect_9.w - ry_15.z);
         if (dx_7 > 0.0) {
-            local_106 = dy_8 > 0.0;
-        } else {
-            local_106 = false;
-        }
-        bool _e169 = local_106;
-        if (_e169) {
-            float _e175 = safe_pow_pos(dx_7 / rx_15.z, corner_p_1.z);
-            float _e179 = safe_pow_pos(dy_8 / ry_15.z, corner_p_1.z);
-            local_107 = (_e175 + _e179) > 1.0;
+            local_107 = dy_8 > 0.0;
         } else {
             local_107 = false;
         }
-        bool _e184 = local_107;
+        bool _e169 = local_107;
+        if (_e169) {
+            float _e175 = safe_pow_pos(dx_7 / rx_15.z, corner_p_1.z);
+            float _e179 = safe_pow_pos(dy_8 / ry_15.z, corner_p_1.z);
+            local_108 = (_e175 + _e179) > 1.0;
+        } else {
+            local_108 = false;
+        }
+        bool _e184 = local_108;
         if (_e184) {
             return false;
         }
     }
     if (rx_15.w > 0.00001) {
-        local_108 = ry_15.w > 0.00001;
-    } else {
-        local_108 = false;
-    }
-    bool _e195 = local_108;
-    if (_e195) {
-        local_109 = corner_p_1.w > 0.5;
+        local_109 = ry_15.w > 0.00001;
     } else {
         local_109 = false;
     }
-    bool _e202 = local_109;
+    bool _e195 = local_109;
+    if (_e195) {
+        local_110 = corner_p_1.w > 0.5;
+    } else {
+        local_110 = false;
+    }
+    bool _e202 = local_110;
     if (_e202) {
         float dx_8 = (rect_9.x + rx_15.w) - q.x;
         float dy_9 = q.y - (rect_9.w - ry_15.w);
         if (dx_8 > 0.0) {
-            local_110 = dy_9 > 0.0;
-        } else {
-            local_110 = false;
-        }
-        bool _e220 = local_110;
-        if (_e220) {
-            float _e226 = safe_pow_pos(dx_8 / rx_15.w, corner_p_1.w);
-            float _e230 = safe_pow_pos(dy_9 / ry_15.w, corner_p_1.w);
-            local_111 = (_e226 + _e230) > 1.0;
+            local_111 = dy_9 > 0.0;
         } else {
             local_111 = false;
         }
-        bool _e235 = local_111;
+        bool _e220 = local_111;
+        if (_e220) {
+            float _e226 = safe_pow_pos(dx_8 / rx_15.w, corner_p_1.w);
+            float _e230 = safe_pow_pos(dy_9 / ry_15.w, corner_p_1.w);
+            local_112 = (_e226 + _e230) > 1.0;
+        } else {
+            local_112 = false;
+        }
+        bool _e235 = local_112;
         if (_e235) {
             return false;
         }
@@ -3088,7 +3112,6 @@ float dashed_border_coverage(
     float cov_ring,
     constant ViewportUniform& u_vp
 ) {
-    bool local_112 = {};
     bool local_113 = {};
     bool local_114 = {};
     bool local_115 = {};
@@ -3102,9 +3125,9 @@ float dashed_border_coverage(
     bool local_123 = {};
     bool local_124 = {};
     bool local_125 = {};
+    bool local_126 = {};
     int best_k = -1;
     float best_ex = -1.0;
-    bool local_126 = {};
     bool local_127 = {};
     bool local_128 = {};
     bool local_129 = {};
@@ -3125,6 +3148,7 @@ float dashed_border_coverage(
     bool local_144 = {};
     bool local_145 = {};
     bool local_146 = {};
+    bool local_147 = {};
     float c_px = 0.0;
     float c_py = 0.0;
     float c_rx = 1.0;
@@ -3134,7 +3158,6 @@ float dashed_border_coverage(
     float c_len = 0.0;
     float c_span = 0.0;
     bool opp_near = false;
-    bool local_147 = {};
     bool local_148 = {};
     bool local_149 = {};
     bool local_150 = {};
@@ -3145,9 +3168,10 @@ float dashed_border_coverage(
     bool local_155 = {};
     bool local_156 = {};
     bool local_157 = {};
-    uint step = 3u;
     bool local_158 = {};
+    uint step = 3u;
     bool local_159 = {};
+    bool local_160 = {};
     float s_lo = 0.0;
     float in_ring_sum = 0.0;
     float on_sum = 0.0;
@@ -3159,18 +3183,17 @@ float dashed_border_coverage(
     float eval_p = {};
     float eval_s0_ = {};
     float eval_len = {};
-    bool local_160 = {};
-    metal::float2 q_1 = {};
     bool local_161 = {};
+    metal::float2 q_1 = {};
     bool local_162 = {};
     bool local_163 = {};
     bool local_164 = {};
-    bool in_ring = {};
     bool local_165 = {};
+    bool in_ring = {};
     bool local_166 = {};
+    bool local_167 = {};
     int bk = {};
     float bex = {};
-    bool local_167 = {};
     bool local_168 = {};
     bool local_169 = {};
     bool local_170 = {};
@@ -3178,8 +3201,8 @@ float dashed_border_coverage(
     bool local_172 = {};
     bool local_173 = {};
     bool local_174 = {};
-    bool on = {};
     bool local_175 = {};
+    bool on = {};
     bool local_176 = {};
     bool local_177 = {};
     bool local_178 = {};
@@ -3205,6 +3228,7 @@ float dashed_border_coverage(
     bool local_198 = {};
     bool local_199 = {};
     bool local_200 = {};
+    bool local_201 = {};
     float area_3 = 0.0;
     uint edge_idx = 0u;
     float w_orth = {};
@@ -3215,7 +3239,7 @@ float dashed_border_coverage(
     bool r_start = {};
     bool r_end = {};
     uint c = 0u;
-    bool local_201 = {};
+    bool local_202 = {};
     float ox = {};
     float oy = {};
     uint axis = {};
@@ -3233,62 +3257,62 @@ float dashed_border_coverage(
     float mw = metal::max(mx1_ - mx0_, 0.0);
     float mh = metal::max(my1_ - my0_, 0.0);
     if (!((mw <= 0.0001))) {
-        local_112 = mh <= 0.0001;
+        local_113 = mh <= 0.0001;
     } else {
-        local_112 = true;
+        local_113 = true;
     }
-    bool _e35 = local_112;
+    bool _e35 = local_113;
     if (_e35) {
         return cov_ring;
     }
     if (outer_rx_1.x > 0.00001) {
-        local_113 = outer_ry_1.x > 0.00001;
-    } else {
-        local_113 = false;
-    }
-    bool _e45 = local_113;
-    if (_e45) {
-        local_114 = corner_p_2.x > 0.5;
+        local_114 = outer_ry_1.x > 0.00001;
     } else {
         local_114 = false;
     }
-    bool r_tl = local_114;
-    if (outer_rx_1.y > 0.00001) {
-        local_115 = outer_ry_1.y > 0.00001;
+    bool _e45 = local_114;
+    if (_e45) {
+        local_115 = corner_p_2.x > 0.5;
     } else {
         local_115 = false;
     }
-    bool _e62 = local_115;
-    if (_e62) {
-        local_116 = corner_p_2.y > 0.5;
+    bool r_tl = local_115;
+    if (outer_rx_1.y > 0.00001) {
+        local_116 = outer_ry_1.y > 0.00001;
     } else {
         local_116 = false;
     }
-    bool r_tr = local_116;
-    if (outer_rx_1.z > 0.00001) {
-        local_117 = outer_ry_1.z > 0.00001;
+    bool _e62 = local_116;
+    if (_e62) {
+        local_117 = corner_p_2.y > 0.5;
     } else {
         local_117 = false;
     }
-    bool _e79 = local_117;
-    if (_e79) {
-        local_118 = corner_p_2.z > 0.5;
+    bool r_tr = local_117;
+    if (outer_rx_1.z > 0.00001) {
+        local_118 = outer_ry_1.z > 0.00001;
     } else {
         local_118 = false;
     }
-    bool r_br = local_118;
-    if (outer_rx_1.w > 0.00001) {
-        local_119 = outer_ry_1.w > 0.00001;
+    bool _e79 = local_118;
+    if (_e79) {
+        local_119 = corner_p_2.z > 0.5;
     } else {
         local_119 = false;
     }
-    bool _e96 = local_119;
-    if (_e96) {
-        local_120 = corner_p_2.w > 0.5;
+    bool r_br = local_119;
+    if (outer_rx_1.w > 0.00001) {
+        local_120 = outer_ry_1.w > 0.00001;
     } else {
         local_120 = false;
     }
-    bool r_bl = local_120;
+    bool _e96 = local_120;
+    if (_e96) {
+        local_121 = corner_p_2.w > 0.5;
+    } else {
+        local_121 = false;
+    }
+    bool r_bl = local_121;
     float in_x0_ = bounds_1.x + w_1;
     float in_y0_ = bounds_1.y + w_1;
     float in_x1_ = bounds_1.z - w_1;
@@ -3325,50 +3349,50 @@ float dashed_border_coverage(
     float seam_eps = metal::min(0.0001, 0.01 * w_1);
     float end_phase_1 = total_perim_3 - (metal::floor(total_perim_3 / period_5) * period_5);
     if (end_phase_1 > seam_eps) {
-        local_121 = end_phase_1 <= (dash_len_5 + seam_eps);
-    } else {
-        local_121 = false;
-    }
-    bool seam_fused_1 = local_121;
-    if (!(r_tl)) {
-        local_122 = seam_fused_1;
+        local_122 = end_phase_1 <= (dash_len_5 + seam_eps);
     } else {
         local_122 = false;
     }
-    bool miter_tl = local_122;
-    if (!(r_tr)) {
-        bool _e202 = corner_dash_crosses(s_tr, period_5, dash_len_5);
-        local_123 = _e202;
+    bool seam_fused_1 = local_122;
+    if (!(r_tl)) {
+        local_123 = seam_fused_1;
     } else {
         local_123 = false;
     }
-    bool miter_tr = local_123;
-    if (!(r_br)) {
-        bool _e208 = corner_dash_crosses(s_br, period_5, dash_len_5);
-        local_124 = _e208;
+    bool miter_tl = local_123;
+    if (!(r_tr)) {
+        bool _e202 = corner_dash_crosses(s_tr, period_5, dash_len_5);
+        local_124 = _e202;
     } else {
         local_124 = false;
     }
-    bool miter_br = local_124;
-    if (!(r_bl)) {
-        bool _e214 = corner_dash_crosses(s_bl, period_5, dash_len_5);
-        local_125 = _e214;
+    bool miter_tr = local_124;
+    if (!(r_br)) {
+        bool _e208 = corner_dash_crosses(s_br, period_5, dash_len_5);
+        local_125 = _e208;
     } else {
         local_125 = false;
     }
-    bool miter_bl = local_125;
-    if (r_tl) {
-        local_126 = pos_10.x <= ax_tl;
+    bool miter_br = local_125;
+    if (!(r_bl)) {
+        bool _e214 = corner_dash_crosses(s_bl, period_5, dash_len_5);
+        local_126 = _e214;
     } else {
         local_126 = false;
     }
-    bool _e226 = local_126;
-    if (_e226) {
-        local_127 = pos_10.y <= ay_tl;
+    bool miter_bl = local_126;
+    if (r_tl) {
+        local_127 = pos_10.x <= ax_tl;
     } else {
         local_127 = false;
     }
-    bool _e232 = local_127;
+    bool _e226 = local_127;
+    if (_e226) {
+        local_128 = pos_10.y <= ay_tl;
+    } else {
+        local_128 = false;
+    }
+    bool _e232 = local_128;
     if (_e232) {
         float _e240 = corner_claim_excess(ax_tl - pos_10.x, ay_tl - pos_10.y, inner_rx_1.x, inner_ry_1.x, corner_p_2.x);
         float _e241 = best_ex;
@@ -3378,17 +3402,17 @@ float dashed_border_coverage(
         }
     }
     if (r_tr) {
-        local_128 = pos_10.x >= ax_tr;
-    } else {
-        local_128 = false;
-    }
-    bool _e249 = local_128;
-    if (_e249) {
-        local_129 = pos_10.y <= ay_tr;
+        local_129 = pos_10.x >= ax_tr;
     } else {
         local_129 = false;
     }
-    bool _e255 = local_129;
+    bool _e249 = local_129;
+    if (_e249) {
+        local_130 = pos_10.y <= ay_tr;
+    } else {
+        local_130 = false;
+    }
+    bool _e255 = local_130;
     if (_e255) {
         float _e263 = corner_claim_excess(pos_10.x - ax_tr, ay_tr - pos_10.y, inner_rx_1.y, inner_ry_1.y, corner_p_2.y);
         float _e264 = best_ex;
@@ -3398,17 +3422,17 @@ float dashed_border_coverage(
         }
     }
     if (r_br) {
-        local_130 = pos_10.x >= ax_br;
-    } else {
-        local_130 = false;
-    }
-    bool _e272 = local_130;
-    if (_e272) {
-        local_131 = pos_10.y >= ay_br;
+        local_131 = pos_10.x >= ax_br;
     } else {
         local_131 = false;
     }
-    bool _e278 = local_131;
+    bool _e272 = local_131;
+    if (_e272) {
+        local_132 = pos_10.y >= ay_br;
+    } else {
+        local_132 = false;
+    }
+    bool _e278 = local_132;
     if (_e278) {
         float _e286 = corner_claim_excess(pos_10.x - ax_br, pos_10.y - ay_br, inner_rx_1.z, inner_ry_1.z, corner_p_2.z);
         float _e287 = best_ex;
@@ -3418,17 +3442,17 @@ float dashed_border_coverage(
         }
     }
     if (r_bl) {
-        local_132 = pos_10.x <= ax_bl;
-    } else {
-        local_132 = false;
-    }
-    bool _e295 = local_132;
-    if (_e295) {
-        local_133 = pos_10.y >= ay_bl;
+        local_133 = pos_10.x <= ax_bl;
     } else {
         local_133 = false;
     }
-    bool _e301 = local_133;
+    bool _e295 = local_133;
+    if (_e295) {
+        local_134 = pos_10.y >= ay_bl;
+    } else {
+        local_134 = false;
+    }
+    bool _e301 = local_134;
     if (_e301) {
         float _e309 = corner_claim_excess(ax_bl - pos_10.x, pos_10.y - ay_bl, inner_rx_1.w, inner_ry_1.w, corner_p_2.w);
         float _e310 = best_ex;
@@ -3440,83 +3464,83 @@ float dashed_border_coverage(
     int _e313 = best_k;
     if (_e313 < 0) {
         if (r_tl) {
-            local_135 = pos_10.x < (ax_tl + 0.55);
-        } else {
-            local_135 = false;
-        }
-        bool _e325 = local_135;
-        if (_e325) {
-            local_136 = pos_10.y < (ay_tl + 0.55);
+            local_136 = pos_10.x < (ax_tl + 0.55);
         } else {
             local_136 = false;
         }
-        bool _e333 = local_136;
+        bool _e325 = local_136;
+        if (_e325) {
+            local_137 = pos_10.y < (ay_tl + 0.55);
+        } else {
+            local_137 = false;
+        }
+        bool _e333 = local_137;
         if (!(_e333)) {
             if (r_tr) {
-                local_138 = pos_10.x > (ax_tr - 0.55);
-            } else {
-                local_138 = false;
-            }
-            bool _e344 = local_138;
-            if (_e344) {
-                local_139 = pos_10.y < (ay_tr + 0.55);
+                local_139 = pos_10.x > (ax_tr - 0.55);
             } else {
                 local_139 = false;
             }
-            bool _e352 = local_139;
-            local_137 = _e352;
+            bool _e344 = local_139;
+            if (_e344) {
+                local_140 = pos_10.y < (ay_tr + 0.55);
+            } else {
+                local_140 = false;
+            }
+            bool _e352 = local_140;
+            local_138 = _e352;
         } else {
-            local_137 = true;
+            local_138 = true;
         }
-        bool _e354 = local_137;
+        bool _e354 = local_138;
         if (!(_e354)) {
             if (r_br) {
-                local_141 = pos_10.x > (ax_br - 0.55);
-            } else {
-                local_141 = false;
-            }
-            bool _e365 = local_141;
-            if (_e365) {
-                local_142 = pos_10.y > (ay_br - 0.55);
+                local_142 = pos_10.x > (ax_br - 0.55);
             } else {
                 local_142 = false;
             }
-            bool _e373 = local_142;
-            local_140 = _e373;
+            bool _e365 = local_142;
+            if (_e365) {
+                local_143 = pos_10.y > (ay_br - 0.55);
+            } else {
+                local_143 = false;
+            }
+            bool _e373 = local_143;
+            local_141 = _e373;
         } else {
-            local_140 = true;
+            local_141 = true;
         }
-        bool _e375 = local_140;
+        bool _e375 = local_141;
         if (!(_e375)) {
             if (r_bl) {
-                local_144 = pos_10.x < (ax_bl + 0.55);
-            } else {
-                local_144 = false;
-            }
-            bool _e386 = local_144;
-            if (_e386) {
-                local_145 = pos_10.y > (ay_bl - 0.55);
+                local_145 = pos_10.x < (ax_bl + 0.55);
             } else {
                 local_145 = false;
             }
-            bool _e394 = local_145;
-            local_143 = _e394;
+            bool _e386 = local_145;
+            if (_e386) {
+                local_146 = pos_10.y > (ay_bl - 0.55);
+            } else {
+                local_146 = false;
+            }
+            bool _e394 = local_146;
+            local_144 = _e394;
         } else {
-            local_143 = true;
+            local_144 = true;
         }
-        bool _e396 = local_143;
-        local_134 = _e396;
+        bool _e396 = local_144;
+        local_135 = _e396;
     } else {
-        local_134 = false;
+        local_135 = false;
     }
-    bool near_curved_corner = local_134;
+    bool near_curved_corner = local_135;
     int _e399 = best_k;
     if (!((_e399 >= 0))) {
-        local_146 = near_curved_corner;
+        local_147 = near_curved_corner;
     } else {
-        local_146 = true;
+        local_147 = true;
     }
-    bool _e406 = local_146;
+    bool _e406 = local_147;
     if (_e406) {
         bool full_ring = cov_ring >= 0.99999;
         metal::float4 inner_rect_1 = metal::float4(in_x0_, in_y0_, in_x1_, in_y1_);
@@ -3531,17 +3555,17 @@ float dashed_border_coverage(
             c_len = corner_arclens.x;
             c_span = a_tl;
             if (r_br) {
-                local_147 = pos_10.x >= (ax_br - 0.55);
-            } else {
-                local_147 = false;
-            }
-            bool _e446 = local_147;
-            if (_e446) {
-                local_148 = pos_10.y >= (ay_br - 0.55);
+                local_148 = pos_10.x >= (ax_br - 0.55);
             } else {
                 local_148 = false;
             }
-            bool _e454 = local_148;
+            bool _e446 = local_148;
+            if (_e446) {
+                local_149 = pos_10.y >= (ay_br - 0.55);
+            } else {
+                local_149 = false;
+            }
+            bool _e454 = local_149;
             opp_near = _e454;
         } else {
             int _e455 = best_k;
@@ -3555,17 +3579,17 @@ float dashed_border_coverage(
                 c_len = corner_arclens.y;
                 c_span = a_tr;
                 if (r_bl) {
-                    local_149 = pos_10.x <= (ax_bl + 0.55);
-                } else {
-                    local_149 = false;
-                }
-                bool _e473 = local_149;
-                if (_e473) {
-                    local_150 = pos_10.y >= (ay_bl - 0.55);
+                    local_150 = pos_10.x <= (ax_bl + 0.55);
                 } else {
                     local_150 = false;
                 }
-                bool _e481 = local_150;
+                bool _e473 = local_150;
+                if (_e473) {
+                    local_151 = pos_10.y >= (ay_bl - 0.55);
+                } else {
+                    local_151 = false;
+                }
+                bool _e481 = local_151;
                 opp_near = _e481;
             } else {
                 int _e482 = best_k;
@@ -3579,17 +3603,17 @@ float dashed_border_coverage(
                     c_len = corner_arclens.z;
                     c_span = a_br;
                     if (r_tl) {
-                        local_151 = pos_10.x <= (ax_tl + 0.55);
-                    } else {
-                        local_151 = false;
-                    }
-                    bool _e500 = local_151;
-                    if (_e500) {
-                        local_152 = pos_10.y <= (ay_tl + 0.55);
+                        local_152 = pos_10.x <= (ax_tl + 0.55);
                     } else {
                         local_152 = false;
                     }
-                    bool _e508 = local_152;
+                    bool _e500 = local_152;
+                    if (_e500) {
+                        local_153 = pos_10.y <= (ay_tl + 0.55);
+                    } else {
+                        local_153 = false;
+                    }
+                    bool _e508 = local_153;
                     opp_near = _e508;
                 } else {
                     int _e509 = best_k;
@@ -3603,17 +3627,17 @@ float dashed_border_coverage(
                         c_len = corner_arclens.w;
                         c_span = a_bl;
                         if (r_tr) {
-                            local_153 = pos_10.x >= (ax_tr - 0.55);
-                        } else {
-                            local_153 = false;
-                        }
-                        bool _e527 = local_153;
-                        if (_e527) {
-                            local_154 = pos_10.y <= (ay_tr + 0.55);
+                            local_154 = pos_10.x >= (ax_tr - 0.55);
                         } else {
                             local_154 = false;
                         }
-                        bool _e535 = local_154;
+                        bool _e527 = local_154;
+                        if (_e527) {
+                            local_155 = pos_10.y <= (ay_tr + 0.55);
+                        } else {
+                            local_155 = false;
+                        }
+                        bool _e535 = local_155;
                         opp_near = _e535;
                     }
                 }
@@ -3622,41 +3646,41 @@ float dashed_border_coverage(
         int _e536 = best_k;
         if (_e536 >= 0) {
             float _e541 = c_px;
-            local_155 = _e541 >= 0.55;
-        } else {
-            local_155 = false;
-        }
-        bool _e545 = local_155;
-        if (_e545) {
-            float _e548 = c_py;
-            local_156 = _e548 >= 0.55;
+            local_156 = _e541 >= 0.55;
         } else {
             local_156 = false;
         }
-        bool _e552 = local_156;
-        if (_e552) {
-            bool _e555 = opp_near;
-            local_157 = !(_e555);
+        bool _e545 = local_156;
+        if (_e545) {
+            float _e548 = c_py;
+            local_157 = _e548 >= 0.55;
         } else {
             local_157 = false;
         }
-        bool sole_corner = local_157;
-        if (sole_corner) {
-            float _e563 = c_p;
-            local_158 = _e563 > 1.25;
+        bool _e552 = local_157;
+        if (_e552) {
+            bool _e555 = opp_near;
+            local_158 = !(_e555);
         } else {
             local_158 = false;
         }
-        bool _e567 = local_158;
+        bool sole_corner = local_158;
+        if (sole_corner) {
+            float _e563 = c_p;
+            local_159 = _e563 > 1.25;
+        } else {
+            local_159 = false;
+        }
+        bool _e567 = local_159;
         if (_e567) {
             step = 0u;
         } else {
             if (full_ring) {
-                local_159 = sole_corner;
+                local_160 = sole_corner;
             } else {
-                local_159 = false;
+                local_160 = false;
             }
-            bool _e572 = local_159;
+            bool _e572 = local_160;
             if (_e572) {
                 step = 1u;
             }
@@ -3713,11 +3737,11 @@ float dashed_border_coverage(
                             uint _e630 = step;
                             if (_e630 == 19u) {
                                 float _e635 = in_ring_sum;
-                                local_160 = _e635 > 0.5;
+                                local_161 = _e635 > 0.5;
                             } else {
-                                local_160 = false;
+                                local_161 = false;
                             }
-                            bool _e639 = local_160;
+                            bool _e639 = local_161;
                             if (_e639) {
                                 break;
                             }
@@ -3738,47 +3762,47 @@ float dashed_border_coverage(
                                 float _e689 = q_1.x;
                                 if (_e689 >= clip_rect_6.x) {
                                     float _e695 = q_1.x;
-                                    local_161 = _e695 <= clip_rect_6.z;
-                                } else {
-                                    local_161 = false;
-                                }
-                                bool _e699 = local_161;
-                                if (_e699) {
-                                    float _e703 = q_1.y;
-                                    local_162 = _e703 >= clip_rect_6.y;
+                                    local_162 = _e695 <= clip_rect_6.z;
                                 } else {
                                     local_162 = false;
                                 }
-                                bool _e707 = local_162;
-                                if (_e707) {
-                                    float _e711 = q_1.y;
-                                    local_163 = _e711 <= clip_rect_6.w;
+                                bool _e699 = local_162;
+                                if (_e699) {
+                                    float _e703 = q_1.y;
+                                    local_163 = _e703 >= clip_rect_6.y;
                                 } else {
                                     local_163 = false;
                                 }
-                                bool _e715 = local_163;
-                                if (_e715) {
-                                    metal::float2 _e718 = q_1;
-                                    bool _e719 = point_in_superellipse_box(_e718, bounds_1, outer_rx_1, outer_ry_1, corner_p_2);
-                                    local_164 = _e719;
+                                bool _e707 = local_163;
+                                if (_e707) {
+                                    float _e711 = q_1.y;
+                                    local_164 = _e711 <= clip_rect_6.w;
                                 } else {
                                     local_164 = false;
                                 }
-                                bool _e721 = local_164;
-                                in_ring = _e721;
-                                bool _e723 = in_ring;
-                                if (_e723) {
-                                    local_165 = inner_rect_1.z > inner_rect_1.x;
+                                bool _e715 = local_164;
+                                if (_e715) {
+                                    metal::float2 _e718 = q_1;
+                                    bool _e719 = point_in_superellipse_box(_e718, bounds_1, outer_rx_1, outer_ry_1, corner_p_2);
+                                    local_165 = _e719;
                                 } else {
                                     local_165 = false;
                                 }
-                                bool _e730 = local_165;
-                                if (_e730) {
-                                    local_166 = inner_rect_1.w > inner_rect_1.y;
+                                bool _e721 = local_165;
+                                in_ring = _e721;
+                                bool _e723 = in_ring;
+                                if (_e723) {
+                                    local_166 = inner_rect_1.z > inner_rect_1.x;
                                 } else {
                                     local_166 = false;
                                 }
-                                bool _e737 = local_166;
+                                bool _e730 = local_166;
+                                if (_e730) {
+                                    local_167 = inner_rect_1.w > inner_rect_1.y;
+                                } else {
+                                    local_167 = false;
+                                }
+                                bool _e737 = local_167;
                                 if (_e737) {
                                     metal::float2 _e738 = q_1;
                                     bool _e739 = point_in_superellipse_box(_e738, inner_rect_1, inner_rx_1, inner_ry_1, corner_p_2);
@@ -3800,18 +3824,18 @@ float dashed_border_coverage(
                                 bex = -0.0001;
                                 if (r_tl) {
                                     float _e758 = q_1.x;
-                                    local_167 = _e758 <= ax_tl;
-                                } else {
-                                    local_167 = false;
-                                }
-                                bool _e761 = local_167;
-                                if (_e761) {
-                                    float _e765 = q_1.y;
-                                    local_168 = _e765 <= ay_tl;
+                                    local_168 = _e758 <= ax_tl;
                                 } else {
                                     local_168 = false;
                                 }
-                                bool _e768 = local_168;
+                                bool _e761 = local_168;
+                                if (_e761) {
+                                    float _e765 = q_1.y;
+                                    local_169 = _e765 <= ay_tl;
+                                } else {
+                                    local_169 = false;
+                                }
+                                bool _e768 = local_169;
                                 if (_e768) {
                                     float _e770 = q_1.x;
                                     float _e773 = q_1.y;
@@ -3824,18 +3848,18 @@ float dashed_border_coverage(
                                 }
                                 if (r_tr) {
                                     float _e785 = q_1.x;
-                                    local_169 = _e785 >= ax_tr;
-                                } else {
-                                    local_169 = false;
-                                }
-                                bool _e788 = local_169;
-                                if (_e788) {
-                                    float _e792 = q_1.y;
-                                    local_170 = _e792 <= ay_tr;
+                                    local_170 = _e785 >= ax_tr;
                                 } else {
                                     local_170 = false;
                                 }
-                                bool _e795 = local_170;
+                                bool _e788 = local_170;
+                                if (_e788) {
+                                    float _e792 = q_1.y;
+                                    local_171 = _e792 <= ay_tr;
+                                } else {
+                                    local_171 = false;
+                                }
+                                bool _e795 = local_171;
                                 if (_e795) {
                                     float _e797 = q_1.x;
                                     float _e800 = q_1.y;
@@ -3848,18 +3872,18 @@ float dashed_border_coverage(
                                 }
                                 if (r_br) {
                                     float _e812 = q_1.x;
-                                    local_171 = _e812 >= ax_br;
-                                } else {
-                                    local_171 = false;
-                                }
-                                bool _e815 = local_171;
-                                if (_e815) {
-                                    float _e819 = q_1.y;
-                                    local_172 = _e819 >= ay_br;
+                                    local_172 = _e812 >= ax_br;
                                 } else {
                                     local_172 = false;
                                 }
-                                bool _e822 = local_172;
+                                bool _e815 = local_172;
+                                if (_e815) {
+                                    float _e819 = q_1.y;
+                                    local_173 = _e819 >= ay_br;
+                                } else {
+                                    local_173 = false;
+                                }
+                                bool _e822 = local_173;
                                 if (_e822) {
                                     float _e824 = q_1.x;
                                     float _e827 = q_1.y;
@@ -3872,18 +3896,18 @@ float dashed_border_coverage(
                                 }
                                 if (r_bl) {
                                     float _e839 = q_1.x;
-                                    local_173 = _e839 <= ax_bl;
-                                } else {
-                                    local_173 = false;
-                                }
-                                bool _e842 = local_173;
-                                if (_e842) {
-                                    float _e846 = q_1.y;
-                                    local_174 = _e846 >= ay_bl;
+                                    local_174 = _e839 <= ax_bl;
                                 } else {
                                     local_174 = false;
                                 }
-                                bool _e849 = local_174;
+                                bool _e842 = local_174;
+                                if (_e842) {
+                                    float _e846 = q_1.y;
+                                    local_175 = _e846 >= ay_bl;
+                                } else {
+                                    local_175 = false;
+                                }
+                                bool _e849 = local_175;
                                 if (_e849) {
                                     float _e851 = q_1.x;
                                     float _e854 = q_1.y;
@@ -3901,18 +3925,18 @@ float dashed_border_coverage(
                                 float _e869 = q_1.y;
                                 if (_e869 <= in_y0_) {
                                     float _e874 = q_1.x;
-                                    local_175 = _e874 >= ax_tl;
-                                } else {
-                                    local_175 = false;
-                                }
-                                bool _e877 = local_175;
-                                if (_e877) {
-                                    float _e881 = q_1.x;
-                                    local_176 = _e881 <= ax_tr;
+                                    local_176 = _e874 >= ax_tl;
                                 } else {
                                     local_176 = false;
                                 }
-                                bool _e884 = local_176;
+                                bool _e877 = local_176;
+                                if (_e877) {
+                                    float _e881 = q_1.x;
+                                    local_177 = _e881 <= ax_tr;
+                                } else {
+                                    local_177 = false;
+                                }
+                                bool _e884 = local_177;
                                 if (_e884) {
                                     float _e886 = q_1.x;
                                     bool _e888 = dash_point_on(_e886 - ax_tl, total_perim_3, dash_len_5, period_5);
@@ -3921,32 +3945,32 @@ float dashed_border_coverage(
                                 bool _e889 = on;
                                 if (!(_e889)) {
                                     float _e894 = q_1.y;
-                                    local_177 = _e894 > in_y0_;
-                                } else {
-                                    local_177 = false;
-                                }
-                                bool _e897 = local_177;
-                                if (_e897) {
-                                    float _e901 = q_1.y;
-                                    local_178 = _e901 >= in_y1_;
+                                    local_178 = _e894 > in_y0_;
                                 } else {
                                     local_178 = false;
                                 }
-                                bool _e904 = local_178;
-                                if (_e904) {
-                                    float _e908 = q_1.x;
-                                    local_179 = _e908 >= ax_bl;
+                                bool _e897 = local_178;
+                                if (_e897) {
+                                    float _e901 = q_1.y;
+                                    local_179 = _e901 >= in_y1_;
                                 } else {
                                     local_179 = false;
                                 }
-                                bool _e911 = local_179;
-                                if (_e911) {
-                                    float _e915 = q_1.x;
-                                    local_180 = _e915 <= ax_br;
+                                bool _e904 = local_179;
+                                if (_e904) {
+                                    float _e908 = q_1.x;
+                                    local_180 = _e908 >= ax_bl;
                                 } else {
                                     local_180 = false;
                                 }
-                                bool _e918 = local_180;
+                                bool _e911 = local_180;
+                                if (_e911) {
+                                    float _e915 = q_1.x;
+                                    local_181 = _e915 <= ax_br;
+                                } else {
+                                    local_181 = false;
+                                }
+                                bool _e918 = local_181;
                                 if (_e918) {
                                     float _e920 = q_1.x;
                                     bool _e923 = dash_point_on(s_bot + (ax_br - _e920), total_perim_3, dash_len_5, period_5);
@@ -3955,25 +3979,25 @@ float dashed_border_coverage(
                                 bool _e924 = on;
                                 if (!(_e924)) {
                                     float _e929 = q_1.x;
-                                    local_181 = _e929 <= in_x0_;
-                                } else {
-                                    local_181 = false;
-                                }
-                                bool _e932 = local_181;
-                                if (_e932) {
-                                    float _e936 = q_1.y;
-                                    local_182 = _e936 >= ay_tl;
+                                    local_182 = _e929 <= in_x0_;
                                 } else {
                                     local_182 = false;
                                 }
-                                bool _e939 = local_182;
-                                if (_e939) {
-                                    float _e943 = q_1.y;
-                                    local_183 = _e943 <= ay_bl;
+                                bool _e932 = local_182;
+                                if (_e932) {
+                                    float _e936 = q_1.y;
+                                    local_183 = _e936 >= ay_tl;
                                 } else {
                                     local_183 = false;
                                 }
-                                bool _e946 = local_183;
+                                bool _e939 = local_183;
+                                if (_e939) {
+                                    float _e943 = q_1.y;
+                                    local_184 = _e943 <= ay_bl;
+                                } else {
+                                    local_184 = false;
+                                }
+                                bool _e946 = local_184;
                                 if (_e946) {
                                     float _e948 = q_1.y;
                                     bool _e951 = dash_point_on(s_left + (ay_bl - _e948), total_perim_3, dash_len_5, period_5);
@@ -3982,32 +4006,32 @@ float dashed_border_coverage(
                                 bool _e952 = on;
                                 if (!(_e952)) {
                                     float _e957 = q_1.x;
-                                    local_184 = _e957 > in_x0_;
-                                } else {
-                                    local_184 = false;
-                                }
-                                bool _e960 = local_184;
-                                if (_e960) {
-                                    float _e964 = q_1.x;
-                                    local_185 = _e964 >= in_x1_;
+                                    local_185 = _e957 > in_x0_;
                                 } else {
                                     local_185 = false;
                                 }
-                                bool _e967 = local_185;
-                                if (_e967) {
-                                    float _e971 = q_1.y;
-                                    local_186 = _e971 >= ay_tr;
+                                bool _e960 = local_185;
+                                if (_e960) {
+                                    float _e964 = q_1.x;
+                                    local_186 = _e964 >= in_x1_;
                                 } else {
                                     local_186 = false;
                                 }
-                                bool _e974 = local_186;
-                                if (_e974) {
-                                    float _e978 = q_1.y;
-                                    local_187 = _e978 <= ay_br;
+                                bool _e967 = local_186;
+                                if (_e967) {
+                                    float _e971 = q_1.y;
+                                    local_187 = _e971 >= ay_tr;
                                 } else {
                                     local_187 = false;
                                 }
-                                bool _e981 = local_187;
+                                bool _e974 = local_187;
+                                if (_e974) {
+                                    float _e978 = q_1.y;
+                                    local_188 = _e978 <= ay_br;
+                                } else {
+                                    local_188 = false;
+                                }
+                                bool _e981 = local_188;
                                 if (_e981) {
                                     float _e983 = q_1.y;
                                     bool _e986 = dash_point_on(s_right + (_e983 - ay_tr), total_perim_3, dash_len_5, period_5);
@@ -4017,78 +4041,78 @@ float dashed_border_coverage(
                                 if (!(_e987)) {
                                     if (miter_tl) {
                                         float _e992 = q_1.x;
-                                        local_188 = _e992 <= mx0_;
-                                    } else {
-                                        local_188 = false;
-                                    }
-                                    bool _e995 = local_188;
-                                    if (_e995) {
-                                        float _e999 = q_1.y;
-                                        local_189 = _e999 <= my0_;
+                                        local_189 = _e992 <= mx0_;
                                     } else {
                                         local_189 = false;
                                     }
-                                    bool _e1002 = local_189;
+                                    bool _e995 = local_189;
+                                    if (_e995) {
+                                        float _e999 = q_1.y;
+                                        local_190 = _e999 <= my0_;
+                                    } else {
+                                        local_190 = false;
+                                    }
+                                    bool _e1002 = local_190;
                                     if (!(_e1002)) {
                                         if (miter_tr) {
                                             float _e1009 = q_1.x;
-                                            local_191 = _e1009 >= mx1_;
-                                        } else {
-                                            local_191 = false;
-                                        }
-                                        bool _e1012 = local_191;
-                                        if (_e1012) {
-                                            float _e1016 = q_1.y;
-                                            local_192 = _e1016 <= my0_;
+                                            local_192 = _e1009 >= mx1_;
                                         } else {
                                             local_192 = false;
                                         }
-                                        bool _e1019 = local_192;
-                                        local_190 = _e1019;
+                                        bool _e1012 = local_192;
+                                        if (_e1012) {
+                                            float _e1016 = q_1.y;
+                                            local_193 = _e1016 <= my0_;
+                                        } else {
+                                            local_193 = false;
+                                        }
+                                        bool _e1019 = local_193;
+                                        local_191 = _e1019;
                                     } else {
-                                        local_190 = true;
+                                        local_191 = true;
                                     }
-                                    bool _e1021 = local_190;
+                                    bool _e1021 = local_191;
                                     if (!(_e1021)) {
                                         if (miter_br) {
                                             float _e1028 = q_1.x;
-                                            local_194 = _e1028 >= mx1_;
-                                        } else {
-                                            local_194 = false;
-                                        }
-                                        bool _e1031 = local_194;
-                                        if (_e1031) {
-                                            float _e1035 = q_1.y;
-                                            local_195 = _e1035 >= my1_;
+                                            local_195 = _e1028 >= mx1_;
                                         } else {
                                             local_195 = false;
                                         }
-                                        bool _e1038 = local_195;
-                                        local_193 = _e1038;
+                                        bool _e1031 = local_195;
+                                        if (_e1031) {
+                                            float _e1035 = q_1.y;
+                                            local_196 = _e1035 >= my1_;
+                                        } else {
+                                            local_196 = false;
+                                        }
+                                        bool _e1038 = local_196;
+                                        local_194 = _e1038;
                                     } else {
-                                        local_193 = true;
+                                        local_194 = true;
                                     }
-                                    bool _e1040 = local_193;
+                                    bool _e1040 = local_194;
                                     if (!(_e1040)) {
                                         if (miter_bl) {
                                             float _e1047 = q_1.x;
-                                            local_197 = _e1047 <= mx0_;
-                                        } else {
-                                            local_197 = false;
-                                        }
-                                        bool _e1050 = local_197;
-                                        if (_e1050) {
-                                            float _e1054 = q_1.y;
-                                            local_198 = _e1054 >= my1_;
+                                            local_198 = _e1047 <= mx0_;
                                         } else {
                                             local_198 = false;
                                         }
-                                        bool _e1057 = local_198;
-                                        local_196 = _e1057;
+                                        bool _e1050 = local_198;
+                                        if (_e1050) {
+                                            float _e1054 = q_1.y;
+                                            local_199 = _e1054 >= my1_;
+                                        } else {
+                                            local_199 = false;
+                                        }
+                                        bool _e1057 = local_199;
+                                        local_197 = _e1057;
                                     } else {
-                                        local_196 = true;
+                                        local_197 = true;
                                     }
-                                    bool _e1059 = local_196;
+                                    bool _e1059 = local_197;
                                     if (_e1059) {
                                         on = true;
                                     }
@@ -4168,11 +4192,11 @@ float dashed_border_coverage(
                         return cov_ring * _e1139;
                     }
                     if (full_ring) {
-                        local_199 = sole_corner;
+                        local_200 = sole_corner;
                     } else {
-                        local_199 = false;
+                        local_200 = false;
                     }
-                    bool _e1146 = local_199;
+                    bool _e1146 = local_200;
                     step = _e1146 ? 1u : 3u;
                 } else {
                     uint _e1148 = step;
@@ -4184,14 +4208,14 @@ float dashed_border_coverage(
                         uint _e1155 = step;
                         if (_e1155 == 2u) {
                             float _e1158 = eval_s0_;
-                            float s_hi = _e1158 + _e1128.x;
+                            float s_hi_1 = _e1158 + _e1128.x;
                             float _e1161 = s_lo;
                             float _e1165 = c_s0_;
-                            float lo_m = metal::max(metal::min(_e1161, s_hi) - 0.05, _e1165);
+                            float lo_m = metal::max(metal::min(_e1161, s_hi_1) - 0.05, _e1165);
                             float _e1167 = s_lo;
                             float _e1171 = c_s0_;
                             float _e1172 = c_span;
-                            float hi_m = metal::min(metal::max(_e1167, s_hi) + 0.05, _e1171 + _e1172);
+                            float hi_m = metal::min(metal::max(_e1167, s_hi_1) + 0.05, _e1171 + _e1172);
                             float _e1181 = dash_1d_cov(0.5 * (lo_m + hi_m), metal::max(hi_m - lo_m, 0.0001), total_perim_3, dash_len_5, period_5);
                             if (_e1181 <= 0.000001) {
                                 return 0.0;
@@ -4227,11 +4251,11 @@ float dashed_border_coverage(
     float py0_3 = metal::max(pos_10.y - 0.5, metal::max(bounds_1.y, clip_rect_6.y));
     float py1_3 = metal::min(pos_10.y + 0.5, metal::min(bounds_1.w, clip_rect_6.w));
     if (!((px1_3 <= px0_3))) {
-        local_200 = py1_3 <= py0_3;
+        local_201 = py1_3 <= py0_3;
     } else {
-        local_200 = true;
+        local_201 = true;
     }
-    bool _e1250 = local_200;
+    bool _e1250 = local_201;
     if (_e1250) {
         return 0.0;
     }
@@ -4344,11 +4368,11 @@ float dashed_border_coverage(
             uint _e1360 = c;
             bool is_rgt = (_e1360 & 1u) != 0u;
             if ((is_bot_4 ? hy_bot : hy_top) > 0.0) {
-                local_201 = (is_rgt ? vx_rgt : vx_lft) > 0.0;
+                local_202 = (is_rgt ? vx_rgt : vx_lft) > 0.0;
             } else {
-                local_201 = false;
+                local_202 = false;
             }
-            bool corner_active = local_201;
+            bool corner_active = local_202;
             if (!(corner_active)) {
                 continue;
             }

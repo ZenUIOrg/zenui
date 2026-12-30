@@ -89,13 +89,16 @@ fn se_excess_y_gl6(rx: f32, ry: f32, p: f32, t_lo: f32, t_hi: f32) -> f32 {
     return coeff * half * sum;
 }
 
-// 在高斜率子区间 `[v_lo, v_hi] ⊆ [v_split, v_d]` 上减去 `r_x * (-du)` 后的余量积分（GL6，`|1/q| <= 1`）。
+// 在高斜率子区间 `[v_lo, v_hi] ⊆ [v_split, v_d]` 上以 `sv = sqrt(v)` 换元减去 `r_x * (-du)` 后的余量积分（GL6），
+// 消除 `1 < p < 1.3` 在 `v_split` 附近 `v^(p-1)` 边界层导致的弧长欠积（4 角累计误差 `< 0.001 px`）。
 fn se_excess_x_gl6(rx: f32, ry: f32, p: f32, v_lo: f32, v_hi: f32) -> f32 {
     if v_hi <= v_lo + 1e-7 {
         return 0.0;
     }
-    let mid = 0.5 * (v_lo + v_hi);
-    let half = 0.5 * (v_hi - v_lo);
+    let s_lo = sqrt(max(v_lo, 0.0));
+    let s_hi = sqrt(max(v_hi, 0.0));
+    let mid = 0.5 * (s_lo + s_hi);
+    let half = 0.5 * (s_hi - s_lo);
     let inv_p = 1.0 / p;
     let e_om = inv_p - 1.0;
     let aspect = rx / max(ry, 1e-6);
@@ -106,11 +109,12 @@ fn se_excess_x_gl6(rx: f32, ry: f32, p: f32, v_lo: f32, v_hi: f32) -> f32 {
         let xk = select(select(DASH_GL6_X0, DASH_GL6_X1, pair == 1u), DASH_GL6_X2, pair == 2u);
         let wk = select(select(DASH_GL6_W0, DASH_GL6_W1, pair == 1u), DASH_GL6_W2, pair == 2u);
         let sgn = select(-1.0, 1.0, (gi & 1u) != 0u);
-        let v = clamp(mid + sgn * half * xk, 1e-6, 0.999999);
+        let sv = clamp(mid + sgn * half * xk, 1e-4, 0.9999995);
+        let v = sv * sv;
         let vp = safe_pow_pos(v, p);
         let om = max(1.0 - vp, 0.5);
         let q = aspect * safe_pow_pos(v, p - 1.0) * safe_pow_pos(om, e_om);
-        sum = sum + wk * (ry / max(q + sqrt(1.0 + q * q), 1e-6));
+        sum = sum + wk * ((2.0 * sv * ry) / max(q + sqrt(1.0 + q * q), 1e-6));
     }
     return half * sum;
 }
@@ -159,7 +163,8 @@ fn se_arc_octant(rx: f32, ry: f32, p: f32, v_end_in: f32) -> f32 {
         let omu_b = se_one_minus_u(safe_pow_pos(v_end, p), p);
         acc = acc + rx * max(omu_b - omu_a, 0.0);
         if max(rx, ry) > 512.0 {
-            let v_mid = 0.5 * (v_split + v_end);
+            let sv_mid = 0.5 * (sqrt(max(v_split, 0.0)) + sqrt(max(v_end, 0.0)));
+            let v_mid = sv_mid * sv_mid;
             acc = acc + se_excess_x_gl6(rx, ry, p, v_split, v_mid)
                 + se_excess_x_gl6(rx, ry, p, v_mid, v_end);
         } else {
@@ -404,7 +409,7 @@ fn superellipse_corner_steiner(
         return vec2<f32>(s_in + half * phi, grad_s);
     }
 
-    // 3. 一般凸超椭圆 `p ∈ (1, 8]`：`z2 = log2(v/u)` 保护牛顿-二分（10 步，< 0.49 LSB）。
+    // 3. 一般凸超椭圆 `p ∈ (1, 8]`：`z2 = log2(v/u)` 保护牛顿-二分（12 步，< 0.49 LSB）。
     let ux = px / max(rx, 1e-6);
     let uy = py / max(ry, 1e-6);
     let inv_p = 1.0 / p;
@@ -465,7 +470,6 @@ fn superellipse_corner_steiner(
     var ev: ProjEval;
     var best_ev: ProjEval;
     var best_abs_f = 1e30;
-    let f_tol = 5e-7 * max(max(px, py), max(rx, ry));
     var dx_old = hi - lo;
     var dx = dx_old;
     var prev_f = 0.0;
@@ -478,7 +482,7 @@ fn superellipse_corner_steiner(
             best_ev = ev;
         }
         let tol = 1e-6 * max(1.0, abs(z));
-        if it + 1u >= max_evals || abs_f <= f_tol || (abs(ev.df) > 1e-20 && abs(ev.f / ev.df) <= tol) {
+        if it + 1u >= max_evals || (abs(ev.df) > 1e-20 && abs(ev.f / ev.df) <= tol) {
             break;
         }
         if ev.f < 0.0 {
@@ -657,11 +661,26 @@ fn straight_edge_dash_len_1d(
     return clamp(acc, 0.0, q1 - q0);
 }
 
-// 精确点态虚线归属判断：`s_val ∈ [0, total_perim]` 时按 `period` 取余并与 `dash_len` 比较。
+// 精确点态虚线归属判断：`s_val ∈ [0, total_perim)` 时按 `period` 取余并与 `dash_len` 比较；
+// 对闭环末端 `s_val >= total_perim` 按左极限归属（含 `f32` 舍入下整数倍周期 `total_perim` 归属末端间隙）。
 fn dash_point_on(s_val: f32, total_perim: f32, dash_len: f32, period: f32) -> bool {
-    let s = clamp(s_val, 0.0, total_perim);
+    if total_perim <= 0.0 {
+        return false;
+    }
+    let end_tol = min(max(1e-5, 2e-6 * total_perim), 0.1 * max(period - dash_len, 1e-5));
+    if s_val >= total_perim - end_tol {
+        if total_perim < dash_len {
+            return true;
+        }
+        let ph_end = total_perim - floor(total_perim / period) * period;
+        if ph_end <= end_tol || ph_end >= period - end_tol {
+            return false;
+        }
+        return ph_end < dash_len;
+    }
+    let s = max(s_val, 0.0);
     let ph = s - floor(s / period) * period;
-    return ph < dash_len;
+    return ph >= 0.0 && ph < dash_len;
 }
 
 // 精确判断子像素点 `q` 是否落于圆角/凸超椭圆边界内（`q` 已通过矩形外盒校验）。

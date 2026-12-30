@@ -1358,19 +1358,20 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         );
     }
 
-    // 6. 各向异性凸超椭圆 RTSAFE 抗 2 周期振荡、抗 f32 噪声底抛射、近斜角端点锥与远场初值回归：
+    // 6. 各向异性凸超椭圆 RTSAFE 抗 2 周期振荡、抗 f32 噪声底抛射、近斜角端点锥、远场初值与大半径 round 4 段精度回归：
     //    - 窗 1（`0..240`）：`740×1400 w=200 r=205/600 squircle` BR 拐点区（`(124,115)/(127,116)/(110,111)` 全黑）；
     //    - 窗 2（`240..500`）：`9029.5×8300 w=300 r=4000 superellipse(0.0014)` TR 端点锥切口（`(439,106)` 对齐 Tier-1A）；
     //    - 窗 3（`500..700`）：`1323×4700 w=300 r=250/2225 superellipse(0.4853)` TR 间隙（`(607/609/612, 118)` 纯白 `255`）；
     //    - 窗 4（`700..900`）：`15901×7202 w=3600 r=3600.0015/3600.015 superellipse(3)` 远场凹侧（`(801, 129)` 纯黑 `0`）；
-    //    - 窗 5（`900..1100`）：`1435×6400 w=300 r=300/3000 superellipse(0.3785)` TR 间隙（`(976, 117)` 纯白 `255`）。
+    //    - 窗 5（`900..1100`）：`1435×6400 w=300 r=300/3000 superellipse(0.3785)` TR 间隙（`(976, 117)` 纯白 `255`）；
+    //    - 窗 6（`1100..1300`）：`8400×8400 w=20 r=4000 round` 左直边（消除单段 KAPPA `+2.63 px` 累计漂移，480 像素 0 翻转）。
     {
         let run_solver_edge = |force_tier1: bool| -> (Vec<u8>, u32) {
             let mut app = Runtime::new();
             if force_tier1 {
                 app.mount(|| {
                     view! {
-                        <view style="width: 1100px; height: 260px; background-color: #ffffff; position: relative">
+                        <view style="width: 1300px; height: 260px; background-color: #ffffff; position: relative">
                             <view style="position: absolute; left: 0px; top: 0px; width: 240px; height: 260px; overflow: hidden">
                                 <view style="position: absolute; left: -520px; top: -1160px; width: 740px; height: 1400px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 205px / 600px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
                             </view>
@@ -1386,6 +1387,9 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
                             <view style="position: absolute; left: 900px; top: 0px; width: 200px; height: 260px; overflow: hidden">
                                 <view style="position: absolute; left: -1000px; top: -200px; width: 1435px; height: 6400px; box-sizing: border-box; border: 300px dashed #000000; border-radius: 300px / 3000px; corner-shape: superellipse(0.3785); background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
                             </view>
+                            <view style="position: absolute; left: 1100px; top: 0px; width: 200px; height: 260px; overflow: hidden">
+                                <view style="position: absolute; left: 0px; top: -3990px; width: 8400px; height: 8400px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 4000px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            </view>
                         </view>
                     }
                 })
@@ -1393,7 +1397,7 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
             } else {
                 app.mount(|| {
                     view! {
-                        <view style="width: 1100px; height: 260px; background-color: #ffffff; position: relative">
+                        <view style="width: 1300px; height: 260px; background-color: #ffffff; position: relative">
                             <view style="position: absolute; left: 0px; top: 0px; width: 240px; height: 260px; overflow: hidden">
                                 <view style="position: absolute; left: -520px; top: -1160px; width: 740px; height: 1400px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 205px / 600px; corner-shape: squircle" />
                             </view>
@@ -1409,6 +1413,9 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
                             <view style="position: absolute; left: 900px; top: 0px; width: 200px; height: 260px; overflow: hidden">
                                 <view style="position: absolute; left: -1000px; top: -200px; width: 1435px; height: 6400px; box-sizing: border-box; border: 300px dashed #000000; border-radius: 300px / 3000px; corner-shape: superellipse(0.3785)" />
                             </view>
+                            <view style="position: absolute; left: 1100px; top: 0px; width: 200px; height: 260px; overflow: hidden">
+                                <view style="position: absolute; left: 0px; top: -3990px; width: 8400px; height: 8400px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 4000px" />
+                            </view>
                         </view>
                     }
                 })
@@ -1418,13 +1425,13 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
             let mut cache = SceneCache::new();
             let sc = Scene::build_cached(
                 &snap,
-                Viewport::new(1100.0, 260.0, 1.0).expect("vp"),
+                Viewport::new(1300.0, 260.0, 1.0).expect("vp"),
                 &white_env(),
                 &InteractionPaths::default(),
                 &mut cache,
             )
             .expect("scene");
-            let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 1100, 260);
+            let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 1300, 260);
             let strips = r.last_sparse_strip_count();
             drop(r);
             (rgba, strips)
@@ -1442,28 +1449,37 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
             (612, 118, 255),
             (801, 129, 0),
             (976, 117, 255),
+            (1110, 13, 255),
+            (1110, 53, 0),
         ] {
+            let off = (py * 1300 + px) * 4;
             assert_eq!(
-                t0[(py * 1100 + px) * 4],
-                exp,
-                "solver edge pixel ({px}, {py}) expected {exp}, got {} (t1={})",
-                t0[(py * 1100 + px) * 4],
-                t1[(py * 1100 + px) * 4]
+                (t0[off], t1[off]),
+                (exp, exp),
+                "solver edge pixel ({px}, {py}) expected ({exp}, {exp}), got ({}, {})",
+                t0[off],
+                t1[off]
             );
         }
-        let off_nb = (106 * 1100 + 439) * 4;
-        assert!(t0[off_nb].abs_diff(t1[off_nb]) <= 32);
+        let off_nb = (106 * 1300 + 439) * 4;
+        assert!(
+            t0[off_nb].abs_diff(t1[off_nb]) <= 32,
+            "near-bevel endpoint-cone pixel (439, 106) drifted: t0={}, t1={}",
+            t0[off_nb],
+            t1[off_nb]
+        );
         let mut flips = 0usize;
         for y in 1..259usize {
-            for x in 1..1099usize {
+            for x in 1..1299usize {
                 if (239..=241).contains(&x)
                     || (499..=501).contains(&x)
                     || (699..=701).contains(&x)
                     || (899..=901).contains(&x)
+                    || (1099..=1101).contains(&x)
                 {
                     continue;
                 }
-                if t0[(y * 1100 + x) * 4].abs_diff(t1[(y * 1100 + x) * 4]) >= 128 {
+                if t0[(y * 1300 + x) * 4].abs_diff(t1[(y * 1300 + x) * 4]) >= 128 {
                     flips += 1;
                 }
             }
