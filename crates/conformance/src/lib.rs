@@ -3,7 +3,7 @@
 //! 本 crate 不实现库逻辑，只承载测试：`tests/public_sdk/main.rs` 是一个领域
 //! harness，子模块分别复用公开 facade 的验收场景、固定 headless 场景的字节级
 //! 输出、校验公共组件面的 APG pattern，并走 Windows 原生宿主的最小生命周期。
-//! trybuild 编译失败套件只在 facade crate（`crates/zenui/tests/compile_fail.rs`）
+//! 并行 `rustc` 编译失败套件只在 facade crate（`crates/zenui/tests/compile_fail.rs`）
 //! 维护一份。所有路径都来自 `zenui` 的公开入口；Windows 原生用例只再加
 //! `zenui-windows`，测试宿主上的用例只再加 `zenui-test`。
 //!

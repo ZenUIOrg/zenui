@@ -8,19 +8,12 @@ use zenui_render::zenui_gpu::{
     TextureViewDescriptor,
 };
 use zenui_render::{
-    GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
-    RenderTargetConfig, Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops_for_target,
+    GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderTargetConfig,
+    Scene, SceneCache, SceneEnv, Viewport, planned_encode_ops_for_target,
 };
 
-fn gpu_context() -> Option<GpuContext> {
-    match GpuContext::new() {
-        Ok(ctx) => Some(ctx),
-        Err(error @ (RenderError::NoAdapter | RenderError::NoDevice { .. })) => {
-            eprintln!("skipping scroll_extensions GPU test: {error}");
-            None
-        }
-        Err(error) => panic!("unexpected GPU context error: {error}"),
-    }
+fn gpu_context() -> Option<super::SharedGpuContext> {
+    super::context()
 }
 
 fn dark_theme() -> Theme {

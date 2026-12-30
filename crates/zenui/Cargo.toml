@@ -26,7 +26,6 @@ dynamic-class = ["zenui-runtime/dynamic-class"]
 
 [dev-dependencies]
 zenui-demo.workspace = true
-trybuild.workspace = true
 
 [lints]
 workspace = true

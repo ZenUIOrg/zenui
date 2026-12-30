@@ -15,19 +15,12 @@ use zenui_render::zenui_gpu::{
     RenderDevice, TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 use zenui_render::{
-    GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
-    RenderTargetConfig, Scene, SceneEnv, Viewport,
+    GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderTargetConfig, Scene,
+    SceneEnv, Viewport,
 };
 
-fn gpu_context() -> Option<GpuContext> {
-    match GpuContext::new() {
-        Ok(ctx) => Some(ctx),
-        Err(error @ (RenderError::NoAdapter | RenderError::NoDevice { .. })) => {
-            eprintln!("skipping Stage 3B-1 GPU test: {error}");
-            None
-        }
-        Err(error) => panic!("unexpected GPU context error: {error}"),
-    }
+fn gpu_context() -> Option<super::SharedGpuContext> {
+    super::context()
 }
 
 fn white_canvas_theme() -> Theme {
@@ -397,6 +390,7 @@ fn stage3b1_r8unorm_mask_accum_multilayer_luminance_and_composites() {
 
 #[test]
 fn stage3b1_warp_fallback_adapter_creates_valid_headless_device() {
+    let _guard = super::serial_gpu_guard();
     let req = DeviceRequest {
         force_fallback_adapter: true,
         label: Some(String::from("stage3b1 warp test")),
@@ -445,7 +439,8 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
         StaticBindLayoutDescriptor, StaticBindSlotEntry, StoreOp, TargetOpacityClass,
     };
 
-    let Some(ctx) = gpu_context() else {
+    // 需验证初始 64 KiB 上传环扩容边界，使用受串行锁保护的独立设备避免依赖执行顺序。
+    let Some(ctx) = super::fresh_context() else {
         return;
     };
     let dev = ctx.backend_device();
