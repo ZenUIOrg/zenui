@@ -344,6 +344,20 @@ fn post_move(host: &Host, point: Point, scale: f32) {
     post_pointer(host, WM_MOUSEMOVE, point, scale);
 }
 
+fn post_drag_move(host: &Host, point: Point, scale: f32) {
+    let hwnd = host.hwnd(MAIN).expect("a live window");
+    // 安全：HWND 由 Host 持有，`WPARAM(1)` 携带 `MK_LBUTTON` 表示主键按住拖选。
+    unsafe {
+        PostMessageW(
+            Some(hwnd),
+            WM_MOUSEMOVE,
+            WPARAM(1),
+            pointer_lparam(point, scale),
+        )
+        .expect("post the drag move message");
+    }
+}
+
 fn post_null(host: &Host) {
     let hwnd = host.hwnd(MAIN).expect("a live window");
     // 安全：HWND 由 Host 持有，消息只排队，不跨线程解引用。
@@ -4245,6 +4259,8 @@ fn WordProbe() -> MountResult<MountPlan> {
 
 fn open_word_probe_host() -> Host {
     let mut runtime = zenui::Runtime::new();
+    // 隐藏 smoke 连续多次消息泵不依赖宿主机真实墙钟抖动，放宽时间窗口保持确定性。
+    runtime.set_pointer_settings(zenui::PointerSettings::new(Duration::from_secs(30), 8.0));
     runtime
         .declare_windows(|catalog| {
             catalog.window(
@@ -4293,7 +4309,7 @@ fn point_at_value(host: &Host, node: NodeId, offset: usize) -> (Point, f32) {
 }
 
 #[test]
-fn double_click_selects_the_word_triple_click_the_line_and_uia_sees_it() {
+fn double_click_selects_the_word_triple_click_the_paragraph_and_uia_sees_it() {
     let mut host = open_word_probe_host();
     let node = words_node(&host);
     let (point, scale) = point_at_value(&host, node, 2);
@@ -4325,7 +4341,7 @@ fn double_click_selects_the_word_triple_click_the_line_and_uia_sees_it() {
     assert_eq!(
         word_edit(&host, node),
         (15, Some((0, 15))),
-        "triple-click selects the whole visual line"
+        "triple-click selects the whole logical paragraph"
     );
 
     post_close(&host);
@@ -4407,7 +4423,7 @@ fn dragging_a_multiline_selection_below_the_box_scrolls_to_reveal_it() {
         .expect("the lines input")
         .rect();
     let below = Point::new(rect.x + 8.0, rect.y + rect.height + 40.0);
-    post_move(&host, below, scale);
+    post_drag_move(&host, below, scale);
     host.pump().expect("process the drag below the box");
     post_up(&host, below, scale);
     host.pump().expect("process the release");
@@ -5443,4 +5459,104 @@ fn shadcn_batch3b_inputs_field_and_native_select_windows_uia_smoke() {
 
     post_close(&host);
     host.run().expect("close host");
+}
+
+#[test]
+fn multiline_textarea_click_below_last_line_and_four_click_paragraph_cycle() {
+    let text = "Ship Batch controls across soft wrapped line\nTail.";
+    let total_len = text.chars().count();
+    let para1_end = text.find('\n').expect("newline");
+
+    let mut runtime = zenui::Runtime::new();
+    // 隐藏 smoke 连续四次消息泵不依赖真实宿主机墙钟抖动，放宽时间窗口保持确定性。
+    runtime.set_pointer_settings(zenui::PointerSettings::new(Duration::from_secs(30), 8.0));
+    runtime
+        .declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new(MAIN).primary().sized(360, 260), move |_| {
+                let value = signal(String::from(text));
+                view! {
+                    <view style="width: 340px; padding: 12px">
+                        <text-input
+                            aria:label="bio"
+                            multiline={true}
+                            rows={5}
+                            style="width: 200px; height: 150px; padding: 8px; font-size: 14px"
+                            value={value}
+                            on:input={move |next: String| value.set(next)}
+                        />
+                    </view>
+                }
+            })?;
+            Ok(())
+        })
+        .expect("declare multiline smoke window");
+    let mut host = Host::open(runtime, HostConfig::hidden()).expect("open multiline smoke host");
+    host.render().expect("render multiline smoke");
+
+    let snap = host.presentation(MAIN).expect("snap");
+    let id = snap.find_label("bio").expect("bio").id();
+    let (scale, box_r, p_right_half) = {
+        let scene = host.scene(MAIN).expect("scene");
+        let scale = scene.viewport().scale();
+        let el = scene.node(id).expect("bio element");
+        let box_r = el.rect();
+        assert!(
+            scene
+                .caret_motion(id, 0, zenui_render::CaretMotion::Down)
+                .is_some_and(|next| next < para1_end),
+            "first paragraph must soft-wrap onto >= 2 visual lines"
+        );
+        let p_left = el.caret_at_value(3).expect("before p");
+        let p_right = el.caret_at_value(4).expect("after p");
+        let p_right_half = Point::new(
+            p_left.x + (p_right.x - p_left.x) * 0.8,
+            p_left.y + p_left.height * 0.5,
+        );
+        (scale, box_r, p_right_half)
+    };
+
+    // 1. 点击最末行下方的空白区域（水平位置对齐第 1 行右侧）：必须落到文档末尾而非跳回第 1 行。
+    let below_last = Point::new(box_r.right() - 20.0, box_r.bottom() - 10.0);
+    post_click(&host, below_last, scale);
+    host.pump().expect("click below last line");
+    assert_eq!(
+        word_edit(&host, id),
+        (total_len, Some((total_len, total_len))),
+        "clicking blank space below last line must land at EOF"
+    );
+
+    // 2. 点击 `"Ship"` 末字母 `'p'` 的右半边：第 1 击落在 `'p'` 后，第 2 击精确选 `"Ship"`，
+    //    第 3 击选中整个软换行段落，第 4 击循环回折叠单点光标。
+
+    post_click(&host, p_right_half, scale);
+    host.pump().expect("click 1 on right half of p");
+    assert_eq!(word_edit(&host, id), (4, Some((4, 4))));
+
+    post_click(&host, p_right_half, scale);
+    host.pump().expect("click 2 selects Ship");
+    assert_eq!(
+        word_edit(&host, id),
+        (4, Some((0, 4))),
+        "double-click on right half of 'p' must select 'Ship', not 'Batch'"
+    );
+
+    post_click(&host, p_right_half, scale);
+    host.pump()
+        .expect("click 3 selects entire soft-wrapped paragraph");
+    assert_eq!(
+        word_edit(&host, id),
+        (para1_end, Some((0, para1_end))),
+        "triple-click must select entire soft-wrapped logical paragraph"
+    );
+
+    post_click(&host, p_right_half, scale);
+    host.pump().expect("click 4 cycles back to caret");
+    assert_eq!(
+        word_edit(&host, id),
+        (4, Some((4, 4))),
+        "fourth rapid click must cycle back to single caret"
+    );
+
+    post_close(&host);
+    host.run().expect("close multiline smoke host");
 }

@@ -361,7 +361,9 @@ fn try_build_element_sdf_foreground_inner(
                 visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style)
             });
 
-        let active_sel = (!element.is_placeholder_text)
+        let sel_mode = element.selection_paint;
+        let active_sel = (!element.is_placeholder_text
+            && sel_mode == crate::scene::SelectionPaintMode::Active)
             .then(|| visuals.and_then(|v| v.selection_visual.as_ref()))
             .flatten();
         let mut selection_rects: Vec<KurboRect> = Vec::new();
@@ -373,7 +375,11 @@ fn try_build_element_sdf_foreground_inner(
                 f64::from(dec.bottom()),
             );
             match kind {
-                DecorationKind::Selection => selection_rects.push(dr),
+                DecorationKind::Selection
+                    if sel_mode != crate::scene::SelectionPaintMode::Hidden =>
+                {
+                    selection_rects.push(dr);
+                }
                 DecorationKind::PreeditUnderline
                     if text_stage_non_empty && palette.accent[3] > 0 =>
                 {
@@ -416,11 +422,17 @@ fn try_build_element_sdf_foreground_inner(
         let sel_text_rgba = active_sel
             .and_then(|s| s.color)
             .map_or(text_rgba, resolve_color);
-        let selection_bg = active_sel
-            .and_then(|s| s.background_color.as_ref())
-            .map_or(palette.selection, |bg| {
-                bg.resolve_with_current(sel_text_rgba, || palette.selection, resolve_color)
-            });
+        let selection_bg = match sel_mode {
+            crate::scene::SelectionPaintMode::Hidden => [0, 0, 0, 0],
+            crate::scene::SelectionPaintMode::InactiveWindow => {
+                crate::paint::INACTIVE_WINDOW_SELECTION_BG
+            }
+            crate::scene::SelectionPaintMode::Active => active_sel
+                .and_then(|s| s.background_color.as_ref())
+                .map_or(palette.selection, |bg| {
+                    bg.resolve_with_current(sel_text_rgba, || palette.selection, resolve_color)
+                }),
+        };
         if !selection_rects.is_empty() && selection_bg[3] > 0 && text_stage_non_empty {
             let pieces = disjoint_rect_union(&selection_rects);
             let mapped: Vec<[f32; 4]> = pieces
@@ -929,12 +941,8 @@ fn try_build_element_sdf_foreground_inner(
         if let Some(caret) = element.caret
             && text_stage_non_empty
         {
-            let caret_bounds = [
-                caret.x * sx + tx,
-                caret.y * sy + ty,
-                caret.right() * sx + tx,
-                caret.bottom() * sy + ty,
-            ];
+            let caret_bounds =
+                crate::paint::snap_axis_aligned_caret(caret, element.caret_clamp_x, sx, sy, tx, ty);
             if !rounded_clips.is_empty()
                 && !all_rounded_clips_contain(rounded_clips, caret_bounds, [0.0; 4])
             {

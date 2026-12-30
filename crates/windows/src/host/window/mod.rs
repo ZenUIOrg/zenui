@@ -14,20 +14,25 @@ use crate::host::gpu::{
     create_window_surfaces, install_loss_callback, request_dx12_device, schedule_motion_frame,
     sync_backdrop_surface, target_config,
 };
-use crate::host::ime::{focused_composition, focused_input};
+use crate::host::ime::{focused_caret_blinkable, focused_composition};
 use crate::host::input::host_key;
 use crate::host::menu_tray::context_menu::NativeContextMenuPresenter;
 use crate::host::menu_tray::{build_window_menu, complete_window_menu};
 use crate::host::preferences::{
     NativeSystemPreferencesProvider, note_preference_change, sample_system_preferences,
-    system_direction, system_wheel_lines,
+    system_caret_blink_ms, system_caret_width_px, system_direction, system_double_click_settings,
+    system_wheel_lines,
 };
 use crate::host::scroll::WheelScroll;
 
+pub(in crate::host) mod caret;
 mod class;
 mod proc;
 mod visibility;
 
+#[cfg(test)]
+pub(super) use caret::blinked;
+pub(in crate::host) use caret::{CARET_BLINK_MS, DEADLINE_TIMER, MOTION_TIMER};
 pub(in crate::host) use class::host_window_ex_style;
 use class::{module_handle, register_class};
 #[cfg(test)]
@@ -191,16 +196,14 @@ impl Host {
             });
         }
 
-        // 系统双击设置换算成逻辑像素；多 DPI 窗口先用 primary 的 scale 近似。
-        let primary_dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
-        // 安全：只读取系统双击时间与矩形设置。
-        let double_click_distance =
-            unsafe { GetSystemMetrics(SM_CXDOUBLECLK) } as f32 / primary_dpi;
-        let double_click_time = unsafe { GetDoubleClickTime() };
-        runtime.set_pointer_settings(PointerSettings::new(
-            Duration::from_millis(u64::from(double_click_time)),
-            double_click_distance,
-        ));
+        // 可见宿主按实时 DPI 与系统设置初始化双击容差、闪烁周期与光标宽度；
+        // 隐藏宿主保持调用方注入或确定性默认值（ADR-0022），避免宿主机配置污染测试与无头行为。
+        let (caret_blink_ms, caret_width_px) = if config.visible {
+            runtime.set_pointer_settings(system_double_click_settings(hwnd));
+            (system_caret_blink_ms(), system_caret_width_px())
+        } else {
+            (Some(CARET_BLINK_MS), 1)
+        };
         let mut host = Self {
             runtime,
             windows: BTreeMap::new(),
@@ -223,6 +226,8 @@ impl Host {
             revision: 0,
             show_windows: config.visible,
             system_preferences,
+            caret_blink_ms,
+            caret_width_px,
             direction,
             icons: Arc::new(config.icons),
             images: Arc::new(config.images),
@@ -368,6 +373,7 @@ impl Host {
         self.drain_runtime_diagnostics(Some(key));
         let window = window?;
         self.sync_windows()?;
+        self.restore_hidden_window_focus(key);
         self.focus_native_focused_window()?;
         self.repaint_changed_windows()?;
         Ok(window)
@@ -386,15 +392,12 @@ impl Host {
         // 隐藏后不再有动画帧唤醒：丢弃退出/保留记录，并丢掉快照基线。
         // 已提交场景仍可读（隐藏诊断与滚动读数），但显示后的第一帧必须
         // 从当前快照重建，不能复用隐藏前的退出记录或旧树。
+        let hide_hwnd = self.windows.get(ctx.key()).map(WindowHost::hwnd);
         if let Some(window) = self.windows.get_mut(ctx.key()) {
             window.staged_resize_frame = None;
             window.offload.clear(window.dcomp.as_ref());
-            if let Some(timer) = window.blink_timer.take() {
-                // 安全：定时器属于本窗口；重复销毁安全。
-                unsafe {
-                    let _ = KillTimer(Some(window.hwnd()), timer);
-                }
-            }
+            caret::deactivate_window_focus_state(window);
+            window.clear_pointer_transients();
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -411,6 +414,15 @@ impl Host {
             window.last_geom_sync = None;
             window.last_interaction_key = None;
             window.paint_requested = true;
+        }
+        if let Some(hwnd) = hide_hwnd {
+            // 隐藏模式下不经过 `ShowWindow(SW_HIDE)`；若该窗口仍持有 OS 捕获，此处显式释放以保持与 `active_pointer` 对称。
+            // 安全：仅当本窗口仍持有线程捕获时释放，且在禁止重入区间执行。
+            self.without_routing(None, |_| unsafe {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+            });
         }
         self.sync_vblank_state();
         self.redrive_deferred_deliveries()?;
@@ -689,46 +701,6 @@ impl Host {
                 || !self.runtime.windows().is_empty())
     }
 
-    /// 把运行时焦点窗口置前；只在应用已经持有前台时重定向，绝不从其它进程抢焦点。
-    ///
-    /// 隐藏模式或目标窗口已关闭时什么也不做。`SetForegroundWindow` 会同步派发
-    /// 焦点消息；调用期间禁止路由，避免重入正被借出的宿主。被抑制的
-    /// `WM_KILLFOCUS` 由这里显式结算，否则旧窗口的按下瞬态与 IME 组合会残留。
-    pub(super) fn focus_native_focused_window(&mut self) -> Result<(), HostError> {
-        // 安全：只读取前台窗口句柄用于比较。
-        let previous = unsafe { GetForegroundWindow() };
-        if self.key_for(previous).is_none() {
-            return Ok(());
-        }
-        let Some(key) = self.runtime.focused_window().map(|window| window.key()) else {
-            return Ok(());
-        };
-        let Some(window) = self.windows.get(key) else {
-            return Ok(());
-        };
-        if !window.native.shown || window.close_requested || !window.enabled {
-            return Ok(());
-        }
-        let hwnd = window.hwnd();
-        self.without_routing(None, |_| unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        });
-        if previous == hwnd {
-            return Ok(());
-        }
-        let Some(previous_key) = self.key_for(previous) else {
-            return Ok(());
-        };
-        let losing = self
-            .windows
-            .get(previous_key)
-            .map(|window| (window.ctx, window.close_requested));
-        if losing.is_none_or(|(ctx, closing)| closing || !self.runtime.window_visible(ctx)) {
-            return Ok(());
-        }
-        self.with_window(previous_key, |host, window| host.focus_lost(window))
-    }
-
     /// 一条指向某个窗口的消息；调用方已按 HWND 路由。
     pub(super) fn handle_window_message(
         &mut self,
@@ -744,6 +716,35 @@ impl Host {
             // 滚轮行数按 activation 缓存；系统广播设置变化时重新读取，
             // 值变化会丢弃未应用的 residue。
             window.wheel.set_lines(system_wheel_lines());
+            if self.show_windows {
+                self.runtime
+                    .set_pointer_settings(system_double_click_settings(window.hwnd()));
+                let next_blink = system_caret_blink_ms();
+                let next_width = system_caret_width_px();
+                let caret_changed =
+                    self.caret_blink_ms != next_blink || self.caret_width_px != next_width;
+                self.caret_blink_ms = next_blink;
+                self.caret_width_px = next_width;
+                if caret_changed {
+                    if let Some(timer) = window.blink_timer.take() {
+                        // 安全：定时器属于本窗口；重设周期前先撤销旧定时器。
+                        unsafe {
+                            let _ = KillTimer(Some(window.hwnd()), timer);
+                        }
+                    }
+                    window.caret_visible = window.window_focused;
+                    note_preference_change(window);
+                    for other in self.windows.values_mut() {
+                        if let Some(timer) = other.blink_timer.take() {
+                            unsafe {
+                                let _ = KillTimer(Some(other.hwnd()), timer);
+                            }
+                        }
+                        other.caret_visible = other.window_focused;
+                        note_preference_change(other);
+                    }
+                }
+            }
             // 高对比度、系统色板、深浅色与文本缩放随广播变化；当前窗口已从 map 取出，
             // 批量刷新只覆盖其余窗口。接收窗口在这里补上同一组副作用：标记重绘、
             // 推进环境代际，并保持偏好重绘前的行窗口（ADR-0022）。
@@ -754,7 +755,21 @@ impl Host {
             return Ok(());
         }
         if window.close_requested || !self.runtime.window_accepts_input(window.ctx) {
-            // 禁用、隐藏或关闭中的窗口收到动画定时器时必须主动撤销，避免 `WM_TIMER` 无限空转泄漏。
+            if message == WM_KILLFOCUS {
+                // 即使窗口已被禁用、隐藏或正在关闭，`WM_KILLFOCUS` 仍必须清除激活态并撤销闪烁定时器。
+                self.clear_window_focus_without_runtime(window);
+                return Ok(());
+            }
+            // 禁用、隐藏或关闭中的窗口收到动画或光标定时器时必须主动撤销，避免 `WM_TIMER` 无限空转泄漏。
+            if message == WM_TIMER
+                && Some(wparam.0) == window.blink_timer
+                && let Some(timer) = window.blink_timer.take()
+            {
+                // 安全：定时器属于本窗口；重复销毁安全。
+                unsafe {
+                    let _ = KillTimer(Some(window.hwnd()), timer);
+                }
+            }
             if message == WM_TIMER
                 && Some(wparam.0) == window.motion_timer
                 && let Some(timer) = window.motion_timer.take()
@@ -775,36 +790,13 @@ impl Host {
             // 窗口级路径丢弃结果。
             return Ok(());
         }
-        // 任何输入都让 caret 立即可见，之后由闪烁定时器继续。
-        if matches!(
-            message,
-            WM_LBUTTONDOWN
-                | WM_LBUTTONDBLCLK
-                | WM_LBUTTONUP
-                | WM_MOUSEMOVE
-                | WM_POINTERDOWN
-                | WM_POINTERUPDATE
-                | WM_POINTERUP
-                | WM_CHAR
-                | WM_KEYDOWN
-                | WM_SYSKEYDOWN
-        ) && !window.caret_visible
-        {
-            window.caret_visible = true;
-            window.paint_requested = true;
+        // 仅真实键盘编辑/导航在此重置光标常亮并重设闪烁相位（鼠标与 `WM_POINTERDOWN` 统一在
+        // `pointer_down` 按主指针/主键归属条件执行）；鼠标移动与松键绝不打断闪烁节律。
+        if matches!(message, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN) && window.window_focused {
+            self.reset_caret_blink(window);
         }
-        if matches!(message, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN) {
-            if !window.keyboard_modality {
-                window.keyboard_modality = true;
-                window.paint_requested = true;
-                bump_env_generation(window);
-            }
-        } else if matches!(
-            message,
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_POINTERDOWN
-        ) && window.keyboard_modality
-        {
-            window.keyboard_modality = false;
+        if matches!(message, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN) && !window.keyboard_modality {
+            window.keyboard_modality = true;
             window.paint_requested = true;
             bump_env_generation(window);
         }
@@ -877,7 +869,7 @@ impl Host {
         } else if message == WM_MBUTTONUP {
             self.pointer_button_released(window, lparam, zenui_runtime::MouseButton::Middle)
         } else if message == WM_MOUSEMOVE {
-            self.pointer_moved(window, lparam)
+            self.pointer_moved(window, wparam, lparam)
         } else if message == WM_MOUSEWHEEL {
             self.wheel_scrolled(window, wparam, lparam)
         } else if message == WM_MOUSEHWHEEL {
@@ -902,7 +894,10 @@ impl Host {
             self.ime_composition(window, lparam)
         } else if message == WM_IME_ENDCOMPOSITION {
             window.pressed = None;
+            window.text_drag = None;
             self.ime_cancel(window)
+        } else if message == WM_SETFOCUS {
+            self.focus_gained(window)
         } else if message == WM_KILLFOCUS {
             self.focus_lost(window)
         } else if message == WM_INITMENU || message == WM_INITMENUPOPUP {
@@ -1061,16 +1056,24 @@ impl Host {
         }
     }
 
-    /// 响应系统 `WM_CANCELMODE`：一并退出模态缩放与滚动条拖动，补发延后的无障碍树并刷新光标。
+    /// 响应系统 `WM_CANCELMODE`：一并退出模态缩放、滚动条拖动与文本拖选，补发延后的无障碍树并刷新光标。
     pub(super) fn cancel_mode(&mut self, hwnd: HWND) {
         self.set_in_size_move(hwnd, false);
         let Some(key) = self.key_for(hwnd) else {
             return;
         };
         let result = self.with_window(key, |host, window| {
-            if host.abort_scrollbar_drag(window) {
+            let active = window.active_pointer.take();
+            let scrollbar = host.abort_scrollbar_drag(window);
+            let text_drag = window.text_drag.take();
+            let pressed = window.pressed.take().is_some();
+            if active.is_some() || scrollbar || text_drag.is_some() || pressed {
                 window.release_capture = true;
                 window.pointer_buttons = zenui_runtime::PointerButtons::NONE;
+                // 先向 Runtime 派发 `Cancel`（触发 `on:pointercancel` / `on:pancancel` / `on:pinchcancel`），
+                // 再释放捕获；后续 `DefWindowProcW(WM_CANCELMODE)` 补发 `WM_CAPTURECHANGED` 时不会重复取消。
+                host.cancel_aborted_pointer(window, active, pressed, text_drag);
+                let _ = host.runtime.release_pointer_capture_of(window.ctx);
                 window.paint_requested = true;
                 crate::host::gpu::request_repaint(window);
                 host.refresh_cursor(window);
@@ -1127,6 +1130,7 @@ impl Host {
                 {
                     window.close_requested = true;
                     window.pending_scroll_events.clear();
+                    caret::deactivate_window_focus_state(window);
                     window.clear_pointer_transients();
                 }
                 self.focus_after_sync = true;
@@ -1149,58 +1153,6 @@ impl Host {
         if let Err(error) = self.redrive_deferred_deliveries() {
             self.deferred_error.get_or_insert(error);
         }
-    }
-
-    /// 按当前快照聚焦输入状态动态启停 530ms caret 闪烁定时器；无聚焦可编辑输入时零定时唤醒。
-    pub(in crate::host) fn sync_caret_blink_timer(
-        &mut self,
-        window: &mut WindowHost,
-        snapshot: &PresentationSnapshot,
-    ) {
-        let want = !window.close_requested
-            && window.enabled
-            && self.runtime.window_visible(window.ctx)
-            && focused_input(snapshot).is_some()
-            && !focused_composition(snapshot);
-        if want {
-            if window.blink_timer.is_none() {
-                // 安全：HWND 在窗口条目析构前有效；定时器随窗口销毁或失焦撤销。
-                let timer = unsafe {
-                    SetTimer(Some(window.hwnd()), CARET_BLINK_TIMER, CARET_BLINK_MS, None)
-                };
-                window.blink_timer = (timer != 0).then_some(timer);
-            }
-        } else if let Some(timer) = window.blink_timer.take() {
-            // 安全：定时器属于本窗口；重复销毁安全。
-            unsafe {
-                let _ = KillTimer(Some(window.hwnd()), timer);
-            }
-        }
-    }
-
-    /// 闪烁 caret；只有聚焦输入、非组合且窗口在前台时才翻转。
-    pub(super) fn blink_caret(&mut self, window: &mut WindowHost) -> Result<(), HostError> {
-        let (focused, composing) = self.with_presentation(window, |snapshot| {
-            (
-                focused_input(snapshot).is_some(),
-                focused_composition(snapshot),
-            )
-        })?;
-        // 隐藏窗口无法成为前台窗口；测试可以注入前台状态覆盖真实查询。
-        #[cfg(test)]
-        let foreground = window
-            .foreground
-            .unwrap_or_else(|| unsafe { GetForegroundWindow() } == window.hwnd());
-        // 安全：只读取前台窗口句柄用于比较。
-        #[cfg(not(test))]
-        let foreground = unsafe { GetForegroundWindow() } == window.hwnd();
-        let visible = blinked(window.caret_visible, focused, composing, foreground);
-        if visible == window.caret_visible {
-            return Ok(());
-        }
-        window.caret_visible = visible;
-        window.paint_requested = true;
-        Ok(())
     }
 
     /// 窗口尺寸或 DPI 改变后行窗口重新参与同步；与偏好驱动的重绘不同，
@@ -1285,15 +1237,36 @@ impl Host {
     }
 
     pub(super) fn clear_pressed_except(&mut self, key: &'static str) {
+        let mut stale_peers = Vec::new();
         for (other_key, other) in &mut self.windows {
             if *other_key == key {
                 continue;
             }
+            let active = other.active_pointer.take();
             let pressed = other.pressed.take().is_some();
+            let text_drag = other.text_drag.take();
             let drag = crate::host::scroll::abort_scrollbar_drag_with(&self.runtime, other);
-            if pressed || drag {
+            let has_rt_capture = self.runtime.pointer_capture_of(other.ctx).is_some();
+            if active.is_some() || pressed || text_drag.is_some() || drag || has_rt_capture {
+                other.pointer_buttons = zenui_runtime::PointerButtons::NONE;
+                other.release_capture = false;
                 other.paint_requested = true;
+                stale_peers.push((*other_key, other.hwnd(), active, pressed, text_drag));
             }
+        }
+        for (other_key, other_hwnd, active, pressed, text_drag) in stale_peers {
+            // 安全：在另一窗口即将接管捕获前，仅释放仍属于旧对端窗口的 OS 捕获，避免抑制 `WM_CAPTURECHANGED` 后留下僵尸状态。
+            self.without_routing(None, |_| unsafe {
+                if GetCapture() == other_hwnd {
+                    let _ = ReleaseCapture();
+                }
+            });
+            let _ = self.with_window(other_key, |host, other| {
+                host.cancel_aborted_pointer(other, active, pressed, text_drag);
+                let _ = host.runtime.release_pointer_capture_of(other.ctx);
+                host.refresh_cursor(other);
+                Ok(())
+            });
         }
     }
 
@@ -1441,6 +1414,11 @@ impl Host {
             blink_timer,
             scene_cache,
         );
+        new_window.window_focused = !self.show_windows
+            || self
+                .runtime
+                .focused_window()
+                .is_none_or(|w| w.key() == info.window.key());
         new_window.last_dark_title_bar = Some(initial_dark);
         let mut backdrop_lost = false;
         if !self.show_windows {
@@ -1489,6 +1467,11 @@ impl Host {
         drop(window);
         drop(_guard);
         self.sync_vblank_state();
+        if self.show_windows {
+            let _ = self.sync_native_window_focus();
+        } else if let Some(focused) = self.runtime.focused_window().map(|w| w.key()) {
+            self.restore_hidden_window_focus(focused);
+        }
         // 销毁期间的激活/重绘消息被跳过；让存活窗口在下一帧重绘。
         self.mark_all_windows_dirty();
     }
@@ -1587,6 +1570,7 @@ impl Host {
                 false
             };
             window.staged_resize_frame = None;
+            caret::deactivate_window_focus_state(window);
             if let Some(timer) = window.motion_timer.take() {
                 // 安全：定时器属于本窗口；重复销毁安全。
                 unsafe {
@@ -1595,8 +1579,10 @@ impl Host {
             }
             let was_vblank = std::mem::replace(&mut window.vblank_active, false);
             let had_offload = !window.offload.realized_ids().is_empty();
+            let ctx = window.ctx;
             window.motion_clock = None;
             window.clear_pointer_transients();
+            let _ = self.runtime.release_pointer_capture_of(ctx);
             if visible && was_size_move && !was_scrollbar_drag {
                 crate::host::accessibility::flush_deferred_accessibility(&self.runtime, window);
             }
@@ -1608,6 +1594,10 @@ impl Host {
                 self.sync_vblank_state();
             }
         }
+        if enabled {
+            self.restore_hidden_window_focus(key);
+        }
+        let _ = self.sync_native_window_focus();
         self.mark_all_windows_dirty();
         Ok(())
     }
@@ -1852,8 +1842,8 @@ impl WindowHost {
             last_paint_region: None,
             pointer: None,
             pointer_buttons: zenui_runtime::PointerButtons::NONE,
-            pointer_id: 1,
-            pointer_type: zenui_runtime::PointerType::Mouse,
+            hover_pointer: None,
+            active_pointer: None,
             hovered: None,
             drag_over: None,
             pressed: None,
@@ -1866,8 +1856,10 @@ impl WindowHost {
             access_keys_visible: false,
             pending_high_surrogate: None,
             char_suppression: None,
+            window_focused: true,
             caret_visible: true,
             blink_timer,
+            last_blink_node: None,
             motion_timer: None,
             vblank_active: false,
             in_size_move: false,
@@ -1929,41 +1921,36 @@ impl WindowHost {
         }
     }
 
+    /// 窗口是否存在活动按压、捕获或拖动会话。
+    pub(super) fn has_active_pointer(&self) -> bool {
+        self.active_pointer.is_some()
+            || self.scrollbar_drag.is_some()
+            || self.text_drag.is_some()
+            || self.pressed.is_some()
+    }
+
+    /// 窗口当前活动按压/拖动会话的归属 `pointer_id`；空闲时返回 `None`。
+    pub(super) fn active_pointer_id(&self) -> Option<u32> {
+        self.active_pointer
+            .map(|active| active.id)
+            .or_else(|| self.scrollbar_drag.map(|drag| drag.pointer_id))
+            .or_else(|| self.text_drag.map(|drag| drag.pointer_id))
+            .or_else(|| self.pressed.map(|_| PointerIdentity::MOUSE.id))
+    }
+
     /// 指针瞬态在隐藏、禁用或销毁后不能残留。
     pub(super) fn clear_pointer_transients(&mut self) {
         self.pointer = None;
         self.pointer_buttons = zenui_runtime::PointerButtons::NONE;
-        self.pointer_id = 1;
-        self.pointer_type = zenui_runtime::PointerType::Mouse;
+        self.hover_pointer = None;
+        self.active_pointer = None;
         self.hovered = None;
         self.pressed = None;
+        self.text_drag = None;
         self.cursor = Cursor::Default;
         self.scrollbar_drag = None;
         self.release_capture = false;
         self.tracking_leave = false;
         self.hover_convergence.reset();
-    }
-}
-
-/// caret 闪烁定时器；OS 原生编辑控件的缺省周期约为 530ms。
-pub(super) const CARET_BLINK_TIMER: usize = 1;
-pub(super) const CARET_BLINK_MS: u32 = 530;
-/// runtime 唯一截止定时器；行为来源、延迟任务与长按共用一个。
-pub(super) const DEADLINE_TIMER: usize = 2;
-/// 动画帧定时器；场景报告 `frame_delay` 时按该间隔重绘。
-pub(super) const MOTION_TIMER: usize = 3;
-
-/// 一次闪烁后的 caret 可见性：只有聚焦输入、非组合且窗口在前台时才翻转；
-/// 其他情况保持可见，避免 caret 停在该隐藏的状态。
-pub(super) const fn blinked(
-    current: bool,
-    focused: bool,
-    composing: bool,
-    foreground: bool,
-) -> bool {
-    if focused && !composing && foreground {
-        !current
-    } else {
-        true
     }
 }

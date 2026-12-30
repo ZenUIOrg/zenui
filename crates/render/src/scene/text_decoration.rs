@@ -860,6 +860,12 @@ pub(super) fn include_selection_decoration_bounds(
 }
 
 /// 收集 `<text-input>` 的选区、IME preedit 下划线与焦点 caret 几何。
+///
+/// 显式区分两份光标几何：
+/// - `logical_caret`：任意聚焦输入在当前活动端的几何，写入 `Scene::decorations` 供滚动显露、
+///   IME 候选窗锚定与 UIA `TextPattern` 查询（含选区拖动与只读态）；
+/// - `paint_caret`：真正渲染到屏幕的闪烁竖线，仅当「聚焦 ∧ 窗口激活 ∧ 非禁用 ∧ 非只读 ∧ 非组合 ∧ 选区为空」
+///   时产出，应用系统宽度并在未溢出的内容盒右缘内夹取，杜绝行尾裁剪与选区叠画。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add_edit_decorations(
     element: &SnapshotElement,
@@ -867,21 +873,58 @@ pub(super) fn add_edit_decorations(
     placeholder: bool,
     shaped: &ShapedText,
     origin: Point,
+    content_rect: Rect,
     focused: bool,
+    window_active: bool,
+    disabled: bool,
+    read_only: bool,
+    caret_width: f32,
     out: &mut Vec<(DecorationKind, Rect)>,
-    caret: &mut Option<Rect>,
+    logical_caret: &mut Option<Rect>,
+    paint_caret: &mut Option<Rect>,
+    paint_caret_clamp_x: &mut Option<(f32, f32)>,
 ) {
+    let width = if caret_width.is_finite() {
+        caret_width.clamp(1.0, 20.0)
+    } else {
+        1.0
+    };
+    let build_visual_caret = |raw: Rect| -> (Rect, Option<(f32, f32)>) {
+        let mut x = raw.x;
+        let mut clamp_x = None;
+        // 仅当光标位于内容盒水平范围内（而非已滚出视口等待显露）时向内夹取，
+        // 同时将内容盒边界传递给物理像素吸附，防止分数 DPI 取整越界或被自身 overflow 吃掉 1px。
+        if content_rect.width >= width
+            && x >= content_rect.x - 0.5
+            && x <= content_rect.right() + 0.5
+        {
+            clamp_x = Some((content_rect.x, content_rect.right()));
+            if x + width > content_rect.right() {
+                x = (content_rect.right() - width).max(content_rect.x);
+            }
+        }
+        (Rect::new(x, raw.y, width, raw.height), clamp_x)
+    };
+
     // 占位符没有 selection、组合或可编辑位置：caret 只可能停在值 0。
     if placeholder {
         if focused {
-            *caret = Some(shaped.caret(origin, 0));
+            let raw = shaped.caret(origin, 0);
+            *logical_caret = Some(raw);
+            if window_active && !disabled && !read_only {
+                let (rect, clamp_x) = build_visual_caret(raw);
+                *paint_caret = Some(rect);
+                *paint_caret_clamp_x = clamp_x;
+            }
         }
         return;
     }
     let Some(edit) = element.edit() else {
         return;
     };
-    if let Some(selection) = edit.selection() {
+    let non_empty_selection = edit.non_empty_selection();
+    let has_selection = non_empty_selection.is_some();
+    if let Some(selection) = non_empty_selection {
         for rect in shaped.selection(origin, CharRange::new(selection.0, selection.1)) {
             out.push((DecorationKind::Selection, rect));
         }
@@ -895,7 +938,13 @@ pub(super) fn add_edit_decorations(
         }
     }
     if focused {
-        *caret = Some(shaped.caret(origin, edit.caret()));
+        let raw = shaped.caret(origin, edit.caret());
+        *logical_caret = Some(raw);
+        if window_active && !disabled && !read_only && preedit.is_none() && !has_selection {
+            let (rect, clamp_x) = build_visual_caret(raw);
+            *paint_caret = Some(rect);
+            *paint_caret_clamp_x = clamp_x;
+        }
     }
 }
 

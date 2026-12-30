@@ -1037,3 +1037,87 @@ fn linear_hyphen_break_search_shift_helpers_and_negative_letter_spacing() {
         "all 40 small-caps tab-aligned lines must share identical advance: first={first_w}, rest={tab_line_widths:?}"
     );
 }
+
+#[test]
+fn visual_char_spans_linear_scan_matches_parley_visual_offset() {
+    let mut shaper = tuffy_shaper();
+    let origin = Point::new(13.5, 7.25);
+    let cases: [(&str, f32, TextStyle); 8] = [
+        ("Hello world\nSecond line", 240.0, TextStyle::DEFAULT),
+        (
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}",
+            240.0,
+            TextStyle {
+                direction: zenui_style::Direction::Rtl,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "abc \u{5e9}\u{5dc}\u{5d5}\u{5dd} def",
+            240.0,
+            TextStyle::DEFAULT,
+        ),
+        (
+            "Centered line\nRight",
+            240.0,
+            TextStyle {
+                align: zenui_style::cascade::TextAlignVal::Center,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "col1\tcol2\tcol3",
+            240.0,
+            TextStyle {
+                white_space_collapse: WhiteSpaceCollapseVal::Preserve,
+                tab_size: TabSizeVal::Px(FixedPx::from_px_i32(48)),
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "indented paragraph text",
+            240.0,
+            TextStyle {
+                text_indent: LengthPercentage::Px(FixedPx::from_px_i32(-12)),
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "ab\r\ncd\r\nef",
+            240.0,
+            TextStyle {
+                white_space_collapse: WhiteSpaceCollapseVal::Preserve,
+                ..TextStyle::DEFAULT
+            },
+        ),
+        (
+            "super\u{00AD}cali\u{00AD}fragi\u{00AD}listic overflow suffix",
+            84.0,
+            TextStyle {
+                hyphens: HyphensVal::Manual,
+                line_clamp: Some(2),
+                text_overflow: TextOverflowVal::Ellipsis,
+                ..TextStyle::DEFAULT
+            },
+        ),
+    ];
+
+    for (sample, max_width, style) in cases {
+        let shaped = shaper.shape(sample, max_width, style);
+        let fast = shaped.visual_char_spans(origin);
+        let reference_xs = shaped.visual_char_spans_reference(origin);
+        assert_eq!(
+            fast.len(),
+            reference_xs.len(),
+            "span count mismatch for {sample:?}"
+        );
+        for (idx, (span, (ref_x0, ref_x1))) in fast.iter().zip(reference_xs.iter()).enumerate() {
+            assert!(
+                (span.x0 - ref_x0).abs() < 1e-4 && (span.x1 - ref_x1).abs() < 1e-4,
+                "O(N) visual_char_spans diverged from Parley visual_offset on {sample:?}[{idx}]: got ({}, {}) vs ({ref_x0}, {ref_x1})",
+                span.x0,
+                span.x1
+            );
+        }
+    }
+}

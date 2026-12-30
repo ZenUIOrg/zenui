@@ -3581,7 +3581,7 @@ fn stationary_hover_layout_oscillation_locks_and_surfaces_host_diagnostic_once()
         LPARAM((py << 16) | px)
     };
     let mut moved_win = host.windows.remove(MAIN).expect("remove main");
-    let move_res = host.pointer_moved(&mut moved_win, pack(root_pt));
+    let move_res = host.pointer_moved(&mut moved_win, WPARAM(0), pack(root_pt));
     host.windows.insert(MAIN, moved_win);
     move_res.expect("pointer_moved to root area");
     assert!(
@@ -3590,7 +3590,7 @@ fn stationary_hover_layout_oscillation_locks_and_surfaces_host_diagnostic_once()
     );
 
     let mut back_win = host.windows.remove(MAIN).expect("remove main");
-    let back_res = host.pointer_moved(&mut back_win, pack(esc_pt));
+    let back_res = host.pointer_moved(&mut back_win, WPARAM(0), pack(esc_pt));
     host.windows.insert(MAIN, back_win);
     back_res.expect("pointer_moved back to escaping box");
     assert!(

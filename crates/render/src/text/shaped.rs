@@ -12,6 +12,28 @@ use crate::scene::{PositionedGlyph, TextRun};
 use super::transform::SourceMap;
 use super::{CharRange, FONT_SIZE, LINE_HEIGHT, MAX_SYNTHETIC_OBLIQUE_DEG};
 
+/// 源字符边界处的光标几何与所在行框纵向区间（单源供绘制、UIA 与无盲区命中测试复用）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShapedCaretStop {
+    pub(crate) source_index: usize,
+    /// 紧贴字体内容盒（`ascent + descent`）的光标矩形。
+    pub(crate) caret: Rect,
+    /// 所在视觉行的非重叠 CSS 行框顶边（`block_min_coord`）。
+    pub(crate) line_top: f32,
+    /// 所在视觉行的非重叠 CSS 行框底边（`block_max_coord`）。
+    pub(crate) line_bottom: f32,
+}
+
+/// 视觉行内单个可见字符簇的水平区间与源字符偏移（直接派生自 Parley 视觉簇，精确覆盖 LTR/RTL/BiDi/CRLF）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VisualCharSpan {
+    pub(crate) line_top: f32,
+    pub(crate) line_bottom: f32,
+    pub(crate) x0: f32,
+    pub(crate) x1: f32,
+    pub(crate) source_index: usize,
+}
+
 /// 一次已接受的显示文本整形结果。
 ///
 /// `layout` 的源文本是 [`Self::shaped_text`]：可能经空白折叠、大小写变换、连字符注入或截断
@@ -94,7 +116,6 @@ impl ShapedText {
     }
 
     /// 源文本中实际显示的字符数；截断前的边界。
-    #[cfg(test)]
     pub(crate) fn visible_chars(&self) -> usize {
         self.visible
     }
@@ -127,7 +148,7 @@ impl ShapedText {
 
     /// 源字符边界处的 caret 矩形；隐藏索引折叠到可见前缀末尾。
     pub(crate) fn caret(&self, origin: Point, source_char: usize) -> Rect {
-        caret_at_byte(&self.layout, origin, self.byte_of_source(source_char))
+        caret_stop_at_byte(&self.layout, origin, self.byte_of_source(source_char)).0
     }
 
     /// 整形文本中的词区间（源字符偏移，半开）。
@@ -137,36 +158,10 @@ impl ShapedText {
     pub(crate) fn word_ranges(&self) -> Vec<(usize, usize)> {
         // `SourceMap::Identity` 下单趟 O(N) 预计算显示字节到源字符偏移的映射，
         // 避免逐簇调用 `chars().count()` 退化为 O(N²)。
-        let identity_b2c = matches!(self.map, SourceMap::Identity { .. }).then(|| {
-            let vis = &self.shaped_text[..self.visible_display_byte];
-            let mut table = vec![0usize; vis.len() + 1];
-            let mut ci = 0usize;
-            for (b, ch) in vis.char_indices() {
-                for slot in &mut table[b..b + ch.len_utf8()] {
-                    *slot = ci;
-                }
-                ci += 1;
-            }
-            table[vis.len()] = ci;
-            table
-        });
-        let disp_to_src = |byte: usize| -> usize {
-            match &identity_b2c {
-                Some(table) => table[byte.min(self.visible_display_byte)].min(self.visible),
-                None => self
-                    .map
-                    .display_byte_to_source_char(&self.shaped_text, byte, self.visible),
-            }
-        };
-        let disp_range_to_src_end = |start: usize, end: usize| -> usize {
-            match &identity_b2c {
-                Some(table) => table[end.min(self.visible_display_byte)].min(self.visible),
-                None => self.map.display_range_to_source_end(
-                    &self.shaped_text,
-                    start..end,
-                    self.visible,
-                ),
-            }
+        let identity_b2c = self.identity_visible_byte_to_char();
+        let disp_to_src = |byte: usize| self.display_byte_to_source(identity_b2c.as_deref(), byte);
+        let disp_range_to_src_end = |start: usize, end: usize| {
+            self.display_range_to_source_end(identity_b2c.as_deref(), start, end)
         };
 
         let mut raw_clusters: Vec<(usize, usize, usize, bool, bool)> = Vec::new();
@@ -248,8 +243,164 @@ impl ShapedText {
         ranges
     }
 
-    /// 源文本每个字符边界（含两端）的 caret，索引是源字符偏移（`Identity` 与 `Mapped` 均严格 O(N)）。
-    pub(crate) fn caret_stops(&self, origin: Point) -> Vec<(usize, Rect)> {
+    /// 恒等映射下的可见字节→源字符查找表（避免逐簇 `chars().count()` 退化为 O(N²)）。
+    fn identity_visible_byte_to_char(&self) -> Option<Vec<usize>> {
+        matches!(self.map, SourceMap::Identity { .. }).then(|| {
+            let vis = &self.shaped_text[..self.visible_display_byte];
+            let mut table = vec![0usize; vis.len() + 1];
+            let mut ci = 0usize;
+            for (b, ch) in vis.char_indices() {
+                for slot in &mut table[b..b + ch.len_utf8()] {
+                    *slot = ci;
+                }
+                ci += 1;
+            }
+            table[vis.len()] = ci;
+            table
+        })
+    }
+
+    fn display_byte_to_source(&self, identity_b2c: Option<&[usize]>, byte: usize) -> usize {
+        match identity_b2c {
+            Some(table) => table[byte.min(self.visible_display_byte)].min(self.visible),
+            None => self
+                .map
+                .display_byte_to_source_char(&self.shaped_text, byte, self.visible),
+        }
+    }
+
+    fn display_range_to_source_end(
+        &self,
+        identity_b2c: Option<&[usize]>,
+        start: usize,
+        end: usize,
+    ) -> usize {
+        match identity_b2c {
+            Some(table) => table[end.min(self.visible_display_byte)].min(self.visible),
+            None => {
+                self.map
+                    .display_range_to_source_end(&self.shaped_text, start..end, self.visible)
+            }
+        }
+    }
+
+    /// 逻辑段落区间（源字符偏移半开、不含硬换行字符，与预处理保留的 `\n`/`\r\n`/`\r` 单源一致，
+    /// 自动遵循 `white-space-collapse` 并夹紧到可见前缀）。
+    pub(crate) fn paragraph_ranges(&self) -> Vec<(usize, usize)> {
+        if self.visible == 0 {
+            return Vec::new();
+        }
+        let identity_b2c = self.identity_visible_byte_to_char();
+        let visible_slice = &self.shaped_text[..self.visible_display_byte];
+        let mut ranges = Vec::new();
+        let mut para_start = 0usize;
+        for (nl_byte, _) in visible_slice.match_indices('\n') {
+            let break_start = self.display_byte_to_source(identity_b2c.as_deref(), nl_byte);
+            let break_end =
+                self.display_range_to_source_end(identity_b2c.as_deref(), nl_byte, nl_byte + 1);
+            ranges.push((para_start.min(break_start), break_start));
+            para_start = break_end;
+        }
+        ranges.push((para_start.min(self.visible), self.visible));
+        ranges
+    }
+
+    /// 源文本每个可见字符簇的视觉包围盒与源字符偏移（直接来自 Parley 视觉簇，O(N) 扫描，跳过零宽/硬换行/截断后缀）。
+    pub(crate) fn visual_char_spans(&self, origin: Point) -> Vec<VisualCharSpan> {
+        if self.visible == 0 {
+            return Vec::new();
+        }
+        let identity_b2c = self.identity_visible_byte_to_char();
+
+        let mut spans = Vec::new();
+        for line in self.layout.lines() {
+            let metrics = line.metrics();
+            let (_, _, line_top, line_bottom) = line_caret_and_band(metrics, origin.y);
+            let mut run_x = metrics.offset + metrics.inline_min_coord;
+            for run in line.runs() {
+                let mut cursor_x = run_x;
+                for cluster in run.visual_clusters() {
+                    let vis_x = cursor_x;
+                    let adv = cluster.advance();
+                    if adv.is_finite() {
+                        cursor_x += adv;
+                    }
+                    let range = cluster.text_range();
+                    if range.start >= self.visible_display_byte || cluster.is_hard_line_break() {
+                        continue;
+                    }
+                    if self
+                        .inserted_hyphen_bytes
+                        .binary_search(&range.start)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    if !adv.is_finite() || adv <= 0.0 {
+                        continue;
+                    }
+                    let source_index =
+                        self.display_byte_to_source(identity_b2c.as_deref(), range.start);
+                    if source_index >= self.visible {
+                        continue;
+                    }
+                    spans.push(VisualCharSpan {
+                        line_top,
+                        line_bottom,
+                        x0: origin.x + vis_x,
+                        x1: origin.x + vis_x + adv,
+                        source_index,
+                    });
+                }
+                run_x += run.advance();
+            }
+        }
+        spans
+    }
+
+    /// 测试专用参考实现：直接调用 Parley `Cluster::visual_offset()`，供单测验证 O(N) `visual_char_spans` 精确等价。
+    #[cfg(test)]
+    pub(super) fn visual_char_spans_reference(&self, origin: Point) -> Vec<(f32, f32)> {
+        if self.visible == 0 {
+            return Vec::new();
+        }
+        let identity_b2c = self.identity_visible_byte_to_char();
+        let mut out = Vec::new();
+        for line in self.layout.lines() {
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let range = cluster.text_range();
+                    if range.start >= self.visible_display_byte || cluster.is_hard_line_break() {
+                        continue;
+                    }
+                    if self
+                        .inserted_hyphen_bytes
+                        .binary_search(&range.start)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    let adv = cluster.advance();
+                    if !adv.is_finite() || adv <= 0.0 {
+                        continue;
+                    }
+                    let Some(vis_x) = cluster.visual_offset() else {
+                        continue;
+                    };
+                    let source_index =
+                        self.display_byte_to_source(identity_b2c.as_deref(), range.start);
+                    if source_index >= self.visible {
+                        continue;
+                    }
+                    out.push((origin.x + vis_x, origin.x + vis_x + adv));
+                }
+            }
+        }
+        out
+    }
+
+    /// 源文本每个字符边界（含两端）的 caret 与所属行框纵向区间（`Identity` 与 `Mapped` 均严格 O(N)）。
+    pub(crate) fn caret_stops_with_lines(&self, origin: Point) -> Vec<ShapedCaretStop> {
         let count = self.source_chars() + 1;
         let mut stops = Vec::with_capacity(count);
         match &self.map {
@@ -258,17 +409,40 @@ impl ShapedText {
                 let mut chars = self.shaped_text[..vis_byte].char_indices();
                 for offset in 0..count {
                     let byte = chars.next().map_or(vis_byte, |(b, _)| b);
-                    stops.push((offset, caret_at_byte(&self.layout, origin, byte)));
+                    let (caret, line_top, line_bottom) =
+                        caret_stop_at_byte(&self.layout, origin, byte);
+                    stops.push(ShapedCaretStop {
+                        source_index: offset,
+                        caret,
+                        line_top,
+                        line_bottom,
+                    });
                 }
             }
             SourceMap::Mapped { .. } => {
                 for offset in 0..count {
                     let byte = self.byte_of_source(offset);
-                    stops.push((offset, caret_at_byte(&self.layout, origin, byte)));
+                    let (caret, line_top, line_bottom) =
+                        caret_stop_at_byte(&self.layout, origin, byte);
+                    stops.push(ShapedCaretStop {
+                        source_index: offset,
+                        caret,
+                        line_top,
+                        line_bottom,
+                    });
                 }
             }
         }
         stops
+    }
+
+    /// 源文本每个字符边界（含两端）的 caret，索引是源字符偏移（`Identity` 与 `Mapped` 均严格 O(N)）。
+    #[cfg(test)]
+    pub(crate) fn caret_stops(&self, origin: Point) -> Vec<(usize, Rect)> {
+        self.caret_stops_with_lines(origin)
+            .into_iter()
+            .map(|stop| (stop.source_index, stop.caret))
+            .collect()
     }
 
     /// 源字符范围对应的 selection 矩形；隐藏部分折叠到可见前缀后没有几何。
@@ -428,15 +602,83 @@ fn build_runs_arc(
     }
 }
 
-fn caret_at_byte(layout: &Layout<()>, origin: Point, byte: usize) -> Rect {
-    let geometry =
-        Cursor::from_byte_index(layout, byte, Affinity::Downstream).geometry(layout, 1.0);
-    let rect = to_rect(geometry, origin);
-    if rect.width > 0.0 && rect.height > 0.0 {
-        rect
-    } else {
-        fallback_caret(layout, origin)
+/// 直接从 Parley `Cursor::visual_clusters` 解析光标精确归属的视觉行，
+/// 与 `Cursor::geometry` 的簇选择完全同源，彻底避免紧致行高（负行距）下按 `y` 误判到上一行。
+fn cursor_line<'a>(cursor: Cursor, layout: &'a Layout<()>) -> Option<parley::Line<'a, ()>> {
+    match cursor.visual_clusters(layout) {
+        [Some(left), Some(right)] => {
+            if left.is_end_of_line() {
+                if left.is_soft_line_break() {
+                    let cluster = if left.is_rtl() && cursor.affinity() == Affinity::Downstream
+                        || !left.is_rtl() && cursor.affinity() == Affinity::Upstream
+                    {
+                        left
+                    } else {
+                        right
+                    };
+                    Some(cluster.line())
+                } else {
+                    Some(right.line())
+                }
+            } else {
+                Some(left.line())
+            }
+        }
+        [Some(left), None] if left.is_hard_line_break() => {
+            layout.get(layout.len().saturating_sub(1))
+        }
+        [Some(left), _] => Some(left.line()),
+        [_, Some(right)] => Some(right.line()),
+        _ => layout.get(layout.len().saturating_sub(1)),
     }
+}
+
+/// 从行度量派生紧贴字形内容盒（`ascent + descent`）的光标纵坐标区间与非重叠 CSS 行框区间。
+fn line_caret_and_band(m: &parley::LineMetrics, origin_y: f32) -> (f32, f32, f32, f32) {
+    let block_top = origin_y + m.block_min_coord;
+    let block_bottom = origin_y + m.block_max_coord.max(m.block_min_coord + m.line_height);
+    let (caret_y0, caret_y1) = if m.content_block_max_coord > m.content_block_min_coord {
+        (
+            origin_y + m.content_block_min_coord,
+            origin_y + m.content_block_max_coord,
+        )
+    } else if block_bottom > block_top {
+        (block_top, block_bottom)
+    } else {
+        (block_top, block_top + 1.0)
+    };
+    let (line_top, line_bottom) = if block_bottom > block_top {
+        (block_top, block_bottom)
+    } else {
+        (caret_y0, caret_y1)
+    };
+    (
+        caret_y0,
+        caret_y1.max(caret_y0 + 1.0),
+        line_top,
+        line_bottom.max(line_top + 1.0),
+    )
+}
+
+/// 计算字节边界处的光标矩形与所属行框纵向区间。
+///
+/// 光标高度贴合字体内容盒（`content_block_min_coord..content_block_max_coord`，即基线上下
+/// `ascent + descent`），避免被较大 `line-height` 的 half-leading 过度拉长；同时返回非重叠 CSS
+/// 行框 `[line_top, line_bottom]` 供垂直优先命中测试在任意正/负行距下均无盲区且无跨行抢占。
+fn caret_stop_at_byte(layout: &Layout<()>, origin: Point, byte: usize) -> (Rect, f32, f32) {
+    let cursor = Cursor::from_byte_index(layout, byte, Affinity::Downstream);
+    let geometry = cursor.geometry(layout, 1.0);
+    let raw = to_rect(geometry, origin);
+    if raw.width > 0.0 && raw.height > 0.0 {
+        if let Some(line) = cursor_line(cursor, layout) {
+            let (caret_y0, caret_y1, line_top, line_bottom) =
+                line_caret_and_band(line.metrics(), origin.y);
+            let caret = Rect::new(raw.x, caret_y0, raw.width, caret_y1 - caret_y0);
+            return (caret, line_top, line_bottom);
+        }
+        return (raw, raw.y, raw.bottom());
+    }
+    fallback_caret_with_line(layout, origin)
 }
 
 fn to_rect(geometry: parley::BoundingBox, origin: Point) -> Rect {
@@ -448,11 +690,17 @@ fn to_rect(geometry: parley::BoundingBox, origin: Point) -> Rect {
     )
 }
 
-/// 空段落可能没有可用于几何的 cluster；用首行行高给出一个可见 caret。
-fn fallback_caret(layout: &Layout<()>, origin: Point) -> Rect {
-    let height = layout
-        .lines()
-        .next()
-        .map_or(FONT_SIZE * LINE_HEIGHT, |line| line.metrics().line_height);
-    Rect::new(origin.x, origin.y, 1.0, height)
+/// 空段落可能没有可用于几何的 cluster；用首行字体内容高度（缺省居中于默认行高）给出可见 caret。
+fn fallback_caret_with_line(layout: &Layout<()>, origin: Point) -> (Rect, f32, f32) {
+    if let Some(line) = layout.lines().next() {
+        let m = line.metrics();
+        let (y0, y1, line_top, line_bottom) = line_caret_and_band(m, origin.y);
+        let caret = Rect::new(origin.x + m.offset, y0, 1.0, y1 - y0);
+        return (caret, line_top, line_bottom);
+    }
+    let line_height = FONT_SIZE * LINE_HEIGHT;
+    let glyph_height = (FONT_SIZE * 1.2).min(line_height);
+    let top_inset = ((line_height - glyph_height) * 0.5).max(0.0);
+    let caret = Rect::new(origin.x, origin.y + top_inset, 1.0, glyph_height);
+    (caret, origin.y, origin.y + line_height)
 }

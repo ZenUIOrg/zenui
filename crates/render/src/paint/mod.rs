@@ -76,6 +76,32 @@ use self::text_effects::{
     paint_text_shadows,
 };
 
+/// 后台失活窗口下聚焦输入的柔化选区底色（中性灰、低对比度，不反转字色）。
+pub(crate) const INACTIVE_WINDOW_SELECTION_BG: [u8; 4] = [128, 128, 128, 56];
+
+/// 将轴对齐光标矩形吸附到物理像素网格并在设备像素空间夹紧内容盒右缘（单源供 Tier-0 SDF 与回退绘制管线共享，保证 0-LSB 严格一致）。
+pub(crate) fn snap_axis_aligned_caret(
+    caret: Rect,
+    clamp_x: Option<(f32, f32)>,
+    sx: f32,
+    sy: f32,
+    tx: f32,
+    ty: f32,
+) -> [f32; 4] {
+    let mut x0 = (caret.x * sx + tx).round();
+    let w = (caret.width * sx).round().max(1.0);
+    if let Some((min_x, max_x)) = clamp_x {
+        let min_phys = (min_x * sx + tx).floor();
+        let max_phys = (max_x * sx + tx).floor();
+        if max_phys - min_phys >= w && x0 + w > max_phys {
+            x0 = (max_phys - w).max(min_phys);
+        }
+    }
+    let y0 = (caret.y * sy + ty).round();
+    let y1 = (caret.bottom() * sy + ty).round().max(y0 + 1.0);
+    [x0, y0, x0 + w, y1]
+}
+
 /// 一次主场景编码的字形回退与实际编码条目计数。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct EncodeStats {
@@ -850,22 +876,30 @@ fn paint_item(
         .unwrap_or_else(|| {
             visuals.map_or(TextDecorationStyleVal::Solid, |v| v.text_decoration_style)
         });
-    let active_sel = (!element.is_placeholder_text)
+    let sel_mode = element.selection_paint;
+    let active_sel = (!element.is_placeholder_text
+        && sel_mode == crate::scene::SelectionPaintMode::Active)
         .then(|| visuals.and_then(|v| v.selection_visual.as_ref()))
         .flatten();
     let sel_text_rgba = active_sel
         .and_then(|s| s.color)
         .map_or(text_rgba, resolve_color);
-    let selection_bg = active_sel
-        .and_then(|s| s.background_color.as_ref())
-        .map_or(palette.selection, |bg| {
-            bg.resolve_with_current(sel_text_rgba, || palette.selection, resolve_color)
-        });
+    let selection_bg = match sel_mode {
+        crate::scene::SelectionPaintMode::Hidden => [0, 0, 0, 0],
+        crate::scene::SelectionPaintMode::InactiveWindow => INACTIVE_WINDOW_SELECTION_BG,
+        crate::scene::SelectionPaintMode::Active => active_sel
+            .and_then(|s| s.background_color.as_ref())
+            .map_or(palette.selection, |bg| {
+                bg.resolve_with_current(sel_text_rgba, || palette.selection, resolve_color)
+            }),
+    };
     let mut selection_rects: Vec<KurboRect> = Vec::new();
     for (kind, decoration) in &element.decorations {
         let dec_rect = logical_rect(*decoration);
         match kind {
-            DecorationKind::Selection => selection_rects.push(dec_rect),
+            DecorationKind::Selection if sel_mode != crate::scene::SelectionPaintMode::Hidden => {
+                selection_rects.push(dec_rect);
+            }
             DecorationKind::PreeditUnderline => fill(target, dec_rect, palette.accent),
             _ => {}
         }
@@ -1029,7 +1063,8 @@ fn paint_item(
             target.pop_layer();
         }
     }
-    // 内联 caret：位于自身 `overflow` 裁剪与所属 `EffectNode` 组内，随变换与层叠顺序自然参与合成。
+    // 内联 caret：位于自身 `overflow` 裁剪与所属 `EffectNode` 组内，随变换与层叠顺序自然参与合成；
+    // 轴对齐变换下与 SDF 管线共用物理像素吸附，保证任意 DPI 下边缘锐利且 0-LSB 一致。
     if let Some(caret) = active_caret {
         let caret_current = style
             .text_color()
@@ -1039,8 +1074,29 @@ fn paint_item(
             v.caret_color
                 .resolve_with_current(caret_current, || caret_current, resolve_color)
         });
-        target.set_paint(color(caret_rgba));
-        target.fill_rect(&logical_rect(caret));
+        if caret_rgba[3] > 0 {
+            target.set_paint(color(caret_rgba));
+            let [a, b, c, d, tx, ty] = item_transform.as_coeffs();
+            if b.abs() <= 1e-5 && c.abs() <= 1e-5 && a > 0.0 && d > 0.0 {
+                let snapped = snap_axis_aligned_caret(
+                    caret,
+                    element.caret_clamp_x,
+                    a as f32,
+                    d as f32,
+                    tx as f32,
+                    ty as f32,
+                );
+                let snapped_local = KurboRect::new(
+                    (f64::from(snapped[0]) - tx) / a,
+                    (f64::from(snapped[1]) - ty) / d,
+                    (f64::from(snapped[2]) - tx) / a,
+                    (f64::from(snapped[3]) - ty) / d,
+                );
+                target.fill_rect(&snapped_local);
+            } else {
+                target.fill_rect(&logical_rect(caret));
+            }
+        }
     }
     if pushed_self_clip {
         clip_stack.pop_ephemeral(target);

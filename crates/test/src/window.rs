@@ -151,8 +151,9 @@ impl<'a> TestWindow<'a> {
 
     /// 带修饰键的点击；`Shift` 在文本输入已聚焦时扩展 selection。
     ///
-    /// 与真实宿主相同：按下时从已提交场景算好 caret、词区间与视觉行区间，
-    /// 抬起后的 click 合成按点击次数选择词或行。修饰键同时进入指针输入与
+    /// 与真实宿主相同：按下时从已提交场景算好 caret、词区间与逻辑段落区间，
+    /// 按点击周期（1=单点、2=词、3=段、4=单点）在按下时刻即时应用选区；若抬起
+    /// 合成的 `on:click`/`on:dblclick` 消费事件则回滚。修饰键同时进入指针输入与
     /// 合成 click 的 `ClickEvent::modifiers()`，组件可用它实现 Ctrl 切换与
     /// Shift 范围选择。
     pub fn click_at_with(
@@ -174,8 +175,8 @@ impl<'a> TestWindow<'a> {
                         (None, None)
                     } else {
                         (
-                            caret.and_then(|caret| scene.word_range(node, caret)),
-                            caret.and_then(|caret| scene.line_range(node, caret)),
+                            scene.word_range_at_point(node, point),
+                            scene.paragraph_range_at_point(node, point),
                         )
                     };
                 Some((
@@ -190,7 +191,7 @@ impl<'a> TestWindow<'a> {
             return Err(TestError::NoHit { x, y });
         };
         let path = self.hit_path(x, y)?;
-        self.pointer_dispatch(
+        let mut combined = self.pointer_dispatch(
             zenui::view::PointerEventKind::Down,
             zenui::view::PointerType::Mouse,
             1,
@@ -211,18 +212,22 @@ impl<'a> TestWindow<'a> {
         } else {
             modifiers
         };
-        self.app
-            .runtime_mut()
-            .dispatch_intent(Intent::press_with_pointer(
-                node,
-                hint,
-                press_modifiers,
-                Some(zenui::view::PointerType::Mouse),
-            ))?;
+        let press_report =
+            self.app
+                .runtime_mut()
+                .dispatch_intent(Intent::press_with_pointer_id(
+                    node,
+                    hint,
+                    press_modifiers,
+                    Some(zenui::view::PointerType::Mouse),
+                    Some(1),
+                ))?;
+        combined.merge(press_report);
         if visual == Visual::TextInput && user_select == UserSelectVal::All && !modifiers.shift() {
-            let _ = self.app.runtime_mut().select_all_node(node)?;
+            let select_report = self.app.runtime_mut().select_all_node(node)?;
+            combined.merge(select_report);
         }
-        let report = self.pointer_dispatch(
+        let up_report = self.pointer_dispatch(
             zenui::view::PointerEventKind::Up,
             zenui::view::PointerType::Mouse,
             1,
@@ -233,7 +238,8 @@ impl<'a> TestWindow<'a> {
             path,
             modifiers,
         )?;
-        Ok(report)
+        combined.merge(up_report);
+        Ok(combined)
     }
 
     /// 在逻辑坐标处派发一次鼠标 pointerdown；返回 turn 报告。

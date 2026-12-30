@@ -52,7 +52,7 @@
 | [0048](0048-nested-scroll-containers.md) | 嵌套滚动容器与视口虚拟化 | accepted | 2026-12-01 | supersedes [0010](0010-scroll-is-presentation-state.md), [0011](0011-windowed-for-mounting.md) |
 | [0049](0049-overlay-stacking-and-anchored-placement.md) | Overlay 层、层叠与锚点放置 | accepted | 2026-12-01 | - |
 | [0050](0050-focus-scopes-and-roving-focus.md) | 焦点作用域、模态语义与 roving focus | accepted | 2026-12-01 | - |
-| [0051](0051-text-editor-model.md) | 文本编辑器模型：多行、内部滚动与输入变体 | accepted | 2026-12-01 | - |
+| [0051](0051-text-editor-model.md) | 文本编辑器模型：多行、内部滚动与输入变体 | superseded-in-part | 2026-12-01 | superseded by [0101](0101-text-caret-hittest-and-multiclick-semantics.md) |
 | [0052](0052-renderer-owned-motion-and-paint-effects.md) | Renderer 拥有的动效、阴影与变换 | superseded-in-part | 2026-12-01 | superseded by [0077](0077-paint-groups-and-transform-aware-hit-testing.md), [0079](0079-motion-on-computed-values.md) |
 | [0053](0053-behavior-kernel.md) | 行为内核：显式状态机与命令 | accepted | 2026-12-01 | - |
 | [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | accepted | 2026-12-01 | - |
@@ -102,6 +102,7 @@
 | [0098](0098-dxgi-flip-sequential-dirty-rects-and-low-latency-frame-pacing.md) | DXGI `FLIP_SEQUENTIAL` 零越界局部呈现状态机与低延迟帧调度 | accepted | 2026-12-27 | supersedes [0017](0017-device-loss-recovery.md), [0094](0094-incremental-viewport-resize-and-native-dcomp-sync.md) |
 | [0099](0099-reactive-engine-v2-push-pull-tarjan-scc-and-soa-arenas.md) | 响应式内核 2.0：6 态 Push-Pull、Tarjan 原子 SCC 与安全 SoA 存储 | accepted | 2026-12-27 | supersedes [0036](0036-user-closure-panic-containment.md), [0037](0037-data-positions-read-sources-and-once.md) |
 | [0100](0100-scrollbar-drag-fast-path-and-pointer-consumption.md) | 滚动条 thumb 拖动输入快路径、客户区 `WM_POINTER*` 消费与流式批处理预算 | accepted | 2026-12-28 | supersedes [0010](0010-scroll-is-presentation-state.md) |
+| [0101](0101-text-caret-hittest-and-multiclick-semantics.md) | 文本光标指标、垂直优先命中与多击选段契约 | accepted | 2026-12-30 | supersedes [0051](0051-text-editor-model.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |
