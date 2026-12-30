@@ -990,8 +990,8 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
             se11,
             None,
         );
-        // Post-extension starts at `x_tan = 275.0` (`f_mid = 0.5`), Top `HLine` resets phase to `0.0`
-        // (ON `[0, 300]`), so `x ∈ [275..500]` lies inside the first Top dash (`d ∈ [0, 225] < 300`):
+        // Post-extension starts at `x_tan = 392.857` (`f_mid = 160/210 = 0.7619`), Top `HLine` resets
+        // phase to `0.0` (ON `[0, 300]`), so `x ∈ [393..500]` lies inside the first Top dash (`d ∈ [0, 107.14]`):
         assert!(
             p_tl_wrap.winding((420.0, 100.5).into()) >= 1,
             "TL wrap {box_w}x260 missed active top overhang"
@@ -1027,6 +1027,30 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert_eq!(p_bnb_opp.winding((2850.0, 25.0).into()), 0);
     assert!(p_bnb_opp.winding((2850.0, 10.0).into()) >= 1);
 
+    //      * `SCOOP` 1-segment `KAPPA` cubic radial overshoot (`+2.73e-4 * r`) must disable `pad` before
+    //        cross-hole bleed into BR's scoop dash gap (`8140x8040 w=20 TL=(8120,8020) se(1.0001) + BR scoop`):
+    let se10001_scoop = CornerShapes {
+        top_left: CornerShapeVal::from_f64(1.0001),
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::SCOOP,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_scoop_kappa = build_unified(
+        8140.0,
+        8040.0,
+        20.0,
+        [
+            (8120.0, 8020.0),
+            (0.0, 0.0),
+            (8105.784271, 8005.784271),
+            (0.0, 0.0),
+        ],
+        se10001_scoop,
+        None,
+    );
+    assert_eq!(p_scoop_kappa.winding((5424.93, 476.72).into()), 0);
+    assert!(p_scoop_kappa.winding((5424.93, 468.0).into()) >= 1);
+
     //    - Adjacent corner surviving `mid` and collapsing on `inner` (extending `M_ext` onto adjacent corner
     //      and keeping `x_dom = x_lim` / `y_dom = y_lim`, including `k == 1` TR wrap onto TL):
     let se105_tr_scoop = CornerShapes {
@@ -1059,7 +1083,78 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         sq_tr_scoop,
         None,
     );
-    assert!(p_adj_collapse_2.winding((103.5, 104.5).into()) >= 1);
+    // Probes strictly inside TL's ring_clip and strictly beyond BOTH TL & TR Part A (`d_mid > 50.0`):
+    assert!(p_adj_collapse_2.winding((101.5, 115.0).into()) >= 1);
+    assert!(p_adj_collapse_2.winding((100.2, 140.0).into()) >= 1);
+
+    //      * Adjacent concave `NOTCH` entering `ext_cubics` opposite to `Q` (`400x456 w=112 TR NOTCH + BR sq`
+    //        and scaled `800x912`): must not emit a bogus cross-gap wedge into TR's dash gap;
+    let tr_notch_br_sq = CornerShapes {
+        top_left: CornerShapeVal::ROUND,
+        top_right: CornerShapeVal::NOTCH,
+        bottom_right: CornerShapeVal::SQUIRCLE,
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_adj_notch_opp = build_unified(
+        400.0,
+        456.0,
+        112.0,
+        [(0.0, 0.0), (260.0, 415.0), (260.0, 170.0), (0.0, 0.0)],
+        tr_notch_br_sq,
+        None,
+    );
+    assert_eq!(p_adj_notch_opp.winding((285.0, 342.0).into()), 0);
+    assert_eq!(p_adj_notch_opp.winding((282.0, 342.0).into()), 0);
+    let p_adj_notch_opp_2x = build_unified(
+        800.0,
+        912.0,
+        224.0,
+        [(0.0, 0.0), (520.0, 830.0), (520.0, 340.0), (0.0, 0.0)],
+        tr_notch_br_sq,
+        None,
+    );
+    assert_eq!(p_adj_notch_opp_2x.winding((560.0, 685.0).into()), 0);
+
+    //      * `mono_g == false` on adjacent-corner extension must still use exact `SmoothQ` (zero `-1` slivers):
+    //        `322x439 w=45 TR=(266,179) se(1.2) + BR=(15,260) se(-2.0)` & `190.4x456.3 w=56.1`;
+    let tr_se12_br_neg2 = CornerShapes {
+        top_left: CornerShapeVal::ROUND,
+        top_right: CornerShapeVal::from_f64(1.2),
+        bottom_right: CornerShapeVal::from_f64(-2.0),
+        bottom_left: CornerShapeVal::ROUND,
+    };
+    let p_mono_g_false = build_unified(
+        322.0,
+        439.0,
+        45.0,
+        [(0.0, 0.0), (266.0, 179.0), (15.0, 260.0), (0.0, 0.0)],
+        tr_se12_br_neg2,
+        None,
+    );
+    assert!(p_mono_g_false.winding((275.1368, 167.6740).into()) >= 0);
+    for x in (270..=285).step_by(2) {
+        for y in (160..=180).step_by(2) {
+            assert!(
+                p_mono_g_false.winding((x as f64 + 0.25, y as f64 + 0.25).into()) >= 0,
+                "322x439 mono_g_false negative winding at ({x}, {y})"
+            );
+        }
+    }
+    let multi_concave_adj = CornerShapes {
+        top_left: CornerShapeVal::SQUIRCLE,
+        top_right: CornerShapeVal::from_f64(-2.0),
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::from_f64(5.0),
+    };
+    let p_multi_adj = build_unified(
+        190.4,
+        456.3,
+        56.1,
+        [(80.5, 197.6), (158.7, 74.3), (0.0, 0.0), (131.5, 135.7)],
+        multi_concave_adj,
+        None,
+    );
+    assert!(p_multi_adj.winding((57.85, 78.39).into()) >= 0);
 
     let sq_tr_bevel = CornerShapes {
         top_left: CornerShapeVal::SQUIRCLE,
@@ -1131,6 +1226,7 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         None,
     );
     assert_eq!(p_dom_cap_2.winding((157.5, 355.0).into()), 0);
+    assert!(p_dom_cap_2.winding((205.0, 260.0).into()) >= 1);
 
     //      * Unified smooth `SmoothQ` normal cut (`297x157 w=56.9 TL=(137,69) se(1.2) + BL=(141,65) notch`):
     //        zero CCW negative-winding slivers along the inner boundary;
@@ -1148,6 +1244,7 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         se12_bl_notch,
         None,
     );
+    assert!(p_smooth_q.winding((160.0, 28.0).into()) >= 1);
     for x in (56..=140).step_by(2) {
         for y in (56..=72).step_by(2) {
             assert!(
@@ -1292,9 +1389,10 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     }
 
     //      * Tiny `0 < i_x0 < pad` must not collapse `i_x` to zero:
-    //        `400x400 w=40 TL=(45, 45) se(3)` at `0.25x` scale (`pad = 6.0 > i_x0 = 5.0`), where `Q_0`
-    //        clears Part A by `0.68 px`; TL has a gap on `[0, 10)` (left arm, `y > x`) and is active on
-    //        `[10, 44.9]` (top arm, `x > y`), so `(40.684, 40.225)` stays `>= 1` while gap `(40.225, 40.684)` stays `== 0`.
+    //        `400x400 w=40 TL=(45, 45) se(3)` at `0.25x` scale (raw `pad = 6.0 > i_x0 = 5.0`, clamped to
+    //        `0.9 * i_x0 = 4.5`): probes clear Part A by `0.225 px`; TL has a gap on `[0, 10)` (left arm,
+    //        `y > x`) and is active on `[10, 46.74]` (top arm, `x > y`), so `(40.684, 40.225)` stays `>= 1`
+    //        while gap `(40.225, 40.684)` stays `== 0`.
     let scale_quarter = PaintScale::from_affine(Affine::scale(0.25));
     let p_tiny_ix_scaled = build_unified_scaled(
         400.0,

@@ -478,14 +478,17 @@ fn append_corner_superellipse_supplements(
     let adj_post = (k + 1) % 4;
     let ext_pre_straight = need_pre.min(pre_edge_len);
     let ext_post_straight = need_post.min(post_edge_len);
+    let has_pre_adj = need_pre > pre_edge_len + 1e-9 && !corner_ranges[adj_pre].is_empty();
+    let has_post_adj = need_post > post_edge_len + 1e-9 && !corner_ranges[adj_post].is_empty();
     let mut pre_segs: Vec<(CubicBez, f64)> = Vec::new();
-    if need_pre > pre_edge_len + 1e-9 {
+    if has_pre_adj {
         for piece in &pieces[corner_ranges[adj_pre].clone()] {
             if let Some(cb) = piece_to_cubic(piece) {
                 pre_segs.push((cb, cb.arclen(DASH_ACCURACY)));
             }
         }
     }
+    let pre_adj_count = pre_segs.len();
     if ext_pre_straight > 1e-9 {
         let pre_pt = if k == 0 || k == 2 {
             to_screen_corner(outer_rect, k, half, y_tan + ext_pre_straight)
@@ -508,6 +511,11 @@ fn append_corner_superellipse_supplements(
             acc += len;
             ext_cum.push(acc);
         }
+        // 将 `adj_pre -> pre_straight` 交界点精确钉在 `-ext_pre_straight`（消去 1-ULP 累加漂移，
+        // 使 `k == 1` 跨 `s = -start_s` 的折返切点在 `locate_on_cubics` 精确命中顶边切线）。
+        if pre_adj_count > 0 && ext_pre_straight > 1e-9 {
+            ext_cum[pre_adj_count] = -ext_pre_straight;
+        }
         if let Some(last) = ext_cum.last_mut() {
             *last = 0.0;
         }
@@ -528,7 +536,7 @@ fn append_corner_superellipse_supplements(
         post_acc += ext_post_straight;
         ext_cum.push(post_acc);
     }
-    if need_post > post_edge_len + 1e-9 {
+    if has_post_adj {
         for piece in &pieces[corner_ranges[adj_post].clone()] {
             if let Some(cb) = piece_to_cubic(piece) {
                 let len = cb.arclen(DASH_ACCURACY);
@@ -580,6 +588,8 @@ fn append_corner_superellipse_supplements(
             k,
             &ext_cubics,
             &ext_cum,
+            total_k,
+            has_pre_adj || has_post_adj,
             hole_w,
             hole_h,
             i_x0,
@@ -645,9 +655,10 @@ struct BoundedInnerDomain {
     s_hi: f64,
     x_dom: f64,
     y_dom: f64,
-    /// 裁剪至 `[0, x_dom] × [0, y_dom] ∩ vis_m` 的延伸中心线折线及其精确弧长。
+    /// 裁剪至 `[0, x_dom] × [0, y_dom] ∩ vis_m` 的延伸中心线折线、精确弧长与视口裁断跳变段下标。
     m_pts: Vec<Point>,
     m_s: Vec<f64>,
+    m_gaps: Vec<usize>,
     /// 解耦构造并裁至 `[0, x_dom] × [0, y_dom] ∩ vis_q` 的精确内超椭圆三次段。
     q_cubics: Vec<CubicBez>,
     /// 与 `q_cubics` 对应的采样点、参数 `(cubic_idx, t)` 及其单调最近中心线弧长 `q_s`。
@@ -667,6 +678,8 @@ fn build_bounded_inner_domain(
     k: usize,
     ext_cubics: &[CubicBez],
     ext_cum: &[f64],
+    total_k: f64,
+    has_adj_ext: bool,
     hole_w: f64,
     hole_h: f64,
     i_x0: f64,
@@ -771,6 +784,7 @@ fn build_bounded_inner_domain(
     let mut s_hi = f64::NEG_INFINITY;
     let mut m_pts = Vec::with_capacity(ext_cubics.len() * 4 + 2);
     let mut m_s = Vec::with_capacity(ext_cubics.len() * 4 + 2);
+    let mut m_gaps = Vec::new();
     for (idx, &cb) in ext_cubics.iter().enumerate() {
         let Some((ta, tb)) = clip_cubic_local_and_screen(outer_rect, k, cb, x_dom, y_dom, vis_m)
         else {
@@ -787,10 +801,19 @@ fn build_bounded_inner_domain(
         } else {
             cb
         };
+        if sub.p0.distance(sub.p3) <= 1e-9 {
+            continue;
+        }
         let seg_end = seg_start + sub.arclen(DASH_ACCURACY);
         s_lo = s_lo.min(seg_start);
         s_hi = s_hi.max(seg_end);
+        // 邻角顺延形成 U 形折回且被 `vis_m` 裁断为两段时，保留第二段入口 `sub.p0` 并登记跳变段 `m_gaps`，
+        // 防止跨视口直连在投影与中轴判定中形成伪斜线段。
         if m_pts.is_empty() {
+            m_pts.push(sub.p0);
+            m_s.push(seg_start);
+        } else if m_pts.last().expect("non-empty").distance(sub.p0) > 1e-6 {
+            m_gaps.push(m_pts.len() - 1);
             m_pts.push(sub.p0);
             m_s.push(seg_start);
         }
@@ -808,26 +831,82 @@ fn build_bounded_inner_domain(
         return None;
     }
 
-    // 沿 `Q` 的单调最近中心线弧长 `s*(q)` 由三角不等式保证单调非减；
-    // 单调游标每步完整扫描后缀 `m_cursor..seg_count`（最坏 `O(|Q| · |M|)`，保证跨中轴线阶跃绝不漏检），
+    // 沿 `Q` 计算最近中心线弧长 `s*(q)`（存在邻角顺延时全扫描 `0..seg_count` 以完整捕捉反向折回），
     // 并同步检查 `Q` 是否因邻角凹缺口压小内圆角而越至 `M_ext` 外侧。
-    let mut q_s = Vec::with_capacity(q_pts.len());
-    let mut mono_s = s_lo;
-    let mut m_cursor = 0usize;
+    let half = w * 0.5;
+    let mut raw_s = Vec::with_capacity(q_pts.len());
+    let mut raw_dist2 = Vec::with_capacity(q_pts.len());
     let mut use_exact_q = true;
+    let mut non_monotone = false;
+    let mut prev_raw = f64::NEG_INFINITY;
+    let mut m_cursor = 0usize;
     for q in &mut q_pts {
-        let (s, best_seg, proj, signed_in) = closest_arclen_from(&m_pts, &m_s, *q, m_cursor);
+        let start = if has_adj_ext { 0 } else { m_cursor };
+        let (s, best_seg, proj, signed_in) = closest_arclen_from(&m_pts, &m_s, &m_gaps, *q, start);
+        let s_clamped = s.clamp(s_lo, s_hi);
+        let d2 = (*q - proj).hypot2();
+        if s_clamped < prev_raw - 1e-2 {
+            non_monotone = true;
+        }
+        prev_raw = s_clamped;
+        raw_s.push(s_clamped);
+        raw_dist2.push(d2);
         m_cursor = best_seg.saturating_sub(1);
-        mono_s = mono_s.max(s.clamp(s_lo, s_hi));
-        q_s.push(mono_s);
         if signed_in < -1e-6 {
             use_exact_q = false;
             *q = proj;
         }
     }
+    let mut lo_idx = 0usize;
+    let mut hi_idx = q_pts.len() - 1;
+    if non_monotone {
+        // 仅当相邻凹角（如 `notch` / 高阶凹超椭圆）反向进入域内并截持 `Q` 时会出现 `s*(q)` 倒退；
+        // 凡倒退落于 `Part A` 半宽内的端段已由 `Part A` 完整主导，裁去倒退端段保持剩余域严格单调。
+        let half2 = (half + 1e-4) * (half + 1e-4);
+        while lo_idx < hi_idx && raw_s[lo_idx] < 0.0 && raw_dist2[lo_idx] <= half2 {
+            lo_idx += 1;
+        }
+        while hi_idx > lo_idx && raw_s[hi_idx] > total_k && raw_dist2[hi_idx] <= half2 {
+            hi_idx -= 1;
+        }
+        let rem_max_d2 = raw_dist2[lo_idx..=hi_idx]
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        if hi_idx <= lo_idx || rem_max_d2 <= half2 {
+            return None;
+        }
+        for i in (lo_idx + 1)..=hi_idx {
+            if raw_s[i] < raw_s[i - 1] - 1e-2 {
+                return None;
+            }
+        }
+    }
+    if lo_idx > 0 || hi_idx + 1 < q_pts.len() {
+        q_pts = q_pts[lo_idx..=hi_idx].to_vec();
+        q_params = q_params[lo_idx..=hi_idx].to_vec();
+        raw_s = raw_s[lo_idx..=hi_idx].to_vec();
+    }
+    let mut q_s = Vec::with_capacity(raw_s.len());
+    let mut mono_s = s_lo;
+    for s in raw_s {
+        mono_s = mono_s.max(s);
+        q_s.push(mono_s);
+    }
     if use_exact_q {
-        for &cb in &q_cubics {
-            if closest_arclen_from(&m_pts, &m_s, cb.eval(0.5), 0).3 < -1e-6 {
+        for win in q_params.windows(2) {
+            let cidx = win[1].0;
+            let t0 = if win[0].0 == cidx { win[0].1 } else { 0.0 };
+            let t1 = win[1].1;
+            if closest_arclen_from(
+                &m_pts,
+                &m_s,
+                &m_gaps,
+                q_cubics[cidx].eval(0.5 * (t0 + t1)),
+                0,
+            )
+            .3 < -1e-6
+            {
                 use_exact_q = false;
                 break;
             }
@@ -841,6 +920,7 @@ fn build_bounded_inner_domain(
         y_dom,
         m_pts,
         m_s,
+        m_gaps,
         q_cubics,
         q_pts,
         q_params,
@@ -910,6 +990,11 @@ fn append_inner_ribbon(
     let s_ia = s_a.max(dom.s_lo);
     let s_ib = s_b.min(dom.s_hi);
     if s_ib <= s_ia + seg_eps {
+        return;
+    }
+    // 活跃虚段完全落在 `Q` 的最近弧长像 `[q_s[0], q_s[last]]` 之外时，说明 `Q` 上没有任何点归属该虚段，
+    // 直接跳过以防端点钳位拉出跨缝伪多边形。
+    if s_ib <= dom.q_s[0] + seg_eps || s_ia >= *dom.q_s.last().expect("non-empty") - seg_eps {
         return;
     }
     let (ia, _) = eval_polyline_at_s(&dom.m_pts, &dom.m_s, s_ia);
@@ -1151,27 +1236,69 @@ fn medial_corner_pt(
     let mut ray_hit: Option<((usize, f64), Point, f64)> = None;
     let mut ray_q: Option<f64> = None;
     if dom.use_exact_q && !dom.q_cubics.is_empty() {
-        let dq = dom.q_cubics.last().expect("non-empty").p3 - dom.q_cubics[0].p0;
+        let p_first = dom.q_params[0];
+        let p_last = *dom.q_params.last().expect("non-empty");
+        let q_first = dom.q_pts[0];
+        let q_last = *dom.q_pts.last().expect("non-empty");
+        let dq = q_last - q_first;
         let mono_g = dq.x * t_vec.x >= -1e-12 && dq.y * t_vec.y >= -1e-12;
+        let g = |p: Point| (p - m_pt).dot(t_vec);
         if mono_g {
-            let g = |p: Point| (p - m_pt).dot(t_vec);
-            if g(dom.q_cubics[0].p0) <= 1e-9
-                && g(dom.q_cubics.last().expect("non-empty").p3) >= -1e-9
-            {
+            if g(q_first) <= 1e-9 && g(q_last) >= -1e-9 {
                 let p_hit = find_cubics_normal_crossing(&dom.q_cubics, m_pt, t_vec);
-                let hit = eval_cubic_param(&dom.q_cubics, p_hit);
-                let lam = (hit - m_pt).dot(n_in);
-                if lam >= -1e-9 {
-                    let clamped = lam.max(0.0);
-                    ray_q = Some(clamped);
-                    ray_hit = Some((p_hit, hit, clamped));
+                if !param_strictly_less(p_hit, p_first) && !param_strictly_less(p_last, p_hit) {
+                    let hit = eval_cubic_param(&dom.q_cubics, p_hit);
+                    let lam = (hit - m_pt).dot(n_in);
+                    if lam >= -1e-9 {
+                        let clamped = lam.max(0.0);
+                        ray_q = Some(clamped);
+                        ray_hit = Some((p_hit, hit, clamped));
+                    }
                 }
             }
-        } else {
-            ray_q = ray_polyline_crossing(&dom.q_pts, m_pt, n_in);
+        } else if let Some((lam_approx, seg_idx)) = ray_polyline_crossing(&dom.q_pts, m_pt, n_in) {
+            // 邻角顺延上切向翻转（`mono_g == false`）时，在命中的折线段对应三次区间上精确二分
+            // 交点参数 `p_hit`，与 `mono_g == true` 统一返回 `MedialCut::SmoothQ`，彻底消除弦高偏差与反绕细条。
+            let cidx = dom.q_params[seg_idx + 1].0;
+            let t_lo = if dom.q_params[seg_idx].0 == cidx {
+                dom.q_params[seg_idx].1
+            } else {
+                0.0
+            };
+            let t_hi = dom.q_params[seg_idx + 1].1;
+            let cb = dom.q_cubics[cidx];
+            let g_lo = g(cb.eval(t_lo));
+            let g_hi = g(cb.eval(t_hi));
+            let t_star = if g_lo * g_hi <= 1e-18 {
+                let (mut a, mut b) = (t_lo, t_hi);
+                let inc = g_hi >= g_lo;
+                for _ in 0..44 {
+                    let mid = 0.5 * (a + b);
+                    let gm = g(cb.eval(mid));
+                    if (inc && gm < 0.0) || (!inc && gm > 0.0) {
+                        a = mid;
+                    } else {
+                        b = mid;
+                    }
+                }
+                0.5 * (a + b)
+            } else if g_lo.abs() <= g_hi.abs() {
+                t_lo
+            } else {
+                t_hi
+            };
+            let hit = cb.eval(t_star);
+            let lam = (hit - m_pt).dot(n_in);
+            if lam >= -1e-9 {
+                let clamped = lam.max(0.0);
+                ray_q = Some(clamped);
+                ray_hit = Some(((cidx, t_star), hit, clamped));
+            } else {
+                ray_q = Some(lam_approx);
+            }
         }
-    } else {
-        ray_q = ray_polyline_crossing(&dom.q_pts, m_pt, n_in);
+    } else if let Some((lam, _)) = ray_polyline_crossing(&dom.q_pts, m_pt, n_in) {
+        ray_q = Some(lam);
     }
 
     let dist_q = m_pt.distance(q_pt);
@@ -1181,7 +1308,7 @@ fn medial_corner_pt(
     }
     let cut_seg = dom.m_s.partition_point(|&v| v < s_cut).saturating_sub(1);
     let medial_tol = (hi * 1e-5).min(1e-4);
-    if min_dist_for_medial(&dom.m_pts, cut_seg, m_pt + n_in * hi) >= hi - medial_tol {
+    if min_dist_for_medial(&dom.m_pts, &dom.m_gaps, cut_seg, m_pt + n_in * hi) >= hi - medial_tol {
         if let Some((p_hit, hit, lam)) = ray_hit
             && lam <= dom_hi + 1e-9
         {
@@ -1198,7 +1325,9 @@ fn medial_corner_pt(
     let mut lo = 0.0_f64;
     for _ in 0..22 {
         let mid = 0.5 * (lo + hi);
-        if min_dist_for_medial(&dom.m_pts, cut_seg, m_pt + n_in * mid) >= mid - medial_tol {
+        if min_dist_for_medial(&dom.m_pts, &dom.m_gaps, cut_seg, m_pt + n_in * mid)
+            >= mid - medial_tol
+        {
             lo = mid;
         } else {
             hi = mid;
@@ -1231,7 +1360,7 @@ fn eval_q_star(dom: &BoundedInnerDomain, s: f64) -> (usize, (usize, f64), Point)
         let cb = dom.q_cubics[cidx];
         for _ in 0..20 {
             let t_mid = 0.5 * (t_lo + t_hi);
-            if closest_arclen_on_polyline(&dom.m_pts, &dom.m_s, cb.eval(t_mid)) < s {
+            if closest_arclen_on_polyline(&dom.m_pts, &dom.m_s, &dom.m_gaps, cb.eval(t_mid)) < s {
                 t_lo = t_mid;
             } else {
                 t_hi = t_mid;
@@ -1249,7 +1378,7 @@ fn eval_q_star(dom: &BoundedInnerDomain, s: f64) -> (usize, (usize, f64), Point)
     let mut t_hi = 1.0_f64;
     for _ in 0..18 {
         let t_mid = 0.5 * (t_lo + t_hi);
-        if closest_arclen_on_polyline(&dom.m_pts, &dom.m_s, a.lerp(b, t_mid)) < s {
+        if closest_arclen_on_polyline(&dom.m_pts, &dom.m_s, &dom.m_gaps, a.lerp(b, t_mid)) < s {
             t_lo = t_mid;
         } else {
             t_hi = t_mid;

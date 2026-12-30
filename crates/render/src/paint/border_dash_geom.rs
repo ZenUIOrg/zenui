@@ -98,8 +98,15 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
     if i_x <= 1e-12 || i_y <= 1e-12 {
         return true;
     }
-    // 覆盖两侧 20 段 G¹ 超椭圆三次逼近的最大径向误差（各自 < 2e-5 * r，合计 < 4e-5 * r）及浮点余量。
-    let margin = (i_x0.max(i_y0).max(opp_rx).max(opp_ry) * 5e-5).max(1e-3);
+    // 覆盖两侧贝塞尔逼近的最大径向误差：20 段 G¹ 超椭圆 < 2e-5 * r，1 段 KAPPA `scoop` < 2.73e-4 * r。
+    let k_err = i_x0.max(i_y0) * 3e-5;
+    let opp_err = opp_rx.max(opp_ry)
+        * if opp_shape == CornerShapeVal::SCOOP {
+            3e-4
+        } else {
+            3e-5
+        };
+    let margin = (k_err + opp_err).max(1e-3);
 
     if opp_shape.is_convex() {
         let x_lo = (hole_w - opp_rx).max(0.0);
@@ -241,9 +248,6 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
 
     let mut iters = 0usize;
     while let Some(iv) = heap.pop() {
-        if iv.lb >= margin {
-            return false;
-        }
         let mid = 0.5 * (iv.ta + iv.tb);
         if delta(mid) < margin {
             return true;
@@ -272,10 +276,14 @@ pub(super) fn padded_inner_curve_intrudes_opposite(
     false
 }
 
-/// 求射线 `m_pt + lam * n_in`（`lam >= 0`）与折线 `q_pts` 的最近交点参数 `lam`。
-pub(super) fn ray_polyline_crossing(q_pts: &[Point], m_pt: Point, n_in: Vec2) -> Option<f64> {
-    let mut best: Option<f64> = None;
-    for seg in q_pts.windows(2) {
+/// 求射线 `m_pt + lam * n_in`（`lam >= 0`）与折线 `q_pts` 的最近交点参数及命中段下标 `(lam, seg_idx)`。
+pub(super) fn ray_polyline_crossing(
+    q_pts: &[Point],
+    m_pt: Point,
+    n_in: Vec2,
+) -> Option<(f64, usize)> {
+    let mut best: Option<(f64, usize)> = None;
+    for (seg_idx, seg) in q_pts.windows(2).enumerate() {
         let s = seg[1] - seg[0];
         let denom = s.cross(n_in);
         if denom.abs() <= 1e-12 {
@@ -286,8 +294,8 @@ pub(super) fn ray_polyline_crossing(q_pts: &[Point], m_pt: Point, n_in: Vec2) ->
         let u = n_in.cross(r) / denom;
         if (-1e-9..=1.0 + 1e-9).contains(&u) && lam >= -1e-9 {
             let clamped = lam.max(0.0);
-            if best.is_none_or(|b| clamped < b) {
-                best = Some(clamped);
+            if best.is_none_or(|(b, _)| clamped < b) {
+                best = Some((clamped, seg_idx));
             }
         }
     }
@@ -407,17 +415,44 @@ pub(super) fn visible_arclen_range(
     (lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
 }
 
-/// 求点 `p` 到 `m_pts` 的中轴判定距离：全部顶点均严格落在光滑凸曲线 `M` 上（零内凹弦高），
-/// 同时对非邻接直段（`i` 不在 `cut_seg ± 2`）做线段投影，兼顾高阶直臂精确距离与近切点零折线误触发。
-pub(super) fn min_dist_for_medial(m_pts: &[Point], cut_seg: usize, p: Point) -> f64 {
+/// 求点 `p` 到 `m_pts` 的中轴判定距离：全部顶点均严格落在光滑曲线 `M` 上（零内凹弦高），
+/// 同时对非邻接非断开直段做线段投影，仅在连续光滑段（`cos θ >= 0.95`）上跳过 `cut_seg ± 2`，
+/// 遇 `C⁰` 邻角折点或视口裁断跳变 `m_gaps` 立刻停止跳过，确保邻角长直臂绝不被忽略且视口跳变不形成伪连线。
+pub(super) fn min_dist_for_medial(
+    m_pts: &[Point],
+    m_gaps: &[usize],
+    cut_seg: usize,
+    p: Point,
+) -> f64 {
     let mut best_d2 = f64::INFINITY;
     for &v in m_pts {
         best_d2 = best_d2.min((p - v).hypot2());
     }
-    let skip_lo = cut_seg.saturating_sub(2);
-    let skip_hi = cut_seg.saturating_add(2);
-    for i in 0..m_pts.len().saturating_sub(1) {
-        if (skip_lo..=skip_hi).contains(&i) {
+    let seg_count = m_pts.len().saturating_sub(1);
+    let is_smooth_joint = |v_idx: usize| -> bool {
+        if v_idx == 0
+            || v_idx >= seg_count
+            || m_gaps.contains(&(v_idx - 1))
+            || m_gaps.contains(&v_idx)
+        {
+            return false;
+        }
+        let d0 = m_pts[v_idx] - m_pts[v_idx - 1];
+        let d1 = m_pts[v_idx + 1] - m_pts[v_idx];
+        let l0 = d0.hypot();
+        let l1 = d1.hypot();
+        l0 > 1e-12 && l1 > 1e-12 && d0.dot(d1) >= 0.95 * l0 * l1
+    };
+    let mut skip_lo = cut_seg;
+    while skip_lo > cut_seg.saturating_sub(2) && is_smooth_joint(skip_lo) {
+        skip_lo -= 1;
+    }
+    let mut skip_hi = cut_seg;
+    while skip_hi < (cut_seg + 2).min(seg_count.saturating_sub(1)) && is_smooth_joint(skip_hi + 1) {
+        skip_hi += 1;
+    }
+    for i in 0..seg_count {
+        if (skip_lo..=skip_hi).contains(&i) || m_gaps.contains(&i) {
             continue;
         }
         let a = m_pts[i];
@@ -434,15 +469,21 @@ pub(super) fn min_dist_for_medial(m_pts: &[Point], cut_seg: usize, p: Point) -> 
     best_d2.sqrt()
 }
 
-/// 求点 `q` 在折线 `(pts, s_vals)` 上的精确最近投影弧长。
-pub(super) fn closest_arclen_on_polyline(pts: &[Point], s_vals: &[f64], q: Point) -> f64 {
-    closest_arclen_from(pts, s_vals, q, 0).0
+/// 求点 `q` 在折线 `(pts, s_vals)` 上的精确最近投影弧长（跳过视口裁断跳变段 `gaps`）。
+pub(super) fn closest_arclen_on_polyline(
+    pts: &[Point],
+    s_vals: &[f64],
+    gaps: &[usize],
+    q: Point,
+) -> f64 {
+    closest_arclen_from(pts, s_vals, gaps, q, 0).0
 }
 
 /// 从 `start_seg` 起求点 `q` 在折线 `(pts, s_vals)` 上的最近投影弧长、命中段索引、投影点与有符号内侧距离。
 pub(super) fn closest_arclen_from(
     pts: &[Point],
     s_vals: &[f64],
+    gaps: &[usize],
     q: Point,
     start_seg: usize,
 ) -> (f64, usize, Point, f64) {
@@ -453,6 +494,9 @@ pub(super) fn closest_arclen_from(
     let mut best_proj = pts[best_seg];
     let mut best_signed_in = 0.0_f64;
     for i in start_seg.min(seg_count)..seg_count {
+        if gaps.contains(&i) {
+            continue;
+        }
         let a = pts[i];
         let b = pts[i + 1];
         let ab = b - a;
