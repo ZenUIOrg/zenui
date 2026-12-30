@@ -609,9 +609,301 @@ fn straight_edge_dash_len_1d(
     return clamp(acc, 0.0, q1 - q0);
 }
 
+// 精确点态虚线归属判断：`s_val ∈ [0, total_perim]` 时按 `period` 取余并与 `dash_len` 比较。
+fn dash_point_on(s_val: f32, total_perim: f32, dash_len: f32, period: f32) -> bool {
+    let s = clamp(s_val, 0.0, total_perim);
+    let ph = s - floor(s / period) * period;
+    return ph < dash_len;
+}
+
+// 精确判断子像素点 `q` 是否落于圆角/凸超椭圆边界内（`q` 已通过矩形外盒校验）。
+fn point_in_superellipse_box(
+    q: vec2<f32>,
+    rect: vec4<f32>,
+    rx: vec4<f32>,
+    ry: vec4<f32>,
+    corner_p: vec4<f32>,
+) -> bool {
+    if q.x < rect.x || q.x > rect.z || q.y < rect.y || q.y > rect.w {
+        return false;
+    }
+    if rx.x > 1e-5 && ry.x > 1e-5 && corner_p.x > 0.5 {
+        let dx = rect.x + rx.x - q.x;
+        let dy = rect.y + ry.x - q.y;
+        if dx > 0.0 && dy > 0.0
+            && (safe_pow_pos(dx / rx.x, corner_p.x) + safe_pow_pos(dy / ry.x, corner_p.x)) > 1.0
+        {
+            return false;
+        }
+    }
+    if rx.y > 1e-5 && ry.y > 1e-5 && corner_p.y > 0.5 {
+        let dx = q.x - (rect.z - rx.y);
+        let dy = rect.y + ry.y - q.y;
+        if dx > 0.0 && dy > 0.0
+            && (safe_pow_pos(dx / rx.y, corner_p.y) + safe_pow_pos(dy / ry.y, corner_p.y)) > 1.0
+        {
+            return false;
+        }
+    }
+    if rx.z > 1e-5 && ry.z > 1e-5 && corner_p.z > 0.5 {
+        let dx = q.x - (rect.z - rx.z);
+        let dy = q.y - (rect.w - ry.z);
+        if dx > 0.0 && dy > 0.0
+            && (safe_pow_pos(dx / rx.z, corner_p.z) + safe_pow_pos(dy / ry.z, corner_p.z)) > 1.0
+        {
+            return false;
+        }
+    }
+    if rx.w > 1e-5 && ry.w > 1e-5 && corner_p.w > 0.5 {
+        let dx = rect.x + rx.w - q.x;
+        let dy = q.y - (rect.w - ry.w);
+        if dx > 0.0 && dy > 0.0
+            && (safe_pow_pos(dx / rx.w, corner_p.w) + safe_pow_pos(dy / ry.w, corner_p.w)) > 1.0
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 精确点态评估：返回 `vec2(in_ring, in_dash_and_ring)`（全零数组、单次 `superellipse_corner_steiner` 调用）。
+fn sample_dashed_ring_point(
+    q: vec2<f32>,
+    bounds: vec4<f32>,
+    clip_rect: vec4<f32>,
+    outer_rx: vec4<f32>,
+    outer_ry: vec4<f32>,
+    inner_rx: vec4<f32>,
+    inner_ry: vec4<f32>,
+    corner_p: vec4<f32>,
+    corner_arclens: vec4<f32>,
+    w: f32,
+    anchors_x: vec4<f32>,
+    anchors_y: vec4<f32>,
+    s_starts: vec4<f32>,
+    s_edges: vec4<f32>,
+    total_perim: f32,
+    dash_len: f32,
+    period: f32,
+    r_flags: vec4<u32>,
+    miter_flags: vec4<u32>,
+) -> vec2<f32> {
+    if q.x < clip_rect.x || q.x > clip_rect.z || q.y < clip_rect.y || q.y > clip_rect.w {
+        return vec2<f32>(0.0, 0.0);
+    }
+    if !point_in_superellipse_box(q, bounds, outer_rx, outer_ry, corner_p) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let inner_rect = vec4<f32>(bounds.x + w, bounds.y + w, bounds.z - w, bounds.w - w);
+    if inner_rect.z > inner_rect.x && inner_rect.w > inner_rect.y {
+        if point_in_superellipse_box(q, inner_rect, inner_rx, inner_ry, corner_p) {
+            return vec2<f32>(0.0, 0.0);
+        }
+    }
+
+    var bk = -1;
+    var bex = -1e-4;
+    if r_flags.x != 0u && q.x <= anchors_x.x && q.y <= anchors_y.x {
+        let ex = corner_claim_excess(anchors_x.x - q.x, anchors_y.x - q.y, inner_rx.x, inner_ry.x, corner_p.x);
+        if ex > bex {
+            bex = ex;
+            bk = 0;
+        }
+    }
+    if r_flags.y != 0u && q.x >= anchors_x.y && q.y <= anchors_y.y {
+        let ex = corner_claim_excess(q.x - anchors_x.y, anchors_y.y - q.y, inner_rx.y, inner_ry.y, corner_p.y);
+        if ex > bex {
+            bex = ex;
+            bk = 1;
+        }
+    }
+    if r_flags.z != 0u && q.x >= anchors_x.z && q.y >= anchors_y.z {
+        let ex = corner_claim_excess(q.x - anchors_x.z, q.y - anchors_y.z, inner_rx.z, inner_ry.z, corner_p.z);
+        if ex > bex {
+            bex = ex;
+            bk = 2;
+        }
+    }
+    if r_flags.w != 0u && q.x <= anchors_x.w && q.y >= anchors_y.w {
+        let ex = corner_claim_excess(anchors_x.w - q.x, q.y - anchors_y.w, inner_rx.w, inner_ry.w, corner_p.w);
+        if ex > bex {
+            bex = ex;
+            bk = 3;
+        }
+    }
+
+    var on = false;
+    if bk >= 0 {
+        var c_px = 0.0;
+        var c_py = 0.0;
+        var c_rx = 1.0;
+        var c_ry = 1.0;
+        var c_p = 2.0;
+        var c_s0 = 0.0;
+        var c_len = 0.0;
+        if bk == 0 {
+            c_px = anchors_x.x - q.x;
+            c_py = anchors_y.x - q.y;
+            c_rx = inner_rx.x;
+            c_ry = inner_ry.x;
+            c_p = corner_p.x;
+            c_s0 = s_starts.x;
+            c_len = corner_arclens.x;
+        } else if bk == 1 {
+            c_px = anchors_y.y - q.y;
+            c_py = q.x - anchors_x.y;
+            c_rx = inner_ry.y;
+            c_ry = inner_rx.y;
+            c_p = corner_p.y;
+            c_s0 = s_starts.y;
+            c_len = corner_arclens.y;
+        } else if bk == 2 {
+            c_px = q.x - anchors_x.z;
+            c_py = q.y - anchors_y.z;
+            c_rx = inner_rx.z;
+            c_ry = inner_ry.z;
+            c_p = corner_p.z;
+            c_s0 = s_starts.z;
+            c_len = corner_arclens.z;
+        } else {
+            c_px = q.y - anchors_y.w;
+            c_py = anchors_x.w - q.x;
+            c_rx = inner_ry.w;
+            c_ry = inner_rx.w;
+            c_p = corner_p.w;
+            c_s0 = s_starts.w;
+            c_len = corner_arclens.w;
+        }
+        let s_off = superellipse_corner_steiner(c_px, c_py, c_rx, c_ry, c_p, w, c_len).x;
+        on = dash_point_on(c_s0 + s_off, total_perim, dash_len, period);
+    } else {
+        let half = 0.5 * w;
+        let mx0 = bounds.x + half;
+        let my0 = bounds.y + half;
+        let mx1 = bounds.z - half;
+        let my1 = bounds.w - half;
+        if q.y <= inner_rect.y && q.x >= anchors_x.x && q.x <= anchors_x.y {
+            if dash_point_on(q.x - anchors_x.x, total_perim, dash_len, period) {
+                on = true;
+            }
+        }
+        if !on && q.y > inner_rect.y && q.y >= inner_rect.w && q.x >= anchors_x.w && q.x <= anchors_x.z {
+            if dash_point_on(s_edges.z + (anchors_x.z - q.x), total_perim, dash_len, period) {
+                on = true;
+            }
+        }
+        if !on && q.x <= inner_rect.x && q.y >= anchors_y.x && q.y <= anchors_y.w {
+            if dash_point_on(s_edges.w + (anchors_y.w - q.y), total_perim, dash_len, period) {
+                on = true;
+            }
+        }
+        if !on && q.x > inner_rect.x && q.x >= inner_rect.z && q.y >= anchors_y.y && q.y <= anchors_y.z {
+            if dash_point_on(s_edges.y + (q.y - anchors_y.y), total_perim, dash_len, period) {
+                on = true;
+            }
+        }
+        if !on {
+            if (miter_flags.x != 0u && q.x <= mx0 && q.y <= my0)
+                || (miter_flags.y != 0u && q.x >= mx1 && q.y <= my0)
+                || (miter_flags.z != 0u && q.x >= mx1 && q.y >= my1)
+                || (miter_flags.w != 0u && q.x <= mx0 && q.y >= my1)
+            {
+                on = true;
+            }
+        }
+    }
+    return vec2<f32>(1.0, select(0.0, 1.0, on));
+}
+
+// 对高梯度、跨切线、斜角与低 `p` 折角像素执行 4×4 拉丁超立方（16 采样、零数组、循环深度 <= 2）
+// 的精确 2D 面积条件积分：`cov_ring * (on_in_ring / in_ring)`，消除一切 1D 线性梯度近似与夹紧畸变。
+fn dashed_border_coverage_2d_16tap(
+    pos: vec2<f32>,
+    bounds: vec4<f32>,
+    clip_rect: vec4<f32>,
+    outer_rx: vec4<f32>,
+    outer_ry: vec4<f32>,
+    inner_rx: vec4<f32>,
+    inner_ry: vec4<f32>,
+    corner_p: vec4<f32>,
+    corner_arclens: vec4<f32>,
+    w: f32,
+    cov_ring: f32,
+    anchors_x: vec4<f32>,
+    anchors_y: vec4<f32>,
+    s_starts: vec4<f32>,
+    s_edges: vec4<f32>,
+    total_perim: f32,
+    dash_len: f32,
+    period: f32,
+    r_flags: vec4<u32>,
+    miter_flags: vec4<u32>,
+) -> f32 {
+    let loop16 = min(16u, u_vp.params.x);
+    var in_ring_sum = 0.0;
+    var on_sum = 0.0;
+    for (var tap: u32 = 0u; tap < loop16; tap = tap + 1u) {
+        let sx = tap & 3u;
+        let sy = tap >> 2u;
+        let px_sub = (sy * 3u + 1u) & 3u;
+        let py_sub = (sx * 3u + 2u) & 3u;
+        let ox = (f32(sx) + (f32(px_sub) + 0.5) * 0.25) * 0.25 - 0.5;
+        let oy = (f32(sy) + (f32(py_sub) + 0.5) * 0.25) * 0.25 - 0.5;
+        let res = sample_dashed_ring_point(
+            pos + vec2<f32>(ox, oy),
+            bounds,
+            clip_rect,
+            outer_rx,
+            outer_ry,
+            inner_rx,
+            inner_ry,
+            corner_p,
+            corner_arclens,
+            w,
+            anchors_x,
+            anchors_y,
+            s_starts,
+            s_edges,
+            total_perim,
+            dash_len,
+            period,
+            r_flags,
+            miter_flags,
+        );
+        in_ring_sum = in_ring_sum + res.x;
+        on_sum = on_sum + res.y;
+    }
+    if in_ring_sum > 0.5 {
+        return clamp(cov_ring * (on_sum / in_ring_sum), 0.0, cov_ring);
+    }
+    let center_res = sample_dashed_ring_point(
+        pos,
+        bounds,
+        clip_rect,
+        outer_rx,
+        outer_ry,
+        inner_rx,
+        inner_ry,
+        corner_p,
+        corner_arclens,
+        w,
+        anchors_x,
+        anchors_y,
+        s_starts,
+        s_edges,
+        total_perim,
+        dash_len,
+        period,
+        r_flags,
+        miter_flags,
+    );
+    return cov_ring * center_res.y;
+}
+
 // 闭式椭圆/凸超椭圆等宽虚线像素覆盖面积 `cov_bd ∈ [0, cov_ring]`：
-// - 曲线角走算法 0-A' + S45-GL6 + Steiner 平行偏移弧长与精确解析梯度（与 Tier-1A 误差 <= 1 LSB）；
-// - 直边与尖角走四条带 2D 精确容斥面积 + 外角 `half × half` 斜切方块（与历史尖角/圆角语义完全兼容）。
+// - 曲线角平滑内部走算法 0-A' + S45-GL6 + Steiner 平行偏移弧长与精确解析梯度（单次求值）；
+// - 高梯度奇点、跨切线带与斜角/低 `p` 折角走 4×4 拉丁超立方精确 2D 面积条件积分；
+// - 纯直边与尖角走四条带 2D 精确容斥面积 + 外角 `half × half` 斜切方块。
 fn dashed_border_coverage(
     pos: vec2<f32>,
     bounds: vec4<f32>,
@@ -681,8 +973,29 @@ fn dashed_border_coverage(
 
     let period = 5.0 * w;
     let dash_len = 3.0 * w;
+    let seam_eps = min(1e-4, 0.01 * w);
     let end_phase = total_perim - floor(total_perim / period) * period;
-    let seam_fused = end_phase > 1e-4 && end_phase <= dash_len + 1e-4;
+    let seam_fused = end_phase > seam_eps && end_phase <= dash_len + seam_eps;
+    let miter_tl = !r_tl && seam_fused;
+    let miter_tr = !r_tr && corner_dash_crosses(s_tr, period, dash_len);
+    let miter_br = !r_br && corner_dash_crosses(s_br, period, dash_len);
+    let miter_bl = !r_bl && corner_dash_crosses(s_bl, period, dash_len);
+    let anchors_x = vec4<f32>(ax_tl, ax_tr, ax_br, ax_bl);
+    let anchors_y = vec4<f32>(ay_tl, ay_tr, ay_br, ay_bl);
+    let s_starts = vec4<f32>(s_tl, s_tr, s_br, s_bl);
+    let s_edges = vec4<f32>(0.0, s_right, s_bot, s_left);
+    let r_flags = vec4<u32>(
+        select(0u, 1u, r_tl),
+        select(0u, 1u, r_tr),
+        select(0u, 1u, r_br),
+        select(0u, 1u, r_bl),
+    );
+    let miter_flags = vec4<u32>(
+        select(0u, 1u, miter_tl),
+        select(0u, 1u, miter_tr),
+        select(0u, 1u, miter_br),
+        select(0u, 1u, miter_bl),
+    );
 
     // 1. 曲线角象限认领（取最大正超量，彻底消除对角叶形劫持，并统一到单个投影求积调用点）。
     var best_k = -1;
@@ -723,11 +1036,6 @@ fn dashed_border_coverage(
         var c_p = 2.0;
         var c_s0 = 0.0;
         var c_len = 0.0;
-        var c_span = 0.0;
-        var c_l_prev = 0.0;
-        var c_a_prev = 0.0;
-        var c_l_next = 0.0;
-        var c_a_next = 0.0;
         if best_k == 0 {
             c_px = ax_tl - pos.x;
             c_py = ay_tl - pos.y;
@@ -736,11 +1044,6 @@ fn dashed_border_coverage(
             c_p = corner_p.x;
             c_s0 = s_tl;
             c_len = corner_arclens.x;
-            c_span = a_tl;
-            c_l_prev = l_left;
-            c_a_prev = a_bl;
-            c_l_next = l_top;
-            c_a_next = a_tr;
         } else if best_k == 1 {
             c_px = ay_tr - pos.y;
             c_py = pos.x - ax_tr;
@@ -749,11 +1052,6 @@ fn dashed_border_coverage(
             c_p = corner_p.y;
             c_s0 = s_tr;
             c_len = corner_arclens.y;
-            c_span = a_tr;
-            c_l_prev = l_top;
-            c_a_prev = a_tl;
-            c_l_next = l_right;
-            c_a_next = a_br;
         } else if best_k == 2 {
             c_px = pos.x - ax_br;
             c_py = pos.y - ay_br;
@@ -762,11 +1060,6 @@ fn dashed_border_coverage(
             c_p = corner_p.z;
             c_s0 = s_br;
             c_len = corner_arclens.z;
-            c_span = a_br;
-            c_l_prev = l_right;
-            c_a_prev = a_tr;
-            c_l_next = l_bot;
-            c_a_next = a_bl;
         } else {
             c_px = pos.y - ay_bl;
             c_py = ax_bl - pos.x;
@@ -775,44 +1068,64 @@ fn dashed_border_coverage(
             c_p = corner_p.w;
             c_s0 = s_bl;
             c_len = corner_arclens.w;
-            c_span = a_bl;
-            c_l_prev = l_bot;
-            c_a_prev = a_br;
-            c_l_next = l_left;
-            c_a_next = a_tl;
         }
         let sg = superellipse_corner_steiner(c_px, c_py, c_rx, c_ry, c_p, w, c_len);
-        let s_raw = c_s0 + sg.x;
-        var s_eval = s_raw;
-        var g_eval = min(sg.y, total_perim);
-        // 由凸集投影 1-Lipschitz 非扩张性，1×1 像素盒内内曲线弧长变动不超过 `1.0 px`，单角转角
-        // 贡献不超过 `steiner_turn`，因此单象限物理可达弧长相对 `s_raw` 至多延伸 `steiner_turn + 1.0`；
-        // 且仅在距切线 `< 0.5 px` 时跨切线探入相邻直边（直边更短时才探入相邻角至多 `min(c_a_adj, max_corner_step)`），
-        // 杜绝近零半径与极端扁椭圆奇点跨边渗色与间隙灰纹。
-        if (in_x1 - in_x0) > 1.0 || (in_y1 - in_y0) > 1.0 || c_px >= 0.5 || c_py >= 0.5 {
-            let max_corner_step = steiner_turn + 1.0;
-            let reach_in = max(0.5 - c_py, 0.0);
-            let adj_prev = select(0.0, min(c_a_prev, max_corner_step), c_l_prev < reach_in);
-            let s_min_phys = max(
-                c_s0 - adj_prev - reach_in,
-                s_raw - max_corner_step - adj_prev - reach_in,
+        if sg.y > 1.35 || c_px < 0.55 || c_py < 0.55 || c_p <= 1.25 {
+            return dashed_border_coverage_2d_16tap(
+                pos,
+                bounds,
+                clip_rect,
+                outer_rx,
+                outer_ry,
+                inner_rx,
+                inner_ry,
+                corner_p,
+                corner_arclens,
+                w,
+                cov_ring,
+                anchors_x,
+                anchors_y,
+                s_starts,
+                s_edges,
+                total_perim,
+                dash_len,
+                period,
+                r_flags,
+                miter_flags,
             );
-            let reach_out = max(0.5 - c_px, 0.0);
-            let adj_next = select(0.0, min(c_a_next, max_corner_step), c_l_next < reach_out);
-            let s_max_phys = min(
-                c_s0 + c_span + adj_next + reach_out,
-                s_raw + max_corner_step + adj_next + reach_out,
-            );
-            let s_lo = max(s_raw - 0.5 * g_eval, s_min_phys);
-            let s_hi = min(s_raw + 0.5 * g_eval, s_max_phys);
-            if s_hi > s_lo + 1e-5 {
-                s_eval = 0.5 * (s_lo + s_hi);
-                g_eval = min(s_hi - s_lo, total_perim);
-            } else {
-                g_eval = 1e-4;
-            }
         }
-        return cov_ring * dash_1d_cov(s_eval, g_eval, total_perim, dash_len, period);
+        return cov_ring * dash_1d_cov(c_s0 + sg.x, sg.y, total_perim, dash_len, period);
+    }
+
+    // 紧邻曲线角切线（`< 0.55 px`）的直边像素与曲线角侧共享同一 4×4 2D 面积条件积分，
+    // 消除跨越切线两侧时的密度跳变与高曲率角漏采。
+    let near_curved_corner = (r_tl && pos.x < ax_tl + 0.55 && pos.y < ay_tl + 0.55)
+        || (r_tr && pos.x > ax_tr - 0.55 && pos.y < ay_tr + 0.55)
+        || (r_br && pos.x > ax_br - 0.55 && pos.y > ay_br - 0.55)
+        || (r_bl && pos.x < ax_bl + 0.55 && pos.y > ay_bl - 0.55);
+    if near_curved_corner {
+        return dashed_border_coverage_2d_16tap(
+            pos,
+            bounds,
+            clip_rect,
+            outer_rx,
+            outer_ry,
+            inner_rx,
+            inner_ry,
+            corner_p,
+            corner_arclens,
+            w,
+            cov_ring,
+            anchors_x,
+            anchors_y,
+            s_starts,
+            s_edges,
+            total_perim,
+            dash_len,
+            period,
+            r_flags,
+            miter_flags,
+        );
     }
 
     // 2. 四条正交直边及尖角区域的精确 2D 容斥面积（对边条带与四个外角斜切方块两两严格互不相交）。
@@ -823,11 +1136,6 @@ fn dashed_border_coverage(
     if px1 <= px0 || py1 <= py0 {
         return 0.0;
     }
-
-    let miter_tl = !r_tl && seam_fused;
-    let miter_tr = !r_tr && corner_dash_crosses(s_tr, period, dash_len);
-    let miter_br = !r_br && corner_dash_crosses(s_br, period, dash_len);
-    let miter_bl = !r_bl && corner_dash_crosses(s_bl, period, dash_len);
 
     let top_y0 = max(py0, bounds.y);
     let top_y1 = min(py1, bounds.y + w);

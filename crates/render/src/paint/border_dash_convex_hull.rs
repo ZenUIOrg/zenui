@@ -174,6 +174,7 @@ pub(super) enum InnerHull {
         x_max: f64,
         segs: [InnerSeg; 2],
         total_in_len: f64,
+        pinch_tol: f64,
     },
     /// 形态 3：`W <= 2w < H` 居中垂直缝 `{x_mid} × [y_min, y_max]`。
     VSeg {
@@ -182,9 +183,10 @@ pub(super) enum InnerHull {
         y_max: f64,
         segs: [InnerSeg; 2],
         total_in_len: f64,
+        pinch_tol: f64,
     },
     /// 形态 4：退化为中心单点 `(cx, cy)`（定理 0 保证恒在 $\Omega_{\mathrm{out}}^{\mathrm{cubic}}$ 内）。
-    Point { center: KurboPoint },
+    Point { center: KurboPoint, pinch_tol: f64 },
 }
 
 /// 在内凸包上的精确投影命中点。
@@ -477,6 +479,8 @@ impl InnerHull {
 
         let cx = 0.5 * (outer_rect.x0 + outer_rect.x1);
         let cy = 0.5 * (outer_rect.y0 + outer_rect.y1);
+        // 平移不变的捏点重合容差（仅按盒自身尺寸缩放并封顶 `1e-6 px`，避免大偏移坐标下短子段双端误触发切线翻转）。
+        let pinch_tol = (1e-12 * width.max(height).max(1.0)).clamp(1e-10, 1e-6);
 
         // 形态 2：水平缝 `H <= 2w < W`（按外角曲线在 `y = cy` 处精确裁切，杜绝越出外轮廓）。
         if height <= two_w && width > two_w {
@@ -511,6 +515,7 @@ impl InnerHull {
                     x_max,
                     segs: [s_top, s_bot],
                     total_in_len: total,
+                    pinch_tol,
                 };
             }
         }
@@ -548,6 +553,7 @@ impl InnerHull {
                     y_max,
                     segs: [s_rgt, s_lft],
                     total_in_len: total,
+                    pinch_tol,
                 };
             }
         }
@@ -555,6 +561,54 @@ impl InnerHull {
         // 形态 4：中心单点。
         Self::Point {
             center: KurboPoint::new(cx, cy),
+            pinch_tol,
+        }
+    }
+
+    /// 返回退化捏点扇形目标对应的捏点坐标与平移不变容差（非捏点目标返回 `None`）。
+    #[inline]
+    pub(super) fn pinch_vertex_and_tol(&self, target: InnerTarget) -> Option<(KurboPoint, f64)> {
+        match (self, target) {
+            (
+                Self::HSeg {
+                    y_mid,
+                    x_max,
+                    pinch_tol,
+                    ..
+                },
+                InnerTarget::HSegPart(1),
+            ) => Some((KurboPoint::new(*x_max, *y_mid), *pinch_tol)),
+            (
+                Self::HSeg {
+                    y_mid,
+                    x_min,
+                    pinch_tol,
+                    ..
+                },
+                InnerTarget::HSegPart(3),
+            ) => Some((KurboPoint::new(*x_min, *y_mid), *pinch_tol)),
+            (
+                Self::VSeg {
+                    x_mid,
+                    y_min,
+                    pinch_tol,
+                    ..
+                },
+                InnerTarget::VSegPart(0 | 4),
+            ) => Some((KurboPoint::new(*x_mid, *y_min), *pinch_tol)),
+            (
+                Self::VSeg {
+                    x_mid,
+                    y_max,
+                    pinch_tol,
+                    ..
+                },
+                InnerTarget::VSegPart(2),
+            ) => Some((KurboPoint::new(*x_mid, *y_max), *pinch_tol)),
+            (Self::Point { center, pinch_tol }, InnerTarget::PointCenter) => {
+                Some((*center, *pinch_tol))
+            }
+            _ => None,
         }
     }
 
@@ -708,6 +762,7 @@ impl InnerHull {
                     x_max,
                     segs,
                     total_in_len,
+                    pinch_tol,
                 },
                 InnerTarget::HSegPart(part),
             ) => match part {
@@ -725,7 +780,7 @@ impl InnerHull {
                 }
                 1 => {
                     let v = KurboPoint::new(*x_max, *y_mid);
-                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi);
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi, *pinch_tol);
                     InnerHit {
                         q: v,
                         s_in: segs[0].s1,
@@ -749,7 +804,7 @@ impl InnerHull {
                 }
                 _ => {
                     let v = KurboPoint::new(*x_min, *y_mid);
-                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi);
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi, *pinch_tol);
                     InnerHit {
                         q: v,
                         s_in: *total_in_len,
@@ -767,20 +822,32 @@ impl InnerHull {
                     y_max,
                     segs,
                     total_in_len,
+                    pinch_tol,
                 },
                 InnerTarget::VSegPart(part),
             ) => match part {
                 0 => {
-                    // 顶端点分成左右两半：`s_in = 0`（起点右半，phi ∈ [-π/2, 0]）与 `s_in = total`（环尾左半，phi ∈ [π, 3π/2]）。
+                    // 顶端点起点右半（`mid.x >= x_mid`，结构性固定 `s_in = 0, seg_idx = 0`）。
                     let v = KurboPoint::new(*x_mid, *y_min);
-                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi);
-                    let phi = unwrap_phi_near(raw, hint_phi);
-                    let at_end = phi > FRAC_PI_2;
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi, *pinch_tol);
                     InnerHit {
                         q: v,
-                        s_in: if at_end { *total_in_len } else { 0.0 },
-                        phi,
-                        seg_idx: if at_end { 2 } else { 0 },
+                        s_in: 0.0,
+                        phi: unwrap_phi_near(raw, hint_phi),
+                        seg_idx: 0,
+                        t: 0.0,
+                        at_vertex: true,
+                    }
+                }
+                4 => {
+                    // 顶端点环尾左半（`mid.x < x_mid`，结构性固定 `s_in = total_in_len, seg_idx = 2`）。
+                    let v = KurboPoint::new(*x_mid, *y_min);
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi, *pinch_tol);
+                    InnerHit {
+                        q: v,
+                        s_in: *total_in_len,
+                        phi: unwrap_phi_near(raw, hint_phi),
+                        seg_idx: 2,
                         t: 0.0,
                         at_vertex: true,
                     }
@@ -799,7 +866,7 @@ impl InnerHull {
                 }
                 2 => {
                     let v = KurboPoint::new(*x_mid, *y_max);
-                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi);
+                    let raw = resolve_pinch_angle(p, v, pinch_dir, hint_phi, *pinch_tol);
                     InnerHit {
                         q: v,
                         s_in: segs[0].s1,
@@ -822,8 +889,8 @@ impl InnerHull {
                     }
                 }
             },
-            (Self::Point { center }, InnerTarget::PointCenter) => {
-                let raw = resolve_pinch_angle(p, *center, pinch_dir, hint_phi);
+            (Self::Point { center, pinch_tol }, InnerTarget::PointCenter) => {
+                let raw = resolve_pinch_angle(p, *center, pinch_dir, hint_phi, *pinch_tol);
                 InnerHit {
                     q: *center,
                     s_in: 0.0,
@@ -838,18 +905,34 @@ impl InnerHull {
     }
 }
 
-/// 退化捏点（`HSeg`/`VSeg`/`Point`）处的径向法向角求解：当 `p` 与捏点 `v` 重合于相对尺度容差内时，
-/// 沿外曲线单侧切线 `pinch_dir` 求极限角，保证 `s(t)` 连续单调且无尺度漂移。
+/// 将 `raw` 沿顺时针单调非降方向展开至 `[phi_cur - 0.1, phi_cur + 2π - 0.1)`：
+/// 任意凸轮廓跨捏点前向跳变均满足 `Δφ ∈ (0, π]`，始终落入正前向支而不折成 `-π`；
+/// 同时切分点处 `< 0.1 rad` 的微弱负向数值抖动不会误绕整圈 `+2π`。
+#[inline]
+pub(super) fn unwrap_phi_forward(raw: f64, phi_cur: f64) -> f64 {
+    let tau = 2.0 * PI;
+    let mut phi = raw;
+    while phi < phi_cur - 0.1 {
+        phi += tau;
+    }
+    while phi >= phi_cur + tau - 0.1 {
+        phi -= tau;
+    }
+    phi
+}
+
+/// 退化捏点（`HSeg`/`VSeg`/`Point`）处的径向法向角求解：当 `p` 落于捏点 `v` 的平移不变容差 `pinch_tol`
+/// 之内时，沿外曲线单侧切线 `pinch_dir` 求极限角，保证 `s(t)` 连续单调且不受大偏移坐标影响。
 #[inline]
 fn resolve_pinch_angle(
     p: KurboPoint,
     v: KurboPoint,
     pinch_dir: Option<Vec2>,
     hint_phi: f64,
+    pinch_tol: f64,
 ) -> f64 {
     let d = p - v;
-    let scale = v.x.abs().max(v.y.abs()).max(1.0);
-    let tol2 = (1e-10 * scale).powi(2).max(1e-20);
+    let tol2 = pinch_tol * pinch_tol;
     if d.hypot2() > tol2 {
         d.y.atan2(d.x)
     } else if let Some(dir) = pinch_dir
@@ -916,6 +999,55 @@ pub(super) fn split_cubic_de_casteljau(cb: CubicBez, t: f64) -> (CubicBez, Cubic
         CubicBez::new(cb.p0, p01, p012, mid),
         CubicBez::new(mid, p123, p23, cb.p3),
     )
+}
+
+/// 将单段外曲线（直线或单调三次贝塞尔）按水平/垂直 Voronoi 分界线切分为有序子段。
+pub(super) fn split_outer_cubic_by_lines(
+    cb: CubicBez,
+    is_line: bool,
+    x_splits: &[f64],
+    y_splits: &[f64],
+) -> Vec<(CubicBez, bool)> {
+    let mut ts = Vec::with_capacity(8);
+    ts.push(0.0_f64);
+    ts.push(1.0_f64);
+    for &xv in x_splits {
+        if let Some(t) = solve_monotonic_coord(cb, xv, true)
+            && t > 1e-11
+            && t < 1.0 - 1e-11
+        {
+            ts.push(t);
+        }
+    }
+    for &yv in y_splits {
+        if let Some(t) = solve_monotonic_coord(cb, yv, false)
+            && t > 1e-11
+            && t < 1.0 - 1e-11
+        {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-10);
+    if ts.len() <= 2 {
+        return vec![(cb, is_line)];
+    }
+    let mut out = Vec::with_capacity(ts.len() - 1);
+    let mut rem = cb;
+    let mut prev_t = 0.0_f64;
+    for &t in &ts[1..ts.len() - 1] {
+        let local_t = ((t - prev_t) / (1.0 - prev_t)).clamp(0.0, 1.0);
+        let (left, right) = split_cubic_de_casteljau(rem, local_t);
+        if left.p0.distance(left.p3) > 1e-12 {
+            out.push((left, is_line));
+        }
+        rem = right;
+        prev_t = t;
+    }
+    if rem.p0.distance(rem.p3) > 1e-12 {
+        out.push((rem, is_line));
+    }
+    out
 }
 
 /// 在内角单调三次贝塞尔链 `segs[start..end]` 上求解 `x == px` 处的精确 `y` 坐标。
@@ -1059,7 +1191,11 @@ pub(super) fn classify_mid_target(
             ..
         } => {
             if mid.y < *y_min {
-                InnerTarget::VSegPart(0)
+                if mid.x >= *x_mid {
+                    InnerTarget::VSegPart(0)
+                } else {
+                    InnerTarget::VSegPart(4)
+                }
             } else if mid.y > *y_max {
                 InnerTarget::VSegPart(2)
             } else if mid.x >= *x_mid {

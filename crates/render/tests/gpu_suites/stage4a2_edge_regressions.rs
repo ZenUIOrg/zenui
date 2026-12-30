@@ -1159,6 +1159,16 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
                 "496x496 gap column (200, {y}) must be pure white without cross-edge streak"
             );
         }
+        // 紧邻切线像素须无 1/g 密度稀释（与 Tier-1A 误差 <= 32 LSB）。
+        for (px, py) in [(120usize, 29usize), (120, 28), (200, 529), (200, 528)] {
+            let off = (py * 530 + px) * 4;
+            assert!(
+                t0[off].abs_diff(t1[off]) <= 32,
+                "tangent-straddling pixel ({px}, {py}) drifted: t0={}, t1={}",
+                t0[off],
+                t1[off]
+            );
+        }
         let mut flips = 0usize;
         for y in 1..829usize {
             for x in 1..529usize {
@@ -1171,6 +1181,163 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         assert_eq!(
             flips, 0,
             "physical-extent clamped Tier-0 vs Tier-1A must have 0 dash/gap flips"
+        );
+    }
+
+    // 5. 4×4 拉丁超立方 2D 子像素条件积分回归（覆盖跨切线零稀释、窄直边零阶跃、斜角 45° 法线与低 p 折角）：
+    //    - `169.603×379.508 w=r=59.634` @ `(49.889, 20.352)`：`(109, 79)` 与 Tier-1A 误差 <= 32 LSB；
+    //    - `400.45×687 w=r=200` @ `(450.51, 0)`：`x=650, y=490..=509` 纯白 `255`；
+    //    - `631×631 w=r=200 bevel`：42 像素对角线 `(349+k, 432+k)` 纯白 `255`；
+    //    - `896.45×400 w=100 border-radius: 158.58px / 63.58px`（`bevel` 与 `superellipse(0.07)`）：`(696, 96..=98)` 纯白 `255`。
+    {
+        let run_2d_subpixel_a = |force_tier1: bool| -> (Vec<u8>, u32) {
+            let mut app = Runtime::new();
+            if force_tier1 {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 860px; height: 700px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 49.889px; top: 20.352px; width: 169.603px; height: 379.508px; box-sizing: border-box; border: 59.634px dashed #000000; border-radius: 59.634px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 450.51px; top: 0px; width: 400.45px; height: 687px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 200px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        </view>
+                    }
+                })
+                .expect("mount 2d subpixel a tier1");
+            } else {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 860px; height: 700px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 49.889px; top: 20.352px; width: 169.603px; height: 379.508px; box-sizing: border-box; border: 59.634px dashed #000000; border-radius: 59.634px" />
+                            <view style="position: absolute; left: 450.51px; top: 0px; width: 400.45px; height: 687px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 200px" />
+                        </view>
+                    }
+                })
+                .expect("mount 2d subpixel a tier0");
+            }
+            let snap = app.presentation().expect("snap");
+            let mut cache = SceneCache::new();
+            let sc = Scene::build_cached(
+                &snap,
+                Viewport::new(860.0, 700.0, 1.0).expect("vp"),
+                &white_env(),
+                &InteractionPaths::default(),
+                &mut cache,
+            )
+            .expect("scene");
+            let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 860, 700);
+            let strips = r.last_sparse_strip_count();
+            drop(r);
+            (rgba, strips)
+        };
+        let (t0, s0) = run_2d_subpixel_a(false);
+        let (t1, s1) = run_2d_subpixel_a(true);
+        assert_eq!(
+            s0, 0,
+            "tangent & narrow-edge cards must stay pure Tier-0 SDF"
+        );
+        assert!(s1 > 0);
+        let off_109 = (79 * 860 + 109) * 4;
+        assert!(
+            t0[off_109].abs_diff(t1[off_109]) <= 32,
+            "169.603x379.508 tangent pixel (109, 79) drifted: t0={}, t1={}",
+            t0[off_109],
+            t1[off_109]
+        );
+        for y in 490..=509usize {
+            assert_eq!(
+                t0[(y * 860 + 650) * 4],
+                255,
+                "400.45x687 narrow-edge gap pixel (650, {y}) must be pure white"
+            );
+        }
+        let mut flips = 0usize;
+        for y in 1..699usize {
+            for x in 1..859usize {
+                let off = (y * 860 + x) * 4;
+                if t0[off].abs_diff(t1[off]) >= 128 {
+                    flips += 1;
+                }
+            }
+        }
+        assert_eq!(flips, 0, "tangent & narrow-edge cards must have 0 flips");
+
+        let run_2d_subpixel_b = |force_tier1: bool| -> (Vec<u8>, u32) {
+            let mut app = Runtime::new();
+            if force_tier1 {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 910px; height: 1460px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 0px; top: 0px; width: 631px; height: 631px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 200px; corner-shape: bevel; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 0px; top: 640px; width: 896.45px; height: 400px; box-sizing: border-box; border: 100px dashed #000000; border-radius: 158.58px / 63.58px; corner-shape: bevel; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 0px; top: 1050px; width: 896.45px; height: 400px; box-sizing: border-box; border: 100px dashed #000000; border-radius: 158.58px / 63.58px; corner-shape: superellipse(0.07); background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        </view>
+                    }
+                })
+                .expect("mount 2d subpixel b tier1");
+            } else {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 910px; height: 1460px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 0px; top: 0px; width: 631px; height: 631px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 200px; corner-shape: bevel" />
+                            <view style="position: absolute; left: 0px; top: 640px; width: 896.45px; height: 400px; box-sizing: border-box; border: 100px dashed #000000; border-radius: 158.58px / 63.58px; corner-shape: bevel" />
+                            <view style="position: absolute; left: 0px; top: 1050px; width: 896.45px; height: 400px; box-sizing: border-box; border: 100px dashed #000000; border-radius: 158.58px / 63.58px; corner-shape: superellipse(0.07)" />
+                        </view>
+                    }
+                })
+                .expect("mount 2d subpixel b tier0");
+            }
+            let snap = app.presentation().expect("snap");
+            let mut cache = SceneCache::new();
+            let sc = Scene::build_cached(
+                &snap,
+                Viewport::new(910.0, 1460.0, 1.0).expect("vp"),
+                &white_env(),
+                &InteractionPaths::default(),
+                &mut cache,
+            )
+            .expect("scene");
+            let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 910, 1460);
+            let strips = r.last_sparse_strip_count();
+            drop(r);
+            (rgba, strips)
+        };
+        let (t0, s0) = run_2d_subpixel_b(false);
+        let (t1, s1) = run_2d_subpixel_b(true);
+        assert_eq!(
+            s0, 0,
+            "bevel & low-p superellipse cards must stay pure Tier-0 SDF"
+        );
+        assert!(s1 > 0);
+        for k in 0..42usize {
+            assert_eq!(
+                t0[((432 + k) * 910 + (349 + k)) * 4],
+                255,
+                "631x631 bevel 45-deg gap diagonal k={k} must be pure white"
+            );
+        }
+        for dy in 96..=98usize {
+            assert_eq!(
+                t0[((640 + dy) * 910 + 696) * 4],
+                255,
+                "896.45x400 bevel gap pixel (696, {dy}) must be pure white"
+            );
+        }
+        assert_eq!(
+            t0[((1050 + 97) * 910 + 696) * 4],
+            255,
+            "896.45x400 superellipse(0.07) gap pixel (696, 97) must be pure white"
+        );
+        let mut flips = 0usize;
+        for y in 1..1459usize {
+            for x in 1..909usize {
+                let off = (y * 910 + x) * 4;
+                if t0[off].abs_diff(t1[off]) >= 128 {
+                    flips += 1;
+                }
+            }
+        }
+        assert_eq!(
+            flips, 0,
+            "bevel & low-p superellipse cards must have 0 flips"
         );
     }
 

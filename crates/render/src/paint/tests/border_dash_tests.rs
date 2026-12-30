@@ -1055,38 +1055,27 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
         inner_4k.width(),
         inner_4k.height(),
     );
-    let full_vis_over_budget = border_dash_universal::build_universal_dashed_ring_path(
-        outer_4k,
-        oc_4k,
-        mid_4k,
-        mc_4k,
-        inner_4k,
-        ic_4k,
-        bw_tiny,
-        [3.0 * bw_tiny, 2.0 * bw_tiny],
-        5.0 * bw_tiny,
-        PaintScale::uniform(100.0),
-        Some(outer_4k),
-    );
+    let run_4k = |vis: KurboRect| {
+        border_dash_universal::build_universal_dashed_ring_path(
+            outer_4k,
+            oc_4k,
+            mid_4k,
+            mc_4k,
+            inner_4k,
+            ic_4k,
+            bw_tiny,
+            [3.0 * bw_tiny, 2.0 * bw_tiny],
+            5.0 * bw_tiny,
+            PaintScale::uniform(100.0),
+            Some(vis),
+        )
+    };
     assert!(
-        full_vis_over_budget.is_none(),
+        run_4k(outer_4k).is_none(),
         "4096x4096 w=0.01 notch with full visible clip exceeds MAX_BORDER_DASHES and must return None"
     );
-
-    let small_vis = border_dash_universal::build_universal_dashed_ring_path(
-        outer_4k,
-        oc_4k,
-        mid_4k,
-        mc_4k,
-        inner_4k,
-        ic_4k,
-        bw_tiny,
-        [3.0 * bw_tiny, 2.0 * bw_tiny],
-        5.0 * bw_tiny,
-        PaintScale::uniform(100.0),
-        Some(KurboRect::new(500.0, 0.0, 500.3, 1.0)),
-    )
-    .expect("small local viewport over real top border must succeed");
+    let small_vis = run_4k(KurboRect::new(500.0, 0.0, 500.3, 1.0))
+        .expect("small local viewport over real top border must succeed");
     assert!(
         !small_vis.elements().is_empty() && small_vis.elements().len() < 4_000,
         "small local viewport on 4096x4096 w=0.01 notch top border must be non-empty and bounded, got {} elements",
@@ -1096,100 +1085,68 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
         (0..20).any(|i| small_vis.winding((500.01 + (i as f64) * 0.01, 0.005).into()) == 1);
     let small_vis_has_off =
         (0..20).any(|i| small_vis.winding((500.01 + (i as f64) * 0.01, 0.005).into()) == 0);
+    assert!(small_vis_has_on && small_vis_has_off);
+    assert_eq!(small_vis.winding((500.15, 0.5).into()), 0);
     assert!(
-        small_vis_has_on && small_vis_has_off,
-        "small local viewport on real top border must contain both ON dashes and OFF gaps"
-    );
-    assert_eq!(
-        small_vis.winding((500.15, 0.5).into()),
-        0,
-        "inner hole below tiny top border must stay 0"
+        run_4k(KurboRect::new(5000.0, 5000.0, 5200.0, 5200.0))
+            .expect("offscreen clip returns empty path")
+            .elements()
+            .is_empty()
     );
 
-    let offscreen = border_dash_universal::build_universal_dashed_ring_path(
-        outer_4k,
-        oc_4k,
-        mid_4k,
-        mc_4k,
-        inner_4k,
-        ic_4k,
-        bw_tiny,
-        [3.0 * bw_tiny, 2.0 * bw_tiny],
-        5.0 * bw_tiny,
-        PaintScale::uniform(100.0),
-        Some(KurboRect::new(5000.0, 5000.0, 5200.0, 5200.0)),
-    )
-    .expect("offscreen clip returns empty path");
-    assert!(
-        offscreen.elements().is_empty(),
-        "offscreen Tier-1B ring must early-return an empty path"
-    );
-
-    // 6. Tier-1B `use_vis` 路径在 `s = 0` 接缝处保留全部 OFF 间隙（杜绝 `is_closed = true` 裁去间隙导致实填）：
-    //    覆盖 `phi_end ∈ (0, 3w]`（`5000×5010` / `5000×5000`）与 `phi_end == 0`（`5020×5020`）。
-    let p_seam_vis_1 = build_dashed_path(
-        5_000.0,
-        5_010.0,
-        20.0,
-        [(100.0, 100.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
-        CornerShapes {
-            top_left: nt,
-            top_right: r,
-            bottom_right: r,
-            bottom_left: r,
-        },
-        Some(KurboRect::new(0.0, 0.0, 800.0, 600.0)),
-    );
-    assert_eq!(p_seam_vis_1.winding((140.0, 10.0).into()), 1);
-    assert_eq!(p_seam_vis_1.winding((190.0, 10.0).into()), 0);
-    assert_eq!(p_seam_vis_1.winding((110.0, 55.0).into()), 0);
-
-    let p_seam_vis_2 = build_dashed_path(
-        5_000.0,
-        5_000.0,
-        20.0,
-        [(100.0, 100.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
-        CornerShapes {
-            top_left: nt,
-            top_right: r,
-            bottom_right: r,
-            bottom_left: r,
-        },
-        Some(KurboRect::new(0.0, 0.0, 400.0, 400.0)),
-    );
-    assert_eq!(p_seam_vis_2.winding((140.0, 10.0).into()), 1);
-    assert_eq!(p_seam_vis_2.winding((190.0, 10.0).into()), 0);
-    assert_eq!(p_seam_vis_2.winding((110.0, 35.0).into()), 0);
-
-    let p_seam_vis_3 = build_dashed_path(
-        5_020.0,
-        5_020.0,
-        20.0,
-        [(100.0, 100.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
-        CornerShapes {
-            top_left: nt,
-            top_right: r,
-            bottom_right: r,
-            bottom_left: r,
-        },
-        Some(KurboRect::new(0.0, 0.0, 400.0, 400.0)),
-    );
-    assert_eq!(p_seam_vis_3.winding((140.0, 10.0).into()), 1);
-    assert_eq!(p_seam_vis_3.winding((110.0, 15.0).into()), 0);
+    // 6. Tier-1B `use_vis` 路径在 `s = 0` 接缝处保留全部 OFF 间隙（覆盖 `phi_end ∈ (0, 3w]` 与 `phi_end == 0`）。
+    let nt_tl = CornerShapes {
+        top_left: nt,
+        ..CornerShapes::all(r)
+    };
+    let z = (0.0, 0.0);
+    for (w0, h0, vw, vh, probes) in [
+        (
+            5_000.0,
+            5_010.0,
+            800.0,
+            600.0,
+            &[(140.0, 10.0, 1), (190.0, 10.0, 0), (110.0, 55.0, 0)][..],
+        ),
+        (
+            5_000.0,
+            5_000.0,
+            400.0,
+            400.0,
+            &[(140.0, 10.0, 1), (190.0, 10.0, 0), (110.0, 35.0, 0)][..],
+        ),
+        (
+            5_020.0,
+            5_020.0,
+            400.0,
+            400.0,
+            &[(140.0, 10.0, 1), (110.0, 15.0, 0)][..],
+        ),
+    ] {
+        let p = build_dashed_path(
+            w0,
+            h0,
+            20.0,
+            [(100.0, 100.0), z, z, z],
+            nt_tl,
+            Some(KurboRect::new(0.0, 0.0, vw, vh)),
+        );
+        for &(px, py, exp) in probes {
+            assert_eq!(p.winding((px, py).into()), exp);
+        }
+    }
 
     // 7. 视口严格落于 `> 4096 px` Tier-1B 盒内孔中时返回空路径而非超预算兜底，严守 `max_clip_depth == 0`。
     let mut hole_sink = RecordingPaintSink::new(800, 600);
     let hole_outer = KurboRect::new(0.0, 0.0, 5_000.0, 5_000.0);
     let hole_oc = CornerRadii {
         tl: (4_980.0, 4_980.0),
-        tr: (0.0, 0.0),
-        br: (0.0, 0.0),
-        bl: (0.0, 0.0),
+        tr: z,
+        br: z,
+        bl: z,
         shapes: CornerShapes {
             top_left: bv,
-            top_right: r,
-            bottom_right: r,
-            bottom_left: r,
+            ..CornerShapes::all(r)
         },
     }
     .clamp_overlap(5_000.0, 5_000.0);
@@ -1206,182 +1163,233 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
         PaintScale::IDENTITY,
         Affine::IDENTITY,
     );
-    assert_eq!(
-        hole_sink.max_clip_depth, 0,
-        "viewport strictly inside Tier-1B inner hole must preserve zero clip depth"
-    );
-    assert_eq!(
-        hole_sink.fill_paths, 0,
-        "viewport strictly inside Tier-1B inner hole must emit zero fill paths"
-    );
+    assert_eq!((hole_sink.max_clip_depth, hole_sink.fill_paths), (0, 0));
 
-    let check_ring = |tag: &str,
-                      w0: f64,
-                      h0: f64,
-                      bw: f64,
-                      rads: [(f64, f64); 4],
-                      sh: CornerShapes,
-                      n: usize| {
+    let c1 = |k: usize, rx: f64, ry: f64| {
+        let mut a = [z; 4];
+        a[k] = (rx, ry);
+        a
+    };
+    let check_probes = |tag: &str,
+                        w0: f64,
+                        h0: f64,
+                        bw: f64,
+                        rads: [(f64, f64); 4],
+                        sh: CornerShapes,
+                        n: usize,
+                        probes: &[(f64, f64, i32)]| {
         let p = build_dashed_path(w0, h0, bw, rads, sh, None);
         assert_winding_and_containment(tag, w0, h0, bw, rads, sh, &p, n);
-        p
+        for &(x, y, exp) in probes {
+            assert_eq!(p.winding((x, y).into()), exp, "{tag} probe ({x}, {y})");
+        }
     };
-    let z = (0.0, 0.0);
+    let rnd = CornerShapes::all(r);
+    let bvl = CornerShapes::all(CornerShapeVal::BEVEL);
 
     // 8. Tier-1A 尖角 TL 在 `3w < end_phase < 3.5w`（`last_k > 0` 与 `last_k == 0`）无 `winding == 2` 重叠与 8 字自交。
-    let p_tl_overlap_multi = check_ring(
-        "tl_sharp_overlap_112",
+    check_probes(
+        "tl_ov_112",
         112.0,
         112.0,
         20.0,
         [z; 4],
-        CornerShapes::all(r),
+        rnd,
         24,
+        &[(15.0, 19.0, 1), (5.0, 5.0, 0), (5.0, 17.5, 0)],
     );
-    assert_eq!(p_tl_overlap_multi.winding((15.0, 19.0).into()), 1);
-    assert_eq!(p_tl_overlap_multi.winding((5.0, 5.0).into()), 0);
-    assert_eq!(p_tl_overlap_multi.winding((5.0, 17.5).into()), 0);
-
-    let p_tl_overlap_single = check_ring(
-        "tl_sharp_overlap_single_40_01",
+    let r20 = [z, (20.0, 20.0), (20.0, 20.0), (20.0, 20.0)];
+    check_probes(
+        "tl_ov_40_01",
         40.01,
         40.01,
         20.0,
-        [z, (20.0, 20.0), (20.0, 20.0), (20.0, 20.0)],
-        CornerShapes::all(r),
+        r20,
+        rnd,
         24,
+        &[(15.0, 18.5, 1), (5.0, 5.0, 0)],
     );
-    assert_eq!(p_tl_overlap_single.winding((15.0, 18.5).into()), 1);
-    assert_eq!(p_tl_overlap_single.winding((5.0, 5.0).into()), 0);
 
-    // 9. `HSeg`/`VSeg` 捏点单侧切线极限角：非空相位点探针（验证 `BL`/`TL` 水平镜像与 `VSeg` 垂直镜像）。
-    let p_pinch_bl = check_ring(
-        "hseg_pinch_bl",
+    // 9. `HSeg`/`VSeg` 捏点单侧切线极限角与 Gauss-Bonnet 连续相位（水平/垂直镜像对称）。
+    check_probes(
+        "hseg_bl",
         200.0,
         40.0,
         20.0,
-        [z, z, z, (180.0, 40.0)],
-        CornerShapes::all(r),
+        c1(3, 180.0, 40.0),
+        rnd,
         20,
+        &[(12.0, 5.0, 0), (8.0, 10.0, 0)],
     );
-    let p_pinch_tl = check_ring(
-        "hseg_pinch_tl",
+    check_probes(
+        "hseg_tl",
         200.0,
         40.0,
         20.0,
-        [(180.0, 40.0), z, z, z],
-        CornerShapes::all(r),
+        c1(0, 180.0, 40.0),
+        rnd,
         20,
+        &[(12.0, 35.0, 1), (8.0, 30.0, 1)],
     );
-    assert_eq!(p_pinch_bl.winding((12.0, 5.0).into()), 1);
-    assert_eq!(p_pinch_bl.winding((8.0, 10.0).into()), 1);
-    assert_eq!(p_pinch_tl.winding((12.0, 35.0).into()), 1);
-    assert_eq!(p_pinch_tl.winding((8.0, 30.0).into()), 1);
-    let p_vpinch_tl = check_ring(
-        "vseg_pinch_tl",
+    check_probes(
+        "hseg_bl_220",
+        220.0,
+        40.0,
+        20.0,
+        c1(3, 200.0, 40.0),
+        rnd,
+        20,
+        &[(18.0, 5.0, 1)],
+    );
+    check_probes(
+        "vseg_tl",
         40.0,
         200.0,
         20.0,
-        [(40.0, 180.0), z, z, z],
-        CornerShapes::all(r),
+        c1(0, 40.0, 180.0),
+        rnd,
         20,
+        &[(35.0, 12.0, 1)],
     );
-    let p_vpinch_tr = check_ring(
-        "vseg_pinch_tr",
+    check_probes(
+        "vseg_tr",
         40.0,
         200.0,
         20.0,
-        [z, (40.0, 180.0), z, z],
-        CornerShapes::all(r),
+        c1(1, 40.0, 180.0),
+        rnd,
         20,
+        &[(5.0, 12.0, 0)],
     );
-    assert_eq!(p_vpinch_tl.winding((35.0, 12.0).into()), 1);
-    assert_eq!(p_vpinch_tr.winding((5.0, 12.0).into()), 1);
 
     // 10. `corner-shape: square` 携带非零 `border-radius` 时内缩归零，不压迫相邻圆角。
-    let (sq_in_radii, sq_was_clamped) = CornerRadii {
+    let (sq_r, sq_c) = CornerRadii {
         tl: (80.0, 80.0),
         tr: (40.0, 40.0),
         br: z,
         bl: z,
         shapes: CornerShapes {
             top_left: CornerShapeVal::SQUARE,
-            ..CornerShapes::all(r)
+            ..rnd
         },
     }
     .inset_clamped(20.0, 20.0, 20.0, 20.0, 60.0, 60.0);
-    assert!(!sq_was_clamped && sq_in_radii.tr == (20.0, 20.0));
-    let p_square_r = build_dashed_path(
-        100.0,
-        100.0,
-        20.0,
-        [(80.0, 80.0), z, z, z],
-        CornerShapes::all(CornerShapeVal::SQUARE),
-        None,
+    assert!(!sq_c && sq_r.tr == (20.0, 20.0));
+    let sq_all = CornerShapes::all(CornerShapeVal::SQUARE);
+    let p_sq = build_dashed_path(100.0, 100.0, 20.0, c1(0, 80.0, 80.0), sq_all, None);
+    assert_eq!(
+        (
+            p_sq.winding((40.0, 10.0).into()),
+            p_sq.winding((80.0, 10.0).into())
+        ),
+        (1, 0)
     );
-    assert_eq!(p_square_r.winding((40.0, 10.0).into()), 1);
-    assert_eq!(p_square_r.winding((80.0, 10.0).into()), 0);
 
-    // 11. `HSeg`/`VSeg`/`Point` 捏点径向斜角桥接与单侧极限方向（不丢失有效边框三角形）。
-    let bvl = CornerShapes::all(CornerShapeVal::BEVEL);
-    for (tag, w0, h0, bw, rads, probe) in [
-        (
-            "hseg_tr_bevel",
-            120.0,
-            40.0,
-            20.0,
-            [z, (100.0, 40.0), z, z],
-            (90.0, 35.0),
-        ),
-        (
-            "hseg_bl_bevel",
-            200.0,
-            40.0,
-            20.0,
-            [z, z, z, (180.0, 40.0)],
-            (45.0, 5.0),
-        ),
-        (
-            "vseg_br_bevel",
-            40.0,
-            100.0,
-            20.0,
-            [z, z, (40.0, 80.0), z],
-            (5.0, 82.0),
-        ),
-        (
-            "point_br_bevel_40",
-            40.0,
-            40.0,
-            20.0,
-            [z, z, (40.0, 40.0), z],
-            (18.0, 5.0),
-        ),
-        (
-            "point_br_bevel_100",
-            100.0,
-            100.0,
-            50.0,
-            [z, z, (100.0, 100.0), z],
-            (45.0, 12.0),
-        ),
-    ] {
-        let p = check_ring(tag, w0, h0, bw, rads, bvl, 20);
-        assert_eq!(p.winding(probe.into()), 1, "{tag} active probe {probe:?}");
-    }
+    // 11. `HSeg`/`VSeg`/`Point` 捏点径向斜角桥接、Gauss-Bonnet 周长连续与近捏点短子段防翻转。
+    check_probes(
+        "hseg_tr_bvl",
+        80.0,
+        40.0,
+        20.0,
+        c1(1, 60.0, 40.0),
+        bvl,
+        20,
+        &[(62.0, 36.0, 1)],
+    );
+    check_probes(
+        "hseg_tr_120_gap",
+        120.0,
+        40.0,
+        20.0,
+        c1(1, 100.0, 40.0),
+        bvl,
+        20,
+        &[(90.0, 35.0, 0)],
+    );
+    check_probes(
+        "hseg_bl_bvl",
+        200.0,
+        40.0,
+        20.0,
+        c1(3, 180.0, 40.0),
+        bvl,
+        20,
+        &[(45.0, 5.0, 1)],
+    );
+    check_probes(
+        "vseg_br_bvl",
+        40.0,
+        220.0,
+        20.0,
+        c1(2, 40.0, 200.0),
+        bvl,
+        20,
+        &[(5.0, 180.0, 1)],
+    );
+    check_probes(
+        "pt_br_40",
+        40.0,
+        40.0,
+        20.0,
+        c1(2, 40.0, 40.0),
+        bvl,
+        20,
+        &[(5.0, 15.0, 1), (18.0, 5.0, 0)],
+    );
+    check_probes(
+        "pt_br_100",
+        100.0,
+        100.0,
+        50.0,
+        c1(2, 100.0, 100.0),
+        bvl,
+        20,
+        &[(10.0, 5.0, 1), (45.0, 12.0, 0)],
+    );
+    check_probes(
+        "pt_tl_100",
+        100.0,
+        100.0,
+        50.0,
+        c1(0, 100.0, 100.0),
+        bvl,
+        20,
+        &[(75.0, 75.0, 1)],
+    );
     let mix_sh = CornerShapes {
         bottom_left: CornerShapeVal::BEVEL,
-        ..CornerShapes::all(r)
+        ..rnd
     };
-    let _ = check_ring(
-        "hseg_round_plus_bevel",
+    check_probes(
+        "hseg_mix",
         200.0,
         40.0,
         20.0,
         [(50.0, 10.0), z, z, (180.0, 30.0)],
         mix_sh,
         20,
+        &[],
     );
+    let vis_top = Some(KurboRect::new(0.0, 0.0, 40.0, 120.0));
+    for (h0, ry, sh, probes) in [
+        (
+            100_005.0,
+            149.49669_f32 as f64,
+            rnd,
+            &[(15.0, 48.54, 1)][..],
+        ),
+        (
+            33_500_000.0,
+            39.998_f32 as f64,
+            bvl,
+            &[(5.0, 20.0, 0), (5.0, 40.0, 1), (5.0, 100.0, 0)][..],
+        ),
+    ] {
+        let p = build_dashed_path(40.0, h0, 20.0, c1(2, 40.0, ry), sh, vis_top);
+        for &(px, py, exp) in probes {
+            assert_eq!(p.winding((px, py).into()), exp);
+        }
+    }
 }
 
 #[test]
@@ -1400,9 +1408,11 @@ fn seeded_property_audit_convex_and_mixed_dashed_rings() {
             let u = ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
             lo + (hi - lo) * u
         }
+        fn pick(&mut self, xs: &[CornerShapeVal]) -> CornerShapeVal {
+            xs[(self.next_u64() as usize) % xs.len()]
+        }
     }
     let mut rng = Rng(0x2026_04A2_9310_u64);
-
     let convex_shapes = [
         CornerShapeVal::SQUARE,
         CornerShapeVal::BEVEL,
@@ -1423,10 +1433,14 @@ fn seeded_property_audit_convex_and_mixed_dashed_rings() {
         CornerShapeVal::from_f64(3.0),
         CornerShapeVal::SQUARE,
     ];
+    let concave = [
+        CornerShapeVal::NOTCH,
+        CornerShapeVal::SCOOP,
+        CornerShapeVal::from_f64(-3.0),
+    ];
 
     for seed in 0..80usize {
-        let wb = rng.next_f(40.0, 320.0);
-        let hb = rng.next_f(40.0, 320.0);
+        let (wb, hb) = (rng.next_f(40.0, 320.0), rng.next_f(40.0, 320.0));
         let bw = rng.next_f(6.0, 0.45 * wb.min(hb));
         let radii = std::array::from_fn(|_| {
             if rng.next_u64().is_multiple_of(4) {
@@ -1436,10 +1450,10 @@ fn seeded_property_audit_convex_and_mixed_dashed_rings() {
             }
         });
         let shapes = CornerShapes {
-            top_left: convex_shapes[(rng.next_u64() as usize) % convex_shapes.len()],
-            top_right: convex_shapes[(rng.next_u64() as usize) % convex_shapes.len()],
-            bottom_right: convex_shapes[(rng.next_u64() as usize) % convex_shapes.len()],
-            bottom_left: convex_shapes[(rng.next_u64() as usize) % convex_shapes.len()],
+            top_left: rng.pick(&convex_shapes),
+            top_right: rng.pick(&convex_shapes),
+            bottom_right: rng.pick(&convex_shapes),
+            bottom_left: rng.pick(&convex_shapes),
         };
         let p = build_dashed_path(wb, hb, bw, radii, shapes, None);
         assert_winding_and_containment(
@@ -1455,23 +1469,13 @@ fn seeded_property_audit_convex_and_mixed_dashed_rings() {
     }
 
     for seed in 0..40usize {
-        let wb = rng.next_f(80.0, 300.0);
-        let hb = rng.next_f(80.0, 300.0);
+        let (wb, hb) = (rng.next_f(80.0, 300.0), rng.next_f(80.0, 300.0));
         let bw = rng.next_f(12.0, 0.42 * wb.min(hb));
         let radii =
             std::array::from_fn(|_| (rng.next_f(10.0, wb * 0.85), rng.next_f(10.0, hb * 0.85)));
-        let mut s = [
-            all_shapes[(rng.next_u64() as usize) % all_shapes.len()],
-            all_shapes[(rng.next_u64() as usize) % all_shapes.len()],
-            all_shapes[(rng.next_u64() as usize) % all_shapes.len()],
-            all_shapes[(rng.next_u64() as usize) % all_shapes.len()],
-        ];
+        let mut s: [_; 4] = std::array::from_fn(|_| rng.pick(&all_shapes));
         // 确保每组至少含 1 个凹角进入 Tier-1B。
-        s[seed % 4] = [
-            CornerShapeVal::NOTCH,
-            CornerShapeVal::SCOOP,
-            CornerShapeVal::from_f64(-3.0),
-        ][seed % 3];
+        s[seed % 4] = concave[seed % 3];
         let shapes = CornerShapes {
             top_left: s[0],
             top_right: s[1],

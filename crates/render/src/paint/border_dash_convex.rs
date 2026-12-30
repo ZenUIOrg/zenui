@@ -22,8 +22,8 @@ use super::{
 };
 use hull::{
     InnerHit, InnerHull, InnerSeg, InnerTarget, append_inner_loop_ccw, classify_mid_target,
-    corner_radii_pair, cubic_endpoint_pinch_dir, is_sharp_corner, solve_monotonic_coord,
-    split_cubic_de_casteljau,
+    corner_radii_pair, cubic_endpoint_pinch_dir, is_sharp_corner, split_outer_cubic_by_lines,
+    unwrap_phi_forward,
 };
 
 /// 顺时针闭合环上的外轮廓宏段（覆盖整个周长 `[0, total_len]`）。
@@ -107,56 +107,6 @@ impl RingPiece {
             }
         }
     }
-}
-
-/// 将单段外曲线（直线或单调三次贝塞尔）按水平/垂直 Voronoi 分界线切分为有序子段。
-fn split_outer_cubic_by_lines(
-    cb: CubicBez,
-    is_line: bool,
-    x_splits: &[f64],
-    y_splits: &[f64],
-) -> Vec<(CubicBez, bool)> {
-    let mut ts = Vec::with_capacity(8);
-    ts.push(0.0_f64);
-    ts.push(1.0_f64);
-    for &xv in x_splits {
-        if let Some(t) = solve_monotonic_coord(cb, xv, true)
-            && t > 1e-11
-            && t < 1.0 - 1e-11
-        {
-            ts.push(t);
-        }
-    }
-    for &yv in y_splits {
-        if let Some(t) = solve_monotonic_coord(cb, yv, false)
-            && t > 1e-11
-            && t < 1.0 - 1e-11
-        {
-            ts.push(t);
-        }
-    }
-    ts.sort_by(f64::total_cmp);
-    ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-10);
-    if ts.len() <= 2 {
-        return vec![(cb, is_line)];
-    }
-    // 顺序 de Casteljau 切分，确保相邻子段共享完全相同的端点浮点位。
-    let mut out = Vec::with_capacity(ts.len() - 1);
-    let mut rem = cb;
-    let mut prev_t = 0.0_f64;
-    for &t in &ts[1..ts.len() - 1] {
-        let local_t = ((t - prev_t) / (1.0 - prev_t)).clamp(0.0, 1.0);
-        let (left, right) = split_cubic_de_casteljau(rem, local_t);
-        if left.p0.distance(left.p3) > 1e-12 {
-            out.push((left, is_line));
-        }
-        rem = right;
-        prev_t = t;
-    }
-    if rem.p0.distance(rem.p3) > 1e-12 {
-        out.push((rem, is_line));
-    }
-    out
 }
 
 /// 构造按顺时针从 `s = 0` 出发覆盖整圈 `[0, total_len]` 的有序宏段序列。
@@ -294,7 +244,7 @@ fn build_ring_pieces(
             y_splits.push(*y_min);
             y_splits.push(*y_max);
         }
-        InnerHull::Point { center } => {
+        InnerHull::Point { center, .. } => {
             x_splits.push(center.x);
             y_splits.push(center.y);
         }
@@ -442,23 +392,40 @@ fn build_ring_pieces(
                 }
             }
             RawRingItem::Seg(cb, is_line, target) => {
-                let d0 = cubic_endpoint_pinch_dir(cb, is_line, true);
-                let d1 = cubic_endpoint_pinch_dir(cb, is_line, false);
-                let h0 = hull.project_with_pinch_dir(cb.p0, target, phi_cur, Some(d0));
+                // 若整条短子段双端均落于捏点容差球内，则无径向伸展、直接跳过且不扰动 `phi_cur`；
+                // 仅对严格靠近捏点的单一端点启用单侧切线方向，杜绝双端反号造成 `±π` 假弧长或 `-2π` 相移。
+                let (pin0, pin1) = if let Some((v, tol)) = hull.pinch_vertex_and_tol(target) {
+                    let near0 = cb.p0.distance(v) <= tol;
+                    let near1 = cb.p3.distance(v) <= tol;
+                    if near0 && near1 {
+                        continue;
+                    }
+                    (
+                        near0.then(|| cubic_endpoint_pinch_dir(cb, is_line, true)),
+                        near1.then(|| cubic_endpoint_pinch_dir(cb, is_line, false)),
+                    )
+                } else {
+                    (None, None)
+                };
+                let mut h0 = hull.project_with_pinch_dir(cb.p0, target, phi_cur, pin0);
+                h0.phi = unwrap_phi_forward(h0.phi, phi_cur);
                 let mid = if is_line {
                     cb.p0.lerp(cb.p3, 0.5)
                 } else {
                     cb.eval(0.5)
                 };
                 let hm = hull.project(mid, target, h0.phi);
-                let h1 = hull.project_with_pinch_dir(cb.p3, target, hm.phi, Some(d1));
+                let h1 = hull.project_with_pinch_dir(cb.p3, target, hm.phi, pin1);
                 let ds_in = (h1.s_in - h0.s_in).max(0.0);
                 let dphi = (h1.phi - h0.phi).max(0.0);
                 let len = ds_in + ang_weight * dphi;
-                phi_cur = h1.phi;
                 if len <= 1e-12 {
                     continue;
                 }
+                // 按 Gauss-Bonnet 连续极限计入跨零面积径向捏点段时的前向法向角跳变，
+                // 保证 `HSeg`/`VSeg`/`Point` 总 Steiner 周长连续恒为 `L(∂H) + 2π·w_ang`。
+                let jump_phi = (h0.phi - phi_cur).max(0.0);
+                s_cur += ang_weight * jump_phi;
                 let (in_seg_lo, in_seg_hi) = if h0.seg_idx != usize::MAX && h1.seg_idx != usize::MAX
                 {
                     let lo = h0.seg_idx.min(h1.seg_idx);
@@ -481,8 +448,14 @@ fn build_ring_pieces(
                     in_seg_hi,
                 });
                 s_cur += len;
+                phi_cur = h1.phi.max(phi_cur);
             }
         }
+    }
+
+    if !use_sharp_miter[0] && !pieces.is_empty() {
+        let tail_phi = (1.5 * PI - phi_cur).max(0.0);
+        s_cur += ang_weight * tail_phi;
     }
 
     (pieces, s_cur)
@@ -526,22 +499,10 @@ fn find_zero_phase_start(items: &[RawRingItem], hull: &InnerHull) -> usize {
             (InnerHull::HSeg { .. }, RawRingItem::Seg(_, _, InnerTarget::HSegPart(part))) => {
                 (*part as u8).min(3)
             }
-            (InnerHull::VSeg { x_mid, .. }, RawRingItem::Seg(cb, is_line, target)) => match *target
-            {
-                InnerTarget::VSegPart(0) => {
-                    let mid = if *is_line {
-                        cb.p0.lerp(cb.p3, 0.5)
-                    } else {
-                        cb.eval(0.5)
-                    };
-                    if mid.x >= *x_mid { 0 } else { 4 }
-                }
-                InnerTarget::VSegPart(1) => 1,
-                InnerTarget::VSegPart(2) => 2,
-                InnerTarget::VSegPart(3) => 3,
-                _ => 0,
-            },
-            (InnerHull::Point { center }, RawRingItem::Seg(cb, is_line, _)) => {
+            (InnerHull::VSeg { .. }, RawRingItem::Seg(_, _, InnerTarget::VSegPart(part))) => {
+                (*part as u8).min(4)
+            }
+            (InnerHull::Point { center, .. }, RawRingItem::Seg(cb, is_line, _)) => {
                 let mid = if *is_line {
                     cb.p0.lerp(cb.p3, 0.5)
                 } else {
@@ -599,17 +560,25 @@ fn invert_span_at_s(
     else {
         unreachable!("invert_span_at_s only accepts RingPiece::Span");
     };
-    let d0 = cubic_endpoint_pinch_dir(cubic, is_line, true);
-    let d1 = cubic_endpoint_pinch_dir(cubic, is_line, false);
+    let (pin0, pin1) = if let Some((v, tol)) = hull.pinch_vertex_and_tol(target) {
+        let near0 = cubic.p0.distance(v) <= tol;
+        let near1 = cubic.p3.distance(v) <= tol;
+        (
+            (near0 && !near1).then(|| cubic_endpoint_pinch_dir(cubic, is_line, true)),
+            (near1 && !near0).then(|| cubic_endpoint_pinch_dir(cubic, is_line, false)),
+        )
+    } else {
+        (None, None)
+    };
     if s_target <= s0 + 1e-12 {
-        let h = hull.project_with_pinch_dir(cubic.p0, target, phi0, Some(d0));
+        let h = hull.project_with_pinch_dir(cubic.p0, target, phi0, pin0);
         return (0.0, cubic.p0, h);
     }
     if s_target >= s1 - 1e-12 {
-        let h = hull.project_with_pinch_dir(cubic.p3, target, phi1, Some(d1));
+        let h = hull.project_with_pinch_dir(cubic.p3, target, phi1, pin1);
         return (1.0, cubic.p3, h);
     }
-    let h_start = hull.project_with_pinch_dir(cubic.p0, target, phi0, Some(d0));
+    let h_start = hull.project_with_pinch_dir(cubic.p0, target, phi0, pin0);
     let eval_pt = |t: f64| -> KurboPoint {
         if is_line {
             cubic.p0.lerp(cubic.p3, t)
