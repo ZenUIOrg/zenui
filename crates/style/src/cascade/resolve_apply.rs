@@ -481,6 +481,32 @@ pub(crate) fn apply_standard_longhand(
                 css_text: txt,
             }
         }
+        P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape => {
+            let Some(shape) = super::corner_shape::eval_corner_shape_value(value, calc_ctx) else {
+                return Ok(None);
+            };
+            let mut shapes = style.paint.corner_shapes_or_default();
+            match prop {
+                P::CornerTopLeftShape => shapes.top_left = shape,
+                P::CornerTopRightShape => shapes.top_right = shape,
+                P::CornerBottomRightShape => shapes.bottom_right = shape,
+                P::CornerBottomLeftShape => shapes.bottom_left = shape,
+                _ => {}
+            }
+            style.paint.corner_shapes = (!shapes.is_all_round()).then(|| Box::new(shapes));
+            let css_text = if need_text {
+                shape.to_css_string()
+            } else {
+                String::new()
+            };
+            AppliedOutcome {
+                color: None,
+                css_text,
+            }
+        }
 
         // --- Flex / Grid / Alignment / Gaps / Overflow ---
         P::FlexDirection => {

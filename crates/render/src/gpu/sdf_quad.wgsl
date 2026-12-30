@@ -1,5 +1,5 @@
 // ============================================================================
-// Pipeline 1a: 实例化圆角矩形 + 实线边框 + 2-stop sRGB 线性渐变（零虚线分支）
+// Pipeline 1a: 实例化椭圆/凸超椭圆圆角矩形 + 实线边框 + 2-stop sRGB 线性渐变 + 共享 ClipChain
 // ============================================================================
 
 struct QuadVsIn {
@@ -11,6 +11,9 @@ struct QuadVsIn {
     @location(4) bg_color: vec4<f32>,
     @location(5) border_or_bg2: vec4<f32>,
     @location(6) extra: vec4<f32>,
+    @location(7) radii_y: vec4<f32>,
+    // [clip_chain_start, clip_chain_count, pack_p(tl, tr), pack_p(br, bl)]
+    @location(8) shape_clip: vec4<u32>,
 };
 
 struct QuadVsOut {
@@ -22,6 +25,9 @@ struct QuadVsOut {
     @location(4) bg_color: vec4<f32>,
     @location(5) border_or_bg2: vec4<f32>,
     @location(6) extra: vec4<f32>,
+    @location(7) radii_y: vec4<f32>,
+    @interpolate(flat)
+    @location(8) shape_clip: vec4<u32>,
 };
 
 @vertex
@@ -48,6 +54,8 @@ fn vs_quad(in: QuadVsIn) -> QuadVsOut {
     out.bg_color = in.bg_color;
     out.border_or_bg2 = in.border_or_bg2;
     out.extra = in.extra;
+    out.radii_y = in.radii_y;
+    out.shape_clip = in.shape_clip;
     return out;
 }
 
@@ -58,7 +66,19 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     if clip_m <= 0.0 {
         discard;
     }
-    let cov_outer = shape_coverage_clipped(pos, in.bounds, in.clip_rect, in.radii);
+    let corner_p = unpack_corner_p(in.shape_clip.zw);
+    let cc_start = in.shape_clip.x;
+    let cc_count = in.shape_clip.y;
+    let cov_outer = shape_coverage_with_clip_chain(
+        pos,
+        in.bounds,
+        in.clip_rect,
+        in.radii,
+        in.radii_y,
+        corner_p,
+        cc_start,
+        cc_count,
+    );
     if cov_outer <= 0.0 {
         discard;
     }
@@ -96,8 +116,8 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
         return bg_pm * (cov_outer * clip_m);
     }
 
-    // `bw = [top, right, bottom, left]`；逐角内角半径严格遵循 CSS `max(0, r - w)` + 叠角等比缩减，
-    // 再用 `inner_clip = in.clip_rect ∩ inner_rect` 求精确交集 `outer ∩ inner`（分数 DPI 下亦零误差）。
+    // `bw = [top, right, bottom, left]`；独立按 X/Y 轴与 `corner-shape` 法向缩减系数扣减内角椭圆半径，
+    // 按 CSS 零轴归一规则（任一轴归零则整角直角）+ 叠角等比缩减，再求精确交集 `inner ∩ outer ∩ ClipChain`。
     let inner_rect = vec4<f32>(
         in.bounds.x + bw.w,
         in.bounds.y + bw.x,
@@ -106,26 +126,42 @@ fn fs_quad(in: QuadVsOut) -> @location(0) vec4<f32> {
     );
     let iw = max(inner_rect.z - inner_rect.x, 0.0);
     let ih = max(inner_rect.w - inner_rect.y, 0.0);
-    var inner_radii = max(in.radii - vec4<f32>(bw.x, bw.x, bw.z, bw.z), vec4<f32>(0.0));
-    let sum_top = inner_radii.x + inner_radii.y;
-    let sum_bot = inner_radii.w + inner_radii.z;
-    let sum_lft = inner_radii.x + inner_radii.w;
-    let sum_rgt = inner_radii.y + inner_radii.z;
+    let fac = vec4<f32>(
+        corner_inset_radius_factor(corner_p.x),
+        corner_inset_radius_factor(corner_p.y),
+        corner_inset_radius_factor(corner_p.z),
+        corner_inset_radius_factor(corner_p.w),
+    );
+    var inner_rx = max(in.radii - vec4<f32>(bw.w, bw.y, bw.y, bw.w) * fac, vec4<f32>(0.0));
+    var inner_ry = max(in.radii_y - vec4<f32>(bw.x, bw.x, bw.z, bw.z) * fac, vec4<f32>(0.0));
+    let keep = (inner_rx > vec4<f32>(1e-6)) & (inner_ry > vec4<f32>(1e-6));
+    inner_rx = select(vec4<f32>(0.0), inner_rx, keep);
+    inner_ry = select(vec4<f32>(0.0), inner_ry, keep);
+
+    let sum_top = inner_rx.x + inner_rx.y;
+    let sum_bot = inner_rx.w + inner_rx.z;
+    let sum_lft = inner_ry.x + inner_ry.w;
+    let sum_rgt = inner_ry.y + inner_ry.z;
     let f_top = select(1.0, iw / sum_top, sum_top > 0.0);
     let f_bot = select(1.0, iw / sum_bot, sum_bot > 0.0);
     let f_lft = select(1.0, ih / sum_lft, sum_lft > 0.0);
     let f_rgt = select(1.0, ih / sum_rgt, sum_rgt > 0.0);
-    inner_radii = inner_radii * clamp(min(min(f_top, f_bot), min(f_lft, f_rgt)), 0.0, 1.0);
-    let inner_clip = vec4<f32>(
-        max(in.clip_rect.x, inner_rect.x),
-        max(in.clip_rect.y, inner_rect.y),
-        min(in.clip_rect.z, inner_rect.z),
-        min(in.clip_rect.w, inner_rect.w),
-    );
-    let cov_outer_in_inner = shape_coverage_clipped(pos, in.bounds, inner_clip, in.radii);
-    let cov_inner = min(
-        shape_coverage_clipped(pos, inner_rect, in.clip_rect, inner_radii),
-        cov_outer_in_inner,
+    let f = clamp(min(min(f_top, f_bot), min(f_lft, f_rgt)), 0.0, 1.0);
+    inner_rx = inner_rx * f;
+    inner_ry = inner_ry * f;
+
+    let cov_inner = inner_coverage_with_clip_chain(
+        pos,
+        in.bounds,
+        inner_rect,
+        in.clip_rect,
+        in.radii,
+        in.radii_y,
+        inner_rx,
+        inner_ry,
+        corner_p,
+        cc_start,
+        cc_count,
     );
     let cov_ring = clamp(cov_outer - cov_inner, 0.0, 1.0);
 

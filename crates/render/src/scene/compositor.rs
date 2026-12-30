@@ -926,6 +926,9 @@ fn collect_compositor_clip_chain(
 }
 
 fn uniform_circular_radii(radii: CornerRadii) -> Option<[f32; 4]> {
+    if !radii.is_all_round() {
+        return None;
+    }
     let corners = [radii.tl, radii.tr, radii.br, radii.bl];
     let mut out = [0.0_f32; 4];
     for (i, (rx, ry)) in corners.into_iter().enumerate() {

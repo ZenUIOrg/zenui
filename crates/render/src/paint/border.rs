@@ -182,14 +182,18 @@ pub(super) fn paint_border(
                     f64::from(half_w[2]),
                     f64::from(half_w[3]),
                 );
-                let mid_corners = corners
-                    .inset(
-                        f64::from(half_w[0]),
-                        f64::from(half_w[1]),
-                        f64::from(half_w[2]),
-                        f64::from(half_w[3]),
-                    )
-                    .clamp_overlap(mid_rect.width(), mid_rect.height());
+                let (mid_corners, clip_outer) = corners.inset_clamped(
+                    f64::from(half_w[0]),
+                    f64::from(half_w[1]),
+                    f64::from(half_w[2]),
+                    f64::from(half_w[3]),
+                    mid_rect.width(),
+                    mid_rect.height(),
+                );
+                let push_outer = clip_outer && !corners.is_zero();
+                if push_outer {
+                    target.push_clip_path(&build_rounded_rect_path(rect, corners));
+                }
                 fill_border_ring(
                     target,
                     mid_rect,
@@ -198,6 +202,9 @@ pub(super) fn paint_border(
                     item_transform,
                     inner_color,
                 );
+                if push_outer {
+                    target.pop_clip();
+                }
             }
             BorderStyleVal::None | BorderStyleVal::Hidden => {}
         }
@@ -300,9 +307,21 @@ pub(super) fn paint_outline(
                             shade_3d_color(paint, outer_light),
                         );
                         let mid = inset_rect(outer_rect, w * 0.5, w * 0.5, w * 0.5, w * 0.5);
-                        let mid_c = outer_corners
-                            .inset(w * 0.5, w * 0.5, w * 0.5, w * 0.5)
-                            .clamp_overlap(mid.width(), mid.height());
+                        let (mid_c, clip_outer) = outer_corners.inset_clamped(
+                            w * 0.5,
+                            w * 0.5,
+                            w * 0.5,
+                            w * 0.5,
+                            mid.width(),
+                            mid.height(),
+                        );
+                        let push_outer = clip_outer && !outer_corners.is_zero();
+                        if push_outer {
+                            target.push_clip_path(&build_rounded_rect_path(
+                                outer_rect,
+                                outer_corners,
+                            ));
+                        }
                         fill_border_ring(
                             target,
                             mid,
@@ -311,6 +330,9 @@ pub(super) fn paint_outline(
                             item_transform,
                             shade_3d_color(paint, !outer_light),
                         );
+                        if push_outer {
+                            target.pop_clip();
+                        }
                     }
                     _ => {}
                 }
@@ -414,15 +436,16 @@ fn fill_border_ring(
     let mut ring = build_rounded_rect_path(outer_rect, outer_corners);
     let mut needs_outer_clip = false;
     if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
-        let inner_raw = outer_corners.inset(
+        let (inner_corners, was_clamped) = outer_corners.inset_clamped(
             f64::from(widths[0]),
             f64::from(widths[1]),
             f64::from(widths[2]),
             f64::from(widths[3]),
+            inner_rect.width(),
+            inner_rect.height(),
         );
-        let inner_corners = inner_raw.clamp_overlap(inner_rect.width(), inner_rect.height());
-        // 窄高非等宽圆角盒叠角缩减可能导致内弧半径小于外弧而突出外框；补外框裁剪使 EvenOdd 严格等于 `outer \ inner`。
-        needs_outer_clip = inner_corners != inner_raw;
+        // 叠角缩减可能导致内弧半径压小后凸出外框；补外框裁剪使 EvenOdd 严格等于 `outer \ inner`。
+        needs_outer_clip = was_clamped && !outer_corners.is_zero();
         let inner_path = build_rounded_rect_path(inner_rect, inner_corners);
         append_path(&mut ring, &inner_path);
     }
@@ -492,14 +515,18 @@ fn paint_styled_ring<S: PaintSink>(
                 f64::from((widths[2] - third[2]).max(0.0)),
                 f64::from((widths[3] - third[3]).max(0.0)),
             );
-            let inner_outer_c = outer_clamped
-                .inset(
-                    f64::from((widths[0] - third[0]).max(0.0)),
-                    f64::from((widths[1] - third[1]).max(0.0)),
-                    f64::from((widths[2] - third[2]).max(0.0)),
-                    f64::from((widths[3] - third[3]).max(0.0)),
-                )
-                .clamp_overlap(inner_outer.width(), inner_outer.height());
+            let (inner_outer_c, clip_outer) = outer_clamped.inset_clamped(
+                f64::from((widths[0] - third[0]).max(0.0)),
+                f64::from((widths[1] - third[1]).max(0.0)),
+                f64::from((widths[2] - third[2]).max(0.0)),
+                f64::from((widths[3] - third[3]).max(0.0)),
+                inner_outer.width(),
+                inner_outer.height(),
+            );
+            let push_outer = clip_outer && !outer_clamped.is_zero();
+            if push_outer {
+                target.push_clip_path(&build_rounded_rect_path(outer_rect, outer_clamped));
+            }
             fill_border_ring(
                 target,
                 inner_outer,
@@ -508,6 +535,9 @@ fn paint_styled_ring<S: PaintSink>(
                 item_transform,
                 paint,
             );
+            if push_outer {
+                target.pop_clip();
+            }
         }
         BorderStyleVal::Dashed | BorderStyleVal::Dotted => {
             let inner_rect = inset_rect(
@@ -517,19 +547,22 @@ fn paint_styled_ring<S: PaintSink>(
                 f64::from(widths[2]),
                 f64::from(widths[3]),
             );
-            let inner_corners = if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
-                outer_clamped
-                    .inset(
+            let (inner_corners, inner_clamped) =
+                if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
+                    outer_clamped.inset_clamped(
                         f64::from(widths[0]),
                         f64::from(widths[1]),
                         f64::from(widths[2]),
                         f64::from(widths[3]),
+                        inner_rect.width(),
+                        inner_rect.height(),
                     )
-                    .clamp_overlap(inner_rect.width(), inner_rect.height())
-            } else {
-                CornerRadii::ZERO
-            };
-            let mut ring_clip = build_rounded_rect_path(outer_rect, outer_clamped);
+                } else {
+                    (CornerRadii::ZERO, false)
+                };
+            let needs_outer_clip = inner_clamped && !outer_clamped.is_zero();
+            let outer_path = build_rounded_rect_path(outer_rect, outer_clamped);
+            let mut ring_clip = outer_path.clone();
             if inner_rect.width() > 0.0 && inner_rect.height() > 0.0 {
                 append_path(
                     &mut ring_clip,
@@ -551,10 +584,16 @@ fn paint_styled_ring<S: PaintSink>(
                 if avg[3] == 0 {
                     return;
                 }
+                if needs_outer_clip {
+                    target.push_clip_path(&outer_path);
+                }
                 target.set_paint(color(avg));
                 target.set_fill_rule(Fill::EvenOdd);
                 target.fill_path(&ring_clip);
                 target.set_fill_rule(Fill::NonZero);
+                if needs_outer_clip {
+                    target.pop_clip();
+                }
             };
 
             // 物理像素下亚像素虚线周期直接按占空比均值单次填充，避免 `kurbo` 展开百万级不可分辨短段。
@@ -609,6 +648,46 @@ fn paint_styled_ring<S: PaintSink>(
                         .inset(half, half, half, half)
                         .clamp_overlap(mid_rect.width(), mid_rect.height());
                     let is_closed = mid_rect.width() > 0.0 && mid_rect.height() > 0.0;
+                    // 闭合均匀 `Dashed` 边框全面走双轨直接环切片（单次 `Fill::NonZero`，零 `ring_clip`、零 `pad`、零二次抗锯齿）：
+                    // - 含凹角或内盒叠角越界（`needs_outer_clip`）走 Tier-1B 精确扫描带布尔 + 测地切片；
+                    // - 其余全凸无越界环走 Tier-1A 凸外法向锥直接切片（Steiner 弧长与 Tier-0 GPU 误差 <= 1 LSB）。
+                    if bs == BorderStyleVal::Dashed && is_closed {
+                        if outer_clamped.shapes.has_concave() || needs_outer_clip {
+                            border_dash_universal::paint_uniform_dashed_universal(
+                                target,
+                                outer_rect,
+                                outer_clamped,
+                                mid_rect,
+                                mid_corners,
+                                inner_rect,
+                                inner_corners,
+                                w,
+                                paint,
+                                dash_pattern,
+                                dash_period,
+                                duty,
+                                paint_scale,
+                                visible_local_clip,
+                                &fill_ring_duty,
+                            );
+                        } else {
+                            border_dash_convex::paint_uniform_dashed_convex(
+                                target,
+                                outer_rect,
+                                outer_clamped,
+                                inner_rect,
+                                inner_corners,
+                                w,
+                                paint,
+                                dash_pattern,
+                                dash_period,
+                                duty,
+                                visible_local_clip,
+                                &fill_ring_duty,
+                            );
+                        }
+                        return;
+                    }
                     let pieces = build_uniform_centerline_pieces(outer_rect, mid_rect, mid_corners);
                     (pieces, w, is_closed)
                 }
@@ -623,6 +702,9 @@ fn paint_styled_ring<S: PaintSink>(
             // 正常尺寸快路径：总虚线周期数在预算内，沿用统一 `pieces_to_path` 保证与裁剪路径起点完全一致。
             if total_len.is_finite() && total_len <= max_total_len {
                 let mid_path = pieces_to_path(&pieces, is_closed);
+                if needs_outer_clip {
+                    target.push_clip_path(&outer_path);
+                }
                 target.set_fill_rule(Fill::EvenOdd);
                 target.push_clip_path(&ring_clip);
                 target.set_fill_rule(Fill::NonZero);
@@ -635,6 +717,9 @@ fn paint_styled_ring<S: PaintSink>(
                 );
                 target.stroke_path(&mid_path);
                 target.pop_clip();
+                if needs_outer_clip {
+                    target.pop_clip();
+                }
                 return;
             }
 
@@ -655,6 +740,9 @@ fn paint_styled_ring<S: PaintSink>(
             if vis_len <= 0.0 {
                 return;
             }
+            if needs_outer_clip {
+                target.push_clip_path(&outer_path);
+            }
             target.set_fill_rule(Fill::EvenOdd);
             target.push_clip_path(&ring_clip);
             target.set_fill_rule(Fill::NonZero);
@@ -671,6 +759,9 @@ fn paint_styled_ring<S: PaintSink>(
                 target.stroke_path(&sub_path);
             }
             target.pop_clip();
+            if needs_outer_clip {
+                target.pop_clip();
+            }
         }
         _ => fill_border_ring(
             target,
@@ -681,51 +772,6 @@ fn paint_styled_ring<S: PaintSink>(
             paint,
         ),
     }
-}
-
-const KAPPA: f64 = 0.552_284_749_830_793_6;
-
-/// 构造矩形单个圆角（`0=TL, 1=TR, 2=BR, 3=BL`，顺时针）的精确四分之一椭圆三次贝塞尔曲线。
-fn corner_cubic(rect: KurboRect, corners: CornerRadii, corner_idx: usize) -> Option<CubicBez> {
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return None;
-    }
-    let (rx, ry) = match corner_idx {
-        0 => corners.tl,
-        1 => corners.tr,
-        2 => corners.br,
-        _ => corners.bl,
-    };
-    if rx <= 0.0 || ry <= 0.0 {
-        return None;
-    }
-    let cb = match corner_idx {
-        0 => CubicBez::new(
-            (rect.x0, rect.y0 + ry),
-            (rect.x0, rect.y0 + ry - ry * KAPPA),
-            (rect.x0 + rx - rx * KAPPA, rect.y0),
-            (rect.x0 + rx, rect.y0),
-        ),
-        1 => CubicBez::new(
-            (rect.x1 - rx, rect.y0),
-            (rect.x1 - rx + rx * KAPPA, rect.y0),
-            (rect.x1, rect.y0 + ry - ry * KAPPA),
-            (rect.x1, rect.y0 + ry),
-        ),
-        2 => CubicBez::new(
-            (rect.x1, rect.y1 - ry),
-            (rect.x1, rect.y1 - ry + ry * KAPPA),
-            (rect.x1 - rx + rx * KAPPA, rect.y1),
-            (rect.x1 - rx, rect.y1),
-        ),
-        _ => CubicBez::new(
-            (rect.x0 + rx, rect.y1),
-            (rect.x0 + rx - rx * KAPPA, rect.y1),
-            (rect.x0, rect.y1 - ry + ry * KAPPA),
-            (rect.x0, rect.y1 - ry),
-        ),
-    };
-    Some(cb)
 }
 
 #[inline]
@@ -739,8 +785,8 @@ fn midpoint_cubic(o: CubicBez, i: CubicBez) -> CubicBez {
     )
 }
 
-/// 计算单边 `Dashed` 在异宽圆角斜切扇区内的精确最大径向环厚上界（利用贝塞尔凸包性质）：
-/// 仅当邻边更宽且内角圆润时适度放大 `stroke_w`，配合 `ring_clip ∩ side_miter_sector` 彻底消除角环未绘月牙缝。
+/// 计算单边 `Dashed` 在异宽圆角/超椭圆斜切扇区内的精确最大径向环厚上界（利用贝塞尔凸包性质）：
+/// 仅当邻边更宽且内角非零时适度放大 `stroke_w`，配合 `ring_clip ∩ side_miter_sector` 彻底消除角环未绘月牙缝。
 fn compute_side_dash_stroke_width(
     outer: KurboRect,
     outer_clamped: CornerRadii,
@@ -777,12 +823,11 @@ fn compute_side_dash_stroke_width(
         0.5 * (lo + hi)
     };
     for (k, is_start) in corners_for_side {
-        let (Some(o), Some(i)) = (
-            corner_cubic(outer, outer_clamped, k),
-            corner_cubic(inner, inner_corners, k),
-        ) else {
+        let o_list = super::superellipse::corner_shape_cubics(outer, outer_clamped, k);
+        let i_list = super::superellipse::corner_shape_cubics(inner, inner_corners, k);
+        if o_list.is_empty() || o_list.len() != i_list.len() {
             continue;
-        };
+        }
         let miter_f = |p: KurboPoint| -> f64 {
             match k {
                 0 => wt * (p.x - outer.x0) - wl * (p.y - outer.y0),
@@ -791,30 +836,45 @@ fn compute_side_dash_stroke_width(
                 _ => wl * (outer.y1 - p.y) - wb * (p.x - outer.x0),
             }
         };
-        let t_out = solve_miter_root(o, &miter_f);
-        let t_in = solve_miter_root(i, &miter_f);
-        let range = if is_start {
-            t_out.min(t_in)..1.0
-        } else {
-            0.0..t_out.max(t_in)
-        };
-        let o_sub = o.subsegment(range.clone());
-        let i_sub = i.subsegment(range);
-        let d_corner = [
-            (o_sub.p0, i_sub.p0),
-            (o_sub.p1, i_sub.p1),
-            (o_sub.p2, i_sub.p2),
-            (o_sub.p3, i_sub.p3),
-        ]
-        .into_iter()
-        .map(|(a, b)| a.distance(b))
-        .fold(0.0_f64, f64::max);
-        if d_corner.is_finite() {
-            stroke_w = stroke_w.max(d_corner * 1.02);
+        for (o, i) in o_list.into_iter().zip(i_list) {
+            let range = if is_start {
+                if miter_f(o.p3) <= 0.0 && miter_f(i.p3) <= 0.0 {
+                    continue;
+                }
+                let t_out = solve_miter_root(o, &miter_f);
+                let t_in = solve_miter_root(i, &miter_f);
+                t_out.min(t_in)..1.0
+            } else {
+                if miter_f(o.p0) >= 0.0 && miter_f(i.p0) >= 0.0 {
+                    continue;
+                }
+                let t_out = solve_miter_root(o, &miter_f);
+                let t_in = solve_miter_root(i, &miter_f);
+                0.0..t_out.max(t_in)
+            };
+            let o_sub = o.subsegment(range.clone());
+            let i_sub = i.subsegment(range);
+            let d_corner = [
+                (o_sub.p0, i_sub.p0),
+                (o_sub.p1, i_sub.p1),
+                (o_sub.p2, i_sub.p2),
+                (o_sub.p3, i_sub.p3),
+            ]
+            .into_iter()
+            .map(|(a, b)| a.distance(b))
+            .fold(0.0_f64, f64::max);
+            if d_corner.is_finite() {
+                stroke_w = stroke_w.max(d_corner * 1.02);
+            }
         }
     }
     stroke_w
 }
+
+#[path = "border_dash_convex.rs"]
+mod border_dash_convex;
+#[path = "border_dash_universal.rs"]
+mod border_dash_universal;
 
 #[derive(Clone, Copy, Debug)]
 enum CenterPiece {
@@ -1330,7 +1390,7 @@ fn clip_center_pieces_with_phase(
         .collect()
 }
 
-/// 构造统一四边（或塌缩单轴）虚线/点线中心线段序列（用于超大盒可见裁剪与塌缩 `outline` 降级）。
+/// 构造统一四边（或塌缩单轴）虚线/点线中心线段序列（用于超大盒可见裁剪、塌缩 `outline` 降级与 Tier-1B 中线抽取）。
 fn build_uniform_centerline_pieces(
     outer: KurboRect,
     mid: KurboRect,
@@ -1357,43 +1417,43 @@ fn build_uniform_centerline_pieces(
     }
     let c = mid_corners.clamp_overlap(mid.width(), mid.height());
     let (mx0, my0, mx1, my1) = (mid.x0, mid.y0, mid.x1, mid.y1);
-    let mut pieces = Vec::with_capacity(8);
+    let mut pieces = Vec::with_capacity(16);
     pieces.push(CenterPiece::HLine {
         y: my0,
         x0: mx0 + c.tl.0,
         x1: mx1 - c.tr.0,
     });
-    if let Some(tr) = corner_cubic(mid, c, 1) {
-        pieces.push(CenterPiece::from_cubic(tr));
+    for cb in super::superellipse::corner_shape_cubics(mid, c, 1) {
+        pieces.push(CenterPiece::from_cubic(cb));
     }
     pieces.push(CenterPiece::VLine {
         x: mx1,
         y0: my0 + c.tr.1,
         y1: my1 - c.br.1,
     });
-    if let Some(br) = corner_cubic(mid, c, 2) {
-        pieces.push(CenterPiece::from_cubic(br));
+    for cb in super::superellipse::corner_shape_cubics(mid, c, 2) {
+        pieces.push(CenterPiece::from_cubic(cb));
     }
     pieces.push(CenterPiece::HLine {
         y: my1,
         x0: mx1 - c.br.0,
         x1: mx0 + c.bl.0,
     });
-    if let Some(bl) = corner_cubic(mid, c, 3) {
-        pieces.push(CenterPiece::from_cubic(bl));
+    for cb in super::superellipse::corner_shape_cubics(mid, c, 3) {
+        pieces.push(CenterPiece::from_cubic(cb));
     }
     pieces.push(CenterPiece::VLine {
         x: mx0,
         y0: my1 - c.bl.1,
         y1: my0 + c.tl.1,
     });
-    if let Some(tl) = corner_cubic(mid, c, 0) {
-        pieces.push(CenterPiece::from_cubic(tl));
+    for cb in super::superellipse::corner_shape_cubics(mid, c, 0) {
+        pieces.push(CenterPiece::from_cubic(cb));
     }
     pieces
 }
 
-/// 构造单边开放中心线段序列（仅含当前 `side` 直线段及内外圆弧精确逐点中线弧，不含其余三边）：
+/// 构造单边开放中心线段序列（仅含当前 `side` 直线段及内外 `corner-shape` 精确逐点中线弧，不含其余三边）：
 /// - 仅当对应内角 `inner_corners` 与外角 `outer_clamped` 均非零时才弯入精确中线弧 `0.5 * (outer + inner)`，
 ///   既确保 `w/2 < r <= w` 粗圆角边不咬出未绘缺口，又保证异宽圆角与邻边共享同一条中线弧且 $C^0/G^1$ 连续。
 fn build_side_centerline_pieces(
@@ -1407,31 +1467,39 @@ fn build_side_centerline_pieces(
     if outer.width() <= 0.0 || outer.height() <= 0.0 {
         return Vec::new();
     }
-    let mid_arc = |k: usize| -> Option<CubicBez> {
-        let o = corner_cubic(outer, outer_clamped, k)?;
-        let i = corner_cubic(inner, inner_corners, k)?;
-        Some(midpoint_cubic(o, i))
+    let mid_arc = |k: usize| -> Vec<CubicBez> {
+        let o = super::superellipse::corner_shape_cubics(outer, outer_clamped, k);
+        let i = super::superellipse::corner_shape_cubics(inner, inner_corners, k);
+        if o.is_empty() || o.len() != i.len() {
+            return Vec::new();
+        }
+        o.into_iter()
+            .zip(i)
+            .map(|(oc, ic)| midpoint_cubic(oc, ic))
+            .collect()
     };
     let [wt, wr, wb, wl] = widths.map(f64::from);
-    let mut pieces = Vec::with_capacity(3);
+    let mut pieces = Vec::with_capacity(8);
     match side {
         0 => {
             let y = outer.y0 + wt * 0.5;
             let tl = mid_arc(0);
             let tr = mid_arc(1);
-            let x_start = if let Some(cb) = tl {
-                pieces.push(CenterPiece::from_cubic(cb));
-                cb.p3.x
+            let x_start = if let Some(last) = tl.last() {
+                for cb in &tl {
+                    pieces.push(CenterPiece::from_cubic(*cb));
+                }
+                last.p3.x
             } else {
                 outer.x0
             };
-            let x_end = tr.map_or(outer.x1, |cb| cb.p0.x);
+            let x_end = tr.first().map_or(outer.x1, |cb| cb.p0.x);
             pieces.push(CenterPiece::HLine {
                 y,
                 x0: x_start,
                 x1: x_end,
             });
-            if let Some(cb) = tr {
+            for cb in tr {
                 pieces.push(CenterPiece::from_cubic(cb));
             }
         }
@@ -1439,19 +1507,21 @@ fn build_side_centerline_pieces(
             let x = outer.x1 - wr * 0.5;
             let tr = mid_arc(1);
             let br = mid_arc(2);
-            let y_start = if let Some(cb) = tr {
-                pieces.push(CenterPiece::from_cubic(cb));
-                cb.p3.y
+            let y_start = if let Some(last) = tr.last() {
+                for cb in &tr {
+                    pieces.push(CenterPiece::from_cubic(*cb));
+                }
+                last.p3.y
             } else {
                 outer.y0
             };
-            let y_end = br.map_or(outer.y1, |cb| cb.p0.y);
+            let y_end = br.first().map_or(outer.y1, |cb| cb.p0.y);
             pieces.push(CenterPiece::VLine {
                 x,
                 y0: y_start,
                 y1: y_end,
             });
-            if let Some(cb) = br {
+            for cb in br {
                 pieces.push(CenterPiece::from_cubic(cb));
             }
         }
@@ -1459,19 +1529,21 @@ fn build_side_centerline_pieces(
             let y = outer.y1 - wb * 0.5;
             let br = mid_arc(2);
             let bl = mid_arc(3);
-            let x_start = if let Some(cb) = br {
-                pieces.push(CenterPiece::from_cubic(cb));
-                cb.p3.x
+            let x_start = if let Some(last) = br.last() {
+                for cb in &br {
+                    pieces.push(CenterPiece::from_cubic(*cb));
+                }
+                last.p3.x
             } else {
                 outer.x1
             };
-            let x_end = bl.map_or(outer.x0, |cb| cb.p0.x);
+            let x_end = bl.first().map_or(outer.x0, |cb| cb.p0.x);
             pieces.push(CenterPiece::HLine {
                 y,
                 x0: x_start,
                 x1: x_end,
             });
-            if let Some(cb) = bl {
+            for cb in bl {
                 pieces.push(CenterPiece::from_cubic(cb));
             }
         }
@@ -1479,19 +1551,21 @@ fn build_side_centerline_pieces(
             let x = outer.x0 + wl * 0.5;
             let bl = mid_arc(3);
             let tl = mid_arc(0);
-            let y_start = if let Some(cb) = bl {
-                pieces.push(CenterPiece::from_cubic(cb));
-                cb.p3.y
+            let y_start = if let Some(last) = bl.last() {
+                for cb in &bl {
+                    pieces.push(CenterPiece::from_cubic(*cb));
+                }
+                last.p3.y
             } else {
                 outer.y1
             };
-            let y_end = tl.map_or(outer.y0, |cb| cb.p0.y);
+            let y_end = tl.first().map_or(outer.y0, |cb| cb.p0.y);
             pieces.push(CenterPiece::VLine {
                 x,
                 y0: y_start,
                 y1: y_end,
             });
-            if let Some(cb) = tl {
+            for cb in tl {
                 pieces.push(CenterPiece::from_cubic(cb));
             }
         }

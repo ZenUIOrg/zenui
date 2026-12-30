@@ -1,17 +1,20 @@
 //! Tier-0 原生 SDF 管线着色器源码、顶点布局与懒编译工厂函数（`#![forbid(unsafe_code)]`）。
 
 use zenui_gpu::{
-    BindSlotLayoutId, BlendMode, ColorTargetState, ColorWrites, PrimitiveTopology, RenderDevice,
-    RenderPipelineDescriptor, RenderPipelineId, ShaderModuleDescriptor, ShaderSourcePayload,
-    TextureFormat, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    BindSlotLayoutId, BlendMode, BufferDescriptor, BufferId, BufferUsages, ClearColor,
+    ColorTargetState, ColorWrites, PrimitiveTopology, RenderDevice, RenderPipelineDescriptor,
+    RenderPipelineId, ShaderModuleDescriptor, ShaderSourcePayload, TextureFormat, VertexAttribute,
+    VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
 use super::super::aot_shaders;
-use super::{QuadKind, ShadowKind};
+use super::{
+    LayerBlitInstance, QuadInstance, QuadKind, ShadowInstance, ShadowKind, SpriteInstance,
+};
 
-pub(super) const QUAD_STRIDE: u64 = 112;
-pub(super) const SHADOW_STRIDE: u64 = 112;
-pub(in crate::gpu) const SPRITE_STRIDE: u64 = 80;
+pub(super) const QUAD_STRIDE: u64 = 144;
+pub(super) const SHADOW_STRIDE: u64 = 128;
+pub(in crate::gpu) const SPRITE_STRIDE: u64 = 96;
 pub(super) const LAYER_BLIT_STRIDE: u64 = 64;
 
 const fn f32x4_attr(slot: u32) -> VertexAttribute {
@@ -22,7 +25,15 @@ const fn f32x4_attr(slot: u32) -> VertexAttribute {
     }
 }
 
-const QUAD_ATTRS: [VertexAttribute; 7] = [
+const fn u32x4_attr(slot: u32) -> VertexAttribute {
+    VertexAttribute {
+        format: VertexFormat::Uint32x4,
+        offset: (slot as u64) * 16,
+        shader_location: slot,
+    }
+}
+
+const QUAD_ATTRS: [VertexAttribute; 9] = [
     f32x4_attr(0),
     f32x4_attr(1),
     f32x4_attr(2),
@@ -30,16 +41,28 @@ const QUAD_ATTRS: [VertexAttribute; 7] = [
     f32x4_attr(4),
     f32x4_attr(5),
     f32x4_attr(6),
+    f32x4_attr(7),
+    u32x4_attr(8),
 ];
 
-const SHADOW_ATTRS: [VertexAttribute; 7] = QUAD_ATTRS;
-
-pub(in crate::gpu) const SPRITE_ATTRS: [VertexAttribute; 5] = [
+const SHADOW_ATTRS: [VertexAttribute; 8] = [
     f32x4_attr(0),
     f32x4_attr(1),
     f32x4_attr(2),
     f32x4_attr(3),
     f32x4_attr(4),
+    f32x4_attr(5),
+    f32x4_attr(6),
+    u32x4_attr(7),
+];
+
+pub(in crate::gpu) const SPRITE_ATTRS: [VertexAttribute; 6] = [
+    f32x4_attr(0),
+    f32x4_attr(1),
+    f32x4_attr(2),
+    f32x4_attr(3),
+    f32x4_attr(4),
+    u32x4_attr(5),
 ];
 
 const LAYER_BLIT_ATTRS: [VertexAttribute; 4] =
@@ -221,4 +244,154 @@ pub(super) fn create_layer_blit_pipeline(
             depth_stencil: None,
         })
         .expect("sdf layer blit pipeline")
+}
+
+#[inline]
+fn push_vec4(out: &mut Vec<u8>, v: [f32; 4]) {
+    for f in v {
+        out.extend_from_slice(&f.to_le_bytes());
+    }
+}
+
+#[inline]
+fn push_uvec4(out: &mut Vec<u8>, v: [u32; 4]) {
+    for u in v {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+}
+
+pub(super) fn pack_quad(out: &mut Vec<u8>, q: QuadInstance) {
+    push_vec4(out, q.bounds);
+    push_vec4(out, q.clip_rect);
+    push_vec4(out, q.radii);
+    push_vec4(out, q.border_widths);
+    push_vec4(out, q.bg_color);
+    push_vec4(out, q.border_or_bg2);
+    push_vec4(out, q.extra);
+    push_vec4(out, q.radii_y);
+    push_uvec4(out, q.shape_clip);
+}
+
+pub(super) fn pack_shadow(out: &mut Vec<u8>, s: ShadowInstance) {
+    push_vec4(out, s.shadow_bounds);
+    push_vec4(out, s.clip_rect);
+    push_vec4(out, s.cutout_bounds);
+    push_vec4(out, s.cutout_radii);
+    push_vec4(out, s.color);
+    push_vec4(out, s.params);
+    push_vec4(out, s.shadow_radii);
+    push_uvec4(out, s.clip_chain);
+}
+
+pub(in crate::gpu) fn pack_sprite(out: &mut Vec<u8>, s: SpriteInstance) {
+    push_vec4(out, s.origin_axis_x);
+    push_vec4(out, s.axis_y_flags);
+    push_vec4(out, s.uv_rect);
+    push_vec4(out, s.clip_rect);
+    push_vec4(out, s.color);
+    push_uvec4(out, s.clip_chain);
+}
+
+pub(super) fn pack_layer_blit(out: &mut Vec<u8>, b: LayerBlitInstance) {
+    push_vec4(out, b.dst_rect);
+    push_vec4(out, b.uv_rect);
+    push_vec4(out, b.clip_rect);
+    push_vec4(out, b.params);
+}
+
+/// 精确 IEC 61966-2-1 sRGB `[0..255]` -> 线性 `[0..1]` 转换（供 `Rgba16Float` 扩展线性轨使用）。
+#[inline]
+pub(in crate::gpu) fn srgb_u8_to_linear(v: u8) -> f32 {
+    let s = f32::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// 将 8-bit 直通 sRGB RGBA 转换为目标轨浮点颜色（`Rgba16Float` 执行精确 sRGB -> 线性转换）。
+#[inline]
+pub(in crate::gpu) fn rgba_to_target_f32(rgba: [u8; 4], is_linear_fp16: bool) -> [f32; 4] {
+    let a = f32::from(rgba[3]) / 255.0;
+    if is_linear_fp16 {
+        [
+            srgb_u8_to_linear(rgba[0]),
+            srgb_u8_to_linear(rgba[1]),
+            srgb_u8_to_linear(rgba[2]),
+            a,
+        ]
+    } else {
+        [
+            f32::from(rgba[0]) / 255.0,
+            f32::from(rgba[1]) / 255.0,
+            f32::from(rgba[2]) / 255.0,
+            a,
+        ]
+    }
+}
+
+/// 将直通 sRGB `[f32; 4]` 的 RGB 通道原地转换为精确 IEC 61966-2-1 线性光强（Alpha 不变）。
+#[inline]
+pub(in crate::gpu) fn linearize_srgb_rgb_in_place(rgba: &mut [f32; 4]) {
+    for c in &mut rgba[..3] {
+        let s = c.clamp(0.0, 1.0);
+        *c = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+    }
+}
+
+pub(super) fn upload_instance_buffer(
+    device: &impl RenderDevice,
+    buf_slot: &mut Option<BufferId>,
+    cap_slot: &mut u64,
+    bytes: &[u8],
+    min_cap: u64,
+    label: &'static str,
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let needed = bytes.len() as u64;
+    if needed > *cap_slot || buf_slot.is_none() {
+        let new_cap = needed.next_power_of_two().max(min_cap);
+        if let Some(old) = buf_slot.take() {
+            device.destroy_buffer(old);
+        }
+        *buf_slot = Some(
+            device
+                .create_buffer(&BufferDescriptor {
+                    label: Some(label),
+                    size: new_cap,
+                    usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                })
+                .expect("sdf instance buffer"),
+        );
+        *cap_slot = new_cap;
+    }
+    device
+        .write_buffer(buf_slot.expect("instance buffer ready"), 0, bytes)
+        .expect("sdf instance upload");
+}
+
+/// 将 8-bit 直通（非预乘）RGBA 字节转换为目标格式对应的预乘 [`ClearColor`]。
+pub(in crate::gpu) fn premul_clear_color_for_format(
+    rgba: [u8; 4],
+    format: TextureFormat,
+) -> ClearColor {
+    if format == TextureFormat::Rgba16Float {
+        let lin = rgba_to_target_f32(rgba, true);
+        let a = f64::from(lin[3]);
+        ClearColor {
+            r: f64::from(lin[0]) * a,
+            g: f64::from(lin[1]) * a,
+            b: f64::from(lin[2]) * a,
+            a,
+        }
+    } else {
+        ClearColor::from_straight_rgba8(rgba)
+    }
 }

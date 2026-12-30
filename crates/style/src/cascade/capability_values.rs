@@ -55,6 +55,7 @@ use super::capability_values_sizing::{
     check_s02_grid_template_areas, check_s02_grid_template_or_grid, check_s02_place_shorthand,
 };
 use super::containment_types::{check_all_value, check_contain_value, check_will_change_value};
+use super::corner_shape::check_s01_corner_shape;
 use super::property::StandardProperty;
 use super::scroll_types::check_scroll_property_value;
 
@@ -650,6 +651,15 @@ pub(super) fn check_property_value(
         | P::BorderTopRightRadius
         | P::BorderBottomRightRadius
         | P::BorderBottomLeftRadius => check_s03_border_corner_radius(prop_name, value, raw_value),
+        P::CornerShape => check_s01_corner_shape(prop_name, value, raw_value, 4),
+        P::CornerStartStartShape
+        | P::CornerStartEndShape
+        | P::CornerEndEndShape
+        | P::CornerEndStartShape
+        | P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape => check_s01_corner_shape(prop_name, value, raw_value, 1),
         P::BorderStyle => check_s01_stroke_style_only(prop_name, value, raw_value, 4),
         P::BorderInlineStyle | P::BorderBlockStyle => {
             check_s01_stroke_style_only(prop_name, value, raw_value, 2)

@@ -114,7 +114,9 @@ pub(crate) fn rect_contains(rect: Rect, pt: Point) -> bool {
         && pt.y < rect.bottom()
 }
 
-/// 精确四角椭圆圆角矩形点内判定（供 `ClipShape::RoundedRect` 与 `inset(... round ...)` 共用）。
+/// 精确四角椭圆圆角与 W3C `corner-shape` / `superellipse(K)` 点内判定（供 `ClipShape::RoundedRect` 与 `inset(... round ...)` 共用）。
+///
+/// 逐一核验四角（绝不命中首个角盒即早退），保证对角叶形与大凹角重叠盒下命中测试精确无漏判。
 pub(crate) fn rounded_rect_contains(rect: Rect, corners: CornerRadii, pt: Point) -> bool {
     if !rect_contains(rect, pt) {
         return false;
@@ -130,24 +132,52 @@ pub(crate) fn rounded_rect_contains(rect: Rect, corners: CornerRadii, pt: Point)
     let x1 = f64::from(rect.right());
     let y1 = f64::from(rect.bottom());
 
-    let in_corner = |cx: f64, cy: f64, rx: f64, ry: f64| -> bool {
-        let nx = (x - cx) / rx;
-        let ny = (y - cy) / ry;
-        nx * nx + ny * ny <= 1.0
-    };
     if c.tl.0 > 0.0 && c.tl.1 > 0.0 && x < x0 + c.tl.0 && y < y0 + c.tl.1 {
-        return in_corner(x0 + c.tl.0, y0 + c.tl.1, c.tl.0, c.tl.1);
+        let s = (x - x0) / c.tl.0;
+        let t = (y - y0) / c.tl.1;
+        if !crate::paint::superellipse::point_in_corner_shape(s, t, c.shapes.top_left) {
+            return false;
+        }
     }
     if c.tr.0 > 0.0 && c.tr.1 > 0.0 && x > x1 - c.tr.0 && y < y0 + c.tr.1 {
-        return in_corner(x1 - c.tr.0, y0 + c.tr.1, c.tr.0, c.tr.1);
+        let s = (x1 - x) / c.tr.0;
+        let t = (y - y0) / c.tr.1;
+        if !crate::paint::superellipse::point_in_corner_shape(s, t, c.shapes.top_right) {
+            return false;
+        }
     }
     if c.br.0 > 0.0 && c.br.1 > 0.0 && x > x1 - c.br.0 && y > y1 - c.br.1 {
-        return in_corner(x1 - c.br.0, y1 - c.br.1, c.br.0, c.br.1);
+        let s = (x1 - x) / c.br.0;
+        let t = (y1 - y) / c.br.1;
+        if !crate::paint::superellipse::point_in_corner_shape(s, t, c.shapes.bottom_right) {
+            return false;
+        }
     }
     if c.bl.0 > 0.0 && c.bl.1 > 0.0 && x < x0 + c.bl.0 && y > y1 - c.bl.1 {
-        return in_corner(x0 + c.bl.0, y1 - c.bl.1, c.bl.0, c.bl.1);
+        let s = (x - x0) / c.bl.0;
+        let t = (y1 - y) / c.bl.1;
+        if !crate::paint::superellipse::point_in_corner_shape(s, t, c.shapes.bottom_left) {
+            return false;
+        }
     }
     true
+}
+
+/// 元素边框盒命中判定：声明了非默认 `corner-shape` 时精确裁除凹/凸角外侧缺口，否则保持轴对齐矩形命中。
+pub(crate) fn border_box_hit_contains(
+    local_box: Rect,
+    resolved: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+    local_pt: Point,
+) -> bool {
+    if !rect_contains(local_box, local_pt) {
+        return false;
+    }
+    if visuals.and_then(|v| v.corner_shapes).is_none() {
+        return true;
+    }
+    let corners = CornerRadii::resolve(resolved, visuals, kurbo_rect(local_box));
+    rounded_rect_contains(local_box, corners, local_pt)
 }
 
 fn fill_rule_to_peniko(rule: ClipFillRule) -> Fill {
@@ -178,16 +208,31 @@ fn rect_from_kurbo(r: KurboRect) -> Rect {
     }
 }
 
-/// CSS Backgrounds & Borders 3 外扩圆角（用于 `clip-path: margin-box` 无形状形式）。
+/// CSS Backgrounds & Borders 3/4 外扩圆角（用于 `clip-path: margin-box` 无形状形式，与阴影/外轮廓法向系数一致）。
 fn outset_corner_radii(base: CornerRadii, margin: [f32; 4]) -> CornerRadii {
-    let adjust = |r: f64, m: f64| -> f64 {
-        if r <= 0.0 {
-            0.0
-        } else if m > 0.0 && r < m {
-            let ratio = r / m - 1.0;
-            (r + m * (1.0 + ratio * ratio * ratio)).max(0.0)
+    let adjust_corner = |(rx, ry): (f64, f64),
+                         mx: f64,
+                         my: f64,
+                         sh: zenui_style::cascade::CornerShapeVal|
+     -> (f64, f64) {
+        let f = crate::paint::superellipse::corner_inset_radius_factor(sh);
+        let adj = |r: f64, m: f64| -> f64 {
+            let em = m * f;
+            if r <= 0.0 {
+                0.0
+            } else if em > 0.0 && r < em {
+                let ratio = r / em - 1.0;
+                (r + em * (1.0 + ratio * ratio * ratio)).max(0.0)
+            } else {
+                (r + em).max(0.0)
+            }
+        };
+        let nx = adj(rx, mx);
+        let ny = adj(ry, my);
+        if nx > 0.0 && ny > 0.0 && nx.is_finite() && ny.is_finite() {
+            (nx, ny)
         } else {
-            (r + m).max(0.0)
+            (0.0, 0.0)
         }
     };
     let [mt, mr, mb, ml] = [
@@ -197,10 +242,11 @@ fn outset_corner_radii(base: CornerRadii, margin: [f32; 4]) -> CornerRadii {
         f64::from(margin[3]),
     ];
     CornerRadii {
-        tl: (adjust(base.tl.0, ml), adjust(base.tl.1, mt)),
-        tr: (adjust(base.tr.0, mr), adjust(base.tr.1, mt)),
-        br: (adjust(base.br.0, mr), adjust(base.br.1, mb)),
-        bl: (adjust(base.bl.0, ml), adjust(base.bl.1, mb)),
+        tl: adjust_corner(base.tl, ml, mt, base.shapes.top_left),
+        tr: adjust_corner(base.tr, mr, mt, base.shapes.top_right),
+        br: adjust_corner(base.br, mr, mb, base.shapes.bottom_right),
+        bl: adjust_corner(base.bl, ml, mb, base.shapes.bottom_left),
+        shapes: base.shapes,
     }
 }
 
@@ -280,6 +326,7 @@ fn eval_round_radii(round: Option<ClipRoundRadii>, box_w: f64, box_h: f64) -> Co
         tr: corner(r.top_right),
         br: corner(r.bottom_right),
         bl: corner(r.bottom_left),
+        shapes: zenui_style::cascade::CornerShapes::ROUND,
     }
     .clamp_overlap(box_w, box_h)
 }
@@ -723,13 +770,14 @@ pub(super) fn resolve_element_clip_path(
 /// 按元素本地边框盒与 `overflow-x`/`overflow-y` 构造供 `ClipTree` 使用的裁剪形状。
 ///
 /// 双轴均裁剪且内边距盒存在圆角时生成 [`ClipShape::RoundedRect`]（内缩边框厚并做叠角缩减）；
+/// 若叠角缩减压小了内边距盒圆角（可能凸出外边框盒），同时返回外边框盒前置裁剪以严格守住 `inner ⊆ outer`；
 /// 单轴裁剪沿非裁剪轴展开 `±1e6`（后续在 `ClipTree` 内与祖先视口 AABB 求交，不膨胀包围盒）。
 pub(super) fn overflow_clip_shape(
     local_rect: Rect,
     layout: &taffy::Layout,
     resolved: ResolvedStyle,
     paint_visuals: Option<&PaintVisuals>,
-) -> Option<ClipShape> {
+) -> Option<(Option<ClipShape>, ClipShape)> {
     let clip_x = resolved.effective_overflow_x().clips();
     let clip_y = resolved.effective_overflow_y().clips();
     if !clip_x && !clip_y {
@@ -754,36 +802,47 @@ pub(super) fn overflow_clip_shape(
             f64::from(local_rect.bottom()),
         );
         let corners = CornerRadii::resolve(resolved, paint_visuals, kr);
-        let pad_corners = corners
-            .inset(
-                f64::from(b_top),
-                f64::from(b_right),
-                f64::from(b_bottom),
-                f64::from(b_left),
-            )
-            .clamp_overlap(f64::from(pad_box.width), f64::from(pad_box.height));
-        if pad_corners.is_zero() {
-            Some(ClipShape::Rect(pad_box))
+        let (pad_corners, pad_clamped) = corners.inset_clamped(
+            f64::from(b_top),
+            f64::from(b_right),
+            f64::from(b_bottom),
+            f64::from(b_left),
+            f64::from(pad_box.width),
+            f64::from(pad_box.height),
+        );
+        let outer = (pad_clamped && !corners.is_zero()).then_some(ClipShape::RoundedRect {
+            rect: local_rect,
+            radii: corners,
+        });
+        let inner = if pad_corners.is_zero() {
+            ClipShape::Rect(pad_box)
         } else {
-            Some(ClipShape::RoundedRect {
+            ClipShape::RoundedRect {
                 rect: pad_box,
                 radii: pad_corners,
-            })
-        }
+            }
+        };
+        Some((outer, inner))
     } else if clip_x {
-        Some(ClipShape::Rect(Rect::new(
-            pad_box.x,
-            pad_box.y - 1e6,
-            pad_box.width,
-            pad_box.height + 2e6,
-        )))
+        Some((
+            None,
+            ClipShape::Rect(Rect::new(
+                pad_box.x,
+                pad_box.y - 1e6,
+                pad_box.width,
+                pad_box.height + 2e6,
+            )),
+        ))
     } else {
-        Some(ClipShape::Rect(Rect::new(
-            pad_box.x - 1e6,
-            pad_box.y,
-            pad_box.width + 2e6,
-            pad_box.height,
-        )))
+        Some((
+            None,
+            ClipShape::Rect(Rect::new(
+                pad_box.x - 1e6,
+                pad_box.y,
+                pad_box.width + 2e6,
+                pad_box.height,
+            )),
+        ))
     }
 }
 

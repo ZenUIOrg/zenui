@@ -19,6 +19,7 @@ use super::sdf_pipeline::{
     SpriteInstance,
 };
 use super::sdf_planner::intersect_rect4;
+use super::sdf_quad_affine::AffineQuadInstance;
 use super::slug_text::SlugGlyphInstance;
 
 /// CDBR 单窗口最大节点数；超限时自动按窗口边界冲刷，兼顾 98%+ 合批压缩率与微秒级有界时延。
@@ -210,28 +211,30 @@ impl OpaqueDominanceMask {
         }
     }
 
-    /// 标记不透明圆角矩形（`alpha == 1.0`）的水平与垂直两条最大内切实心条带（均再内缩 `1.0px`）。
+    /// 标记不透明圆角/椭圆/凸超椭圆矩形（`alpha == 1.0`）的水平与垂直两条最大内切实心条带（均再内缩 `1.0px`）。
     pub(super) fn mark_opaque_rounded_rect(
         &mut self,
         bounds: [f32; 4],
         clip_rect: [f32; 4],
-        radii: [f32; 4],
+        radii_x: [f32; 4],
+        radii_y: [f32; 4],
         vp_w: f32,
         vp_h: f32,
     ) {
         if !(bounds.iter().all(|v| v.is_finite())
             && clip_rect.iter().all(|v| v.is_finite())
-            && radii.iter().all(|v| v.is_finite() && *v >= 0.0))
+            && radii_x.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && radii_y.iter().all(|v| v.is_finite() && *v >= 0.0))
         {
             return;
         }
         if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
             return;
         }
-        let left_r = radii[0].max(radii[3]);
-        let right_r = radii[1].max(radii[2]);
-        let top_r = radii[0].max(radii[1]);
-        let bot_r = radii[3].max(radii[2]);
+        let left_r = radii_x[0].max(radii_x[3]);
+        let right_r = radii_x[1].max(radii_x[2]);
+        let top_r = radii_y[0].max(radii_y[1]);
+        let bot_r = radii_y[3].max(radii_y[2]);
 
         let horiz = intersect_rect4(
             [
@@ -374,8 +377,12 @@ fn intersecting_tile_span(bounds: [f32; 4], vp_w: f32, vp_h: f32) -> Option<(u64
     Some((bit_range_mask(tx0, tx1 + 1), ty0, ty1))
 }
 
-/// 若 `QuadInstance` 属于可证明全不透明的实心遮挡体，返回其不透明圆角矩形 `(bounds, radii)`。
-pub(super) fn quad_opaque_occluder(q: &QuadInstance) -> Option<([f32; 4], [f32; 4])> {
+/// 若 `QuadInstance` 属于可证明全不透明的实心遮挡体，返回其不透明圆角矩形 `(bounds, radii_x, radii_y)`。
+pub(super) fn quad_opaque_occluder(q: &QuadInstance) -> Option<([f32; 4], [f32; 4], [f32; 4])> {
+    // 激活共享 `ClipChain` 时祖先圆角可能挖空内切条带边缘，保守不充当遮挡体。
+    if q.shape_clip[1] > 0 {
+        return None;
+    }
     let mode = q.extra[0];
     // 虚线边框（`mode > 2.5`）留白间隙不视为实心遮挡。
     if !mode.is_finite() || mode > 2.5 {
@@ -386,7 +393,7 @@ pub(super) fn quad_opaque_occluder(q: &QuadInstance) -> Option<([f32; 4], [f32; 
         let a0 = q.bg_color[3];
         let a1 = q.border_or_bg2[3];
         return (a0.is_finite() && a1.is_finite() && a0 >= 1.0 && a1 >= 1.0)
-            .then_some((q.bounds, q.radii));
+            .then_some((q.bounds, q.radii, q.radii_y));
     }
     if !q.bg_color[3].is_finite() || q.bg_color[3] < 1.0 {
         return None;
@@ -395,10 +402,10 @@ pub(super) fn quad_opaque_occluder(q: &QuadInstance) -> Option<([f32; 4], [f32; 
         (q.border_widths[0] + q.border_widths[1] + q.border_widths[2] + q.border_widths[3]) > 0.0;
     // Mode 0.0 (`border-box`): 背景铺满外盒，即使边框半透明，最终混合结果 Alpha 仍恒为 1.0。
     if mode <= 0.5 || !has_border || (q.border_or_bg2[3].is_finite() && q.border_or_bg2[3] >= 1.0) {
-        return Some((q.bounds, q.radii));
+        return Some((q.bounds, q.radii, q.radii_y));
     }
     // Mode 1.0 (`padding-box`) 且边框半透明：仅内边距盒内严格不透明；
-    // 半径采用减较小相邻边宽的保守上界，确保标注内切矩形不越出真实圆角内盒。
+    // 任意 `corner-shape` 内角半径恒不超过外角半径 `q.radii` / `q.radii_y`，以此为保守上界绝不越界。
     let bw = q.border_widths;
     let inner = [
         q.bounds[0] + bw[3],
@@ -409,13 +416,7 @@ pub(super) fn quad_opaque_occluder(q: &QuadInstance) -> Option<([f32; 4], [f32; 
     if inner[2] <= inner[0] || inner[3] <= inner[1] {
         return None;
     }
-    let ir = [
-        (q.radii[0] - bw[0].min(bw[3])).max(0.0),
-        (q.radii[1] - bw[0].min(bw[1])).max(0.0),
-        (q.radii[2] - bw[2].min(bw[1])).max(0.0),
-        (q.radii[3] - bw[2].min(bw[3])).max(0.0),
-    ];
-    Some((inner, ir))
+    Some((inner, q.radii, q.radii_y))
 }
 
 /// 外阴影几何拆分为内容挖空盒与完整阴影环影响域。
@@ -507,18 +508,20 @@ pub(super) enum CdbrBatchKey {
     ShadowSharpOffset = 2,
     QuadBasic = 3,
     QuadDashed = 4,
-    LayerBlit = 5,
-    Image = 6,
-    Sprite = 7,
-    SlugText = 8,
+    QuadAffine = 5,
+    LayerBlit = 6,
+    Image = 7,
+    Sprite = 8,
+    SlugText = 9,
 }
 
-const CDBR_KEY_COUNT: usize = 9;
+const CDBR_KEY_COUNT: usize = 10;
 
 /// 进入 CMDC + CDBR 调度流水线的单个 SDF 原始绘制原语（或显式屏障）。
 #[derive(Clone, Copy, Debug)]
 pub(super) enum StagedSdfDraw {
     Quad(QuadInstance),
+    AffineQuad(AffineQuadInstance),
     Shadow(ShadowInstance),
     Sprite(SpriteInstance),
     Image(ImageInstance),
@@ -535,6 +538,7 @@ impl StagedSdfDraw {
     pub(super) fn influence_bounds(&self) -> [f32; 4] {
         match self {
             Self::Quad(q) => pad_1px(intersect_rect4(q.bounds, q.clip_rect)),
+            Self::AffineQuad(aq) => pad_1px(intersect_rect4(aq.screen_aabb, aq.clip_rect)),
             Self::Shadow(s) => pad_1px(split_shadow_bounds(s).shadow_ring_bounds),
             Self::Sprite(sp) => pad_1px(intersect_rect4(sprite_aabb(sp), sp.clip_rect)),
             Self::Image(img) => pad_1px(intersect_rect4(img.bounds, img.clip_rect)),
@@ -552,6 +556,7 @@ impl StagedSdfDraw {
             } else {
                 CdbrBatchKey::QuadBasic
             }),
+            Self::AffineQuad(_) => Some(CdbrBatchKey::QuadAffine),
             Self::Shadow(s) => Some(match s.kind {
                 ShadowKind::Ring => CdbrBatchKey::ShadowRing,
                 ShadowKind::Blur => CdbrBatchKey::ShadowBlur,
@@ -707,17 +712,19 @@ impl CdbrScheduler {
                             culled += 1;
                             continue;
                         }
-                        if let Some((ob, or)) = quad_opaque_occluder(q) {
+                        if let Some((ob, orx, ory)) = quad_opaque_occluder(q) {
                             self.dominance.mark_opaque_rounded_rect(
                                 ob,
                                 q.clip_rect,
-                                or,
+                                orx,
+                                ory,
                                 vp_w,
                                 vp_h,
                             );
                         }
                     }
-                    StagedSdfDraw::Shadow(_)
+                    StagedSdfDraw::AffineQuad(_)
+                    | StagedSdfDraw::Shadow(_)
                     | StagedSdfDraw::Sprite(_)
                     | StagedSdfDraw::Image(_)
                     | StagedSdfDraw::SlugText(_)
@@ -892,6 +899,7 @@ impl CdbrScheduler {
 fn emit_single_staged(draw: &StagedSdfDraw, target: SdfPassTarget, batches: &mut SdfBatchBuffers) {
     match *draw {
         StagedSdfDraw::Quad(q) => batches.push_quad_to(target, q),
+        StagedSdfDraw::AffineQuad(aq) => batches.push_affine_quad_to(target, aq),
         StagedSdfDraw::Shadow(s) => batches.push_shadow_to(target, s),
         StagedSdfDraw::Sprite(sp) => batches.push_sprite_to(target, sp),
         StagedSdfDraw::Image(img) => batches.push_image_to(target, img),
@@ -916,6 +924,8 @@ mod tests {
             bg_color: [1.0, 0.0, 0.0, alpha],
             border_or_bg2: [0.0; 4],
             extra: [0.0; 4],
+            radii_y: [0.0; 4],
+            shape_clip: [0; 4],
         }
     }
 
@@ -934,6 +944,7 @@ mod tests {
             color: [0.0, 0.0, 0.0, 0.5],
             params: [6.0, 24.0, if is_inset { 1.0 } else { 0.0 }, 0.0],
             shadow_radii: cutout_radii,
+            clip_chain: [0; 4],
         }
     }
 
@@ -946,6 +957,7 @@ mod tests {
             uv_rect: [0.0, 0.0, 0.1, 0.1],
             clip_rect: [0.0, 0.0, 640.0, 640.0],
             color: [0.0, 0.0, 0.0, 1.0],
+            clip_chain: [0; 4],
         }
     }
 
@@ -958,6 +970,7 @@ mod tests {
         mask.mark_opaque_rounded_rect(
             [0.0, 0.0, 200.0, 200.0],
             [0.0, 0.0, 640.0, 640.0],
+            [0.0; 4],
             [0.0; 4],
             640.0,
             640.0,
@@ -1206,7 +1219,11 @@ mod tests {
         q.extra[0] = 1.0;
         q.border_widths = [4.0, 2.0, 4.0, 2.0];
         q.border_or_bg2[3] = 0.5;
-        let (inner, _) = quad_opaque_occluder(&q).expect("padding-box inner opaque");
+        let (inner, _, _) = quad_opaque_occluder(&q).expect("padding-box inner opaque");
         assert_eq!(inner, [12.0, 14.0, 98.0, 96.0]);
+
+        // 激活 ClipChain 时保守不作为不透明遮挡体。
+        q.shape_clip[1] = 1;
+        assert!(quad_opaque_occluder(&q).is_none());
     }
 }

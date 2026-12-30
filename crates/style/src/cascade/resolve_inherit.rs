@@ -954,6 +954,21 @@ pub(crate) fn copy_property_from_parent(
                 style.paint.border_radius_y = (y != style.paint.border_radius).then(|| Box::new(y));
             }
         }
+        P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape => {
+            let p_shapes = parent.paint.corner_shapes_or_default();
+            let mut shapes = style.paint.corner_shapes_or_default();
+            match prop {
+                P::CornerTopLeftShape => shapes.top_left = p_shapes.top_left,
+                P::CornerTopRightShape => shapes.top_right = p_shapes.top_right,
+                P::CornerBottomRightShape => shapes.bottom_right = p_shapes.bottom_right,
+                P::CornerBottomLeftShape => shapes.bottom_left = p_shapes.bottom_left,
+                _ => {}
+            }
+            style.paint.corner_shapes = (!shapes.is_all_round()).then(|| Box::new(shapes));
+        }
         P::OutlineColor => {
             style.paint.outline_color = parent.paint.outline_color;
             exact_colors.insert(
@@ -1259,6 +1274,11 @@ pub(crate) fn copy_property_from_parent(
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius
         | P::BorderEndStartRadius
+        | P::CornerShape
+        | P::CornerStartStartShape
+        | P::CornerStartEndShape
+        | P::CornerEndEndShape
+        | P::CornerEndStartShape
         | P::Border
         | P::BorderInline
         | P::BorderBlock

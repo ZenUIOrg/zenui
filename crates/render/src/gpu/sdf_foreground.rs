@@ -21,12 +21,12 @@ use vello_common::kurbo::Rect as KurboRect;
 use zenui_style::cascade::{BorderStyleVal, TextDecorationStyleVal};
 
 use crate::ColorGlyphFormat;
-use crate::icon::{ICON_DESIGN_SIZE, IconElement};
+use crate::paint::superellipse::pack_corner_p_pair;
 use crate::paint::{
     CornerRadii, disjoint_rect_union, effective_border_widths, outline_outer_corners,
 };
 use crate::scene::{
-    DecorationKind, DynamicColorOverride, IconPaint, PaintElement, PaintVisuals, PositionedGlyph,
+    DecorationKind, DynamicColorOverride, PaintElement, PaintVisuals, PositionedGlyph,
     ResolvedStyle, SelectionDecorationPlan, TextRun, double_decoration_metrics,
     effective_decoration_flags, propagated_decoration_flags, resolve_selection_decoration_plan,
     scrollbar_gutter_insets,
@@ -34,14 +34,17 @@ use crate::scene::{
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
 use super::atlas_pool::MAX_TILE_DIM;
+use super::clip_chain::{
+    ClipChainArena, ClipChainNode, build_pruned_clip_chain, tier0_phys_radii_and_p,
+};
 use super::sdf_atlas::{
     AtlasSlot, ColorGlyphSlot, GlyphSmoothingMode, MonoGlyphMiss, SdfMaskAtlas,
     push_atlas_glyph_sprite,
 };
-use super::sdf_backdrop::all_rounded_clips_contain;
-use super::sdf_image::{ImageInstance, emit_image_foreground};
+pub(crate) use super::sdf_image::resolve_icon_sprite_paint;
+use super::sdf_image::{ImageInstance, emit_icon_sprite, emit_image_foreground};
 use super::sdf_pipeline::{QuadInstance, SpriteInstance, rgba_to_target_f32};
-use super::sdf_planner::{circular_phys_radii, intersect_rect4, union_rect4};
+use super::sdf_planner::{intersect_rect4, union_rect4};
 use super::slug_text::{
     AxisSlugEmit, SLUG_PPEM_THRESHOLD, SLUG_VARIABLE_FONT_MIN_PPEM, SlugGlyphCache,
     SlugGlyphInstance, emit_rotated_slug_text, try_emit_axis_aligned_slug_glyph,
@@ -67,7 +70,9 @@ pub(super) fn try_build_element_sdf_foreground(
     world_phys: [f32; 6],
     is_axis_aligned_positive: bool,
     clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
+    ancestor_clips: &[ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
     palette: RenderPalette,
     atlas: &mut SdfMaskAtlas,
     slug_cache: &mut SlugGlyphCache,
@@ -83,6 +88,7 @@ pub(super) fn try_build_element_sdf_foreground(
     let i_start = images_arena.len();
     let sl_start = slugs_arena.len();
     let p_start = prims_arena.len();
+    let cc_start = clip_arena.len();
     let gf_start = *glyph_fallbacks;
     let Some(overall) = try_build_element_sdf_foreground_inner(
         element,
@@ -92,7 +98,9 @@ pub(super) fn try_build_element_sdf_foreground(
         world_phys,
         is_axis_aligned_positive,
         clip_phys,
-        rounded_clips,
+        ancestor_clips,
+        clip_dedup_floor,
+        clip_arena,
         palette,
         atlas,
         slug_cache,
@@ -108,6 +116,7 @@ pub(super) fn try_build_element_sdf_foreground(
         images_arena.truncate(i_start);
         slugs_arena.truncate(sl_start);
         prims_arena.truncate(p_start);
+        clip_arena.truncate(cc_start);
         *glyph_fallbacks = gf_start;
         return None;
     };
@@ -123,7 +132,9 @@ fn try_build_element_sdf_foreground_inner(
     world_phys: [f32; 6],
     is_axis_aligned_positive: bool,
     clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
+    ancestor_clips: &[ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
     palette: RenderPalette,
     atlas: &mut SdfMaskAtlas,
     slug_cache: &mut SlugGlyphCache,
@@ -167,7 +178,9 @@ fn try_build_element_sdf_foreground_inner(
                 false,
                 target_is_linear_fp16,
                 clip_phys,
-                rounded_clips,
+                ancestor_clips,
+                clip_dedup_floor,
+                clip_arena,
                 style,
                 visuals,
                 palette,
@@ -184,7 +197,9 @@ fn try_build_element_sdf_foreground_inner(
                 world_phys,
                 target_is_linear_fp16,
                 clip_phys,
-                rounded_clips,
+                ancestor_clips,
+                clip_dedup_floor,
+                clip_arena,
                 palette,
                 slug_cache,
                 slugs,
@@ -209,14 +224,28 @@ fn try_build_element_sdf_foreground_inner(
     let push_quad = |quads: &mut Vec<QuadInstance>,
                      prims: &mut Vec<ForegroundPrim>,
                      overall: &mut [f32; 4],
-                     q: QuadInstance|
+                     clips: &[ClipChainNode],
+                     clip_arena: &mut ClipChainArena,
+                     mut q: QuadInstance|
      -> Option<()> {
-        if !rounded_clips.is_empty() && !all_rounded_clips_contain(rounded_clips, q.bounds, q.radii)
-        {
-            return None;
-        }
         let clipped = intersect_rect4(q.bounds, q.clip_rect);
         if clipped[2] > clipped[0] && clipped[3] > clipped[1] {
+            let (p0, p1) = crate::paint::superellipse::unpack_corner_p_pair(q.shape_clip[2]);
+            let (p2, p3) = crate::paint::superellipse::unpack_corner_p_pair(q.shape_clip[3]);
+            let cc_ref = build_pruned_clip_chain(
+                clips,
+                q.bounds,
+                q.radii,
+                q.radii_y,
+                [p0, p1, p2, p3],
+                clip_dedup_floor,
+                clip_arena,
+            )?;
+            if q.extra[0] > 2.5 && cc_ref.count > 0 {
+                return None;
+            }
+            q.shape_clip[0] = cc_ref.start;
+            q.shape_clip[1] = cc_ref.count;
             *overall = union_rect4(*overall, clipped);
             let qi = quads.len();
             quads.push(q);
@@ -242,15 +271,9 @@ fn try_build_element_sdf_foreground_inner(
                     quads,
                     prims,
                     &mut overall,
-                    QuadInstance {
-                        bounds: [x0, y0, x1, y1],
-                        clip_rect: clip_phys,
-                        radii: [0.0; 4],
-                        border_widths: [0.0; 4],
-                        bg_color: rgba_to_target_f32(accent, target_is_linear_fp16),
-                        border_or_bg2: [0.0; 4],
-                        extra: [0.0; 4],
-                    },
+                    ancestor_clips,
+                    clip_arena,
+                    solid_quad([x0, y0, x1, y1], clip_phys, accent, target_is_linear_fp16),
                 )?;
             }
         }
@@ -264,7 +287,9 @@ fn try_build_element_sdf_foreground_inner(
             true,
             target_is_linear_fp16,
             clip_phys,
-            rounded_clips,
+            ancestor_clips,
+            clip_dedup_floor,
+            clip_arena,
             style,
             visuals,
             palette,
@@ -283,7 +308,9 @@ fn try_build_element_sdf_foreground_inner(
             ty,
             target_is_linear_fp16,
             clip_phys,
-            rounded_clips,
+            ancestor_clips,
+            clip_dedup_floor,
+            clip_arena,
             style,
             visuals,
             palette,
@@ -330,6 +357,15 @@ fn try_build_element_sdf_foreground_inner(
             ty,
             clip_phys,
         )?;
+        let mut owned_text_clips: Vec<ClipChainNode>;
+        let text_clips: &[ClipChainNode] = if let Some(sr) = self_rounded_clip {
+            owned_text_clips = Vec::with_capacity(ancestor_clips.len() + 1);
+            owned_text_clips.extend_from_slice(ancestor_clips);
+            owned_text_clips.push(sr);
+            &owned_text_clips
+        } else {
+            ancestor_clips
+        };
         let mut text_stage_bounds = [
             f32::INFINITY,
             f32::INFINITY,
@@ -389,6 +425,8 @@ fn try_build_element_sdf_foreground_inner(
                         quads,
                         prims,
                         &mut overall,
+                        text_clips,
+                        clip_arena,
                         solid_quad(b, text_clip_phys, palette.accent, target_is_linear_fp16),
                     )?;
                 }
@@ -466,6 +504,8 @@ fn try_build_element_sdf_foreground_inner(
                     quads,
                     prims,
                     &mut overall,
+                    text_clips,
+                    clip_arena,
                     solid_quad(b, text_clip_phys, selection_bg, target_is_linear_fp16),
                 )?;
             }
@@ -487,24 +527,41 @@ fn try_build_element_sdf_foreground_inner(
                     (rect.y1 - bottom).max(rect.y0),
                 );
                 if content.width() > 0.0 && content.height() > 0.0 {
-                    let c_corners = corners
-                        .inset(top, right, bottom, left)
-                        .clamp_overlap(content.width(), content.height());
-                    let c_radii = circular_phys_radii(c_corners, sx, sy)?;
+                    let (c_corners, c_clamped) = corners.inset_clamped(
+                        top,
+                        right,
+                        bottom,
+                        left,
+                        content.width(),
+                        content.height(),
+                    );
+                    if c_clamped && !corners.is_zero() {
+                        return None;
+                    }
+                    let (c_rx, c_ry, c_p) = tier0_phys_radii_and_p(c_corners, sx, sy)?;
                     let b = map_kurbo_rect(content, sx, sy, tx, ty);
                     text_stage_bounds = union_rect4(text_stage_bounds, b);
                     push_quad(
                         quads,
                         prims,
                         &mut overall,
+                        text_clips,
+                        clip_arena,
                         QuadInstance {
                             bounds: b,
                             clip_rect: text_clip_phys,
-                            radii: c_radii,
+                            radii: c_rx,
                             border_widths: [0.0; 4],
                             bg_color: rgba_to_target_f32(bg, target_is_linear_fp16),
                             border_or_bg2: [0.0; 4],
                             extra: [0.0; 4],
+                            radii_y: c_ry,
+                            shape_clip: [
+                                0,
+                                0,
+                                pack_corner_p_pair(c_p[0], c_p[1]),
+                                pack_corner_p_pair(c_p[2], c_p[3]),
+                            ],
                         },
                     )?;
                 }
@@ -529,7 +586,9 @@ fn try_build_element_sdf_foreground_inner(
                     tx,
                     ty,
                     text_clip_phys,
-                    rounded_clips,
+                    text_clips,
+                    clip_dedup_floor,
+                    clip_arena,
                     text_stage_non_empty,
                     quads,
                     prims,
@@ -555,6 +614,8 @@ fn try_build_element_sdf_foreground_inner(
                                 quads,
                                 prims,
                                 &mut overall,
+                                text_clips,
+                                clip_arena,
                                 solid_quad(b, text_clip_phys, text_rgba, target_is_linear_fp16),
                             )?;
                         }
@@ -572,7 +633,9 @@ fn try_build_element_sdf_foreground_inner(
                             tx,
                             ty,
                             text_clip_phys,
-                            rounded_clips,
+                            text_clips,
+                            clip_dedup_floor,
+                            clip_arena,
                             text_stage_non_empty,
                             quads,
                             prims,
@@ -675,7 +738,9 @@ fn try_build_element_sdf_foreground_inner(
                                         embolden_em,
                                         coords,
                                         text_clip_phys,
-                                        rounded_clips,
+                                        text_clips,
+                                        clip_dedup_floor,
+                                        clip_arena,
                                         color_f32,
                                         slug_cache,
                                         slugs,
@@ -694,7 +759,9 @@ fn try_build_element_sdf_foreground_inner(
                                                 tx,
                                                 ty,
                                                 text_clip_phys,
-                                                rounded_clips,
+                                                text_clips,
+                                                clip_dedup_floor,
+                                                clip_arena,
                                                 color_f32,
                                                 atlas,
                                                 sprites,
@@ -755,7 +822,9 @@ fn try_build_element_sdf_foreground_inner(
                                             py_base,
                                             mode_flag,
                                             text_clip_phys,
-                                            rounded_clips,
+                                            text_clips,
+                                            clip_dedup_floor,
+                                            clip_arena,
                                             color_f32,
                                             sprites,
                                             prims,
@@ -773,7 +842,9 @@ fn try_build_element_sdf_foreground_inner(
                                             tx,
                                             ty,
                                             text_clip_phys,
-                                            rounded_clips,
+                                            text_clips,
+                                            clip_dedup_floor,
+                                            clip_arena,
                                             color_f32,
                                             atlas,
                                             sprites,
@@ -805,7 +876,9 @@ fn try_build_element_sdf_foreground_inner(
                                             py_base,
                                             0.0,
                                             text_clip_phys,
-                                            rounded_clips,
+                                            text_clips,
+                                            clip_dedup_floor,
+                                            clip_arena,
                                             color_f32,
                                             sprites,
                                             prims,
@@ -887,15 +960,15 @@ fn try_build_element_sdf_foreground_inner(
                                         if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
                                             continue;
                                         }
-                                        if !rounded_clips.is_empty()
-                                            && !all_rounded_clips_contain(
-                                                rounded_clips,
-                                                gb,
-                                                [0.0; 4],
-                                            )
-                                        {
-                                            return None;
-                                        }
+                                        let cc_ref = build_pruned_clip_chain(
+                                            text_clips,
+                                            gb,
+                                            [0.0; 4],
+                                            [0.0; 4],
+                                            [0.0; 4],
+                                            clip_dedup_floor,
+                                            clip_arena,
+                                        )?;
                                         text_stage_bounds = union_rect4(text_stage_bounds, gb);
                                         overall = union_rect4(overall, clipped);
                                         let si = sprites.len();
@@ -907,6 +980,7 @@ fn try_build_element_sdf_foreground_inner(
                                             uv_rect,
                                             clip_rect: text_clip_phys,
                                             color: [1.0, 1.0, 1.0, 1.0],
+                                            clip_chain: [cc_ref.start, cc_ref.count, 0, 0],
                                         });
                                         prims.push(ForegroundPrim::Sprite(si));
                                     }
@@ -920,7 +994,9 @@ fn try_build_element_sdf_foreground_inner(
                                             tx,
                                             ty,
                                             text_clip_phys,
-                                            rounded_clips,
+                                            text_clips,
+                                            clip_dedup_floor,
+                                            clip_arena,
                                             color_f32,
                                             atlas,
                                             sprites,
@@ -937,17 +1013,23 @@ fn try_build_element_sdf_foreground_inner(
             }
         }
 
-        // 内联光标：仅在 `caret_visible` 时发射绘制，但外接检测包含其静止槽位，避免闪烁切换管线归属。
+        // 内联光标：仅在 `caret_visible` 时发射绘制，但裁剪链预算校验不依赖闪烁态，避免闪烁切换管线归属。
         if let Some(caret) = element.caret
             && text_stage_non_empty
         {
             let caret_bounds =
                 crate::paint::snap_axis_aligned_caret(caret, element.caret_clamp_x, sx, sy, tx, ty);
-            if !rounded_clips.is_empty()
-                && !all_rounded_clips_contain(rounded_clips, caret_bounds, [0.0; 4])
-            {
-                return None;
-            }
+            let cc_len_before = clip_arena.len();
+            let _ = build_pruned_clip_chain(
+                text_clips,
+                caret_bounds,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                clip_dedup_floor,
+                clip_arena,
+            )?;
+            clip_arena.truncate(cc_len_before);
             text_stage_bounds = union_rect4(text_stage_bounds, caret_bounds);
             if caret_visible {
                 let caret_current = style
@@ -966,6 +1048,8 @@ fn try_build_element_sdf_foreground_inner(
                         quads,
                         prims,
                         &mut overall,
+                        text_clips,
+                        clip_arena,
                         solid_quad(
                             caret_bounds,
                             text_clip_phys,
@@ -976,19 +1060,10 @@ fn try_build_element_sdf_foreground_inner(
                 }
             }
         }
-
-        // 若自身存在圆角 `overflow: hidden`（如 `<Badge class="overflow-hidden rounded-4xl">`），
-        // 确认全部文字/选区/装饰/光标图元均严格落在内边距圆角矩形内部；越界则回退 Vello。
-        if let Some((sr_rect, sr_radii)) = self_rounded_clip
-            && text_stage_bounds[2] > text_stage_bounds[0]
-            && text_stage_bounds[3] > text_stage_bounds[1]
-            && !all_rounded_clips_contain(&[(sr_rect, sr_radii)], text_stage_bounds, [0.0; 4])
-        {
-            return None;
-        }
+        let _ = text_stage_bounds;
     }
 
-    // 8. 外轮廓（位于自身 `overflow` 裁剪之外，使用外层 `clip_phys`）。
+    // 8. 外轮廓（位于自身 `overflow` 裁剪之外，使用外层 `clip_phys`；支持椭圆与凸超椭圆实线外轮廓）。
     let outline_w = style.outline_width();
     let outline_style = visuals.map_or(BorderStyleVal::Solid, |v| v.outline_style);
     if outline_w > 0.0 && !outline_style.suppresses_border_width() {
@@ -1004,23 +1079,36 @@ fn try_build_element_sdf_foreground_inner(
             );
             if outer_rect.width() > 0.0 && outer_rect.height() > 0.0 {
                 let outer_corners = outline_outer_corners(outer_rect, corners, offset, w);
-                let out_radii = circular_phys_radii(outer_corners, sx, sy)?;
+                let (out_rx, out_ry, out_p) = tier0_phys_radii_and_p(outer_corners, sx, sy)?;
                 let phys_w_x = outline_w * sx;
                 let phys_w_y = outline_w * sy;
-                let has_r = out_radii.iter().any(|&r| r > 0.0);
-                if has_r && (phys_w_x - phys_w_y).abs() > 1e-4 {
-                    return None;
-                }
                 let ob = map_kurbo_rect(outer_rect, sx, sy, tx, ty);
                 let extra_mode = match outline_style {
-                    BorderStyleVal::Solid | BorderStyleVal::Auto => 0.0_f32,
+                    BorderStyleVal::Solid | BorderStyleVal::Auto => {
+                        let (_, crosses) = super::sdf_backdrop::check_solid_border_inner_clamp(
+                            ob[2] - ob[0],
+                            ob[3] - ob[1],
+                            out_rx,
+                            out_ry,
+                            outer_corners,
+                            [phys_w_y, phys_w_x, phys_w_y, phys_w_x],
+                        );
+                        if crosses {
+                            return None;
+                        }
+                        0.0_f32
+                    }
                     BorderStyleVal::Dashed => {
-                        if !super::sdf_backdrop::can_lower_sdf_dashed_ring(
-                            ob,
-                            out_radii,
-                            phys_w_x,
-                            uniform_scale,
-                        ) {
+                        if (phys_w_x - phys_w_y).abs() > 1e-4
+                            || !super::sdf_backdrop::can_lower_sdf_dashed_ring(
+                                ob,
+                                out_rx,
+                                out_ry,
+                                out_p,
+                                phys_w_x,
+                                uniform_scale,
+                            )
+                        {
                             return None;
                         }
                         3.0_f32
@@ -1031,14 +1119,23 @@ fn try_build_element_sdf_foreground_inner(
                     quads,
                     prims,
                     &mut overall,
+                    ancestor_clips,
+                    clip_arena,
                     QuadInstance {
                         bounds: ob,
                         clip_rect: clip_phys,
-                        radii: out_radii,
+                        radii: out_rx,
                         border_widths: [phys_w_y, phys_w_x, phys_w_y, phys_w_x],
                         bg_color: [0.0; 4],
                         border_or_bg2: rgba_to_target_f32(outline_rgba, target_is_linear_fp16),
                         extra: [extra_mode, 0.0, 0.0, 0.0],
+                        radii_y: out_ry,
+                        shape_clip: [
+                            0,
+                            0,
+                            pack_corner_p_pair(out_p[0], out_p[1]),
+                            pack_corner_p_pair(out_p[2], out_p[3]),
+                        ],
                     },
                 )?;
             }
@@ -1051,216 +1148,6 @@ fn try_build_element_sdf_foreground_inner(
     Some(overall)
 }
 
-/// 经单源图标着色规则解析后的单色矢量图标绘制参数（`emit_icon_sprite` 与合成器离载共用）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ResolvedIconSpritePaint {
-    pub(crate) rgba: [u8; 4],
-    pub(crate) fill_explicit: bool,
-    pub(crate) stroke_explicit: bool,
-    pub(crate) has_fill: bool,
-    pub(crate) has_stroke: bool,
-}
-
-/// 解析图标的单色精灵着色参数：
-/// - `Ok(Some(paint))`：可作为单色矢量精灵光栅化；
-/// - `Ok(None)`：全透明无可见像素；
-/// - `Err(())`：多色或半透明多路径重叠，须回退 Vello。
-pub(crate) fn resolve_icon_sprite_paint(
-    icon: &IconElement,
-    style: ResolvedStyle,
-    visuals: Option<&PaintVisuals>,
-    palette: RenderPalette,
-) -> Result<Option<ResolvedIconSpritePaint>, ()> {
-    let base_color = style.text_color().map_or(palette.text, resolve_color);
-    let fill_override = visuals.map_or(&IconPaint::Unset, |v| &v.fill);
-    let stroke_override = visuals.map_or(&IconPaint::Unset, |v| &v.stroke);
-    let fill_paint = fill_override.resolve_with_current(base_color, resolve_color);
-    let stroke_paint = stroke_override.resolve_with_current(base_color, resolve_color);
-    let fill_explicit = !matches!(fill_override, IconPaint::Unset);
-    let stroke_explicit = !matches!(stroke_override, IconPaint::Unset);
-
-    let mut active_color: Option<[u8; 4]> = None;
-    let mut draw_ops = 0_u32;
-    let mut has_fill = false;
-    let mut has_stroke = false;
-    for path in icon.shape().paths() {
-        let should_fill = path.is_filled() || fill_explicit;
-        let should_stroke = !path.is_filled() || stroke_explicit;
-        if should_fill
-            && let Some(fp) = fill_paint
-            && fp[3] > 0
-        {
-            if let Some(prev) = active_color
-                && prev != fp
-            {
-                return Err(());
-            }
-            active_color = Some(fp);
-            has_fill = true;
-            draw_ops += 1;
-        }
-        if should_stroke
-            && icon.stroke() > 0.0
-            && let Some(sp) = stroke_paint
-            && sp[3] > 0
-        {
-            if let Some(prev) = active_color
-                && prev != sp
-            {
-                return Err(());
-            }
-            active_color = Some(sp);
-            has_stroke = true;
-            draw_ops += 1;
-        }
-    }
-    let Some(icon_rgba) = active_color else {
-        return Ok(None);
-    };
-    if draw_ops > 1 && icon_rgba[3] < 255 {
-        return Err(());
-    }
-    Ok(Some(ResolvedIconSpritePaint {
-        rgba: icon_rgba,
-        fill_explicit,
-        stroke_explicit,
-        has_fill,
-        has_stroke,
-    }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_icon_sprite(
-    icon: &IconElement,
-    world_phys: [f32; 6],
-    is_axis_aligned_positive: bool,
-    target_is_linear_fp16: bool,
-    clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
-    style: ResolvedStyle,
-    visuals: Option<&PaintVisuals>,
-    palette: RenderPalette,
-    atlas: &mut SdfMaskAtlas,
-    sprites: &mut Vec<SpriteInstance>,
-    prims: &mut Vec<ForegroundPrim>,
-) -> Option<[f32; 4]> {
-    let icon_scale = icon.scale();
-    if !(icon_scale.is_finite() && icon_scale > 0.0) {
-        return Some([0.0; 4]);
-    }
-    let [a, b, c, d, tx, ty] = world_phys;
-    let scale_x_sq = a * a + b * b;
-    let scale_y_sq = c * c + d * d;
-    let dot_xy = a * c + b * d;
-    if !(scale_x_sq.is_finite()
-        && scale_y_sq.is_finite()
-        && dot_xy.is_finite()
-        && scale_x_sq > 1e-8
-        && scale_y_sq > 1e-8)
-    {
-        return None;
-    }
-    // 要求正交各向同性缩放（允许任意旋转与镜像翻转，拒绝非等比缩放与斜切）。
-    let phys_s = scale_x_sq.sqrt();
-    let phys_sy = scale_y_sq.sqrt();
-    if (phys_s - phys_sy).abs() > 1e-3 * phys_s.max(1.0) || dot_xy.abs() > 1e-3 * scale_x_sq {
-        return None;
-    }
-
-    let paint = match resolve_icon_sprite_paint(icon, style, visuals, palette) {
-        Ok(Some(p)) => p,
-        Ok(None) => return Some([0.0; 4]),
-        Err(()) => return None,
-    };
-    let icon_rgba = paint.rgba;
-
-    let slot = atlas.get_or_rasterize_icon(
-        icon,
-        phys_s,
-        paint.fill_explicit,
-        paint.stroke_explicit,
-        paint.has_fill,
-        paint.has_stroke,
-    )?;
-    let AtlasSlot::Occupied(ar) = slot else {
-        return Some([0.0; 4]);
-    };
-
-    let rect = icon.rect();
-    let side = ICON_DESIGN_SIZE * icon_scale;
-    let origin_x = rect.x + (rect.width - side) * 0.5;
-    let origin_y = rect.y + (rect.height - side) * 0.5;
-    let p_orig_x = a * origin_x + c * origin_y + tx;
-    let p_orig_y = b * origin_x + d * origin_y + ty;
-
-    let int_aligned = is_axis_aligned_positive
-        && (p_orig_x - p_orig_x.round()).abs() < 1e-3
-        && (p_orig_y - p_orig_y.round()).abs() < 1e-3;
-
-    let (origin, axis_x, axis_y, uv_rect, use_linear) = if int_aligned {
-        let ox = p_orig_x.round() + f32::from(ar.bearing_x);
-        let oy = p_orig_y.round() + f32::from(ar.bearing_y);
-        (
-            [ox, oy],
-            [f32::from(ar.w), 0.0],
-            [0.0, f32::from(ar.h)],
-            ar.uv_tight(),
-            0.0_f32,
-        )
-    } else {
-        let ux = [a / phys_s, b / phys_s];
-        let uy = [c / phys_s, d / phys_s];
-        let lx0 = f32::from(ar.bearing_x) - 1.0;
-        let ly0 = f32::from(ar.bearing_y) - 1.0;
-        let ew = f32::from(ar.w) + 2.0;
-        let eh = f32::from(ar.h) + 2.0;
-        let ox = p_orig_x + lx0 * ux[0] + ly0 * uy[0];
-        let oy = p_orig_y + lx0 * ux[1] + ly0 * uy[1];
-        (
-            [ox, oy],
-            [ew * ux[0], ew * ux[1]],
-            [eh * uy[0], eh * uy[1]],
-            ar.uv_padded(),
-            1.0_f32,
-        )
-    };
-
-    let c0 = origin;
-    let c1 = [origin[0] + axis_x[0], origin[1] + axis_x[1]];
-    let c2 = [origin[0] + axis_y[0], origin[1] + axis_y[1]];
-    let c3 = [
-        origin[0] + axis_x[0] + axis_y[0],
-        origin[1] + axis_x[1] + axis_y[1],
-    ];
-    let sprite_aabb = [
-        c0[0].min(c1[0]).min(c2[0]).min(c3[0]),
-        c0[1].min(c1[1]).min(c2[1]).min(c3[1]),
-        c0[0].max(c1[0]).max(c2[0]).max(c3[0]),
-        c0[1].max(c1[1]).max(c2[1]).max(c3[1]),
-    ];
-    if !rounded_clips.is_empty() && !all_rounded_clips_contain(rounded_clips, sprite_aabb, [0.0; 4])
-    {
-        return None;
-    }
-    let clipped = intersect_rect4(sprite_aabb, clip_phys);
-    if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
-        return Some([0.0; 4]);
-    }
-
-    let si = sprites.len();
-    sprites.push(SpriteInstance {
-        page_kind: ar.kind,
-        page: ar.page,
-        origin_axis_x: [origin[0], origin[1], axis_x[0], axis_x[1]],
-        axis_y_flags: [axis_y[0], axis_y[1], use_linear, 0.0],
-        uv_rect,
-        clip_rect: clip_phys,
-        color: rgba_to_target_f32(icon_rgba, target_is_linear_fp16),
-    });
-    prims.push(ForegroundPrim::Sprite(si));
-    Some(clipped)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_tofu_sprite(
     run: &TextRun,
@@ -1270,7 +1157,9 @@ fn emit_tofu_sprite(
     tx: f32,
     ty: f32,
     text_clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
+    ancestor_clips: &[ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
     color_f32: [f32; 4],
     atlas: &mut SdfMaskAtlas,
     sprites: &mut Vec<SpriteInstance>,
@@ -1313,9 +1202,15 @@ fn emit_tofu_sprite(
     if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
         return Some(());
     }
-    if !rounded_clips.is_empty() && !all_rounded_clips_contain(rounded_clips, gb, [0.0; 4]) {
-        return None;
-    }
+    let cc_ref = build_pruned_clip_chain(
+        ancestor_clips,
+        gb,
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+        clip_dedup_floor,
+        clip_arena,
+    )?;
     *text_stage_bounds = union_rect4(*text_stage_bounds, gb);
     *overall = union_rect4(*overall, clipped);
     let si = sprites.len();
@@ -1327,12 +1222,11 @@ fn emit_tofu_sprite(
         uv_rect: ar.uv_tight(),
         clip_rect: text_clip_phys,
         color: color_f32,
+        clip_chain: [cc_ref.start, cc_ref.count, 0, 0],
     });
     prims.push(ForegroundPrim::Sprite(si));
     Some(())
 }
-
-type RoundedClipPhys = ([f32; 4], [f32; 4]);
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_self_overflow_clip(
@@ -1346,7 +1240,7 @@ fn resolve_self_overflow_clip(
     tx: f32,
     ty: f32,
     clip_phys: [f32; 4],
-) -> Option<([f32; 4], Option<RoundedClipPhys>)> {
+) -> Option<([f32; 4], Option<ClipChainNode>)> {
     let clip_x = style.effective_overflow_x().clips();
     let clip_y = style.effective_overflow_y().clips();
     if !clip_x && !clip_y {
@@ -1368,16 +1262,30 @@ fn resolve_self_overflow_clip(
     let px1 = (pad_box.x1 as f32) * sx + tx;
     let py1 = (pad_box.y1 as f32) * sy + ty;
     if clip_x && clip_y {
-        let pad_corners = corners
-            .inset(b_top, b_right, b_bottom, b_left)
-            .clamp_overlap(pad_box.width(), pad_box.height());
+        let (pad_corners, pad_clamped) = corners.inset_clamped(
+            b_top,
+            b_right,
+            b_bottom,
+            b_left,
+            pad_box.width(),
+            pad_box.height(),
+        );
+        if pad_clamped && !corners.is_zero() {
+            return None;
+        }
         let pad_phys = [px0, py0, px1, py1];
         let eff_clip = intersect_rect4(clip_phys, pad_phys);
         if pad_corners.is_zero() {
             Some((eff_clip, None))
         } else {
-            let sr = circular_phys_radii(pad_corners, sx, sy)?;
-            Some((eff_clip, Some((pad_phys, sr))))
+            let (rx, ry, cp) = tier0_phys_radii_and_p(pad_corners, sx, sy)?;
+            let node = ClipChainNode {
+                rect: pad_phys,
+                radii_x: rx,
+                radii_y: ry,
+                corner_p: cp,
+            };
+            Some((eff_clip, node.has_any_active_corner().then_some(node)))
         }
     } else if clip_x {
         Some((
@@ -1403,7 +1311,9 @@ fn emit_decoration_quads(
     tx: f32,
     ty: f32,
     text_clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
+    ancestor_clips: &[ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut ClipChainArena,
     text_stage_non_empty: bool,
     quads: &mut Vec<QuadInstance>,
     prims: &mut Vec<ForegroundPrim>,
@@ -1423,15 +1333,24 @@ fn emit_decoration_quads(
             return Some(());
         }
         let b = map_kurbo_rect(r, sx, sy, tx, ty);
-        if !rounded_clips.is_empty() && !all_rounded_clips_contain(rounded_clips, b, [0.0; 4]) {
-            return None;
-        }
         *text_stage_bounds = union_rect4(*text_stage_bounds, b);
         let clipped = intersect_rect4(b, text_clip_phys);
         if clipped[2] > clipped[0] && clipped[3] > clipped[1] {
+            let cc_ref = build_pruned_clip_chain(
+                ancestor_clips,
+                b,
+                [0.0; 4],
+                [0.0; 4],
+                [0.0; 4],
+                clip_dedup_floor,
+                clip_arena,
+            )?;
             *overall = union_rect4(*overall, clipped);
+            let mut q = solid_quad(b, text_clip_phys, paint, target_is_linear_fp16);
+            q.shape_clip[0] = cc_ref.start;
+            q.shape_clip[1] = cc_ref.count;
             let qi = quads.len();
-            quads.push(solid_quad(b, text_clip_phys, paint, target_is_linear_fp16));
+            quads.push(q);
             prims.push(ForegroundPrim::Quad(qi));
         }
         Some(())
@@ -1491,5 +1410,7 @@ fn solid_quad(
         bg_color: rgba_to_target_f32(rgba, target_is_linear_fp16),
         border_or_bg2: [0.0; 4],
         extra: [0.0; 4],
+        radii_y: [0.0; 4],
+        shape_clip: [0; 4],
     }
 }

@@ -55,6 +55,7 @@ mod computed_extras;
 mod computed_mask;
 mod computed_typed;
 mod containment_types;
+pub mod corner_shape;
 mod decl_validate;
 mod decl_validate_fn;
 mod deferred_math;
@@ -123,12 +124,12 @@ pub use computed::{
     BackgroundSizeLayer, BlendModeVal, BorderStyleVal, BoxShadowLayer, BoxSizingVal,
     BuiltinAnimationVal, ClearVal, ClipBasicShape, ClipCoord, ClipFillRule, ClipGeometryBox,
     ClipPathSegment, ClipPathVal, ClipRoundRadii, ClipShapeRadius, ComputedLineHeight,
-    ComputedStyle, ContainFlags, ContainerTypeVal, ContentVal, CursorVal, CustomPropValue,
-    CustomProps, DisplayVal, Effects, FilterOp, FlexDirectionVal, FlexWrapVal, FloatVal,
-    FontSmoothingVal, FontStyleVal, FontVariantCapsVal, FontVariantNumericFlags,
-    GradientColorInterpolation, GradientColorSpace, GradientHueDirection, GradientStopColor,
-    GradientStopItem, GradientStopPos, GridAutoFlowVal, GridLineNameList, GridLineNames,
-    GridLinePlacement, GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal,
+    ComputedStyle, ContainFlags, ContainerTypeVal, ContentVal, CornerShapeVal, CornerShapes,
+    CursorVal, CustomPropValue, CustomProps, DisplayVal, Effects, FilterOp, FlexDirectionVal,
+    FlexWrapVal, FloatVal, FontSmoothingVal, FontStyleVal, FontVariantCapsVal,
+    FontVariantNumericFlags, GradientColorInterpolation, GradientColorSpace, GradientHueDirection,
+    GradientStopColor, GradientStopItem, GradientStopPos, GridAutoFlowVal, GridLineNameList,
+    GridLineNames, GridLinePlacement, GridRepeatCount, GridTemplateAreaRect, GridTemplateAreasVal,
     GridTrackBreadth, GridTrackEntry, GridTrackSize, GridTracks, HyphensVal, ImageRenderingVal,
     Inherited, IsolationVal, LayoutStyle, LinearGradientDirection, ListStylePositionVal,
     MaskBoxVal, MaskClipVal, MaskCompositeVal, MaskLayers, MaskModeVal, NodeProps, ObjectFitVal,

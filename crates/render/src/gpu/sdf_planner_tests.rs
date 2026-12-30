@@ -31,6 +31,8 @@ fn sdf_batch_buffers_coalesce_adjacent_runs_and_preserve_interleaved_z_order() {
         bg_color: [1.0; 4],
         border_or_bg2: [0.0; 4],
         extra: [0.0; 4],
+        radii_y: [0.0; 4],
+        shape_clip: [0; 4],
     };
     let s_blur = ShadowInstance {
         kind: ShadowKind::Blur,
@@ -42,6 +44,7 @@ fn sdf_batch_buffers_coalesce_adjacent_runs_and_preserve_interleaved_z_order() {
         color: [0.0, 0.0, 0.0, 0.5],
         params: [4.0, 16.0, 0.0, 0.0],
         shadow_radii: [0.0; 4],
+        clip_chain: [0; 4],
     };
     let s_ring = ShadowInstance {
         kind: ShadowKind::Ring,
@@ -392,12 +395,12 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
         CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
     };
 
-    // 使用带 `background-color` 的 18×18 旋转 `<view>` 确保其保持 `VelloOnly`（验证 VelloOnly 旋转体跨网格线唤醒阴影 SDF 邻居）。
+    // 使用带 3-stop 渐变的 18×18 旋转 `<view>` 确保其保持 `VelloOnly`（验证 VelloOnly 旋转体跨网格线唤醒阴影 SDF 邻居）。
     let mut css = String::from(
         "@keyframes spin { to { transform: rotate(360deg); } }\n\
          [data-k=\"root\"] { position: relative; padding-top: 40px; width: 800px; height: 400px; background-color: #101010; }\n\
          [data-kind=\"card\"] { position: absolute; width: 48px; height: 32px; background-color: #203050; border-radius: 6px; }\n\
-         [data-k=\"spin\"] { margin-left: 101px; width: 18px; height: 18px; background-color: #ffffff; animation: spin 1s linear infinite; }\n\
+         [data-k=\"spin\"] { margin-left: 101px; width: 18px; height: 18px; background-image: linear-gradient(90deg, #ffffff 0%, #888888 50%, #222222 100%); animation: spin 1s linear infinite; }\n\
          [data-k=\"shadowed\"] { position: absolute; z-index: 1; left: 133px; top: 32px; width: 64px; height: 40px; background-color: #304070; border-radius: 8px; box-shadow: 0 0 2px #000000; }\n",
     );
     for i in 0..38_u32 {

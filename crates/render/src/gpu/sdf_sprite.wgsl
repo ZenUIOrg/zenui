@@ -23,6 +23,8 @@ struct SpriteVsIn {
     @location(3) clip_rect: vec4<f32>,
     // R8 模式：直通 RGBA 着色；RGBA 模式：color.a 为不透明度调制因子
     @location(4) color: vec4<f32>,
+    // [clip_chain_start, clip_chain_count, 0, 0]
+    @location(5) clip_chain: vec4<u32>,
 };
 
 struct SpriteVsOut {
@@ -31,6 +33,8 @@ struct SpriteVsOut {
     @location(1) clip_rect: vec4<f32>,
     @location(2) color: vec4<f32>,
     @location(3) flags: vec2<f32>,
+    @interpolate(flat)
+    @location(4) clip_chain: vec4<u32>,
 };
 
 @vertex
@@ -48,6 +52,7 @@ fn vs_sprite(in: SpriteVsIn) -> SpriteVsOut {
     out.clip_rect = in.clip_rect;
     out.color = in.color;
     out.flags = in.axis_y_flags.zw;
+    out.clip_chain = in.clip_chain;
     return out;
 }
 
@@ -57,8 +62,12 @@ fn fs_sprite(in: SpriteVsOut) -> @location(0) vec4<f32> {
     let s_nearest_val = textureSample(t_atlas, s_nearest, in.uv);
     let s_linear_val = textureSample(t_atlas, s_linear, in.uv);
     let texel = select(s_nearest_val, s_linear_val, in.flags.x > 0.5);
-    let clip_cov = box_pixel_coverage(in.position.xy, in.clip_rect)
-        * active_clip_mask_coverage(in.position.xy);
+    let clip_cov = clip_chain_only_coverage(
+        in.position.xy,
+        in.clip_rect,
+        in.clip_chain.x,
+        in.clip_chain.y,
+    ) * active_clip_mask_coverage(in.position.xy);
     if in.flags.y >= 0.5 {
         let color_pm = select(texel, premul_srgb_to_linear(texel), target_is_linear_fp16());
         let out_rgba = color_pm * (in.color.a * clip_cov);

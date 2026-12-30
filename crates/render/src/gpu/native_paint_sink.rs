@@ -527,17 +527,7 @@ impl<'a> NativeGpuPaintSink<'a> {
         self.note_draw_bounds(bounds);
         let idx = self.plan.sprites.len() as u32;
         self.plan.sprites.push(sprite);
-        for v in [
-            sprite.origin_axis_x,
-            sprite.axis_y_flags,
-            sprite.uv_rect,
-            sprite.clip_rect,
-            sprite.color,
-        ] {
-            for f in v {
-                self.plan.sprite_bytes.extend_from_slice(&f.to_le_bytes());
-            }
-        }
+        super::sdf_pipeline::pack_sprite(&mut self.plan.sprite_bytes, sprite);
         if let Some(NativeCmd::DrawSprites {
             page_kind,
             page,
@@ -1306,6 +1296,7 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                                     uv_rect,
                                     clip_rect: sprite_clip,
                                     color: [1.0, 1.0, 1.0, 1.0],
+                                    clip_chain: [0; 4],
                                 };
                                 self.push_color_sprite(sprite, [bx0, by0, bx1, by1], clip_slot);
                             }

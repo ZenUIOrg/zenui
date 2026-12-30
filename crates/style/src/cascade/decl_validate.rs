@@ -747,6 +747,10 @@ pub(crate) fn is_valid_physical_longhand(
         | P::BorderBottomLeftRadius => space_items(v).is_some_and(|items| {
             (1..=2).contains(&items.len()) && items.iter().all(|i| is_lp(i, true))
         }),
+        P::CornerTopLeftShape
+        | P::CornerTopRightShape
+        | P::CornerBottomRightShape
+        | P::CornerBottomLeftShape => super::corner_shape::is_valid_corner_shape_item(v, false),
         P::BorderTopWidth
         | P::BorderRightWidth
         | P::BorderBottomWidth
@@ -1254,6 +1258,11 @@ pub(crate) fn is_valid_physical_longhand(
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius
         | P::BorderEndStartRadius
+        | P::CornerShape
+        | P::CornerStartStartShape
+        | P::CornerStartEndShape
+        | P::CornerEndEndShape
+        | P::CornerEndStartShape
         | P::Border
         | P::BorderInline
         | P::BorderBlock

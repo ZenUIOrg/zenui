@@ -89,17 +89,31 @@ pub(super) fn make_vp_uniform_bytes(w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> 
     out
 }
 
+pub(super) struct VpGroup0 {
+    pub(super) layout: zenui_gpu::BindSlotLayoutId,
+    ubo: zenui_gpu::BufferId,
+    dummy_clip: zenui_gpu::TextureId,
+    dummy_view: zenui_gpu::TextureViewId,
+    clip_chain_buf: zenui_gpu::BufferId,
+    pub(super) bg: zenui_gpu::BindGroupId,
+}
+
+impl VpGroup0 {
+    pub(super) fn destroy(self, dev: &Dx12Device) {
+        dev.destroy_bind_group(self.bg);
+        dev.destroy_buffer(self.clip_chain_buf);
+        dev.destroy_texture_view(self.dummy_view);
+        dev.destroy_texture(self.dummy_clip);
+        dev.destroy_buffer(self.ubo);
+        dev.destroy_bind_slot_layout(self.layout);
+    }
+}
+
 pub(super) fn create_vp_group0(
     dev: &Dx12Device,
     dynamic_offset: bool,
     ubo_data: &[u8],
-) -> (
-    zenui_gpu::BindSlotLayoutId,
-    zenui_gpu::BufferId,
-    zenui_gpu::TextureId,
-    zenui_gpu::TextureViewId,
-    zenui_gpu::BindGroupId,
-) {
+) -> VpGroup0 {
     let layout = dev
         .create_bind_slot_layout(&StaticBindLayoutDescriptor {
             label: Some("vp group0"),
@@ -116,6 +130,11 @@ pub(super) fn create_vp_group0(
                     binding: 1,
                     visibility: ShaderStageFlags::FRAGMENT,
                     kind: BindingSlotKind::Texture2d { filterable: false },
+                },
+                StaticBindSlotEntry {
+                    binding: 2,
+                    visibility: ShaderStageFlags::FRAGMENT,
+                    kind: BindingSlotKind::ReadOnlyStorageBuffer { min_size: 64 },
                 },
             ],
         })
@@ -159,6 +178,16 @@ pub(super) fn create_vp_group0(
         .create_texture_view(dummy_clip, &TextureViewDescriptor::default())
         .expect("dummy clip view");
 
+    let clip_chain_buf = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("dummy clip chain"),
+            size: 64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        })
+        .expect("dummy clip chain");
+    dev.write_buffer(clip_chain_buf, 0, &[0u8; 64])
+        .expect("write dummy clip chain");
+
     let bg = dev
         .create_bind_group(&BindGroupDescriptor {
             label: Some("vp bg"),
@@ -176,10 +205,25 @@ pub(super) fn create_vp_group0(
                     binding: 1,
                     resource: BindSlotResource::TextureView(dummy_view),
                 },
+                BindSlotEntry {
+                    binding: 2,
+                    resource: BindSlotResource::Buffer {
+                        buffer: clip_chain_buf,
+                        offset: 0,
+                        size: Some(64),
+                    },
+                },
             ],
         })
         .expect("vp bind group");
-    (layout, ubo, dummy_clip, dummy_view, bg)
+    VpGroup0 {
+        layout,
+        ubo,
+        dummy_clip,
+        dummy_view,
+        clip_chain_buf,
+        bg,
+    }
 }
 
 #[test]
@@ -222,7 +266,8 @@ fn sdf_clear_dynamic_ubo_draws_exact_pixels_and_rejects_bypass_dxil() {
     let mut ubo_bytes = vec![0u8; 512];
     ubo_bytes[..80].copy_from_slice(&make_vp_uniform_bytes(16, 16, [0.0, 1.0, 0.0, 1.0]));
     ubo_bytes[256..336].copy_from_slice(&make_vp_uniform_bytes(16, 16, [0.0, 0.0, 1.0, 1.0]));
-    let (g0_layout, ubo, dummy_tex, dummy_view, g0_bg) = create_vp_group0(&dev, true, &ubo_bytes);
+    let g0 = create_vp_group0(&dev, true, &ubo_bytes);
+    let (g0_layout, g0_bg) = (g0.layout, g0.bg);
 
     // 负向门禁 1：BYPASS DXIL 必须在到达 D3D12 前被拒收。
     let mut bypassed = ps.clone();
@@ -362,11 +407,7 @@ fn sdf_clear_dynamic_ubo_draws_exact_pixels_and_rejects_bypass_dxil() {
     dev.destroy_texture_view(target_view);
     dev.destroy_texture(target);
     dev.destroy_render_pipeline(pso);
-    dev.destroy_bind_group(g0_bg);
-    dev.destroy_texture_view(dummy_view);
-    dev.destroy_texture(dummy_tex);
-    dev.destroy_buffer(ubo);
-    dev.destroy_bind_slot_layout(g0_layout);
+    g0.destroy(&dev);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }
 
@@ -374,7 +415,8 @@ fn sdf_clear_dynamic_ubo_draws_exact_pixels_and_rejects_bypass_dxil() {
 fn sdf_sprite_and_dual_source_lcd_verify_sampler_heap_space8_bgr_and_alpha_gate() {
     let dev = warp_device();
     let vp_bytes = make_vp_uniform_bytes(16, 16, [1.0, 1.0, 1.0, 1.0]);
-    let (g0_layout, ubo, dummy_tex, dummy_view, g0_bg) = create_vp_group0(&dev, false, &vp_bytes);
+    let g0 = create_vp_group0(&dev, false, &vp_bytes);
+    let (g0_layout, g0_bg) = (g0.layout, g0.bg);
 
     let g1_layout = dev
         .create_bind_slot_layout(&StaticBindLayoutDescriptor {
@@ -500,9 +542,14 @@ fn sdf_sprite_and_dual_source_lcd_verify_sampler_heap_space8_bgr_and_alpha_gate(
             offset: 64,
             shader_location: 4,
         },
+        VertexAttribute {
+            format: VertexFormat::Uint32x4,
+            offset: 80,
+            shader_location: 5,
+        },
     ];
     let vb_layout = [VertexBufferLayout {
-        array_stride: 80,
+        array_stride: 96,
         step_mode: VertexStepMode::Instance,
         attributes: &attrs,
     }];
@@ -537,20 +584,22 @@ fn sdf_sprite_and_dual_source_lcd_verify_sampler_heap_space8_bgr_and_alpha_gate(
         .expect("lcd pso");
 
     // 2 个实例：左半 RGB 条纹（is_bgr = 0），右半 BGR 条纹（is_bgr = 1），黑色前景绘于纯白背景。
-    let inst_rgb = f32s_to_bytes(&[
+    let mut inst_rgb = f32s_to_bytes(&[
         0.0, 0.0, 8.0, 0.0, // origin_axis_x
         0.0, 16.0, 0.0, 0.0, // axis_y, nearest, is_bgr=0
         0.0, 0.0, 1.0, 1.0, // uv_rect
         0.0, 0.0, 16.0, 16.0, // clip_rect
         0.0, 0.0, 0.0, 1.0, // black foreground
     ]);
-    let inst_bgr = f32s_to_bytes(&[
+    inst_rgb.extend_from_slice(&[0u8; 16]);
+    let mut inst_bgr = f32s_to_bytes(&[
         8.0, 0.0, 8.0, 0.0, // origin_axis_x
         0.0, 16.0, 0.0, 1.0, // axis_y, nearest, is_bgr=1
         0.0, 0.0, 1.0, 1.0, // uv_rect
         0.0, 0.0, 16.0, 16.0, // clip_rect
         0.0, 0.0, 0.0, 1.0, // black foreground
     ]);
+    inst_bgr.extend_from_slice(&[0u8; 16]);
     let mut inst_all = inst_rgb;
     inst_all.extend_from_slice(&inst_bgr);
     let vb_slice = dev
@@ -640,11 +689,7 @@ fn sdf_sprite_and_dual_source_lcd_verify_sampler_heap_space8_bgr_and_alpha_gate(
     dev.destroy_sampler(linear);
     dev.destroy_sampler(nearest);
     dev.destroy_bind_slot_layout(g1_layout);
-    dev.destroy_bind_group(g0_bg);
-    dev.destroy_texture_view(dummy_view);
-    dev.destroy_texture(dummy_tex);
-    dev.destroy_buffer(ubo);
-    dev.destroy_bind_slot_layout(g0_layout);
+    g0.destroy(&dev);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }
 
@@ -1060,7 +1105,8 @@ fn rtv_srv_hazard_3d_texture_raw_srv_upload_ring_and_external_lease() {
 fn multipass_rt_to_srv_sprite_copy_clear_and_rtv_srv_hazard_rejection() {
     let dev = warp_device();
     let vp_bytes = make_vp_uniform_bytes(16, 16, [0.0, 0.0, 0.0, 1.0]);
-    let (g0_layout, ubo, dummy_tex, dummy_view, g0_bg) = create_vp_group0(&dev, false, &vp_bytes);
+    let g0 = create_vp_group0(&dev, false, &vp_bytes);
+    let (g0_layout, g0_bg) = (g0.layout, g0.bg);
 
     let g1_layout = dev
         .create_bind_slot_layout(&StaticBindLayoutDescriptor {
@@ -1188,9 +1234,14 @@ fn multipass_rt_to_srv_sprite_copy_clear_and_rtv_srv_hazard_rejection() {
             offset: 64,
             shader_location: 4,
         },
+        VertexAttribute {
+            format: VertexFormat::Uint32x4,
+            offset: 80,
+            shader_location: 5,
+        },
     ];
     let vb_layout = [VertexBufferLayout {
-        array_stride: 80,
+        array_stride: 96,
         step_mode: VertexStepMode::Instance,
         attributes: &attrs,
     }];
@@ -1224,13 +1275,14 @@ fn multipass_rt_to_srv_sprite_copy_clear_and_rtv_srv_hazard_rejection() {
         .expect("sprite pso");
 
     // 经 copy_buffer_to_buffer 将实例数据拷贝至 DEFAULT 顶点缓冲，同时验证缓冲间拷贝。
-    let inst_bytes = f32s_to_bytes(&[
+    let mut inst_bytes = f32s_to_bytes(&[
         0.0, 0.0, 16.0, 0.0, // origin_axis_x
         0.0, 16.0, 1.0, 1.0, // axis_y, linear, sprite_mode=RGBA
         0.0, 0.0, 1.0, 1.0, // uv_rect
         0.0, 0.0, 16.0, 16.0, // clip_rect
         1.0, 1.0, 1.0, 1.0, // color.a = 1.0
     ]);
+    inst_bytes.extend_from_slice(&[0u8; 16]);
     let src_vb = dev
         .create_buffer(&BufferDescriptor {
             label: Some("src vb"),
@@ -1332,10 +1384,6 @@ fn multipass_rt_to_srv_sprite_copy_clear_and_rtv_srv_hazard_rejection() {
     dev.destroy_sampler(linear);
     dev.destroy_sampler(nearest);
     dev.destroy_bind_slot_layout(g1_layout);
-    dev.destroy_bind_group(g0_bg);
-    dev.destroy_texture_view(dummy_view);
-    dev.destroy_texture(dummy_tex);
-    dev.destroy_buffer(ubo);
-    dev.destroy_bind_slot_layout(g0_layout);
+    g0.destroy(&dev);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
 }

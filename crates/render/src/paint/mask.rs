@@ -10,7 +10,7 @@ use zenui_style::cascade::{
 use crate::scene::{MaskEffectData, PaintMatrix};
 
 use super::PaintScale;
-use super::blend::{resolve_bg_box, resolve_tile_size};
+use super::blend::{resolve_bg_box, resolve_bg_box_checked, resolve_tile_size};
 use super::gradient::paint_tiled_image_layer;
 use super::gradient_build::build_gradient_paint;
 use super::shape::build_rounded_rect_path;
@@ -129,7 +129,7 @@ pub(crate) fn encode_mask_layer_offscreen(
     }
 
     let box_clip = mask_clip_to_bg_box(clip_val).map(|bg_box| {
-        resolve_bg_box(
+        resolve_bg_box_checked(
             border_rect,
             mask.border_widths,
             mask.padding_widths,
@@ -138,7 +138,7 @@ pub(crate) fn encode_mask_layer_offscreen(
         )
     });
     let cull_rect = match box_clip {
-        Some((clip_rect, _)) => {
+        Some((clip_rect, _, _)) => {
             if clip_rect.width() <= 0.0 || clip_rect.height() <= 0.0 {
                 return;
             }
@@ -188,8 +188,13 @@ pub(crate) fn encode_mask_layer_offscreen(
     target.push_clip_rect(&slot_atlas_clip);
     target.set_transform(item_transform);
 
-    // 2. 非 `no-clip` 时在元素局部空间压入对应圆角盒裁剪。
-    if let Some((clip_rect, clip_corners)) = box_clip {
+    // 2. 非 `no-clip` 时在元素局部空间压入对应圆角盒裁剪（叠角缩减时额外压入外边框盒防外凸）。
+    let mut pushed_outer_clip = false;
+    if let Some((clip_rect, clip_corners, clamped)) = box_clip {
+        if clamped && !mask.corners.is_zero() {
+            target.push_clip_path(&build_rounded_rect_path(border_rect, mask.corners));
+            pushed_outer_clip = true;
+        }
         if !clip_corners.is_zero() {
             target.push_clip_path(&build_rounded_rect_path(clip_rect, clip_corners));
         } else {
@@ -212,6 +217,9 @@ pub(crate) fn encode_mask_layer_offscreen(
     );
 
     if box_clip.is_some() {
+        target.pop_clip();
+    }
+    if pushed_outer_clip {
         target.pop_clip();
     }
     target.pop_clip();

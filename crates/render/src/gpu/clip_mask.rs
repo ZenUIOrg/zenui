@@ -99,7 +99,7 @@ pub(super) fn pack_viewport_uniform_full(
     out
 }
 
-/// 创建 Tier-0 与 Tier-1 共享的 `@group(0)` 布局（80 B 动态偏移 UBO + 非过滤 `R8Unorm` 裁剪掩码纹理）。
+/// 创建 Tier-0 与 Tier-1 共享的 `@group(0)` 布局（80 B 动态偏移 UBO + 非过滤 `R8Unorm` 裁剪掩码纹理 + 只读 `ClipChain` 存储缓冲）。
 pub(super) fn create_viewport_bgl(device: &impl RenderDevice) -> BindSlotLayoutId {
     device
         .create_bind_slot_layout(&StaticBindLayoutDescriptor {
@@ -117,6 +117,13 @@ pub(super) fn create_viewport_bgl(device: &impl RenderDevice) -> BindSlotLayoutI
                     binding: 1,
                     visibility: ShaderStageFlags::FRAGMENT,
                     kind: BindingSlotKind::Texture2d { filterable: false },
+                },
+                StaticBindSlotEntry {
+                    binding: 2,
+                    visibility: ShaderStageFlags::FRAGMENT,
+                    kind: BindingSlotKind::ReadOnlyStorageBuffer {
+                        min_size: super::clip_chain::CLIP_CHAIN_NODE_STRIDE,
+                    },
                 },
             ],
         })

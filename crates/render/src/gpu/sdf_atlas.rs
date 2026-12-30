@@ -1262,7 +1262,7 @@ impl SdfMaskAtlas {
     }
 }
 
-/// 将已落盘图集槽位的字形瓦片发射进前景精灵暂存缓冲并更新边界。
+/// 将已落盘图集槽位的字形瓦片发射进前景精灵暂存缓冲并更新边界（自动接入共享 `ClipChain` 裁剪）。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_atlas_glyph_sprite(
     ar: AtlasRect,
@@ -1270,7 +1270,9 @@ pub(super) fn push_atlas_glyph_sprite(
     py_base: f64,
     mode_flag: f32,
     text_clip_phys: [f32; 4],
-    rounded_clips: &[([f32; 4], [f32; 4])],
+    ancestor_clips: &[super::clip_chain::ClipChainNode],
+    clip_dedup_floor: usize,
+    clip_arena: &mut super::clip_chain::ClipChainArena,
     color_f32: [f32; 4],
     sprites: &mut Vec<super::sdf_pipeline::SpriteInstance>,
     prims: &mut Vec<super::sdf_foreground::ForegroundPrim>,
@@ -1286,11 +1288,15 @@ pub(super) fn push_atlas_glyph_sprite(
     if clipped[2] <= clipped[0] || clipped[3] <= clipped[1] {
         return Some(());
     }
-    if !rounded_clips.is_empty()
-        && !super::sdf_backdrop::all_rounded_clips_contain(rounded_clips, gb, [0.0; 4])
-    {
-        return None;
-    }
+    let cc_ref = super::clip_chain::build_pruned_clip_chain(
+        ancestor_clips,
+        gb,
+        [0.0; 4],
+        [0.0; 4],
+        [0.0; 4],
+        clip_dedup_floor,
+        clip_arena,
+    )?;
     *text_stage_bounds = super::sdf_planner::union_rect4(*text_stage_bounds, gb);
     *overall = super::sdf_planner::union_rect4(*overall, clipped);
     let si = sprites.len();
@@ -1302,6 +1308,7 @@ pub(super) fn push_atlas_glyph_sprite(
         uv_rect: ar.uv_tight(),
         clip_rect: text_clip_phys,
         color: color_f32,
+        clip_chain: [cc_ref.start, cc_ref.count, 0, 0],
     });
     prims.push(super::sdf_foreground::ForegroundPrim::Sprite(si));
     Some(())

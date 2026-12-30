@@ -2,13 +2,17 @@
 
 use vello_common::geometry::RectU16;
 use vello_common::kurbo::{Affine, Rect as KurboRect};
-use vello_common::peniko::{BlendMode, Compose, ImageQuality, Mix};
+use vello_common::peniko::{
+    BlendMode, Compose, ImageQuality, Mix,
+    color::{AlphaColor, Srgb},
+};
 use zenui_gpu::TextureViewId;
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundSizeLayer, BlendModeVal, LengthPercentageOrAuto,
 };
 
-use super::shape::{CornerRadii, inset_rect};
+use super::shape::{CornerRadii, build_rounded_rect_path, inset_rect};
+use super::{PaintSink, color};
 
 /// 将样式引擎计算的 [`BlendModeVal`] 映射为 `vello_gpu` 混合模式。
 ///
@@ -142,18 +146,19 @@ pub(super) fn clamp_filter_blur_sigma(
     requested_sigma.min(max_x).min(max_y).max(0.0)
 }
 
-pub(crate) fn resolve_bg_box(
+/// 解析 `background-clip` / `background-origin` 对应的几何盒与圆角半径，并指示内缩叠角是否触发裁剪。
+pub(crate) fn resolve_bg_box_checked(
     border_rect: KurboRect,
     border_widths: [f32; 4],
     padding_widths: [f32; 4],
     corners: CornerRadii,
     box_kind: BackgroundBoxVal,
-) -> (KurboRect, CornerRadii) {
+) -> (KurboRect, CornerRadii, bool) {
     match box_kind {
         BackgroundBoxVal::BorderBox
         | BackgroundBoxVal::Text
         | BackgroundBoxVal::BorderArea
-        | BackgroundBoxVal::BorderAreaText => (border_rect, corners),
+        | BackgroundBoxVal::BorderAreaText => (border_rect, corners, false),
         BackgroundBoxVal::PaddingBox => {
             // CSS Overflow 3：滚动条槽位位于内边框边与外内边距边之间，空闲或透明槽位的背景按
             // padding 的延伸绘制，因此背景定位/裁剪的 `padding-box` 仍停留在内边框边，不扣除槽位宽度
@@ -165,15 +170,15 @@ pub(crate) fn resolve_bg_box(
                 f64::from(border_widths[2]),
                 f64::from(border_widths[3]),
             );
-            let c = corners
-                .inset(
-                    f64::from(border_widths[0]),
-                    f64::from(border_widths[1]),
-                    f64::from(border_widths[2]),
-                    f64::from(border_widths[3]),
-                )
-                .clamp_overlap(r.width(), r.height());
-            (r, c)
+            let (c, clamped) = corners.inset_clamped(
+                f64::from(border_widths[0]),
+                f64::from(border_widths[1]),
+                f64::from(border_widths[2]),
+                f64::from(border_widths[3]),
+                r.width(),
+                r.height(),
+            );
+            (r, c, clamped)
         }
         BackgroundBoxVal::ContentBox => {
             let top = f64::from(border_widths[0]) + f64::from(padding_widths[0]);
@@ -181,12 +186,96 @@ pub(crate) fn resolve_bg_box(
             let bottom = f64::from(border_widths[2]) + f64::from(padding_widths[2]);
             let left = f64::from(border_widths[3]) + f64::from(padding_widths[3]);
             let r = inset_rect(border_rect, top, right, bottom, left);
-            let c = corners
-                .inset(top, right, bottom, left)
-                .clamp_overlap(r.width(), r.height());
-            (r, c)
+            let (c, clamped) =
+                corners.inset_clamped(top, right, bottom, left, r.width(), r.height());
+            (r, c, clamped)
         }
     }
+}
+
+pub(crate) fn resolve_bg_box(
+    border_rect: KurboRect,
+    border_widths: [f32; 4],
+    padding_widths: [f32; 4],
+    corners: CornerRadii,
+    box_kind: BackgroundBoxVal,
+) -> (KurboRect, CornerRadii) {
+    let (r, c, _) = resolve_bg_box_checked(
+        border_rect,
+        border_widths,
+        padding_widths,
+        corners,
+        box_kind,
+    );
+    (r, c)
+}
+
+/// 填充单色背景盒；若内盒圆角因叠角缩减可能凸出外边框盒，自动补压外边框盒裁剪守住 `inner ⊆ outer`。
+pub(super) fn fill_bg_box_checked(
+    target: &mut impl PaintSink,
+    border_rect: KurboRect,
+    border_corners: CornerRadii,
+    clip_rect: KurboRect,
+    clip_corners: CornerRadii,
+    clamped: bool,
+    rgba: [u8; 4],
+) {
+    let pushed = push_bg_box_clip(
+        target,
+        border_rect,
+        border_corners,
+        clip_rect,
+        clip_corners,
+        clamped,
+        false,
+    );
+    target.set_paint(color(rgba));
+    if clip_corners.is_zero() {
+        target.fill_rect(&clip_rect);
+    } else {
+        target.fill_path(&build_rounded_rect_path(clip_rect, clip_corners));
+    }
+    for _ in 0..pushed {
+        target.pop_clip();
+    }
+}
+
+/// 压入背景盒裁剪（`include_inner = true` 时压入内盒裁剪，`clamped` 时额外前置外边框盒裁剪）；返回压入层数。
+pub(super) fn push_bg_box_clip(
+    target: &mut impl PaintSink,
+    border_rect: KurboRect,
+    border_corners: CornerRadii,
+    clip_rect: KurboRect,
+    clip_corners: CornerRadii,
+    clamped: bool,
+    include_inner: bool,
+) -> usize {
+    let mut n = 0usize;
+    if clamped && !border_corners.is_zero() {
+        target.push_clip_path(&build_rounded_rect_path(border_rect, border_corners));
+        n += 1;
+    }
+    if include_inner {
+        if !clip_corners.is_zero() {
+            target.push_clip_path(&build_rounded_rect_path(clip_rect, clip_corners));
+        } else {
+            target.push_clip_rect(&clip_rect);
+        }
+        n += 1;
+    }
+    n
+}
+
+pub(super) fn scale_alpha(c: AlphaColor<Srgb>, factor: f32) -> AlphaColor<Srgb> {
+    if (factor - 1.0).abs() <= 1e-4 {
+        return c;
+    }
+    AlphaColor::<Srgb>::new([
+        c.components[0],
+        c.components[1],
+        c.components[2],
+        (c.components[3] * factor).clamp(0.0, 1.0),
+    ])
 }
 
 pub(super) fn resolve_tile_size(origin: KurboRect, size: BackgroundSizeLayer) -> (f64, f64) {

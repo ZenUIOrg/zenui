@@ -803,7 +803,15 @@ impl Scene {
         let (in_shape, clip_id) = match part {
             ElementPart::Full | ElementPart::BackdropOnly => {
                 let local_box = Rect::new(0.0, 0.0, element.rect.width, element.rect.height);
-                (local_box.contains(local_pt), element.clip_id)
+                (
+                    clip_path::border_box_hit_contains(
+                        local_box,
+                        pe.resolved,
+                        pe.paint_visuals.as_deref(),
+                        local_pt,
+                    ),
+                    element.clip_id,
+                )
             }
             ElementPart::ForegroundOnly => (
                 pe.foreground_hit_rects

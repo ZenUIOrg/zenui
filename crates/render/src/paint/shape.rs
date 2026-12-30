@@ -4,9 +4,13 @@
 use vello_common::kurbo::{
     BezPath, PathEl, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape,
 };
-use zenui_style::cascade::LengthPercentage;
+use zenui_style::cascade::{CornerShapeVal, CornerShapes, LengthPercentage};
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
+
+use super::superellipse::{
+    append_superellipse_corner, clamp_opposite_corner_overlap, corner_inset_radius_factor,
+};
 
 /// CSS Backgrounds & Borders 3：单角任一轴半径为 0 时该角为直角，
 /// 统一归零避免后续叠角缩减误压缩相邻圆角或生成退化三次贝塞尔曲线。
@@ -18,13 +22,14 @@ const fn normalize_corner(rx: f64, ry: f64) -> (f64, f64) {
     }
 }
 
-/// 四个角的独立椭圆半径 `[(rx, ry)]`（顺时针：左上、右上、右下、左下）。
+/// 四个角的独立椭圆半径 `[(rx, ry)]` 与 W3C `corner-shape`（顺时针：左上、右上、右下、左下）。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct CornerRadii {
     pub(crate) tl: (f64, f64),
     pub(crate) tr: (f64, f64),
     pub(crate) br: (f64, f64),
     pub(crate) bl: (f64, f64),
+    pub(crate) shapes: CornerShapes,
 }
 
 impl CornerRadii {
@@ -33,6 +38,7 @@ impl CornerRadii {
         tr: (0.0, 0.0),
         br: (0.0, 0.0),
         bl: (0.0, 0.0),
+        shapes: CornerShapes::ROUND,
     };
 
     /// 构造四角等径圆角（任一轴 `<= 0` 或非有限时按 CSS 规范归零为直角）。
@@ -43,10 +49,23 @@ impl CornerRadii {
             tr: c,
             br: c,
             bl: c,
+            shapes: CornerShapes::ROUND,
         }
     }
 
-    /// 解析最终生效的四角椭圆半径（含叠角超界等比缩减）。
+    /// 附加四角 `corner-shape`（常用于几何单测或非默认超椭圆构造）。
+    #[allow(dead_code)]
+    pub(crate) const fn with_shapes(mut self, shapes: CornerShapes) -> Self {
+        self.shapes = shapes;
+        self
+    }
+
+    /// 四角形状是否均为默认标准 `round`。
+    pub(crate) const fn is_all_round(self) -> bool {
+        self.shapes.is_all_round()
+    }
+
+    /// 解析最终生效的四角椭圆半径与形状（含邻边缩减与 W3C 对角内凸包防重叠缩放）。
     pub(crate) fn resolve(
         style: ResolvedStyle,
         visuals: Option<&PaintVisuals>,
@@ -54,8 +73,14 @@ impl CornerRadii {
     ) -> Self {
         let w = rect.width().max(0.0);
         let h = rect.height().max(0.0);
+        let shapes = visuals
+            .and_then(|v| v.corner_shapes)
+            .unwrap_or(CornerShapes::ROUND);
         if w <= 0.0 || h <= 0.0 {
-            return Self::ZERO;
+            return Self {
+                shapes,
+                ..Self::ZERO
+            };
         }
         if let Some(vis) = visuals
             && let Some(rx_spec) = vis.corner_radii_x
@@ -79,14 +104,18 @@ impl CornerRadii {
                 tr: corner(rx_spec.top_right, ry_spec.map(|y| y.top_right)),
                 br: corner(rx_spec.bottom_right, ry_spec.map(|y| y.bottom_right)),
                 bl: corner(rx_spec.bottom_left, ry_spec.map(|y| y.bottom_left)),
+                shapes,
             };
             return raw.clamp_overlap(w, h);
         }
         let (rx, ry) = style.effective_radii(w as f32, h as f32);
         Self::uniform(f64::from(rx), f64::from(ry))
+            .with_shapes(shapes)
+            .clamp_overlap(w, h)
     }
 
-    /// 叠角等比缩减：按 `f = min(1, L_side / sum_radii)` 统一缩减四角超界半径，防止相邻弧段相交。
+    /// 叠角等比缩减：先按 CSS 邻边和 `L_side / sum_radii` 缩减，再按 W3C CSS Borders 4 对角内凸包
+    /// 防重叠缩放约束凹角，防止相邻或对角弧段相交。
     pub(crate) fn clamp_overlap(self, width: f64, height: f64) -> Self {
         let tl = normalize_corner(self.tl.0, self.tl.1);
         let tr = normalize_corner(self.tr.0, self.tr.1);
@@ -110,56 +139,117 @@ impl CornerRadii {
             f = f.min(height / right_sum);
         }
         let f = f.clamp(0.0, 1.0);
-        Self {
+        let adj = Self {
             tl: normalize_corner(tl.0 * f, tl.1 * f),
             tr: normalize_corner(tr.0 * f, tr.1 * f),
             br: normalize_corner(br.0 * f, br.1 * f),
             bl: normalize_corner(bl.0 * f, bl.1 * f),
+            shapes: self.shapes,
+        };
+        clamp_opposite_corner_overlap(adj, width, height)
+    }
+
+    /// 按四边厚度 `[top, right, bottom, left]` 扣减内盒圆角半径（遵循 `corner-shape` 法向缩减系数；
+    /// `square` 几何上为标准直角恒归零，其余形态任一轴归零则整角直角）。
+    pub(crate) fn inset(self, top: f64, right: f64, bottom: f64, left: f64) -> Self {
+        let inset_corner = |(rx, ry): (f64, f64), bx: f64, by: f64, sh: CornerShapeVal| {
+            if sh.is_square() {
+                return (0.0, 0.0);
+            }
+            let f = corner_inset_radius_factor(sh);
+            normalize_corner((rx - bx * f).max(0.0), (ry - by * f).max(0.0))
+        };
+        Self {
+            tl: inset_corner(self.tl, left, top, self.shapes.top_left),
+            tr: inset_corner(self.tr, right, top, self.shapes.top_right),
+            br: inset_corner(self.br, right, bottom, self.shapes.bottom_right),
+            bl: inset_corner(self.bl, left, bottom, self.shapes.bottom_left),
+            shapes: self.shapes,
         }
     }
 
-    /// 按四边厚度 `[top, right, bottom, left]` 扣减内盒圆角半径（`max(0, r - edge)`，任一轴归零则整角直角）。
-    pub(crate) fn inset(self, top: f64, right: f64, bottom: f64, left: f64) -> Self {
-        Self {
-            tl: normalize_corner((self.tl.0 - left).max(0.0), (self.tl.1 - top).max(0.0)),
-            tr: normalize_corner((self.tr.0 - right).max(0.0), (self.tr.1 - top).max(0.0)),
-            br: normalize_corner((self.br.0 - right).max(0.0), (self.br.1 - bottom).max(0.0)),
-            bl: normalize_corner((self.bl.0 - left).max(0.0), (self.bl.1 - bottom).max(0.0)),
-        }
+    /// 内缩并执行叠角夹紧，同时返回是否触发了实质叠角半径缩减（忽略 `<= 2e-5 px` 级浮点舍入噪声，
+    /// 避免如 `20% 80% 0 0` 的 1-ulp 边界舍入误判 `needs_outer_clip`；真正触发夹紧时返回 `true`，
+    /// 调用方须额外施加外盒裁剪或走通用布尔路径以严格守住 `inner ⊆ outer`）。
+    pub(crate) fn inset_clamped(
+        self,
+        top: f64,
+        right: f64,
+        bottom: f64,
+        left: f64,
+        inner_width: f64,
+        inner_height: f64,
+    ) -> (Self, bool) {
+        let raw = self.inset(top, right, bottom, left);
+        let clamped = raw.clamp_overlap(inner_width, inner_height);
+        let max_delta = (raw.tl.0 - clamped.tl.0)
+            .abs()
+            .max((raw.tl.1 - clamped.tl.1).abs())
+            .max((raw.tr.0 - clamped.tr.0).abs())
+            .max((raw.tr.1 - clamped.tr.1).abs())
+            .max((raw.br.0 - clamped.br.0).abs())
+            .max((raw.br.1 - clamped.br.1).abs())
+            .max((raw.bl.0 - clamped.bl.0).abs())
+            .max((raw.bl.1 - clamped.bl.1).abs());
+        let min_pos_w = [top, right, bottom, left]
+            .into_iter()
+            .filter(|&w| w > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let tol = if min_pos_w.is_finite() {
+            (2e-5_f64).min(0.01 * min_pos_w)
+        } else {
+            2e-5_f64
+        };
+        let was_clamped = max_delta > tol;
+        (clamped, was_clamped)
     }
 
     /// 外轮廓外扩半径（遵循 CSS：直角仅在正偏移/外扩下保持直角，负偏移收缩后任一轴归零则整角直角）。
     pub(crate) fn expand(self, delta: f64) -> Self {
-        let adj = |r: f64| {
-            if r <= 0.0 { 0.0 } else { (r + delta).max(0.0) }
+        let adj_corner = |(rx, ry): (f64, f64), sh: CornerShapeVal| {
+            let f = corner_inset_radius_factor(sh);
+            let adj = |r: f64| {
+                if r <= 0.0 {
+                    0.0
+                } else {
+                    (r + delta * f).max(0.0)
+                }
+            };
+            normalize_corner(adj(rx), adj(ry))
         };
         Self {
-            tl: normalize_corner(adj(self.tl.0), adj(self.tl.1)),
-            tr: normalize_corner(adj(self.tr.0), adj(self.tr.1)),
-            br: normalize_corner(adj(self.br.0), adj(self.br.1)),
-            bl: normalize_corner(adj(self.bl.0), adj(self.bl.1)),
+            tl: adj_corner(self.tl, self.shapes.top_left),
+            tr: adj_corner(self.tr, self.shapes.top_right),
+            br: adj_corner(self.br, self.shapes.bottom_right),
+            bl: adj_corner(self.bl, self.shapes.bottom_left),
+            shapes: self.shapes,
         }
     }
 
-    /// 阴影扩散半径调整（CSS Backgrounds & Borders 3）：直角保持直角；外扩（`spread > 0`）
-    /// 且 `0 < r < spread` 时按 `r + spread * (1 + (r/spread - 1)^3)` 连续平滑增径，其余直接 `max(0, r + spread)`，
-    /// 收缩后任一轴归零则整角归一为直角。
+    /// 阴影扩散半径调整（CSS Backgrounds & Borders 3/4）：直角保持直角；外扩（`spread > 0`）
+    /// 且 `0 < r < spread` 时按三次平滑增径，结合 `corner-shape` 法向缩减系数保持边厚一致。
     pub(crate) fn adjust_for_shadow(self, spread: f64) -> Self {
-        let adj = |r: f64| {
-            if r <= 0.0 {
-                0.0
-            } else if spread > 0.0 && r < spread {
-                let ratio = r / spread - 1.0;
-                (r + spread * (1.0 + ratio * ratio * ratio)).max(0.0)
-            } else {
-                (r + spread).max(0.0)
-            }
+        let adj_corner = |(rx, ry): (f64, f64), sh: CornerShapeVal| {
+            let f = corner_inset_radius_factor(sh);
+            let eff_spread = spread * f;
+            let adj = |r: f64| {
+                if r <= 0.0 {
+                    0.0
+                } else if eff_spread > 0.0 && r < eff_spread {
+                    let ratio = r / eff_spread - 1.0;
+                    (r + eff_spread * (1.0 + ratio * ratio * ratio)).max(0.0)
+                } else {
+                    (r + eff_spread).max(0.0)
+                }
+            };
+            normalize_corner(adj(rx), adj(ry))
         };
         Self {
-            tl: normalize_corner(adj(self.tl.0), adj(self.tl.1)),
-            tr: normalize_corner(adj(self.tr.0), adj(self.tr.1)),
-            br: normalize_corner(adj(self.br.0), adj(self.br.1)),
-            bl: normalize_corner(adj(self.bl.0), adj(self.bl.1)),
+            tl: adj_corner(self.tl, self.shapes.top_left),
+            tr: adj_corner(self.tr, self.shapes.top_right),
+            br: adj_corner(self.br, self.shapes.bottom_right),
+            bl: adj_corner(self.bl, self.shapes.bottom_left),
+            shapes: self.shapes,
         }
     }
 
@@ -174,8 +264,11 @@ impl CornerRadii {
             && self.bl.1 <= 0.0
     }
 
-    /// 若四角半径完全一致且均为正圆（`rx == ry`），返回统一半径；否则返回 `None`。
+    /// 若四角形状均为标准 `round` 且半径完全一致、均为正圆（`rx == ry`），返回统一半径；否则返回 `None`。
     pub(crate) fn uniform_circular(self) -> Option<f64> {
+        if !self.shapes.is_all_round() {
+            return None;
+        }
         let r = self.tl.0;
         let same = (self.tl.1 - r).abs() <= 1e-3
             && (self.tr.0 - r).abs() <= 1e-3
@@ -188,56 +281,79 @@ impl CornerRadii {
     }
 }
 
-/// 构造四角独立椭圆圆角矩形路径。
+/// 构造四角独立椭圆圆角与 W3C `corner-shape` / `superellipse(K)` 路径。
 ///
-/// 四角等径正圆时沿用 `kurbo::RoundedRect::to_path(0.1)`，与既有渲染基线像素级对齐；
-/// 非等径或逐角不同半径时用四段三次贝塞尔四分之一椭圆精确编码。
+/// 四角等径正圆且全为 `round` 时沿用 `kurbo::RoundedRect::to_path(0.1)`，与既有渲染基线像素级对齐；
+/// 其余情形按四角独立椭圆半径与形状分别生成精确 `BezPath`（含 `bevel`/`squircle`/`square`/`scoop`/`notch`/一般超椭圆）。
 pub(crate) fn build_rounded_rect_path(rect: KurboRect, corners: CornerRadii) -> BezPath {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return BezPath::new();
     }
     let c = corners.clamp_overlap(rect.width(), rect.height());
-    if c.is_zero() {
+    if c.is_zero() || c.shapes.to_array().iter().all(|s| s.is_square()) {
         return rect.to_path(0.1);
     }
     if let Some(r) = c.uniform_circular() {
         return RoundedRect::from_rect(rect, r).to_path(0.1);
     }
-    const KAPPA: f64 = 0.552_284_749_830_793_6;
     let (x0, y0, x1, y1) = (rect.x0, rect.y0, rect.x1, rect.y1);
     let mut path = BezPath::new();
 
     path.move_to((x0 + c.tl.0, y0));
     path.line_to((x1 - c.tr.0, y0));
     if c.tr.0 > 0.0 && c.tr.1 > 0.0 {
-        path.curve_to(
-            (x1 - c.tr.0 + c.tr.0 * KAPPA, y0),
-            (x1, y0 + c.tr.1 - c.tr.1 * KAPPA),
-            (x1, y0 + c.tr.1),
+        append_superellipse_corner(
+            &mut path,
+            1,
+            x0,
+            y0,
+            x1,
+            y1,
+            c.tr.0,
+            c.tr.1,
+            c.shapes.top_right,
         );
     }
     path.line_to((x1, y1 - c.br.1));
     if c.br.0 > 0.0 && c.br.1 > 0.0 {
-        path.curve_to(
-            (x1, y1 - c.br.1 + c.br.1 * KAPPA),
-            (x1 - c.br.0 + c.br.0 * KAPPA, y1),
-            (x1 - c.br.0, y1),
+        append_superellipse_corner(
+            &mut path,
+            2,
+            x0,
+            y0,
+            x1,
+            y1,
+            c.br.0,
+            c.br.1,
+            c.shapes.bottom_right,
         );
     }
     path.line_to((x0 + c.bl.0, y1));
     if c.bl.0 > 0.0 && c.bl.1 > 0.0 {
-        path.curve_to(
-            (x0 + c.bl.0 - c.bl.0 * KAPPA, y1),
-            (x0, y1 - c.bl.1 + c.bl.1 * KAPPA),
-            (x0, y1 - c.bl.1),
+        append_superellipse_corner(
+            &mut path,
+            3,
+            x0,
+            y0,
+            x1,
+            y1,
+            c.bl.0,
+            c.bl.1,
+            c.shapes.bottom_left,
         );
     }
     path.line_to((x0, y0 + c.tl.1));
     if c.tl.0 > 0.0 && c.tl.1 > 0.0 {
-        path.curve_to(
-            (x0, y0 + c.tl.1 - c.tl.1 * KAPPA),
-            (x0 + c.tl.0 - c.tl.0 * KAPPA, y0),
-            (x0 + c.tl.0, y0),
+        append_superellipse_corner(
+            &mut path,
+            0,
+            x0,
+            y0,
+            x1,
+            y1,
+            c.tl.0,
+            c.tl.1,
+            c.shapes.top_left,
         );
     }
     path.close_path();
@@ -394,6 +510,7 @@ mod tests {
             tr: (20.0, 4.0),
             br: (0.0, 0.0),
             bl: (0.0, 0.0),
+            shapes: CornerShapes::ROUND,
         }
         .inset(4.0, 2.0, 0.0, 0.0)
         .clamp_overlap(200.0, 100.0);
@@ -453,6 +570,7 @@ mod tests {
             tr: (30.0, 0.0),
             br: (30.0, 0.0),
             bl: (30.0, 0.0),
+            shapes: CornerShapes::ROUND,
         };
         let thin_rect = KurboRect::new(0.0, 0.0, 200.0, 20.0);
         let path = build_rounded_rect_path(thin_rect, raw_unnorm);

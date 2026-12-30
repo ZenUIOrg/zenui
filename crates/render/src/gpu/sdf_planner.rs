@@ -21,19 +21,17 @@ use zenui_gpu::TextureFormat;
 use zenui_style::cascade::{BlendModeVal, BorderStyleVal};
 
 use crate::layout::geometry::Rect;
-use crate::paint::{
-    CornerRadii, PaintFrame, PartialEncodePlan, ResolvedFilterSlot, SCROLLBAR_RADIUS,
-};
-use crate::scene::{
-    ClipId, ClipShape, ClipTree, DisplayPayload, EffectId, ElementPart, PaintElement,
-    ResolvedStyle, TransformTree,
-};
+use crate::paint::superellipse::pack_corner_p_pair;
+use crate::paint::{PaintFrame, PartialEncodePlan, ResolvedFilterSlot, SCROLLBAR_RADIUS};
+use crate::scene::{DisplayPayload, EffectId, ElementPart, PaintElement, ResolvedStyle};
 
 use super::RenderPalette;
-use super::sdf_atlas::SdfMaskAtlas;
-use super::sdf_backdrop::{
-    BackdropPrim, all_rounded_clips_contain, try_build_element_sdf_backdrop,
+pub(super) use super::clip_chain::circular_phys_radii;
+use super::clip_chain::{
+    ClipChainArena, ClipChainNode, build_pruned_clip_chain, collect_ancestor_clips,
 };
+use super::sdf_atlas::SdfMaskAtlas;
+use super::sdf_backdrop::{BackdropPrim, try_build_element_sdf_backdrop};
 use super::sdf_culling::{CdbrScheduler, CullingStats, ExactRectMask, StagedSdfDraw};
 use super::sdf_foreground::{ForegroundPrim, try_build_element_sdf_foreground};
 use super::sdf_image::ImageInstance;
@@ -41,6 +39,7 @@ use super::sdf_opacity::{OpacitySlotAlloc, SdfOpacityScratch};
 use super::sdf_pipeline::{
     QuadInstance, SdfBatchBuffers, SdfPassTarget, ShadowInstance, SpriteInstance,
 };
+use super::sdf_quad_affine::{AffineQuadInstance, try_build_element_affine_backdrop};
 use super::slug_text::{SlugGlyphCache, SlugGlyphInstance};
 
 #[path = "sdf_planner_incremental.rs"]
@@ -71,7 +70,7 @@ pub(super) enum SdfPayload {
         fg_prims: Range<usize>,
     },
     Scrollbar {
-        quads: [Option<QuadInstance>; 2],
+        quads: Range<usize>,
     },
 }
 
@@ -145,9 +144,11 @@ struct CachedPlanMeta {
 pub(super) struct SdfPlannerScratch {
     shadows_arena: Vec<ShadowInstance>,
     quads_arena: Vec<QuadInstance>,
+    affine_quads_arena: Vec<AffineQuadInstance>,
     sprites_arena: Vec<SpriteInstance>,
     images_arena: Vec<ImageInstance>,
     slugs_arena: Vec<SlugGlyphInstance>,
+    clip_chain_arena: ClipChainArena,
     backdrop_prims_arena: Vec<BackdropPrim>,
     fg_prims_arena: Vec<ForegroundPrim>,
     opacity_children_arena: Vec<OpacityChildItem>,
@@ -171,9 +172,9 @@ pub(super) struct SdfPlannerScratch {
     emitted_group_ops: Vec<u32>,
     blocked_pre: ExactRectMask,
     blocked_post: ExactRectMask,
-    /// `0 = unvisited, 1 = rejected, 2 = pure axis rect, 3 = axis-aligned + circular rounded clips`
+    /// `0 = unvisited, 1 = rejected, 2 = pure axis rect, 3 = axis-aligned + tier0 convex rounded clips`
     clip_rect_cache: Vec<u8>,
-    rounded_clips_tmp: Vec<([f32; 4], [f32; 4])>,
+    ancestor_clips_tmp: Vec<ClipChainNode>,
     incremental_tmp_quads: Vec<QuadInstance>,
     incremental_tmp_sprites: Vec<SpriteInstance>,
     incremental_tmp_images: Vec<ImageInstance>,
@@ -307,9 +308,11 @@ pub(super) fn plan_hybrid_frame(
     scratch.clip_rect_cache.resize(pt.clips.len(), 0);
     scratch.shadows_arena.clear();
     scratch.quads_arena.clear();
+    scratch.affine_quads_arena.clear();
     scratch.sprites_arena.clear();
     scratch.images_arena.clear();
     scratch.slugs_arena.clear();
+    scratch.clip_chain_arena.clear();
     scratch.backdrop_prims_arena.clear();
     scratch.fg_prims_arena.clear();
     scratch.opacity_children_arena.clear();
@@ -335,12 +338,15 @@ pub(super) fn plan_hybrid_frame(
         slug_cache,
         opacity_scratch,
         clip_rect_cache: &mut scratch.clip_rect_cache,
-        rounded_clips_tmp: &mut scratch.rounded_clips_tmp,
+        ancestor_clips_tmp: &mut scratch.ancestor_clips_tmp,
+        clip_dedup_floor: 0,
         shadows_arena: &mut scratch.shadows_arena,
         quads_arena: &mut scratch.quads_arena,
+        affine_quads_arena: &mut scratch.affine_quads_arena,
         sprites_arena: &mut scratch.sprites_arena,
         images_arena: &mut scratch.images_arena,
         slugs_arena: &mut scratch.slugs_arena,
+        clip_chain_arena: &mut scratch.clip_chain_arena,
         backdrop_prims_arena: &mut scratch.backdrop_prims_arena,
         fg_prims_arena: &mut scratch.fg_prims_arena,
         opacity_children_arena: &mut scratch.opacity_children_arena,
@@ -538,6 +544,7 @@ pub(super) fn plan_hybrid_frame(
                     &mut culling_stats.shadow_ring_skipped,
                     &scratch.shadows_arena,
                     &scratch.quads_arena,
+                    &scratch.affine_quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
                     &scratch.slugs_arena,
@@ -571,6 +578,7 @@ pub(super) fn plan_hybrid_frame(
                         &scratch.opacity_children_arena[children.clone()],
                         &scratch.shadows_arena,
                         &scratch.quads_arena,
+                        &scratch.affine_quads_arena,
                         &scratch.sprites_arena,
                         &scratch.images_arena,
                         &scratch.slugs_arena,
@@ -590,6 +598,7 @@ pub(super) fn plan_hybrid_frame(
                     &mut culling_stats.shadow_ring_skipped,
                     &scratch.shadows_arena,
                     &scratch.quads_arena,
+                    &scratch.affine_quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
                     &scratch.slugs_arena,
@@ -633,6 +642,7 @@ pub(super) fn plan_hybrid_frame(
                     &mut culling_stats.shadow_ring_skipped,
                     &scratch.shadows_arena,
                     &scratch.quads_arena,
+                    &scratch.affine_quads_arena,
                     &scratch.sprites_arena,
                     &scratch.images_arena,
                     &scratch.slugs_arena,
@@ -666,6 +676,7 @@ pub(super) fn plan_hybrid_frame(
                         &scratch.opacity_children_arena[children.clone()],
                         &scratch.shadows_arena,
                         &scratch.quads_arena,
+                        &scratch.affine_quads_arena,
                         &scratch.sprites_arena,
                         &scratch.images_arena,
                         &scratch.slugs_arena,
@@ -679,7 +690,10 @@ pub(super) fn plan_hybrid_frame(
         }
     }
 
-    // 经 CMDC（512 B 不透明支配剔除）与全影响域 CDBR 拓扑重排编译全部波次。
+    // 经 CMDC（512 B 不透明支配剔除）与全影响域 CDBR 拓扑重排编译全部波次，并打包共享 ClipChain。
+    scratch
+        .clip_chain_arena
+        .pack_bytes(&mut batches.clip_chain_bytes);
     culling_stats.cmdc_culled_draws += scratch.cdbr.compile_wave(
         &scratch.pre_staged,
         SdfPassTarget::Pre,
@@ -825,12 +839,15 @@ struct CollectCtx<'a> {
     slug_cache: &'a mut SlugGlyphCache,
     opacity_scratch: &'a mut SdfOpacityScratch,
     clip_rect_cache: &'a mut [u8],
-    rounded_clips_tmp: &'a mut Vec<([f32; 4], [f32; 4])>,
+    ancestor_clips_tmp: &'a mut Vec<ClipChainNode>,
+    clip_dedup_floor: usize,
     shadows_arena: &'a mut Vec<ShadowInstance>,
     quads_arena: &'a mut Vec<QuadInstance>,
+    affine_quads_arena: &'a mut Vec<AffineQuadInstance>,
     sprites_arena: &'a mut Vec<SpriteInstance>,
     images_arena: &'a mut Vec<ImageInstance>,
     slugs_arena: &'a mut Vec<SlugGlyphInstance>,
+    clip_chain_arena: &'a mut ClipChainArena,
     backdrop_prims_arena: &'a mut Vec<BackdropPrim>,
     fg_prims_arena: &'a mut Vec<ForegroundPrim>,
     opacity_children_arena: &'a mut Vec<OpacityChildItem>,
@@ -1012,19 +1029,19 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
         return ItemLowerResult::EmptyClip;
     }
 
-    ctx.rounded_clips_tmp.clear();
+    ctx.ancestor_clips_tmp.clear();
     if !collect_ancestor_clips(
         &pt.clips,
         &pt.transforms,
         item.clip_id,
         ctx.scale,
         ctx.clip_rect_cache,
-        ctx.rounded_clips_tmp,
+        ctx.ancestor_clips_tmp,
     ) {
         return ItemLowerResult::VelloOnly;
     }
 
-    let clip_phys = intersect_rect4(
+    let mut clip_phys = intersect_rect4(
         [
             clip_node.world_aabb.x * ctx.scale,
             clip_node.world_aabb.y * ctx.scale,
@@ -1033,6 +1050,9 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
         ],
         ctx.vp_rect,
     );
+    for node in ctx.ancestor_clips_tmp.iter() {
+        clip_phys = intersect_rect4(clip_phys, node.rect);
+    }
     if clip_phys[2] <= clip_phys[0] || clip_phys[3] <= clip_phys[1] {
         return ItemLowerResult::EmptyClip;
     }
@@ -1076,16 +1096,29 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 .colors()
                 .unwrap_or((ctx.palette.scrollbar_thumb, ctx.palette.scrollbar_track));
             let r_phys = SCROLLBAR_RADIUS * sx;
-            let make_bar = |r: Rect, rgba: [u8; 4]| -> Option<QuadInstance> {
+            let cc_before = ctx.clip_chain_arena.len();
+            let mut make_bar = |r: Rect, rgba: [u8; 4]| -> Result<Option<QuadInstance>, ()> {
                 if rgba[3] == 0 || r.width <= 0.0 || r.height <= 0.0 {
-                    return None;
+                    return Ok(None);
                 }
                 let x0 = r.x * sx + tx;
                 let y0 = r.y * sy + ty;
                 let x1 = r.right() * sx + tx;
                 let y1 = r.bottom() * sy + ty;
                 let clamped_r = r_phys.min(0.5 * (x1 - x0)).min(0.5 * (y1 - y0)).max(0.0);
-                Some(QuadInstance {
+                let cp = if clamped_r > 1e-6 { [2.0; 4] } else { [0.0; 4] };
+                let Some(cc_ref) = build_pruned_clip_chain(
+                    ctx.ancestor_clips_tmp,
+                    [x0, y0, x1, y1],
+                    [clamped_r; 4],
+                    [clamped_r; 4],
+                    cp,
+                    ctx.clip_dedup_floor,
+                    ctx.clip_chain_arena,
+                ) else {
+                    return Err(());
+                };
+                Ok(Some(QuadInstance {
                     bounds: [x0, y0, x1, y1],
                     clip_rect: clip_phys,
                     radii: [clamped_r; 4],
@@ -1093,25 +1126,32 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                     bg_color: super::sdf_pipeline::rgba_to_target_f32(rgba, ctx.is_linear_fp16),
                     border_or_bg2: [0.0; 4],
                     extra: [0.0; 4],
-                })
+                    radii_y: [clamped_r; 4],
+                    shape_clip: [
+                        cc_ref.start,
+                        cc_ref.count,
+                        pack_corner_p_pair(cp[0], cp[1]),
+                        pack_corner_p_pair(cp[2], cp[3]),
+                    ],
+                }))
             };
-            let q_track = make_bar(bar.track(), track_rgba);
-            let q_thumb = make_bar(bar.thumb(), thumb_rgba);
-            if !ctx.rounded_clips_tmp.is_empty() {
-                for q in [q_track, q_thumb].iter().flatten() {
-                    if !all_rounded_clips_contain(ctx.rounded_clips_tmp, q.bounds, q.radii) {
-                        return ItemLowerResult::VelloOnly;
-                    }
-                }
-            }
+            let (Ok(q_track), Ok(q_thumb)) = (
+                make_bar(bar.track(), track_rgba),
+                make_bar(bar.thumb(), thumb_rgba),
+            ) else {
+                ctx.clip_chain_arena.truncate(cc_before);
+                return ItemLowerResult::VelloOnly;
+            };
             let mut bounds = [
                 f32::INFINITY,
                 f32::INFINITY,
                 f32::NEG_INFINITY,
                 f32::NEG_INFINITY,
             ];
-            for q in [q_track, q_thumb].iter().flatten() {
+            let q_start = ctx.quads_arena.len();
+            for q in [q_track, q_thumb].into_iter().flatten() {
                 bounds = union_rect4(bounds, intersect_rect4(q.bounds, clip_phys));
+                ctx.quads_arena.push(q);
             }
             if bounds[2] <= bounds[0] || bounds[3] <= bounds[1] {
                 bounds = [0.0; 4];
@@ -1120,22 +1160,84 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 bounds,
                 glyph_fallbacks: 0,
                 payload: SdfPayload::Scrollbar {
-                    quads: [q_track, q_thumb],
+                    quads: q_start..ctx.quads_arena.len(),
                 },
             }
         }
         DisplayPayload::Element { element, part } => {
             if !is_axis_aligned_positive {
-                // 旋转/斜切/镜像元素：无可见背景/边框/阴影且前景可降级为仿射图标精灵或 `Slug` 曲线文本时走 PureSdf。
-                if matches!(part, ElementPart::BackdropOnly)
-                    || (element.icon.is_none() && element.text.is_empty())
-                    || (matches!(part, ElementPart::Full)
-                        && element_has_visible_backdrop(element, pt, item))
-                {
-                    return ItemLowerResult::VelloOnly;
+                if matches!(part, ElementPart::ForegroundOnly) {
+                    let mut gf = 0_u64;
+                    let Some((fg_prims, fg_bounds)) = try_build_element_sdf_foreground(
+                        element,
+                        ctx.frame.caret_visible,
+                        ctx.lcd_is_bgr,
+                        ctx.is_linear_fp16,
+                        world_phys,
+                        false,
+                        clip_phys,
+                        ctx.ancestor_clips_tmp,
+                        ctx.clip_dedup_floor,
+                        ctx.clip_chain_arena,
+                        ctx.palette,
+                        ctx.atlas,
+                        ctx.slug_cache,
+                        ctx.quads_arena,
+                        ctx.sprites_arena,
+                        ctx.images_arena,
+                        ctx.slugs_arena,
+                        ctx.fg_prims_arena,
+                        &mut gf,
+                    ) else {
+                        return ItemLowerResult::VelloOnly;
+                    };
+                    return ItemLowerResult::PureSdf {
+                        bounds: fg_bounds,
+                        glyph_fallbacks: gf as u32,
+                        payload: SdfPayload::Element {
+                            backdrop_prims: 0..0,
+                            fg_prims,
+                        },
+                    };
+                }
+                let (backdrop_prims, backdrop_bounds) =
+                    if element_has_visible_backdrop(element, pt, item) {
+                        let Some((aq_range, ab)) = try_build_element_affine_backdrop(
+                            element,
+                            world_phys,
+                            ctx.is_linear_fp16,
+                            clip_phys,
+                            ctx.ancestor_clips_tmp,
+                            ctx.clip_dedup_floor,
+                            ctx.clip_chain_arena,
+                            ctx.palette,
+                            pt,
+                            item,
+                            ctx.affine_quads_arena,
+                        ) else {
+                            return ItemLowerResult::VelloOnly;
+                        };
+                        let bp_start = ctx.backdrop_prims_arena.len();
+                        for ai in aq_range {
+                            ctx.backdrop_prims_arena.push(BackdropPrim::AffineQuad(ai));
+                        }
+                        (bp_start..ctx.backdrop_prims_arena.len(), ab)
+                    } else {
+                        (0..0, [0.0; 4])
+                    };
+                let has_fg = matches!(part, ElementPart::Full) && element_has_foreground(element);
+                if !has_fg {
+                    return ItemLowerResult::PureSdf {
+                        bounds: backdrop_bounds,
+                        glyph_fallbacks: 0,
+                        payload: SdfPayload::Element {
+                            backdrop_prims,
+                            fg_prims: 0..0,
+                        },
+                    };
                 }
                 let mut gf = 0_u64;
-                let Some((fg_prims, fg_bounds)) = try_build_element_sdf_foreground(
+                if let Some((fg_prims, fg_bounds)) = try_build_element_sdf_foreground(
                     element,
                     ctx.frame.caret_visible,
                     ctx.lcd_is_bgr,
@@ -1143,7 +1245,9 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                     world_phys,
                     false,
                     clip_phys,
-                    ctx.rounded_clips_tmp,
+                    ctx.ancestor_clips_tmp,
+                    ctx.clip_dedup_floor,
+                    ctx.clip_chain_arena,
                     ctx.palette,
                     ctx.atlas,
                     ctx.slug_cache,
@@ -1153,17 +1257,26 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                     ctx.slugs_arena,
                     ctx.fg_prims_arena,
                     &mut gf,
-                ) else {
-                    return ItemLowerResult::VelloOnly;
-                };
-                return ItemLowerResult::PureSdf {
-                    bounds: fg_bounds,
-                    glyph_fallbacks: gf as u32,
-                    payload: SdfPayload::Element {
-                        backdrop_prims: 0..0,
-                        fg_prims,
-                    },
-                };
+                ) {
+                    return ItemLowerResult::PureSdf {
+                        bounds: union_rect4(backdrop_bounds, fg_bounds),
+                        glyph_fallbacks: gf as u32,
+                        payload: SdfPayload::Element {
+                            backdrop_prims,
+                            fg_prims,
+                        },
+                    };
+                }
+                if !backdrop_prims.is_empty() {
+                    return ItemLowerResult::SplitSdfAndVello {
+                        backdrop_bounds,
+                        payload: SdfPayload::Element {
+                            backdrop_prims,
+                            fg_prims: 0..0,
+                        },
+                    };
+                }
+                return ItemLowerResult::VelloOnly;
             }
 
             if matches!(part, ElementPart::ForegroundOnly) {
@@ -1176,7 +1289,9 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                     world_phys,
                     true,
                     clip_phys,
-                    ctx.rounded_clips_tmp,
+                    ctx.ancestor_clips_tmp,
+                    ctx.clip_dedup_floor,
+                    ctx.clip_chain_arena,
                     ctx.palette,
                     ctx.atlas,
                     ctx.slug_cache,
@@ -1212,7 +1327,9 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 tx,
                 ty,
                 clip_phys,
-                ctx.rounded_clips_tmp,
+                ctx.ancestor_clips_tmp,
+                ctx.clip_dedup_floor,
+                ctx.clip_chain_arena,
                 ctx.palette,
                 pt,
                 item,
@@ -1256,7 +1373,9 @@ fn try_lower_item_to_sdf(idx: u32, ctx: &mut CollectCtx<'_>) -> ItemLowerResult 
                 world_phys,
                 true,
                 clip_phys,
-                ctx.rounded_clips_tmp,
+                ctx.ancestor_clips_tmp,
+                ctx.clip_dedup_floor,
+                ctx.clip_chain_arena,
                 ctx.palette,
                 ctx.atlas,
                 ctx.slug_cache,
@@ -1317,123 +1436,6 @@ fn has_active_outline(style: ResolvedStyle, visuals: Option<&crate::scene::Paint
     let width = style.outline_width();
     let outline_style = visuals.map_or(BorderStyleVal::Solid, |v| v.outline_style);
     width > 0.0 && !outline_style.suppresses_border_width()
-}
-
-pub(super) fn circular_phys_radii(corners: CornerRadii, sx: f32, sy: f32) -> Option<[f32; 4]> {
-    let check = |(rx, ry): (f64, f64)| -> Option<f32> {
-        let px = (rx as f32) * sx;
-        let py = (ry as f32) * sy;
-        if (px - py).abs() <= 1e-3 {
-            Some(px.max(0.0))
-        } else {
-            None
-        }
-    };
-    Some([
-        check(corners.tl)?,
-        check(corners.tr)?,
-        check(corners.br)?,
-        check(corners.bl)?,
-    ])
-}
-
-/// 核验 `clip_id` 祖先链是否仅含轴对齐矩形与圆形圆角裁剪（非 `clip-path`），并将所有非零
-/// 圆形圆角裁剪的物理 `(rect, radii)` 收集进 `rounded_out` 供图元严格包含性校验。
-fn collect_ancestor_clips(
-    clips: &ClipTree,
-    transforms: &TransformTree,
-    clip_id: ClipId,
-    scale: f32,
-    cache: &mut [u8],
-    rounded_out: &mut Vec<([f32; 4], [f32; 4])>,
-) -> bool {
-    if clip_id == ClipId::ROOT {
-        return true;
-    }
-    let idx = clip_id.0 as usize;
-    if let Some(&cached) = cache.get(idx) {
-        if cached == 2 {
-            return true;
-        }
-        if cached == 1 {
-            return false;
-        }
-    }
-    let node = clips.get(clip_id);
-    if node.is_clip_path {
-        if let Some(slot) = cache.get_mut(idx) {
-            *slot = 1;
-        }
-        return false;
-    }
-    let [a, b, c, d, tx, ty] = transforms
-        .world_with_offset(node.transform_id, node.local_offset)
-        .components();
-    let axis_ok = a.is_finite()
-        && b.is_finite()
-        && c.is_finite()
-        && d.is_finite()
-        && tx.is_finite()
-        && ty.is_finite()
-        && b.abs() < 1e-5
-        && c.abs() < 1e-5
-        && a > 1e-5
-        && d > 1e-5;
-    if !axis_ok {
-        if let Some(slot) = cache.get_mut(idx) {
-            *slot = 1;
-        }
-        return false;
-    }
-
-    let mut own_has_rounded = false;
-    match &node.shape {
-        ClipShape::Rect(_) => {}
-        ClipShape::RoundedRect { rect, radii } => {
-            if !radii.is_zero() {
-                let csx = a * scale;
-                let csy = d * scale;
-                let ctx = tx * scale;
-                let cty = ty * scale;
-                let Some(phys_r) = circular_phys_radii(*radii, csx, csy) else {
-                    if let Some(slot) = cache.get_mut(idx) {
-                        *slot = 1;
-                    }
-                    return false;
-                };
-                let phys_rect = [
-                    rect.x * csx + ctx,
-                    rect.y * csy + cty,
-                    rect.right() * csx + ctx,
-                    rect.bottom() * csy + cty,
-                ];
-                rounded_out.push((phys_rect, phys_r));
-                own_has_rounded = true;
-            }
-        }
-        ClipShape::ClipPath(_) => {
-            if let Some(slot) = cache.get_mut(idx) {
-                *slot = 1;
-            }
-            return false;
-        }
-    }
-
-    let len_before = rounded_out.len();
-    let parent_ok = node
-        .parent
-        .is_none_or(|p| collect_ancestor_clips(clips, transforms, p, scale, cache, rounded_out));
-    if !parent_ok {
-        if let Some(slot) = cache.get_mut(idx) {
-            *slot = 1;
-        }
-        return false;
-    }
-    let any_rounded = own_has_rounded || rounded_out.len() > len_before;
-    if let Some(slot) = cache.get_mut(idx) {
-        *slot = if any_rounded { 3 } else { 2 };
-    }
-    true
 }
 
 #[inline]

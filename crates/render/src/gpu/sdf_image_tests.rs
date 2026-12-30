@@ -514,6 +514,7 @@ fn gpu_dual_source_lcd_rgb_vs_bgr_swizzles_only_spatial_coverage_not_foreground_
                 inst_bytes.extend_from_slice(&f.to_le_bytes());
             }
         }
+        inst_bytes.extend_from_slice(&[0_u8; 16]);
         let vb = device
             .create_buffer(&BufferDescriptor {
                 label: Some("lcd vb"),

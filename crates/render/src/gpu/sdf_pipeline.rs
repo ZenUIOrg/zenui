@@ -1,7 +1,8 @@
 //! 原生 GPU 实例化 SDF 渲染管线（`#![forbid(unsafe_code)]`）。
 //!
-//! 按需懒编译十一条独立极简实例化管线（零动态数组、零循环展开爆炸）：
+//! 按需懒编译十二条独立极简实例化管线（零动态数组、零循环展开爆炸）：
 //! - `quad_pipeline`：闭式四角独立圆角矩形、实线边框环与 2-stop sRGB 线性渐变；
+//! - `affine_quad_pipeline`：仿射旋转/斜切/镜像圆角与超椭圆卡片（边框、渐变与共享 `ClipChain`）；
 //! - `quad_dashed_pipeline`：虚线边框特化管线（仅当帧内存在虚线边框时按需编译，零启动编译开销）；
 //! - `shadow_ring_pipeline`：闭式单调包含锐利内外阴影（Tailwind `ring-*` / 同心 spread / 矩形平移）；
 //! - `shadow_blur_pipeline`：Spandrel 卷积分解四角圆角模糊外/内阴影（`96×96×32 R16Float` 3D LUT + 八分象限交换 `GL10` 及自动纯 `GL10` 回退）；
@@ -33,12 +34,17 @@ mod builders;
 
 use self::builders::{
     LAYER_BLIT_STRIDE, QUAD_STRIDE, SHADOW_STRIDE, create_clear_pipeline,
-    create_layer_blit_pipeline, create_quad_pipeline, create_shadow_pipeline,
+    create_layer_blit_pipeline, create_quad_pipeline, create_shadow_pipeline, pack_layer_blit,
+    pack_quad, pack_shadow, upload_instance_buffer,
 };
-pub(super) use self::builders::{SPRITE_ATTRS, SPRITE_STRIDE};
+pub(super) use self::builders::{
+    SPRITE_ATTRS, SPRITE_STRIDE, linearize_srgb_rgb_in_place, pack_sprite,
+    premul_clear_color_for_format, rgba_to_target_f32,
+};
 
 use super::PlatformDevice;
 use super::atlas_pool::AtlasPageKind;
+use super::clip_chain::CLIP_CHAIN_NODE_STRIDE;
 use super::clip_mask::{
     DummyWhiteMask, VIEWPORT_UNIFORM_SIZE, create_viewport_bgl, pack_viewport_uniform_full,
 };
@@ -46,6 +52,9 @@ use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
     IMAGE_STRIDE, ImageInstance, create_image_pipeline, create_lcd_text_pipeline,
     create_sprite_pipeline, pack_image,
+};
+use super::sdf_quad_affine::{
+    AFFINE_QUAD_STRIDE, AffineQuadInstance, create_affine_quad_pipeline, pack_affine_quad,
 };
 use super::slug_text::{
     SLUG_STRIDE, SlugGlyphInstance, create_slug_bind_group_layout, create_slug_text_pipeline,
@@ -73,7 +82,7 @@ pub(super) enum ShadowKind {
     SharpOffset,
 }
 
-/// 单个实例化 SDF 圆角矩形 / 边框 / 线性渐变图元（112 B）。
+/// 单个实例化 SDF 椭圆/凸超椭圆圆角矩形 / 边框 / 线性渐变图元（144 B）。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct QuadInstance {
     pub(super) bounds: [f32; 4],
@@ -83,9 +92,12 @@ pub(super) struct QuadInstance {
     pub(super) bg_color: [f32; 4],
     pub(super) border_or_bg2: [f32; 4],
     pub(super) extra: [f32; 4],
+    pub(super) radii_y: [f32; 4],
+    /// `[clip_chain_start, clip_chain_count, pack_p(tl, tr), pack_p(br, bl)]`
+    pub(super) shape_clip: [u32; 4],
 }
 
-/// 单个实例化 SDF 阴影图元（112 B 顶点数据 + 管线分流类别与内外阴影标识）。
+/// 单个实例化 SDF 阴影图元（128 B 顶点数据 + 管线分流类别与内外阴影标识）。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ShadowInstance {
     pub(super) kind: ShadowKind,
@@ -99,9 +111,11 @@ pub(super) struct ShadowInstance {
     pub(super) params: [f32; 4],
     /// 四角独立圆形阴影半径 `[tl, tr, br, bl]`。
     pub(super) shadow_radii: [f32; 4],
+    /// `[clip_chain_start, clip_chain_count, 0, 0]`
+    pub(super) clip_chain: [u32; 4],
 }
 
-/// 单个实例化多页图集字形或仿射旋转图标精灵图元（80 B 顶点数据 + 所属图集页索引）。
+/// 单个实例化多页图集字形或仿射旋转图标精灵图元（96 B 顶点数据 + 所属图集页索引）。
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SpriteInstance {
     /// 所属图集池格式分类（`MaskR8` / `ColorRgba8`）。
@@ -118,6 +132,8 @@ pub(super) struct SpriteInstance {
     pub(super) clip_rect: [f32; 4],
     /// 直通 RGBA 颜色 `[0..1]`（`ColorRgba8` 模式仅用 `.a` 作不透明度因子）。
     pub(super) color: [f32; 4],
+    /// `[clip_chain_start, clip_chain_count, 0, 0]`
+    pub(super) clip_chain: [u32; 4],
 }
 
 /// 单个纯 SDF 隔离不透明度组离屏贴回图元（64 B）。
@@ -136,6 +152,7 @@ pub(super) enum SdfDrawRun {
         kind: QuadKind,
         range: Range<u32>,
     },
+    AffineQuads(Range<u32>),
     Shadows {
         kind: ShadowKind,
         range: Range<u32>,
@@ -165,12 +182,15 @@ pub(super) enum SdfPassTarget {
 #[derive(Default)]
 pub(super) struct SdfBatchBuffers {
     quad_bytes: Vec<u8>,
+    affine_quad_bytes: Vec<u8>,
     shadow_bytes: Vec<u8>,
     sprite_bytes: Vec<u8>,
     image_bytes: Vec<u8>,
     slug_bytes: Vec<u8>,
     layer_blit_bytes: Vec<u8>,
+    pub(super) clip_chain_bytes: Vec<u8>,
     quad_count: u32,
+    affine_quad_count: u32,
     shadow_count: u32,
     sprite_count: u32,
     image_count: u32,
@@ -184,12 +204,15 @@ pub(super) struct SdfBatchBuffers {
 impl SdfBatchBuffers {
     pub(super) fn clear(&mut self) {
         self.quad_bytes.clear();
+        self.affine_quad_bytes.clear();
         self.shadow_bytes.clear();
         self.sprite_bytes.clear();
         self.image_bytes.clear();
         self.slug_bytes.clear();
         self.layer_blit_bytes.clear();
+        self.clip_chain_bytes.clear();
         self.quad_count = 0;
+        self.affine_quad_count = 0;
         self.shadow_count = 0;
         self.sprite_count = 0;
         self.image_count = 0;
@@ -243,6 +266,20 @@ impl SdfBatchBuffers {
                 kind,
                 range: idx..(idx + 1),
             });
+        }
+    }
+
+    pub(super) fn push_affine_quad_to(&mut self, target: SdfPassTarget, inst: AffineQuadInstance) {
+        let idx = self.affine_quad_count;
+        self.affine_quad_count += 1;
+        pack_affine_quad(&mut self.affine_quad_bytes, inst);
+        let runs = self.runs_mut(target);
+        if let Some(SdfDrawRun::AffineQuads(range)) = runs.last_mut()
+            && range.end == idx
+        {
+            range.end = idx + 1;
+        } else {
+            runs.push(SdfDrawRun::AffineQuads(idx..(idx + 1)));
         }
     }
 
@@ -335,7 +372,7 @@ impl SdfBatchBuffers {
     }
 
     pub(super) const fn total_quads(&self) -> u32 {
-        self.quad_count
+        self.quad_count + self.affine_quad_count
     }
 
     pub(super) const fn total_shadows(&self) -> u32 {
@@ -363,93 +400,6 @@ impl SdfBatchBuffers {
     }
 }
 
-#[inline]
-fn push_vec4(out: &mut Vec<u8>, v: [f32; 4]) {
-    for f in v {
-        out.extend_from_slice(&f.to_le_bytes());
-    }
-}
-
-fn pack_quad(out: &mut Vec<u8>, q: QuadInstance) {
-    push_vec4(out, q.bounds);
-    push_vec4(out, q.clip_rect);
-    push_vec4(out, q.radii);
-    push_vec4(out, q.border_widths);
-    push_vec4(out, q.bg_color);
-    push_vec4(out, q.border_or_bg2);
-    push_vec4(out, q.extra);
-}
-
-fn pack_shadow(out: &mut Vec<u8>, s: ShadowInstance) {
-    push_vec4(out, s.shadow_bounds);
-    push_vec4(out, s.clip_rect);
-    push_vec4(out, s.cutout_bounds);
-    push_vec4(out, s.cutout_radii);
-    push_vec4(out, s.color);
-    push_vec4(out, s.params);
-    push_vec4(out, s.shadow_radii);
-}
-
-fn pack_sprite(out: &mut Vec<u8>, s: SpriteInstance) {
-    push_vec4(out, s.origin_axis_x);
-    push_vec4(out, s.axis_y_flags);
-    push_vec4(out, s.uv_rect);
-    push_vec4(out, s.clip_rect);
-    push_vec4(out, s.color);
-}
-
-fn pack_layer_blit(out: &mut Vec<u8>, b: LayerBlitInstance) {
-    push_vec4(out, b.dst_rect);
-    push_vec4(out, b.uv_rect);
-    push_vec4(out, b.clip_rect);
-    push_vec4(out, b.params);
-}
-
-/// 精确 IEC 61966-2-1 sRGB `[0..255]` -> 线性 `[0..1]` 转换（供 `Rgba16Float` 扩展线性轨使用）。
-#[inline]
-pub(super) fn srgb_u8_to_linear(v: u8) -> f32 {
-    let s = f32::from(v) / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// 将 8-bit 直通 sRGB RGBA 转换为目标轨浮点颜色（`Rgba16Float` 执行精确 sRGB -> 线性转换）。
-#[inline]
-pub(super) fn rgba_to_target_f32(rgba: [u8; 4], is_linear_fp16: bool) -> [f32; 4] {
-    let a = f32::from(rgba[3]) / 255.0;
-    if is_linear_fp16 {
-        [
-            srgb_u8_to_linear(rgba[0]),
-            srgb_u8_to_linear(rgba[1]),
-            srgb_u8_to_linear(rgba[2]),
-            a,
-        ]
-    } else {
-        [
-            f32::from(rgba[0]) / 255.0,
-            f32::from(rgba[1]) / 255.0,
-            f32::from(rgba[2]) / 255.0,
-            a,
-        ]
-    }
-}
-
-/// 将直通 sRGB `[f32; 4]` 的 RGB 通道原地转换为精确 IEC 61966-2-1 线性光强（Alpha 不变）。
-#[inline]
-pub(super) fn linearize_srgb_rgb_in_place(rgba: &mut [f32; 4]) {
-    for c in &mut rgba[..3] {
-        let s = c.clamp(0.0, 1.0);
-        *c = if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        };
-    }
-}
-
 /// 挂在 [`super::GpuRenderer`] 内的按需懒编译原生 GPU SDF 管线与持久化实例缓冲。
 pub(super) struct SdfPipelines {
     device: PlatformDevice,
@@ -463,6 +413,7 @@ pub(super) struct SdfPipelines {
     spandrel_lut: Option<SpandrelLutGpu>,
     quad_pipeline: Option<RenderPipelineId>,
     quad_dashed_pipeline: Option<RenderPipelineId>,
+    affine_quad_pipeline: Option<RenderPipelineId>,
     shadow_ring_pipeline: Option<RenderPipelineId>,
     shadow_blur_pipeline: Option<RenderPipelineId>,
     shadow_sharp_offset_pipeline: Option<RenderPipelineId>,
@@ -474,6 +425,8 @@ pub(super) struct SdfPipelines {
     clear_pipeline: Option<RenderPipelineId>,
     layer_blit_pipeline: Option<RenderPipelineId>,
     viewport_buffer: BufferId,
+    clip_chain_buffer: BufferId,
+    clip_chain_capacity: u64,
     viewport_bg: BindGroupId,
     opacity_vp_offset: u32,
     last_vp_key: (u32, u32, [u8; 4]),
@@ -482,6 +435,8 @@ pub(super) struct SdfPipelines {
     _dummy_clip_mask: DummyWhiteMask,
     quad_buffer: Option<BufferId>,
     quad_capacity: u64,
+    affine_quad_buffer: Option<BufferId>,
+    affine_quad_capacity: u64,
     shadow_buffer: Option<BufferId>,
     shadow_capacity: u64,
     sprite_buffer: Option<BufferId>,
@@ -499,6 +454,7 @@ impl Drop for SdfPipelines {
         for p in [
             self.quad_pipeline,
             self.quad_dashed_pipeline,
+            self.affine_quad_pipeline,
             self.shadow_ring_pipeline,
             self.shadow_blur_pipeline,
             self.shadow_sharp_offset_pipeline,
@@ -518,8 +474,10 @@ impl Drop for SdfPipelines {
         self.spandrel_lut = None;
         self.device.destroy_bind_group(self.viewport_bg);
         self.device.destroy_buffer(self.viewport_buffer);
+        self.device.destroy_buffer(self.clip_chain_buffer);
         for b in [
             self.quad_buffer,
+            self.affine_quad_buffer,
             self.shadow_buffer,
             self.sprite_buffer,
             self.image_buffer,
@@ -590,7 +548,85 @@ impl SdfPipelines {
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             })
             .expect("sdf viewport buffer");
-        let viewport_bg = device
+        let clip_chain_capacity = CLIP_CHAIN_NODE_STRIDE * 64;
+        let clip_chain_buffer = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("zenui sdf clip chain storage"),
+                size: clip_chain_capacity,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            })
+            .expect("sdf clip chain buffer");
+        device
+            .write_buffer(
+                clip_chain_buffer,
+                0,
+                &[0_u8; CLIP_CHAIN_NODE_STRIDE as usize],
+            )
+            .expect("sdf clip chain init");
+        let viewport_bg = Self::build_viewport_bg(
+            device,
+            vp_bgl,
+            viewport_buffer,
+            dummy_mask_view,
+            clip_chain_buffer,
+        );
+
+        Self {
+            device: device.clone(),
+            format,
+            vp_bgl,
+            atlas_bgl,
+            slug_bgl,
+            layer_bgl,
+            use_spandrel_lut,
+            spandrel_bgl: None,
+            spandrel_lut: None,
+            quad_pipeline: None,
+            quad_dashed_pipeline: None,
+            affine_quad_pipeline: None,
+            shadow_ring_pipeline: None,
+            shadow_blur_pipeline: None,
+            shadow_sharp_offset_pipeline: None,
+            sprite_pipeline: None,
+            lcd_text_pipeline: None,
+            lcd_text_failed: false,
+            slug_pipeline: None,
+            image_pipeline: None,
+            clear_pipeline: None,
+            layer_blit_pipeline: None,
+            viewport_buffer,
+            clip_chain_buffer,
+            clip_chain_capacity,
+            viewport_bg,
+            opacity_vp_offset,
+            last_vp_key: (0, 0, [0; 4]),
+            last_opacity_size: (0, 0),
+            _dummy_clip_mask: dummy_clip_mask,
+            quad_buffer: None,
+            quad_capacity: 0,
+            affine_quad_buffer: None,
+            affine_quad_capacity: 0,
+            shadow_buffer: None,
+            shadow_capacity: 0,
+            sprite_buffer: None,
+            sprite_capacity: 0,
+            image_buffer: None,
+            image_capacity: 0,
+            slug_buffer: None,
+            slug_capacity: 0,
+            layer_blit_buffer: None,
+            layer_blit_capacity: 0,
+        }
+    }
+
+    fn build_viewport_bg(
+        device: &impl RenderDevice,
+        vp_bgl: BindSlotLayoutId,
+        viewport_buffer: BufferId,
+        dummy_mask_view: TextureViewId,
+        clip_chain_buffer: BufferId,
+    ) -> BindGroupId {
+        device
             .create_bind_group(&BindGroupDescriptor {
                 label: Some("zenui sdf viewport bg"),
                 layout: vp_bgl,
@@ -607,51 +643,17 @@ impl SdfPipelines {
                         binding: 1,
                         resource: BindSlotResource::TextureView(dummy_mask_view),
                     },
+                    BindSlotEntry {
+                        binding: 2,
+                        resource: BindSlotResource::Buffer {
+                            buffer: clip_chain_buffer,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
                 ],
             })
-            .expect("sdf viewport bg");
-
-        Self {
-            device: device.clone(),
-            format,
-            vp_bgl,
-            atlas_bgl,
-            slug_bgl,
-            layer_bgl,
-            use_spandrel_lut,
-            spandrel_bgl: None,
-            spandrel_lut: None,
-            quad_pipeline: None,
-            quad_dashed_pipeline: None,
-            shadow_ring_pipeline: None,
-            shadow_blur_pipeline: None,
-            shadow_sharp_offset_pipeline: None,
-            sprite_pipeline: None,
-            lcd_text_pipeline: None,
-            lcd_text_failed: false,
-            slug_pipeline: None,
-            image_pipeline: None,
-            clear_pipeline: None,
-            layer_blit_pipeline: None,
-            viewport_buffer,
-            viewport_bg,
-            opacity_vp_offset,
-            last_vp_key: (0, 0, [0; 4]),
-            last_opacity_size: (0, 0),
-            _dummy_clip_mask: dummy_clip_mask,
-            quad_buffer: None,
-            quad_capacity: 0,
-            shadow_buffer: None,
-            shadow_capacity: 0,
-            sprite_buffer: None,
-            sprite_capacity: 0,
-            image_buffer: None,
-            image_capacity: 0,
-            slug_buffer: None,
-            slug_capacity: 0,
-            layer_blit_buffer: None,
-            layer_blit_capacity: 0,
-        }
+            .expect("sdf viewport bg")
     }
 
     pub(super) const fn format(&self) -> TextureFormat {
@@ -731,6 +733,15 @@ impl SdfPipelines {
                             *kind,
                         ));
                     }
+                }
+                SdfDrawRun::AffineQuads(range)
+                    if range.start < range.end && self.affine_quad_pipeline.is_none() =>
+                {
+                    self.affine_quad_pipeline = Some(create_affine_quad_pipeline(
+                        &self.device,
+                        self.vp_bgl,
+                        self.format,
+                    ));
                 }
                 SdfDrawRun::Shadows { kind, range } if range.start < range.end => {
                     let spandrel_bgl = if *kind == ShadowKind::Blur && self.use_spandrel_lut {
@@ -882,6 +893,34 @@ impl SdfPipelines {
             }
         }
 
+        if !batches.clip_chain_bytes.is_empty() {
+            let needed = batches.clip_chain_bytes.len() as u64;
+            if needed > self.clip_chain_capacity {
+                let new_cap = needed.next_power_of_two().max(CLIP_CHAIN_NODE_STRIDE * 64);
+                self.device.destroy_bind_group(self.viewport_bg);
+                self.device.destroy_buffer(self.clip_chain_buffer);
+                self.clip_chain_buffer = self
+                    .device
+                    .create_buffer(&BufferDescriptor {
+                        label: Some("zenui sdf clip chain storage"),
+                        size: new_cap,
+                        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                    })
+                    .expect("sdf clip chain buffer");
+                self.clip_chain_capacity = new_cap;
+                self.viewport_bg = Self::build_viewport_bg(
+                    &self.device,
+                    self.vp_bgl,
+                    self.viewport_buffer,
+                    self._dummy_clip_mask.view(),
+                    self.clip_chain_buffer,
+                );
+            }
+            self.device
+                .write_buffer(self.clip_chain_buffer, 0, &batches.clip_chain_bytes)
+                .expect("sdf clip chain upload");
+        }
+
         upload_instance_buffer(
             &self.device,
             &mut self.quad_buffer,
@@ -889,6 +928,14 @@ impl SdfPipelines {
             &batches.quad_bytes,
             QUAD_STRIDE * 64,
             "zenui sdf quad instances",
+        );
+        upload_instance_buffer(
+            &self.device,
+            &mut self.affine_quad_buffer,
+            &mut self.affine_quad_capacity,
+            &batches.affine_quad_bytes,
+            AFFINE_QUAD_STRIDE * 16,
+            "zenui sdf affine quad instances",
         );
         upload_instance_buffer(
             &self.device,
@@ -1149,7 +1196,7 @@ impl SdfPipelines {
         layer_bg: Option<BindGroupId>,
     ) {
         recorder.set_bind_slots(0, vp_bg, &[vp_offset]);
-        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText, 10 = SlugText`
+        // `0 = None, 1 = QuadBasic, 2 = Ring, 3 = Blur, 4 = SharpOffset, 5 = Sprite, 6 = LayerBlit, 7 = QuadDashed, 8 = Image, 9 = LcdText, 10 = SlugText, 11 = AffineQuad`
         let mut active_pipe = 0_u8;
         let mut active_vb = 0_u8;
         let mut active_bg1: Option<BindGroupId> = None;
@@ -1179,6 +1226,28 @@ impl SdfPipelines {
                             None,
                         );
                         active_vb = 1;
+                    }
+                    recorder.draw(0..4, range.clone());
+                }
+                SdfDrawRun::AffineQuads(range) => {
+                    if range.start >= range.end {
+                        continue;
+                    }
+                    if active_pipe != 11 {
+                        recorder.set_pipeline(
+                            self.affine_quad_pipeline
+                                .expect("affine quad pipeline ready"),
+                        );
+                        active_pipe = 11;
+                    }
+                    if active_vb != 7 {
+                        recorder.set_vertex_buffer(
+                            0,
+                            self.affine_quad_buffer.expect("affine quad buffer ready"),
+                            0,
+                            None,
+                        );
+                        active_vb = 7;
                     }
                     recorder.draw(0..4, range.clone());
                 }
@@ -1349,54 +1418,5 @@ impl SdfPipelines {
                 }
             }
         }
-    }
-}
-
-fn upload_instance_buffer(
-    device: &impl RenderDevice,
-    buf_slot: &mut Option<BufferId>,
-    cap_slot: &mut u64,
-    bytes: &[u8],
-    min_cap: u64,
-    label: &'static str,
-) {
-    if bytes.is_empty() {
-        return;
-    }
-    let needed = bytes.len() as u64;
-    if needed > *cap_slot || buf_slot.is_none() {
-        let new_cap = needed.next_power_of_two().max(min_cap);
-        if let Some(old) = buf_slot.take() {
-            device.destroy_buffer(old);
-        }
-        *buf_slot = Some(
-            device
-                .create_buffer(&BufferDescriptor {
-                    label: Some(label),
-                    size: new_cap,
-                    usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
-                })
-                .expect("sdf instance buffer"),
-        );
-        *cap_slot = new_cap;
-    }
-    device
-        .write_buffer(buf_slot.expect("instance buffer ready"), 0, bytes)
-        .expect("sdf instance upload");
-}
-
-/// 将 8-bit 直通（非预乘）RGBA 字节转换为目标格式对应的预乘 [`ClearColor`]。
-pub(super) fn premul_clear_color_for_format(rgba: [u8; 4], format: TextureFormat) -> ClearColor {
-    if format == TextureFormat::Rgba16Float {
-        let lin = rgba_to_target_f32(rgba, true);
-        let a = f64::from(lin[3]);
-        ClearColor {
-            r: f64::from(lin[0]) * a,
-            g: f64::from(lin[1]) * a,
-            b: f64::from(lin[2]) * a,
-            a,
-        }
-    } else {
-        ClearColor::from_straight_rgba8(rgba)
     }
 }

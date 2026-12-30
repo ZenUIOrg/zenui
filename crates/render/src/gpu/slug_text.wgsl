@@ -29,7 +29,7 @@ struct SlugVsIn {
     @location(4) color: vec4<f32>,
     // [band_scale_x, band_scale_y, band_bias_x, band_bias_y]（将 em 坐标映射到 [0, band_count)）
     @location(5) band_xform: vec4<f32>,
-    // [band_table_base, band_count, flags, 0]
+    // [band_table_base, band_count, clip_chain_start, clip_chain_count]
     @location(6) band_meta: vec4<u32>,
 };
 
@@ -142,8 +142,12 @@ fn fs_slug_text(in: SlugVsOut) -> @location(0) vec4<f32> {
     let span_y = max(length(vec2<f32>(em_dx.y, em_dy.y)), 1e-6);
     let pixels_per_em = vec2<f32>(1.0 / span_x, 1.0 / span_y);
 
-    let clip_cov = box_pixel_coverage(in.position.xy, in.clip_rect)
-        * active_clip_mask_coverage(in.position.xy);
+    let clip_cov = clip_chain_only_coverage(
+        in.position.xy,
+        in.clip_rect,
+        in.band_meta.z,
+        in.band_meta.w,
+    ) * active_clip_mask_coverage(in.position.xy);
     if clip_cov <= 0.0 || in.band_meta.y == 0u {
         discard;
     }

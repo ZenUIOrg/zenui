@@ -96,27 +96,30 @@ fn asymmetric_rounded_dashed_corner_uses_true_midline_and_full_radial_stroke_wid
         (6.5..12.0).contains(&sw1),
         "expected widened radial stroke width >= 6.5px for 2px/20px R=50 corner, got {sw1}"
     );
-    // Side 0 and Side 3 must share the exact same TL midpoint cubic.
+    // Side 0 and Side 3 must share the exact same 4 TL midpoint cubics.
     let top_p = build_side_centerline_pieces(outer1, oc1, inner1, ic1, widths1, 0);
     let left_p = build_side_centerline_pieces(outer1, oc1, inner1, ic1, widths1, 3);
-    let (
-        CenterPiece::Arc {
-            p0: t0,
-            c1: t1,
-            c2: t2,
-            p1: t3,
-        },
-        CenterPiece::Arc {
-            p0: l0,
-            c1: l1,
-            c2: l2,
-            p1: l3,
-        },
-    ) = (top_p[0], *left_p.last().expect("left TL arc"))
-    else {
-        panic!("expected TL midpoint arc on both top and left sides");
-    };
-    assert_eq!((t0, t1, t2, t3), (l0, l1, l2, l3));
+    assert!(top_p.len() >= 4 && left_p.len() >= 4);
+    for seg in 0..4usize {
+        let (
+            CenterPiece::Arc {
+                p0: t0,
+                c1: t1,
+                c2: t2,
+                p1: t3,
+            },
+            CenterPiece::Arc {
+                p0: l0,
+                c1: l1,
+                c2: l2,
+                p1: l3,
+            },
+        ) = (top_p[seg], left_p[left_p.len() - 4 + seg])
+        else {
+            panic!("expected TL midpoint arc {seg} on both top and left sides");
+        };
+        assert_eq!((t0, t1, t2, t3), (l0, l1, l2, l3));
+    }
 
     // Repro 2: 900x900, border-top: 50px dashed, border-left: 250px solid, border-radius: 400px.
     let outer2 = KurboRect::new(0.0, 0.0, 900.0, 900.0);
@@ -127,24 +130,33 @@ fn asymmetric_rounded_dashed_corner_uses_true_midline_and_full_radial_stroke_wid
         .inset(50.0, 0.0, 0.0, 250.0)
         .clamp_overlap(inner2.width(), inner2.height());
     let sw2 = compute_side_dash_stroke_width(outer2, oc2, inner2, ic2, widths2, 0);
-    let o_tl = corner_cubic(outer2, oc2, 0).expect("outer TL");
-    let i_tl = corner_cubic(inner2, ic2, 0).expect("inner TL");
-    let m_tl = midpoint_cubic(o_tl, i_tl);
+    let o_tls = super::super::superellipse::corner_shape_cubics(outer2, oc2, 0);
+    let i_tls = super::super::superellipse::corner_shape_cubics(inner2, ic2, 0);
+    assert_eq!(o_tls.len(), i_tls.len());
+    let m_tls: Vec<CubicBez> = o_tls
+        .iter()
+        .zip(&i_tls)
+        .map(|(&o, &i)| midpoint_cubic(o, i))
+        .collect();
     // Every point on outer_tl and inner_tl inside the top miter sector (y <= 0.2 * x) must lie within sw2 / 2 of mid_arc.
-    for step in 0..=64 {
-        let t = (step as f64) / 64.0;
-        for pt in [o_tl.eval(t), i_tl.eval(t)] {
-            if pt.y <= 0.2 * pt.x + 1e-6 {
-                let mut min_dist = f64::INFINITY;
-                for ms in 0..=128 {
-                    let mt = (ms as f64) / 128.0;
-                    min_dist = min_dist.min(pt.distance(m_tl.eval(mt)));
+    for (&o_tl, &i_tl) in o_tls.iter().zip(&i_tls) {
+        for step in 0..=32 {
+            let t = (step as f64) / 32.0;
+            for pt in [o_tl.eval(t), i_tl.eval(t)] {
+                if pt.y <= 0.2 * pt.x + 1e-6 {
+                    let mut min_dist = f64::INFINITY;
+                    for m_tl in &m_tls {
+                        for ms in 0..=32 {
+                            let mt = (ms as f64) / 32.0;
+                            min_dist = min_dist.min(pt.distance(m_tl.eval(mt)));
+                        }
+                    }
+                    assert!(
+                        min_dist <= sw2 * 0.5 + 1e-3,
+                        "point {pt:?} in top miter sector left uncovered (dist={min_dist}, half_stroke={})",
+                        sw2 * 0.5
+                    );
                 }
-                assert!(
-                    min_dist <= sw2 * 0.5 + 1e-3,
-                    "point {pt:?} in top miter sector left uncovered (dist={min_dist}, half_stroke={})",
-                    sw2 * 0.5
-                );
             }
         }
     }
@@ -185,10 +197,16 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
         tr: (0.0, 0.0),
         br: (0.0, 0.0),
         bl: (0.0, 0.0),
+        shapes: zenui_style::cascade::CornerShapes::ROUND,
     };
-    let tl_cb = corner_cubic(huge_rect, huge_elliptical, 0).expect("tl cubic");
+    let tl_cbs = super::super::superellipse::corner_shape_cubics(huge_rect, huge_elliptical, 0);
+    let tl_pieces: Vec<CenterPiece> = tl_cbs
+        .iter()
+        .copied()
+        .map(CenterPiece::from_cubic)
+        .collect();
     let arc_clipped = clip_center_pieces_with_phase(
-        &[CenterPiece::from_cubic(tl_cb)],
+        &tl_pieces,
         Some(KurboRect::new(-4.0, -4.0, 804.0, 604.0)),
         0.01,
         4.01,
@@ -207,10 +225,15 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
         tr: (0.0, 0.0),
         br: (0.0, 0.0),
         bl: (0.0, 0.0),
+        shapes: zenui_style::cascade::CornerShapes::ROUND,
     };
-    let circ_cb = corner_cubic(huge_rect, huge_circle, 0).expect("circle cubic");
+    let circ_pieces: Vec<CenterPiece> =
+        super::super::superellipse::corner_shape_cubics(huge_rect, huge_circle, 0)
+            .into_iter()
+            .map(CenterPiece::from_cubic)
+            .collect();
     let miss = clip_center_pieces_with_phase(
-        &[CenterPiece::from_cubic(circ_cb)],
+        &circ_pieces,
         Some(KurboRect::new(0.0, 0.0, 800.0, 600.0)),
         0.01,
         4.01,
@@ -224,20 +247,20 @@ fn oversized_arc_and_sharp_uniform_clipping_preserve_phase_miter_and_bounds() {
 
     // 4. Scrolled tangent window on the elliptical arc preserves exact arclength phase!
     let win = KurboRect::new(16_776_800.0, -4.0, 16_777_600.0, 604.0);
-    let scrolled = clip_center_pieces_with_phase(
-        &[CenterPiece::from_cubic(tl_cb)],
-        Some(win),
-        0.01,
-        4.01,
-        false,
-    );
+    let scrolled = clip_center_pieces_with_phase(&tl_pieces, Some(win), 0.01, 4.01, false);
     assert_eq!(scrolled.len(), 1);
     assert!(scrolled[0].2 > 100.0 && scrolled[0].2 < 1000.0);
-    let (tx0, _) = monotonic_cubic_interval_1d(
-        tl_cb.p0.x, tl_cb.p1.x, tl_cb.p2.x, tl_cb.p3.x, win.x0, win.x1,
-    )
-    .expect("x range");
-    let expected_phase = tl_cb.subsegment(0.0..tx0).arclen(0.05).rem_euclid(4.01);
+    let mut prefix_len = 0.0;
+    for &cb in &tl_cbs {
+        if let Some((tx0, _)) =
+            monotonic_cubic_interval_1d(cb.p0.x, cb.p1.x, cb.p2.x, cb.p3.x, win.x0, win.x1)
+        {
+            prefix_len += cb.subsegment(0.0..tx0).arclen(1e-8);
+            break;
+        }
+        prefix_len += cb.arclen(1e-8);
+    }
+    let expected_phase = prefix_len.rem_euclid(4.01);
     assert!(
         (scrolled[0].1.unwrap() - expected_phase).abs() < 1e-4,
         "scrolled arc phase mismatch: got {} vs expected {expected_phase}",
@@ -486,3 +509,6 @@ fn border_cubic_arc_acc_and_symmetric_period_trim() {
         );
     }
 }
+
+#[path = "border_dash_tests.rs"]
+mod dash_tests;

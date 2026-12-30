@@ -247,6 +247,7 @@ pub(super) fn paint_visuals_structural_equal(
         // 影响裁剪/变换/滤镜/装饰/离屏文本整形的结构字段：
         corner_radii_x: a_rx,
         corner_radii_y: a_ry,
+        corner_shapes: a_cs,
         text_shadows: a_ts,
         text_decoration_line: a_tdl,
         text_decoration_stop: a_tds,
@@ -283,6 +284,7 @@ pub(super) fn paint_visuals_structural_equal(
         image_rendering: _,
         corner_radii_x: b_rx,
         corner_radii_y: b_ry,
+        corner_shapes: b_cs,
         text_shadows: b_ts,
         text_decoration_line: b_tdl,
         text_decoration_stop: b_tds,
@@ -300,7 +302,7 @@ pub(super) fn paint_visuals_structural_equal(
         selection_visual: b_sel,
         scroll: b_scroll,
     } = b.unwrap_or(default);
-    let radii_ok = !overflow_clips || (a_rx == b_rx && a_ry == b_ry);
+    let radii_ok = !overflow_clips || (a_rx == b_rx && a_ry == b_ry && a_cs == b_cs);
     radii_ok
         && a_ts == b_ts
         && a_tdl == b_tdl

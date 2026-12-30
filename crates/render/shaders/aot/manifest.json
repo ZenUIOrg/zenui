@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "46b0ee96ce8e669587b66066b3250986b95268aa80ea775540c94e965affe561",
+  "bundle_sha256": "05b9e6fbc26e5ecfd681de8ee7dcfc06738049bd6c968e862642d94f3cbc19cc",
   "shaders": [
     {
       "name": "clip_mask",
@@ -1303,9 +1303,9 @@
     },
     {
       "name": "sdf_clear",
-      "wgsl_sha256": "94488417de8486742931c67d92176733eeab0b151e3232386a9c89290bee829c",
-      "hlsl_sha256": "7e6f5298b36a0a9a7e9117733305bb8d517c1f6536e7ecfbe182bdd3141b4980",
-      "artifact_sha256": "d4c962e3deacc75c8a730386bd6fe8b30186575aeb03e887609aa4d55b0df07e",
+      "wgsl_sha256": "b524cb7bef9962848547d5705a9275771f6b2cc1fdefd310b0b4ef6cfcc0b26b",
+      "hlsl_sha256": "d559e5bc118629c29ed5159b05e58887897955d16b254d436b4dcb196a947863",
+      "artifact_sha256": "cbfa51887c31d0a37229b21f681a8673f02db90338ad4829b5478d64e8d8a97e",
       "dxil": [
         {
           "stage": "vertex",
@@ -1328,13 +1328,13 @@
       ],
       "msl": {
         "path": "msl/sdf_clear.msl",
-        "sha256": "4e141ba727068410d64cf0bf847b1100917cf9de82c239c5057e13c19cf56293",
-        "byte_len": 10968
+        "sha256": "1f5eca93277eacbf78ca1ccb66c3c7208eaffc02ee4e175b6353874c61133383",
+        "byte_len": 56452
       },
       "spirv": {
         "path": "spv/sdf_clear.spv",
-        "sha256": "69805416153eeceafedf3802911cbea1f125318c6abb6ca1c9fb3d2bd944873d",
-        "byte_len": 15616
+        "sha256": "dff7132231c4a603d7af76bb463577bb198bbfe639148f385213e2ff9724d3aa",
+        "byte_len": 59272
       },
       "bindings": {
         "hlsl": {
@@ -1350,6 +1350,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             }
           ],
           "samplers": [],
@@ -1371,6 +1377,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               }
             ],
@@ -1394,6 +1407,13 @@
                 "buffer_slot": null,
                 "texture_slot": 0,
                 "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
               }
             ],
             "sizes_buffer_slot": null,
@@ -1410,6 +1430,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             }
           ]
         }
@@ -1417,9 +1441,9 @@
     },
     {
       "name": "sdf_image",
-      "wgsl_sha256": "147094df340d4af3379c975c48eb2b46be561171420beed9f711a33c1de36a43",
-      "hlsl_sha256": "f9cfabf54c28e82bb5782866e7dc99519863550a92bb91d77fd61f89706f486e",
-      "artifact_sha256": "f4a9e8cafbdc6d361ea5d69fbc5b69abfb2455d036f5768a5a76719b5b071e5e",
+      "wgsl_sha256": "3ba8f4875ad65be5f91b86cda8f252a9f5c4ae235c13ef6d6eddc0d078903946",
+      "hlsl_sha256": "c21ca5394dd818490a63a0646ee1a988b1e422af919ca67c8c6bb13cfb80233b",
+      "artifact_sha256": "254e996b2bb13815fddaee50654a26b69f480e1a156577dc122626804c781760",
       "dxil": [
         {
           "stage": "vertex",
@@ -1427,8 +1451,8 @@
           "hlsl_entry": "vs_image",
           "msl_entry": "vs_image",
           "path": "dxil/sdf_image.vs_image.dxil",
-          "sha256": "bd8b5b4f83707a50f3b9f09a5b21f03a8984a5d62b85a162068c8085a21e32ba",
-          "byte_len": 4636
+          "sha256": "49ca1ad7891e010346e093d1c6a670374b525ec5b23db0d2cc163175525dffc5",
+          "byte_len": 5332
         },
         {
           "stage": "fragment",
@@ -1436,19 +1460,19 @@
           "hlsl_entry": "fs_image",
           "msl_entry": "fs_image",
           "path": "dxil/sdf_image.fs_image.dxil",
-          "sha256": "2f492126ffe5b550211a53c63637f9df94350e4371d1c9b3de9714e8bcc79a8e",
-          "byte_len": 9386
+          "sha256": "148a3a93bd4374e757691f2acceb5303503673f81b2777274168d7ab6b61f32b",
+          "byte_len": 24674
         }
       ],
       "msl": {
         "path": "msl/sdf_image.msl",
-        "sha256": "21caaec7f2d66147efd0cf8c19851a9a25ee2e66ec2f1ba385f62d663c2aa209",
-        "byte_len": 17483
+        "sha256": "5f300ac375aa63c5251bd4a39d0a57b177c638bbe6ae01e78ea9ea95726344fe",
+        "byte_len": 63852
       },
       "spirv": {
         "path": "spv/sdf_image.spv",
-        "sha256": "a3e42569557445ddbb8adf12e940a78b763ba471ae1c2ec478e8867ad54e336d",
-        "byte_len": 23256
+        "sha256": "491d0445bd2b1eccaa5b16345b25702c0cdf99e8bb4982ad27f7c29ad6266288",
+        "byte_len": 67748
       },
       "bindings": {
         "hlsl": {
@@ -1464,6 +1488,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             },
             {
               "group": 1,
@@ -1506,6 +1536,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               },
               {
@@ -1552,6 +1589,13 @@
                 "sampler_slot": null
               },
               {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
                 "group": 1,
                 "binding": 0,
                 "buffer_slot": null,
@@ -1573,8 +1617,8 @@
                 "sampler_slot": 1
               }
             ],
-            "sizes_buffer_slot": null,
-            "dummy_sizes_buffer_min_bytes": 0,
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
             "immediates_buffer_slot": null
           }
         ],
@@ -1587,6 +1631,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             },
             {
               "group": 1,
@@ -1606,9 +1654,9 @@
     },
     {
       "name": "sdf_layer",
-      "wgsl_sha256": "5dae5453e397c892b3d6be5d45160baa684bbd17c289c4632c40a87fd33ed6be",
-      "hlsl_sha256": "8736128648137b16bdc86834f24fb72dabbaba0702379dfdbd3d7dbaef381b4b",
-      "artifact_sha256": "3190d1b8b8bca2c511f16ec047977a8eefd7d1db861f195e5e750cecaf9f03dc",
+      "wgsl_sha256": "a8548c3840ba9353ef6bd0f3c5582ad52f24a9b9854d39d12f0978393c01b7e3",
+      "hlsl_sha256": "5bfc71a30e5d5000f85f6e626a29d02808e296b9a3634dc4b0d250a3c98b4cfa",
+      "artifact_sha256": "c90c3037216a8c480d128e67418ab43f3c9555aaec1ff6393b831448f621597b",
       "dxil": [
         {
           "stage": "vertex",
@@ -1631,13 +1679,13 @@
       ],
       "msl": {
         "path": "msl/sdf_layer.msl",
-        "sha256": "af58e084d1d1040a1f0dfaa797321068c926aad14b79a7238e1466f20e9ab326",
-        "byte_len": 13310
+        "sha256": "8a8784483c4f2d4e903a035f8375544dada66a0ad3e83a87c37018402968ac5e",
+        "byte_len": 58790
       },
       "spirv": {
         "path": "spv/sdf_layer.spv",
-        "sha256": "ea2b980cfdbf0f1bce6f532fd1fd91dc1f470acc74d26f086e7092e367e23cbd",
-        "byte_len": 17852
+        "sha256": "7ecb9524cb99d9c5181da25204c855ff430d828ea6e0e1e4941c411e93efa974",
+        "byte_len": 61508
       },
       "bindings": {
         "hlsl": {
@@ -1653,6 +1701,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             },
             {
               "group": 1,
@@ -1688,6 +1742,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               },
               {
@@ -1727,6 +1788,13 @@
                 "sampler_slot": null
               },
               {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
                 "group": 1,
                 "binding": 0,
                 "buffer_slot": null,
@@ -1757,6 +1825,10 @@
               "binding": 1
             },
             {
+              "group": 0,
+              "binding": 2
+            },
+            {
               "group": 1,
               "binding": 0
             },
@@ -1770,9 +1842,9 @@
     },
     {
       "name": "sdf_lcd_text",
-      "wgsl_sha256": "e2ccdb537aef8c725ec3a50b5e7f5eae9b19d48dfa3e499e1a56003a3d45dc7a",
-      "hlsl_sha256": "8b391c0ac947e6b9b2a8dc7468b27c62d283309d3d7ceff2ea2a87700712dceb",
-      "artifact_sha256": "3d5c358464083ee0972a7189cd601753282d078f65bfefecc91198359a3c72b9",
+      "wgsl_sha256": "c43f04ff3e0c03b6b06823960d72d048f01528bcef1796eb29b921db12240fbb",
+      "hlsl_sha256": "e55fdcf1b5dae2460d6cc673f9f26e6180f6b36906951e779be7253cb0197789",
+      "artifact_sha256": "aab503d5f5161879e0ed046738bf21da18efe00f192d91ec554712ccf126d671",
       "dxil": [
         {
           "stage": "vertex",
@@ -1780,8 +1852,8 @@
           "hlsl_entry": "vs_lcd_text",
           "msl_entry": "vs_lcd_text",
           "path": "dxil/sdf_lcd_text.vs_lcd_text.dxil",
-          "sha256": "8b285c8f3ae402a0f8f864b661e17792a3e0e43d422674736ab2339071483770",
-          "byte_len": 3288
+          "sha256": "f56bce30897579a37c2805677c7edd8c61924287dd32ca12bb59e267da837322",
+          "byte_len": 3628
         },
         {
           "stage": "fragment",
@@ -1789,19 +1861,19 @@
           "hlsl_entry": "fs_lcd_text",
           "msl_entry": "fs_lcd_text",
           "path": "dxil/sdf_lcd_text.fs_lcd_text.dxil",
-          "sha256": "6482c705a7d193b6544fe54bf3a5dd7569532d14f4a62f8c90b85c477ce090ec",
-          "byte_len": 5518
+          "sha256": "1bdd7d845dd7ac180d2f9f032b7a256b922abbc4cf08d21f14959943d9a4479d",
+          "byte_len": 15638
         }
       ],
       "msl": {
         "path": "msl/sdf_lcd_text.msl",
-        "sha256": "375f7f1c6c1ad6ac275fdaa2564b8cf2ab1c0f1cb7e844757cd8d262cab87948",
-        "byte_len": 16593
+        "sha256": "51ce68754069a0a65ef653f96131cb7cb1f418ae086d74325255faf321191391",
+        "byte_len": 62582
       },
       "spirv": {
         "path": "spv/sdf_lcd_text.spv",
-        "sha256": "056c1a26243997f3cf4822198a189da0d2648248537bbab1e5cb8d4313d981b2",
-        "byte_len": 20564
+        "sha256": "5ab5a534e5276b25f5f13535e1f7edab83629b99e948b9dbc8e5234e2e29e21a",
+        "byte_len": 64696
       },
       "bindings": {
         "hlsl": {
@@ -1817,6 +1889,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             },
             {
               "group": 1,
@@ -1859,6 +1937,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               },
               {
@@ -1905,6 +1990,13 @@
                 "sampler_slot": null
               },
               {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
                 "group": 1,
                 "binding": 0,
                 "buffer_slot": null,
@@ -1926,8 +2018,8 @@
                 "sampler_slot": 1
               }
             ],
-            "sizes_buffer_slot": null,
-            "dummy_sizes_buffer_min_bytes": 0,
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
             "immediates_buffer_slot": null
           }
         ],
@@ -1940,6 +2032,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             },
             {
               "group": 1,
@@ -1959,9 +2055,9 @@
     },
     {
       "name": "sdf_quad",
-      "wgsl_sha256": "78802962aab89e8b8bdeb1eb952e873327b441f7a42887e42d8a3e3b1d71c1e2",
-      "hlsl_sha256": "eabc19c6db3a61c218a347bea5355dd18933803e02dd5ccc49c3aae190e43501",
-      "artifact_sha256": "44bb5aa7747b4d0c9071d9bcd68ef7b8fceb3d14b4331c7c248eda91dcc8b095",
+      "wgsl_sha256": "222b4b85efed5911b15b32b940a18c1986ffb19a3fb3e922cb962bf26ba92bb1",
+      "hlsl_sha256": "96b5e00b756afa553d33e6e2b4c78cd094b4c1bf42b1c35f4f6ca783d00ed616",
+      "artifact_sha256": "328bd00ad39aea929a91e1e201e2d61e566ec871067bcde423df776ffcc1c77d",
       "dxil": [
         {
           "stage": "vertex",
@@ -1969,8 +2065,8 @@
           "hlsl_entry": "vs_quad",
           "msl_entry": "vs_quad",
           "path": "dxil/sdf_quad.vs_quad.dxil",
-          "sha256": "7096721dfebdb777bd9e8f8aee2302ff9c5440570951c524f1510253a47bf6d1",
-          "byte_len": 4428
+          "sha256": "894e005926341906da8273ec2c6a5ebb63a1bf853d9d87c28a59a8ecc19181a6",
+          "byte_len": 5252
         },
         {
           "stage": "fragment",
@@ -1978,19 +2074,19 @@
           "hlsl_entry": "fs_quad",
           "msl_entry": "fs_quad",
           "path": "dxil/sdf_quad.fs_quad.dxil",
-          "sha256": "14706cf71590dab271b8d2a80dfe705e5c9e5b49870923cf793e642c2f807c3d",
-          "byte_len": 17262
+          "sha256": "206c9362a0fedd58e77be7a7678a80204c3ad9b33769d65a945784314dc11b1d",
+          "byte_len": 39470
         }
       ],
       "msl": {
         "path": "msl/sdf_quad.msl",
-        "sha256": "fefec3d0b9f0049a641e8131f3f5d738a49f7e71d6aadc7e5aa2303bf4b7c8a2",
-        "byte_len": 18795
+        "sha256": "e62367cde22bca3bb8b1b8cd7c1ec12bcb86dda1b399092b6cab28493da54b27",
+        "byte_len": 65956
       },
       "spirv": {
         "path": "spv/sdf_quad.spv",
-        "sha256": "3d30e777bb3c836f89db9091da628b77a547820a05d7750457bee36a64d50152",
-        "byte_len": 24160
+        "sha256": "819b15201b10c0a4f8f491a3ba72af27c9d6bf41b67dcfebf28624aff399cc01",
+        "byte_len": 69000
       },
       "bindings": {
         "hlsl": {
@@ -2006,6 +2102,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             }
           ],
           "samplers": [],
@@ -2027,6 +2129,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               }
             ],
@@ -2050,6 +2159,151 @@
                 "buffer_slot": null,
                 "texture_slot": 0,
                 "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
+            "immediates_buffer_slot": null
+          }
+        ],
+        "spirv": {
+          "bindings": [
+            {
+              "group": 0,
+              "binding": 0
+            },
+            {
+              "group": 0,
+              "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sdf_quad_affine",
+      "wgsl_sha256": "43958afd8c3a7b99f0148ae6e130e230c6c6ca30a6a15126c7f842d958ee2fb7",
+      "hlsl_sha256": "625d4c2077180028afee664c168842030845a49ca68d2ed312f099d30ef5607a",
+      "artifact_sha256": "423d465e12b56b6585832b2ebef34349f3c14cedccbc1d2d250419de727d6a11",
+      "dxil": [
+        {
+          "stage": "vertex",
+          "wgsl_entry": "vs_quad_affine",
+          "hlsl_entry": "vs_quad_affine",
+          "msl_entry": "vs_quad_affine",
+          "path": "dxil/sdf_quad_affine.vs_quad_affine.dxil",
+          "sha256": "48b00e111c9b89e4932778dce2e4ab3f39a3180acf23da1d98d905915324fd38",
+          "byte_len": 5900
+        },
+        {
+          "stage": "fragment",
+          "wgsl_entry": "fs_quad_affine",
+          "hlsl_entry": "fs_quad_affine",
+          "msl_entry": "fs_quad_affine",
+          "path": "dxil/sdf_quad_affine.fs_quad_affine.dxil",
+          "sha256": "4aaa802963d5e63b45bf349b8422eece7329ca59c078494291ee4649b7ac857e",
+          "byte_len": 15550
+        }
+      ],
+      "msl": {
+        "path": "msl/sdf_quad_affine.msl",
+        "sha256": "b10082863e22315948478d2aaf753b0a7f1dbad482fbd926468906e6c5812d10",
+        "byte_len": 109684
+      },
+      "spirv": {
+        "path": "spv/sdf_quad_affine.spv",
+        "sha256": "bffb4c1c856d3e2e93dd3925469c9020c0ddefd235d529ff6ffa9f452684dac6",
+        "byte_len": 113516
+      },
+      "bindings": {
+        "hlsl": {
+          "bindings": [
+            {
+              "group": 0,
+              "binding": 0,
+              "space": 0,
+              "register": 0
+            },
+            {
+              "group": 0,
+              "binding": 1,
+              "space": 0,
+              "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
+            }
+          ],
+          "samplers": [],
+          "immediates_target": null
+        },
+        "msl_entries": [
+          {
+            "entry_point": "vs_quad_affine",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": null,
+            "dummy_sizes_buffer_min_bytes": 0,
+            "immediates_buffer_slot": null
+          },
+          {
+            "entry_point": "fs_quad_affine",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 1,
+                "buffer_slot": null,
+                "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
               }
             ],
             "sizes_buffer_slot": null,
@@ -2066,6 +2320,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             }
           ]
         }
@@ -2073,9 +2331,9 @@
     },
     {
       "name": "sdf_quad_dashed",
-      "wgsl_sha256": "91cfa25b06e98c7a8bef0611917337fb70e4942630d1dd46810319a00e026a00",
-      "hlsl_sha256": "4e10d273da88658c6e7729fbbee7b7e70cdc33503f2012fc3b08e8d1375610d2",
-      "artifact_sha256": "bdcac5e1352cabd102ab7b7a57218370fe6c347a54c48014247e260bf2d6272b",
+      "wgsl_sha256": "f8b0752426b9efafd1d12289700a16a9569074fa99effa064699ca4c9aaa304b",
+      "hlsl_sha256": "4000bad88bd37c9cd3823ef76a0ab629c679d7ed15a11971173cb734ae7318cc",
+      "artifact_sha256": "5934a7a23f84ee4fce6fa0e6f412227f7ad51f60c9a2391d8cbe97f91a7eb094",
       "dxil": [
         {
           "stage": "vertex",
@@ -2083,8 +2341,8 @@
           "hlsl_entry": "vs_quad",
           "msl_entry": "vs_quad",
           "path": "dxil/sdf_quad_dashed.vs_quad.dxil",
-          "sha256": "7096721dfebdb777bd9e8f8aee2302ff9c5440570951c524f1510253a47bf6d1",
-          "byte_len": 4428
+          "sha256": "16d7ff54ec2e8986e4a8547eca6582a334c36dc48579b2d3c23e4b771847a330",
+          "byte_len": 54616
         },
         {
           "stage": "fragment",
@@ -2092,19 +2350,19 @@
           "hlsl_entry": "fs_quad",
           "msl_entry": "fs_quad",
           "path": "dxil/sdf_quad_dashed.fs_quad.dxil",
-          "sha256": "c1d04f95dfea419401d4867c01738f389dc72433fd9cc5aa5b673b53387cb3c0",
-          "byte_len": 21810
+          "sha256": "00efb0249a7f1ceed1d7e44727a9ba7f1787fe1ecaf048c9b6b96f403ff0fac6",
+          "byte_len": 67394
         }
       ],
       "msl": {
         "path": "msl/sdf_quad_dashed.msl",
-        "sha256": "b46e51ff65e0c41796312b67252b6b4bc102d848eb1341b14b09090f77a66337",
-        "byte_len": 45844
+        "sha256": "c7177ec022b7c70d3e2afdd50f37f0775bd6baf5d11d29b0f64282f36e39c375",
+        "byte_len": 161135
       },
       "spirv": {
         "path": "spv/sdf_quad_dashed.spv",
-        "sha256": "5569b13e194c0c138a37fcf41ac189be4780ab51c6a61eb47dfdb8beb7aa633d",
-        "byte_len": 48364
+        "sha256": "53bc12e44c7331ffd702223b09e4253f4cd497e333fe41ddb8c8566b47a998ff",
+        "byte_len": 148184
       },
       "bindings": {
         "hlsl": {
@@ -2120,6 +2378,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             }
           ],
           "samplers": [],
@@ -2141,6 +2405,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               }
             ],
@@ -2164,10 +2435,17 @@
                 "buffer_slot": null,
                 "texture_slot": 0,
                 "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
               }
             ],
-            "sizes_buffer_slot": null,
-            "dummy_sizes_buffer_min_bytes": 0,
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
             "immediates_buffer_slot": null
           }
         ],
@@ -2180,6 +2458,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             }
           ]
         }
@@ -2187,9 +2469,9 @@
     },
     {
       "name": "sdf_shadow_blur_gl10",
-      "wgsl_sha256": "aef7637a8d183466608fe571575e1abeb76f99cdad27cd46578e4122ef61b592",
-      "hlsl_sha256": "6275a80a2e4d8c45057a062b937fd8ea46443cc1638a33bb237a11f0a2db4a50",
-      "artifact_sha256": "b8494887ece0635312aca73e7aa680c87d8fb81b12d78eff35f5676773c459d7",
+      "wgsl_sha256": "03ede47467cc9e2466c24a5e5b69b9004994e4c275791c051362fb12481b4b26",
+      "hlsl_sha256": "5ec83f247946356de3665ae85e290bcde65a6c58cab3a0d8c101fc2b978c20ce",
+      "artifact_sha256": "5d6e37eb7132978aa7f462f9cb72717d37fe33c84085a6ba501cce3f3bae7520",
       "dxil": [
         {
           "stage": "vertex",
@@ -2197,8 +2479,8 @@
           "hlsl_entry": "vs_shadow",
           "msl_entry": "vs_shadow",
           "path": "dxil/sdf_shadow_blur_gl10.vs_shadow.dxil",
-          "sha256": "3920165a88a0cbe9b47016e58226cb46370f7d22ec824e7f6047598db74f5f06",
-          "byte_len": 4492
+          "sha256": "f4244492d0ffa615d4d262a754674cf2e973057cb7170c93a4f14effff495f8a",
+          "byte_len": 4976
         },
         {
           "stage": "fragment",
@@ -2206,19 +2488,19 @@
           "hlsl_entry": "fs_shadow_blur",
           "msl_entry": "fs_shadow_blur",
           "path": "dxil/sdf_shadow_blur_gl10.fs_shadow_blur.dxil",
-          "sha256": "1420c1475a3c892e4df54fde706be04f451f2c96fd33ec3fcf3e63161afe75ff",
-          "byte_len": 147270
+          "sha256": "cf7fab662224144f1bdb6fb82586785cef9210185c2fb5cb688dec5bf78b9fd2",
+          "byte_len": 177378
         }
       ],
       "msl": {
         "path": "msl/sdf_shadow_blur_gl10.msl",
-        "sha256": "e0c1045647f02c4222598d146ff6134b154604637f36834e526a425ea4b5449a",
-        "byte_len": 23618
+        "sha256": "05ee204f51384d9e51111027f34ad656fd6765af9fd1da1f3848fbf59f5424ee",
+        "byte_len": 69945
       },
       "spirv": {
         "path": "spv/sdf_shadow_blur_gl10.spv",
-        "sha256": "b338758d621a6cb349036323cb4cc6218c9ac680f7f15abb91c7395ef8e32cd7",
-        "byte_len": 29132
+        "sha256": "cbbc31a869ecf3dae494697a7e1d5e077010fdfbc4aae8360ca872c44b55e442",
+        "byte_len": 73304
       },
       "bindings": {
         "hlsl": {
@@ -2234,6 +2516,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             }
           ],
           "samplers": [],
@@ -2255,6 +2543,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               }
             ],
@@ -2278,10 +2573,17 @@
                 "buffer_slot": null,
                 "texture_slot": 0,
                 "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
               }
             ],
-            "sizes_buffer_slot": null,
-            "dummy_sizes_buffer_min_bytes": 0,
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
             "immediates_buffer_slot": null
           }
         ],
@@ -2294,6 +2596,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             }
           ]
         }
@@ -2301,9 +2607,9 @@
     },
     {
       "name": "sdf_shadow_blur_lut",
-      "wgsl_sha256": "b1259d0edefef093d1ea65ee5c256fbddaf7da4e21a4d15bc99690d088b0d53c",
-      "hlsl_sha256": "a497d97e868b2bea1793646af5cb7ab58b405e00545ccf914d4d76169da78f25",
-      "artifact_sha256": "9326f26d2ea01807248b360b391a3ed7e95834710f0058a2cb23ef67b75eac11",
+      "wgsl_sha256": "8f1f60c62bb8d1432cd4ae5a94d7e3fbbe33fa2ebd7fa86ffc865a64ffac184d",
+      "hlsl_sha256": "2ac2608de26430b4bb3e34c34e8994c5d5139fc125a7fbfdf93873e341f5b14a",
+      "artifact_sha256": "aad31b30188a3da5cd7d57f38621fbc01d0a94792e72c9f7a9c54afe6da6674a",
       "dxil": [
         {
           "stage": "vertex",
@@ -2311,8 +2617,8 @@
           "hlsl_entry": "vs_shadow",
           "msl_entry": "vs_shadow",
           "path": "dxil/sdf_shadow_blur_lut.vs_shadow.dxil",
-          "sha256": "3920165a88a0cbe9b47016e58226cb46370f7d22ec824e7f6047598db74f5f06",
-          "byte_len": 4492
+          "sha256": "f4244492d0ffa615d4d262a754674cf2e973057cb7170c93a4f14effff495f8a",
+          "byte_len": 4976
         },
         {
           "stage": "fragment",
@@ -2320,19 +2626,19 @@
           "hlsl_entry": "fs_shadow_blur",
           "msl_entry": "fs_shadow_blur",
           "path": "dxil/sdf_shadow_blur_lut.fs_shadow_blur.dxil",
-          "sha256": "244583ab277b81b119dc89cabfa2a32af56b684e495cb564dd7e1bdf270d5ea7",
-          "byte_len": 83258
+          "sha256": "083e1043b0a35d14da1f90b3fe020a7d78f7ec22666c672937654f8fa95cba5b",
+          "byte_len": 112582
         }
       ],
       "msl": {
         "path": "msl/sdf_shadow_blur_lut.msl",
-        "sha256": "942f4dc55cc1fa221a0d1ead37126a4e3afa44c528dca2f482c2f03779a9210f",
-        "byte_len": 25301
+        "sha256": "1c87bcf671cf9c44d4c6cde7ddddb1fee2b5c6bd4bc7a26d4e9d7837c267a612",
+        "byte_len": 71628
       },
       "spirv": {
         "path": "spv/sdf_shadow_blur_lut.spv",
-        "sha256": "8664e4bc30981f28bf451f0ae391228b97f04b929303b3bd0c96f6f7b5e9ebbe",
-        "byte_len": 30868
+        "sha256": "78125d70c3bb0ce279b927d0391eeb1720c77baac1ca468af24f793990687a2c",
+        "byte_len": 75040
       },
       "bindings": {
         "hlsl": {
@@ -2348,6 +2654,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             },
             {
               "group": 1,
@@ -2386,6 +2698,13 @@
                 "sampler_slot": null
               },
               {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
                 "group": 1,
                 "binding": 0,
                 "buffer_slot": null,
@@ -2422,6 +2741,13 @@
                 "sampler_slot": null
               },
               {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
                 "group": 1,
                 "binding": 0,
                 "buffer_slot": null,
@@ -2436,8 +2762,8 @@
                 "sampler_slot": 0
               }
             ],
-            "sizes_buffer_slot": null,
-            "dummy_sizes_buffer_min_bytes": 0,
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
             "immediates_buffer_slot": null
           }
         ],
@@ -2450,6 +2776,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             },
             {
               "group": 1,
@@ -2465,9 +2795,9 @@
     },
     {
       "name": "sdf_shadow_ring",
-      "wgsl_sha256": "f9317ad12adf663c1303e766a535b59114fdf0e66a8f5422776dbedd9d3aceef",
-      "hlsl_sha256": "fa4f70878b24d1de97c125f291e6ba0d3ef6b4d6f41c240d3106a523daa31e35",
-      "artifact_sha256": "d1d248872c99b79c380f2dbf234a7e5b03ac21d5aaf37705874ce8773a19dce0",
+      "wgsl_sha256": "768af4ae462c1998d7053631db81d2ce72dbd5d779b8b9308f04f9b9c40d279f",
+      "hlsl_sha256": "8c885c08552ca878c1fbe5faba6d585d6f2a0a9fb459fce1a15aa8d5bcdfb7bf",
+      "artifact_sha256": "9db6a61f8218e5f34012a34e91df63b2cbae9fef1d407047af08404429be29af",
       "dxil": [
         {
           "stage": "vertex",
@@ -2475,8 +2805,8 @@
           "hlsl_entry": "vs_shadow",
           "msl_entry": "vs_shadow",
           "path": "dxil/sdf_shadow_ring.vs_shadow.dxil",
-          "sha256": "070312773fa635bd3baed183bf75b6dcee00c4346be7218e5416216713781bbd",
-          "byte_len": 4448
+          "sha256": "641b217199d2baf24a4aa61b5f69fbe4d28f006816333c4d24335a6de47bfb22",
+          "byte_len": 4940
         },
         {
           "stage": "fragment",
@@ -2484,19 +2814,19 @@
           "hlsl_entry": "fs_shadow_ring",
           "msl_entry": "fs_shadow_ring",
           "path": "dxil/sdf_shadow_ring.fs_shadow_ring.dxil",
-          "sha256": "690cc9b8f0058e928212eaed19c015d8b7197247831accd29b1815d845562dd2",
-          "byte_len": 11726
+          "sha256": "c2a2067d25fd0472b6e15ea57854a01a85926f1a0da634ccd4923e1ebda6f618",
+          "byte_len": 50898
         }
       ],
       "msl": {
         "path": "msl/sdf_shadow_ring.msl",
-        "sha256": "c33819385b4cd882738d651cc754a546e8776bbf3bd2deeaa24b53dc27342063",
-        "byte_len": 16148
+        "sha256": "99afbf40314d02f2f4c5cd27ca0d421bb37ad61a57940a813ef224de74d8abb8",
+        "byte_len": 62525
       },
       "spirv": {
         "path": "spv/sdf_shadow_ring.spv",
-        "sha256": "28f618f8bda1511f31fa6a7c820fb467f7d525f74ea5d498719a20441e979b20",
-        "byte_len": 20848
+        "sha256": "7456f4e4763ec2164b111b6b17efed3954257dd0f925be9ee9547bc96571b735",
+        "byte_len": 65088
       },
       "bindings": {
         "hlsl": {
@@ -2512,6 +2842,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             }
           ],
           "samplers": [],
@@ -2533,6 +2869,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               }
             ],
@@ -2556,10 +2899,17 @@
                 "buffer_slot": null,
                 "texture_slot": 0,
                 "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
               }
             ],
-            "sizes_buffer_slot": null,
-            "dummy_sizes_buffer_min_bytes": 0,
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
             "immediates_buffer_slot": null
           }
         ],
@@ -2572,6 +2922,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             }
           ]
         }
@@ -2579,9 +2933,9 @@
     },
     {
       "name": "sdf_shadow_sharp_offset",
-      "wgsl_sha256": "22285b443f9fa78adcc22f06468a41567a062926a9a6a503e59ab0f42a5319c6",
-      "hlsl_sha256": "bd562f5367564e67d8c67c2380e3bd923b5b1574e878279c29f8b459713d0e0a",
-      "artifact_sha256": "0de5e41b91077fc1610e204d793dcb725e7b9402a880ad0b91a9120075a2748c",
+      "wgsl_sha256": "7982702949dd9f4cbb308b77a69455a7250c431082702c8cda53f8029c5b398d",
+      "hlsl_sha256": "dfd15f23d7200e7396b00e9f45c0651d8e1cd83adc9add64d1490927e70ddec5",
+      "artifact_sha256": "c1c1a6012cf6d9356e0cbb7f436c864519265162f947c961f27d18e0dd9992a9",
       "dxil": [
         {
           "stage": "vertex",
@@ -2589,8 +2943,8 @@
           "hlsl_entry": "vs_shadow",
           "msl_entry": "vs_shadow",
           "path": "dxil/sdf_shadow_sharp_offset.vs_shadow.dxil",
-          "sha256": "070312773fa635bd3baed183bf75b6dcee00c4346be7218e5416216713781bbd",
-          "byte_len": 4448
+          "sha256": "641b217199d2baf24a4aa61b5f69fbe4d28f006816333c4d24335a6de47bfb22",
+          "byte_len": 4940
         },
         {
           "stage": "fragment",
@@ -2598,19 +2952,19 @@
           "hlsl_entry": "fs_shadow_sharp_offset",
           "msl_entry": "fs_shadow_sharp_offset",
           "path": "dxil/sdf_shadow_sharp_offset.fs_shadow_sharp_offset.dxil",
-          "sha256": "01eb7a2d2753fade23c89dbb5e3aef84fac04ac596aa772a79706e96a9643b06",
-          "byte_len": 19042
+          "sha256": "ed312a26d55eab9f45c72f381d4da7ee41bd910ca3616a30e04053f0111e9176",
+          "byte_len": 36202
         }
       ],
       "msl": {
         "path": "msl/sdf_shadow_sharp_offset.msl",
-        "sha256": "ec3824b6b2cf6a537dc8c90994edeefff77ad8ab368166bd021d4931fb28a03f",
-        "byte_len": 23872
+        "sha256": "633d7c15aadbb6f8386ef27fd42492f3d788942fc0d8f747e7286e92927214be",
+        "byte_len": 74763
       },
       "spirv": {
         "path": "spv/sdf_shadow_sharp_offset.spv",
-        "sha256": "9ea3981a6f991a013f287eb93f0d0566d54dd3ad9346bf42ffea0a41c4ab49fd",
-        "byte_len": 29536
+        "sha256": "51ec9e5df3e671b4915d06796a220685f2774d1d788bd14d056bc2619f3456ac",
+        "byte_len": 77180
       },
       "bindings": {
         "hlsl": {
@@ -2626,6 +2980,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             }
           ],
           "samplers": [],
@@ -2647,6 +3007,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               }
             ],
@@ -2670,10 +3037,17 @@
                 "buffer_slot": null,
                 "texture_slot": 0,
                 "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
               }
             ],
-            "sizes_buffer_slot": null,
-            "dummy_sizes_buffer_min_bytes": 0,
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
             "immediates_buffer_slot": null
           }
         ],
@@ -2686,6 +3060,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             }
           ]
         }
@@ -2693,9 +3071,9 @@
     },
     {
       "name": "sdf_sprite",
-      "wgsl_sha256": "bc2108e837e50d0ade2b27978a69192bdcd78029330c579ce899ad9205d7cfb9",
-      "hlsl_sha256": "930edad53234883f657502941ec3892dc53b201fc899b8cfee72675b7854282d",
-      "artifact_sha256": "9a2a22366418d70580f999fc0f2e8de006d837d73f1589e0d917befae60e1714",
+      "wgsl_sha256": "f932e5787bdf15202144d12822bcfd9f0524e5192ef8d5bbb03a4b1d58ef5c5d",
+      "hlsl_sha256": "1803c9fce9949c3d9a58a255240623ae3935e608df3800925bc41cf8d0d93cfa",
+      "artifact_sha256": "dc3a75b8573604e4424e84f6d031d429820c2023ef9a5bb999fb4cc1eb8d13f9",
       "dxil": [
         {
           "stage": "vertex",
@@ -2703,8 +3081,8 @@
           "hlsl_entry": "vs_sprite",
           "msl_entry": "vs_sprite",
           "path": "dxil/sdf_sprite.vs_sprite.dxil",
-          "sha256": "07588b29244c296c525398de6f547c89f08d394691553f6f412fa1a1be7f0db4",
-          "byte_len": 3284
+          "sha256": "76c81650dce0e393c7878b71892856a4eb888a773046ca4b23c6217d159b0ed9",
+          "byte_len": 3628
         },
         {
           "stage": "fragment",
@@ -2712,19 +3090,19 @@
           "hlsl_entry": "fs_sprite",
           "msl_entry": "fs_sprite",
           "path": "dxil/sdf_sprite.fs_sprite.dxil",
-          "sha256": "d080666fe81e57b032d5c73be8e99180c4bb6d2602f19e7dbc16cac8a1c47ce7",
-          "byte_len": 4442
+          "sha256": "ab8d084d459e7cbd7bb4bcf0a2cd73063c6c438c28912c85e735b0d5026338dc",
+          "byte_len": 14462
         }
       ],
       "msl": {
         "path": "msl/sdf_sprite.msl",
-        "sha256": "12fb369c1086ad4a68e7e31c5bb942a77ef1621c49f425c7ba368b31364df9cc",
-        "byte_len": 14506
+        "sha256": "45141a3c7849926640a7d5c650218bb54313b88b8529fb6272197089e35e427a",
+        "byte_len": 60485
       },
       "spirv": {
         "path": "spv/sdf_sprite.spv",
-        "sha256": "8a8536b08d10d1ebc5a9f7d1506425332b40130fa222c2ae352b7733bd59fdcd",
-        "byte_len": 19112
+        "sha256": "58dfb5cd390423bb823a0b8ffa7bb0ec79dda8982b9d108c8551b44a795f6dc7",
+        "byte_len": 63244
       },
       "bindings": {
         "hlsl": {
@@ -2740,6 +3118,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             },
             {
               "group": 1,
@@ -2782,6 +3166,13 @@
                 "binding": 1,
                 "buffer_slot": null,
                 "texture_slot": 0,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
                 "sampler_slot": null
               },
               {
@@ -2828,6 +3219,13 @@
                 "sampler_slot": null
               },
               {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
                 "group": 1,
                 "binding": 0,
                 "buffer_slot": null,
@@ -2849,8 +3247,8 @@
                 "sampler_slot": 1
               }
             ],
-            "sizes_buffer_slot": null,
-            "dummy_sizes_buffer_min_bytes": 0,
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
             "immediates_buffer_slot": null
           }
         ],
@@ -2863,6 +3261,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             },
             {
               "group": 1,
@@ -2882,9 +3284,9 @@
     },
     {
       "name": "slug_text",
-      "wgsl_sha256": "77d75af14de9a1dc85756f7b9c292a31e350d471b8543cab9683af04f64a92b5",
-      "hlsl_sha256": "e9a9d2d08228b81f1393473bff72a172126ee0bd3158dc685defda75914eb1b9",
-      "artifact_sha256": "11ade3e2774d77d38e74a4f56aa7766842a66bff8a6489c5046f12bfacbddb79",
+      "wgsl_sha256": "e28cab4ecea73d33a9d9ccea490256f01adb2092b4f8c134c874555fc36afeaf",
+      "hlsl_sha256": "dcfbb7bbac49ea9107dc2f4da672d12ca349eb70fb126adade702beb6693d99d",
+      "artifact_sha256": "cc943a90796347c2f82754abb4992986e628b28ed6c82162b3aacedec3a4cd1b",
       "dxil": [
         {
           "stage": "vertex",
@@ -2901,19 +3303,19 @@
           "hlsl_entry": "fs_slug_text",
           "msl_entry": "fs_slug_text",
           "path": "dxil/slug_text.fs_slug_text.dxil",
-          "sha256": "4570e7730e9b7815811906a2d80b873d92b7a77ca32810e7321f4e0375353df7",
-          "byte_len": 6338
+          "sha256": "446995efe09ce6425ef5fe69c731ab88613fc784842915649bf9cc6f39539bd5",
+          "byte_len": 16330
         }
       ],
       "msl": {
         "path": "msl/slug_text.msl",
-        "sha256": "54c2471ca8eb362e78f169d5a98e8efb05c478023c7e2a1f47b58efc68741ec3",
-        "byte_len": 22388
+        "sha256": "0f0ca482895652d6c92fb027fd92be79b5f856c6f4e73822c29dcc43ea347fe6",
+        "byte_len": 67984
       },
       "spirv": {
         "path": "spv/slug_text.spv",
-        "sha256": "6188797fb143930d37fa7fc87baa069ab48c375ff71ce11fdac331bdb8707ca6",
-        "byte_len": 28420
+        "sha256": "6ff4699452def4175d6651e55b570f7c4b04b6f342be4d4c0ea77e75d38ea691",
+        "byte_len": 72108
       },
       "bindings": {
         "hlsl": {
@@ -2929,6 +3331,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             },
             {
               "group": 1,
@@ -2965,16 +3373,23 @@
                 "sampler_slot": null
               },
               {
-                "group": 1,
-                "binding": 0,
+                "group": 0,
+                "binding": 2,
                 "buffer_slot": 1,
                 "texture_slot": null,
                 "sampler_slot": null
               },
               {
                 "group": 1,
-                "binding": 1,
+                "binding": 0,
                 "buffer_slot": 2,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": 3,
                 "texture_slot": null,
                 "sampler_slot": null
               }
@@ -3001,16 +3416,23 @@
                 "sampler_slot": null
               },
               {
-                "group": 1,
-                "binding": 0,
+                "group": 0,
+                "binding": 2,
                 "buffer_slot": 1,
                 "texture_slot": null,
                 "sampler_slot": null
               },
               {
                 "group": 1,
-                "binding": 1,
+                "binding": 0,
                 "buffer_slot": 2,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": 3,
                 "texture_slot": null,
                 "sampler_slot": null
               }
@@ -3031,6 +3453,10 @@
               "binding": 1
             },
             {
+              "group": 0,
+              "binding": 2
+            },
+            {
               "group": 1,
               "binding": 0
             },
@@ -3044,9 +3470,9 @@
     },
     {
       "name": "sparse_strips_image",
-      "wgsl_sha256": "6969f566cfc5247760eeb747d33ef0b01def2c5164609ef827ccf184de6c751d",
-      "hlsl_sha256": "9afd8b4378a85e890d15275f1655d7898300fb7bae412e7aea8c2c25528a24c9",
-      "artifact_sha256": "3b51c35f62ce4a2a977b7926efea4bf8c42d58a1e3a6ac48d2c088f886386f51",
+      "wgsl_sha256": "2a48cd92aeef4255f84de8ec28446d201bcdceff121f7a1cc45bfbc21f63a1cb",
+      "hlsl_sha256": "13079fcecb98964c9a6b4351c951fc5408d6cbf69a502a565ce9356ed60a9744",
+      "artifact_sha256": "f390ae9744604f3008a27fd5b9b9f0d87abc4c1bfb3e16b1ebce257b87233e93",
       "dxil": [
         {
           "stage": "vertex",
@@ -3069,13 +3495,13 @@
       ],
       "msl": {
         "path": "msl/sparse_strips_image.msl",
-        "sha256": "9a9b38a121a7348bf1fd4b8927d6ed391638b398d19fe76e7fe7edf32520c362",
-        "byte_len": 28954
+        "sha256": "164f688040a8e39ffc9169fe67d955eff4d8421adcc36c904d6c8971669f7eb3",
+        "byte_len": 74414
       },
       "spirv": {
         "path": "spv/sparse_strips_image.spv",
-        "sha256": "41b9caf366c1db66abd3a99c02add5bc07ff3225414412663ce009fd60fcf636",
-        "byte_len": 33628
+        "sha256": "5a401f155b927c012a796a1868b04494acd8a9d7208365a3ceafe301e6c4ca58",
+        "byte_len": 77080
       },
       "bindings": {
         "hlsl": {
@@ -3091,6 +3517,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             },
             {
               "group": 1,
@@ -3160,16 +3592,23 @@
                 "sampler_slot": null
               },
               {
-                "group": 1,
-                "binding": 0,
+                "group": 0,
+                "binding": 2,
                 "buffer_slot": 1,
                 "texture_slot": null,
                 "sampler_slot": null
               },
               {
                 "group": 1,
-                "binding": 1,
+                "binding": 0,
                 "buffer_slot": 2,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": 3,
                 "texture_slot": null,
                 "sampler_slot": null
               },
@@ -3183,7 +3622,7 @@
               {
                 "group": 1,
                 "binding": 3,
-                "buffer_slot": 3,
+                "buffer_slot": 4,
                 "texture_slot": null,
                 "sampler_slot": null
               },
@@ -3231,16 +3670,23 @@
                 "sampler_slot": null
               },
               {
-                "group": 1,
-                "binding": 0,
+                "group": 0,
+                "binding": 2,
                 "buffer_slot": 1,
                 "texture_slot": null,
                 "sampler_slot": null
               },
               {
                 "group": 1,
-                "binding": 1,
+                "binding": 0,
                 "buffer_slot": 2,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": 3,
                 "texture_slot": null,
                 "sampler_slot": null
               },
@@ -3254,7 +3700,7 @@
               {
                 "group": 1,
                 "binding": 3,
-                "buffer_slot": 3,
+                "buffer_slot": 4,
                 "texture_slot": null,
                 "sampler_slot": null
               },
@@ -3296,6 +3742,10 @@
               "binding": 1
             },
             {
+              "group": 0,
+              "binding": 2
+            },
+            {
               "group": 1,
               "binding": 0
             },
@@ -3329,9 +3779,9 @@
     },
     {
       "name": "sparse_strips_main",
-      "wgsl_sha256": "8ffcb138a9f84c4ba89c07d6f74ee57407cd84ba0935db5ac27d654f1f6f90a3",
-      "hlsl_sha256": "ec640a4bc098231247d33bd418937230f60c124b26eab595c42a2216544c8535",
-      "artifact_sha256": "93a699b31a7cf4aa875919947e4784666b0b165795c872cef299801525b9ea9f",
+      "wgsl_sha256": "39921078425764652242d4b74dc3f4e6a70565b1e85282d293860438f824c937",
+      "hlsl_sha256": "16dd5b14c072b6633706f44c636e9d48ae5305000eaee0c245d4ccb2c757e623",
+      "artifact_sha256": "047526b95f5a8efa0fe42f25f16a09aa35f77e9877c05169ff1df28b73b01e53",
       "dxil": [
         {
           "stage": "vertex",
@@ -3354,13 +3804,13 @@
       ],
       "msl": {
         "path": "msl/sparse_strips_main.msl",
-        "sha256": "cdfac47015cb49155df6887134876b3969787c6dfe82ddba43430aca0d3f4b43",
-        "byte_len": 28751
+        "sha256": "9dbff59e4b409363202085bb0b614580044921279aa1ea83f00304cc75b65b73",
+        "byte_len": 74211
       },
       "spirv": {
         "path": "spv/sparse_strips_main.spv",
-        "sha256": "65fef34f8fd88cd000f9d52519b0d8e47628e90fdd3273b1791a568c2eb879b3",
-        "byte_len": 33260
+        "sha256": "00ecd04d59a0bf8a84ad87ef853159b80f5ab0468646f3ce702445f4bd44d357",
+        "byte_len": 76712
       },
       "bindings": {
         "hlsl": {
@@ -3376,6 +3826,12 @@
               "binding": 1,
               "space": 0,
               "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
             },
             {
               "group": 1,
@@ -3424,16 +3880,23 @@
                 "sampler_slot": null
               },
               {
-                "group": 1,
-                "binding": 0,
+                "group": 0,
+                "binding": 2,
                 "buffer_slot": 1,
                 "texture_slot": null,
                 "sampler_slot": null
               },
               {
                 "group": 1,
-                "binding": 1,
+                "binding": 0,
                 "buffer_slot": 2,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": 3,
                 "texture_slot": null,
                 "sampler_slot": null
               },
@@ -3447,7 +3910,7 @@
               {
                 "group": 1,
                 "binding": 3,
-                "buffer_slot": 3,
+                "buffer_slot": 4,
                 "texture_slot": null,
                 "sampler_slot": null
               }
@@ -3474,16 +3937,23 @@
                 "sampler_slot": null
               },
               {
-                "group": 1,
-                "binding": 0,
+                "group": 0,
+                "binding": 2,
                 "buffer_slot": 1,
                 "texture_slot": null,
                 "sampler_slot": null
               },
               {
                 "group": 1,
-                "binding": 1,
+                "binding": 0,
                 "buffer_slot": 2,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 1,
+                "binding": 1,
+                "buffer_slot": 3,
                 "texture_slot": null,
                 "sampler_slot": null
               },
@@ -3497,7 +3967,7 @@
               {
                 "group": 1,
                 "binding": 3,
-                "buffer_slot": 3,
+                "buffer_slot": 4,
                 "texture_slot": null,
                 "sampler_slot": null
               }
@@ -3516,6 +3986,10 @@
             {
               "group": 0,
               "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
             },
             {
               "group": 1,

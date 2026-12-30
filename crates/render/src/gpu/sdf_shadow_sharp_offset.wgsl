@@ -12,6 +12,7 @@ struct ShadowVsIn {
     // [sigma, pad_px, flags, 0.0]
     @location(5) params: vec4<f32>,
     @location(6) shadow_radii: vec4<f32>,
+    @location(7) clip_chain: vec4<u32>,
 };
 
 struct ShadowVsOut {
@@ -23,6 +24,8 @@ struct ShadowVsOut {
     @location(4) color: vec4<f32>,
     @location(5) params: vec4<f32>,
     @location(6) shadow_radii: vec4<f32>,
+    @interpolate(flat)
+    @location(7) clip_chain: vec4<u32>,
 };
 
 @vertex
@@ -49,6 +52,7 @@ fn vs_shadow(in: ShadowVsIn) -> ShadowVsOut {
     out.color = in.color;
     out.params = in.params;
     out.shadow_radii = in.shadow_radii;
+    out.clip_chain = in.clip_chain;
     return out;
 }
 
@@ -96,10 +100,33 @@ fn diff_scanline_width_exact(
     cx1: f32,
     c_rect: vec4<f32>,
     c_radii: vec4<f32>,
+    transposed: bool,
+    cc_start: u32,
+    cc_count: u32,
 ) -> f32 {
-    let s_iv = rounded_scanline_interval_exact(y, sx0, sx1, s_rect, s_radii);
+    var s_iv = rounded_scanline_interval_exact(y, sx0, sx1, s_rect, s_radii);
     if s_iv.y <= s_iv.x {
         return 0.0;
+    }
+    let count = min(cc_count, 8u);
+    for (var ci = 0u; ci < count; ci = ci + 1u) {
+        let base = (cc_start + ci) * 4u;
+        var cr = clip_chain_nodes[base];
+        var crx = clip_chain_nodes[base + 1u];
+        var cry = clip_chain_nodes[base + 2u];
+        var ccp = clip_chain_nodes[base + 3u];
+        if transposed {
+            cr = cr.yxwz;
+            let tr_x = cry.xwzy;
+            let tr_y = crx.xwzy;
+            crx = tr_x;
+            cry = tr_y;
+            ccp = ccp.xwzy;
+        }
+        s_iv = se_scanline_x_interval(y, s_iv.x, s_iv.y, cr, crx, cry, ccp);
+        if s_iv.y <= s_iv.x {
+            return 0.0;
+        }
     }
     let c_iv = rounded_scanline_interval_exact(y, cx0, cx1, c_rect, c_radii);
     let ov = select(0.0, max(min(s_iv.y, c_iv.y) - max(s_iv.x, c_iv.x), 0.0), c_iv.y > c_iv.x);
@@ -120,7 +147,45 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
     }
 
     let orig_pos = in.position.xy;
-    // 自适应选择斜率更平缓的扫描轴：靠近上下顶底切线时转置为沿 X 积分，消除 `sqrt` 端点奇点。
+    let cc_start = in.clip_chain.x;
+    let cc_count = in.clip_chain.y;
+
+    // 综合阴影外盒、挖空盒与全部活跃 `ClipChain` 节点实际切过像素的曲边，选取最陡切线对应的扫描轴；
+    // 像素未切过任何曲边时回退至距直边最近轴向的 `min_dy < min_dx`。
+    let has_cut_orig = c_rect.z > c_rect.x && c_rect.w > c_rect.y;
+    var best_axis = shape_touching_axis_hint(
+        orig_pos,
+        s_rect,
+        s_radii,
+        s_radii,
+        vec4<f32>(2.0),
+    );
+    if has_cut_orig {
+        let ch = shape_touching_axis_hint(
+            orig_pos,
+            c_rect,
+            c_radii,
+            c_radii,
+            vec4<f32>(2.0),
+        );
+        if ch.x < best_axis.x {
+            best_axis = ch;
+        }
+    }
+    let cc_n = min(cc_count, 8u);
+    for (var ci = 0u; ci < cc_n; ci = ci + 1u) {
+        let base = (cc_start + ci) * 4u;
+        let ch = shape_touching_axis_hint(
+            orig_pos,
+            clip_chain_nodes[base],
+            clip_chain_nodes[base + 1u],
+            clip_chain_nodes[base + 2u],
+            clip_chain_nodes[base + 3u],
+        );
+        if ch.x < best_axis.x {
+            best_axis = ch;
+        }
+    }
     let min_dx = min(
         min(abs(pos.x - s_rect.x), abs(pos.x - s_rect.z)),
         min(abs(pos.x - c_rect.x), abs(pos.x - c_rect.z)),
@@ -129,7 +194,8 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
         min(abs(pos.y - s_rect.y), abs(pos.y - s_rect.w)),
         min(abs(pos.y - c_rect.y), abs(pos.y - c_rect.w)),
     );
-    if min_dy < min_dx {
+    let transposed = select((min_dy < min_dx), (best_axis.y > 0.5), (best_axis.x < 1.5));
+    if transposed {
         pos = pos.yx;
         s_rect = s_rect.yxwz;
         c_rect = c_rect.yxwz;
@@ -152,7 +218,16 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let cy0 = select(sy0, max(sy0, c_rect.y), has_cut);
     let cy1 = select(sy0, min(sy1, c_rect.w), has_cut);
     if !(has_cut && cx1 > cx0 && cy1 > cy0) {
-        let cov = shape_box_area(sx0, sx1, sy0, sy1, s_rect, s_radii);
+        let cov = shape_coverage_with_clip_chain(
+            orig_pos,
+            in.shadow_bounds,
+            in.clip_rect,
+            in.shadow_radii,
+            in.shadow_radii,
+            vec4<f32>(2.0),
+            cc_start,
+            cc_count,
+        );
         let alpha = cov * active_clip_mask_coverage(orig_pos) * in.color.a;
         if alpha <= 0.0 {
             discard;
@@ -160,27 +235,34 @@ fn fs_shadow_sharp_offset(in: ShadowVsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb * alpha, alpha);
     }
 
-    // 上下非 cutout 带直接走闭式 `shape_box_area`，中段 `[cy0, cy1]` 做无数组 16 段 GL2 求积。
+    // 无 `ClipChain` 时上下非 cutout 带走闭式 `shape_box_area`；含 `ClipChain` 时全 `[sy0, sy1]` 统一扫描求交。
     var area = 0.0;
-    if cy0 > sy0 {
-        area = area + shape_box_area(sx0, sx1, sy0, cy0, s_rect, s_radii);
-    }
-    if sy1 > cy1 {
-        area = area + shape_box_area(sx0, sx1, cy1, sy1, s_rect, s_radii);
+    var scan_y0 = cy0;
+    var scan_y1 = cy1;
+    if cc_count == 0u {
+        if cy0 > sy0 {
+            area = area + shape_box_area(sx0, sx1, sy0, cy0, s_rect, s_radii);
+        }
+        if sy1 > cy1 {
+            area = area + shape_box_area(sx0, sx1, cy1, sy1, s_rect, s_radii);
+        }
+    } else {
+        scan_y0 = sy0;
+        scan_y1 = sy1;
     }
 
     let steps = max(u_vp.params.x, 1u);
-    let h = (cy1 - cy0) / f32(steps);
+    let h = (scan_y1 - scan_y0) / f32(steps);
     let half_h = 0.5 * h;
     let gl_off = 0.28867513 * h;
     var mid_area = 0.0;
     for (var i: u32 = 0u; i < steps; i = i + 1u) {
-        let yc = cy0 + (f32(i) + 0.5) * h;
+        let yc = scan_y0 + (f32(i) + 0.5) * h;
         let w0 = diff_scanline_width_exact(
-            yc - gl_off, sx0, sx1, s_rect, s_radii, cx0, cx1, c_rect, c_radii,
+            yc - gl_off, sx0, sx1, s_rect, s_radii, cx0, cx1, c_rect, c_radii, transposed, cc_start, cc_count,
         );
         let w1 = diff_scanline_width_exact(
-            yc + gl_off, sx0, sx1, s_rect, s_radii, cx0, cx1, c_rect, c_radii,
+            yc + gl_off, sx0, sx1, s_rect, s_radii, cx0, cx1, c_rect, c_radii, transposed, cc_start, cc_count,
         );
         mid_area = mid_area + (w0 + w1) * half_h;
     }

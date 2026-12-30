@@ -346,6 +346,26 @@ pub(crate) fn format_computed_property_typed(
                 .as_deref()
                 .map(|y| y.bottom_left),
         ),
+        P::CornerTopLeftShape => style
+            .paint
+            .corner_shapes_or_default()
+            .top_left
+            .to_css_string(),
+        P::CornerTopRightShape => style
+            .paint
+            .corner_shapes_or_default()
+            .top_right
+            .to_css_string(),
+        P::CornerBottomRightShape => style
+            .paint
+            .corner_shapes_or_default()
+            .bottom_right
+            .to_css_string(),
+        P::CornerBottomLeftShape => style
+            .paint
+            .corner_shapes_or_default()
+            .bottom_left
+            .to_css_string(),
         P::OutlineColor => exact_color
             .unwrap_or_else(|| EvaluatedColor::from_rgba8(style.paint.outline_color))
             .to_css_string(),
@@ -721,6 +741,11 @@ pub(crate) fn format_computed_property_typed(
         | P::BorderStartEndRadius
         | P::BorderEndEndRadius
         | P::BorderEndStartRadius
+        | P::CornerShape
+        | P::CornerStartStartShape
+        | P::CornerStartEndShape
+        | P::CornerEndEndShape
+        | P::CornerEndStartShape
         | P::Border
         | P::BorderInline
         | P::BorderBlock
