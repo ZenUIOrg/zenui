@@ -52,8 +52,8 @@ fn safe_pow_pos(x: f32, e: f32) -> f32 {
 fn se_one_minus_u(vp: f32, p: f32) -> f32 {
     let inv_p = 1.0 / p;
     if vp < 1e-3 {
-        let c1 = (p + 1.0) * (0.5 * inv_p);
-        let c2 = (p + 1.0) * (2.0 * p + 1.0) * (inv_p * inv_p * (1.0 / 6.0));
+        let c1 = (p - 1.0) * (0.5 * inv_p);
+        let c2 = (p - 1.0) * (2.0 * p - 1.0) * (inv_p * inv_p * (1.0 / 6.0));
         return vp * inv_p * (1.0 + vp * (c1 + vp * c2));
     }
     return 1.0 - safe_pow_pos(max(1.0 - vp, 0.0), inv_p);
@@ -269,8 +269,12 @@ fn dash_1d_cov(
     end_phase: f32,
 ) -> f32 {
     let g = max(grad_s, 1e-4);
-    let n_full = floor(g / period);
-    let rem = g - n_full * period;
+    let full_periods = floor(total_perim / period);
+    let total_on_len = full_periods * dash_len + min(end_phase, dash_len);
+    let n_revs = floor(g / total_perim);
+    let g_rem = g - n_revs * total_perim;
+    let n_full = floor(g_rem / period);
+    let rem = g_rem - n_full * period;
     let half_w = 0.5 * rem;
     let s = clamp(s_val, 0.0, total_perim);
     let q0 = s - half_w;
@@ -317,7 +321,7 @@ fn dash_1d_cov(
         }
         acc = acc + max(min(q1, b) - max(q0, a), 0.0);
     }
-    return clamp((n_full * dash_len + acc) / g, 0.0, 1.0);
+    return clamp((n_revs * total_on_len + n_full * dash_len + acc) / g, 0.0, 1.0);
 }
 
 fn safe_atan2(dy: f32, dx: f32) -> f32 {

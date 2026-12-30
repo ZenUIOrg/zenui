@@ -782,13 +782,15 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         if force_tier1 {
             app.mount(|| {
                 view! {
-                    <view style="width: 470px; height: 320px; background-color: #ffffff; position: relative">
+                    <view style="width: 470px; height: 475px; background-color: #ffffff; position: relative">
                         <view style="position: absolute; left: 10px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: bevel; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
                         <view style="position: absolute; left: 165px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: superellipse(0.5); background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
                         <view style="position: absolute; left: 320px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
                         <view style="position: absolute; left: 10px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: superellipse(3); background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
                         <view style="position: absolute; left: 165px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 70px / 32px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
                         <view style="position: absolute; left: 320px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 80px 0px 80px 0px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        <view style="position: absolute; left: 10px; top: 320px; width: 100px; height: 100px; box-sizing: border-box; border: 10px dashed #000000; border-radius: 80px 0px 80px 0px; corner-shape: bevel; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        <view style="position: absolute; left: 130px; top: 320px; width: 40px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
                     </view>
                 }
             })
@@ -796,13 +798,15 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         } else {
             app.mount(|| {
                 view! {
-                    <view style="width: 470px; height: 320px; background-color: #ffffff; position: relative">
+                    <view style="width: 470px; height: 475px; background-color: #ffffff; position: relative">
                         <view style="position: absolute; left: 10px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: bevel" />
                         <view style="position: absolute; left: 165px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: superellipse(0.5)" />
                         <view style="position: absolute; left: 320px; top: 10px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: squircle" />
                         <view style="position: absolute; left: 10px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 40px; corner-shape: superellipse(3)" />
                         <view style="position: absolute; left: 165px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 70px / 32px; corner-shape: squircle" />
                         <view style="position: absolute; left: 320px; top: 165px; width: 140px; height: 140px; box-sizing: border-box; border: 12px dashed #000000; border-radius: 80px 0px 80px 0px; corner-shape: squircle" />
+                        <view style="position: absolute; left: 10px; top: 320px; width: 100px; height: 100px; box-sizing: border-box; border: 10px dashed #000000; border-radius: 80px 0px 80px 0px; corner-shape: bevel" />
+                        <view style="position: absolute; left: 130px; top: 320px; width: 40px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px" />
                     </view>
                 }
             })
@@ -812,14 +816,14 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         let mut cache = SceneCache::new();
         let sc = Scene::build_cached(
             &snap,
-            Viewport::new(470.0, 320.0, scale).expect("vp"),
+            Viewport::new(470.0, 475.0, scale).expect("vp"),
             &white_env(),
             &InteractionPaths::default(),
             &mut cache,
         )
         .expect("scene");
         let pw = (470.0 * scale).round() as u16;
-        let ph = (320.0 * scale).round() as u16;
+        let ph = (475.0 * scale).round() as u16;
         let (rgba, r) = render_rgba_with_stats(&ctx, &sc, pw, ph);
         let strips = r.last_sparse_strip_count();
         drop(r);
@@ -831,24 +835,30 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         let (t1, s1) = run_scene(true, scale);
         assert_eq!(
             s0, 0,
-            "all 6 convex elliptical/superellipse/mixed-sharp dashed cards at {scale}x must stay pure Tier-0 SDF (0 sparse strips)"
+            "all 8 convex elliptical/superellipse/diagonal-leaf/zero-inner-r dashed cards at {scale}x must stay pure Tier-0 SDF (0 sparse strips)"
         );
         assert!(
             s1 > 0,
-            "backdrop-filter forced parity reference at {scale}x must execute via Tier-1A SparseStrips"
+            "linear-gradient forced parity reference at {scale}x must execute via Tier-1A SparseStrips"
         );
         let pw = (470.0 * scale).round() as usize;
-        let ph = (320.0 * scale).round() as usize;
+        let ph = (475.0 * scale).round() as usize;
         let mut max_diff = 0u8;
         let mut worst_xy = (0usize, 0usize);
         let mut flips_ge128 = 0usize;
         let mut interior_mismatches = 0usize;
         let mut edge_gt28 = 0usize;
+        let mut ink_pixels = 0usize;
+        let mut per_card_gt28 = [0usize; 8];
+        let mut per_card_max = [0u8; 8];
         for y in 1..(ph - 1) {
             for x in 1..(pw - 1) {
                 let off = (y * pw + x) * 4;
                 let a = t0[off];
                 let b = t1[off];
+                if b < 128 {
+                    ink_pixels += 1;
+                }
                 let d = a.abs_diff(b);
                 if d > max_diff {
                     max_diff = d;
@@ -859,6 +869,35 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
                 }
                 if d > 28 {
                     edge_gt28 += 1;
+                }
+                let lx = (x as f32) / scale;
+                let ly = (y as f32) / scale;
+                let ci = if ly < 160.0 {
+                    if lx < 160.0 {
+                        0
+                    } else if lx < 315.0 {
+                        1
+                    } else {
+                        2
+                    }
+                } else if ly < 315.0 {
+                    if lx < 160.0 {
+                        3
+                    } else if lx < 315.0 {
+                        4
+                    } else {
+                        5
+                    }
+                } else if lx < 120.0 {
+                    6
+                } else {
+                    7
+                };
+                if d > per_card_max[ci] {
+                    per_card_max[ci] = d;
+                }
+                if d > 28 {
+                    per_card_gt28[ci] += 1;
                 }
                 // 非 1px 抗锯齿边缘（`t1` 3×3 邻域全实墨 `0` 或全白隙 `255`）须逐像素 0 LSB 一致。
                 let all_same_solid = (b == 0 || b == 255)
@@ -873,21 +912,63 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
                 }
             }
         }
+        assert!(
+            ink_pixels > 5_000,
+            "parity scene at {scale}x must render substantial border ink (got {ink_pixels})"
+        );
         // Tier-0 解析 SDF + Steiner 弧长与 Tier-1A 凸环切片 + `vello_cpu` 0.25px 弦高扁平化在全图
-        // 6 张卡片上零相位跳变、非边缘像素 0 LSB 一致、绝大多数边缘差 <= 28 LSB（仅少数虚线切口与曲线交汇的
-        // 2D 拐角像素受可分离乘积 `cov_ring * dash_1d_cov` 理论上限 0.25 约束，<= 66 LSB）。
+        // 8 张卡片上零相位跳变、非边缘像素 0 LSB 一致；`r = 20` 整圆（卡片 8）因 `vello_cpu` 单段
+        // 90° 三次贝塞尔 0.25px 弦高扁平化在圆周处存在约 0.20px (<= 55 LSB) 固有边缘差，其余 7 张
+        // 卡片绝大多数边缘差 <= 28 LSB（仅少数虚线切口与曲线交汇 2D 拐角受可分离乘积 0.25 约束，<= 66 LSB）。
         assert_eq!(
             flips_ge128, 0,
-            "Tier-0 vs Tier-1A at {scale}x had {flips_ge128} dash/gap flips (worst={max_diff} at {worst_xy:?})"
+            "Tier-0 vs Tier-1A at {scale}x had {flips_ge128} dash/gap flips (worst={max_diff} at {worst_xy:?}, per_card_max={per_card_max:?})"
         );
         assert_eq!(
             interior_mismatches, 0,
-            "Tier-0 vs Tier-1A at {scale}x had {interior_mismatches} interior (non-AA-edge) pixel mismatches"
+            "Tier-0 vs Tier-1A at {scale}x had {interior_mismatches} interior (non-AA-edge) pixel mismatches (per_card_max={per_card_max:?})"
         );
+        let non_circle_gt28: usize = per_card_gt28[..7].iter().sum();
         assert!(
-            edge_gt28 <= 16 && max_diff <= 66,
-            "Tier-0 vs Tier-1A dashed superellipse edge AA at {scale}x drifted: max_diff={max_diff} at {worst_xy:?}, edge_gt28={edge_gt28}"
+            non_circle_gt28 <= 20 && max_diff <= 66,
+            "Tier-0 vs Tier-1A dashed superellipse edge AA at {scale}x drifted: max_diff={max_diff} at {worst_xy:?}, per_card_gt28={per_card_gt28:?}, per_card_max={per_card_max:?}, total_gt28={edge_gt28}"
         );
+    }
+
+    // 混合尖圆角在退化 `oh == 2w` / `ow == 2w` 时须拒绝 Tier-0 并统一落入 Tier-1A，保证零相位分叉。
+    {
+        let mut app = Runtime::new();
+        app.mount(|| {
+            view! {
+                <view style="width: 240px; height: 100px; background-color: #ffffff; position: relative">
+                    <view style="position: absolute; left: 10px; top: 10px; width: 200px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px 0px 0px 0px" />
+                    <view style="position: absolute; left: 10px; top: 55px; width: 40px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px 0px 0px 0px" />
+                </view>
+            }
+        })
+        .expect("mount mixed slit guard");
+        let snap = app.presentation().expect("snap");
+        let mut cache = SceneCache::new();
+        let sc = Scene::build_cached(
+            &snap,
+            Viewport::new(240.0, 100.0, 1.0).expect("vp"),
+            &white_env(),
+            &InteractionPaths::default(),
+            &mut cache,
+        )
+        .expect("scene");
+        let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 240, 100);
+        assert!(
+            r.last_sparse_strip_count() > 0,
+            "mixed sharp+curved boxes with oh == 2w or ow == 2w must route to Tier-1A instead of diverging on Tier-0"
+        );
+        // `200×40 w=20 TL=20 round` 在 `(115, 30)` 处于 Tier-1A 活跃实线内（屏幕坐标 `(125, 40)`）。
+        let off = (40 * 240 + 125) * 4;
+        assert_eq!(
+            rgba[off], 0,
+            "mixed sharp+curved oh == 2w bottom border active dash must be solid black via Tier-1A"
+        );
+        drop(r);
     }
 
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);

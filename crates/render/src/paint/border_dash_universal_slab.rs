@@ -203,6 +203,56 @@ fn split_cubic(cb: CubicBez, t: f64) -> (CubicBez, CubicBez) {
     )
 }
 
+#[inline]
+fn segment_intersects_rect(a: Pt2, b: Pt2, r: KurboRect) -> bool {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, a.x - r.x0),
+        (dx, r.x1 - a.x),
+        (-dy, a.y - r.y0),
+        (dy, r.y1 - a.y),
+    ] {
+        if p.abs() <= 1e-15 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return false;
+                }
+                t0 = t0.max(t);
+            } else {
+                if t < t0 {
+                    return false;
+                }
+                t1 = t1.min(t);
+            }
+        }
+    }
+    t0 <= t1
+}
+
+/// 当曲线本体不与 `vis` 相交但其直弦 `p0 -> p3` 穿过 `vis` 时，二分至每段直弦均严格绕开 `vis`，
+/// 防止圆弧/弦弓形切片穿过视口造成内孔假阳性带或吞没视口内有效边框。
+fn push_cubic_avoiding_vis(cb: CubicBez, vis: KurboRect, depth: u32, dst: &mut Vec<Pt2>) {
+    let p0 = Pt2::new(cb.p0.x, cb.p0.y);
+    let p3 = Pt2::new(cb.p3.x, cb.p3.y);
+    if depth >= 24 || !segment_intersects_rect(p0, p3, vis) {
+        if dst.last().is_none_or(|last| last.dist2(p3) > 1e-14) {
+            dst.push(p3);
+        }
+        return;
+    }
+    let (l, r) = split_cubic(cb, 0.5);
+    push_cubic_avoiding_vis(l, vis, depth + 1, dst);
+    push_cubic_avoiding_vis(r, vis, depth + 1, dst);
+}
+
 /// 将带圆角/超椭圆的矩形按顺时针扁平化为闭合多边形（支持超大盒局部视口裁剪与原点平移）。
 pub(super) fn flatten_rounded_rect_poly(
     rect: KurboRect,
@@ -257,7 +307,7 @@ pub(super) fn flatten_rounded_rect_poly(
                     return;
                 }
             }
-            push_pt(dst, Pt2::new(cb.p3.x, cb.p3.y));
+            push_cubic_avoiding_vis(cb, vis, 0, dst);
         } else {
             let mut tmp = Vec::new();
             flatten_cubic(cb, tol, &mut tmp);

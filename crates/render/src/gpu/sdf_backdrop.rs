@@ -105,6 +105,8 @@ pub(super) fn can_lower_sdf_dashed_ring(
     let ih = (oh - 2.0 * w0).max(0.0);
     let mut irx = [0.0_f32; 4];
     let mut iry = [0.0_f32; 4];
+    let mut sharp_cnt = 0u8;
+    let mut curved_cnt = 0u8;
     for i in 0..4 {
         let rx = phys_rx[i];
         let ry = phys_ry[i];
@@ -112,10 +114,8 @@ pub(super) fn can_lower_sdf_dashed_ring(
         if !rx.is_finite() || !ry.is_finite() || !p.is_finite() || rx > 4096.0 || ry > 4096.0 {
             return false;
         }
-        if rx <= 1e-6 && ry <= 1e-6 {
-            continue;
-        }
-        if p <= 0.5 {
+        if (rx <= 1e-6 && ry <= 1e-6) || p <= 0.5 {
+            sharp_cnt += 1;
             continue;
         }
         if !(1.0 - 1e-4..=8.0 + 1e-4).contains(&p) {
@@ -142,6 +142,7 @@ pub(super) fn can_lower_sdf_dashed_ring(
             if x_in.max(y_in) > 1e-3 {
                 return false;
             }
+            curved_cnt += 1;
             continue;
         }
         if x_in.max(y_in) > 100.0 * x_in.min(y_in) {
@@ -149,6 +150,12 @@ pub(super) fn can_lower_sdf_dashed_ring(
         }
         irx[i] = x_in;
         iry[i] = y_in;
+        curved_cnt += 1;
+    }
+    // 退化内孔（`ow == 2w` 或 `oh == 2w`）仅当四角全尖角或全曲线角时与 Tier-1A 同构，
+    // 混排尖角+曲线角交由 Tier-1A（`HSeg`/`VSeg`/`Point` 态），杜绝尖角斜切与 Steiner 弧长分叉。
+    if (iw <= 1e-4 || ih <= 1e-4) && sharp_cnt != 4 && curved_cnt != 4 {
+        return false;
     }
     if irx[0] + irx[1] > iw + 1e-4
         || irx[3] + irx[2] > iw + 1e-4

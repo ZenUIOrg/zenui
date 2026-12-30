@@ -174,16 +174,19 @@ fn build_ring_pieces(
     let half = 0.5 * w;
 
     // 1. 收集外轮廓原始顺时针段（跳过由 `use_sharp_miter` 接管的 `[0, w]^2` 外直角段）。
-    let mut raw_segs: Vec<(CubicBez, bool, Option<usize>)> = Vec::with_capacity(92);
-    let push_line =
-        |dst: &mut Vec<(CubicBez, bool, Option<usize>)>, a: KurboPoint, b: KurboPoint| {
-            if a.distance(b) > 1e-12 {
-                let c1 = a.lerp(b, 1.0 / 3.0);
-                let c2 = a.lerp(b, 2.0 / 3.0);
-                dst.push((CubicBez::new(a, c1, c2, b), true, None));
-            }
-        };
-    let push_corner_raw = |dst: &mut Vec<(CubicBez, bool, Option<usize>)>, k: usize| {
+    //    元组第 4 项记录归属外角编号（`Some(k)` 表示来自角 `k` 外曲线，`None` 表示直边）。
+    let mut raw_segs: Vec<(CubicBez, bool, Option<usize>, Option<usize>)> = Vec::with_capacity(92);
+    let push_line = |dst: &mut Vec<(CubicBez, bool, Option<usize>, Option<usize>)>,
+                     a: KurboPoint,
+                     b: KurboPoint| {
+        if a.distance(b) > 1e-12 {
+            let c1 = a.lerp(b, 1.0 / 3.0);
+            let c2 = a.lerp(b, 2.0 / 3.0);
+            dst.push((CubicBez::new(a, c1, c2, b), true, None, None));
+        }
+    };
+    let push_corner_raw = |dst: &mut Vec<(CubicBez, bool, Option<usize>, Option<usize>)>,
+                           k: usize| {
         if use_sharp_miter[k] {
             // 占位标记：稍后替换为 `SharpHalf` 对。
             let dummy = CubicBez::new(
@@ -192,7 +195,7 @@ fn build_ring_pieces(
                 KurboPoint::ZERO,
                 KurboPoint::ZERO,
             );
-            dst.push((dummy, true, Some(k)));
+            dst.push((dummy, true, Some(k), Some(k)));
             return;
         }
         if is_sharp_corner(outer_clamped, k) {
@@ -201,7 +204,7 @@ fn build_ring_pieces(
         }
         for cb in corner_shape_cubics(outer_rect, outer_clamped, k) {
             if cb.p0.distance(cb.p3) > 1e-12 {
-                dst.push((cb, false, None));
+                dst.push((cb, false, None, Some(k)));
             }
         }
     };
@@ -296,21 +299,38 @@ fn build_ring_pieces(
         }
     }
 
-    // 3. 沿分界线细分所有非占位外段，并把超过 `s = 0` 锚点之前的顶侧片段旋转至环首。
-    //    具体而言：若 TL 曲线（如椭圆微角 `R=(40, 12)`）越过 `x = x_start`，其落在 `x > x_start` 的
-    //    子段已属于顶边带（`LoopEdge(0)`），旋转到最前面后与 `s = 0` 锚点严丝合缝。
+    // 3. 沿分界线细分所有非占位外段，并把 `s = 0` 环首旋转对齐。
+    //    在 `Loop` 态中，外角 `k` 仅按自身及相邻角的分界线切分（跳过对角 `(k + 2) & 3` 的角框线），
+    //    并把 `owner_corner` 传入 `classify_mid_target` 结合精确内曲线外侧余量杜绝任何对角劫持。
     let mut split_items: Vec<RawRingItem> = Vec::with_capacity(raw_segs.len() + 24);
-    for (cb, is_line, sharp_k) in raw_segs {
+    let mut x_local = Vec::with_capacity(4);
+    let mut y_local = Vec::with_capacity(4);
+    for (cb, is_line, sharp_k, owner_corner) in raw_segs {
         if let Some(k) = sharp_k {
             split_items.push(RawRingItem::Sharp(k));
         } else {
-            for (sub, sub_line) in split_outer_cubic_by_lines(cb, is_line, &x_splits, &y_splits) {
+            let (xs, ys): (&[f64], &[f64]) = match (hull, owner_corner) {
+                (InnerHull::Loop { .. }, Some(c)) if x_splits.len() == 4 && y_splits.len() == 4 => {
+                    let opp = (c + 2) & 3;
+                    x_local.clear();
+                    y_local.clear();
+                    for idx in 0..4 {
+                        if idx != opp {
+                            x_local.push(x_splits[idx]);
+                            y_local.push(y_splits[idx]);
+                        }
+                    }
+                    (&x_local, &y_local)
+                }
+                _ => (&x_splits, &y_splits),
+            };
+            for (sub, sub_line) in split_outer_cubic_by_lines(cb, is_line, xs, ys) {
                 let mid = if sub_line {
                     sub.p0.lerp(sub.p3, 0.5)
                 } else {
                     sub.eval(0.5)
                 };
-                let target = classify_mid_target(hull, mid);
+                let target = classify_mid_target(hull, mid, owner_corner);
                 split_items.push(RawRingItem::Seg(sub, sub_line, target));
             }
         }
@@ -471,133 +491,89 @@ enum RawRingItem {
 }
 
 /// 定位 `s = 0`（顶法向 `-π/2` 起点）在 `split_items` 中的起始下标。
+///
+/// 任意凸外轮廓在 4 种 `InnerHull` 态下按顺时针均对应严格单调非降的循环区域秩 `0..R`；
+/// 在唯一循环回绕跃降 `rank[prev] > rank[i]` 处切开旋转，即可保证哪怕椭圆微角 TL 越过
+/// `LoopEdge(0)` 一直侵入 `LoopCorner(1)`（或 `HSegPart(1)` / `VSegPart(1)`），旋转后的
+/// `pieces` 与内链索引 `InnerHit.seg_idx` 仍全局单调非降。
 fn find_zero_phase_start(items: &[RawRingItem], hull: &InnerHull) -> usize {
-    if items.is_empty() {
+    let n = items.len();
+    if n <= 1 {
         return 0;
     }
-    match hull {
-        InnerHull::Loop { .. } => {
-            // 1. 若 TL 椭圆微角（如 `R=(40, 12), w=20`）后半段落在顶边带 `LoopEdge(0)`，须将它们旋回环首。
-            let mut tail = items.len();
-            while tail > 0 {
-                if let RawRingItem::Seg(_, _, InnerTarget::LoopEdge(0)) = items[tail - 1] {
-                    tail -= 1;
+    let item_rank = |item: &RawRingItem| -> u8 {
+        match (hull, item) {
+            (InnerHull::Loop { .. }, RawRingItem::Sharp(k)) => match *k {
+                1 => 1,
+                2 => 3,
+                3 => 5,
+                _ => 7,
+            },
+            (InnerHull::Loop { .. }, RawRingItem::Seg(_, _, target)) => match *target {
+                InnerTarget::LoopEdge(0) => 0,
+                InnerTarget::LoopCorner(1) => 1,
+                InnerTarget::LoopEdge(1) => 2,
+                InnerTarget::LoopCorner(2) => 3,
+                InnerTarget::LoopEdge(2) => 4,
+                InnerTarget::LoopCorner(3) => 5,
+                InnerTarget::LoopEdge(3) => 6,
+                InnerTarget::LoopCorner(0) => 7,
+                _ => 0,
+            },
+            (InnerHull::HSeg { .. }, RawRingItem::Seg(_, _, InnerTarget::HSegPart(part))) => {
+                (*part as u8).min(3)
+            }
+            (InnerHull::VSeg { x_mid, .. }, RawRingItem::Seg(cb, is_line, target)) => match *target
+            {
+                InnerTarget::VSegPart(0) => {
+                    let mid = if *is_line {
+                        cb.p0.lerp(cb.p3, 0.5)
+                    } else {
+                        cb.eval(0.5)
+                    };
+                    if mid.x >= *x_mid { 0 } else { 4 }
+                }
+                InnerTarget::VSegPart(1) => 1,
+                InnerTarget::VSegPart(2) => 2,
+                InnerTarget::VSegPart(3) => 3,
+                _ => 0,
+            },
+            (InnerHull::Point { center }, RawRingItem::Seg(cb, is_line, _)) => {
+                let mid = if *is_line {
+                    cb.p0.lerp(cb.p3, 0.5)
                 } else {
-                    break;
+                    cb.eval(0.5)
+                };
+                if mid.x >= center.x && mid.y <= center.y {
+                    0
+                } else if mid.x >= center.x {
+                    1
+                } else if mid.y >= center.y {
+                    2
+                } else {
+                    3
                 }
             }
-            if tail < items.len() {
-                return tail;
-            }
-            // 2. 若 `p < 2`（如 `bevel`，`w + irx[0] > R_x`）导致顶外边前端仍落于 TL 内角法向锥 `LoopCorner(0)`，
-            //    须跳过这些前端片段将其旋至环尾，使 `s = 0` 严格对齐内切点 `x = ix0 + irx[0]`。
-            let mut head = 0usize;
-            while head < items.len() {
-                if let RawRingItem::Seg(_, _, InnerTarget::LoopCorner(0)) = items[head] {
-                    head += 1;
-                } else {
-                    break;
-                }
-            }
-            if head < items.len() { head } else { 0 }
+            _ => 0,
         }
-        InnerHull::HSeg { .. } => {
-            let mut tail = items.len();
-            while tail > 0 {
-                if let RawRingItem::Seg(_, _, InnerTarget::HSegPart(0)) = items[tail - 1] {
-                    tail -= 1;
-                } else {
-                    break;
-                }
+    };
+
+    let mut best_idx = 0usize;
+    let mut best_key = (u8::MAX, 0u8);
+    let mut found_drop = false;
+    for i in 0..n {
+        let prev_r = item_rank(&items[(i + n - 1) % n]);
+        let cur_r = item_rank(&items[i]);
+        if prev_r > cur_r {
+            let key = (cur_r, u8::MAX - prev_r);
+            if !found_drop || key < best_key {
+                found_drop = true;
+                best_key = key;
+                best_idx = i;
             }
-            if tail < items.len() {
-                return tail;
-            }
-            let mut head = 0usize;
-            while head < items.len() {
-                if let RawRingItem::Seg(_, _, InnerTarget::HSegPart(3)) = items[head] {
-                    head += 1;
-                } else {
-                    break;
-                }
-            }
-            if head < items.len() { head } else { 0 }
-        }
-        InnerHull::VSeg { x_mid, .. } => {
-            // 垂直缝顶端点右半（`x >= x_mid`）为环首，左半（`x < x_mid`）须归于环尾。
-            let mut tail = items.len();
-            while tail > 0 {
-                if let RawRingItem::Seg(cb, is_line, InnerTarget::VSegPart(0)) = items[tail - 1] {
-                    let mid = if is_line {
-                        cb.p0.lerp(cb.p3, 0.5)
-                    } else {
-                        cb.eval(0.5)
-                    };
-                    if mid.x >= *x_mid {
-                        tail -= 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            if tail < items.len() {
-                return tail;
-            }
-            let mut head = 0usize;
-            while head < items.len() {
-                if let RawRingItem::Seg(cb, is_line, InnerTarget::VSegPart(0)) = items[head] {
-                    let mid = if is_line {
-                        cb.p0.lerp(cb.p3, 0.5)
-                    } else {
-                        cb.eval(0.5)
-                    };
-                    if mid.x < *x_mid {
-                        head += 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            if head < items.len() { head } else { 0 }
-        }
-        InnerHull::Point { center } => {
-            // 中心单点态：顶中线 `x >= cx, y <= cy`（法向 `-π/2`）起顺时针，`x < cx, y <= cy` 归于环尾。
-            let mut tail = items.len();
-            while tail > 0 {
-                if let RawRingItem::Seg(cb, is_line, InnerTarget::PointCenter) = items[tail - 1] {
-                    let mid = if is_line {
-                        cb.p0.lerp(cb.p3, 0.5)
-                    } else {
-                        cb.eval(0.5)
-                    };
-                    if mid.x >= center.x && mid.y <= center.y {
-                        tail -= 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            if tail < items.len() {
-                return tail;
-            }
-            let mut head = 0usize;
-            while head < items.len() {
-                if let RawRingItem::Seg(cb, is_line, InnerTarget::PointCenter) = items[head] {
-                    let mid = if is_line {
-                        cb.p0.lerp(cb.p3, 0.5)
-                    } else {
-                        cb.eval(0.5)
-                    };
-                    if mid.x < center.x && mid.y <= center.y {
-                        head += 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            if head < items.len() { head } else { 0 }
         }
     }
+    if found_drop { best_idx } else { 0 }
 }
 
 /// 在单个 `RingPiece::Span` 内单调反求 `s_target ∈ [s0, s1]` 对应的外参数 `t`、外点 `P` 与内命中 `InnerHit`。
@@ -1258,8 +1234,9 @@ pub(super) fn build_convex_dashed_ring_path(
         }
     }
 
-    // 2. 全圈仅一段实线（`total_len <= dash_on`）：发射完整闭合环带（外 CW + 内 CCW）。
-    if total_len <= dash_on + 1e-9 {
+    // 2. 全圈仅一段实线（`total_len <= dash_on + 1e-4`，与 Tier-0 接缝容差对齐）：
+    //    发射完整闭合环带（外 CW + 内 CCW），同时杜绝 `last_k == 0` 触发 `seam_fused` 重复描边。
+    if total_len <= dash_on + 1e-4 {
         return Some(build_solid_convex_ring_path(
             outer_rect,
             outer_clamped,
@@ -1269,8 +1246,8 @@ pub(super) fn build_convex_dashed_ring_path(
 
     // 3. 枚举全部与 `vis_ranges` 相交的活跃实线段（含 `seam_fused` 跨 `s = 0` 合并）。
     let end_phase = total_len.rem_euclid(dash_period);
-    let seam_fused = end_phase > 1e-6 && end_phase <= dash_on + 1e-6;
     let last_k = ((total_len - 1e-9) / dash_period).floor().max(0.0) as u64;
+    let seam_fused = last_k > 0 && end_phase > 1e-4 && end_phase <= dash_on + 1e-4;
     let mut emitted_dashes = 0usize;
     let mut path = BezPath::new();
 

@@ -390,6 +390,21 @@ fn tier1a_all_four_regimes_sharp_miter_and_huge_33m_boxes() {
         "huge circular squircle must stay bounded and non-empty, got {} elements",
         p_huge_circ.elements().len()
     );
+    // 确认超大圆角视口内确实在环带实墨处落墨且在远离曲线的孔内深处严格为 0。
+    let huge_circ_has_ink = (0..40).any(|i| {
+        let x = 2_669_020.0 + (i as f64) * 18.0;
+        let y = 2_669_580.0 - (i as f64) * 14.0;
+        p_huge_circ.winding((x, y).into()) == 1
+    });
+    assert!(
+        huge_circ_has_ink,
+        "huge circular squircle viewport must contain active winding==1 ink"
+    );
+    assert_eq!(
+        p_huge_circ.winding((2_669_750.0, 2_669_550.0).into()),
+        0,
+        "deep interior hole in huge circular squircle viewport must stay 0"
+    );
 
     let p_huge_ellip = build_dashed_path(
         33_554_432.0,
@@ -403,6 +418,186 @@ fn tier1a_all_four_regimes_sharp_miter_and_huge_33m_boxes() {
         !p_huge_ellip.elements().is_empty() && p_huge_ellip.elements().len() < 4_000,
         "huge elliptical squircle must stay bounded and non-empty, got {} elements",
         p_huge_ellip.elements().len()
+    );
+    let huge_ellip_has_ink = (0..40).any(|i| {
+        let x = 100_010.0 + (i as f64) * 18.0;
+        p_huge_ellip.winding((x, 290.0).into()) == 1
+    });
+    assert!(
+        huge_ellip_has_ink,
+        "huge elliptical squircle bottom border in viewport must contain active winding==1 ink"
+    );
+    assert_eq!(
+        p_huge_ellip.winding((100_400.0, 200.0).into()),
+        0,
+        "inner hole of huge elliptical squircle viewport must stay 0"
+    );
+}
+
+#[test]
+fn tier1a_diagonal_leaf_micro_corner_rotation_and_seam_fusion_regressions() {
+    let r = CornerShapeVal::ROUND;
+    let bv = CornerShapeVal::BEVEL;
+    let sq = CornerShapeVal::SQUIRCLE;
+
+    // 1. 对角叶形重叠角框（`TL = BR = (80, 80)`，`round` 与 `bevel`）：BR 不得被 TL 劫持删除。
+    let p_leaf_round = build_dashed_path(
+        100.0,
+        100.0,
+        10.0,
+        [(80.0, 80.0), (0.0, 0.0), (80.0, 80.0), (0.0, 0.0)],
+        CornerShapes::all(r),
+        None,
+    );
+    assert_winding_and_containment(
+        "diag_leaf_round",
+        100.0,
+        100.0,
+        10.0,
+        [(80.0, 80.0), (0.0, 0.0), (80.0, 80.0), (0.0, 0.0)],
+        CornerShapes::all(r),
+        &p_leaf_round,
+        24,
+    );
+
+    let p_leaf_bevel = build_dashed_path(
+        100.0,
+        100.0,
+        10.0,
+        [(80.0, 80.0), (0.0, 0.0), (80.0, 80.0), (0.0, 0.0)],
+        CornerShapes::all(bv),
+        None,
+    );
+    assert_eq!(
+        p_leaf_bevel.winding((56.5, 56.5).into()),
+        1,
+        "diagonal-leaf bevel BR midpoint must stay ON (must not be hijacked by TL)"
+    );
+    assert_winding_and_containment(
+        "diag_leaf_bevel_100",
+        100.0,
+        100.0,
+        10.0,
+        [(80.0, 80.0), (0.0, 0.0), (80.0, 80.0), (0.0, 0.0)],
+        CornerShapes::all(bv),
+        &p_leaf_bevel,
+        24,
+    );
+
+    let p_leaf_bevel_gap = build_dashed_path(
+        130.0,
+        130.0,
+        10.0,
+        [(100.0, 100.0), (0.0, 0.0), (100.0, 100.0), (0.0, 0.0)],
+        CornerShapes::all(bv),
+        None,
+    );
+    assert_eq!(
+        p_leaf_bevel_gap.winding((86.5, 65.5).into()),
+        0,
+        "diagonal-leaf bevel BR OFF gap must stay 0 (no gap fusion from dropped middle arc)"
+    );
+
+    // 2. 椭圆 TL 微角越过 `in_x1 - irx[1]` 进入 `LoopCorner(1)` / `HSegPart(1)`：
+    //    环首旋回 `s = 0` 后严禁内孔反向 `-1` 填满或左侧活跃边框缺口。
+    let p_tl_cross_loop = build_dashed_path(
+        100.0,
+        120.0,
+        20.0,
+        [(85.0, 10.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes::all(r),
+        None,
+    );
+    assert_eq!(
+        p_tl_cross_loop.winding((50.0, 60.0).into()),
+        0,
+        "elliptical TL extending into TR must not invert inner hole winding to -1"
+    );
+    assert_winding_and_containment(
+        "tl_cross_loop_100x120",
+        100.0,
+        120.0,
+        20.0,
+        [(85.0, 10.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes::all(r),
+        &p_tl_cross_loop,
+        24,
+    );
+
+    let p_tl_cross_sq = build_dashed_path(
+        100.0,
+        100.0,
+        20.0,
+        [(60.0, 10.0), (40.0, 40.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes {
+            top_left: sq,
+            top_right: bv,
+            bottom_right: r,
+            bottom_left: r,
+        },
+        None,
+    );
+    assert_eq!(
+        p_tl_cross_sq.winding((15.0, 50.0).into()),
+        1,
+        "active left border must not be chopped when TL extends past TR bevel anchor"
+    );
+    assert_eq!(p_tl_cross_sq.winding((50.0, 50.0).into()), 0);
+
+    let p_tl_cross_hseg = build_dashed_path(
+        120.0,
+        40.0,
+        20.0,
+        [(110.0, 10.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes::all(r),
+        None,
+    );
+    // 正确旋回 `s = 0`（顶边 `x = 20`）后：顶边 `[0, 80]`、右扇 `[80, 111.42]`、底边 `[111.42, 191.42]`、
+    // 左扇 `[191.42, 222.83]`。实线 `k=1` `[100, 160]` 覆盖底边 `(60, 25)`，`(28, 25)` 落于间隙 `[160, 200]`。
+    assert_eq!(
+        p_tl_cross_hseg.winding((50.0, 10.0).into()),
+        1,
+        "HSeg elliptical TL extending past x_max must keep top dash k=0 active"
+    );
+    assert_eq!(
+        p_tl_cross_hseg.winding((60.0, 25.0).into()),
+        1,
+        "HSeg elliptical TL extending past x_max must preserve active bottom border dash k=1"
+    );
+    assert_eq!(
+        p_tl_cross_hseg.winding((28.0, 25.0).into()),
+        0,
+        "HSeg bottom border gap [160, 200] must remain 0 after zero-phase rotation"
+    );
+    assert_winding_and_containment(
+        "tl_cross_hseg_120x40",
+        120.0,
+        40.0,
+        20.0,
+        [(110.0, 10.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes::all(r),
+        &p_tl_cross_hseg,
+        20,
+    );
+
+    // 3. `total_len` 紧贴 `dash_on` 上界（`last_k == 0`）：归入整圈实心环，`winding` 恒为 1（杜绝双描边 `winding == 2`）。
+    let p_tiny_seam = build_dashed_path(
+        30.000_000_1,
+        40.0,
+        20.0,
+        [(0.0, 0.0); 4],
+        CornerShapes::all(r),
+        None,
+    );
+    assert_winding_and_containment(
+        "tiny_seam_last_k_zero",
+        30.000_000_1,
+        40.0,
+        20.0,
+        [(0.0, 0.0); 4],
+        CornerShapes::all(r),
+        &p_tiny_seam,
+        16,
     );
 }
 
@@ -662,6 +857,241 @@ fn tier1b_all_historical_killer_reproducers_zero_bleed_and_zero_holes() {
         !p_33m_mixed.elements().is_empty() && p_33m_mixed.elements().len() < 8_000,
         "scrolled 33.5M mixed ring must stay fast and bounded, got {} elements",
         p_33m_mixed.elements().len()
+    );
+    let mixed_33m_has_ink = (0..40).any(|i| {
+        let x = 2_669_010.0 + (i as f64) * 18.0;
+        p_33m_mixed.winding((x, 270.0).into()) == 1
+    });
+    assert!(
+        mixed_33m_has_ink,
+        "scrolled 33.5M mixed ring bottom border in viewport must contain active winding==1 ink"
+    );
+    assert_eq!(
+        p_33m_mixed.winding((2_669_400.0, 150.0).into()),
+        0,
+        "scrolled 33.5M mixed ring inner hole must stay 0"
+    );
+}
+
+#[test]
+fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
+    let r = CornerShapeVal::ROUND;
+    let nt = CornerShapeVal::NOTCH;
+    let sc = CornerShapeVal::SCOOP;
+    let bv = CornerShapeVal::BEVEL;
+
+    // 统计路径各闭合子轮廓的面积（用于校验 1-不规则 BSW 闭环零退化内部细缝）。
+    let subpath_areas = |path: &BezPath| -> Vec<f64> {
+        let mut areas = Vec::new();
+        let mut cur: Vec<KurboPoint> = Vec::new();
+        let flush = |pts: &mut Vec<KurboPoint>, dst: &mut Vec<f64>| {
+            if pts.len() >= 3 {
+                let mut a2 = 0.0_f64;
+                for i in 0..pts.len() {
+                    let p = pts[i];
+                    let q = pts[(i + 1) % pts.len()];
+                    a2 += p.x * q.y - q.x * p.y;
+                }
+                dst.push(0.5 * a2.abs());
+            }
+            pts.clear();
+        };
+        for el in path.elements() {
+            match *el {
+                PathEl::MoveTo(p) => {
+                    flush(&mut cur, &mut areas);
+                    cur.push(p);
+                }
+                PathEl::LineTo(p) => cur.push(p),
+                PathEl::ClosePath => flush(&mut cur, &mut areas),
+                _ => {}
+            }
+        }
+        flush(&mut cur, &mut areas);
+        areas
+    };
+
+    // 1. 1-不规则 BSW 父边祖先闭包：`180×220 w=40 TL=(160,160) bevel` 严禁产出退化内部细缝轮廓（须恰好 3 个简洁轮廓）。
+    let p_bsw_bevel = build_dashed_path(
+        180.0,
+        220.0,
+        40.0,
+        [(160.0, 160.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes {
+            top_left: bv,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        },
+        None,
+    );
+    let areas_bevel = subpath_areas(&p_bsw_bevel);
+    assert_eq!(
+        areas_bevel.len(),
+        3,
+        "1-irregular BSW closure on 180x220 pierced bevel must produce 3 clean dash contours without T-junction slits, got {areas_bevel:?}"
+    );
+    assert!(
+        areas_bevel.iter().all(|&a| a > 100.0),
+        "no degenerate slit loops allowed in pierced bevel contours: {areas_bevel:?}"
+    );
+
+    // 2. 四角对称 scoop：`200×200 w=30 r=80 scoop` 全部子轮廓均须无退化零面积细缝。
+    let p_bsw_scoop = build_dashed_path(
+        200.0,
+        200.0,
+        30.0,
+        [(80.0, 80.0); 4],
+        CornerShapes::all(sc),
+        None,
+    );
+    let areas_scoop = subpath_areas(&p_bsw_scoop);
+    assert!(!areas_scoop.is_empty());
+    assert!(
+        areas_scoop.iter().all(|&a| a > 10.0),
+        "200x200 scoop must have zero degenerate T-junction slit loops, got {areas_scoop:?}"
+    );
+
+    // 3. 大盒离视口圆弧弦弓形绕行：`10_000×10_000 w=20 TL=(8040,8040) round + BR=(6000,6000) notch`
+    //    视口 `[3600..4400]²` 落于 TL 圆弧直弦 `x + y = 8040` 内侧：BR notch 拐角 `(3990, 3990)`（`s = 11_930`,
+    //    `mod 100 = 30 ∈ [0, 60]`）须完整保留且内孔旧弦带 `(3700, 4350)` / `(4350, 3700)` 严格为 0。
+    let p_lune_1 = build_dashed_path(
+        10_000.0,
+        10_000.0,
+        20.0,
+        [
+            (8_040.0, 8_040.0),
+            (0.0, 0.0),
+            (6_000.0, 6_000.0),
+            (0.0, 0.0),
+        ],
+        CornerShapes {
+            top_left: r,
+            top_right: r,
+            bottom_right: nt,
+            bottom_left: r,
+        },
+        Some(KurboRect::new(3_600.0, 3_600.0, 4_400.0, 4_400.0)),
+    );
+    assert_eq!(
+        p_lune_1.winding((3_990.0, 3_990.0).into()),
+        1,
+        "BR notch elbow inside chord-lune viewport must keep active winding==1"
+    );
+    assert_eq!(
+        p_lune_1.winding((3_700.0, 4_350.0).into()),
+        0,
+        "inner hole must not receive phantom TL chord stripe"
+    );
+    assert_eq!(
+        p_lune_1.winding((4_350.0, 3_700.0).into()),
+        0,
+        "inner hole opposite side must not receive phantom TL chord stripe"
+    );
+
+    // 4. `5000×1000 w=20 TL=(100,100) notch + BR=(4800,950) round` 视口 `[2000..2800, 0..600]`：
+    //    BR 外圆弧弦穿过视口但曲线本身在 `y > 838`，内孔 `(2400, 558)` 须严格为 0。
+    let p_lune_2 = build_dashed_path(
+        5_000.0,
+        1_000.0,
+        20.0,
+        [(100.0, 100.0), (0.0, 0.0), (4_800.0, 950.0), (0.0, 0.0)],
+        CornerShapes {
+            top_left: nt,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        },
+        Some(KurboRect::new(2_000.0, 0.0, 2_800.0, 600.0)),
+    );
+    assert_eq!(
+        p_lune_2.winding((2_400.0, 558.0).into()),
+        0,
+        "off-viewport BR arc chord must not create phantom stripe inside inner hole"
+    );
+
+    // 5. Tier-1B `MAX_BORDER_DASHES` 预算与离屏早退：
+    //    即使 `W = H = 4096 <= 4096` 且 `visible_local_clip = Some(...)`，全盒可见超预算时必须返回 `None` 退化占空比，
+    //    局部小视口受控有界，离屏直接返回空路径。
+    let outer_4k = KurboRect::new(0.0, 0.0, 4096.0, 4096.0);
+    let oc_4k = CornerRadii {
+        tl: (100.0, 100.0),
+        tr: (100.0, 100.0),
+        br: (100.0, 100.0),
+        bl: (100.0, 100.0),
+        shapes: CornerShapes::all(nt),
+    }
+    .clamp_overlap(4096.0, 4096.0);
+    let bw_tiny = 0.01_f64;
+    let half_tiny = 0.5 * bw_tiny;
+    let mid_4k = inset_rect(outer_4k, half_tiny, half_tiny, half_tiny, half_tiny);
+    let mc_4k = oc_4k
+        .inset(half_tiny, half_tiny, half_tiny, half_tiny)
+        .clamp_overlap(mid_4k.width(), mid_4k.height());
+    let inner_4k = inset_rect(outer_4k, bw_tiny, bw_tiny, bw_tiny, bw_tiny);
+    let (ic_4k, _) = oc_4k.inset_clamped(
+        bw_tiny,
+        bw_tiny,
+        bw_tiny,
+        bw_tiny,
+        inner_4k.width(),
+        inner_4k.height(),
+    );
+    let full_vis_over_budget = border_dash_universal::build_universal_dashed_ring_path(
+        outer_4k,
+        oc_4k,
+        mid_4k,
+        mc_4k,
+        inner_4k,
+        ic_4k,
+        bw_tiny,
+        [3.0 * bw_tiny, 2.0 * bw_tiny],
+        5.0 * bw_tiny,
+        PaintScale::uniform(100.0),
+        Some(outer_4k),
+    );
+    assert!(
+        full_vis_over_budget.is_none(),
+        "4096x4096 w=0.01 notch with full visible clip exceeds MAX_BORDER_DASHES and must return None"
+    );
+
+    let small_vis = border_dash_universal::build_universal_dashed_ring_path(
+        outer_4k,
+        oc_4k,
+        mid_4k,
+        mc_4k,
+        inner_4k,
+        ic_4k,
+        bw_tiny,
+        [3.0 * bw_tiny, 2.0 * bw_tiny],
+        5.0 * bw_tiny,
+        PaintScale::uniform(100.0),
+        Some(KurboRect::new(0.0, 0.0, 8.0, 6.0)),
+    )
+    .expect("small local viewport within MAX_BORDER_DASHES must succeed");
+    assert!(
+        small_vis.elements().len() < 4_000,
+        "small local viewport on 4096x4096 w=0.01 notch must stay bounded, got {} elements",
+        small_vis.elements().len()
+    );
+
+    let offscreen = border_dash_universal::build_universal_dashed_ring_path(
+        outer_4k,
+        oc_4k,
+        mid_4k,
+        mc_4k,
+        inner_4k,
+        ic_4k,
+        bw_tiny,
+        [3.0 * bw_tiny, 2.0 * bw_tiny],
+        5.0 * bw_tiny,
+        PaintScale::uniform(100.0),
+        Some(KurboRect::new(5000.0, 5000.0, 5200.0, 5200.0)),
+    )
+    .expect("offscreen clip returns empty path");
+    assert!(
+        offscreen.elements().is_empty(),
+        "offscreen Tier-1B ring must early-return an empty path"
     );
 }
 

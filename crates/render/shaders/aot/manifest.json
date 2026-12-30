@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "c61e03a337078e8253dbd1f31d14978c561c6fdfa057b2715c2e5679d38371d7",
+  "bundle_sha256": "d49af23f2433488623b88c2338696988d999396c1fafb192400643f959af957d",
   "shaders": [
     {
       "name": "clip_mask",
@@ -2331,9 +2331,9 @@
     },
     {
       "name": "sdf_quad_dashed",
-      "wgsl_sha256": "4099e6f0a2960e4d464ef952645c56f5a4331771aa81031035325ca267c58a1f",
-      "hlsl_sha256": "86721d951989c834e416ef65f65800e786f140b8eb75b423f7046faebe4d4025",
-      "artifact_sha256": "2276fe479977ddb48e7b453bc25d32cc52ae92efd3ffceb047146a3714937a00",
+      "wgsl_sha256": "7d54882fa37c3dd1110f4ec0fc4e31478e8bd15c2e7b6397d2d52fbc957d984f",
+      "hlsl_sha256": "af59dd377ca5ad9e0c614a334b195fda6fd3d688ab11178b2336501c7eca4379",
+      "artifact_sha256": "cbdcb824d8d45b483eba45cb60dde9ac7698f718b7f737fc1e89e4d611d865f4",
       "dxil": [
         {
           "stage": "vertex",
@@ -2341,8 +2341,8 @@
           "hlsl_entry": "vs_quad",
           "msl_entry": "vs_quad",
           "path": "dxil/sdf_quad_dashed.vs_quad.dxil",
-          "sha256": "76750e34ac6410318997ff059ad7b0a91ed9a5f5ab5d81270c43ba4419cf6f42",
-          "byte_len": 53000
+          "sha256": "2ff7942839c50a0dae050b84befe9e1dcea147354121ba78e9ef081bff190260",
+          "byte_len": 53008
         },
         {
           "stage": "fragment",
@@ -2350,19 +2350,19 @@
           "hlsl_entry": "fs_quad",
           "msl_entry": "fs_quad",
           "path": "dxil/sdf_quad_dashed.fs_quad.dxil",
-          "sha256": "a3b97198de10ae5ef1d5469577191bf45309c8e5397d86f91092d18f8f825f35",
-          "byte_len": 62674
+          "sha256": "69de1de6a59a51b0c1405cd31a52be65657f4d680c571e22ab210134c80632a2",
+          "byte_len": 62814
         }
       ],
       "msl": {
         "path": "msl/sdf_quad_dashed.msl",
-        "sha256": "d356cb306b275e16ac803e3ccd3bf71ae74809a40591c02b07750cd8dc1454e9",
-        "byte_len": 116766
+        "sha256": "6450b067bf6325cb85e0bb91dae0d5370fc0e20426ca1515d72c7b75e701dde1",
+        "byte_len": 117045
       },
       "spirv": {
         "path": "spv/sdf_quad_dashed.spv",
-        "sha256": "91e4a761fe1c840cfb3e3ae48291a71d00d14f5328ad6a43713e5a1f03187c5d",
-        "byte_len": 117076
+        "sha256": "efc5d14a9ec54105ce20d3898108e287ab51f3a9b2852929bd06af8ec67b56db",
+        "byte_len": 117312
       },
       "bindings": {
         "hlsl": {

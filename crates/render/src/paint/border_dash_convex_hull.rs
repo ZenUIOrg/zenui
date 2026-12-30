@@ -717,7 +717,7 @@ impl InnerHull {
                     let raw = if d.hypot2() > 1e-20 {
                         d.y.atan2(d.x)
                     } else {
-                        0.0
+                        hint_phi
                     };
                     InnerHit {
                         q: v,
@@ -746,7 +746,7 @@ impl InnerHull {
                     let raw = if d.hypot2() > 1e-20 {
                         d.y.atan2(d.x)
                     } else {
-                        PI
+                        hint_phi
                     };
                     InnerHit {
                         q: v,
@@ -775,7 +775,7 @@ impl InnerHull {
                     let raw = if d.hypot2() > 1e-20 {
                         d.y.atan2(d.x)
                     } else {
-                        -FRAC_PI_2
+                        hint_phi
                     };
                     let phi = unwrap_phi_near(raw, hint_phi);
                     let at_end = hint_phi > FRAC_PI_2;
@@ -806,7 +806,7 @@ impl InnerHull {
                     let raw = if d.hypot2() > 1e-20 {
                         d.y.atan2(d.x)
                     } else {
-                        FRAC_PI_2
+                        hint_phi
                     };
                     InnerHit {
                         q: v,
@@ -866,11 +866,66 @@ pub(super) fn split_cubic_de_casteljau(cb: CubicBez, t: f64) -> (CubicBez, Cubic
     )
 }
 
+/// 在内角单调三次贝塞尔链 `segs[start..end]` 上求解 `x == px` 处的精确 `y` 坐标。
+fn eval_inner_corner_y_at_x(segs: &[InnerSeg], start: usize, end: usize, px: f64) -> Option<f64> {
+    for seg in &segs[start..end] {
+        if let Some(t) = solve_monotonic_coord(seg.cubic, px, true) {
+            return Some(seg.eval(t).y);
+        }
+    }
+    None
+}
+
+/// 计算点 `mid` 相对凸内角 `k` 外法向锥的有符号外侧余量（仅在 `mid` 落于角 `k` 包围盒内时调用）。
+///
+/// 返回正值表示严格处于角 `k` 内曲线外侧；负值表示处于内曲线的孔内侧（不可归属角 `k`，
+/// 从而杜绝高曲率/对角叶形重叠角框时 `TL` 劫持 `BR` 或 `TR` 劫持 `BL`）。
+fn loop_corner_exterior_excess(
+    inner_rect: KurboRect,
+    segs: &[InnerSeg],
+    corner_ranges: [(usize, usize); 4],
+    k: usize,
+    mid: KurboPoint,
+) -> f64 {
+    let in_x0 = inner_rect.x0;
+    let in_y0 = inner_rect.y0;
+    let in_x1 = inner_rect.x1;
+    let in_y1 = inner_rect.y1;
+    let (start, end) = corner_ranges[k];
+    let outside_rect = match k {
+        0 => mid.x <= in_x0 + 1e-12 || mid.y <= in_y0 + 1e-12,
+        1 => mid.x >= in_x1 - 1e-12 || mid.y <= in_y0 + 1e-12,
+        2 => mid.x >= in_x1 - 1e-12 || mid.y >= in_y1 - 1e-12,
+        _ => mid.x <= in_x0 + 1e-12 || mid.y >= in_y1 - 1e-12,
+    };
+    if outside_rect || start >= end {
+        return match k {
+            0 => (in_x0 - mid.x).max(0.0) + (in_y0 - mid.y).max(0.0) + 1e-3,
+            1 => (mid.x - in_x1).max(0.0) + (in_y0 - mid.y).max(0.0) + 1e-3,
+            2 => (mid.x - in_x1).max(0.0) + (mid.y - in_y1).max(0.0) + 1e-3,
+            _ => (in_x0 - mid.x).max(0.0) + (mid.y - in_y1).max(0.0) + 1e-3,
+        };
+    }
+    let fallback_y = if k <= 1 { in_y0 } else { in_y1 };
+    let y_curve = eval_inner_corner_y_at_x(segs, start, end, mid.x).unwrap_or(fallback_y);
+    if k <= 1 {
+        y_curve - mid.y
+    } else {
+        mid.y - y_curve
+    }
+}
+
 /// 为子段中点判定所属的 `InnerHull` Voronoi 区域。
-pub(super) fn classify_mid_target(hull: &InnerHull, mid: KurboPoint) -> InnerTarget {
+pub(super) fn classify_mid_target(
+    hull: &InnerHull,
+    mid: KurboPoint,
+    owner_corner: Option<usize>,
+) -> InnerTarget {
     match hull {
         InnerHull::Loop {
             inner_rect,
+            segs,
+            corner_ranges,
             irx,
             iry,
             ..
@@ -879,30 +934,55 @@ pub(super) fn classify_mid_target(hull: &InnerHull, mid: KurboPoint) -> InnerTar
             let in_y0 = inner_rect.y0;
             let in_x1 = inner_rect.x1;
             let in_y1 = inner_rect.y1;
-            if mid.x < in_x0 + irx[0] && mid.y < in_y0 + iry[0] {
-                InnerTarget::LoopCorner(0)
-            } else if mid.x > in_x1 - irx[1] && mid.y < in_y0 + iry[1] {
-                InnerTarget::LoopCorner(1)
-            } else if mid.x > in_x1 - irx[2] && mid.y > in_y1 - iry[2] {
-                InnerTarget::LoopCorner(2)
-            } else if mid.x < in_x0 + irx[3] && mid.y > in_y1 - iry[3] {
-                InnerTarget::LoopCorner(3)
-            } else {
-                // 在四条直边带之间择最近外侧直边（处理退化窄边）。
-                let d_top = if mid.y <= in_y0 { in_y0 - mid.y } else { -1.0 };
-                let d_rgt = if mid.x >= in_x1 { mid.x - in_x1 } else { -1.0 };
-                let d_bot = if mid.y >= in_y1 { mid.y - in_y1 } else { -1.0 };
-                let d_lft = if mid.x <= in_x0 { in_x0 - mid.x } else { -1.0 };
-                let mut best_side = 0usize;
-                let mut best_d = d_top;
-                for (s, d) in [(1, d_rgt), (2, d_bot), (3, d_lft)] {
-                    if d > best_d {
-                        best_d = d;
-                        best_side = s;
-                    }
+            let in_box = [
+                mid.x < in_x0 + irx[0] && mid.y < in_y0 + iry[0],
+                mid.x > in_x1 - irx[1] && mid.y < in_y0 + iry[1],
+                mid.x > in_x1 - irx[2] && mid.y > in_y1 - iry[2],
+                mid.x < in_x0 + irx[3] && mid.y > in_y1 - iry[3],
+            ];
+            let opp_corner = owner_corner.map(|c| (c + 2) & 3);
+            let mut best_k: Option<usize> = None;
+            let mut best_ex = -1e-6_f64;
+            for (k, &inside) in in_box.iter().enumerate() {
+                if !inside || opp_corner == Some(k) {
+                    continue;
                 }
-                InnerTarget::LoopEdge(best_side)
+                let ex = loop_corner_exterior_excess(*inner_rect, segs, *corner_ranges, k, mid);
+                if ex < -1e-6 {
+                    continue;
+                }
+                let better = match best_k {
+                    None => true,
+                    Some(prev) => {
+                        if (ex - best_ex).abs() <= 1e-6 {
+                            owner_corner == Some(k) && owner_corner != Some(prev)
+                        } else {
+                            ex > best_ex
+                        }
+                    }
+                };
+                if better {
+                    best_k = Some(k);
+                    best_ex = ex;
+                }
             }
+            if let Some(k) = best_k {
+                return InnerTarget::LoopCorner(k);
+            }
+            // 在四条直边带之间择最近外侧直边（处理退化窄边）。
+            let d_top = if mid.y <= in_y0 { in_y0 - mid.y } else { -1.0 };
+            let d_rgt = if mid.x >= in_x1 { mid.x - in_x1 } else { -1.0 };
+            let d_bot = if mid.y >= in_y1 { mid.y - in_y1 } else { -1.0 };
+            let d_lft = if mid.x <= in_x0 { in_x0 - mid.x } else { -1.0 };
+            let mut best_side = 0usize;
+            let mut best_d = d_top;
+            for (s, d) in [(1, d_rgt), (2, d_bot), (3, d_lft)] {
+                if d > best_d {
+                    best_d = d;
+                    best_side = s;
+                }
+            }
+            InnerTarget::LoopEdge(best_side)
         }
         InnerHull::HSeg {
             y_mid,

@@ -1829,8 +1829,8 @@ float se_one_minus_u(
 ) {
     float inv_p_2 = 1.0 / p_8;
     if (vp < 0.001) {
-        float c1_2 = (p_8 + 1.0) * (0.5 * inv_p_2);
-        float c2_2 = ((p_8 + 1.0) * ((2.0 * p_8) + 1.0)) * ((inv_p_2 * inv_p_2) * 0.16666667);
+        float c1_2 = (p_8 - 1.0) * (0.5 * inv_p_2);
+        float c2_2 = ((p_8 - 1.0) * ((2.0 * p_8) - 1.0)) * ((inv_p_2 * inv_p_2) * 0.16666667);
         return (vp * inv_p_2) * (1.0 + (vp * (c1_2 + (vp * c2_2))));
     }
     float _e33 = safe_pow_pos(metal::max(1.0 - vp, 0.0), inv_p_2);
@@ -2147,30 +2147,34 @@ float dash_1d_cov(
     bool local_58 = {};
     bool local_59 = {};
     float g_1 = metal::max(grad_s, 0.0001);
-    float n_full = metal::floor(g_1 / period);
-    float rem = g_1 - (n_full * period);
+    float full_periods = metal::floor(total_perim / period);
+    float total_on_len = (full_periods * dash_len) + metal::min(end_phase, dash_len);
+    float n_revs = metal::floor(g_1 / total_perim);
+    float g_rem = g_1 - (n_revs * total_perim);
+    float n_full = metal::floor(g_rem / period);
+    float rem = g_rem - (n_full * period);
     float half_w = 0.5 * rem;
     float s = metal::clamp(s_val, 0.0, total_perim);
     float q0_ = s - half_w;
     float q1_ = s + half_w;
     float k0_ = metal::floor(s / period);
-    uint _e27 = u_vp.params.x;
-    int dk_n = static_cast<int>(metal::min(3u, _e27));
+    uint _e36 = u_vp.params.x;
+    int dk_n = static_cast<int>(metal::min(3u, _e36));
     bool loop_init_13 = true;
     while(true) {
         if (!loop_init_13) {
-            int _e125 = di;
-            di = as_type<int>(as_type<uint>(_e125) + as_type<uint>(1));
+            int _e134 = di;
+            di = as_type<int>(as_type<uint>(_e134) + as_type<uint>(1));
         }
         loop_init_13 = false;
-        int _e32 = di;
-        if (_e32 < dk_n) {
+        int _e41 = di;
+        if (_e41 < dk_n) {
         } else {
             break;
         }
         {
-            int _e34 = di;
-            int dk = as_type<int>(as_type<uint>(_e34) - as_type<uint>(1));
+            int _e43 = di;
+            int dk = as_type<int>(as_type<uint>(_e43) - as_type<uint>(1));
             float k_3 = k0_ + static_cast<float>(dk);
             float k_start = k_3 * period;
             if (k_3 < 0.0) {
@@ -2179,15 +2183,15 @@ float dash_1d_cov(
                     if (!(seam_fused)) {
                         float a_5 = s_last - total_perim;
                         float b_6 = metal::min(s_last + dash_len, total_perim) - total_perim;
-                        float _e56 = acc_1;
-                        acc_1 = _e56 + metal::max(metal::min(q1_, b_6) - metal::max(q0_, a_5), 0.0);
+                        float _e65 = acc_1;
+                        acc_1 = _e65 + metal::max(metal::min(q1_, b_6) - metal::max(q0_, a_5), 0.0);
                     } else {
                         float s_prev = s_last - period;
                         if (s_prev >= -0.0001) {
                             float a_6 = s_prev - total_perim;
                             float b_7 = (s_prev + dash_len) - total_perim;
-                            float _e69 = acc_1;
-                            acc_1 = _e69 + metal::max(metal::min(q1_, b_7) - metal::max(q0_, a_6), 0.0);
+                            float _e78 = acc_1;
+                            acc_1 = _e78 + metal::max(metal::min(q1_, b_7) - metal::max(q0_, a_6), 0.0);
                         }
                     }
                 }
@@ -2199,10 +2203,10 @@ float dash_1d_cov(
                 } else {
                     local_57 = false;
                 }
-                bool _e87 = local_57;
-                if (_e87) {
-                    float _e88 = acc_1;
-                    acc_1 = _e88 + metal::max(metal::min(q1_, total_perim + dash_len) - metal::max(q0_, total_perim), 0.0);
+                bool _e96 = local_57;
+                if (_e96) {
+                    float _e97 = acc_1;
+                    acc_1 = _e97 + metal::max(metal::min(q1_, total_perim + dash_len) - metal::max(q0_, total_perim), 0.0);
                 }
                 continue;
             }
@@ -2213,28 +2217,28 @@ float dash_1d_cov(
             } else {
                 local_58 = false;
             }
-            bool _e105 = local_58;
-            if (_e105) {
+            bool _e114 = local_58;
+            if (_e114) {
                 a = -(end_phase);
             }
             if (seam_fused) {
-                float _e109 = b;
-                local_59 = _e109 >= (total_perim - 0.0001);
+                float _e118 = b;
+                local_59 = _e118 >= (total_perim - 0.0001);
             } else {
                 local_59 = false;
             }
-            bool _e114 = local_59;
-            if (_e114) {
+            bool _e123 = local_59;
+            if (_e123) {
                 b = total_perim + dash_len;
             }
-            float _e116 = acc_1;
-            float _e117 = b;
-            float _e119 = a;
-            acc_1 = _e116 + metal::max(metal::min(q1_, _e117) - metal::max(q0_, _e119), 0.0);
+            float _e125 = acc_1;
+            float _e126 = b;
+            float _e128 = a;
+            acc_1 = _e125 + metal::max(metal::min(q1_, _e126) - metal::max(q0_, _e128), 0.0);
         }
     }
-    float _e129 = acc_1;
-    return metal::clamp(((n_full * dash_len) + _e129) / g_1, 0.0, 1.0);
+    float _e140 = acc_1;
+    return metal::clamp((((n_revs * total_on_len) + (n_full * dash_len)) + _e140) / g_1, 0.0, 1.0);
 }
 
 float safe_atan2_(

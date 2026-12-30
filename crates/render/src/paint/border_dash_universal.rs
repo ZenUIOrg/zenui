@@ -331,7 +331,15 @@ fn build_straight_strip_cutouts(
         // 将切点对齐至严格位于 `[u_lo, u_hi]` 内的 OFF 间隙中点 `s = k * period + off_mid_offset`。
         let k_a = ((s_start + u_lo - off_mid_offset) / dash_period).ceil();
         let k_b = ((s_start + u_hi - off_mid_offset) / dash_period).floor();
-        if k_b <= k_a {
+        if !k_a.is_finite() || !k_b.is_finite() || k_b <= k_a {
+            continue;
+        }
+        let k_span = k_b - k_a;
+        let used_fast: usize = cutouts
+            .iter()
+            .map(|c: &StraightCutout| c.fast_rects.len())
+            .sum();
+        if k_span > (MAX_BORDER_DASHES.saturating_sub(used_fast)) as f64 {
             continue;
         }
         let s_a = k_a * dash_period + off_mid_offset;
@@ -371,7 +379,9 @@ fn build_straight_strip_cutouts(
             }
         };
 
-        let hole_r = map_rect(ua, ub, 1.0);
+        let inner_min = inner_rect.width().min(inner_rect.height());
+        let pad_orth = (0.25 * w).min(0.25 * inner_min).clamp(1e-4, 1.0);
+        let hole_r = map_rect(ua, ub, pad_orth);
         let hole_poly = vec![
             Pt2::new(hole_r.x0, hole_r.y0),
             Pt2::new(hole_r.x1, hole_r.y0),
@@ -380,13 +390,12 @@ fn build_straight_strip_cutouts(
         ];
         // 仅过滤严格落于切出区间内部 `[ua + 0.5w, ub - 0.5w]` 的中线段，保留跨切口边界的 OFF 半段
         // 供 Stage 4 精确截断在切口壁上，确保切口外侧 `w` 宽间隙不断链、零 ON 渗色。
-        let cut_box = map_rect(ua + 0.5 * w, ub - 0.5 * w, 0.5);
+        let cut_box = map_rect(ua + 0.5 * w, ub - 0.5 * w, 0.5 * pad_orth);
 
-        let mut fast_rects = Vec::new();
-        let k_start = (k_a as i64) + 1;
-        let k_end = k_b as i64;
-        for k in k_start..=k_end {
-            let ds0 = (k as f64) * dash_period - s_start;
+        let k_count = (k_span.round() as usize).min(MAX_BORDER_DASHES);
+        let mut fast_rects = Vec::with_capacity(k_count);
+        for offset in 1..=k_count {
+            let ds0 = (k_a + offset as f64) * dash_period - s_start;
             let ds1 = ds0 + dash_on;
             if ds0 >= ua - 1e-6 && ds1 <= ub + 1e-6 {
                 fast_rects.push(map_rect(ds0, ds1, 0.0));
@@ -404,19 +413,24 @@ fn build_straight_strip_cutouts(
 }
 
 /// 将单条扁平化后的中线折线按全局虚线相位 `[0, dash_on]` / `[dash_on, dash_period]` 切分为精确 ON/OFF 子段。
+/// 超过 `max_segs` 硬上限时返回 `false`，由调用方退化为占空比均值填充。
 fn split_polyline_by_dash_phase(
     pts: &[Pt2],
     start_phase: f64,
     dash_on: f64,
     dash_period: f64,
+    max_segs: usize,
     out: &mut Vec<MidSeg>,
-) {
+) -> bool {
     let mut phase = start_phase.rem_euclid(dash_period);
     for win in pts.windows(2) {
         let mut a = win[0];
         let b = win[1];
         let mut rem = a.dist(b);
         while rem > 1e-9 {
+            if out.len() >= max_segs {
+                return false;
+            }
             let is_on = phase < dash_on;
             let step = if is_on {
                 (dash_on - phase).min(rem)
@@ -439,6 +453,7 @@ fn split_polyline_by_dash_phase(
             }
         }
     }
+    true
 }
 
 /// 抽取闭合中线的 ON/OFF 子段列表（支持超大盒局部视口相位裁剪与原点平移）。
@@ -452,6 +467,7 @@ fn extract_midline_segs(
     origin: Pt2,
     cutouts: &[StraightCutout],
 ) -> Option<Vec<MidSeg>> {
+    let max_raw_segs = MAX_BORDER_DASHES * 8;
     let mut raw_segs: Vec<MidSeg> = Vec::with_capacity(256);
 
     if let Some(vis) = vis_clip {
@@ -469,15 +485,21 @@ fn extract_midline_segs(
                         if poly.len() >= 2 {
                             let ph = phase_opt.unwrap_or(0.0);
                             if phase_opt.is_some() {
-                                split_polyline_by_dash_phase(
+                                if !split_polyline_by_dash_phase(
                                     &poly,
                                     ph,
                                     dash_on,
                                     dash_period,
+                                    max_raw_segs,
                                     &mut raw_segs,
-                                );
+                                ) {
+                                    return None;
+                                }
                             } else {
                                 for win in poly.windows(2) {
+                                    if raw_segs.len() >= max_raw_segs {
+                                        return None;
+                                    }
                                     raw_segs.push(MidSeg::new(win[0], win[1], true));
                                 }
                             }
@@ -504,9 +526,21 @@ fn extract_midline_segs(
             }
             if poly.len() >= 2 {
                 if let Some(ph) = phase_opt {
-                    split_polyline_by_dash_phase(&poly, ph, dash_on, dash_period, &mut raw_segs);
+                    if !split_polyline_by_dash_phase(
+                        &poly,
+                        ph,
+                        dash_on,
+                        dash_period,
+                        max_raw_segs,
+                        &mut raw_segs,
+                    ) {
+                        return None;
+                    }
                 } else {
                     for win in poly.windows(2) {
+                        if raw_segs.len() >= max_raw_segs {
+                            return None;
+                        }
                         raw_segs.push(MidSeg::new(win[0], win[1], true));
                     }
                 }
@@ -542,13 +576,16 @@ fn extract_midline_segs(
                 }
                 _ => p.length(),
             };
-            split_polyline_by_dash_phase(
+            if !split_polyline_by_dash_phase(
                 &poly,
                 s_acc.rem_euclid(dash_period),
                 dash_on,
                 dash_period,
+                max_raw_segs,
                 &mut raw_segs,
-            );
+            ) {
+                return None;
+            }
             s_acc += len;
         }
     }
@@ -767,7 +804,9 @@ fn shortest_boundary_arc(
         let mut idx = if forward { (e1 + 1) % n } else { e1 };
         let stop = if forward { (e2 + 1) % n } else { e2 };
         let mut guard = 0usize;
-        while idx != stop && guard <= n {
+        let mut first = e1 == e2;
+        while (first || idx != stop) && guard < n {
+            first = false;
             guard += 1;
             pts.push(lp[idx]);
             idx = if forward {
@@ -956,8 +995,11 @@ fn refine_and_extract_contours(
             break;
         }
 
-        // 2. 1-不规则红绿闭环：先预标即将被切分的边，向上回溯 `parent_edge` 闭包，并迭代标记含 >= 2 条切分边的红三角形。
+        // 2. 1-不规则红绿闭环：先预标即将被切分的边，向上回溯 `parent_edge` 闭包，
+        //    凡有任意子边被切分的祖先边记入 `must_red_edges`，迫使其相邻粗红三角形一并升级红剖分，
+        //    彻底杜绝 2-不规则悬挂 T 节点与自重叠内部细缝。
         let mut will_split: HashSet<(usize, usize)> = split_edges.keys().copied().collect();
+        let mut must_red_edges: HashSet<(usize, usize)> = HashSet::new();
         loop {
             let mut changed = false;
             for (ti, &[a, b, c]) in red_tris.iter().enumerate() {
@@ -969,11 +1011,13 @@ fn refine_and_extract_contours(
                     }
                 }
             }
-            // 向上传播父边闭包（防止出现 2-不规则边）。
             let snapshot: Vec<(usize, usize)> = will_split.iter().copied().collect();
             for e in snapshot {
                 let mut cur = e;
                 while let Some(&pe) = parent_edge.get(&cur) {
+                    if must_red_edges.insert(pe) {
+                        changed = true;
+                    }
                     if will_split.insert(pe) {
                         changed = true;
                     }
@@ -984,10 +1028,10 @@ fn refine_and_extract_contours(
                 if marked[ti] {
                     continue;
                 }
-                let cnt = usize::from(will_split.contains(&edge_key(a, b)))
-                    + usize::from(will_split.contains(&edge_key(b, c)))
-                    + usize::from(will_split.contains(&edge_key(c, a)));
-                if cnt >= 2 {
+                let es = [edge_key(a, b), edge_key(b, c), edge_key(c, a)];
+                let cnt = es.iter().filter(|e| will_split.contains(e)).count();
+                let has_grandchild = es.iter().any(|e| must_red_edges.contains(e));
+                if cnt >= 2 || has_grandchild {
                     marked[ti] = true;
                     changed = true;
                 }
@@ -1202,39 +1246,48 @@ pub(super) fn build_universal_dashed_ring_path(
     if !total_len.is_finite() || total_len <= 1e-12 {
         return Some(BezPath::new());
     }
+    if let Some(vis) = visible_local_clip {
+        let iv = vis.inflate(2.0 * w, 2.0 * w);
+        if iv.x1 < outer_rect.x0
+            || iv.x0 > outer_rect.x1
+            || iv.y1 < outer_rect.y0
+            || iv.y0 > outer_rect.y1
+        {
+            return Some(BezPath::new());
+        }
+    }
     let max_budget = (MAX_BORDER_DASHES as f64) * dash_period;
-    if visible_local_clip.is_none() && total_len > max_budget {
+
+    // Stage 1：超大盒（`> 4096 px`）或整圈超过虚线预算且存在视口裁剪时，启用局部视口裁剪与原点平移至 `O(10^3)` 坐标域；
+    // 无视口裁剪且超预算时直接返回 `None` 退化为占空比均值填充，杜绝无界分配。
+    let use_vis = visible_local_clip
+        .filter(|_| outer_rect.width().max(outer_rect.height()) > 4096.0 || total_len > max_budget)
+        .map(|r| r.inflate(4.0 * w, 4.0 * w));
+    if use_vis.is_none() && total_len > max_budget {
         return None;
     }
-
-    // Stage 1：超大盒局部视口裁剪与原点平移至 `O(10^3)` 坐标域。
-    let use_vis = visible_local_clip
-        .filter(|_| outer_rect.width().max(outer_rect.height()) > 4096.0)
-        .map(|r| r.inflate(4.0 * w, 4.0 * w));
     let origin = match use_vis {
         Some(v) => Pt2::new(v.x0, v.y0),
         None => Pt2::new(outer_rect.x0, outer_rect.y0),
     };
     let flat_tol = (0.35 / paint_scale.max_scale().max(1.0)).clamp(0.05, 0.35);
 
-    let outer_poly =
-        flatten_rounded_rect_poly(outer_rect, outer_clamped, flat_tol, use_vis, origin);
-    if outer_poly.len() < 3 {
-        return Some(BezPath::new());
-    }
-
-    let mut holes: Vec<Vec<Pt2>> = Vec::with_capacity(5);
-    if inner_rect.width() > 1e-12 && inner_rect.height() > 1e-12 {
-        let inner_poly =
-            flatten_rounded_rect_poly(inner_rect, inner_corners, flat_tol, use_vis, origin);
-        if inner_poly.len() >= 3 {
-            holes.push(inner_poly);
-        }
-    }
-
     let dash_on = dash_pattern[0];
     // 全圈均为实线（`total_len <= dash_on`）：直接发射布尔环带边界，跳过测地求值。
     if total_len <= dash_on + 1e-9 {
+        let outer_poly =
+            flatten_rounded_rect_poly(outer_rect, outer_clamped, flat_tol, use_vis, origin);
+        if outer_poly.len() < 3 {
+            return Some(BezPath::new());
+        }
+        let mut holes: Vec<Vec<Pt2>> = Vec::with_capacity(1);
+        if inner_rect.width() > 1e-12 && inner_rect.height() > 1e-12 {
+            let inner_poly =
+                flatten_rounded_rect_poly(inner_rect, inner_corners, flat_tol, use_vis, origin);
+            if inner_poly.len() >= 3 {
+                holes.push(inner_poly);
+            }
+        }
         let ring = SlabRing::build(&outer_poly, &holes, w)?;
         let mut path = BezPath::new();
         for lp in &ring.boundary_loops {
@@ -1260,6 +1313,32 @@ pub(super) fn build_universal_dashed_ring_path(
     } else {
         Vec::new()
     };
+
+    // 提前抽取 ON/OFF 中线并完成视口与段数预算校验，超预算时在扁平化与扫描带剖分之前即时返回 `None`。
+    let raw_segs = extract_midline_segs(
+        &pieces,
+        dash_on,
+        dash_period,
+        flat_tol,
+        use_vis,
+        origin,
+        &cutouts,
+    )?;
+
+    let outer_poly =
+        flatten_rounded_rect_poly(outer_rect, outer_clamped, flat_tol, use_vis, origin);
+    if outer_poly.len() < 3 {
+        return Some(BezPath::new());
+    }
+
+    let mut holes: Vec<Vec<Pt2>> = Vec::with_capacity(5);
+    if inner_rect.width() > 1e-12 && inner_rect.height() > 1e-12 {
+        let inner_poly =
+            flatten_rounded_rect_poly(inner_rect, inner_corners, flat_tol, use_vis, origin);
+        if inner_poly.len() >= 3 {
+            holes.push(inner_poly);
+        }
+    }
     for c in &cutouts {
         holes.push(c.hole_poly.clone());
     }
@@ -1279,16 +1358,7 @@ pub(super) fn build_universal_dashed_ring_path(
         return None;
     };
 
-    // Stage 4：抽取 ON/OFF 中线并沿边界重路由游离段。
-    let raw_segs = extract_midline_segs(
-        &pieces,
-        dash_on,
-        dash_period,
-        flat_tol,
-        use_vis,
-        origin,
-        &cutouts,
-    )?;
+    // Stage 4：沿边界重路由游离中线段。
     let (mut on_segs, mut off_segs) = reroute_midline_excursions(&ring, &raw_segs);
     if on_segs.is_empty() && off_segs.is_empty() && !raw_segs.is_empty() {
         for &s in &raw_segs {
