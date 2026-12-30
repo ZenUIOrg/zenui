@@ -4,8 +4,11 @@ use crate::paint::sink::RecordingPaintSink;
 use vello_common::kurbo::{Affine, Shape};
 use zenui_style::cascade::{CornerShapeVal, CornerShapes};
 
-/// 通过与 `paint_styled_ring` 完全同源的分发逻辑构造闭合均匀虚线环路径。
-fn build_dashed_path(
+/// 通过与 `paint_styled_ring` 完全同源的分发逻辑在指定原点构造闭合均匀虚线环路径。
+#[allow(clippy::too_many_arguments)]
+fn build_dashed_path_at(
+    ox: f64,
+    oy: f64,
     w_box: f64,
     h_box: f64,
     bw: f64,
@@ -13,7 +16,7 @@ fn build_dashed_path(
     shapes: CornerShapes,
     vis: Option<KurboRect>,
 ) -> BezPath {
-    let outer = KurboRect::new(0.0, 0.0, w_box, h_box);
+    let outer = KurboRect::new(ox, oy, ox + w_box, oy + h_box);
     let oc = CornerRadii {
         tl: radii[0],
         tr: radii[1],
@@ -64,6 +67,17 @@ fn build_dashed_path(
         )
         .expect("convex dashed path within budget")
     }
+}
+
+fn build_dashed_path(
+    w_box: f64,
+    h_box: f64,
+    bw: f64,
+    radii: [(f64, f64); 4],
+    shapes: CornerShapes,
+    vis: Option<KurboRect>,
+) -> BezPath {
+    build_dashed_path_at(0.0, 0.0, w_box, h_box, bw, radii, shapes, vis)
 }
 
 /// 在给定盒上以 `grid × grid` 网格检验：零负绕数、零重叠绕数（`winding ∈ {0, 1}`）、
@@ -1211,56 +1225,29 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
     );
 
     // 9. `HSeg`/`VSeg` 捏点单侧切线极限角与 Gauss-Bonnet 连续相位（水平/垂直镜像对称）。
-    check_probes(
+    let r20p = |t, d: [f64; 4], k, p: &[(f64, f64, i32)]| {
+        check_probes(t, d[0], d[1], 20.0, c1(k, d[2], d[3]), rnd, 20, p);
+    };
+    r20p(
         "hseg_bl",
-        200.0,
-        40.0,
-        20.0,
-        c1(3, 180.0, 40.0),
-        rnd,
-        20,
+        [200.0, 40.0, 180.0, 40.0],
+        3,
         &[(12.0, 5.0, 0), (8.0, 10.0, 0)],
     );
-    check_probes(
+    r20p(
         "hseg_tl",
-        200.0,
-        40.0,
-        20.0,
-        c1(0, 180.0, 40.0),
-        rnd,
-        20,
+        [200.0, 40.0, 180.0, 40.0],
+        0,
         &[(12.0, 35.0, 1), (8.0, 30.0, 1)],
     );
-    check_probes(
+    r20p(
         "hseg_bl_220",
-        220.0,
-        40.0,
-        20.0,
-        c1(3, 200.0, 40.0),
-        rnd,
-        20,
+        [220.0, 40.0, 200.0, 40.0],
+        3,
         &[(18.0, 5.0, 1)],
     );
-    check_probes(
-        "vseg_tl",
-        40.0,
-        200.0,
-        20.0,
-        c1(0, 40.0, 180.0),
-        rnd,
-        20,
-        &[(35.0, 12.0, 1)],
-    );
-    check_probes(
-        "vseg_tr",
-        40.0,
-        200.0,
-        20.0,
-        c1(1, 40.0, 180.0),
-        rnd,
-        20,
-        &[(5.0, 12.0, 0)],
-    );
+    r20p("vseg_tl", [40.0, 200.0, 40.0, 180.0], 0, &[(35.0, 12.0, 1)]);
+    r20p("vseg_tr", [40.0, 200.0, 40.0, 180.0], 1, &[(5.0, 12.0, 0)]);
 
     // 10. `corner-shape: square` 携带非零 `border-radius` 时内缩归零，不压迫相邻圆角。
     let (sq_r, sq_c) = CornerRadii {
@@ -1286,74 +1273,49 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
     );
 
     // 11. `HSeg`/`VSeg`/`Point` 捏点径向斜角桥接、Gauss-Bonnet 周长连续与近捏点短子段防翻转。
-    check_probes(
+    let bp = |t, d: [f64; 5], k, p: &[(f64, f64, i32)]| {
+        check_probes(t, d[0], d[1], d[2], c1(k, d[3], d[4]), bvl, 20, p);
+    };
+    bp(
         "hseg_tr_bvl",
-        80.0,
-        40.0,
-        20.0,
-        c1(1, 60.0, 40.0),
-        bvl,
-        20,
+        [80.0, 40.0, 20.0, 60.0, 40.0],
+        1,
         &[(62.0, 36.0, 1)],
     );
-    check_probes(
+    bp(
         "hseg_tr_120_gap",
-        120.0,
-        40.0,
-        20.0,
-        c1(1, 100.0, 40.0),
-        bvl,
-        20,
+        [120.0, 40.0, 20.0, 100.0, 40.0],
+        1,
         &[(90.0, 35.0, 0)],
     );
-    check_probes(
+    bp(
         "hseg_bl_bvl",
-        200.0,
-        40.0,
-        20.0,
-        c1(3, 180.0, 40.0),
-        bvl,
-        20,
+        [200.0, 40.0, 20.0, 180.0, 40.0],
+        3,
         &[(45.0, 5.0, 1)],
     );
-    check_probes(
+    bp(
         "vseg_br_bvl",
-        40.0,
-        220.0,
-        20.0,
-        c1(2, 40.0, 200.0),
-        bvl,
-        20,
+        [40.0, 220.0, 20.0, 40.0, 200.0],
+        2,
         &[(5.0, 180.0, 1)],
     );
-    check_probes(
+    bp(
         "pt_br_40",
-        40.0,
-        40.0,
-        20.0,
-        c1(2, 40.0, 40.0),
-        bvl,
-        20,
+        [40.0, 40.0, 20.0, 40.0, 40.0],
+        2,
         &[(5.0, 15.0, 1), (18.0, 5.0, 0)],
     );
-    check_probes(
+    bp(
         "pt_br_100",
-        100.0,
-        100.0,
-        50.0,
-        c1(2, 100.0, 100.0),
-        bvl,
-        20,
+        [100.0, 100.0, 50.0, 100.0, 100.0],
+        2,
         &[(10.0, 5.0, 1), (45.0, 12.0, 0)],
     );
-    check_probes(
+    bp(
         "pt_tl_100",
-        100.0,
-        100.0,
-        50.0,
-        c1(0, 100.0, 100.0),
-        bvl,
-        20,
+        [100.0, 100.0, 50.0, 100.0, 100.0],
+        0,
         &[(75.0, 75.0, 1)],
     );
     let mix_sh = CornerShapes {
@@ -1371,25 +1333,63 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
         &[],
     );
     let vis_top = Some(KurboRect::new(0.0, 0.0, 40.0, 120.0));
-    for (h0, ry, sh, probes) in [
-        (
-            100_005.0,
-            149.49669_f32 as f64,
-            rnd,
-            &[(15.0, 48.54, 1)][..],
-        ),
-        (
-            33_500_000.0,
-            39.998_f32 as f64,
-            bvl,
-            &[(5.0, 20.0, 0), (5.0, 40.0, 1), (5.0, 100.0, 0)][..],
-        ),
-    ] {
-        let p = build_dashed_path(40.0, h0, 20.0, c1(2, 40.0, ry), sh, vis_top);
-        for &(px, py, exp) in probes {
-            assert_eq!(p.winding((px, py).into()), exp);
-        }
+    let p_100k = build_dashed_path(
+        40.0,
+        100_005.0,
+        20.0,
+        c1(2, 40.0, 149.49669_f32 as f64),
+        rnd,
+        vis_top,
+    );
+    assert_eq!(p_100k.winding((15.0, 48.54).into()), 1);
+    let p_33m = build_dashed_path(
+        40.0,
+        33_500_000.0,
+        20.0,
+        c1(2, 40.0, 39.998_f32 as f64),
+        bvl,
+        vis_top,
+    );
+    for &(px, py, exp) in &[(5.0, 20.0, 0), (5.0, 40.0, 1), (5.0, 100.0, 0)] {
+        assert_eq!(p_33m.winding((px, py).into()), exp);
     }
+
+    // 12. Tier-1A 大坐标平移不变性（`>= 1e6 px` 世界偏移下与 `(0, 0)` 逐探针严格一致）。
+    let shf = |d: [f64; 6], k, sh, ps: &[(f64, f64)]| {
+        let rads = c1(k, d[4], d[5]);
+        let p0 = build_dashed_path(d[2], d[3], 20.0, rads, sh, None);
+        let pt = build_dashed_path_at(d[0], d[1], d[2], d[3], 20.0, rads, sh, None);
+        for &(px, py) in ps {
+            assert_eq!(
+                pt.winding((d[0] + px, d[1] + py).into()),
+                p0.winding((px, py).into())
+            );
+        }
+    };
+    shf(
+        [1e7, 1e7, 200.0, 40.0, 180.0, 40.0],
+        3,
+        rnd,
+        &[(12.0, 5.0), (8.0, 10.0), (40.0, 5.0)],
+    );
+    shf(
+        [0.0, 2e6, 40.0, 200.0, 37.0, 173.0],
+        2,
+        bvl,
+        &[(5.0, 100.0), (35.0, 10.0), (35.0, 100.0)],
+    );
+    shf(
+        [1e6, 1e6, 80.0, 40.0, 80.0, 40.0],
+        1,
+        bvl,
+        &[(15.0, 10.0), (62.0, 36.0), (40.0, 5.0)],
+    );
+    shf(
+        [5e6, -5e6, 40.0, 40.0, 40.0, 40.0],
+        2,
+        bvl,
+        &[(5.0, 15.0), (18.0, 5.0)],
+    );
 }
 
 #[test]

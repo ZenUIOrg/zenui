@@ -9,7 +9,7 @@ mod hull;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use vello_common::kurbo::{
-    BezPath, CubicBez, ParamCurve, Point as KurboPoint, Rect as KurboRect, Shape, Vec2,
+    Affine, BezPath, CubicBez, ParamCurve, Point as KurboPoint, Rect as KurboRect, Shape, Vec2,
 };
 use vello_common::peniko::Fill;
 
@@ -763,10 +763,12 @@ fn emit_dash_polygon(
     }
 
     let mut slices: Vec<DashSlice> = Vec::with_capacity(8);
+    let mut range_hits = 0usize;
     for &(ra, rb) in ranges {
         if rb <= ra + 1e-12 {
             continue;
         }
+        let prev_len = slices.len();
         let p_lo = find_piece_at_s(pieces, ra, true);
         let p_hi = find_piece_at_s(pieces, rb, false);
         for (pi, &piece) in pieces.iter().enumerate().take(p_hi + 1).skip(p_lo) {
@@ -800,6 +802,9 @@ fn emit_dash_polygon(
                     });
                 }
             }
+        }
+        if slices.len() > prev_len {
+            range_hits += 1;
         }
     }
     if slices.is_empty() {
@@ -1019,7 +1024,8 @@ fn emit_dash_polygon(
         out.line_to(pt);
     }
     out.line_to(hit_b.q);
-    append_inner_chain_reversed(out, hull, hit_a, hit_b, wraps_seam);
+    let effective_wraps_seam = wraps_seam && range_hits >= 2;
+    append_inner_chain_reversed(out, hull, hit_a, hit_b, effective_wraps_seam);
     for &pt in &start_cap_inner_pts {
         out.line_to(pt);
     }
@@ -1123,11 +1129,50 @@ pub(super) fn build_convex_dashed_ring_path(
     dash_period: f64,
     visible_local_clip: Option<KurboRect>,
 ) -> Option<BezPath> {
+    let (ox, oy) = (outer_rect.x0, outer_rect.y0);
     let width = outer_rect.width();
     let height = outer_rect.height();
-    if width <= w || height <= w || !w.is_finite() || w <= 0.0 || dash_period <= 0.0 {
+    if !ox.is_finite()
+        || !oy.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= w
+        || height <= w
+        || !w.is_finite()
+        || w <= 0.0
+        || dash_period <= 0.0
+    {
         return None;
     }
+    // 归一化到局部原点 `(0, 0, width, height)` 计算几何并在输出时平移回世界坐标，
+    // 消除大滚动/大坐标偏移下 `f64` ULP 超过退化捏点容差引起的平移不变量破坏。
+    let translate = ox != 0.0 || oy != 0.0;
+    let outer_rect = if translate {
+        KurboRect::new(0.0, 0.0, width, height)
+    } else {
+        outer_rect
+    };
+    let inner_rect = if translate {
+        super::super::shape::inset_rect(outer_rect, w, w, w, w)
+    } else {
+        inner_rect
+    };
+    let inner_corners = if translate {
+        inner_corners.clamp_overlap(inner_rect.width(), inner_rect.height())
+    } else {
+        inner_corners
+    };
+    let visible_local_clip = if translate {
+        visible_local_clip.map(|v| KurboRect::new(v.x0 - ox, v.y0 - oy, v.x1 - ox, v.y1 - oy))
+    } else {
+        visible_local_clip
+    };
+    let finish = |mut p: BezPath| -> BezPath {
+        if translate && !p.elements().is_empty() {
+            p.apply_affine(Affine::translate((ox, oy)));
+        }
+        p
+    };
     let two_w = 2.0 * w;
     let sharp = [0, 1, 2, 3].map(|k| is_sharp_corner(outer_clamped, k));
     let all_four_sharp = sharp.iter().all(|&s| s);
@@ -1238,11 +1283,11 @@ pub(super) fn build_convex_dashed_ring_path(
     //    发射完整闭合环带（外 CW + 内 CCW），同时杜绝 `last_k == 0` 触发 `seam_fused` 重复描边。
     let seam_eps = (1e-4_f64).min(0.01 * w);
     if total_len <= dash_on + seam_eps {
-        return Some(build_solid_convex_ring_path(
+        return Some(finish(build_solid_convex_ring_path(
             outer_rect,
             outer_clamped,
             &hull,
-        ));
+        )));
     }
 
     // 3. 枚举全部与 `vis_ranges` 相交的活跃实线段（含 `seam_fused` 与 TL 尖角重叠阶梯合并）。
@@ -1257,9 +1302,9 @@ pub(super) fn build_convex_dashed_ring_path(
     // `last_k == 0` 且触发 TL 尖角重叠时发射外 CW（绕开外角缺口）+ 内 CCW 两条无自交简洁轮廓。
     if tl_sharp_overlap && last_k == 0 {
         let y_cut = outer_rect.y0 + w - (0.5 * w - (end_phase - dash_on));
-        return Some(build_tl_step_full_ring_path(
+        return Some(finish(build_tl_step_full_ring_path(
             outer_rect, &pieces, &hull, w, y_cut,
-        ));
+        )));
     }
 
     let mut emitted_dashes = 0usize;
@@ -1336,7 +1381,7 @@ pub(super) fn build_convex_dashed_ring_path(
         }
     }
 
-    Some(path)
+    Some(finish(path))
 }
 
 /// 当 `last_k == 0` 且 `!seam_fused && use_sharp_miter[0] && dash_on < end_phase < dash_on + 0.5w` 时，

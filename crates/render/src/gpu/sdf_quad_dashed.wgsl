@@ -430,19 +430,35 @@ fn superellipse_corner_steiner(
     }
 
     var z = 0.5 * (lo + hi);
-    if !is_interior && p < 1.5 {
-        let denom = max(rx * rx + ry * ry, 1e-12);
-        let tb = ((rx - px) * rx + py * ry) / denom;
-        if tb > 1e-4 && tb < 1.0 - 1e-4 {
-            z = clamp(log2(tb / (1.0 - tb)), lo, hi);
+    if p < 1.5 {
+        let t0 = py * ry - (px - rx) * rx;
+        let t1 = px * rx - (py - ry) * ry;
+        if t0 > 0.0 && t1 > 0.0 {
+            z = clamp(log2(max(t0, 1e-30)) - log2(max(t1, 1e-30)), lo, hi);
+        } else if t0 <= 0.0 && px > rx {
+            z = clamp(
+                inv_pm1 * (log2(max(py * ry, 1e-30)) - log2(max((px - rx) * rx, 1e-30))),
+                lo,
+                hi,
+            );
+        } else if t1 <= 0.0 && py > ry {
+            z = clamp(
+                inv_pm1 * (log2(max((py - ry) * ry, 1e-30)) - log2(max(px * rx, 1e-30))),
+                lo,
+                hi,
+            );
         }
     }
 
-    var ev = eval_proj_z2(z, px, py, rx, ry, p);
-    let max_iters = min(10u, u_vp.params.x);
-    for (var it: u32 = 0u; it < max_iters; it = it + 1u) {
+    var ev: ProjEval;
+    var dx_old = hi - lo;
+    var dx = dx_old;
+    var prev_f = 0.0;
+    let max_evals = min(13u, u_vp.params.x);
+    for (var it: u32 = 0u; it < max_evals; it = it + 1u) {
+        ev = eval_proj_z2(z, px, py, rx, ry, p);
         let tol = 1e-6 * max(1.0, abs(z));
-        if abs(ev.df) > 1e-20 && abs(ev.f / ev.df) <= tol {
+        if it + 1u >= max_evals || (abs(ev.df) > 1e-20 && abs(ev.f / ev.df) <= tol) {
             break;
         }
         if ev.f < 0.0 {
@@ -454,22 +470,30 @@ fn superellipse_corner_steiner(
             break;
         }
         var z_next = 0.5 * (lo + hi);
+        var used_newton = false;
         if ev.df > 1e-20 {
             let cand = z - ev.f / ev.df;
-            if cand > lo && cand < hi {
+            let mono_decay = (ev.f * prev_f) > 0.0 && abs(ev.f) <= 0.6 * abs(prev_f);
+            if cand > lo && cand < hi && (abs(2.0 * ev.f) <= abs(dx_old * ev.df) || mono_decay) {
                 z_next = cand;
+                used_newton = true;
             }
         }
+        prev_f = ev.f;
+        dx_old = dx;
+        dx = select(0.5 * (hi - lo), abs(z_next - z), used_newton);
         z = z_next;
-        ev = eval_proj_z2(z, px, py, rx, ry, p);
     }
 
     let vd = exp2(-inv_p);
-    let s_in = select(
-        se_arc_octant(rx, ry, p, ev.v),
-        max(full_in_len - se_arc_octant(ry, rx, p, ev.u), 0.0),
-        ev.v > vd,
+    let use_u = ev.v > vd;
+    let oct_len = se_arc_octant(
+        select(rx, ry, use_u),
+        select(ry, rx, use_u),
+        p,
+        select(ev.v, ev.u, use_u),
     );
+    let s_in = select(oct_len, max(full_in_len - oct_len, 0.0), use_u);
     let phi = safe_atan2(ev.ny, ev.nx);
 
     // 精确 Steiner 解析梯度 `||∇ s_off|| = (1 + (w/2)*κ) / (1 + d*κ)`（`1 < p < 2` 用曲率半径 `ρ` 保持全非负指数）。
@@ -666,243 +690,9 @@ fn point_in_superellipse_box(
     return true;
 }
 
-// 精确点态评估：返回 `vec2(in_ring, in_dash_and_ring)`（全零数组、单次 `superellipse_corner_steiner` 调用）。
-fn sample_dashed_ring_point(
-    q: vec2<f32>,
-    bounds: vec4<f32>,
-    clip_rect: vec4<f32>,
-    outer_rx: vec4<f32>,
-    outer_ry: vec4<f32>,
-    inner_rx: vec4<f32>,
-    inner_ry: vec4<f32>,
-    corner_p: vec4<f32>,
-    corner_arclens: vec4<f32>,
-    w: f32,
-    anchors_x: vec4<f32>,
-    anchors_y: vec4<f32>,
-    s_starts: vec4<f32>,
-    s_edges: vec4<f32>,
-    total_perim: f32,
-    dash_len: f32,
-    period: f32,
-    r_flags: vec4<u32>,
-    miter_flags: vec4<u32>,
-) -> vec2<f32> {
-    if q.x < clip_rect.x || q.x > clip_rect.z || q.y < clip_rect.y || q.y > clip_rect.w {
-        return vec2<f32>(0.0, 0.0);
-    }
-    if !point_in_superellipse_box(q, bounds, outer_rx, outer_ry, corner_p) {
-        return vec2<f32>(0.0, 0.0);
-    }
-    let inner_rect = vec4<f32>(bounds.x + w, bounds.y + w, bounds.z - w, bounds.w - w);
-    if inner_rect.z > inner_rect.x && inner_rect.w > inner_rect.y {
-        if point_in_superellipse_box(q, inner_rect, inner_rx, inner_ry, corner_p) {
-            return vec2<f32>(0.0, 0.0);
-        }
-    }
-
-    var bk = -1;
-    var bex = -1e-4;
-    if r_flags.x != 0u && q.x <= anchors_x.x && q.y <= anchors_y.x {
-        let ex = corner_claim_excess(anchors_x.x - q.x, anchors_y.x - q.y, inner_rx.x, inner_ry.x, corner_p.x);
-        if ex > bex {
-            bex = ex;
-            bk = 0;
-        }
-    }
-    if r_flags.y != 0u && q.x >= anchors_x.y && q.y <= anchors_y.y {
-        let ex = corner_claim_excess(q.x - anchors_x.y, anchors_y.y - q.y, inner_rx.y, inner_ry.y, corner_p.y);
-        if ex > bex {
-            bex = ex;
-            bk = 1;
-        }
-    }
-    if r_flags.z != 0u && q.x >= anchors_x.z && q.y >= anchors_y.z {
-        let ex = corner_claim_excess(q.x - anchors_x.z, q.y - anchors_y.z, inner_rx.z, inner_ry.z, corner_p.z);
-        if ex > bex {
-            bex = ex;
-            bk = 2;
-        }
-    }
-    if r_flags.w != 0u && q.x <= anchors_x.w && q.y >= anchors_y.w {
-        let ex = corner_claim_excess(anchors_x.w - q.x, q.y - anchors_y.w, inner_rx.w, inner_ry.w, corner_p.w);
-        if ex > bex {
-            bex = ex;
-            bk = 3;
-        }
-    }
-
-    var on = false;
-    if bk >= 0 {
-        var c_px = 0.0;
-        var c_py = 0.0;
-        var c_rx = 1.0;
-        var c_ry = 1.0;
-        var c_p = 2.0;
-        var c_s0 = 0.0;
-        var c_len = 0.0;
-        if bk == 0 {
-            c_px = anchors_x.x - q.x;
-            c_py = anchors_y.x - q.y;
-            c_rx = inner_rx.x;
-            c_ry = inner_ry.x;
-            c_p = corner_p.x;
-            c_s0 = s_starts.x;
-            c_len = corner_arclens.x;
-        } else if bk == 1 {
-            c_px = anchors_y.y - q.y;
-            c_py = q.x - anchors_x.y;
-            c_rx = inner_ry.y;
-            c_ry = inner_rx.y;
-            c_p = corner_p.y;
-            c_s0 = s_starts.y;
-            c_len = corner_arclens.y;
-        } else if bk == 2 {
-            c_px = q.x - anchors_x.z;
-            c_py = q.y - anchors_y.z;
-            c_rx = inner_rx.z;
-            c_ry = inner_ry.z;
-            c_p = corner_p.z;
-            c_s0 = s_starts.z;
-            c_len = corner_arclens.z;
-        } else {
-            c_px = q.y - anchors_y.w;
-            c_py = anchors_x.w - q.x;
-            c_rx = inner_ry.w;
-            c_ry = inner_rx.w;
-            c_p = corner_p.w;
-            c_s0 = s_starts.w;
-            c_len = corner_arclens.w;
-        }
-        let s_off = superellipse_corner_steiner(c_px, c_py, c_rx, c_ry, c_p, w, c_len).x;
-        on = dash_point_on(c_s0 + s_off, total_perim, dash_len, period);
-    } else {
-        let half = 0.5 * w;
-        let mx0 = bounds.x + half;
-        let my0 = bounds.y + half;
-        let mx1 = bounds.z - half;
-        let my1 = bounds.w - half;
-        if q.y <= inner_rect.y && q.x >= anchors_x.x && q.x <= anchors_x.y {
-            if dash_point_on(q.x - anchors_x.x, total_perim, dash_len, period) {
-                on = true;
-            }
-        }
-        if !on && q.y > inner_rect.y && q.y >= inner_rect.w && q.x >= anchors_x.w && q.x <= anchors_x.z {
-            if dash_point_on(s_edges.z + (anchors_x.z - q.x), total_perim, dash_len, period) {
-                on = true;
-            }
-        }
-        if !on && q.x <= inner_rect.x && q.y >= anchors_y.x && q.y <= anchors_y.w {
-            if dash_point_on(s_edges.w + (anchors_y.w - q.y), total_perim, dash_len, period) {
-                on = true;
-            }
-        }
-        if !on && q.x > inner_rect.x && q.x >= inner_rect.z && q.y >= anchors_y.y && q.y <= anchors_y.z {
-            if dash_point_on(s_edges.y + (q.y - anchors_y.y), total_perim, dash_len, period) {
-                on = true;
-            }
-        }
-        if !on {
-            if (miter_flags.x != 0u && q.x <= mx0 && q.y <= my0)
-                || (miter_flags.y != 0u && q.x >= mx1 && q.y <= my0)
-                || (miter_flags.z != 0u && q.x >= mx1 && q.y >= my1)
-                || (miter_flags.w != 0u && q.x <= mx0 && q.y >= my1)
-            {
-                on = true;
-            }
-        }
-    }
-    return vec2<f32>(1.0, select(0.0, 1.0, on));
-}
-
-// 对高梯度、跨切线、斜角与低 `p` 折角像素执行 4×4 拉丁超立方（16 采样、零数组、循环深度 <= 2）
-// 的精确 2D 面积条件积分：`cov_ring * (on_in_ring / in_ring)`，消除一切 1D 线性梯度近似与夹紧畸变。
-fn dashed_border_coverage_2d_16tap(
-    pos: vec2<f32>,
-    bounds: vec4<f32>,
-    clip_rect: vec4<f32>,
-    outer_rx: vec4<f32>,
-    outer_ry: vec4<f32>,
-    inner_rx: vec4<f32>,
-    inner_ry: vec4<f32>,
-    corner_p: vec4<f32>,
-    corner_arclens: vec4<f32>,
-    w: f32,
-    cov_ring: f32,
-    anchors_x: vec4<f32>,
-    anchors_y: vec4<f32>,
-    s_starts: vec4<f32>,
-    s_edges: vec4<f32>,
-    total_perim: f32,
-    dash_len: f32,
-    period: f32,
-    r_flags: vec4<u32>,
-    miter_flags: vec4<u32>,
-) -> f32 {
-    let loop16 = min(16u, u_vp.params.x);
-    var in_ring_sum = 0.0;
-    var on_sum = 0.0;
-    for (var tap: u32 = 0u; tap < loop16; tap = tap + 1u) {
-        let sx = tap & 3u;
-        let sy = tap >> 2u;
-        let px_sub = (sy * 3u + 1u) & 3u;
-        let py_sub = (sx * 3u + 2u) & 3u;
-        let ox = (f32(sx) + (f32(px_sub) + 0.5) * 0.25) * 0.25 - 0.5;
-        let oy = (f32(sy) + (f32(py_sub) + 0.5) * 0.25) * 0.25 - 0.5;
-        let res = sample_dashed_ring_point(
-            pos + vec2<f32>(ox, oy),
-            bounds,
-            clip_rect,
-            outer_rx,
-            outer_ry,
-            inner_rx,
-            inner_ry,
-            corner_p,
-            corner_arclens,
-            w,
-            anchors_x,
-            anchors_y,
-            s_starts,
-            s_edges,
-            total_perim,
-            dash_len,
-            period,
-            r_flags,
-            miter_flags,
-        );
-        in_ring_sum = in_ring_sum + res.x;
-        on_sum = on_sum + res.y;
-    }
-    if in_ring_sum > 0.5 {
-        return clamp(cov_ring * (on_sum / in_ring_sum), 0.0, cov_ring);
-    }
-    let center_res = sample_dashed_ring_point(
-        pos,
-        bounds,
-        clip_rect,
-        outer_rx,
-        outer_ry,
-        inner_rx,
-        inner_ry,
-        corner_p,
-        corner_arclens,
-        w,
-        anchors_x,
-        anchors_y,
-        s_starts,
-        s_edges,
-        total_perim,
-        dash_len,
-        period,
-        r_flags,
-        miter_flags,
-    );
-    return cov_ring * center_res.y;
-}
-
 // 闭式椭圆/凸超椭圆等宽虚线像素覆盖面积 `cov_bd ∈ [0, cov_ring]`：
-// - 曲线角平滑内部走算法 0-A' + S45-GL6 + Steiner 平行偏移弧长与精确解析梯度（单次求值）；
-// - 高梯度奇点、跨切线带与斜角/低 `p` 折角走 4×4 拉丁超立方精确 2D 面积条件积分；
+// - 曲线角平滑内部、2 角点单调包络短路与 4×4 拉丁超立方 2D 条件积分共用单一 `superellipse_corner_steiner` 调用点，
+//   杜绝 DXC 多份内联膨胀导致 WARP JIT 退化；
 // - 纯直边与尖角走四条带 2D 精确容斥面积 + 外角 `half × half` 斜切方块。
 fn dashed_border_coverage(
     pos: vec2<f32>,
@@ -980,22 +770,6 @@ fn dashed_border_coverage(
     let miter_tr = !r_tr && corner_dash_crosses(s_tr, period, dash_len);
     let miter_br = !r_br && corner_dash_crosses(s_br, period, dash_len);
     let miter_bl = !r_bl && corner_dash_crosses(s_bl, period, dash_len);
-    let anchors_x = vec4<f32>(ax_tl, ax_tr, ax_br, ax_bl);
-    let anchors_y = vec4<f32>(ay_tl, ay_tr, ay_br, ay_bl);
-    let s_starts = vec4<f32>(s_tl, s_tr, s_br, s_bl);
-    let s_edges = vec4<f32>(0.0, s_right, s_bot, s_left);
-    let r_flags = vec4<u32>(
-        select(0u, 1u, r_tl),
-        select(0u, 1u, r_tr),
-        select(0u, 1u, r_br),
-        select(0u, 1u, r_bl),
-    );
-    let miter_flags = vec4<u32>(
-        select(0u, 1u, miter_tl),
-        select(0u, 1u, miter_tr),
-        select(0u, 1u, miter_br),
-        select(0u, 1u, miter_bl),
-    );
 
     // 1. 曲线角象限认领（取最大正超量，彻底消除对角叶形劫持，并统一到单个投影求积调用点）。
     var best_k = -1;
@@ -1028,7 +802,14 @@ fn dashed_border_coverage(
             best_k = 3;
         }
     }
-    if best_k >= 0 {
+    let near_curved_corner = best_k < 0
+        && ((r_tl && pos.x < ax_tl + 0.55 && pos.y < ay_tl + 0.55)
+            || (r_tr && pos.x > ax_tr - 0.55 && pos.y < ay_tr + 0.55)
+            || (r_br && pos.x > ax_br - 0.55 && pos.y > ay_br - 0.55)
+            || (r_bl && pos.x < ax_bl + 0.55 && pos.y > ay_bl - 0.55));
+    if best_k >= 0 || near_curved_corner {
+        let full_ring = cov_ring >= 0.99999;
+        let inner_rect = vec4<f32>(in_x0, in_y0, in_x1, in_y1);
         var c_px = 0.0;
         var c_py = 0.0;
         var c_rx = 1.0;
@@ -1036,6 +817,8 @@ fn dashed_border_coverage(
         var c_p = 2.0;
         var c_s0 = 0.0;
         var c_len = 0.0;
+        var c_span = 0.0;
+        var opp_near = false;
         if best_k == 0 {
             c_px = ax_tl - pos.x;
             c_py = ay_tl - pos.y;
@@ -1044,6 +827,8 @@ fn dashed_border_coverage(
             c_p = corner_p.x;
             c_s0 = s_tl;
             c_len = corner_arclens.x;
+            c_span = a_tl;
+            opp_near = r_br && pos.x >= ax_br - 0.55 && pos.y >= ay_br - 0.55;
         } else if best_k == 1 {
             c_px = ay_tr - pos.y;
             c_py = pos.x - ax_tr;
@@ -1052,6 +837,8 @@ fn dashed_border_coverage(
             c_p = corner_p.y;
             c_s0 = s_tr;
             c_len = corner_arclens.y;
+            c_span = a_tr;
+            opp_near = r_bl && pos.x <= ax_bl + 0.55 && pos.y >= ay_bl - 0.55;
         } else if best_k == 2 {
             c_px = pos.x - ax_br;
             c_py = pos.y - ay_br;
@@ -1060,7 +847,9 @@ fn dashed_border_coverage(
             c_p = corner_p.z;
             c_s0 = s_br;
             c_len = corner_arclens.z;
-        } else {
+            c_span = a_br;
+            opp_near = r_tl && pos.x <= ax_tl + 0.55 && pos.y <= ay_tl + 0.55;
+        } else if best_k == 3 {
             c_px = pos.y - ay_bl;
             c_py = ax_bl - pos.x;
             c_rx = inner_ry.w;
@@ -1068,64 +857,204 @@ fn dashed_border_coverage(
             c_p = corner_p.w;
             c_s0 = s_bl;
             c_len = corner_arclens.w;
+            c_span = a_bl;
+            opp_near = r_tr && pos.x >= ax_tr - 0.55 && pos.y <= ay_tr + 0.55;
         }
-        let sg = superellipse_corner_steiner(c_px, c_py, c_rx, c_ry, c_p, w, c_len);
-        if sg.y > 1.35 || c_px < 0.55 || c_py < 0.55 || c_p <= 1.25 {
-            return dashed_border_coverage_2d_16tap(
-                pos,
-                bounds,
-                clip_rect,
-                outer_rx,
-                outer_ry,
-                inner_rx,
-                inner_ry,
-                corner_p,
-                corner_arclens,
-                w,
-                cov_ring,
-                anchors_x,
-                anchors_y,
-                s_starts,
-                s_edges,
-                total_perim,
-                dash_len,
-                period,
-                r_flags,
-                miter_flags,
-            );
+        let sole_corner = best_k >= 0 && c_px >= 0.55 && c_py >= 0.55 && !opp_near;
+        // 统一状态机（共享唯一 `superellipse_corner_steiner` 调用点，最大循环深度 2）：
+        // - step 0：平滑角单次 1D 评估（`sg.y <= 1.35` 直接返回）；
+        // - step 1..2：单一角内整像素 2 角点单调包络短路（~97% 非切口像素 2 次求值返回）；
+        // - step 3..18：4×4 拉丁超立方 2D 条件积分；step 19：全漏采像素中心回退。
+        var step = 3u;
+        if best_k >= 0 && c_px >= 0.55 && c_py >= 0.55 && c_p > 1.25 {
+            step = 0u;
+        } else if full_ring && sole_corner {
+            step = 1u;
         }
-        return cov_ring * dash_1d_cov(c_s0 + sg.x, sg.y, total_perim, dash_len, period);
-    }
 
-    // 紧邻曲线角切线（`< 0.55 px`）的直边像素与曲线角侧共享同一 4×4 2D 面积条件积分，
-    // 消除跨越切线两侧时的密度跳变与高曲率角漏采。
-    let near_curved_corner = (r_tl && pos.x < ax_tl + 0.55 && pos.y < ay_tl + 0.55)
-        || (r_tr && pos.x > ax_tr - 0.55 && pos.y < ay_tr + 0.55)
-        || (r_br && pos.x > ax_br - 0.55 && pos.y > ay_br - 0.55)
-        || (r_bl && pos.x < ax_bl + 0.55 && pos.y > ay_bl - 0.55);
-    if near_curved_corner {
-        return dashed_border_coverage_2d_16tap(
-            pos,
-            bounds,
-            clip_rect,
-            outer_rx,
-            outer_ry,
-            inner_rx,
-            inner_ry,
-            corner_p,
-            corner_arclens,
-            w,
-            cov_ring,
-            anchors_x,
-            anchors_y,
-            s_starts,
-            s_edges,
-            total_perim,
-            dash_len,
-            period,
-            r_flags,
-            miter_flags,
-        );
+        let loop20 = min(20u, u_vp.params.x + 4u);
+        var s_lo = 0.0;
+        var in_ring_sum = 0.0;
+        var on_sum = 0.0;
+        for (var iter: u32 = 0u; iter < loop20; iter = iter + 1u) {
+            if step >= 20u {
+                break;
+            }
+            var eval_px = c_px;
+            var eval_py = c_py;
+            var eval_rx = c_rx;
+            var eval_ry = c_ry;
+            var eval_p = c_p;
+            var eval_s0 = c_s0;
+            var eval_len = c_len;
+            if step == 1u {
+                eval_px = c_px + 0.5;
+                eval_py = c_py - 0.5;
+            } else if step == 2u {
+                eval_px = c_px - 0.5;
+                eval_py = c_py + 0.5;
+            } else if step >= 3u {
+                if step == 19u && in_ring_sum > 0.5 {
+                    break;
+                }
+                var q = pos;
+                if step < 19u {
+                    let tap = step - 3u;
+                    let sx = tap & 3u;
+                    let sy = tap >> 2u;
+                    let px_sub = (sy * 3u + 1u) & 3u;
+                    let py_sub = (sx * 3u + 2u) & 3u;
+                    let ox = (f32(sx) + (f32(px_sub) + 0.5) * 0.25) * 0.25 - 0.5;
+                    let oy = (f32(sy) + (f32(py_sub) + 0.5) * 0.25) * 0.25 - 0.5;
+                    q = pos + vec2<f32>(ox, oy);
+                }
+                if !full_ring {
+                    var in_ring = q.x >= clip_rect.x && q.x <= clip_rect.z
+                        && q.y >= clip_rect.y && q.y <= clip_rect.w
+                        && point_in_superellipse_box(q, bounds, outer_rx, outer_ry, corner_p);
+                    if in_ring && inner_rect.z > inner_rect.x && inner_rect.w > inner_rect.y {
+                        if point_in_superellipse_box(q, inner_rect, inner_rx, inner_ry, corner_p) {
+                            in_ring = false;
+                        }
+                    }
+                    if !in_ring {
+                        step = step + 1u;
+                        continue;
+                    }
+                }
+                var bk = select(-1, best_k, sole_corner);
+                if bk < 0 {
+                    var bex = -1e-4;
+                    if r_tl && q.x <= ax_tl && q.y <= ay_tl {
+                        let ex = corner_claim_excess(ax_tl - q.x, ay_tl - q.y, inner_rx.x, inner_ry.x, corner_p.x);
+                        if ex > bex {
+                            bex = ex;
+                            bk = 0;
+                        }
+                    }
+                    if r_tr && q.x >= ax_tr && q.y <= ay_tr {
+                        let ex = corner_claim_excess(q.x - ax_tr, ay_tr - q.y, inner_rx.y, inner_ry.y, corner_p.y);
+                        if ex > bex {
+                            bex = ex;
+                            bk = 1;
+                        }
+                    }
+                    if r_br && q.x >= ax_br && q.y >= ay_br {
+                        let ex = corner_claim_excess(q.x - ax_br, q.y - ay_br, inner_rx.z, inner_ry.z, corner_p.z);
+                        if ex > bex {
+                            bex = ex;
+                            bk = 2;
+                        }
+                    }
+                    if r_bl && q.x <= ax_bl && q.y >= ay_bl {
+                        let ex = corner_claim_excess(ax_bl - q.x, q.y - ay_bl, inner_rx.w, inner_ry.w, corner_p.w);
+                        if ex > bex {
+                            bex = ex;
+                            bk = 3;
+                        }
+                    }
+                }
+                if bk < 0 {
+                    var on = false;
+                    if q.y <= in_y0 && q.x >= ax_tl && q.x <= ax_tr {
+                        on = dash_point_on(q.x - ax_tl, total_perim, dash_len, period);
+                    }
+                    if !on && q.y > in_y0 && q.y >= in_y1 && q.x >= ax_bl && q.x <= ax_br {
+                        on = dash_point_on(s_bot + (ax_br - q.x), total_perim, dash_len, period);
+                    }
+                    if !on && q.x <= in_x0 && q.y >= ay_tl && q.y <= ay_bl {
+                        on = dash_point_on(s_left + (ay_bl - q.y), total_perim, dash_len, period);
+                    }
+                    if !on && q.x > in_x0 && q.x >= in_x1 && q.y >= ay_tr && q.y <= ay_br {
+                        on = dash_point_on(s_right + (q.y - ay_tr), total_perim, dash_len, period);
+                    }
+                    if !on {
+                        if (miter_tl && q.x <= mx0 && q.y <= my0)
+                            || (miter_tr && q.x >= mx1 && q.y <= my0)
+                            || (miter_br && q.x >= mx1 && q.y >= my1)
+                            || (miter_bl && q.x <= mx0 && q.y >= my1)
+                        {
+                            on = true;
+                        }
+                    }
+                    in_ring_sum = in_ring_sum + 1.0;
+                    on_sum = on_sum + select(0.0, 1.0, on);
+                    step = step + 1u;
+                    continue;
+                }
+                if bk == 0 {
+                    eval_px = ax_tl - q.x;
+                    eval_py = ay_tl - q.y;
+                    eval_rx = inner_rx.x;
+                    eval_ry = inner_ry.x;
+                    eval_p = corner_p.x;
+                    eval_s0 = s_tl;
+                    eval_len = corner_arclens.x;
+                } else if bk == 1 {
+                    eval_px = ay_tr - q.y;
+                    eval_py = q.x - ax_tr;
+                    eval_rx = inner_ry.y;
+                    eval_ry = inner_rx.y;
+                    eval_p = corner_p.y;
+                    eval_s0 = s_tr;
+                    eval_len = corner_arclens.y;
+                } else if bk == 2 {
+                    eval_px = q.x - ax_br;
+                    eval_py = q.y - ay_br;
+                    eval_rx = inner_rx.z;
+                    eval_ry = inner_ry.z;
+                    eval_p = corner_p.z;
+                    eval_s0 = s_br;
+                    eval_len = corner_arclens.z;
+                } else {
+                    eval_px = q.y - ay_bl;
+                    eval_py = ax_bl - q.x;
+                    eval_rx = inner_ry.w;
+                    eval_ry = inner_rx.w;
+                    eval_p = corner_p.w;
+                    eval_s0 = s_bl;
+                    eval_len = corner_arclens.w;
+                }
+            }
+
+            let sg = superellipse_corner_steiner(eval_px, eval_py, eval_rx, eval_ry, eval_p, w, eval_len);
+            if step == 0u {
+                if sg.y <= 1.35 {
+                    return cov_ring * dash_1d_cov(eval_s0 + sg.x, sg.y, total_perim, dash_len, period);
+                }
+                step = select(3u, 1u, full_ring && sole_corner);
+            } else if step == 1u {
+                s_lo = eval_s0 + sg.x;
+                step = 2u;
+            } else if step == 2u {
+                let s_hi = eval_s0 + sg.x;
+                let lo_m = max(min(s_lo, s_hi) - 0.05, c_s0);
+                let hi_m = min(max(s_lo, s_hi) + 0.05, c_s0 + c_span);
+                let box_cov = dash_1d_cov(
+                    0.5 * (lo_m + hi_m),
+                    max(hi_m - lo_m, 1e-4),
+                    total_perim,
+                    dash_len,
+                    period,
+                );
+                if box_cov <= 1e-6 {
+                    return 0.0;
+                }
+                if box_cov >= 1.0 - 1e-6 {
+                    return cov_ring;
+                }
+                step = 3u;
+            } else {
+                let on = dash_point_on(eval_s0 + sg.x, total_perim, dash_len, period);
+                in_ring_sum = in_ring_sum + 1.0;
+                on_sum = on_sum + select(0.0, 1.0, on);
+                step = step + 1u;
+            }
+        }
+        if in_ring_sum > 0.5 {
+            return clamp(cov_ring * (on_sum / in_ring_sum), 0.0, cov_ring);
+        }
+        return 0.0;
     }
 
     // 2. 四条正交直边及尖角区域的精确 2D 容斥面积（对边条带与四个外角斜切方块两两严格互不相交）。

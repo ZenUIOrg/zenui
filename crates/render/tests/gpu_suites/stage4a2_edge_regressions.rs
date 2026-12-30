@@ -1089,7 +1089,7 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         );
     }
 
-    // 4. 统一物理可达弧长区间夹紧回归（覆盖近零正内半径、转置胶囊与跨直边对称窗口间隙）：
+    // 4. 4×4 子像素条件积分回归（覆盖近零正内半径、转置胶囊与跨直边对称窗口间隙）：
     //    - `80×40 w=19.9995 r=20` @ `(10.58, 10.5)`（近零正圆左帽中心全黑）；
     //    - `104.5×40 w=19.9995 r=20` @ `(100.58, 10.5)`（间隙内零渗色翻转）；
     //    - `80×40 w=20 r=20` @ `(10.5, 65.42)`（Y 方向亚像素偏移胶囊）；
@@ -1298,6 +1298,23 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
             let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 910, 1460);
             let strips = r.last_sparse_strip_count();
             drop(r);
+            // 硬件机上同步用 WARP 软件光栅化器跑通同一 `910×1460` 低 `p` 帧，防止 16 采样退化超时回归。
+            if !force_tier1
+                && !ctx.adapter_info().fallback
+                && let Ok(warp_ctx) =
+                    GpuContext::with_request(&zenui_render::zenui_gpu::DeviceRequest {
+                        force_fallback_adapter: true,
+                        ..zenui_render::zenui_gpu::DeviceRequest::default()
+                    })
+            {
+                let warp_base = warp_ctx.backend_device().live_resource_counts();
+                let (w_rgba, r_w) = render_rgba_with_stats(&warp_ctx, &sc, 910, 1460);
+                assert_eq!(r_w.last_sparse_strip_count(), 0);
+                assert_eq!(w_rgba[((1050 + 97) * 910 + 696) * 4], 255);
+                assert_eq!(w_rgba[(432 * 910 + 349) * 4], 255);
+                drop(r_w);
+                assert_eq!(warp_ctx.backend_device().live_resource_counts(), warp_base);
+            }
             (rgba, strips)
         };
         let (t0, s0) = run_2d_subpixel_b(false);
@@ -1338,6 +1355,95 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
         assert_eq!(
             flips, 0,
             "bevel & low-p superellipse cards must have 0 flips"
+        );
+    }
+
+    // 6. 各向异性凸超椭圆 RTSAFE 抗 2 周期振荡与近斜角端点锥初值回归：
+    //    - 左窗 `240×260` 裁出 `740×1400 w=200 r=205/600 squircle` 的 BR 拐点区（原牛顿 2 周期振荡处 `(124,115)/(127,116)/(110,111)` 须全黑）；
+    //    - 右窗 `260×260` 裁出 `9029.5×8300 w=300 r=4000 superellipse(0.0014)`（`p = 1.0009765625`）的 TR 端点法向锥切口带（`(439,106)` 须对齐 Tier-1A）。
+    {
+        let run_solver_edge = |force_tier1: bool| -> (Vec<u8>, u32) {
+            let mut app = Runtime::new();
+            if force_tier1 {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 500px; height: 260px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 0px; top: 0px; width: 240px; height: 260px; overflow: hidden">
+                                <view style="position: absolute; left: -520px; top: -1160px; width: 740px; height: 1400px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 205px / 600px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            </view>
+                            <view style="position: absolute; left: 240px; top: 0px; width: 260px; height: 260px; overflow: hidden">
+                                <view style="position: absolute; left: -4800px; top: -100px; width: 9029.5px; height: 8300px; box-sizing: border-box; border: 300px dashed #000000; border-radius: 4000px; corner-shape: superellipse(0.0014); background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            </view>
+                        </view>
+                    }
+                })
+                .expect("mount solver edge tier1");
+            } else {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 500px; height: 260px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 0px; top: 0px; width: 240px; height: 260px; overflow: hidden">
+                                <view style="position: absolute; left: -520px; top: -1160px; width: 740px; height: 1400px; box-sizing: border-box; border: 200px dashed #000000; border-radius: 205px / 600px; corner-shape: squircle" />
+                            </view>
+                            <view style="position: absolute; left: 240px; top: 0px; width: 260px; height: 260px; overflow: hidden">
+                                <view style="position: absolute; left: -4800px; top: -100px; width: 9029.5px; height: 8300px; box-sizing: border-box; border: 300px dashed #000000; border-radius: 4000px; corner-shape: superellipse(0.0014)" />
+                            </view>
+                        </view>
+                    }
+                })
+                .expect("mount solver edge tier0");
+            }
+            let snap = app.presentation().expect("snap");
+            let mut cache = SceneCache::new();
+            let sc = Scene::build_cached(
+                &snap,
+                Viewport::new(500.0, 260.0, 1.0).expect("vp"),
+                &white_env(),
+                &InteractionPaths::default(),
+                &mut cache,
+            )
+            .expect("scene");
+            let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 500, 260);
+            let strips = r.last_sparse_strip_count();
+            drop(r);
+            (rgba, strips)
+        };
+        let (t0, s0) = run_solver_edge(false);
+        let (t1, s1) = run_solver_edge(true);
+        assert_eq!(
+            s0, 0,
+            "anisotropic squircle & near-bevel cards must stay Tier-0 SDF"
+        );
+        assert!(s1 > 0);
+        for (px, py) in [(124usize, 115usize), (127, 116), (110, 111)] {
+            assert_eq!(
+                t0[(py * 500 + px) * 4],
+                0,
+                "anisotropic squircle pixel ({px}, {py}) must be solid black without Newton 2-cycle"
+            );
+        }
+        let off_nb = (106 * 500 + 439) * 4;
+        assert!(
+            t0[off_nb].abs_diff(t1[off_nb]) <= 32,
+            "near-bevel endpoint-cone pixel (439, 106) drifted: t0={}, t1={}",
+            t0[off_nb],
+            t1[off_nb]
+        );
+        let mut flips = 0usize;
+        for y in 1..259usize {
+            for x in 1..499usize {
+                if (239..=241).contains(&x) {
+                    continue;
+                }
+                let off = (y * 500 + x) * 4;
+                if t0[off].abs_diff(t1[off]) >= 128 {
+                    flips += 1;
+                }
+            }
+        }
+        assert_eq!(
+            flips, 0,
+            "anisotropic squircle & near-bevel cards must have 0 flips"
         );
     }
 
