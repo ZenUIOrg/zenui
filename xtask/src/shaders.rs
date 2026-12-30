@@ -963,7 +963,7 @@ pub fn check(verify_dxc: bool) -> Result<(), String> {
     let lowered_all = lower_all_catalog_shaders(&wgsl_root, &catalog)?;
     if manifest.shaders.len() != lowered_all.len() {
         return Err(format!(
-            "manifest.json 着色器数 {} 与目录 {} 不一致；请重跑 `cargo run -p xtask -- build-shaders`",
+            "manifest.json 着色器数 {} 与目录 {} 不一致；请重跑 `cargo run -p xtask --features shaders -- build-shaders`",
             manifest.shaders.len(),
             lowered_all.len()
         ));
@@ -997,7 +997,7 @@ pub fn check(verify_dxc: bool) -> Result<(), String> {
         let wgsl_sha = format_sha256_hex(&compute_sha256(wgsl.as_bytes()));
         if rec.wgsl_sha256 != wgsl_sha {
             return Err(format!(
-                "{}: WGSL 源码已变更（manifest={}，当前={}）；请重跑 `cargo run -p xtask -- build-shaders`",
+                "{}: WGSL 源码已变更（manifest={}，当前={}）；请重跑 `cargo run -p xtask --features shaders -- build-shaders`",
                 spec.name, rec.wgsl_sha256, wgsl_sha
             ));
         }
@@ -1176,7 +1176,8 @@ pub fn check(verify_dxc: bool) -> Result<(), String> {
     expected_manifest_text.push('\n');
     if normalize_lf(&manifest_disk_text) != expected_manifest_text {
         return Err(
-            "manifest.json 格式漂移；请重跑 `cargo run -p xtask -- build-shaders`".to_owned(),
+            "manifest.json 格式漂移；请重跑 `cargo run -p xtask --features shaders -- build-shaders`"
+                .to_owned(),
         );
     }
 
@@ -1194,7 +1195,7 @@ pub fn check(verify_dxc: bool) -> Result<(), String> {
         .map_err(|err| format!("读取 {} 失败: {err}", rust_module_path.display()))?;
     if normalize_lf(&disk_rust) != expected_rust {
         return Err(format!(
-            "{} 与清单生成结果不一致；请重跑 `cargo run -p xtask -- build-shaders`",
+            "{} 与清单生成结果不一致；请重跑 `cargo run -p xtask --features shaders -- build-shaders`",
             catalog.rust_module
         ));
     }

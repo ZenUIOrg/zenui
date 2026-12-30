@@ -61,8 +61,7 @@ jobs:
     name: workspace (${{ matrix.context }})
     needs: changes
     runs-on: ${{ vars.CI_RUNNER == 'groundbox' && matrix.groundbox || matrix.fallback }}
-    # trybuild 为每个 fixture 再构建一次 facade 及其依赖，Linux leg 还要
-    # 复制模板并构建 git scratch app，因此在原有 45 分钟上留出余量。
+    # Linux leg 还要复制模板并构建 git scratch app，保留充足超时余量。
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -424,7 +423,10 @@ jobs:
         run: cargo run --locked -p xtask -- check-architecture
 
       - name: Shaders check
-        run: cargo run --locked -p xtask -- check-shaders
+        run: cargo run --locked -p xtask --features shaders -- check-shaders
+
+      - name: Xtask shaders unit tests
+        run: cargo test --locked -p xtask --features shaders
 
       - name: Size report
         run: cargo run --locked -p xtask -- size-report
@@ -511,7 +513,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Shaders check
-        run: cargo run --locked -p xtask -- check-shaders
+        run: cargo run --locked -p xtask --features shaders -- check-shaders
 
   # 宿主 leg：只有 zenui-windows / zenui-render / zenui-conformance 需要真实
   # 窗口、DX12 适配器与 UIA。GPU/UIA 共享显示与合成资源，测试线程固定为 1；
@@ -546,10 +548,12 @@ jobs:
               cargo test -p zenui-windows --lib --locked -- --test-threads=1 host::tests::lifecycle_window:: host::tests::menu_tray_dialog:: host::tests::motion:: host::tests::node_context_menu:: host::tests::preferences:: host::tests::soak::
           - shard: integration
             commands: |
-              cargo test -p zenui-windows --test '*' --locked -- --test-threads=1
-              cargo test -p zenui-windows --doc --locked -- --test-threads=1
-              cargo test -p zenui-windows --examples --no-run --locked
-              cargo test -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --locked -- --test-threads=1
+              # 统一在同一特征集合下构建并执行集成与文档测试，消除单 job 内因 `-p zenui-windows`
+              # 单独解析 feature 导致的整条依赖链二次重编。
+              cargo test -p zenui-windows -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --tests --locked -- --test-threads=1
+              cargo test -p zenui-windows -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --doc --locked -- --test-threads=1
+              cargo test -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --lib --locked -- --test-threads=1
+              cargo test -p zenui-windows -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --examples --no-run --locked
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target

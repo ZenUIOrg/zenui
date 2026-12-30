@@ -213,7 +213,14 @@ pub(in crate::host) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
 /// 构造宿主原生 DX12 设备的 PSO 磁盘缓存与 AOT 着色器包校验配置。
 pub(in crate::host) fn host_dx12_options() -> Dx12DeviceOptions {
     let pso_cache_path = if cfg!(test) {
-        None
+        // 测试期改用系统临时目录下的独立缓存文件：不污染生产 `%LOCALAPPDATA%`，
+        // 同时让数百个 `Host::open` 用例共享驱动级 `ID3D12PipelineLibrary1` PSO 缓存
+        // （键含适配器 LUID、驱动版本与着色器 SHA-256，WARP 自动绕过磁盘）。
+        Some(
+            std::env::temp_dir()
+                .join("zenui-test-pso-cache")
+                .join("dx12.bin"),
+        )
     } else {
         std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())

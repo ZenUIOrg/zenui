@@ -77,7 +77,7 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 | `zenui-perf` | 固定负载与性能/内存门禁 | `zenui-macro`、`zenui-render`、`zenui-runtime`、`zenui-ui`；serde、serde_json |
 | `zenui-test-support` | 差分 oracle、trace 重放与共享夹具；dev-only | `zenui-core`、`zenui-macro`、`zenui-presentation`、`zenui-runtime`（`test-support` feature） |
 | `zenui-platform-tests` | 真实 Windows 宿主的公共 API E2E harness | `zenui`、`zenui-demo`、`zenui-windows`（`cfg(windows)`） |
-| `xtask` | workspace 维护命令：`check-architecture`（依赖边、unsafe、文件与分层测试目标预算、最小 consumer）、`check-docs`、`size-report`（行数热点与分层测试目标占用）与离线多后端 AOT 着色器管线 `build-shaders` / `check-shaders [--verify-dxc]` | `zenui-gpu`；`naga`（离线编译期）、`serde`、`serde_json` |
+| `xtask` | workspace 维护命令：`gate [--fast|--pr|--ci-mirror]`（统一特征单次编译 + 双泳道并发本地门禁）、`check-architecture`（依赖边、unsafe、文件与分层测试目标预算、最小 consumer）、`check-docs`、`size-report`（行数热点与分层测试目标占用）与离线多后端 AOT 着色器管线 `build-shaders` / `check-shaders [--verify-dxc]`（`--features shaders`） | `zenui-gpu`；`serde`、`serde_json`；可选 `naga`（仅 `shaders` feature 离线编译期） |
 
 补充事实：
 
@@ -110,13 +110,13 @@ Tier 是稳定性与发布承诺，分层是依赖方向；二者不一一对应
 - `zenui`：`presentation`、`view`、`ui` 与 `shadcn` 是转发模块；根路径只承载 runtime 发布的类型、宏（`view!`、`component`、`css!`、`recipe!`）与冻结的挂载计划别名；其余类型经 `model`、`style`、`view`、`presentation`、`ui`、`shadcn` 模块导出；`prelude` 是便利子集；测试在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs` 与 `crates/zenui/tests/compile_fail.rs`。
 - `zenui-test`：`app`、`apg`（23 个 WAI-ARIA APG pattern 扫描校验）、`error`、`host`、`tree`、`window`；`TestApp` 拥有 `Runtime` 并在场景提交时同步 `ElementRef` 几何、真实追踪 `focus_visible` 与 `forced_colors` 环境，`TestWindow` 是借用视图，`TestTree` 是去身份的结构投影；测试在 `tests/test_host/`。
 - `zenui-app`：`TodoApp`、`UiState`、`Snapshot` 与确定性场景；只依赖 `zenui-core`。
-- `zenui-conformance`：只承载 `tests/public_sdk/main.rs` 一个领域 harness，不实现库逻辑；全工作区唯一的 trybuild harness 在 `crates/zenui/tests/compile_fail.rs`。
+- `zenui-conformance`：只承载 `tests/public_sdk/main.rs` 一个领域 harness，不实现库逻辑；全工作区唯一的并行 `rustc` 编译失败套件在 `crates/zenui/tests/compile_fail.rs`。
 - `zenui-demo`：共享 Todo 组件树与 `seed`；宏的 `::zenui::…` 绝对路径由 `extern crate zenui_runtime as zenui` 满足，不引入 facade。
 - `zenui-gallery`：可见交互工作台，包含 `app`（全语义 shadcn token、分组侧栏与顶栏 Light/Dark、LTR/RTL、Text Scale 100%/125%/150% 实时开关外壳，以及程序化 `gallery_icons()`/`gallery_images()` 注册表）与 `pages`（当前含 `Foundations: Icons` 与 `Components: Alert、AspectRatio、Avatar、Badge、Button、ButtonGroup、Card、Checkbox、Empty、Item、Kbd、Label、Marker、Progress、RadioGroup、Separator、Skeleton、Slider、Spinner、Switch、Toggle、ToggleGroup` 共 23 页，随后续组件重写逐页扩展）；可见宿主入口在 `src/bin/zenui-gallery.rs`。
 - `zenui-perf`：二进制入口与 `alloc`/`baseline`/`fingerprint`/`harness`/`reactive_workloads`/`workloads`。
 - `zenui-test-support`：`oracle` 与差分重放夹具。
 - `zenui-platform-tests`：只有 `tests/windows_e2e/` 一个领域 harness；`src/lib.rs` 只承载 crate 边界与 unsafe 禁止声明。
-- `xtask`：`main.rs` 的命令分派与 `check-architecture` 汇总；`edges`、`unsafe_scan`、`budgets`、`files`、`metadata`、`size_report`、`consumer`、`docs`、`shaders` 与 `shaders_compile` 分别负责依赖边、unsafe 边界、文件与分层测试预算、文件读取、workspace 元数据、尺寸报告、最小 consumer、全仓文档校验以及离线多后端 AOT 着色器编译与只读一致性校验（`build-shaders` / `check-shaders [--verify-dxc]`）。`budgets` 的 `TEST_LAYERS` 与 `TEST_TARGETS` 是层上限与目标归属的唯一登记处；`evaluate_test_plan` 可用合成清单独立验证超预算行为。
+- `xtask`：`main.rs` 的命令分派与 `check-architecture` 汇总；`gate`（`impact`/`runner`）负责基于 `git diff` 反向闭包的本地高速门禁编排（统一特征单次编译 + 无头并发 ∥ GPU/UIA 串行双泳道调度）；`edges`、`unsafe_scan`、`budgets`、`files`、`metadata`、`size_report`、`consumer`、`docs` 以及按 `shaders` 可选 feature 门控的 `shaders` 与 `shaders_compile` 分别负责依赖边、unsafe 边界、文件与分层测试预算、文件读取、workspace 元数据、尺寸报告、最小 consumer、全仓文档校验以及离线多后端 AOT 着色器编译与只读一致性校验（`--features shaders` 下运行 `build-shaders` / `check-shaders [--verify-dxc]`）。`budgets` 的 `TEST_LAYERS` 与 `TEST_TARGETS` 是层上限与目标归属的唯一登记处；`evaluate_test_plan` 可用合成清单独立验证超预算行为。
 
 ## 不变量
 
@@ -176,13 +176,15 @@ cargo tree -p zenui --edges normal                     # facade 只出现十一�
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo test --workspace --doc --locked
 cargo test -p zenui-gallery --locked                     # gallery 交互单元测试
+cargo run -p xtask --locked -- gate --pr                 # 统一特征单次编译 + 双泳道并发全量门禁
 cargo run -p xtask --locked -- check-architecture        # 边、unsafe、分层预算与最小 consumer
 cargo run -p xtask --locked -- size-report               # 行数热点与分层测试目标占用
+cargo run -p xtask --features shaders --locked -- check-shaders # 离线 AOT 着色器一致性校验
 ```
 
 `cargo tree -p zenui --edges normal` 的 workspace crate 只应出现 `zenui-core`、`zenui-style`、`zenui-css`、`zenui-tailwind`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro`、`zenui-behavior`、`zenui-ui` 与 `zenui-shadcn` 十一个；`zenui-gpu`、`zenui-dx12`、`zenui-render`、`zenui-host` 与 `zenui-windows` 不应出现（第三方依赖照常出现在树中）。`check-architecture` 执行同一核对，并额外检查 unsafe 边界、文件与分层测试目标预算、最小公共 consumer。
 
-集成测试按行为所有者组织，共有 36 个顶层目标，按层登记在 `xtask/src/budgets.rs`。engine 的 10 个在 `crates/runtime/tests/<harness>/`（events、text、models、windows、turns、owners、schedule）、`crates/core/tests/model/`、`crates/app/tests/app/` 与 `crates/demo/tests/demo/`；sdk 的 5 个在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs`、`crates/zenui/tests/compile_fail.rs`、`crates/test/tests/test_host/` 与 `crates/conformance/tests/public_sdk/`；scene 的 3 个在 `crates/render/tests/{gpu.rs,renderer_probes.rs,scene/}`；windows 的 3 个在 `crates/windows/tests/{file_dialog,hidden_smoke}` 与 `crates/platform-tests/tests/windows_e2e/`；property 的 1 个在 `crates/test-support/tests/property/`；ui、uia 与 perf 各 1 个，分别在 `crates/zenui/tests/ui/`、`crates/windows/tests/uia_client/` 与 `crates/perf/tests/workloads/`；behavior 的 11 个在 `crates/behavior/tests/{kernel,locale,popup,roving,selection,drag,disclosure,tabs,menu,toast,tooltip}/`；gallery 层的 3 个额度保留给重写后的可见与交互验证目标。全工作区只有 `crates/zenui/tests/compile_fail.rs` 一个 trybuild harness。金字塔层级、命令与证据边界见[测试架构](docs/internals/测试架构.md)，可见 gallery 架构与页面清单见 [Gallery 与可见验证](docs/internals/gallery与黄金回归.md)。
+集成测试按行为所有者组织，共有 36 个顶层目标，按层登记在 `xtask/src/budgets.rs`。engine 的 10 个在 `crates/runtime/tests/<harness>/`（events、text、models、windows、turns、owners、schedule）、`crates/core/tests/model/`、`crates/app/tests/app/` 与 `crates/demo/tests/demo/`；sdk 的 5 个在 `crates/zenui/tests/app_flow/`、`crates/zenui/tests/sdk.rs`、`crates/zenui/tests/compile_fail.rs`、`crates/test/tests/test_host/` 与 `crates/conformance/tests/public_sdk/`；scene 的 3 个在 `crates/render/tests/{gpu.rs,renderer_probes.rs,scene/}`；windows 的 3 个在 `crates/windows/tests/{file_dialog,hidden_smoke}` 与 `crates/platform-tests/tests/windows_e2e/`；property 的 1 个在 `crates/test-support/tests/property/`；ui、uia 与 perf 各 1 个，分别在 `crates/zenui/tests/ui/`、`crates/windows/tests/uia_client/` 与 `crates/perf/tests/workloads/`；behavior 的 11 个在 `crates/behavior/tests/{kernel,locale,popup,roving,selection,drag,disclosure,tabs,menu,toast,tooltip}/`；gallery 层的 3 个额度保留给重写后的可见与交互验证目标。全工作区只有 `crates/zenui/tests/compile_fail.rs` 一个并行 `rustc` 编译失败套件。金字塔层级、命令与证据边界见[测试架构](docs/internals/测试架构.md)，可见 gallery 架构与页面清单见 [Gallery 与可见验证](docs/internals/gallery与黄金回归.md)。
 
 ## 相关文档
 

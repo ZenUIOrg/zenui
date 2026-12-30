@@ -68,15 +68,43 @@ fn add(app: &mut Runtime, title: &str) {
     app.submit("Add task").expect("submit");
 }
 
-fn context() -> Option<GpuContext> {
-    match GpuContext::new() {
-        Ok(context) => Some(context),
-        Err(error @ (RenderError::NoAdapter | RenderError::NoDevice { .. })) => {
-            eprintln!("skipping GPU test: {error}");
-            None
-        }
-        Err(error) => panic!("unexpected GPU context error: {error}"),
+/// 进程级共享 GPU 上下文租借守卫：复用单一 DX12/wgpu 设备与已编译 PSO，
+/// 同时经进程内互斥锁确保即使调用方未传 `--test-threads=1`，`live_resource_counts`
+/// 等设备级断言也不会因并发用例互相干扰。
+struct SharedGpuContext {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    context: &'static GpuContext,
+}
+
+impl std::ops::Deref for SharedGpuContext {
+    type Target = GpuContext;
+
+    fn deref(&self) -> &Self::Target {
+        self.context
     }
+}
+
+fn context() -> Option<SharedGpuContext> {
+    static SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SHARED_CONTEXT: std::sync::OnceLock<Option<GpuContext>> = std::sync::OnceLock::new();
+
+    let guard = SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let context = SHARED_CONTEXT
+        .get_or_init(|| match GpuContext::new() {
+            Ok(context) => Some(context),
+            Err(error @ (RenderError::NoAdapter | RenderError::NoDevice { .. })) => {
+                eprintln!("skipping GPU test: {error}");
+                None
+            }
+            Err(error) => panic!("unexpected GPU context error: {error}"),
+        })
+        .as_ref()?;
+    Some(SharedGpuContext {
+        _guard: guard,
+        context,
+    })
 }
 
 /// 与 `TEST_PALETTE` 一致的 class token 主题；class 颜色与 intrinsic 视觉

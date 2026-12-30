@@ -1,0 +1,16 @@
+# cargo-nextest 工作区配置。
+#
+# GPU、HWND、DirectComposition 与 UIA 测试共享显示与合成资源，统一归入 `gpu-uia` 互斥组
+# (`max-threads = 1`)，其余无头测试可满核并行执行。
+
+[test-groups]
+gpu-uia = { max-threads = 1 }
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = 'package(zenui-windows) | package(zenui-dx12) | package(zenui-conformance) | package(zenui-platform-tests) | package(zenui-gallery) | (package(zenui-render) & (binary(gpu) | binary(renderer_probes) | kind(lib)))'
+test-group = 'gpu-uia'
+threads-required = 1

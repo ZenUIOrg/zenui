@@ -15,19 +15,12 @@ use zenui_render::zenui_gpu::{
     RenderDevice, TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 use zenui_render::{
-    GpuContext, GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderError,
-    RenderTargetConfig, Scene, SceneEnv, Viewport,
+    GpuRenderer, InteractionPaths, PaintCache, PersistentTarget, RenderTargetConfig, Scene,
+    SceneEnv, Viewport,
 };
 
-fn gpu_context() -> Option<GpuContext> {
-    match GpuContext::new() {
-        Ok(ctx) => Some(ctx),
-        Err(error @ (RenderError::NoAdapter | RenderError::NoDevice { .. })) => {
-            eprintln!("skipping Stage 3B-1 GPU test: {error}");
-            None
-        }
-        Err(error) => panic!("unexpected GPU context error: {error}"),
-    }
+fn gpu_context() -> Option<super::SharedGpuContext> {
+    super::context()
 }
 
 fn white_canvas_theme() -> Theme {

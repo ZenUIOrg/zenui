@@ -1,13 +1,15 @@
 //! 工作区维护命令。
 //!
+//! - `gate [--fast|--pr|--ci-mirror]`：本地高速门禁编排器，采用统一特征单次编译与
+//!   无头并发 ∥ GPU/UIA 串行双泳道调度；
 //! - `size-report`：读取 `cargo metadata` 与成员目录，报告生产文件行数热点、
 //!   按层分配的顶层集成测试目标与上限；
 //! - `check-architecture`：校验依赖边、unsafe 边界、文件与分层测试目标预算，并编译只依赖
 //!   公共 facade 的最小 consumer；
 //! - `check-docs`：校验文档链接、索引、ADR/验收元数据、证据引用、架构表与注释引用；
-//! - `build-shaders` / `check-shaders [--verify-dxc]`：离线多后端 AOT 着色器管线，基于
-//!   `naga 30.0.2` 与 `dxc.exe` 生成或只读校验 `.dxil` / `.msl` / `.spv` 制品、SHA-256 清单与
-//!   `crates/render/src/gpu/aot_shaders.rs`。
+//! - `build-shaders` / `check-shaders [--verify-dxc]`（需 `--features shaders`）：离线多后端 AOT
+//!   着色器管线，基于 `naga 30.0.2` 与 `dxc.exe` 生成或只读校验 `.dxil` / `.msl` / `.spv` 制品、
+//!   SHA-256 清单与 `crates/render/src/gpu/aot_shaders.rs`。
 //!
 //! 所有命令均以构建本 xtask 的 workspace manifest 为准，从任意工作目录运行都面向同一仓库；
 //! 除 `build-shaders` 外其余命令均为只读校验，不修改仓库文件，也不进入最终应用运行期依赖图。
@@ -21,8 +23,11 @@ mod consumer;
 mod docs;
 mod edges;
 mod files;
+mod gate;
 mod metadata;
+#[cfg(feature = "shaders")]
 mod shaders;
+#[cfg(feature = "shaders")]
 mod shaders_compile;
 mod size_report;
 mod unsafe_scan;
@@ -40,25 +45,46 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        Some("gate") => gate::run(args.collect()),
         Some("size-report") => size_report::run(),
         Some("check-architecture") => check_architecture(),
         Some("check-docs") => docs::run(args.next().as_deref() == Some("--warn")),
-        Some("build-shaders") => shaders::build(),
+        Some("build-shaders") => run_build_shaders(),
         Some("check-shaders") => {
             let verify_dxc = args.any(|arg| arg == "--verify-dxc");
-            shaders::check(verify_dxc)
+            run_check_shaders(verify_dxc)
         }
         Some(other) => Err(format!(
-            "未知命令 `{other}`；可用命令：size-report、check-architecture、check-docs、build-shaders、check-shaders"
+            "未知命令 `{other}`；可用命令：gate、size-report、check-architecture、check-docs、build-shaders、check-shaders"
         )),
         None => Err(
-            "缺少命令；可用命令：size-report、check-architecture、check-docs、build-shaders、check-shaders"
+            "缺少命令；可用命令：gate、size-report、check-architecture、check-docs、build-shaders、check-shaders"
                 .to_owned(),
         ),
     }
 }
 
-fn check_architecture() -> Result<(), String> {
+#[cfg(feature = "shaders")]
+fn run_build_shaders() -> Result<(), String> {
+    shaders::build()
+}
+
+#[cfg(not(feature = "shaders"))]
+fn run_build_shaders() -> Result<(), String> {
+    Err("命令 `build-shaders` 需要启用 `shaders` feature：请运行 `cargo run -p xtask --features shaders --locked -- build-shaders`".to_owned())
+}
+
+#[cfg(feature = "shaders")]
+fn run_check_shaders(verify_dxc: bool) -> Result<(), String> {
+    shaders::check(verify_dxc)
+}
+
+#[cfg(not(feature = "shaders"))]
+fn run_check_shaders(_verify_dxc: bool) -> Result<(), String> {
+    Err("命令 `check-shaders` 需要启用 `shaders` feature：请运行 `cargo run -p xtask --features shaders --locked -- check-shaders`".to_owned())
+}
+
+pub(crate) fn check_architecture() -> Result<(), String> {
     let workspace = metadata::load()?;
     println!("工作区：{}", workspace.root.display());
     let mut failures = Vec::new();

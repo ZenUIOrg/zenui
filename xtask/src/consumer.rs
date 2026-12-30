@@ -134,6 +134,7 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
         .arg("--target-dir")
         .arg(&target)
         .env("CARGO_TERM_COLOR", "never")
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .status();
     match status {
         Ok(status) if status.success() => {}

@@ -9,8 +9,14 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Workspace maintenance commands for ZenUI"
 
+[features]
+default = []
+# 仅离线 AOT 着色器管线 `build-shaders` / `check-shaders` 需要 `naga`；
+# 默认关闭以让高频运行的 `check-docs` / `check-architecture` / `size-report` / `gate` 零 `naga` 编译开销。
+shaders = ["dep:naga"]
+
 [dependencies]
-naga.workspace = true
+naga = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 zenui-gpu.workspace = true

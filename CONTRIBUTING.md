@@ -12,12 +12,34 @@ ZenUI 使用固定 Rust 工具链。主工作区聚焦 headless Runtime、渲染
 
 ## 必做检查
 
+本地开发推荐使用内置高速门禁编排器（自动关闭本地门禁期全量 PDB、统一 `--workspace` 特征集单次编译、并发执行无头测试 ∥ 串行执行 GPU/UIA 测试）：
+
+```sh,ignore
+cargo run -p xtask --locked -- gate --fast       # 提交前快检（仅跑 git diff 反向依赖闭包）
+cargo run -p xtask --locked -- gate --pr         # 推 PR 前全量门禁（fmt/typos/clippy/全量双泳道测试/architecture/docs）
+cargo run -p xtask --locked -- gate --ci-mirror  # 全量 CI 镜像（含独立模板与 --features shaders 着色器校验）
+```
+
+等价的分步命令：
+
 ```sh,ignore
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo run -p xtask --locked -- check-architecture
 cargo run -p xtask --locked -- check-docs
+```
+
+手动运行可见交互应用（如 `zenui-gallery` 或 `todo_host`）需要完整热路径优化时，使用专用交互 profile：
+
+```sh,ignore
+cargo run --profile dev-ui -p zenui-gallery --bin zenui-gallery
+```
+
+涉及离线着色器改动时额外运行：
+
+```sh,ignore
+cargo run -p xtask --features shaders --locked -- check-shaders
 ```
 
 涉及示例与探针时运行对应命令：

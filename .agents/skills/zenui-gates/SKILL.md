@@ -1,58 +1,72 @@
 ---
 name: zenui-gates
 description: >-
-  Run ZenUI's full pre-push local verification gate suite (fmt, clippy, workspace tests,
-  2x default-parallel core crate tests, serialized zenui-windows tests, architecture/docs
-  checks, rustdoc warnings, typos, and PR/size hygiene) with real exit-code checks and
-  prepare honest observation-layer PR evidence. Use before pushing a branch, opening or
-  updating a PR, or running final verification in ZenUI.
+  Run ZenUI's fast unified pre-push local verification gate suite (`cargo run -p xtask --locked -- gate`)
+  with single-pass workspace compilation, dual-lane concurrent headless || serialized GPU/UIA test execution,
+  clippy, architecture/docs checks, rustdoc warnings, typos, and PR/size hygiene, and prepare honest
+  observation-layer PR evidence. Use before pushing a branch, opening or updating a PR, or running final
+  verification in ZenUI.
 ---
 
-# ZenUI 本地全量门禁与 PR 证据清单
+# ZenUI 本地高速门禁与 PR 证据清单
 
-在推送最终树或更新 PR 前，按顺序单进程跑完本地门禁，确保一次过 CI。仓库层测试串行原则见 [测试架构](../../../docs/internals/测试架构.md)，基础必做项见 [CONTRIBUTING.md](../../../CONTRIBUTING.md)。
+在推送最终树或更新 PR 前，使用内置统一编排器 `cargo run -p xtask --locked -- gate` 单进程跑完本地门禁，避免手动分步调用不同 `-p` 子集触发特征撕裂重编与重复链接。仓库层测试串行原则见 [测试架构](../../../docs/internals/测试架构.md)，基础必做项见 [CONTRIBUTING.md](../../../CONTRIBUTING.md)。
 
-## 门禁清单
+## 首选一键门禁命令
 
-每次只运行一个 `cargo` 进程，按顺序执行：
+同一时刻只运行一个 `cargo` / `xtask gate` 进程：
 
-1. `cargo fmt --all -- --check`
-2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-3. `cargo test --workspace --locked --exclude zenui-windows`
-4. **核心无头 crate 默认并行复跑（连跑 2 次）**：触及 `zenui-css` / `zenui-style` / `zenui-tailwind` 等含进程全局驻留池或缓存的 crate 时，额外连跑 2 次不带 `--test-threads=1` 的 `cargo test -p zenui-css -p zenui-style -p zenui-tailwind --lib --locked`，在推送前截获多线程测试竞态（CI 的 macOS/Linux 作业默认并行运行）。
-5. `cargo test -p zenui-windows --locked -- --test-threads=4`（若本批触及 GPU/UIA/隐藏宿主或出现显示资源竞争，改跑 `cargo test -p zenui-windows -p zenui-render -p zenui-conformance -p zenui-platform-tests --locked -- --test-threads=1`）
-6. `cargo run -p xtask --locked -- check-architecture`
-7. `cargo run -p xtask --locked -- check-docs`
-8. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`（修改任意公共 API 或 rustdoc 时必跑）
-9. `typos`（若本机已安装，提前截获短标识符/测试字符串拼写误报）
-10. **PR 卫生与尺寸基线**：
-    - `git diff --check <base>` 零空白或行尾错误；
-    - 本批新增/修改的 `.rs` 文件全部 `<= 1,500` 行；
-    - 新增 Rust 注释不含禁用外部引用标记（`§`、`docs/`、`#NNN`、`Round-N`、`RC-N`）；
-    - 触及 `crates/tailwind` 时确认 `crates/tailwind/corpus/` 零非预期改动，且按 [crates/tailwind/data/README.md](../../../crates/tailwind/data/README.md) 运行 3 个 `extract_*vectors.mjs --check` 离线向量校验通过；
-    - 若增删 SDK 生产文件或显著变动行数，运行 `cargo run -p xtask --locked -- size-report` 并同步 [ARCHITECTURE.md](../../../ARCHITECTURE.md) 与 [工作区治理](../../../docs/internals/工作区治理.md) 中的基线数字。
+- **日常提交前快检（仅测 `git diff` 反向依赖闭包，约 20–60 秒）**：
+  ```powershell
+  $env:CARGO_TARGET_DIR = 'E:/code/zenui-targets/main'
+  cargo run -p xtask --locked -- gate --fast
+  ```
+- **推 PR / 更新 PR 前全量门禁（单次统一编译 + 无头并发 ∥ GPU/UIA 串行，约 2–4 分钟）**：
+  ```powershell
+  $env:CARGO_TARGET_DIR = 'E:/code/zenui-targets/main'
+  cargo run -p xtask --locked -- gate --pr
+  ```
+- **全量 CI 镜像（含独立模板 `minimal-app` 与 `--features shaders` 离线着色器校验）**：
+  ```powershell
+  $env:CARGO_TARGET_DIR = 'E:/code/zenui-targets/main'
+  cargo run -p xtask --locked -- gate --ci-mirror
+  ```
 
-仅改文档时，至少运行 `check-docs` 与 `typos`。
+`xtask gate` 自动完成以下全部检查并在结尾打印逐阶段耗时与最慢测试排行榜：
 
-## 长门禁脚本模式（Windows PowerShell）
+1. `cargo fmt --all -- --check`、`typos`、`git diff --check`（工作树 + 分支提交）
+2. 进程内零启动开销执行 `check-docs` 与 `check-architecture`（含依赖边、unsafe、预算与最小 consumer）
+3. `cargo clippy --workspace --all-targets --locked -- -D warnings`（统一 `--workspace` 特征图）
+4. 单次统一编译 `cargo test --workspace --locked --lib --bins --tests --no-run`（自动设 `CARGO_PROFILE_DEV_DEBUG=0`、`CARGO_PROFILE_TEST_DEBUG=0`、`CARGO_BUILD_JOBS=12` 缺省值，跳过 25 个无测 `examples/`）
+5. **双泳道并发执行已编译测试二进制**：
+   - **无头泳道（Lane A）**：多二进制并发运行进程内 `libtest` 与零依赖并行 `compile_fail`（直接注入精确 `ZENUI_UI_TEST_RLIB`）；触及 `zenui-css` / `zenui-style` / `zenui-tailwind` 时复用同一可执行文件自动追加 2 轮默认多线程竞态复跑（0 秒重编）；
+   - **GPU/UIA 串行泳道（Lane B）**：严格单二进制 `--test-threads=1` 串行运行 `zenui-windows`、`zenui-dx12`、`zenui-render`（`lib`/`gpu`/`renderer_probes`）、`zenui-gallery`、`zenui-conformance`、`zenui-platform-tests`，充分复用进程内共享 DX12 设备与 PSO 缓存。
+6. `cargo test --workspace --doc --locked` 与按需 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked`（`--with-doc` 或 `--ci-mirror` 强制执行）
+7. 触及 `templates/minimal-app` 时自动运行模板测试；触及着色器源码/管线时自动运行 `cargo run -p xtask --features shaders --locked -- check-shaders`。
 
-完整门禁通常超过 10 分钟前台上限：将其写入对话 scratch 目录的 `.ps1` 文件后异步运行，设 `NotificationTimeoutSeconds: 600`，每步显式校验 `$LASTEXITCODE`：
+可选提速参数：本地纯开发内环可加 `--nightly-fast`（启用 `+nightly` 多线程前端 `--jobs-frontend=8` + `-Z checksum-freshness`）；推 PR 最终验证固定使用默认锁定工具链 `1.99.1`。
+
+仅改文档时，`xtask gate --pr` 会自动命中 docs-only 快速通道（仅跑 `check-docs`、`typos` 与 `git diff --check`）。
+
+## 额外 PR 卫生与尺寸基线
+
+- 本批新增/修改的 `.rs` 文件全部 `<= 1,500` 行；
+- 新增 Rust 注释不含禁用外部引用标记（`§`、`docs/`、`#NNN`、`Round-N`、`RC-N`）；
+- 触及 `crates/tailwind` 时确认 `crates/tailwind/corpus/` 零非预期改动，且按 [crates/tailwind/data/README.md](../../../crates/tailwind/data/README.md) 运行 3 个 `extract_*vectors.mjs --check` 离线向量校验通过；
+- 若增删 SDK 生产文件或显著变动行数，运行 `cargo run -p xtask --locked -- size-report` 并同步 [ARCHITECTURE.md](../../../ARCHITECTURE.md) 与 [工作区治理](../../../docs/internals/工作区治理.md) 中的基线数字。
+
+## 异步运行与退出码校验
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$env:CARGO_BUILD_JOBS = '4'
-if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'E:/code/zenui-targets/work' }
-
-function Run-Gate([string]$Name, [scriptblock]$Cmd) {
-    Write-Output "=== GATE: $Name ==="
-    & $Cmd
-    if ($LASTEXITCODE -ne 0) {
-        throw "Gate failed ($Name) with exit code $LASTEXITCODE"
-    }
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'E:/code/zenui-targets/main' }
+cargo run -p xtask --locked -- gate --pr
+if ($LASTEXITCODE -ne 0) {
+    throw "xtask gate failed with exit code $LASTEXITCODE"
 }
 ```
 
-- 任一步返回非零即停止并定位根因。
+- 任一阶段返回非零即立即停止并打印完整失败日志。
 - 如遇 `0xc0000142`（`STATUS_DLL_INIT_FAILED`），待本机空闲后单独重试确认是否为瞬态故障。
 
 ## PR 证据与正文检查
