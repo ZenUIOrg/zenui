@@ -57,7 +57,10 @@ pub use pso_cache::{
 };
 
 #[cfg(windows)]
-pub use adapter::{DisplayColorInfo, Dx12AdapterHardwareIds, probe_primary_display_color_info};
+pub use adapter::{
+    DisplayColorInfo, Dx12AdapterHardwareIds, probe_display_color_info_for_origin,
+    probe_primary_display_color_info,
+};
 #[cfg(windows)]
 pub use clock::{ClockWaitOutcome, CompositorClock, CompositorClockMode};
 #[cfg(windows)]

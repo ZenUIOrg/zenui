@@ -55,6 +55,7 @@ mod style;
 mod style_interp;
 mod text_decoration;
 mod view;
+mod visual_slices;
 
 pub use caret::CaretMotion;
 pub use compositor::{
@@ -101,6 +102,9 @@ pub(crate) use text_decoration::{
     resolve_selection_line_metrics, resolve_underline_offset_px, wavy_decoration_metrics,
 };
 pub use view::{PresentationApply, PresentationView};
+pub use visual_slices::{
+    HdrOverlayCandidate, HdrOverlayDecision, HdrOverlayRejection, VisualSlice, VisualSlicePlan,
+};
 
 pub(crate) use motion::PaintMatrix;
 
@@ -1197,6 +1201,18 @@ impl Scene {
     /// 进程内构建身份；绘制记录缓存与持久渲染目标事务用它确认准备结果仍对应同一份场景。
     pub const fn build_id(&self) -> u64 {
         self.id
+    }
+
+    /// 评估独立 FP16 HDR 子视觉候选资格并生成严格满足视觉层切片不变量的 [`VisualSlicePlan`]。
+    ///
+    /// 本方法只计算绘制所有权切片；完整 `Scene::display_list` 始终维持命中测试、UIA 与离屏读回的唯一权威。
+    #[must_use]
+    pub fn plan_visual_slices(
+        &self,
+        candidates: &[HdrOverlayCandidate],
+        allow_slice_split: bool,
+    ) -> VisualSlicePlan {
+        visual_slices::plan_visual_slices_for_scene(self, candidates, allow_slice_split)
     }
 
     /// 本帧场景的正交属性树集合（变换树、裁剪树、效果树）。

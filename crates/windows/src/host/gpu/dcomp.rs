@@ -354,11 +354,6 @@ pub(in crate::host) struct StagedResizeFrame {
     pub(in crate::host) snapshot: PresentationSnapshot,
 }
 
-/// 为主内容表面构造非 sRGB `Bgra8Unorm` 3 缓冲 Opaque 配置（可见硬件用 `FLIP_SEQUENTIAL`，隐藏/WARP 用 `FLIP_DISCARD`）。
-pub(in crate::host) fn surface_configuration(width: u32, height: u32) -> SurfaceConfig {
-    SurfaceConfig::legacy_srgb8(width.max(1), height.max(1))
-}
-
 /// 为 4×4 纯色防闪烁底衬表面构造 2 缓冲 Opaque 配置。
 pub(in crate::host) fn backdrop_surface_configuration() -> SurfaceConfig {
     SurfaceConfig {
@@ -397,14 +392,12 @@ fn map_surface_init_error(error: GpuError) -> SurfaceInitError {
 pub(in crate::host) fn create_window_surfaces(
     device: &Dx12Device,
     dcomp: &DCompWindowState,
-    cfg_w: u32,
-    cfg_h: u32,
+    surface_config: SurfaceConfig,
     prefer_flip_sequential: bool,
 ) -> Result<(Dx12Surface, SurfaceConfig, Dx12Surface, SurfaceConfig), SurfaceInitError> {
     let backdrop_config = backdrop_surface_configuration();
     let backdrop_surface = Dx12Surface::create_for_composition_discard(device, backdrop_config)
         .map_err(map_surface_init_error)?;
-    let surface_config = surface_configuration(cfg_w, cfg_h);
     let surface = if prefer_flip_sequential {
         Dx12Surface::create_for_composition(device, surface_config)
     } else {
@@ -496,6 +489,7 @@ impl Host {
                 || new_h == 0
                 || !window.native.shown
                 || host.adapter_is_warp
+                || !window.surface_config.can_direct_copy_present()
                 || window.close_requested
                 || !host.runtime.window_visible(window.ctx)
             {

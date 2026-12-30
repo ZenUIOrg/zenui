@@ -1,0 +1,176 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct OutputPassUniform {
+    metal::float4 dst_rect;
+    metal::float4 dst_inv_size;
+    metal::float4 mode_params;
+};
+
+float safe_pow_pos(
+    float x,
+    float e
+) {
+    if (x <= 0.0) {
+        return 0.0;
+    }
+    return metal::exp2(metal::clamp(e * metal::log2(metal::max(x, 0.000000000000000000000000000001)), -126.0, 126.0));
+}
+
+float linear_to_srgb_ch(
+    float c
+) {
+    float x_1 = metal::clamp(c, 0.0, 1.0);
+    if (x_1 <= 0.0031308) {
+        return x_1 * 12.92;
+    }
+    float _e9 = safe_pow_pos(x_1, 0.41666666);
+    return (1.055 * _e9) - 0.055;
+}
+
+float encode_pq_st2084_ch(
+    float y_norm
+) {
+    float y = metal::clamp(y_norm, 0.0, 1.0);
+    if (y <= 0.0) {
+        return 0.0;
+    }
+    float _e12 = safe_pow_pos(y, 0.15930176);
+    float ratio = metal::clamp((0.8359375 + (18.851563 * _e12)) / (1.0 + (18.6875 * _e12)), 0.0, 1.0);
+    float _e22 = safe_pow_pos(ratio, 78.84375);
+    return _e22;
+}
+
+struct vs_mainInput {
+};
+struct vs_mainOutput {
+    metal::float4 member [[position]];
+};
+vertex vs_mainOutput vs_main(
+  uint vi [[vertex_id]]
+, constant OutputPassUniform& u_out [[buffer(0)]]
+) {
+    float u = static_cast<float>(vi & 1u);
+    float v = static_cast<float>((vi >> 1u) & 1u);
+    float _e12 = u_out.dst_rect.x;
+    float _e16 = u_out.dst_rect.z;
+    float px = metal::mix(_e12, _e16, u);
+    float _e21 = u_out.dst_rect.y;
+    float _e25 = u_out.dst_rect.w;
+    float py = metal::mix(_e21, _e25, v);
+    float _e30 = u_out.dst_inv_size.x;
+    float ndc_x = ((px * _e30) * 2.0) - 1.0;
+    float _e39 = u_out.dst_inv_size.y;
+    float ndc_y = 1.0 - ((py * _e39) * 2.0);
+    return vs_mainOutput { metal::float4(ndc_x, ndc_y, 0.0, 1.0) };
+}
+
+metal::int2 naga_f2i32(metal::float2 value) {
+    return static_cast<metal::int2>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+uint naga_f2u32(float value) {
+    return static_cast<uint>(metal::clamp(value, 0.0, 4294967000.0));
+}
+
+
+struct fs_mainInput {
+};
+struct fs_mainOutput {
+    metal::float4 member_1 [[color(0)]];
+};
+fragment fs_mainOutput fs_main(
+  metal::float4 frag_pos [[position]]
+, constant OutputPassUniform& u_out [[buffer(0)]]
+, metal::texture2d<float, metal::access::sample> src_tex [[texture(0)]]
+) {
+    float mapped_peak = 1.0;
+    metal::float3 nits = {};
+    bool local = {};
+    metal::int2 dims = static_cast<metal::int2>(metal::uint2(src_tex.get_width(), src_tex.get_height()));
+    metal::int2 max_c = metal::max(as_type<metal::int2>(as_type<metal::uint2>(dims) - as_type<metal::uint2>(metal::int2(1, 1))), metal::int2(0, 0));
+    metal::int2 coord = metal::clamp(naga_f2i32(metal::floor(frag_pos.xy)), metal::int2(0, 0), max_c);
+    metal::float4 src = src_tex.read(metal::uint2(coord), 0);
+    float _e25 = u_out.mode_params.x;
+    uint mode = naga_f2u32(metal::rint(_e25));
+    if (mode == 0u) {
+        return fs_mainOutput { src };
+    }
+    if (mode == 1u) {
+        float _e35 = u_out.mode_params.y;
+        float scale = metal::max(_e35, 1.0) * 0.0125;
+        return fs_mainOutput { metal::float4(src.xyz * scale, src.w) };
+    }
+    if (mode == 2u) {
+        float _e49 = u_out.mode_params.z;
+        float headroom = metal::max(_e49, 1.0);
+        float a = metal::clamp(src.w, 0.0, 1.0);
+        metal::float3 rgb_eval = (a > 0.00001) ? (src.xyz / metal::float3(metal::max(a, 0.00001))) : src.xyz;
+        float peak = metal::max(rgb_eval.x, metal::max(rgb_eval.y, rgb_eval.z));
+        if (peak <= 1.0) {
+            return fs_mainOutput { src };
+        }
+        if (headroom > 1.0001) {
+            float excess = peak - 1.0;
+            float span = headroom - 1.0;
+            mapped_peak = 1.0 + (span * (excess / (excess + span)));
+        }
+        float _e85 = mapped_peak;
+        float ratio_1 = _e85 / metal::max(peak, 0.000001);
+        return fs_mainOutput { metal::float4(src.xyz * ratio_1, src.w) };
+    }
+    if (mode == 3u) {
+        float r2020_ = ((0.6274039 * src.x) + (0.329283 * src.y)) + (0.0433131 * src.z);
+        float g2020_ = ((0.0690973 * src.x) + (0.9195404 * src.y)) + (0.0113623 * src.z);
+        float b2020_ = ((0.0163914 * src.x) + (0.0880133 * src.y)) + (0.8955953 * src.z);
+        metal::float3 rgb2020_ = metal::max(metal::float3(r2020_, g2020_, b2020_), metal::float3(0.0));
+        float _e135 = u_out.mode_params.y;
+        float sdr_nits = metal::max(_e135, 1.0);
+        float _e141 = u_out.mode_params.z;
+        float max_nits = metal::clamp(_e141, sdr_nits, 10000.0);
+        nits = rgb2020_ * sdr_nits;
+        float _e147 = nits.x;
+        float _e149 = nits.y;
+        float _e151 = nits.z;
+        float peak_1 = metal::max(_e147, metal::max(_e149, _e151));
+        float knee = metal::max(sdr_nits, 0.8 * max_nits);
+        if (peak_1 > knee) {
+            local = max_nits > (knee + 0.001);
+        } else {
+            local = false;
+        }
+        bool _e164 = local;
+        if (_e164) {
+            float excess_1 = peak_1 - knee;
+            float span_1 = max_nits - knee;
+            float mapped_peak_1 = knee + (span_1 * (excess_1 / (excess_1 + span_1)));
+            metal::float3 _e171 = nits;
+            nits = _e171 * (mapped_peak_1 / metal::max(peak_1, 0.000001));
+        } else {
+            if (peak_1 > max_nits) {
+                metal::float3 _e177 = nits;
+                nits = _e177 * (max_nits / metal::max(peak_1, 0.000001));
+            }
+        }
+        metal::float3 _e182 = nits;
+        metal::float3 y_1 = _e182 * 0.0001;
+        float _e186 = encode_pq_st2084_ch(y_1.x);
+        float _e188 = encode_pq_st2084_ch(y_1.y);
+        float _e190 = encode_pq_st2084_ch(y_1.z);
+        metal::float3 pq = metal::float3(_e186, _e188, _e190);
+        return fs_mainOutput { metal::float4(pq, 1.0) };
+    }
+    float a_1 = metal::clamp(src.w, 0.0, 1.0);
+    if (a_1 <= 0.000001) {
+        return fs_mainOutput { metal::float4(0.0, 0.0, 0.0, 0.0) };
+    }
+    metal::float3 straight = src.xyz / metal::float3(a_1);
+    float _e209 = linear_to_srgb_ch(straight.x);
+    float _e211 = linear_to_srgb_ch(straight.y);
+    float _e213 = linear_to_srgb_ch(straight.z);
+    metal::float3 srgb = metal::float3(_e209, _e211, _e213);
+    return fs_mainOutput { metal::float4(srgb * a_1, a_1) };
+}

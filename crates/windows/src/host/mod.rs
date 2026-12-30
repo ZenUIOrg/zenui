@@ -76,15 +76,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WINDOWPOS,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETDPISCALEDSIZE, WM_GETOBJECT, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_INITMENU, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NULL, WM_PAINT, WM_POINTERCAPTURECHANGED,
-    WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL, WM_POINTERLEAVE, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETDPISCALEDSIZE, WM_GETOBJECT, WM_IME_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_INITMENU, WM_INITMENUPOPUP, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NULL, WM_PAINT,
+    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL, WM_POINTERLEAVE,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
     WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
@@ -105,7 +105,7 @@ use crate::file_dialog::NativeFileDialog;
 use crate::ole::{OleApartment, OleError};
 use crate::shortcuts::{EditorAction, accelerator_is_shadowed, editor_shortcut};
 use zenui_dx12::{ClockWaitOutcome, CompositorClock, CompositorClockMode, Dx12Device, Dx12Surface};
-use zenui_gpu::{SurfaceConfig, TextureFormat};
+use zenui_gpu::{SurfaceAlphaMode, SurfaceConfig, TextureFormat, WindowColorTrack};
 use zenui_render::{
     Cursor, Direction, GpuRenderer, HighContrastColors, HoverConvergence, HoverConvergenceKey,
     HoverOscillationDiagnostic, IconRegistry, ImageRegistry, InteractionPaths, PaintCache,
@@ -320,6 +320,8 @@ pub struct HostConfig {
     pub icons: IconRegistry,
     /// `image` 名称解析使用的图像；默认没有。
     pub images: ImageRegistry,
+    /// 窗口色彩轨配置；默认 [`WindowColorTrack::LegacySrgb8`]，可选 [`WindowColorTrack::LinearExtendedFp16`] 开启双轨宽色域/HDR/PQ 输出。
+    pub color_track: WindowColorTrack,
 }
 
 impl HostConfig {
@@ -333,6 +335,7 @@ impl HostConfig {
             direction: None,
             icons: IconRegistry::new(),
             images: ImageRegistry::new(),
+            color_track: WindowColorTrack::LegacySrgb8,
         }
     }
 
@@ -346,7 +349,14 @@ impl HostConfig {
             direction: None,
             icons: IconRegistry::new(),
             images: ImageRegistry::new(),
+            color_track: WindowColorTrack::LegacySrgb8,
         }
+    }
+
+    /// 指定每窗口双轨色彩空间策略（默认 `LegacySrgb8`）。
+    pub const fn with_color_track(mut self, color_track: WindowColorTrack) -> Self {
+        self.color_track = color_track;
+        self
     }
 
     /// 设置初始应用外观。
@@ -1062,6 +1072,7 @@ pub struct Host {
     /// 建窗之前已校验的文本资产；每个窗口树据此构造自己的场景缓存。
     text_assets: Option<TextAssets>,
     format: TextureFormat,
+    color_track: WindowColorTrack,
     hinstance: HINSTANCE,
     /// runtime 只安装一个唤醒回调；合并标志与当前投递目标都属于整条交付通道。
     wake: Arc<WakeState>,

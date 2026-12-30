@@ -766,6 +766,16 @@ pub(super) unsafe extern "system" fn wndproc(
                 unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
             }
         }
+        WM_DISPLAYCHANGE => {
+            // 系统切换 HDR / WCG-SDR / SDR 白点亮度或显示器拓扑变化时，刷新双轨色彩空间配置并重绘。
+            // 安全：派发期间不持有宿主引用，窗口过程借出一次。
+            unsafe {
+                with_host(hwnd, |host| {
+                    host.refresh_all_window_color_tracks();
+                });
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_DPICHANGED => {
             let suggested = lparam.0 as *const RECT;
             if !suggested.is_null() {
@@ -790,6 +800,7 @@ pub(super) unsafe extern "system" fn wndproc(
             // 安全：派发期间不持有宿主引用，窗口过程可以借出一次。
             unsafe {
                 with_host(hwnd, |host| {
+                    host.refresh_window_color_track(hwnd);
                     host.refresh_dpi_and_caret_settings_for_hwnd(hwnd);
                     host.handle_wm_size(hwnd);
                 });

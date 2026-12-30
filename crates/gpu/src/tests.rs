@@ -85,6 +85,150 @@ fn surface_config_pq_bt2020_requires_opaque_hdr_and_present_support() {
 }
 
 #[test]
+fn resolve_for_track_enforces_wcg_sdr_identity_and_transparent_pq_fallback() {
+    let win_all = ColorSpaceSupportFlags::LEGACY_SRGB8
+        | ColorSpaceSupportFlags::LINEAR_SC_RGB
+        | ColorSpaceSupportFlags::PQ_BT2020;
+
+    // 1. 默认 LegacySrgb8 不受显示模式影响。
+    let legacy = SurfaceConfig::resolve_for_track(
+        WindowColorTrack::LegacySrgb8,
+        1920,
+        1080,
+        SurfaceAlphaMode::Opaque,
+        WindowsColorMode::Hdr,
+        240.0,
+        1.0,
+        SubpixelLayout::Rgb,
+        3,
+        win_all,
+    );
+    assert_eq!(legacy.format, TextureFormat::Bgra8Unorm);
+    assert_eq!(legacy.color_space, ColorSpace::LegacySrgb8);
+    assert_eq!(legacy.working_target_format(), TextureFormat::Bgra8Unorm);
+    assert_eq!(
+        legacy.output_transform_mode(),
+        OutputColorTransformMode::Identity
+    );
+    assert!(legacy.can_direct_copy_present());
+
+    // 2. WCG-SDR 与 SDR 下请求 LinearExtendedFp16（即便 prefer_pq_bt2020=true）均回退 LinearScRgb + Identity，严禁乘 /80。
+    for mode in [WindowsColorMode::Sdr, WindowsColorMode::WideColorGamutSdr] {
+        let cfg = SurfaceConfig::resolve_for_track(
+            WindowColorTrack::LinearExtendedFp16 {
+                prefer_pq_bt2020: true,
+            },
+            1920,
+            1080,
+            SurfaceAlphaMode::Opaque,
+            mode,
+            240.0,
+            1.0,
+            SubpixelLayout::Rgb,
+            3,
+            win_all,
+        );
+        assert_eq!(cfg.format, TextureFormat::Rgba16Float);
+        assert_eq!(cfg.color_space, ColorSpace::LinearScRgb);
+        assert_eq!(cfg.working_target_format(), TextureFormat::Rgba16Float);
+        assert_eq!(
+            cfg.output_transform_mode(),
+            OutputColorTransformMode::Identity
+        );
+        assert!(cfg.can_direct_copy_present());
+    }
+
+    // 3. 透明表面在 HDR 下请求 PQ BT.2020 必须自动回退 LinearScRgb（Rgba16Float），绝不生成 2-bit Alpha Rgb10a2Unorm。
+    let transparent_pq = SurfaceConfig::resolve_for_track(
+        WindowColorTrack::LinearExtendedFp16 {
+            prefer_pq_bt2020: true,
+        },
+        1920,
+        1080,
+        SurfaceAlphaMode::PreMultiplied,
+        WindowsColorMode::Hdr,
+        240.0,
+        1.0,
+        SubpixelLayout::Unknown,
+        3,
+        win_all,
+    );
+    assert_eq!(transparent_pq.format, TextureFormat::Rgba16Float);
+    assert_eq!(transparent_pq.color_space, ColorSpace::LinearScRgb);
+    assert_eq!(
+        transparent_pq.output_transform_mode(),
+        OutputColorTransformMode::WindowsHdrScRgb
+    );
+    assert!(!transparent_pq.can_direct_copy_present());
+
+    // 4. 不透明 + HDR + PRESENT 支持 -> 选用 Rgb10a2Unorm + PqBt2020；缺少 PRESENT 时自动回退 LinearScRgb。
+    let opaque_pq = SurfaceConfig::resolve_for_track(
+        WindowColorTrack::LinearExtendedFp16 {
+            prefer_pq_bt2020: true,
+        },
+        1920,
+        1080,
+        SurfaceAlphaMode::Opaque,
+        WindowsColorMode::Hdr,
+        240.0,
+        1.0,
+        SubpixelLayout::Rgb,
+        3,
+        win_all,
+    );
+    assert_eq!(opaque_pq.format, TextureFormat::Rgb10a2Unorm);
+    assert_eq!(opaque_pq.color_space, ColorSpace::PqBt2020);
+    assert_eq!(
+        opaque_pq.working_target_format(),
+        TextureFormat::Rgba16Float
+    );
+    assert_eq!(
+        opaque_pq.output_transform_mode(),
+        OutputColorTransformMode::WindowsPqBt2020
+    );
+    assert!(!opaque_pq.can_direct_copy_present());
+
+    let no_pq_present = SurfaceConfig::resolve_for_track(
+        WindowColorTrack::LinearExtendedFp16 {
+            prefer_pq_bt2020: true,
+        },
+        1920,
+        1080,
+        SurfaceAlphaMode::Opaque,
+        WindowsColorMode::Hdr,
+        240.0,
+        1.0,
+        SubpixelLayout::Rgb,
+        3,
+        ColorSpaceSupportFlags::LEGACY_SRGB8 | ColorSpaceSupportFlags::LINEAR_SC_RGB,
+    );
+    assert_eq!(no_pq_present.format, TextureFormat::Rgba16Float);
+    assert_eq!(no_pq_present.color_space, ColorSpace::LinearScRgb);
+
+    // 5. macOS LinearEdr 支持时选用 Rgba16Float + LinearEdr + MacOsLinearEdr。
+    let mac_edr = SurfaceConfig::resolve_for_track(
+        WindowColorTrack::LinearExtendedFp16 {
+            prefer_pq_bt2020: false,
+        },
+        2560,
+        1440,
+        SurfaceAlphaMode::Opaque,
+        WindowsColorMode::Sdr,
+        80.0,
+        2.5,
+        SubpixelLayout::Unknown,
+        3,
+        ColorSpaceSupportFlags::LEGACY_SRGB8 | ColorSpaceSupportFlags::LINEAR_EDR,
+    );
+    assert_eq!(mac_edr.format, TextureFormat::Rgba16Float);
+    assert_eq!(mac_edr.color_space, ColorSpace::LinearEdr);
+    assert_eq!(
+        mac_edr.output_transform_mode(),
+        OutputColorTransformMode::MacOsLinearEdr
+    );
+}
+
+#[test]
 fn dxbc_validation_checks_structure_checksum_and_rejects_bypass_sentinels() {
     // 覆盖 rem < 56 与 rem >= 56 两条 DXBC 零售校验和填充分支，并用独立预计算的标准摘要固定回归基线。
     let short_blob = build_signed_dxbc(&[(*b"DXIL", &[1, 2, 3, 4])]);

@@ -352,7 +352,8 @@ fn shader_pipeline_spec(
         ),
         "mask_composite" => (InputLayoutKind::None, DXGI_FORMAT_R8_UNORM, replace_red),
         "sdf_clear" | "isolation_blend" | "filter_color" | "filter_blur" | "filter_scale"
-        | "filter_drop_shadow" | "mask_apply" | "mask_affine_sample" => (
+        | "filter_drop_shadow" | "mask_apply" | "mask_affine_sample" | "output_pass"
+        | "optical_material" => (
             InputLayoutKind::None,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             replace_all,
@@ -470,8 +471,8 @@ fn d3d12_loads_all_24_aot_shaders_25_psos_and_rejects_bypass_signature() {
         total_psos += verify_shader_psos(&device, &root_sig, shader);
     }
     assert_eq!(
-        total_psos, 25,
-        "expected all 25 VS+PS PSOs across 24 AOT shaders (isolation_blend has 2 FS entries)"
+        total_psos, 30,
+        "expected all 30 VS+PS PSOs across 26 AOT shaders (isolation_blend has 2 FS, optical_material has 4 FS)"
     );
 
     // 负向验证 1：即使本机开启 Windows 开发者模式，零售校验函数也必须严格拒收 BYPASS 哨兵。

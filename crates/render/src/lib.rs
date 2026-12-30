@@ -44,8 +44,10 @@ pub use accessibility::{
 };
 pub use assets::{FontAsset, TextAssetError, TextAssets};
 pub use gpu::{
-    GpuContext, GpuRenderer, HighContrastColors, PersistentTarget, RenderError, RenderPalette,
-    RenderTargetConfig, rasterize_compositor_icon_bgra,
+    GpuContext, GpuRenderer, HighContrastColors, KawaseLevelPlan, MAX_KAWASE_LEVELS,
+    OpticalMaterialSpec, OutputPassParams, PersistentTarget, PhaseLockedLevel, RenderError,
+    RenderPalette, RenderTargetConfig, build_phase_locked_pyramid, kawase_level_plan,
+    optical_safe_gutter_px, rasterize_compositor_icon_bgra,
 };
 pub use icon::{
     BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry,
@@ -63,15 +65,16 @@ pub use parley::FontData;
 pub use scene::{
     AnchorAlign, AnchorSide, AnchorVisibility, CaretMotion, CompositorAnimation,
     CompositorAnimationId, CompositorClip, CompositorMotionPlan, CompositorOffloadLayer,
-    CompositorSpriteSpec, Damage, Decoration, DecorationKind, HitChain, HitChainLevel,
-    HoverConvergence, HoverConvergenceKey, HoverConvergenceOutcome, HoverOscillationDiagnostic,
-    InteractionPaths, LayoutStats, MAX_COMPOSITOR_LAYERS, MAX_COMPOSITOR_SPRITE_DIM,
-    MOTION_FRAME_INTERVAL, MotionCheckpoint, PaintTransition, PhysicalAlign, PhysicalSide,
-    PlacementArrow, PositionedGlyph, PresentationApply, PresentationView, PseudoSceneElement,
-    PseudoSlot, RasterizedCompositorSprite, ResolvedPlacement, ResolvedStyle, Scene, SceneCache,
-    SceneElement, SceneEnv, SceneError, SceneKey, SceneLayer, SceneRowBand, ScrollAxis,
-    ScrollContainer, ScrollOffset, ScrollSnapTarget, Shadow, SmoothScrollTracker, SnapScrollKind,
-    TextRun, Ticker, Visual,
+    CompositorSpriteSpec, Damage, Decoration, DecorationKind, HdrOverlayCandidate,
+    HdrOverlayDecision, HdrOverlayRejection, HitChain, HitChainLevel, HoverConvergence,
+    HoverConvergenceKey, HoverConvergenceOutcome, HoverOscillationDiagnostic, InteractionPaths,
+    LayoutStats, MAX_COMPOSITOR_LAYERS, MAX_COMPOSITOR_SPRITE_DIM, MOTION_FRAME_INTERVAL,
+    MotionCheckpoint, PaintTransition, PhysicalAlign, PhysicalSide, PlacementArrow,
+    PositionedGlyph, PresentationApply, PresentationView, PseudoSceneElement, PseudoSlot,
+    RasterizedCompositorSprite, ResolvedPlacement, ResolvedStyle, Scene, SceneCache, SceneElement,
+    SceneEnv, SceneError, SceneKey, SceneLayer, SceneRowBand, ScrollAxis, ScrollContainer,
+    ScrollOffset, ScrollSnapTarget, Shadow, SmoothScrollTracker, SnapScrollKind, TextRun, Ticker,
+    Visual, VisualSlice, VisualSlicePlan,
 };
 pub use text::{
     ColorGlyphFormat, HyphenationProvider, SystemFontFamilyFiles, SystemFontFileRef,

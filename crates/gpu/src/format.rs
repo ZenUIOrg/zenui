@@ -397,6 +397,38 @@ pub enum TargetOpacityClass {
     AlphaBearing,
 }
 
+/// 窗口级色彩工作轨请求（默认 `LegacySrgb8`，显式开启宽色域/HDR 时选 `LinearExtendedFp16`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowColorTrack {
+    /// 默认 8-bit 非 sRGB 兼容轨（`Bgra8Unorm` 直通，保持既有 CSS sRGB 与组件金图一致）。
+    #[default]
+    LegacySrgb8,
+    /// 扩展线性 FP16 工作轨（内部统一扩展线性 BT.709/sRGB 原色且 `1.0 = SDR white`）。
+    ///
+    /// 当 `prefer_pq_bt2020 == true` 且同时满足“不透明交换链 + `WindowsColorMode::Hdr` +
+    /// `PRESENT` 呈现支持”三重门禁时优先使用 `Rgb10a2Unorm` HDR10 `PqBt2020`，否则自动确定性回退至
+    /// `LinearScRgb` / `LinearEdr`（`Rgba16Float`）或 `LegacySrgb8`。
+    LinearExtendedFp16 {
+        /// 是否在满足三重门禁的不透明 HDR 表面上优先尝试 `PqBt2020`（`Rgb10a2Unorm`）。
+        prefer_pq_bt2020: bool,
+    },
+}
+
+/// `LinearExtendedFP16` 输出 Pass 按目标 `ColorSpace` 与显示模式分支的精确变换模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OutputColorTransformMode {
+    /// 恒等输出（`out = in`）：用于 `LegacySrgb8` 直通，以及 `LinearScRgb` 在 `Sdr` / `WideColorGamutSdr` 下防中灰过曝。
+    Identity,
+    /// Windows HDR 线性 scRGB：仅缩放 `.rgb * (sdr_white_level_nits / 80.0)` 并严格保持 `.a` 不变。
+    WindowsHdrScRgb,
+    /// macOS 扩展线性 EDR（`kCGColorSpaceExtendedLinearSRGB`）：`1.0 -> 1.0` 保持 SDR 白点，仅对 `> 1.0` 高光按 `edr_headroom` 软肩压缩。
+    MacOsLinearEdr,
+    /// Windows 不透明 HDR10 PQ BT.2020（`Rgb10a2Unorm`）：BT.709→BT.2020 矩阵（保留 P3 负通道）→ nits 缩放 → 高光色调映射 → SMPTE ST 2084 PQ OETF，`.a = 1.0`。
+    WindowsPqBt2020,
+    /// FP16 扩展线性回退至 `Bgra8Unorm` 交换链时的 IEC 61966-2-1 线性→sRGB OETF 编码。
+    SrgbFallback,
+}
+
 /// 交换链表面的透明合成模式。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SurfaceAlphaMode {
@@ -450,6 +482,68 @@ impl SurfaceConfig {
         }
     }
 
+    /// 按窗口请求的 [`WindowColorTrack`]、显示模式与硬件色彩空间支持标志确定性解析最终表面配置。
+    ///
+    /// - `LegacySrgb8` 始终保持 `Bgra8Unorm`；
+    /// - `LinearExtendedFp16 { prefer_pq_bt2020: true }` 仅在同时满足不透明、`WindowsColorMode::Hdr`
+    ///   与 `PqBt2020` 直接呈现支持时选用 `Rgb10a2Unorm` + `PqBt2020`，透明表面或非 HDR 显示自动回退
+    ///   `LinearScRgb`（或 `LinearEdr` / `LegacySrgb8`）。
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_for_track(
+        track: WindowColorTrack,
+        width: u32,
+        height: u32,
+        alpha_mode: SurfaceAlphaMode,
+        windows_color_mode: WindowsColorMode,
+        sdr_white_level_nits: f32,
+        edr_headroom: f32,
+        subpixel_layout: SubpixelLayout,
+        buffer_count: u32,
+        support_flags: ColorSpaceSupportFlags,
+    ) -> Self {
+        let sdr_nits = if sdr_white_level_nits.is_finite() && sdr_white_level_nits > 0.0 {
+            sdr_white_level_nits
+        } else {
+            80.0
+        };
+        let headroom = if edr_headroom.is_finite() && edr_headroom >= 1.0 {
+            edr_headroom
+        } else {
+            1.0
+        };
+        let (format, color_space) = match track {
+            WindowColorTrack::LegacySrgb8 => (TextureFormat::Bgra8Unorm, ColorSpace::LegacySrgb8),
+            WindowColorTrack::LinearExtendedFp16 { prefer_pq_bt2020 } => {
+                let pq_ok = prefer_pq_bt2020
+                    && matches!(alpha_mode, SurfaceAlphaMode::Opaque)
+                    && matches!(windows_color_mode, WindowsColorMode::Hdr)
+                    && support_flags.supports(ColorSpace::PqBt2020);
+                if pq_ok {
+                    (TextureFormat::Rgb10a2Unorm, ColorSpace::PqBt2020)
+                } else if support_flags.supports(ColorSpace::LinearScRgb) {
+                    (TextureFormat::Rgba16Float, ColorSpace::LinearScRgb)
+                } else if support_flags.supports(ColorSpace::LinearEdr) {
+                    (TextureFormat::Rgba16Float, ColorSpace::LinearEdr)
+                } else {
+                    (TextureFormat::Bgra8Unorm, ColorSpace::LegacySrgb8)
+                }
+            }
+        };
+        Self {
+            width: width.max(1),
+            height: height.max(1),
+            format,
+            color_space,
+            windows_color_mode,
+            sdr_white_level_nits: sdr_nits,
+            edr_headroom: headroom,
+            alpha_mode,
+            subpixel_layout,
+            buffer_count: buffer_count.max(2),
+        }
+    }
+
     /// 检查是否同时满足 `PqBt2020` 输出三重门禁：
     /// 不透明非 Alpha 混合交换链 + `WindowsColorMode::Hdr` + 交换链支持直接呈现。
     #[must_use]
@@ -457,6 +551,47 @@ impl SurfaceConfig {
         matches!(self.alpha_mode, SurfaceAlphaMode::Opaque)
             && matches!(self.windows_color_mode, WindowsColorMode::Hdr)
             && supports_present
+    }
+
+    /// 返回渲染器内部 `PersistentTarget` 的规范工作纹理格式：
+    /// 宽色域/HDR 轨统一使用 `Rgba16Float`，`LegacySrgb8` 使用表面自身格式（`Bgra8Unorm`）。
+    #[must_use]
+    pub const fn working_target_format(&self) -> TextureFormat {
+        match self.color_space {
+            ColorSpace::LegacySrgb8 => self.format,
+            ColorSpace::LinearScRgb | ColorSpace::LinearEdr | ColorSpace::PqBt2020 => {
+                TextureFormat::Rgba16Float
+            }
+        }
+    }
+
+    /// 判断本表面从 `PersistentTarget` 呈现到交换链时是否需要经由专用输出 Pass，
+    /// 以及对应的精确输出变换模式。
+    #[must_use]
+    pub const fn output_transform_mode(&self) -> OutputColorTransformMode {
+        match self.color_space {
+            ColorSpace::LegacySrgb8 => OutputColorTransformMode::Identity,
+            ColorSpace::LinearScRgb => match self.windows_color_mode {
+                WindowsColorMode::Hdr => OutputColorTransformMode::WindowsHdrScRgb,
+                WindowsColorMode::Sdr | WindowsColorMode::WideColorGamutSdr => {
+                    OutputColorTransformMode::Identity
+                }
+            },
+            ColorSpace::LinearEdr => OutputColorTransformMode::MacOsLinearEdr,
+            ColorSpace::PqBt2020 => OutputColorTransformMode::WindowsPqBt2020,
+        }
+    }
+
+    /// 是否可直接用 `CopyTextureRegion` 将 `PersistentTarget` 拷贝到交换链，无需着色器输出 Pass。
+    #[must_use]
+    pub const fn can_direct_copy_present(&self) -> bool {
+        matches!(self.color_space, ColorSpace::LegacySrgb8)
+            || (matches!(self.color_space, ColorSpace::LinearScRgb)
+                && matches!(self.format, TextureFormat::Rgba16Float)
+                && matches!(
+                    self.windows_color_mode,
+                    WindowsColorMode::Sdr | WindowsColorMode::WideColorGamutSdr
+                ))
     }
 
     /// 返回当前表面对应的目标不透明度类别。

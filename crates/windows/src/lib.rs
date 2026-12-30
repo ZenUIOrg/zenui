@@ -63,6 +63,8 @@ pub use startup::show_startup_error;
 #[cfg(windows)]
 pub use zenui_dx12::CompositorClockMode;
 #[cfg(windows)]
+pub use zenui_gpu::WindowColorTrack;
+#[cfg(windows)]
 pub use zenui_render::HoverOscillationDiagnostic;
 // 平台中立的宿主能力契约；宿主实现这些 trait，嵌入方与测试也可以注入。
 #[cfg(windows)]

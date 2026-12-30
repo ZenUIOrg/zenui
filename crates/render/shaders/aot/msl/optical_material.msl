@@ -1,0 +1,483 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct SlotHeader {
+    metal::float4 dst_rect;
+    metal::float4 dst_inv_size;
+    metal::float4 src_rect;
+    metal::float4 params;
+};
+struct OpticalUniform {
+    SlotHeader header;
+    metal::float4 aux_rect;
+    metal::float4 optical_params0_;
+    metal::float4 optical_params1_;
+    metal::float4 tint_rgba;
+    metal::float4 shape_params;
+    metal::float4 phase_params;
+};
+
+metal::float4 slot_vertex_pos(
+    SlotHeader header,
+    uint vi_1
+) {
+    float u = static_cast<float>(vi_1 & 1u);
+    float v = static_cast<float>((vi_1 >> 1u) & 1u);
+    float px_1 = metal::mix(header.dst_rect.x, header.dst_rect.z, u);
+    float py = metal::mix(header.dst_rect.y, header.dst_rect.w, v);
+    float ndc_x = ((px_1 * header.dst_inv_size.x) * 2.0) - 1.0;
+    float ndc_y = 1.0 - ((py * header.dst_inv_size.y) * 2.0);
+    return metal::float4(ndc_x, ndc_y, 0.0, 1.0);
+}
+
+int naga_f2i32(float value) {
+    return static_cast<int>(metal::clamp(value, -2147483600.0, 2147483500.0));
+}
+
+metal::float4 load_texel(
+    metal::texture2d<float, metal::access::sample> tex,
+    metal::int2 coord,
+    metal::float4 rect,
+    float edge_mode
+) {
+    bool local_1 = {};
+    bool local_2 = {};
+    bool local_3 = {};
+    bool local_4 = {};
+    metal::int2 min_c = metal::int2(naga_f2i32(rect.x), naga_f2i32(rect.y));
+    metal::int2 max_c = metal::int2(as_type<int>(as_type<uint>(naga_f2i32(rect.z)) - as_type<uint>(1)), as_type<int>(as_type<uint>(naga_f2i32(rect.w)) - as_type<uint>(1)));
+    if (!((max_c.x < min_c.x))) {
+        local_1 = max_c.y < min_c.y;
+    } else {
+        local_1 = true;
+    }
+    bool _e28 = local_1;
+    if (_e28) {
+        return metal::float4(0.0);
+    }
+    if (edge_mode > 0.5) {
+        metal::float4 _e35 = tex.read(metal::uint2(metal::clamp(coord, min_c, max_c)), 0);
+        return _e35;
+    }
+    if (!((coord.x < min_c.x))) {
+        local_2 = coord.y < min_c.y;
+    } else {
+        local_2 = true;
+    }
+    bool _e46 = local_2;
+    if (!(_e46)) {
+        local_3 = coord.x > max_c.x;
+    } else {
+        local_3 = true;
+    }
+    bool _e54 = local_3;
+    if (!(_e54)) {
+        local_4 = coord.y > max_c.y;
+    } else {
+        local_4 = true;
+    }
+    bool _e62 = local_4;
+    if (_e62) {
+        return metal::float4(0.0);
+    }
+    metal::float4 _e66 = tex.read(metal::uint2(coord), 0);
+    return _e66;
+}
+
+metal::float4 sample_bilinear(
+    metal::texture2d<float, metal::access::sample> tex_1,
+    metal::sampler lin_sampler,
+    metal::float2 pos,
+    metal::float4 rect_1,
+    float edge_mode_1
+) {
+    bool local_5 = {};
+    if (!((rect_1.z <= rect_1.x))) {
+        local_5 = rect_1.w <= rect_1.y;
+    } else {
+        local_5 = true;
+    }
+    bool _e15 = local_5;
+    if (_e15) {
+        return metal::float4(0.0);
+    }
+    metal::float2 min_pos = rect_1.xy + metal::float2(0.5, 0.5);
+    metal::float2 max_pos = metal::max(min_pos, rect_1.zw - metal::float2(0.5, 0.5));
+    metal::float2 tex_size = metal::max(static_cast<metal::float2>(metal::uint2(tex_1.get_width(), tex_1.get_height())), metal::float2(1.0, 1.0));
+    if (edge_mode_1 > 0.5) {
+        metal::float2 uv = metal::clamp(pos, min_pos, max_pos) / tex_size;
+        metal::float4 _e40 = tex_1.sample(lin_sampler, uv, metal::level(0.0));
+        return _e40;
+    }
+    float wx = metal::clamp(metal::min(pos.x - (rect_1.x - 0.5), (rect_1.z + 0.5) - pos.x), 0.0, 1.0);
+    float wy = metal::clamp(metal::min(pos.y - (rect_1.y - 0.5), (rect_1.w + 0.5) - pos.y), 0.0, 1.0);
+    float footprint = wx * wy;
+    if (footprint <= 0.0) {
+        return metal::float4(0.0);
+    }
+    metal::float2 uv_1 = metal::clamp(pos, min_pos, max_pos) / tex_size;
+    metal::float4 _e77 = tex_1.sample(lin_sampler, uv_1, metal::level(0.0));
+    return _e77 * footprint;
+}
+
+float opt_luma(
+    metal::float3 rgb
+) {
+    return metal::max(metal::dot(rgb, metal::float3(0.2126, 0.7152, 0.0722)), 0.0);
+}
+
+float opt_ign_tpdf(
+    metal::float2 px
+) {
+    float f1_ = metal::fract(52.982918 * metal::fract(metal::dot(px, metal::float2(0.06711056, 0.00583715))));
+    float f2_ = metal::fract(52.982918 * metal::fract(metal::dot(px + metal::float2(17.0, 31.0), metal::float2(0.06711056, 0.00583715))));
+    return f1_ - f2_;
+}
+
+metal::float3 opt_rrect_sdf(
+    metal::float2 p,
+    metal::float2 half_size,
+    float radius
+) {
+    metal::float2 n = metal::float2(0.0, 0.0);
+    float r = metal::clamp(radius, 0.0, metal::min(half_size.x, half_size.y));
+    metal::float2 q = metal::abs(p) - (half_size - metal::float2(r, r));
+    metal::float2 out_q = metal::max(q, metal::float2(0.0, 0.0));
+    float out_len = metal::length(out_q);
+    float in_d = metal::min(metal::max(q.x, q.y), 0.0);
+    float sd = (out_len + in_d) - r;
+    metal::float2 sgn = metal::float2((p.x >= 0.0) ? 1.0 : -1.0, (p.y >= 0.0) ? 1.0 : -1.0);
+    if (out_len > 0.00001) {
+        n = (out_q / metal::float2(out_len)) * sgn;
+    } else {
+        if (q.x > q.y) {
+            n = metal::float2(sgn.x, 0.0);
+        } else {
+            n = metal::float2(0.0, sgn.y);
+        }
+    }
+    float _e56 = n.x;
+    float _e58 = n.y;
+    return metal::float3(sd, _e56, _e58);
+}
+
+metal::float4 sample_level0_(
+    metal::float2 local_pos,
+    float edge,
+    constant OpticalUniform& u_opt,
+    metal::sampler lin_sampler_1,
+    metal::texture2d<float, metal::access::sample> src_tex0_
+) {
+    metal::float4 _e5 = u_opt.header.src_rect;
+    metal::float4 _e9 = u_opt.phase_params;
+    float _e15 = u_opt.shape_params.z;
+    metal::float2 p0_ = _e5.xy + ((local_pos + _e9.xy) * _e15);
+    metal::float4 _e23 = u_opt.header.src_rect;
+    metal::float4 _e24 = sample_bilinear(src_tex0_, lin_sampler_1, p0_, _e23, edge);
+    return _e24;
+}
+
+metal::float4 sample_level1_(
+    metal::float2 local_pos_1,
+    float edge_1,
+    constant OpticalUniform& u_opt,
+    metal::sampler lin_sampler_1,
+    metal::texture2d<float, metal::access::sample> src_tex1_
+) {
+    metal::float4 _e4 = u_opt.aux_rect;
+    metal::float4 _e8 = u_opt.phase_params;
+    float _e14 = u_opt.shape_params.w;
+    metal::float2 p1_ = _e4.xy + ((local_pos_1 + _e8.zw) * _e14);
+    metal::float4 _e21 = u_opt.aux_rect;
+    metal::float4 _e22 = sample_bilinear(src_tex1_, lin_sampler_1, p1_, _e21, edge_1);
+    return _e22;
+}
+
+metal::float4 sample_blended(
+    metal::float2 local_pos_2,
+    float edge_2,
+    float alpha,
+    constant OpticalUniform& u_opt,
+    metal::sampler lin_sampler_1,
+    metal::texture2d<float, metal::access::sample> src_tex0_,
+    metal::texture2d<float, metal::access::sample> src_tex1_
+) {
+    metal::float4 _e3 = sample_level0_(local_pos_2, edge_2, u_opt, lin_sampler_1, src_tex0_);
+    if (alpha <= 0.0001) {
+        return _e3;
+    }
+    metal::float4 _e6 = sample_level1_(local_pos_2, edge_2, u_opt, lin_sampler_1, src_tex1_);
+    return metal::mix(_e3, _e6, alpha);
+}
+
+struct vs_mainInput {
+};
+struct vs_mainOutput {
+    metal::float4 member [[position]];
+};
+vertex vs_mainOutput vs_main(
+  uint vi [[vertex_id]]
+, constant OpticalUniform& u_opt [[buffer(0)]]
+) {
+    SlotHeader _e3 = u_opt.header;
+    metal::float4 _e4 = slot_vertex_pos(_e3, vi);
+    return vs_mainOutput { _e4 };
+}
+
+
+struct fs_kawase_prefilter_downInput {
+};
+struct fs_kawase_prefilter_downOutput {
+    metal::float4 member_1 [[color(0)]];
+};
+fragment fs_kawase_prefilter_downOutput fs_kawase_prefilter_down(
+  metal::float4 frag_pos [[position]]
+, constant OpticalUniform& u_opt [[buffer(0)]]
+, metal::sampler lin_sampler_1 [[sampler(0)]]
+, metal::texture2d<float, metal::access::sample> src_tex0_ [[texture(0)]]
+) {
+    metal::float4 _e5 = u_opt.header.dst_rect;
+    metal::float2 local_dst = frag_pos.xy - _e5.xy;
+    metal::float4 _e11 = u_opt.header.src_rect;
+    metal::float4 _e15 = u_opt.aux_rect;
+    metal::float4 _e21 = u_opt.aux_rect;
+    metal::float2 base = (_e11.xy + (local_dst * _e15.xy)) + _e21.zw;
+    float dx = u_opt.optical_params0_.x;
+    float dy = u_opt.optical_params0_.y;
+    float edge_3 = u_opt.optical_params0_.z;
+    float _e39 = u_opt.optical_params0_.w;
+    bool use_karis = _e39 > 0.5;
+    metal::float4 rect_2 = u_opt.header.src_rect;
+    metal::float4 _e54 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(-2.0 * dx, -2.0 * dy), rect_2, edge_3);
+    metal::float4 _e62 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(0.0, -2.0 * dy), rect_2, edge_3);
+    metal::float4 _e71 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(2.0 * dx, -2.0 * dy), rect_2, edge_3);
+    metal::float4 _e79 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(-2.0 * dx, 0.0), rect_2, edge_3);
+    metal::float4 _e82 = sample_bilinear(src_tex0_, lin_sampler_1, base, rect_2, edge_3);
+    metal::float4 _e90 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(2.0 * dx, 0.0), rect_2, edge_3);
+    metal::float4 _e99 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(-2.0 * dx, 2.0 * dy), rect_2, edge_3);
+    metal::float4 _e107 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(0.0, 2.0 * dy), rect_2, edge_3);
+    metal::float4 _e116 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(2.0 * dx, 2.0 * dy), rect_2, edge_3);
+    metal::float4 _e123 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(-(dx), -(dy)), rect_2, edge_3);
+    metal::float4 _e129 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(dx, -(dy)), rect_2, edge_3);
+    metal::float4 _e135 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(-(dx), dy), rect_2, edge_3);
+    metal::float4 _e140 = sample_bilinear(src_tex0_, lin_sampler_1, base + metal::float2(dx, dy), rect_2, edge_3);
+    metal::float4 g0_ = (((_e123 + _e129) + _e135) + _e140) * 0.25;
+    metal::float4 g1_ = (((_e54 + _e62) + _e79) + _e82) * 0.25;
+    metal::float4 g2_ = (((_e62 + _e71) + _e82) + _e90) * 0.25;
+    metal::float4 g3_ = (((_e79 + _e82) + _e99) + _e107) * 0.25;
+    metal::float4 g4_ = (((_e82 + _e90) + _e107) + _e116) * 0.25;
+    if (use_karis) {
+        float _e167 = opt_luma(g0_.xyz);
+        float w0_ = 0.5 / (1.0 + _e167);
+        float _e173 = opt_luma(g1_.xyz);
+        float w1_ = 0.125 / (1.0 + _e173);
+        float _e179 = opt_luma(g2_.xyz);
+        float w2_ = 0.125 / (1.0 + _e179);
+        float _e185 = opt_luma(g3_.xyz);
+        float w3_ = 0.125 / (1.0 + _e185);
+        float _e191 = opt_luma(g4_.xyz);
+        float w4_ = 0.125 / (1.0 + _e191);
+        float inv_w = 1.0 / metal::max((((w0_ + w1_) + w2_) + w3_) + w4_, 0.000001);
+        return fs_kawase_prefilter_downOutput { (((((g0_ * w0_) + (g1_ * w1_)) + (g2_ * w2_)) + (g3_ * w3_)) + (g4_ * w4_)) * inv_w };
+    }
+    return fs_kawase_prefilter_downOutput { (g0_ * 0.5) + ((((g1_ + g2_) + g3_) + g4_) * 0.125) };
+}
+
+
+struct fs_kawase_downInput {
+};
+struct fs_kawase_downOutput {
+    metal::float4 member_2 [[color(0)]];
+};
+fragment fs_kawase_downOutput fs_kawase_down(
+  metal::float4 frag_pos_1 [[position]]
+, constant OpticalUniform& u_opt [[buffer(0)]]
+, metal::sampler lin_sampler_1 [[sampler(0)]]
+, metal::texture2d<float, metal::access::sample> src_tex0_ [[texture(0)]]
+) {
+    metal::float4 _e5 = u_opt.header.dst_rect;
+    metal::float2 local_dst_1 = frag_pos_1.xy - _e5.xy;
+    metal::float4 _e11 = u_opt.header.src_rect;
+    metal::float4 _e15 = u_opt.aux_rect;
+    metal::float4 _e21 = u_opt.aux_rect;
+    metal::float2 base_1 = (_e11.xy + (local_dst_1 * _e15.xy)) + _e21.zw;
+    metal::float4 _e26 = u_opt.optical_params0_;
+    metal::float2 off = _e26.xy;
+    float edge_4 = u_opt.optical_params0_.z;
+    metal::float4 rect_3 = u_opt.header.src_rect;
+    metal::float4 _e38 = sample_bilinear(src_tex0_, lin_sampler_1, base_1, rect_3, edge_4);
+    metal::float4 _e47 = sample_bilinear(src_tex0_, lin_sampler_1, base_1 + metal::float2(-(off.x), -(off.y)), rect_3, edge_4);
+    metal::float4 _e55 = sample_bilinear(src_tex0_, lin_sampler_1, base_1 + metal::float2(off.x, -(off.y)), rect_3, edge_4);
+    metal::float4 _e63 = sample_bilinear(src_tex0_, lin_sampler_1, base_1 + metal::float2(-(off.x), off.y), rect_3, edge_4);
+    metal::float4 _e70 = sample_bilinear(src_tex0_, lin_sampler_1, base_1 + metal::float2(off.x, off.y), rect_3, edge_4);
+    return fs_kawase_downOutput { (_e38 * 0.5) + ((((_e47 + _e55) + _e63) + _e70) * 0.125) };
+}
+
+
+struct fs_kawase_upInput {
+};
+struct fs_kawase_upOutput {
+    metal::float4 member_3 [[color(0)]];
+};
+fragment fs_kawase_upOutput fs_kawase_up(
+  metal::float4 frag_pos_2 [[position]]
+, constant OpticalUniform& u_opt [[buffer(0)]]
+, metal::sampler lin_sampler_1 [[sampler(0)]]
+, metal::texture2d<float, metal::access::sample> src_tex0_ [[texture(0)]]
+) {
+    metal::float4 _e5 = u_opt.header.dst_rect;
+    metal::float2 local_dst_2 = frag_pos_2.xy - _e5.xy;
+    metal::float4 _e11 = u_opt.header.src_rect;
+    metal::float4 _e15 = u_opt.aux_rect;
+    metal::float4 _e21 = u_opt.aux_rect;
+    metal::float2 base_2 = (_e11.xy + (local_dst_2 * _e15.xy)) + _e21.zw;
+    metal::float4 _e26 = u_opt.optical_params0_;
+    metal::float2 off_1 = _e26.xy;
+    float edge_5 = u_opt.optical_params0_.z;
+    metal::float4 rect_4 = u_opt.header.src_rect;
+    metal::float4 _e44 = sample_bilinear(src_tex0_, lin_sampler_1, base_2 + metal::float2(-2.0 * off_1.x, 0.0), rect_4, edge_5);
+    metal::float4 _e53 = sample_bilinear(src_tex0_, lin_sampler_1, base_2 + metal::float2(2.0 * off_1.x, 0.0), rect_4, edge_5);
+    metal::float4 _e62 = sample_bilinear(src_tex0_, lin_sampler_1, base_2 + metal::float2(0.0, -2.0 * off_1.y), rect_4, edge_5);
+    metal::float4 _e71 = sample_bilinear(src_tex0_, lin_sampler_1, base_2 + metal::float2(0.0, 2.0 * off_1.y), rect_4, edge_5);
+    metal::float4 _e80 = sample_bilinear(src_tex0_, lin_sampler_1, base_2 + metal::float2(-(off_1.x), -(off_1.y)), rect_4, edge_5);
+    metal::float4 _e88 = sample_bilinear(src_tex0_, lin_sampler_1, base_2 + metal::float2(off_1.x, -(off_1.y)), rect_4, edge_5);
+    metal::float4 _e96 = sample_bilinear(src_tex0_, lin_sampler_1, base_2 + metal::float2(-(off_1.x), off_1.y), rect_4, edge_5);
+    metal::float4 _e103 = sample_bilinear(src_tex0_, lin_sampler_1, base_2 + metal::float2(off_1.x, off_1.y), rect_4, edge_5);
+    return fs_kawase_upOutput { ((((_e44 + _e53) + _e62) + _e71) + ((((_e80 + _e88) + _e96) + _e103) * 2.0)) * 0.083333336 };
+}
+
+uint naga_f2u32(float value) {
+    return static_cast<uint>(metal::clamp(value, 0.0, 4294967000.0));
+}
+
+
+struct fs_optical_compositeInput {
+};
+struct fs_optical_compositeOutput {
+    metal::float4 member_4 [[color(0)]];
+};
+fragment fs_optical_compositeOutput fs_optical_composite(
+  metal::float4 frag_pos_3 [[position]]
+, constant OpticalUniform& u_opt [[buffer(0)]]
+, metal::sampler lin_sampler_1 [[sampler(0)]]
+, metal::texture2d<float, metal::access::sample> src_tex0_ [[texture(0)]]
+, metal::texture2d<float, metal::access::sample> src_tex1_ [[texture(1)]]
+) {
+    float t = {};
+    metal::float4 refracted = {};
+    metal::float3 out_rgb = {};
+    bool local = {};
+    metal::float4 _e5 = u_opt.header.dst_rect;
+    metal::float2 local_dst_3 = frag_pos_3.xy - _e5.xy;
+    metal::float4 _e11 = u_opt.header.dst_rect;
+    metal::float4 _e16 = u_opt.header.dst_rect;
+    metal::float2 dst_size = _e11.zw - _e16.xy;
+    float _e22 = u_opt.optical_params0_.x;
+    uint mode = naga_f2u32(metal::rint(_e22));
+    float blend_or_cap = u_opt.optical_params0_.y;
+    float edge_6 = u_opt.optical_params0_.z;
+    float _e36 = u_opt.optical_params0_.w;
+    float mix_alpha = metal::clamp(_e36, 0.0, 1.0);
+    float corner_r = u_opt.shape_params.x;
+    metal::float2 half_size_1 = dst_size * 0.5;
+    metal::float2 centered = local_dst_3 - half_size_1;
+    metal::float3 _e47 = opt_rrect_sdf(centered, half_size_1, corner_r);
+    float sd_1 = _e47.x;
+    metal::float2 normal = _e47.yz;
+    float cov = metal::clamp(0.5 - sd_1, 0.0, 1.0);
+    if (cov <= 0.0) {
+        metal::discard_fragment();
+    }
+    if (mode == 0u) {
+        metal::float4 _e62 = sample_blended(local_dst_3, edge_6, metal::clamp(blend_or_cap, 0.0, 1.0), u_opt, lin_sampler_1, src_tex0_, src_tex1_);
+        return fs_optical_compositeOutput { _e62 * cov };
+    }
+    if (mode == 1u) {
+        metal::float4 _e68 = u_opt.optical_params1_;
+        metal::float2 p0_1 = _e68.xy;
+        metal::float4 _e72 = u_opt.optical_params1_;
+        metal::float2 dir = _e72.zw;
+        t = metal::clamp(metal::dot(local_dst_3 - p0_1, dir), 0.0, 1.0);
+        float _e83 = u_opt.shape_params.y;
+        if (_e83 > 0.5) {
+            float _e86 = t;
+            float _e87 = t;
+            float _e89 = t;
+            t = (_e86 * _e87) * (3.0 - (2.0 * _e89));
+        }
+        float _e99 = u_opt.header.params.x;
+        float _e104 = u_opt.header.params.y;
+        float _e105 = t;
+        float t_eff = metal::mix(_e99, _e104, _e105);
+        metal::float4 _e110 = sample_blended(local_dst_3, edge_6, metal::clamp(t_eff, 0.0, 1.0), u_opt, lin_sampler_1, src_tex0_, src_tex1_);
+        return fs_optical_compositeOutput { _e110 * cov };
+    }
+    if (mode == 2u) {
+        float _e117 = u_opt.optical_params1_.x;
+        float bezel = metal::max(_e117, 1.0);
+        float _e123 = u_opt.optical_params1_.y;
+        float refract_px = metal::min(metal::max(_e123, 0.0), metal::max(blend_or_cap, 0.0));
+        float _e132 = u_opt.optical_params1_.z;
+        float disp = metal::clamp(_e132, 0.0, 0.35);
+        float _e139 = u_opt.optical_params1_.w;
+        float spec_k = metal::clamp(_e139, 0.0, 1.0);
+        float depth = metal::clamp(-(sd_1) / bezel, 0.0, 1.0);
+        float rim = 1.0 - depth;
+        float bend = (rim * rim) * (3.0 - (2.0 * rim));
+        metal::float2 offset = -(normal) * (refract_px * bend);
+        if (disp > 0.0001) {
+            metal::float4 _e166 = sample_blended(local_dst_3 + (offset * (1.0 - disp)), edge_6, mix_alpha, u_opt, lin_sampler_1, src_tex0_, src_tex1_);
+            metal::float4 _e168 = sample_blended(local_dst_3 + offset, edge_6, mix_alpha, u_opt, lin_sampler_1, src_tex0_, src_tex1_);
+            metal::float4 _e173 = sample_blended(local_dst_3 + (offset * (1.0 + disp)), edge_6, mix_alpha, u_opt, lin_sampler_1, src_tex0_, src_tex1_);
+            refracted = metal::float4(_e166.x, _e168.y, _e173.z, _e168.w);
+        } else {
+            metal::float4 _e180 = sample_blended(local_dst_3 + offset, edge_6, mix_alpha, u_opt, lin_sampler_1, src_tex0_, src_tex1_);
+            refracted = _e180;
+        }
+        float _e184 = u_opt.tint_rgba.w;
+        float tint_a = metal::clamp(_e184, 0.0, 1.0);
+        metal::float4 _e190 = u_opt.tint_rgba;
+        metal::float4 _e193 = refracted;
+        metal::float3 tinted_rgb = (_e190.xyz * tint_a) + (_e193.xyz * (1.0 - tint_a));
+        float _e200 = refracted.w;
+        float out_a = metal::clamp(tint_a + (_e200 * (1.0 - tint_a)), 0.0, 1.0);
+        metal::float2 light_dir = metal::float2(-0.7071068, -0.7071068);
+        float fresnel = (rim * rim) * rim;
+        float rim_lit = (metal::max(metal::dot(normal, light_dir), 0.0) * 0.85) + (metal::max(metal::dot(normal, -(light_dir)), 0.0) * 0.25);
+        float spec_band = ((metal::smoothstep(0.0, 1.0, rim) * (0.25 + (0.75 * rim_lit))) * fresnel) * spec_k;
+        metal::float3 final_rgb = tinted_rgb + metal::float3(spec_band * metal::max(out_a, 0.25));
+        return fs_optical_compositeOutput { metal::float4(final_rgb, out_a) * cov };
+    }
+    metal::float4 _e242 = sample_blended(local_dst_3, edge_6, mix_alpha, u_opt, lin_sampler_1, src_tex0_, src_tex1_);
+    float _e246 = u_opt.optical_params1_.x;
+    float lum_op = metal::clamp(_e246, 0.0, 1.0);
+    float _e253 = u_opt.optical_params1_.y;
+    float noise_k = metal::max(_e253, 0.0);
+    float _e259 = u_opt.tint_rgba.w;
+    float tint_a_1 = metal::clamp(_e259, 0.0, 1.0);
+    float base_a = metal::clamp(_e242.w, 0.0, 1.0);
+    metal::float3 straight = (base_a > 0.00001) ? (_e242.xyz / metal::float3(metal::max(base_a, 0.000001))) : metal::float3(0.0);
+    float _e277 = opt_luma(straight);
+    metal::float3 lum_target = metal::mix(straight, metal::float3(_e277), (mode == 4u) ? 0.65 : 0.45);
+    metal::float3 lum_premul = metal::mix(straight, lum_target, lum_op) * base_a;
+    metal::float4 _e289 = u_opt.tint_rgba;
+    out_rgb = (_e289.xyz * tint_a_1) + (lum_premul * (1.0 - tint_a_1));
+    float out_a_1 = metal::clamp(tint_a_1 + (base_a * (1.0 - tint_a_1)), 0.0, 1.0);
+    if (mode == 3u) {
+        local = noise_k > 0.00001;
+    } else {
+        local = false;
+    }
+    bool _e311 = local;
+    if (_e311) {
+        float _e314 = opt_ign_tpdf(metal::floor(frag_pos_3.xy));
+        float grain = (_e314 * noise_k) * out_a_1;
+        metal::float3 _e317 = out_rgb;
+        out_rgb = metal::max(_e317 + metal::float3(grain), metal::float3(0.0));
+    }
+    metal::float3 _e323 = out_rgb;
+    return fs_optical_compositeOutput { metal::float4(_e323, out_a_1) * cov };
+}

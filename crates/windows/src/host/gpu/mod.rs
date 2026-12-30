@@ -4,12 +4,14 @@
 //! 设备丢失后的异步监测与有界重建、精确 `R_cur` 局部呈现、离屏读回，以及场景构建入口。
 //! 丢失回调只置位信号并投递合并消息，恢复在 UI 线程按代际与丢失序号推进。
 
+pub(super) mod color_track;
 #[cfg(test)]
 mod d3d12_aot_pso_tests;
 pub(super) mod dcomp;
 mod loss;
 pub(super) mod offload;
 
+pub(super) use color_track::{resolve_window_surface_config, transfer_persistent_to_swapchain};
 pub(super) use dcomp::{
     DCompWindowState, StagedResizeFrame, StagedWindowPresentation, SurfaceInitError, bucket_512,
     create_window_surfaces, sync_backdrop_surface,
@@ -25,9 +27,8 @@ use zenui_dx12::{
     CompositorClockMode, Dx12Device, Dx12Surface, Dx12SurfaceFrame, PresentOutcome, PresentPlan,
 };
 use zenui_gpu::{
-    AcquireOutcome, CommandRecorder, Extent3d, GpuError, Origin3d, RectU32, RenderDevice,
-    RenderSurface, TextureCopyOrigin, TextureDescriptor, TextureFormat, TextureUsages,
-    TextureViewDescriptor,
+    AcquireOutcome, Extent3d, GpuError, RectU32, RenderDevice, RenderSurface, TextureDescriptor,
+    TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use super::*;
@@ -578,7 +579,8 @@ impl Host {
             schedule_motion_frame(self, window);
             return Ok(true);
         }
-        let target = target_config(self.format, width, height)?;
+        let working_fmt = window.surface_config.working_target_format();
+        let target = target_config(working_fmt, width, height)?;
         if self.renderer_target != target {
             self.renderer.resize(target);
             self.renderer_target = target;
@@ -655,7 +657,8 @@ impl Host {
             let mut rec = self.device.create_command_recorder(Some("zenui frame"));
             let swap_exact =
                 window.surface_config.width == width && window.surface_config.height == height;
-            let use_persistent = swap_exact && !window.in_size_move;
+            let use_output_pass = !window.surface_config.can_direct_copy_present();
+            let use_persistent = (swap_exact && !window.in_size_move) || use_output_pass;
             // 可见硬件稳态使用 `sync_interval = 1` 启用 `FLIP_SEQUENTIAL` 精确 `R_cur` 局部呈现；
             // 隐藏窗口、WARP 软件适配器与拖拽缩放走 `sync_interval = 0` 非阻塞全帧呈现。
             let sync_interval =
@@ -715,23 +718,18 @@ impl Host {
                 let action = match plan {
                     PresentPlan::SkipEmpty => PresentAction::SkipEmpty(effective_damage),
                     PresentPlan::Partial { dirty_rects } => {
-                        if let Some(persistent_tex) = window.persistent_target.texture_id() {
-                            for rect in &dirty_rects {
-                                rec.copy_texture_region(
-                                    TextureCopyOrigin {
-                                        texture: persistent_tex,
-                                        mip_level: 0,
-                                        origin: Origin3d::d2(rect.x, rect.y),
-                                    },
-                                    TextureCopyOrigin {
-                                        texture: frame_tex,
-                                        mip_level: 0,
-                                        origin: Origin3d::d2(rect.x, rect.y),
-                                    },
-                                    Extent3d::d2(rect.width, rect.height),
-                                );
-                            }
-                        }
+                        transfer_persistent_to_swapchain(
+                            &mut self.renderer,
+                            &mut rec,
+                            window.persistent_target.texture_id(),
+                            window.persistent_target.view_id(),
+                            frame_tex,
+                            frame_view,
+                            &window.surface_config,
+                            width,
+                            height,
+                            Some(&dirty_rects),
+                        );
                         PresentAction::Persistent {
                             effective_damage,
                             dirty_rects,
@@ -739,21 +737,18 @@ impl Host {
                         }
                     }
                     PresentPlan::FullFrame => {
-                        if let Some(persistent_tex) = window.persistent_target.texture_id() {
-                            rec.copy_texture_region(
-                                TextureCopyOrigin {
-                                    texture: persistent_tex,
-                                    mip_level: 0,
-                                    origin: Origin3d::ZERO,
-                                },
-                                TextureCopyOrigin {
-                                    texture: frame_tex,
-                                    mip_level: 0,
-                                    origin: Origin3d::ZERO,
-                                },
-                                Extent3d::d2(width, height),
-                            );
-                        }
+                        transfer_persistent_to_swapchain(
+                            &mut self.renderer,
+                            &mut rec,
+                            window.persistent_target.texture_id(),
+                            window.persistent_target.view_id(),
+                            frame_tex,
+                            frame_view,
+                            &window.surface_config,
+                            width,
+                            height,
+                            None,
+                        );
                         PresentAction::Persistent {
                             effective_damage,
                             dirty_rects: Vec::new(),
@@ -779,7 +774,9 @@ impl Host {
                 }
                 (None, PresentAction::DirectFull)
             };
-            if let Err(error) = self.device.submit(self.device.finish_recorder(rec)) {
+            let submit_result = self.device.submit(self.device.finish_recorder(rec));
+            self.renderer.clear_post_ephemeral_bgs();
+            if let Err(error) = submit_result {
                 if matches!(error, GpuError::DeviceLost { .. }) {
                     window.persistent_target.invalidate();
                     window.last_presented_geom = None;
@@ -1200,12 +1197,12 @@ impl Host {
             height,
             snapshot_changed,
         )?;
-        let target = target_config(self.format, width, height)?;
+        let format = TextureFormat::Bgra8Unorm;
+        let target = target_config(format, width, height)?;
         if self.renderer_target != target {
             self.renderer.resize(target);
             self.renderer_target = target;
         }
-        let format = self.format;
         let texture = self
             .device
             .create_texture(&TextureDescriptor::d2(
@@ -1321,6 +1318,7 @@ impl Host {
     /// 为新窗口创建并挂接 4×4 底衬与主内容交换链（测试构建可注入 `DeviceLost`）。
     pub(super) fn create_surfaces_for_new_window(
         &mut self,
+        hwnd: HWND,
         dcomp: &DCompWindowState,
         width: u32,
         height: u32,
@@ -1333,7 +1331,15 @@ impl Host {
             )));
         }
         let prefer_flip_sequential = self.show_windows && !self.adapter_is_warp;
-        create_window_surfaces(&self.device, dcomp, width, height, prefer_flip_sequential)
+        let surface_config = resolve_window_surface_config(
+            &self.device,
+            hwnd,
+            self.color_track,
+            width,
+            height,
+            SurfaceAlphaMode::Opaque,
+        );
+        create_window_surfaces(&self.device, dcomp, surface_config, prefer_flip_sequential)
     }
 
     /// 设备丢失后重建原生 `Dx12Device` / `GpuRenderer` 与每个窗口的 `Dx12Surface`。
@@ -1397,8 +1403,16 @@ impl Host {
             let hwnd = self.windows[&key].hwnd();
             let (w, h) = client_size(hwnd)?;
             let dcomp = DCompWindowState::new(hwnd, w, h)?;
+            let surface_config = resolve_window_surface_config(
+                &device,
+                hwnd,
+                self.color_track,
+                w,
+                h,
+                SurfaceAlphaMode::Opaque,
+            );
             let (backdrop, backdrop_cfg, surface, config) =
-                create_window_surfaces(&device, &dcomp, w, h, prefer_flip_sequential)
+                create_window_surfaces(&device, &dcomp, surface_config, prefer_flip_sequential)
                     .map_err(SurfaceInitError::into_host_error)?;
             staged.push(StagedWindowPresentation {
                 surface,
@@ -1410,7 +1424,7 @@ impl Host {
             });
         }
         let first_config = staged[0].surface_config;
-        let format = first_config.format;
+        let format = first_config.working_target_format();
         let target = target_config(format, first_config.width, first_config.height)?;
         let renderer = GpuRenderer::from_backend_device(device.clone(), target);
         // 全部窗口的 surface 都建好后才替换字段；失败时旧 device 仍在，但
@@ -1490,11 +1504,18 @@ impl Host {
                 (width, height)
             };
             let prefer_flip_sequential = self.show_windows && !self.adapter_is_warp;
+            let surface_config = resolve_window_surface_config(
+                &self.device,
+                window.hwnd(),
+                self.color_track,
+                cfg_w,
+                cfg_h,
+                SurfaceAlphaMode::Opaque,
+            );
             let (backdrop, backdrop_cfg, surface, config) = match create_window_surfaces(
                 &self.device,
                 &dcomp,
-                cfg_w,
-                cfg_h,
+                surface_config,
                 prefer_flip_sequential,
             ) {
                 Ok(created) => created,

@@ -92,8 +92,8 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 fn stage3c1_all_24_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     assert_eq!(
         aot_shaders::ALL_SHADERS.len(),
-        24,
-        "expected all 24 production AOT shaders"
+        26,
+        "expected all 26 production AOT shaders"
     );
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -245,8 +245,8 @@ fn stage3c1_all_24_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     }
 
     assert_eq!(
-        total_dxil, 49,
-        "24 shaders have 49 total VS+FS DXIL entries"
+        total_dxil, 56,
+        "26 shaders have 56 total VS+FS DXIL entries"
     );
     assert!(
         total_sampler_heaps >= 10,
@@ -285,6 +285,10 @@ fn stage3c1_all_24_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         ("filter_scale", &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)]),
         (
             "mask_affine_sample",
+            &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
+        ),
+        (
+            "optical_material",
             &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
         ),
         (

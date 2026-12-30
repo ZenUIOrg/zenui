@@ -236,6 +236,7 @@ impl PersistentTarget {
                 u32::from(alloc_h),
                 format,
                 GpuTextureUsages::RENDER_ATTACHMENT
+                    | GpuTextureUsages::TEXTURE_BINDING
                     | GpuTextureUsages::COPY_SRC
                     | GpuTextureUsages::COPY_DST,
             ));

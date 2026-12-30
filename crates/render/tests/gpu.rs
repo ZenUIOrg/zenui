@@ -10372,3 +10372,5 @@ mod stage3c1_aot_shader_pipeline;
 mod stage4a1_dual_path_text_and_dithering;
 #[path = "gpu_suites/stage4a2_extended_analytic_geometry.rs"]
 mod stage4a2_extended_analytic_geometry;
+#[path = "gpu_suites/stage4b1_hdr_and_optical_materials.rs"]
+mod stage4b1_hdr_and_optical_materials;
