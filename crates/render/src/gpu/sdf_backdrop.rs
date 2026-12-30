@@ -157,10 +157,10 @@ pub(super) fn can_lower_sdf_dashed_ring(
     if (iw <= 1e-4 || ih <= 1e-4) && sharp_cnt != 4 && curved_cnt != 4 {
         return false;
     }
-    if irx[0] + irx[1] > iw + 1e-4
-        || irx[3] + irx[2] > iw + 1e-4
-        || iry[0] + iry[3] > ih + 1e-4
-        || iry[1] + iry[2] > ih + 1e-4
+    if irx[0] + irx[1] > iw + 1e-5
+        || irx[3] + irx[2] > iw + 1e-5
+        || iry[0] + iry[3] > ih + 1e-5
+        || iry[1] + iry[2] > ih + 1e-5
     {
         return false;
     }

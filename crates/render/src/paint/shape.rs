@@ -150,9 +150,12 @@ impl CornerRadii {
     }
 
     /// 按四边厚度 `[top, right, bottom, left]` 扣减内盒圆角半径（遵循 `corner-shape` 法向缩减系数；
-    /// 任一轴归零则整角直角）。
+    /// `square` 几何上为标准直角恒归零，其余形态任一轴归零则整角直角）。
     pub(crate) fn inset(self, top: f64, right: f64, bottom: f64, left: f64) -> Self {
         let inset_corner = |(rx, ry): (f64, f64), bx: f64, by: f64, sh: CornerShapeVal| {
+            if sh.is_square() {
+                return (0.0, 0.0);
+            }
             let f = corner_inset_radius_factor(sh);
             normalize_corner((rx - bx * f).max(0.0), (ry - by * f).max(0.0))
         };
@@ -165,8 +168,9 @@ impl CornerRadii {
         }
     }
 
-    /// 内缩并执行叠角夹紧，同时返回是否触发了叠角半径缩减（`true` 时内盒可能局部凸出外盒曲线，
-    /// 调用方须额外施加外盒裁剪或回退至外裁剪路径以严格守住 `inner ⊆ outer`）。
+    /// 内缩并执行叠角夹紧，同时返回是否触发了实质叠角半径缩减（忽略 `<= 2e-5 px` 级浮点舍入噪声，
+    /// 避免如 `20% 80% 0 0` 的 1-ulp 边界舍入误判 `needs_outer_clip`；真正触发夹紧时返回 `true`，
+    /// 调用方须额外施加外盒裁剪或走通用布尔路径以严格守住 `inner ⊆ outer`）。
     pub(crate) fn inset_clamped(
         self,
         top: f64,
@@ -178,7 +182,25 @@ impl CornerRadii {
     ) -> (Self, bool) {
         let raw = self.inset(top, right, bottom, left);
         let clamped = raw.clamp_overlap(inner_width, inner_height);
-        let was_clamped = clamped != raw;
+        let max_delta = (raw.tl.0 - clamped.tl.0)
+            .abs()
+            .max((raw.tl.1 - clamped.tl.1).abs())
+            .max((raw.tr.0 - clamped.tr.0).abs())
+            .max((raw.tr.1 - clamped.tr.1).abs())
+            .max((raw.br.0 - clamped.br.0).abs())
+            .max((raw.br.1 - clamped.br.1).abs())
+            .max((raw.bl.0 - clamped.bl.0).abs())
+            .max((raw.bl.1 - clamped.bl.1).abs());
+        let min_pos_w = [top, right, bottom, left]
+            .into_iter()
+            .filter(|&w| w > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        let tol = if min_pos_w.is_finite() {
+            (2e-5_f64).min(0.01 * min_pos_w)
+        } else {
+            2e-5_f64
+        };
+        let was_clamped = max_delta > tol;
         (clamped, was_clamped)
     }
 

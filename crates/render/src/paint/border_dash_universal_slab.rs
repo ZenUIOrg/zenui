@@ -238,19 +238,26 @@ fn segment_intersects_rect(a: Pt2, b: Pt2, r: KurboRect) -> bool {
 }
 
 /// 当曲线本体不与 `vis` 相交但其直弦 `p0 -> p3` 穿过 `vis` 时，二分至每段直弦均严格绕开 `vis`，
-/// 防止圆弧/弦弓形切片穿过视口造成内孔假阳性带或吞没视口内有效边框。
-fn push_cubic_avoiding_vis(cb: CubicBez, vis: KurboRect, depth: u32, dst: &mut Vec<Pt2>) {
+/// 防止圆弧/弦弓形切片穿过视口造成内孔假阳性带或吞没视口内有效边框（设叶数与深度双重上限防病态退化）。
+fn push_cubic_avoiding_vis(
+    cb: CubicBez,
+    vis: KurboRect,
+    depth: u32,
+    leaves: &mut usize,
+    dst: &mut Vec<Pt2>,
+) {
     let p0 = Pt2::new(cb.p0.x, cb.p0.y);
     let p3 = Pt2::new(cb.p3.x, cb.p3.y);
-    if depth >= 24 || !segment_intersects_rect(p0, p3, vis) {
+    if depth >= 24 || *leaves >= 128 || !segment_intersects_rect(p0, p3, vis) {
+        *leaves += 1;
         if dst.last().is_none_or(|last| last.dist2(p3) > 1e-14) {
             dst.push(p3);
         }
         return;
     }
     let (l, r) = split_cubic(cb, 0.5);
-    push_cubic_avoiding_vis(l, vis, depth + 1, dst);
-    push_cubic_avoiding_vis(r, vis, depth + 1, dst);
+    push_cubic_avoiding_vis(l, vis, depth + 1, leaves, dst);
+    push_cubic_avoiding_vis(r, vis, depth + 1, leaves, dst);
 }
 
 /// 将带圆角/超椭圆的矩形按顺时针扁平化为闭合多边形（支持超大盒局部视口裁剪与原点平移）。
@@ -307,7 +314,8 @@ pub(super) fn flatten_rounded_rect_poly(
                     return;
                 }
             }
-            push_cubic_avoiding_vis(cb, vis, 0, dst);
+            let mut leaves = 0usize;
+            push_cubic_avoiding_vis(cb, vis, 0, &mut leaves, dst);
         } else {
             let mut tmp = Vec::new();
             flatten_cubic(cb, tol, &mut tmp);
@@ -538,10 +546,18 @@ impl VertWeld {
     }
 }
 
+/// `SlabRing::build` 的三态结果：严格区分真正空环带（如视口完全落于内孔或被直边切出清空）
+/// 与超三角形预算截断，防止空视口误落入外裁剪占空比兜底。
+pub(super) enum SlabBuildResult {
+    Built(SlabRing),
+    Empty,
+    OverBudget,
+}
+
 impl SlabRing {
     /// 构造精确布尔环带 $R = \Omega_{\mathrm{out}} \setminus (\bigcup \text{holes})$，
     /// 执行水平 Steiner 插点、短对角三角剖分、Lawson 翻转与边界/凹点提取。
-    pub(super) fn build(outer: &[Pt2], holes: &[Vec<Pt2>], w: f64) -> Option<Self> {
+    pub(super) fn build(outer: &[Pt2], holes: &[Vec<Pt2>], w: f64) -> SlabBuildResult {
         let mut edges: Vec<PolyEdge> = Vec::with_capacity(outer.len() + 64);
         let mut ys: Vec<f64> = Vec::with_capacity(outer.len() + 64);
 
@@ -576,7 +592,7 @@ impl SlabRing {
             push_poly(h, false);
         }
         if edges.is_empty() {
-            return None;
+            return SlabBuildResult::Empty;
         }
 
         // 收集全对含端点交点 y 值，防止近端点交叉形成蝴蝶结梯形。
@@ -591,7 +607,7 @@ impl SlabRing {
         ys.sort_by(f64::total_cmp);
         ys.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
         if ys.len() < 2 {
-            return None;
+            return SlabBuildResult::Empty;
         }
 
         // 逐扫描带求解活跃交点，并内检带内换序以消除任何残余带内交错。
@@ -699,7 +715,7 @@ impl SlabRing {
             }
         }
         if bands.is_empty() {
-            return None;
+            return SlabBuildResult::Empty;
         }
 
         // 收集所有带界水平线上的横坐标与水平 Steiner 插点（间距 <= 0.8w），保证相邻扫描带共顶点零 T 节点。
@@ -797,13 +813,13 @@ impl SlabRing {
                         tris.push(tri);
                     }
                     if tris.len() > MAX_TIER1B_TRIS {
-                        return None;
+                        return SlabBuildResult::OverBudget;
                     }
                 }
             }
         }
         if tris.is_empty() {
-            return None;
+            return SlabBuildResult::Empty;
         }
 
         let verts = weld.verts;
@@ -813,10 +829,10 @@ impl SlabRing {
         let (boundary_edges, boundary_loops, reflex_nodes) =
             extract_boundary_and_reflex(&verts, &tris);
         if boundary_edges.is_empty() {
-            return None;
+            return SlabBuildResult::Empty;
         }
 
-        Some(Self {
+        SlabBuildResult::Built(Self {
             bands,
             verts,
             tris,

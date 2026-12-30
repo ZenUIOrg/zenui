@@ -569,6 +569,18 @@ impl InnerHull {
 
     /// 将外轮廓点 `p` 按已知单调内域标签投影至内凸包并计算连续展开法向角。
     pub(super) fn project(&self, p: KurboPoint, target: InnerTarget, hint_phi: f64) -> InnerHit {
+        self.project_with_pinch_dir(p, target, hint_phi, None)
+    }
+
+    /// 带退化捏点单侧极限方向 `pinch_dir` 的投影入口：当外轮廓端点恰好与 `HSeg`/`VSeg`
+    /// 捏点重合（`(p - v).hypot2() <= 1e-20`）时，沿曲线单侧切线求极限法向角，保持 `s(t)` 连续单调与镜像对称。
+    pub(super) fn project_with_pinch_dir(
+        &self,
+        p: KurboPoint,
+        target: InnerTarget,
+        hint_phi: f64,
+        pinch_dir: Option<Vec2>,
+    ) -> InnerHit {
         match (self, target) {
             (
                 Self::Loop {
@@ -716,6 +728,10 @@ impl InnerHull {
                     let d = p - v;
                     let raw = if d.hypot2() > 1e-20 {
                         d.y.atan2(d.x)
+                    } else if let Some(dir) = pinch_dir
+                        && dir.hypot2() > 1e-20
+                    {
+                        dir.y.atan2(dir.x)
                     } else {
                         hint_phi
                     };
@@ -745,6 +761,10 @@ impl InnerHull {
                     let d = p - v;
                     let raw = if d.hypot2() > 1e-20 {
                         d.y.atan2(d.x)
+                    } else if let Some(dir) = pinch_dir
+                        && dir.hypot2() > 1e-20
+                    {
+                        dir.y.atan2(dir.x)
                     } else {
                         hint_phi
                     };
@@ -774,11 +794,15 @@ impl InnerHull {
                     let d = p - v;
                     let raw = if d.hypot2() > 1e-20 {
                         d.y.atan2(d.x)
+                    } else if let Some(dir) = pinch_dir
+                        && dir.hypot2() > 1e-20
+                    {
+                        dir.y.atan2(dir.x)
                     } else {
                         hint_phi
                     };
                     let phi = unwrap_phi_near(raw, hint_phi);
-                    let at_end = hint_phi > FRAC_PI_2;
+                    let at_end = phi > FRAC_PI_2;
                     InnerHit {
                         q: v,
                         s_in: if at_end { *total_in_len } else { 0.0 },
@@ -805,6 +829,10 @@ impl InnerHull {
                     let d = p - v;
                     let raw = if d.hypot2() > 1e-20 {
                         d.y.atan2(d.x)
+                    } else if let Some(dir) = pinch_dir
+                        && dir.hypot2() > 1e-20
+                    {
+                        dir.y.atan2(dir.x)
                     } else {
                         hint_phi
                     };

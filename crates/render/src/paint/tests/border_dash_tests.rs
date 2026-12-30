@@ -497,6 +497,16 @@ fn tier1a_diagonal_leaf_micro_corner_rotation_and_seam_fusion_regressions() {
         0,
         "diagonal-leaf bevel BR OFF gap must stay 0 (no gap fusion from dropped middle arc)"
     );
+    assert_winding_and_containment(
+        "diag_leaf_bevel_130_gap",
+        130.0,
+        130.0,
+        10.0,
+        [(100.0, 100.0), (0.0, 0.0), (100.0, 100.0), (0.0, 0.0)],
+        CornerShapes::all(bv),
+        &p_leaf_bevel_gap,
+        24,
+    );
 
     // 2. 椭圆 TL 微角越过 `in_x1 - irx[1]` 进入 `LoopCorner(1)` / `HSegPart(1)`：
     //    环首旋回 `s = 0` 后严禁内孔反向 `-1` 填满或左侧活跃边框缺口。
@@ -1009,10 +1019,18 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
         0,
         "off-viewport BR arc chord must not create phantom stripe inside inner hole"
     );
+    let lune_2_top_has_ink = (0..30).any(|i| {
+        let x = 2_010.0 + (i as f64) * 25.0;
+        p_lune_2.winding((x, 10.0).into()) == 1
+    });
+    assert!(
+        lune_2_top_has_ink,
+        "lune_2 top border inside viewport must contain active winding==1 ink"
+    );
 
     // 5. Tier-1B `MAX_BORDER_DASHES` 预算与离屏早退：
     //    即使 `W = H = 4096 <= 4096` 且 `visible_local_clip = Some(...)`，全盒可见超预算时必须返回 `None` 退化占空比，
-    //    局部小视口受控有界，离屏直接返回空路径。
+    //    落在真实顶边上的局部小视口受控有界且产出活跃实线+间隙，离屏直接返回空路径。
     let outer_4k = KurboRect::new(0.0, 0.0, 4096.0, 4096.0);
     let oc_4k = CornerRadii {
         tl: (100.0, 100.0),
@@ -1066,13 +1084,26 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
         [3.0 * bw_tiny, 2.0 * bw_tiny],
         5.0 * bw_tiny,
         PaintScale::uniform(100.0),
-        Some(KurboRect::new(0.0, 0.0, 8.0, 6.0)),
+        Some(KurboRect::new(500.0, 0.0, 500.3, 1.0)),
     )
-    .expect("small local viewport within MAX_BORDER_DASHES must succeed");
+    .expect("small local viewport over real top border must succeed");
     assert!(
-        small_vis.elements().len() < 4_000,
-        "small local viewport on 4096x4096 w=0.01 notch must stay bounded, got {} elements",
+        !small_vis.elements().is_empty() && small_vis.elements().len() < 4_000,
+        "small local viewport on 4096x4096 w=0.01 notch top border must be non-empty and bounded, got {} elements",
         small_vis.elements().len()
+    );
+    let small_vis_has_on =
+        (0..20).any(|i| small_vis.winding((500.01 + (i as f64) * 0.01, 0.005).into()) == 1);
+    let small_vis_has_off =
+        (0..20).any(|i| small_vis.winding((500.01 + (i as f64) * 0.01, 0.005).into()) == 0);
+    assert!(
+        small_vis_has_on && small_vis_has_off,
+        "small local viewport on real top border must contain both ON dashes and OFF gaps"
+    );
+    assert_eq!(
+        small_vis.winding((500.15, 0.5).into()),
+        0,
+        "inner hole below tiny top border must stay 0"
     );
 
     let offscreen = border_dash_universal::build_universal_dashed_ring_path(
@@ -1093,6 +1124,190 @@ fn tier1b_bsw_zero_slits_chord_lune_and_budget_regressions() {
         offscreen.elements().is_empty(),
         "offscreen Tier-1B ring must early-return an empty path"
     );
+
+    // 6. Tier-1B `use_vis` 路径在 `s = 0` 接缝处保留全部 OFF 间隙（杜绝 `is_closed = true` 裁去间隙导致实填）：
+    //    覆盖 `phi_end ∈ (0, 3w]`（`5000×5010` / `5000×5000`）与 `phi_end == 0`（`5020×5020`）。
+    let p_seam_vis_1 = build_dashed_path(
+        5_000.0,
+        5_010.0,
+        20.0,
+        [(100.0, 100.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes {
+            top_left: nt,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        },
+        Some(KurboRect::new(0.0, 0.0, 800.0, 600.0)),
+    );
+    assert_eq!(p_seam_vis_1.winding((140.0, 10.0).into()), 1);
+    assert_eq!(p_seam_vis_1.winding((190.0, 10.0).into()), 0);
+    assert_eq!(p_seam_vis_1.winding((110.0, 55.0).into()), 0);
+
+    let p_seam_vis_2 = build_dashed_path(
+        5_000.0,
+        5_000.0,
+        20.0,
+        [(100.0, 100.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes {
+            top_left: nt,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        },
+        Some(KurboRect::new(0.0, 0.0, 400.0, 400.0)),
+    );
+    assert_eq!(p_seam_vis_2.winding((140.0, 10.0).into()), 1);
+    assert_eq!(p_seam_vis_2.winding((190.0, 10.0).into()), 0);
+    assert_eq!(p_seam_vis_2.winding((110.0, 35.0).into()), 0);
+
+    let p_seam_vis_3 = build_dashed_path(
+        5_020.0,
+        5_020.0,
+        20.0,
+        [(100.0, 100.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes {
+            top_left: nt,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        },
+        Some(KurboRect::new(0.0, 0.0, 400.0, 400.0)),
+    );
+    assert_eq!(p_seam_vis_3.winding((140.0, 10.0).into()), 1);
+    assert_eq!(p_seam_vis_3.winding((110.0, 15.0).into()), 0);
+
+    // 7. 视口严格落于 `> 4096 px` Tier-1B 盒内孔中时返回空路径而非超预算兜底，严守 `max_clip_depth == 0`。
+    let mut hole_sink = RecordingPaintSink::new(800, 600);
+    let hole_outer = KurboRect::new(0.0, 0.0, 5_000.0, 5_000.0);
+    let hole_oc = CornerRadii {
+        tl: (4_980.0, 4_980.0),
+        tr: (0.0, 0.0),
+        br: (0.0, 0.0),
+        bl: (0.0, 0.0),
+        shapes: CornerShapes {
+            top_left: bv,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        },
+    }
+    .clamp_overlap(5_000.0, 5_000.0);
+    paint_styled_ring(
+        &mut hole_sink,
+        hole_outer,
+        [20.0; 4],
+        20.0,
+        hole_oc,
+        BorderStyleVal::Dashed,
+        [0, 0, 0, 255],
+        None,
+        Some(KurboRect::new(3_000.0, 3_000.0, 3_800.0, 3_600.0)),
+        PaintScale::IDENTITY,
+        Affine::IDENTITY,
+    );
+    assert_eq!(
+        hole_sink.max_clip_depth, 0,
+        "viewport strictly inside Tier-1B inner hole must preserve zero clip depth"
+    );
+    assert_eq!(
+        hole_sink.fill_paths, 0,
+        "viewport strictly inside Tier-1B inner hole must emit zero fill paths"
+    );
+
+    // 8. Tier-1A 尖角 TL 在 `3w < end_phase < 3.5w`（`last_k > 0` 与 `last_k == 0`）无 `winding == 2` 重叠与 8 字自交。
+    let p_tl_overlap_multi = build_dashed_path(
+        112.0,
+        112.0,
+        20.0,
+        [(0.0, 0.0); 4],
+        CornerShapes::all(r),
+        None,
+    );
+    assert_eq!(p_tl_overlap_multi.winding((15.0, 19.0).into()), 1);
+    assert_eq!(p_tl_overlap_multi.winding((5.0, 5.0).into()), 0);
+    assert_eq!(p_tl_overlap_multi.winding((5.0, 17.5).into()), 0);
+    assert_winding_and_containment(
+        "tl_sharp_overlap_112",
+        112.0,
+        112.0,
+        20.0,
+        [(0.0, 0.0); 4],
+        CornerShapes::all(r),
+        &p_tl_overlap_multi,
+        24,
+    );
+
+    let p_tl_overlap_single = build_dashed_path(
+        40.01,
+        40.01,
+        20.0,
+        [(0.0, 0.0), (20.0, 20.0), (20.0, 20.0), (20.0, 20.0)],
+        CornerShapes::all(r),
+        None,
+    );
+    assert_eq!(p_tl_overlap_single.winding((15.0, 18.5).into()), 1);
+    assert_eq!(p_tl_overlap_single.winding((5.0, 5.0).into()), 0);
+    assert_winding_and_containment(
+        "tl_sharp_overlap_single_40_01",
+        40.01,
+        40.01,
+        20.0,
+        [(0.0, 0.0), (20.0, 20.0), (20.0, 20.0), (20.0, 20.0)],
+        CornerShapes::all(r),
+        &p_tl_overlap_single,
+        24,
+    );
+
+    // 9. `HSeg` 捏点单侧切线极限角：`BL = (180, 40)` 与垂直镜像 `TL = (180, 40)` 保持 `winding ∈ {0, 1}` 且对称。
+    let p_pinch_bl = build_dashed_path(
+        200.0,
+        40.0,
+        20.0,
+        [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (180.0, 40.0)],
+        CornerShapes::all(r),
+        None,
+    );
+    let p_pinch_tl = build_dashed_path(
+        200.0,
+        40.0,
+        20.0,
+        [(180.0, 40.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes::all(r),
+        None,
+    );
+    assert_winding_and_containment(
+        "hseg_pinch_bl",
+        200.0,
+        40.0,
+        20.0,
+        [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (180.0, 40.0)],
+        CornerShapes::all(r),
+        &p_pinch_bl,
+        20,
+    );
+    assert_winding_and_containment(
+        "hseg_pinch_tl",
+        200.0,
+        40.0,
+        20.0,
+        [(180.0, 40.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes::all(r),
+        &p_pinch_tl,
+        20,
+    );
+
+    // 10. `corner-shape: square` 携带非零 `border-radius` 时内缩归零，与 Tier-0 保持零相位分叉。
+    let p_square_r = build_dashed_path(
+        100.0,
+        100.0,
+        20.0,
+        [(80.0, 80.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        CornerShapes::all(CornerShapeVal::SQUARE),
+        None,
+    );
+    assert_eq!(p_square_r.winding((40.0, 10.0).into()), 1);
+    assert_eq!(p_square_r.winding((80.0, 10.0).into()), 0);
 }
 
 #[test]

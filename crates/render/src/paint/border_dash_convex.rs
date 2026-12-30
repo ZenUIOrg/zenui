@@ -9,7 +9,8 @@ mod hull;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use vello_common::kurbo::{
-    BezPath, CubicBez, ParamCurve, Point as KurboPoint, Rect as KurboRect, Shape, Vec2,
+    BezPath, CubicBez, ParamCurve, ParamCurveDeriv, Point as KurboPoint, Rect as KurboRect, Shape,
+    Vec2,
 };
 use vello_common::peniko::Fill;
 
@@ -105,6 +106,30 @@ impl RingPiece {
                 KurboRect::from_points(outer_vtx, inner_vtx)
             }
         }
+    }
+}
+
+/// 曲线在起点（`at_start = true`，`t -> 0+`）或终点（`at_start = false`，`t -> 1-`）离开捏点的单侧径向极限方向。
+#[inline]
+fn cubic_endpoint_pinch_dir(cb: CubicBez, is_line: bool, at_start: bool) -> Vec2 {
+    if is_line {
+        return if at_start {
+            cb.p3 - cb.p0
+        } else {
+            cb.p0 - cb.p3
+        };
+    }
+    let d = if at_start {
+        cb.deriv().eval(0.0).to_vec2()
+    } else {
+        -cb.deriv().eval(1.0).to_vec2()
+    };
+    if d.hypot2() > 1e-20 {
+        d
+    } else if at_start {
+        cb.eval(1e-4) - cb.p0
+    } else {
+        cb.eval(1.0 - 1e-4) - cb.p3
     }
 }
 
@@ -441,14 +466,16 @@ fn build_ring_pieces(
                 }
             }
             RawRingItem::Seg(cb, is_line, target) => {
-                let h0 = hull.project(cb.p0, target, phi_cur);
+                let d0 = cubic_endpoint_pinch_dir(cb, is_line, true);
+                let d1 = cubic_endpoint_pinch_dir(cb, is_line, false);
+                let h0 = hull.project_with_pinch_dir(cb.p0, target, phi_cur, Some(d0));
                 let mid = if is_line {
                     cb.p0.lerp(cb.p3, 0.5)
                 } else {
                     cb.eval(0.5)
                 };
                 let hm = hull.project(mid, target, h0.phi);
-                let h1 = hull.project(cb.p3, target, hm.phi);
+                let h1 = hull.project_with_pinch_dir(cb.p3, target, hm.phi, Some(d1));
                 let ds_in = (h1.s_in - h0.s_in).max(0.0);
                 let dphi = (h1.phi - h0.phi).max(0.0);
                 let len = ds_in + ang_weight * dphi;
@@ -596,15 +623,17 @@ fn invert_span_at_s(
     else {
         unreachable!("invert_span_at_s only accepts RingPiece::Span");
     };
+    let d0 = cubic_endpoint_pinch_dir(cubic, is_line, true);
+    let d1 = cubic_endpoint_pinch_dir(cubic, is_line, false);
     if s_target <= s0 + 1e-12 {
-        let h = hull.project(cubic.p0, target, phi0);
+        let h = hull.project_with_pinch_dir(cubic.p0, target, phi0, Some(d0));
         return (0.0, cubic.p0, h);
     }
     if s_target >= s1 - 1e-12 {
-        let h = hull.project(cubic.p3, target, phi1);
+        let h = hull.project_with_pinch_dir(cubic.p3, target, phi1, Some(d1));
         return (1.0, cubic.p3, h);
     }
-    let h_start = hull.project(cubic.p0, target, phi0);
+    let h_start = hull.project_with_pinch_dir(cubic.p0, target, phi0, Some(d0));
     let eval_pt = |t: f64| -> KurboPoint {
         if is_line {
             cubic.p0.lerp(cubic.p3, t)
@@ -751,8 +780,9 @@ fn append_inner_chain_reversed(
     }
 }
 
-/// 沿一条实线段区间 `[a, b]`（可为单个非跨缝区间，或两个跨缝区间 `[a_tail, L]` + `[0, b_head]`）
-/// 发射单个严格顺时针闭合无自交轮廓至 `out`。
+/// 沿一条实线段区间 `[a, b]`（或跨缝双区间）发射单个严格顺时针闭合无自交轮廓至 `out`。
+/// `tl_step_y == Some(y_cut)` 时合并 `k = last_k` 与 `k = 0` 在 TL 尖角内侧的重叠区并绕开外角缺口。
+#[allow(clippy::too_many_arguments)]
 fn emit_dash_polygon(
     out: &mut BezPath,
     pieces: &[RingPiece],
@@ -761,6 +791,7 @@ fn emit_dash_polygon(
     ang_weight: f64,
     ranges: &[(f64, f64)],
     wraps_seam: bool,
+    tl_step_y: Option<f64>,
 ) {
     if ranges.is_empty() || pieces.is_empty() {
         return;
@@ -962,7 +993,15 @@ fn emit_dash_polygon(
                         }
                     }
                     if crosses_corner {
-                        out.line_to(outer_vtx);
+                        if corner == 0
+                            && let Some(y_cut) = tl_step_y
+                        {
+                            out.line_to(KurboPoint::new(outer_vtx.x, y_cut));
+                            out.line_to(KurboPoint::new(outer_vtx.x + half, y_cut));
+                            out.line_to(KurboPoint::new(outer_vtx.x + half, outer_vtx.y));
+                        } else {
+                            out.line_to(outer_vtx);
+                        }
                     } else {
                         // 止于入射臂半段内（不跨 `s_mid`）：精确 `Cap::Butt` 直线端帽。
                         let end_pt = outer_vtx - arm_dir * (w - local_b);
@@ -1089,7 +1128,8 @@ fn clip_span_to_visible_s(
         let len = s1 - s0;
         return Some((s0 + len * t_lo, s0 + len * t_hi));
     }
-    let h_start = hull.project(cubic.p0, target, phi0);
+    let d0 = cubic_endpoint_pinch_dir(cubic, is_line, true);
+    let h_start = hull.project_with_pinch_dir(cubic.p0, target, phi0, Some(d0));
     let eval_s = |t: f64| -> f64 {
         let pt = if is_line {
             cubic.p0.lerp(cubic.p3, t)
@@ -1244,23 +1284,42 @@ pub(super) fn build_convex_dashed_ring_path(
         ));
     }
 
-    // 3. 枚举全部与 `vis_ranges` 相交的活跃实线段（含 `seam_fused` 跨 `s = 0` 合并）。
+    // 3. 枚举全部与 `vis_ranges` 相交的活跃实线段（含 `seam_fused` 与 TL 尖角重叠阶梯合并）。
     let end_phase = total_len.rem_euclid(dash_period);
     let last_k = ((total_len - 1e-9) / dash_period).floor().max(0.0) as u64;
     let seam_fused = last_k > 0 && end_phase > 1e-4 && end_phase <= dash_on + 1e-4;
+    let tl_sharp_overlap = !seam_fused
+        && use_sharp_miter[0]
+        && end_phase > dash_on + 1e-4
+        && end_phase < dash_on + 0.5 * w - 1e-9;
+
+    // `last_k == 0` 且触发 TL 尖角重叠时发射外 CW（绕开外角缺口）+ 内 CCW 两条无自交简洁轮廓。
+    if tl_sharp_overlap && last_k == 0 {
+        let y_cut = outer_rect.y0 + w - (0.5 * w - (end_phase - dash_on));
+        return Some(build_tl_step_full_ring_path(
+            outer_rect, &pieces, &hull, w, y_cut,
+        ));
+    }
+
     let mut emitted_dashes = 0usize;
     let mut path = BezPath::new();
-
-    // 若触发 `seam_fused`，单独合并 `k = last_k` 与 `k = 0` 为单条无接缝实线段。
-    let first_k_min = if seam_fused { 1u64 } else { 0u64 };
-    let last_k_max = if seam_fused {
+    let merge_seam = seam_fused || tl_sharp_overlap;
+    let first_k_min = if merge_seam { 1u64 } else { 0u64 };
+    let last_k_max = if merge_seam {
         last_k.saturating_sub(1)
     } else {
         last_k
     };
 
-    if seam_fused {
+    if merge_seam {
         let tail_start = (last_k as f64) * dash_period;
+        let tail_end = if seam_fused {
+            total_len
+        } else {
+            (tail_start + dash_on).min(total_len)
+        };
+        let tl_step_y =
+            tl_sharp_overlap.then_some(outer_rect.y0 + w - (0.5 * w - (end_phase - dash_on)));
         let head_end = dash_on.min(total_len);
         let touches_vis = vis_ranges
             .iter()
@@ -1272,8 +1331,9 @@ pub(super) fn build_convex_dashed_ring_path(
                 &hull,
                 w,
                 ang_weight,
-                &[(tail_start, total_len), (0.0, head_end)],
+                &[(tail_start, tail_end), (0.0, head_end)],
                 true,
+                tl_step_y,
             );
             emitted_dashes += 1;
         }
@@ -1301,7 +1361,16 @@ pub(super) fn build_convex_dashed_ring_path(
             if emitted_dashes > MAX_BORDER_DASHES {
                 return None;
             }
-            emit_dash_polygon(&mut path, &pieces, &hull, w, ang_weight, &[(a, b)], false);
+            emit_dash_polygon(
+                &mut path,
+                &pieces,
+                &hull,
+                w,
+                ang_weight,
+                &[(a, b)],
+                false,
+                None,
+            );
             last_emitted_k = Some(k);
         }
     }
@@ -1309,17 +1378,65 @@ pub(super) fn build_convex_dashed_ring_path(
     Some(path)
 }
 
-/// 当整圈均处于实线（`total_len <= dash_on`）时，用精确外 CW + 内 CCW（NonZero）填充完整环带。
-fn build_solid_convex_ring_path(
+/// 当 `last_k == 0` 且 `!seam_fused && use_sharp_miter[0] && 3w < total_len < 3.5w` 时，
+/// 发射绕开未斜切 TL 外角缺口的外 CW 轮廓与内孔 CCW 轮廓（彻底消除 8 字自交）。
+fn build_tl_step_full_ring_path(
     outer_rect: KurboRect,
-    outer_clamped: CornerRadii,
+    pieces: &[RingPiece],
     hull: &InnerHull,
+    w: f64,
+    y_cut: f64,
 ) -> BezPath {
-    let mut path = super::super::shape::build_rounded_rect_path(outer_rect, outer_clamped);
+    let half = 0.5 * w;
+    let (x0, y0) = (outer_rect.x0, outer_rect.y0);
+    let mut path = BezPath::new();
+    path.move_to(KurboPoint::new(x0 + half, y0));
+    for &piece in pieces {
+        match piece {
+            RingPiece::SharpHalf {
+                corner: 0,
+                outgoing: false,
+                ..
+            } => {
+                path.line_to(KurboPoint::new(x0, y_cut));
+                path.line_to(KurboPoint::new(x0 + half, y_cut));
+            }
+            RingPiece::SharpHalf {
+                outgoing: false,
+                outer_vtx,
+                ..
+            } => path.line_to(outer_vtx),
+            RingPiece::SharpHalf {
+                outgoing: true,
+                outer_vtx,
+                arm_dir,
+                ..
+            } => {
+                path.line_to(outer_vtx + arm_dir * w);
+            }
+            RingPiece::Span {
+                cubic,
+                is_line: true,
+                ..
+            } => path.line_to(cubic.p3),
+            RingPiece::Span {
+                cubic,
+                is_line: false,
+                ..
+            } => {
+                path.curve_to(cubic.p1, cubic.p2, cubic.p3);
+            }
+        }
+    }
+    path.close_path();
+    append_inner_loop_ccw(&mut path, hull);
+    path
+}
+
+fn append_inner_loop_ccw(path: &mut BezPath, hull: &InnerHull) {
     if let InnerHull::Loop { segs, .. } = hull
         && !segs.is_empty()
     {
-        // 逆序发射内环（CCW）使其在 `Fill::NonZero` 下精确挖空内孔。
         let last = segs[segs.len() - 1];
         path.move_to(last.cubic.p3);
         for seg in segs.iter().rev() {
@@ -1331,6 +1448,16 @@ fn build_solid_convex_ring_path(
         }
         path.close_path();
     }
+}
+
+/// 当整圈均处于实线（`total_len <= dash_on`）时，用精确外 CW + 内 CCW（NonZero）填充完整环带。
+fn build_solid_convex_ring_path(
+    outer_rect: KurboRect,
+    outer_clamped: CornerRadii,
+    hull: &InnerHull,
+) -> BezPath {
+    let mut path = super::super::shape::build_rounded_rect_path(outer_rect, outer_clamped);
+    append_inner_loop_ccw(&mut path, hull);
     path
 }
 

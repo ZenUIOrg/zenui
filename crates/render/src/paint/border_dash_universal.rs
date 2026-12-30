@@ -22,8 +22,8 @@ use super::{
     cubic_arc_acc,
 };
 use slab::{
-    INF_DIST, MAX_TIER1B_TRIS, MidSeg, Pt2, ReflexNode, SlabRing, corner_radii_pair, cross2,
-    flatten_cubic, flatten_rounded_rect_poly, stitch_half_edge_loops,
+    INF_DIST, MAX_TIER1B_TRIS, MidSeg, Pt2, ReflexNode, SlabBuildResult, SlabRing,
+    corner_radii_pair, cross2, flatten_cubic, flatten_rounded_rect_poly, stitch_half_edge_loops,
 };
 
 const MAX_REFINE_PASSES: usize = 6;
@@ -471,7 +471,9 @@ fn extract_midline_segs(
     let mut raw_segs: Vec<MidSeg> = Vec::with_capacity(256);
 
     if let Some(vis) = vis_clip {
-        let clipped = clip_center_pieces_with_phase(pieces, Some(vis), dash_on, dash_period, true);
+        // 必须传 `is_closed = false` 保留 `s = 0` 接缝两侧的全部 OFF 间隙，
+        // 测地 Voronoi 场 `GeoOracle` 会自然在 `s = 0` 处无缝衔接相邻 ON 段，同时保证间隙零假阳性填充。
+        let clipped = clip_center_pieces_with_phase(pieces, Some(vis), dash_on, dash_period, false);
         let vis_len: f64 = clipped.iter().map(|(_, _, l)| *l).sum();
         if !vis_len.is_finite() || vis_len > (MAX_BORDER_DASHES as f64) * dash_period {
             return None;
@@ -1273,8 +1275,8 @@ pub(super) fn build_universal_dashed_ring_path(
     let flat_tol = (0.35 / paint_scale.max_scale().max(1.0)).clamp(0.05, 0.35);
 
     let dash_on = dash_pattern[0];
-    // 全圈均为实线（`total_len <= dash_on`）：直接发射布尔环带边界，跳过测地求值。
-    if total_len <= dash_on + 1e-9 {
+    // 全圈均为实线（`total_len <= dash_on + 1e-4`，与 Tier-0/Tier-1A 对齐）：直接发射布尔环带边界，跳过测地求值。
+    if total_len <= dash_on + 1e-4 {
         let outer_poly =
             flatten_rounded_rect_poly(outer_rect, outer_clamped, flat_tol, use_vis, origin);
         if outer_poly.len() < 3 {
@@ -1288,12 +1290,17 @@ pub(super) fn build_universal_dashed_ring_path(
                 holes.push(inner_poly);
             }
         }
-        let ring = SlabRing::build(&outer_poly, &holes, w)?;
-        let mut path = BezPath::new();
-        for lp in &ring.boundary_loops {
-            append_closed_poly(&mut path, lp, origin);
-        }
-        return Some(path);
+        return match SlabRing::build(&outer_poly, &holes, w) {
+            SlabBuildResult::Built(ring) => {
+                let mut path = BezPath::new();
+                for lp in &ring.boundary_loops {
+                    append_closed_poly(&mut path, lp, origin);
+                }
+                Some(path)
+            }
+            SlabBuildResult::Empty => Some(BezPath::new()),
+            SlabBuildResult::OverBudget => None,
+        };
     }
 
     // Stage 2：纯直边段 OFF 中点快速切出（非视口裁剪路径启用）。
@@ -1344,9 +1351,11 @@ pub(super) fn build_universal_dashed_ring_path(
     }
 
     // Stage 3：精确扫描带布尔环带 + Steiner + Lawson 翻转。
-    let Some(ring) = SlabRing::build(&outer_poly, &holes, w) else {
-        // 若整环已被直边切出清空，则直接输出快速解析矩形。
-        if cutouts.iter().any(|c| !c.fast_rects.is_empty()) {
+    let ring = match SlabRing::build(&outer_poly, &holes, w) {
+        SlabBuildResult::Built(ring) => ring,
+        SlabBuildResult::Empty => {
+            // 空环带（如视口严格落于内孔中，或整环已被 Stage 2 直边切出清空）：
+            // 直接返回 `fast_rects`（若空则为空路径），严格守住零 `ring_clip` 不变量。
             let mut path = BezPath::new();
             for c in &cutouts {
                 for r in &c.fast_rects {
@@ -1355,7 +1364,7 @@ pub(super) fn build_universal_dashed_ring_path(
             }
             return Some(path);
         }
-        return None;
+        SlabBuildResult::OverBudget => return None,
     };
 
     // Stage 4：沿边界重路由游离中线段。

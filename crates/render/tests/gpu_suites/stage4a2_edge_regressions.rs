@@ -348,7 +348,7 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
     //    - Card 1 (`180x41`, `border: 20px dashed black`, `r=20`, `squircle`):
     //      straight edges stay at `w=20` so bottom dash gap `(150, 21)` stays pure white,
     //      AND TL corner supplement covers diagonal pixel `(3, 3)` (`<= 24`, ~93% squircle coverage) & `(4, 4)` black.
-    //    - Card 2 (`180x42`, `r=10`, `square`, `scale(-1, 1)`): zero bleed across 2px hole at `(29, 77)`.
+    //    - Card 2 (`180x42`, `r=10`, `square`, `scale(-1, 1)`): zero bleed across 2px hole at `(20, 77)` (mirror of `x_local=160`: top `s=150` ON, bottom `s=192` OFF).
     //    - Card 3 (`180x180`, `border: 20px dashed black`, `r=20`, `squircle`):
     //      BR diagonal pixel `(176, 176)` (~93% ring coverage) must be dark (`<= 32`), not white.
     //    - Card 4 (`180x41`, `border: 20px dashed rgba(0, 0, 0, 0.5)`, `r=20`, `squircle`):
@@ -394,10 +394,23 @@ fn stage4a2_clamped_bevel_outer_containment_affine_large_corner_and_monotone_sup
         [0, 0, 0, 255],
         "uniform dashed squircle TL interior (4,4) must be solid black"
     );
+    // Card 2 (`180x42`, `w=20`, `r=10`, `corner-shape: square`, `scale(-1, 1)`):
+    // `square` 内缩归零，真实中线 `160x22` 上 `x_local = 160`（屏幕 `x = 20`）处顶边 `s = 150` 为实墨、
+    // 底边 `s = 192` 为间隙；隔 `2px` 内孔严禁渗色，而 `x_local = 151`（屏幕 `x = 29`）处底边 `s = 201` 为实墨。
+    assert_eq!(
+        px_rgba(&rgba_dash, 400, 20, 55 + 10),
+        [0, 0, 0, 255],
+        "uniform dashed square top border at (20, 65) (s=150) must be solid black"
+    );
+    assert_eq!(
+        px_rgba(&rgba_dash, 400, 20, 55 + 22),
+        [255, 255, 255, 255],
+        "uniform dashed square bled across 2px hole into bottom dash gap at (20, 77) (s=192)"
+    );
     assert_eq!(
         px_rgba(&rgba_dash, 400, 29, 55 + 22),
-        [255, 255, 255, 255],
-        "uniform dashed square bled across 2px hole into bottom dash gap"
+        [0, 0, 0, 255],
+        "uniform dashed square bottom border at (29, 77) (s=201) must align with sharp phase"
     );
     let px_br_diag = px_rgba(&rgba_dash, 400, 200 + 176, 176);
     assert!(
@@ -936,39 +949,144 @@ fn stage4a2_tier0_vs_tier1a_dashed_superellipse_parity() {
     }
 
     // 混合尖圆角在退化 `oh == 2w` / `ow == 2w` 时须拒绝 Tier-0 并统一落入 Tier-1A，保证零相位分叉。
-    {
+    for (label, is_square_box, probe_x, probe_y) in [
+        ("oh_eq_2w", false, 125usize, 40usize),
+        ("ow_oh_eq_2w", true, 18usize, 18usize),
+    ] {
         let mut app = Runtime::new();
-        app.mount(|| {
-            view! {
-                <view style="width: 240px; height: 100px; background-color: #ffffff; position: relative">
-                    <view style="position: absolute; left: 10px; top: 10px; width: 200px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px 0px 0px 0px" />
-                    <view style="position: absolute; left: 10px; top: 55px; width: 40px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px 0px 0px 0px" />
-                </view>
-            }
-        })
-        .expect("mount mixed slit guard");
+        if is_square_box {
+            app.mount(|| {
+                view! {
+                    <view style="width: 240px; height: 80px; background-color: #ffffff; position: relative">
+                        <view style="position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px 0px 0px 0px" />
+                    </view>
+                }
+            })
+            .expect("mount mixed slit square guard");
+        } else {
+            app.mount(|| {
+                view! {
+                    <view style="width: 240px; height: 80px; background-color: #ffffff; position: relative">
+                        <view style="position: absolute; left: 10px; top: 10px; width: 200px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px 0px 0px 0px" />
+                    </view>
+                }
+            })
+            .expect("mount mixed slit rect guard");
+        }
         let snap = app.presentation().expect("snap");
         let mut cache = SceneCache::new();
         let sc = Scene::build_cached(
             &snap,
-            Viewport::new(240.0, 100.0, 1.0).expect("vp"),
+            Viewport::new(240.0, 80.0, 1.0).expect("vp"),
             &white_env(),
             &InteractionPaths::default(),
             &mut cache,
         )
         .expect("scene");
-        let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 240, 100);
+        let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 240, 80);
         assert!(
             r.last_sparse_strip_count() > 0,
-            "mixed sharp+curved boxes with oh == 2w or ow == 2w must route to Tier-1A instead of diverging on Tier-0"
+            "mixed sharp+curved box ({label}) must route to Tier-1A instead of diverging on Tier-0"
         );
-        // `200×40 w=20 TL=20 round` 在 `(115, 30)` 处于 Tier-1A 活跃实线内（屏幕坐标 `(125, 40)`）。
-        let off = (40 * 240 + 125) * 4;
+        let off = (probe_y * 240 + probe_x) * 4;
         assert_eq!(
             rgba[off], 0,
-            "mixed sharp+curved oh == 2w bottom border active dash must be solid black via Tier-1A"
+            "mixed sharp+curved box ({label}) active dash probe must be solid black via Tier-1A"
         );
         drop(r);
+    }
+
+    // 补充三项高敏 Tier-0 vs Tier-1A 奇偶一致性验证：
+    // 1. `80×40 w=20 r=20` 胶囊在亚像素偏移 `(10.58, 10.5)` 下（`L > period` 且 `r_in == 0`，验证 `dash_1d_cov` O(1) 积分与 `grad_s` 角跨度夹紧）；
+    // 2. `249.5435px` 盒 `border-radius: 20% 80% 0 0; corner-shape: squircle`（验证 1-ulp 边界舍入不误切 Tier-1B）；
+    // 3. `100×100 w=20 border-radius: 60px 40px 0 0; corner-shape: square round round round`（验证 `square` 非零半径与 Tier-0 一致）。
+    {
+        let run_edge_parity = |force_tier1: bool| -> (Vec<u8>, u32) {
+            let mut app = Runtime::new();
+            if force_tier1 {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 390px; height: 330px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 10.58px; top: 10.5px; width: 80px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 10px; top: 65px; width: 249.5435087px; height: 249.5435087px; box-sizing: border-box; border: 13.7px dashed #000000; border-radius: 20% 80% 0px 0px; corner-shape: squircle; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                            <view style="position: absolute; left: 275px; top: 65px; width: 100px; height: 100px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 60px 40px 0px 0px; corner-shape: square round round round; background-image: linear-gradient(90deg, transparent 0%, transparent 50%, transparent 100%)" />
+                        </view>
+                    }
+                })
+                .expect("mount edge parity tier1");
+            } else {
+                app.mount(|| {
+                    view! {
+                        <view style="width: 390px; height: 330px; background-color: #ffffff; position: relative">
+                            <view style="position: absolute; left: 10.58px; top: 10.5px; width: 80px; height: 40px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 20px" />
+                            <view style="position: absolute; left: 10px; top: 65px; width: 249.5435087px; height: 249.5435087px; box-sizing: border-box; border: 13.7px dashed #000000; border-radius: 20% 80% 0px 0px; corner-shape: squircle" />
+                            <view style="position: absolute; left: 275px; top: 65px; width: 100px; height: 100px; box-sizing: border-box; border: 20px dashed #000000; border-radius: 60px 40px 0px 0px; corner-shape: square round round round" />
+                        </view>
+                    }
+                })
+                .expect("mount edge parity tier0");
+            }
+            let snap = app.presentation().expect("snap");
+            let mut cache = SceneCache::new();
+            let sc = Scene::build_cached(
+                &snap,
+                Viewport::new(390.0, 330.0, 1.0).expect("vp"),
+                &white_env(),
+                &InteractionPaths::default(),
+                &mut cache,
+            )
+            .expect("scene");
+            let (rgba, r) = render_rgba_with_stats(&ctx, &sc, 390, 330);
+            let strips = r.last_sparse_strip_count();
+            drop(r);
+            (rgba, strips)
+        };
+        let (t0, s0) = run_edge_parity(false);
+        let (t1, s1) = run_edge_parity(true);
+        assert_eq!(
+            s0, 0,
+            "capsule(80x40 r=20), 20%/80% squircle, and square+round cards must stay pure Tier-0 SDF"
+        );
+        assert!(s1 > 0, "forced parity reference must run via Tier-1A");
+        // 左帽中心像素 `(30, 30)`（`10.58 + 20 = 30.58` 距像素中心 `30.5` 仅 `0.08 px`）须逐像素全黑 0 LSB 一致。
+        let cap_off = (30 * 390 + 30) * 4;
+        assert_eq!(
+            t0[cap_off], 0,
+            "80x40 w=20 r=20 capsule left cap center pixel must be solid black on Tier-0 (got {})",
+            t0[cap_off]
+        );
+        assert_eq!(t1[cap_off], 0);
+        let mut flips = 0usize;
+        let mut interior_mismatches = 0usize;
+        for y in 1..329usize {
+            for x in 1..389usize {
+                let off = (y * 390 + x) * 4;
+                let a = t0[off];
+                let b = t1[off];
+                if a.abs_diff(b) >= 128 {
+                    flips += 1;
+                }
+                let all_same_solid = (b == 0 || b == 255)
+                    && (-1i32..=1).all(|dy| {
+                        (-1i32..=1).all(|dx| {
+                            let no =
+                                ((y as i32 + dy) as usize * 390 + (x as i32 + dx) as usize) * 4;
+                            t1[no] == b
+                        })
+                    });
+                if all_same_solid && a != b {
+                    interior_mismatches += 1;
+                }
+            }
+        }
+        assert_eq!(
+            flips, 0,
+            "capsule / 20%-80% squircle / square+round Tier-0 vs Tier-1A must have 0 dash/gap flips"
+        );
+        assert_eq!(
+            interior_mismatches, 0,
+            "capsule / 20%-80% squircle / square+round Tier-0 vs Tier-1A must have 0 interior mismatches"
+        );
     }
 
     assert_eq!(ctx.backend_device().live_resource_counts(), baseline);

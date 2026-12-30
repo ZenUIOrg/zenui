@@ -258,70 +258,42 @@ fn vs_quad(in: QuadVsIn) -> QuadVsOut {
     return out;
 }
 
-// 精确闭式 1D 闭合环虚线像素覆盖率（带解析梯度带宽 `grad_s = ||∇ s||` 归一化与满周期折叠）。
+// 闭式前缀累计活跃长度 `F(x) = ∫_0^x 1_{(t mod period) < dash_len} dt`（`x >= 0`）。
+fn dash_prefix_on(x: f32, dash_len: f32, period: f32) -> f32 {
+    let xc = max(x, 0.0);
+    let k = floor(xc / period);
+    let r = max(xc - k * period, 0.0);
+    return k * dash_len + min(r, dash_len);
+}
+
+// 精确闭式 O(1) 无循环 1D 闭合环虚线像素覆盖率（带解析梯度带宽 `grad_s = ||∇ s||` 归一化）：
+// 将任意窗口 `[s - g/2, s + g/2]` 在 `L = total_perim` 周期环上拆为 `n_revs` 个整圈与至多两段不跨缝
+// 残余区间 `[u, min(v, L)] ∪ [0, max(v - L, 0)]`，直接以 `F(b) - F(a)` 精确求积（奇偶圈数自动居中，
+// 连续无跳变、天然精确涵盖 `seam_fused` 与非整周期环）。
 fn dash_1d_cov(
     s_val: f32,
     grad_s: f32,
     total_perim: f32,
     dash_len: f32,
     period: f32,
-    seam_fused: bool,
-    end_phase: f32,
 ) -> f32 {
     let g = max(grad_s, 1e-4);
-    let full_periods = floor(total_perim / period);
-    let total_on_len = full_periods * dash_len + min(end_phase, dash_len);
+    let total_on = dash_prefix_on(total_perim, dash_len, period);
     let n_revs = floor(g / total_perim);
-    let g_rem = g - n_revs * total_perim;
-    let n_full = floor(g_rem / period);
-    let rem = g_rem - n_full * period;
-    let half_w = 0.5 * rem;
+    let g_rem = clamp(g - n_revs * total_perim, 0.0, total_perim);
+    let is_odd = n_revs - 2.0 * floor(0.5 * n_revs);
     let s = clamp(s_val, 0.0, total_perim);
-    let q0 = s - half_w;
-    let q1 = s + half_w;
-    let k0 = floor(s / period);
-    var acc = 0.0;
-    // 用 uniform 上界阻止 FXC/DXC 静态循环展开膨胀编译耗时；`u_vp.params.x` 恒为 16 ≥ 3。
-    let dk_n = i32(min(3u, u_vp.params.x));
-    for (var di: i32 = 0; di < dk_n; di = di + 1) {
-        let dk = di - 1;
-        let k = k0 + f32(dk);
-        let k_start = k * period;
-        if k < 0.0 {
-            if k > -1.5 {
-                let s_last = floor(max(total_perim - 1e-4, 0.0) / period) * period;
-                if !seam_fused {
-                    let a = s_last - total_perim;
-                    let b = min(s_last + dash_len, total_perim) - total_perim;
-                    acc = acc + max(min(q1, b) - max(q0, a), 0.0);
-                } else {
-                    let s_prev = s_last - period;
-                    if s_prev >= -1e-4 {
-                        let a = s_prev - total_perim;
-                        let b = (s_prev + dash_len) - total_perim;
-                        acc = acc + max(min(q1, b) - max(q0, a), 0.0);
-                    }
-                }
-            }
-            continue;
-        }
-        if k_start >= total_perim - 1e-4 {
-            if k_start < total_perim + period - 1e-4 && !seam_fused {
-                acc = acc + max(min(q1, total_perim + dash_len) - max(q0, total_perim), 0.0);
-            }
-            continue;
-        }
-        var a = k_start;
-        var b = min(k_start + dash_len, total_perim);
-        if seam_fused && k < 0.5 {
-            a = -end_phase;
-        }
-        if seam_fused && b >= total_perim - 1e-4 {
-            b = total_perim + dash_len;
-        }
-        acc = acc + max(min(q1, b) - max(q0, a), 0.0);
+    let a_rem = s + 0.5 * is_odd * total_perim - 0.5 * g_rem;
+    let u = clamp(a_rem - floor(a_rem / total_perim) * total_perim, 0.0, total_perim);
+    let v = u + g_rem;
+    var rem_on = 0.0;
+    if v <= total_perim {
+        rem_on = max(dash_prefix_on(v, dash_len, period) - dash_prefix_on(u, dash_len, period), 0.0);
+    } else {
+        rem_on = max(total_on - dash_prefix_on(u, dash_len, period), 0.0)
+            + dash_prefix_on(v - total_perim, dash_len, period);
     }
-    return clamp((n_revs * total_on_len + n_full * dash_len + acc) / g, 0.0, 1.0);
+    return clamp((n_revs * total_on + rem_on) / g, 0.0, 1.0);
 }
 
 fn safe_atan2(dy: f32, dx: f32) -> f32 {
@@ -395,14 +367,17 @@ fn superellipse_corner_steiner(
     p: f32,
     w: f32,
     full_in_len: f32,
+    max_zero_r_angle: f32,
 ) -> vec2<f32> {
     let half = 0.5 * w;
 
-    // 0. 精确零内半径点（`R == w * f(p)`）：直接解析求角，零迭代且与 `r_in -> 0+` 无缝连续。
+    // 0. 精确零内半径点（`R == w * f(p)`）：直接解析求角，并按当前零半径顶点的最大物理角跨度
+    //    （圆/点态 `2π`、胶囊/缝态 `π`、开孔角 `π/2`）夹紧 `grad_s`，防止 `1/r` 奇点跨直边污染远处间隙。
     if rx <= 1e-5 || ry <= 1e-5 {
         let phi = safe_atan2(py, px);
         let d_ctr = max(sqrt(px * px + py * py), 1e-4);
-        return vec2<f32>(half * phi, half / d_ctr);
+        let grad_cap = half * max_zero_r_angle + select(1.0, 0.0, max_zero_r_angle > 4.0);
+        return vec2<f32>(half * phi, min(half / d_ctr, grad_cap));
     }
 
     // 1. 精确正圆快路径（零迭代，与原 `sdf_quad_dashed.wgsl` 逐比特对齐）。
@@ -784,8 +759,15 @@ fn dashed_border_coverage(
             c_s0 = s_bl;
             c_len = corner_arclens.w;
         }
-        let sg = superellipse_corner_steiner(c_px, c_py, c_rx, c_ry, c_p, w, c_len);
-        return cov_ring * dash_1d_cov(c_s0 + sg.x, sg.y, total_perim, dash_len, period, seam_fused, end_phase);
+        let iw_zero = (in_x1 - in_x0) <= 1e-3;
+        let ih_zero = (in_y1 - in_y0) <= 1e-3;
+        let max_zero_r_angle = select(
+            select(DASH_HALF_PI, 3.1415926536, iw_zero || ih_zero),
+            6.2831853072,
+            iw_zero && ih_zero,
+        );
+        let sg = superellipse_corner_steiner(c_px, c_py, c_rx, c_ry, c_p, w, c_len, max_zero_r_angle);
+        return cov_ring * dash_1d_cov(c_s0 + sg.x, sg.y, total_perim, dash_len, period);
     }
 
     // 2. 四条正交直边及尖角区域的精确 2D 容斥面积（对边条带与四个外角斜切方块两两严格互不相交）。
