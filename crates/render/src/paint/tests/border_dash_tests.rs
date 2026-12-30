@@ -1033,6 +1033,12 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert_eq!(p_vis_clipped.winding((183.5, 197.5).into()), 1);
     assert_eq!(p_vis_clipped.winding((184.5, 197.5).into()), 1);
     assert_eq!(p_vis_clipped.winding((192.66, 193.66).into()), 0);
+    // Clipped-wall probes directly beside `vis_q.x1 = 901.5` (`da = 80.75 > half = 80.0`):
+    // disabling either the 9-region `contains_hole_interior` guard or `intersect_segment_q_cubics`
+    // endpoint wall-grazing tolerance flips `(900.0, 160.75)` / `(895.0, 161.0)` from `1` to `0`.
+    assert_eq!(p_vis_clipped.winding((900.0, 160.75).into()), 1);
+    assert_eq!(p_vis_clipped.winding((895.0, 161.0).into()), 1);
+    assert_eq!(p_vis_clipped.winding((900.0, 163.0).into()), 0);
     for x in (165..=210).step_by(5) {
         for y in (165..=210).step_by(5) {
             assert!(p_vis_clipped.winding((x as f64 + 0.5, y as f64 + 0.5).into()) >= 0);
@@ -1045,8 +1051,9 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         bottom_left: CornerShapeVal::ROUND,
     };
     // `4055x4055 w=20`: `TL_in` diagonal (`p=1024`) is `22.703`, `BR_in` notch vertex is `23.5`,
-    // `TL_pad` (`p=1024`) reaches `24.202 > 23.5` (disables `pad`), whereas unclamped `p=4096`
-    // would underestimate `22.176 < 23.5` and bleed into `BR`'s gap at `(23.8, 23.8)`.
+    // `TL_pad` (`p=1024`) reaches `24.202 > 23.5` (disables `pad`), whereas an unclamped `p=4096`
+    // clearance check would mismatch `corner_shape_cubics` (`p=1024`), underestimate `22.176 < 23.5`,
+    // leave `pad` enabled, and bleed into `BR`'s gap at `(23.8, 23.8)`.
     let p_se12_kiss = build_unified(
         4055.0,
         4055.0,
@@ -1074,7 +1081,8 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
     assert_eq!(p_180_aa.winding((157.5, 22.5).into()), 1);
     assert_eq!(p_180_aa.winding((157.95, 22.95).into()), 1);
 
-    //     b) Parallel adjacent-notch gap must not starve wide active dashes via parabolic-scallop BFS:
+    //     b) Parallel adjacent-notch gap must not starve wide active dashes or corner-knee pixels
+    //        via flat-arm `pad`-overhang scallops or oversized Pass-2a step collapse:
     let tl_notch_bl_se4 = CornerShapes {
         top_left: CornerShapeVal::NOTCH,
         top_right: CornerShapeVal::ROUND,
@@ -1106,11 +1114,29 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         tl_notch_bl_se6,
         None,
     );
-    for &px in &[177.5_f64, 180.5, 184.5] {
+    for &px in &[160.5_f64, 177.5, 180.5, 184.5] {
         assert_eq!(p_notch_par_large.winding((px, 818.5).into()), 1);
     }
-    for &px in &[236.5_f64, 239.5] {
-        assert_eq!(p_notch_par_large.winding((px, 819.5).into()), 1);
+    // `6880x980`: at `(160.5, 818.0)` `BL`'s own active vertical arm (`x = 80`, `d = 80.50`) beats
+    // `BL`'s bottom gap (`d = 80.615`), so it must be `1` (starved without Tier-3 priority); at
+    // `x >= 161.5` `BL`'s bottom gap (`d = 80.615..80.791`) beats `BL`'s vertical arm (`d >= 81.5`),
+    // while active `TL NOTCH` sits across a `70 px` empty inner hole and must not bleed (`== 0`).
+    let p_notch_par_6880 = build_unified(
+        6880.0,
+        980.0,
+        160.0,
+        [(5584.0, 680.0), (0.0, 0.0), (0.0, 0.0), (6232.0, 248.0)],
+        tl_notch_bl_se6,
+        None,
+    );
+    assert_eq!(p_notch_par_6880.winding((160.5, 818.0).into()), 1);
+    for &(px, py) in &[
+        (161.5_f64, 818.0_f64),
+        (162.5, 818.0),
+        (162.261, 818.035),
+        (175.171, 818.085),
+    ] {
+        assert_eq!(p_notch_par_6880.winding((px, py).into()), 0);
     }
     let p_notch_par_half = build_unified_scaled(
         6480.0,
@@ -1122,8 +1148,62 @@ fn uniform_dashed_superellipse_single_nonzero_fill_winding_and_all_edge_cases() 
         None,
     );
     assert_eq!(p_notch_par_half.winding((184.5, 832.5).into()), 1);
+    let p_notch_ultra_wide = build_unified(
+        360_220.0,
+        800.0,
+        160.0,
+        [
+            (352_000.0, 320.0),
+            (0.0, 0.0),
+            (0.0, 0.0),
+            (352_000.0, 320.0),
+        ],
+        tl_notch_bl_se6,
+        None,
+    );
+    assert_eq!(p_notch_ultra_wide.winding((161.871, 622.548).into()), 1);
+    assert_eq!(p_notch_ultra_wide.winding((163.35, 621.39).into()), 1);
+    let p_notch_wide_40 = build_unified(
+        90_055.0,
+        200.0,
+        40.0,
+        [(88_000.0, 80.0), (0.0, 0.0), (0.0, 0.0), (88_000.0, 80.0)],
+        tl_notch_bl_se6,
+        None,
+    );
+    assert_eq!(p_notch_wide_40.winding((40.468, 155.637).into()), 1);
+    assert_eq!(p_notch_wide_40.winding((40.838, 155.348).into()), 1);
 
-    //     c) Corner-knee active wedges meeting `Q` strictly beyond Part A (`2510.5x1200` & `1255.3x600`):
+    //     c) Surviving adjacent concave `NOTCH` active midline must never bleed across an empty
+    //        inner hole into an adjacent `K > 1` corner's blank dash gap (`1x` & `2x`):
+    let tl_notch_bl_sq = CornerShapes {
+        top_left: CornerShapeVal::NOTCH,
+        top_right: CornerShapeVal::ROUND,
+        bottom_right: CornerShapeVal::ROUND,
+        bottom_left: CornerShapeVal::SQUIRCLE,
+    };
+    let p_notch_cross_hole_1x = build_unified(
+        1092.0,
+        542.0,
+        80.0,
+        [(600.0, 400.0), (0.0, 0.0), (0.0, 0.0), (140.0, 140.0)],
+        tl_notch_bl_sq,
+        None,
+    );
+    assert_eq!(p_notch_cross_hole_1x.winding((85.5, 452.5).into()), 0);
+    assert_eq!(p_notch_cross_hole_1x.winding((86.5, 453.5).into()), 0);
+    let p_notch_cross_hole_2x = build_unified(
+        2184.0,
+        1084.0,
+        160.0,
+        [(1200.0, 800.0), (0.0, 0.0), (0.0, 0.0), (280.0, 280.0)],
+        tl_notch_bl_sq,
+        None,
+    );
+    assert_eq!(p_notch_cross_hole_2x.winding((171.5, 905.5).into()), 0);
+    assert_eq!(p_notch_cross_hole_2x.winding((173.5, 907.5).into()), 0);
+
+    //     d) Corner-knee active wedges meeting `Q` strictly beyond Part A (`2510.5x1200` & `1255.3x600`):
     let p_knee_160 = build_unified(
         2510.5,
         1200.0,
