@@ -100,6 +100,7 @@ struct VulkanDeviceState {
 struct VulkanDeviceInner {
     epoch: DeviceEpoch,
     core: Arc<VkDeviceCore>,
+    physical_device: vk::PhysicalDevice,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     min_ubo_align: u64,
     min_ssbo_align: u64,
@@ -115,6 +116,7 @@ struct VulkanDeviceInner {
     max_compute_workgroup_count: [u32; 3],
     max_viewport_dimensions: [u32; 2],
     viewport_bounds_range: [f32; 2],
+    independent_blend: bool,
     adapter_info: GpuAdapterInfo,
     capabilities: BackendCapabilities,
     adapter_luid: Option<u64>,
@@ -213,6 +215,7 @@ impl VulkanDevice {
             inner: Arc::new(VulkanDeviceInner {
                 epoch,
                 core,
+                physical_device: h.physical_device,
                 mem_props: h.mem_props,
                 min_ubo_align: h.min_ubo_align,
                 min_ssbo_align: h.min_ssbo_align,
@@ -228,6 +231,7 @@ impl VulkanDevice {
                 max_compute_workgroup_count: h.max_compute_workgroup_count,
                 max_viewport_dimensions: h.max_viewport_dimensions,
                 viewport_bounds_range: h.viewport_bounds_range,
+                independent_blend: h.independent_blend,
                 adapter_info: h.adapter_info,
                 capabilities: h.capabilities,
                 adapter_luid: h.adapter_luid,
@@ -256,8 +260,20 @@ impl VulkanDevice {
         self.inner.core.clone()
     }
 
+    pub(crate) fn raw_instance(&self) -> &ash::Instance {
+        &self.inner.core.instance
+    }
+
+    pub(crate) fn physical_device(&self) -> vk::PhysicalDevice {
+        self.inner.physical_device
+    }
+
     pub(crate) fn raw_device(&self) -> &ash::Device {
         &self.inner.core.device
+    }
+
+    pub(crate) fn independent_blend(&self) -> bool {
+        self.inner.independent_blend
     }
 
     pub(crate) fn pipeline_cache(&self) -> vk::PipelineCache {
@@ -488,6 +504,8 @@ impl VulkanDevice {
                         )
                         .old_layout(*actual)
                         .new_layout(*expected)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(img.image)
                         .subresource_range(vk::ImageSubresourceRange {
                             aspect_mask: to_vk_image_aspect(img.meta.format),

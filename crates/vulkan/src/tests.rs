@@ -255,9 +255,11 @@ fn wayland_negotiation_and_dmabuf_validation_degrade_safely() {
 #[test]
 fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
     use zenui_gpu::{
-        BufferDescriptor, BufferUsages, ClearColor, ColorAttachment, CommandRecorder,
-        DeviceRequest, LiveResourceCounts, RenderBackend, RenderDevice, RenderPassDescriptor,
-        TargetOpacityClass, TextureDescriptor, TextureUsages, TextureViewDescriptor,
+        BarrierResource, BufferDescriptor, BufferUsages, ClearColor, ColorAttachment,
+        CommandRecorder, DeviceRequest, Extent3d, LiveResourceCounts, Origin3d, RenderBackend,
+        RenderDevice, RenderPassDescriptor, ResourceBarrier, TargetOpacityClass, TextureCopyOrigin,
+        TextureDataLayout, TextureDescriptor, TextureDimension, TextureUsages,
+        TextureViewDescriptor,
     };
 
     let backend = crate::VulkanBackend::new();
@@ -337,6 +339,95 @@ fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
         .expect("readback_texture after load");
     assert_eq!(pixels_after.pixel_4(0, 0), Some([64, 128, 192, 255]));
 
+    // 多 mip 纹理 `LoadOp::Clear` 清零 mip 0 时必须保留 mip 1 内容，且同批重复图像屏障不触发 VUID 冲突
+    let mip_tex = dev
+        .create_texture(&TextureDescriptor {
+            label: Some("vk multimip tex"),
+            size: Extent3d::d2(4, 4),
+            mip_level_count: 2,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::COPY_SRC
+                | TextureUsages::COPY_DST
+                | TextureUsages::TEXTURE_BINDING,
+        })
+        .expect("multimip tex");
+    let mip_view = dev
+        .create_texture_view(mip_tex, &TextureViewDescriptor::default())
+        .expect("multimip view");
+    let mip1_src: [u8; 16] = [
+        10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255,
+    ];
+    dev.write_texture_region(
+        TextureCopyOrigin {
+            texture: mip_tex,
+            mip_level: 1,
+            origin: Origin3d::ZERO,
+        },
+        &mip1_src,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 8,
+            rows_per_image: None,
+        },
+        Extent3d::d2(2, 2),
+    )
+    .expect("upload mip1");
+    let mip1_buf = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("vk mip1 readback"),
+            size: 512,
+            usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        })
+        .expect("mip1 buf");
+    let mut rec_mip = dev.create_command_recorder(Some("vk multimip clear and barrier"));
+    rec_mip.begin_render_pass(&RenderPassDescriptor {
+        label: Some("vk clear mip0"),
+        color_attachments: &[ColorAttachment {
+            view: mip_view,
+            load_op: LoadOp::Clear(ClearColor::BLACK),
+            store_op: StoreOp::Store,
+        }],
+        depth_stencil_attachment: None,
+        opacity_class: TargetOpacityClass::AlphaBearing,
+    });
+    rec_mip.end_render_pass();
+    rec_mip.resource_barrier(&[
+        ResourceBarrier {
+            resource: BarrierResource::Texture(mip_tex),
+            before: ResourceState::RenderTarget,
+            after: ResourceState::ShaderResource,
+        },
+        ResourceBarrier {
+            resource: BarrierResource::Texture(mip_tex),
+            before: ResourceState::ShaderResource,
+            after: ResourceState::CopySource,
+        },
+    ]);
+    rec_mip.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: mip_tex,
+            mip_level: 1,
+            origin: Origin3d::ZERO,
+        },
+        mip1_buf,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 256,
+            rows_per_image: None,
+        },
+        Extent3d::d2(2, 2),
+    );
+    dev.submit(dev.finish_recorder(rec_mip))
+        .expect("submit multimip");
+    let mip1_out = dev.readback_buffer(mip1_buf, 0, 8).expect("read mip1");
+    assert_eq!(&mip1_out[..8], &mip1_src[..8]);
+
+    dev.destroy_buffer(mip1_buf);
+    dev.destroy_texture_view(mip_view);
+    dev.destroy_texture(mip_tex);
     dev.destroy_texture_view(view);
     dev.destroy_texture(tex);
     dev.destroy_buffer(buf);

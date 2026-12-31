@@ -164,13 +164,73 @@ impl VulkanDevice {
             self.capabilities().max_texture_dimension_2d,
             self.capabilities().max_texture_dimension_3d,
         )?;
+        let vk_fmt = to_vk_format(desc.format);
         let image_type = match desc.dimension {
             TextureDimension::D2 => vk::ImageType::TYPE_2D,
             TextureDimension::D3 => vk::ImageType::TYPE_3D,
         };
+        let vk_usage = to_vk_image_usage(desc.usage, desc.format)
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        // SAFETY: `physical_device` 来自当前 `instance`，查询物理设备对 `OPTIMAL` 布局的只读格式能力掩码。
+        let fmt_features = unsafe {
+            self.raw_instance()
+                .get_physical_device_format_properties(self.physical_device(), vk_fmt)
+        }
+        .optimal_tiling_features;
+        let mut req_features =
+            vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
+        if desc.usage.contains(TextureUsages::TEXTURE_BINDING) {
+            req_features |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        }
+        if desc.usage.contains(TextureUsages::STORAGE_BINDING) {
+            req_features |= vk::FormatFeatureFlags::STORAGE_IMAGE;
+        }
+        if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            if desc.format.is_depth() {
+                req_features |= vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+            } else {
+                req_features |= vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+            }
+        }
+        if !fmt_features.contains(req_features) {
+            return Err(GpuError::UnsupportedFormat {
+                format: desc.format,
+            });
+        }
+        // SAFETY: 查询物理设备对具体图像类型、格式、布局与用途组合的支持范围，无任何状态写入。
+        let img_props = unsafe {
+            self.raw_instance()
+                .get_physical_device_image_format_properties(
+                    self.physical_device(),
+                    vk_fmt,
+                    image_type,
+                    vk::ImageTiling::OPTIMAL,
+                    vk_usage,
+                    vk::ImageCreateFlags::empty(),
+                )
+        }
+        .map_err(|_| GpuError::UnsupportedFormat {
+            format: desc.format,
+        })?;
+        if desc.size.width > img_props.max_extent.width
+            || desc.size.height > img_props.max_extent.height
+            || desc.size.depth_or_array_layers > img_props.max_extent.depth
+            || desc.mip_level_count > img_props.max_mip_levels
+            || !img_props
+                .sample_counts
+                .contains(vk::SampleCountFlags::TYPE_1)
+        {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "Vulkan texture {:?} mips={} exceeds format limits max_extent={:?} max_mips={}",
+                    desc.size, desc.mip_level_count, img_props.max_extent, img_props.max_mip_levels
+                ),
+            });
+        }
         let info = vk::ImageCreateInfo::default()
             .image_type(image_type)
-            .format(to_vk_format(desc.format))
+            .format(vk_fmt)
             .extent(vk::Extent3D {
                 width: desc.size.width,
                 height: desc.size.height,
@@ -180,11 +240,7 @@ impl VulkanDevice {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(
-                to_vk_image_usage(desc.usage, desc.format)
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST,
-            )
+            .usage(vk_usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         // SAFETY: 逻辑设备有效。
@@ -578,6 +634,49 @@ impl VulkanDevice {
     ) -> Result<RenderPipelineId, GpuError> {
         let uses_dual_source_lcd =
             validate_render_pipeline_common(desc, &self.render_pipeline_limits())?;
+        for ct in desc.color_targets {
+            // SAFETY: 只读查询物理设备颜色附件与硬件混合能力掩码。
+            let feats = unsafe {
+                self.raw_instance().get_physical_device_format_properties(
+                    self.physical_device(),
+                    to_vk_format(ct.format),
+                )
+            }
+            .optimal_tiling_features;
+            let mut req = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
+            if ct.blend.to_blend_state().is_some() {
+                req |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+            }
+            if !feats.contains(req) {
+                return Err(GpuError::UnsupportedFormat { format: ct.format });
+            }
+        }
+        if let Some(ds) = desc.depth_stencil {
+            // SAFETY: 只读查询物理设备深度附件能力掩码。
+            let feats = unsafe {
+                self.raw_instance().get_physical_device_format_properties(
+                    self.physical_device(),
+                    to_vk_format(ds.format),
+                )
+            }
+            .optimal_tiling_features;
+            if !feats.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+                return Err(GpuError::UnsupportedFormat { format: ds.format });
+            }
+        }
+        if !self.independent_blend() && desc.color_targets.len() > 1 {
+            let first = &desc.color_targets[0];
+            let first_blend = first.blend.to_blend_state();
+            if desc.color_targets.iter().skip(1).any(|ct| {
+                ct.blend.to_blend_state() != first_blend || ct.write_mask != first.write_mask
+            }) {
+                return Err(GpuError::InvalidDescriptor {
+                    message: String::from(
+                        "Vulkan device lacks independentBlend; MRT color targets must share identical blend and write_mask",
+                    ),
+                });
+            }
+        }
         let vs_entry =
             CString::new(desc.shader.vertex_entry.unwrap_or("vs_main")).map_err(|_| {
                 GpuError::InvalidDescriptor {
@@ -832,6 +931,8 @@ impl VulkanDevice {
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
                 .old_layout(prev_lay)
                 .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(img.image)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: aspect,
@@ -893,6 +994,8 @@ impl VulkanDevice {
                         .dst_access_mask(vk::AccessFlags2::SHADER_READ)
                         .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                         .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(img.image)
                         .subresource_range(vk::ImageSubresourceRange {
                             aspect_mask: aspect,
@@ -974,6 +1077,8 @@ impl VulkanDevice {
                 .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
                 .old_layout(prev_lay)
                 .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(img.image)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: aspect,

@@ -150,6 +150,8 @@ impl VulkanCommandRecorder {
             .dst_access_mask(p.dst_access)
             .old_layout(p.old_layout)
             .new_layout(p.new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(p.image)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: p.aspect,
@@ -249,14 +251,17 @@ impl VulkanCommandRecorder {
         let mut vk_color_atts = Vec::with_capacity(rp.color_atts.len());
         for att in &rp.color_atts {
             let img_obj = &att.view_obj.image;
-            let old_layout = if matches!(att.load_op, LoadOp::Load) {
+            let was_aliased = self.pending_aliasing_init.remove(&att.tex_id.raw());
+            // 多 mip 纹理的渲染视图仅覆盖 mip 0，若整图从 `UNDEFINED` 转换会丢弃 mip 1..N，故必须保留既有布局。
+            let old_layout = if matches!(att.load_op, LoadOp::Load)
+                || (!was_aliased && img_obj.meta.mip_levels > 1)
+            {
                 self.layout_for_preserve(
                     att.tex_id,
                     img_obj,
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 )
             } else {
-                self.pending_aliasing_init.remove(&att.tex_id.raw());
                 vk::ImageLayout::UNDEFINED
             };
             self.transition_image(
@@ -296,14 +301,16 @@ impl VulkanCommandRecorder {
 
         let vk_depth_att = rp.depth_att.as_ref().map(|da| {
             let img_obj = &da.view_obj.image;
-            let old_layout = if matches!(da.load_op, LoadOp::Load) {
+            let was_aliased = self.pending_aliasing_init.remove(&da.tex_id.raw());
+            let old_layout = if matches!(da.load_op, LoadOp::Load)
+                || (!was_aliased && img_obj.meta.mip_levels > 1)
+            {
                 self.layout_for_preserve(
                     da.tex_id,
                     img_obj,
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 )
             } else {
-                self.pending_aliasing_init.remove(&da.tex_id.raw());
                 vk::ImageLayout::UNDEFINED
             };
             self.transition_image(
@@ -711,8 +718,23 @@ impl VulkanCommandRecorder {
         }
         let mut img_barriers = Vec::new();
         let mut buf_barriers = Vec::new();
+        let mut seen_tex = HashSet::new();
         for (src_stage, src_access, dst_stage, dst_access, tex_opt, buf_opt) in resolved {
             if let Some((tex_id, img_obj, new_lay)) = tex_opt {
+                // 同一 `vkCmdPipelineBarrier2` 内的图像屏障不互相串行依赖，重复图像必须先刷出前批。
+                if !seen_tex.insert(tex_id.raw()) {
+                    let dep = vk::DependencyInfo::default()
+                        .image_memory_barriers(&img_barriers)
+                        .buffer_memory_barriers(&buf_barriers);
+                    // SAFETY: 前批所有句柄经 `Arc` 钉扎存活且位于通道外部。
+                    unsafe {
+                        self.device.raw_device().cmd_pipeline_barrier2(cb, &dep);
+                    }
+                    img_barriers.clear();
+                    buf_barriers.clear();
+                    seen_tex.clear();
+                    seen_tex.insert(tex_id.raw());
+                }
                 let cur_lay = self.layout_for_preserve(tex_id, &img_obj, new_lay);
                 img_barriers.push(
                     vk::ImageMemoryBarrier2::default()
@@ -722,6 +744,8 @@ impl VulkanCommandRecorder {
                         .dst_access_mask(dst_access)
                         .old_layout(cur_lay)
                         .new_layout(new_lay)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .image(img_obj.image)
                         .subresource_range(vk::ImageSubresourceRange {
                             aspect_mask: to_vk_image_aspect(img_obj.meta.format),
@@ -741,6 +765,8 @@ impl VulkanCommandRecorder {
                         .src_access_mask(src_access)
                         .dst_stage_mask(dst_stage)
                         .dst_access_mask(dst_access)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .buffer(buf_obj.buffer)
                         .offset(0)
                         .size(vk::WHOLE_SIZE),
@@ -773,7 +799,6 @@ impl VulkanCommandRecorder {
         let Some(cb) = self.cmd_buf else {
             return;
         };
-        let mut img_barriers = Vec::with_capacity(barriers.len());
         let mut pending = Vec::with_capacity(barriers.len());
         for b in barriers {
             if let Some(before_id) = b.before
@@ -811,29 +836,42 @@ impl VulkanCommandRecorder {
                 }
             };
             let new_lay = to_vk_image_layout(plan.new_layout);
-            img_barriers.push(
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(to_vk_stage_mask2(plan.src_stage))
-                    .src_access_mask(to_vk_access_mask2(plan.src_access))
-                    .dst_stage_mask(to_vk_stage_mask2(plan.dst_stage))
-                    .dst_access_mask(to_vk_access_mask2(plan.dst_access))
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(new_lay)
-                    .image(img_obj.image)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: to_vk_image_aspect(img_obj.meta.format),
-                        base_mip_level: 0,
-                        level_count: vk::REMAINING_MIP_LEVELS,
-                        base_array_layer: 0,
-                        layer_count: vk::REMAINING_ARRAY_LAYERS,
-                    }),
-            );
-            pending.push((b.after, img_obj, new_lay));
+            let bar = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(to_vk_stage_mask2(plan.src_stage))
+                .src_access_mask(to_vk_access_mask2(plan.src_access))
+                .dst_stage_mask(to_vk_stage_mask2(plan.dst_stage))
+                .dst_access_mask(to_vk_access_mask2(plan.dst_access))
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(new_lay)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(img_obj.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: to_vk_image_aspect(img_obj.meta.format),
+                    base_mip_level: 0,
+                    level_count: vk::REMAINING_MIP_LEVELS,
+                    base_array_layer: 0,
+                    layer_count: vk::REMAINING_ARRAY_LAYERS,
+                });
+            pending.push((b.after, img_obj, new_lay, bar));
         }
-        for (tex_id, img_obj, new_lay) in pending {
+        let mut img_barriers = Vec::with_capacity(pending.len());
+        let mut seen_tex = HashSet::new();
+        for (tex_id, img_obj, new_lay, bar) in pending {
+            if !seen_tex.insert(tex_id.raw()) {
+                let dep = vk::DependencyInfo::default().image_memory_barriers(&img_barriers);
+                // SAFETY: 前批别名目标图像经 `Arc` 钉扎存活且位于通道外。
+                unsafe {
+                    self.device.raw_device().cmd_pipeline_barrier2(cb, &dep);
+                }
+                img_barriers.clear();
+                seen_tex.clear();
+                seen_tex.insert(tex_id.raw());
+            }
             self.set_local_layout(tex_id, img_obj.clone(), new_lay);
             self.pending_aliasing_init.insert(tex_id.raw());
             self.kept_alive.push(VkPinnedResource::Image(img_obj));
+            img_barriers.push(bar);
         }
         if !img_barriers.is_empty() {
             let dep = vk::DependencyInfo::default().image_memory_barriers(&img_barriers);

@@ -14,6 +14,7 @@ use crate::native_resources::VkPipelineCachePersist;
 pub(crate) struct VulkanInitHandles {
     pub(crate) entry: ash::Entry,
     pub(crate) instance: ash::Instance,
+    pub(crate) physical_device: vk::PhysicalDevice,
     pub(crate) device: ash::Device,
     pub(crate) queue: vk::Queue,
     pub(crate) command_pool: vk::CommandPool,
@@ -36,6 +37,7 @@ pub(crate) struct VulkanInitHandles {
     pub(crate) max_compute_workgroup_count: [u32; 3],
     pub(crate) max_viewport_dimensions: [u32; 2],
     pub(crate) viewport_bounds_range: [f32; 2],
+    pub(crate) independent_blend: bool,
     pub(crate) adapter_info: GpuAdapterInfo,
     pub(crate) capabilities: BackendCapabilities,
     pub(crate) adapter_luid: Option<u64>,
@@ -126,6 +128,7 @@ pub(crate) fn init_vulkan_device_handles(
         .queue_priorities(&priorities)];
     let enabled_base = vk::PhysicalDeviceFeatures {
         dual_src_blend: base_feats.dual_src_blend,
+        independent_blend: base_feats.independent_blend,
         ..Default::default()
     };
     let mut req_vk12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
@@ -308,6 +311,7 @@ pub(crate) fn init_vulkan_device_handles(
     Ok(VulkanInitHandles {
         entry,
         instance,
+        physical_device: pd,
         device,
         queue,
         command_pool,
@@ -330,6 +334,7 @@ pub(crate) fn init_vulkan_device_handles(
         max_compute_workgroup_count,
         max_viewport_dimensions,
         viewport_bounds_range,
+        independent_blend: base_feats.independent_blend != 0,
         adapter_info,
         capabilities,
         adapter_luid,

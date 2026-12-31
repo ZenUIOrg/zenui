@@ -445,6 +445,15 @@ impl CommandRecorder for VulkanCommandRecorder {
             None
         };
 
+        let render_extent = render_extent.expect("non-empty pass has extent");
+        let max_vp = self.device.max_viewport_dimensions();
+        if render_extent.width > max_vp[0] || render_extent.height > max_vp[1] {
+            self.latch_invalid(format!(
+                "Vulkan render pass extent {}x{} exceeds maxViewportDimensions {max_vp:?}",
+                render_extent.width, render_extent.height
+            ));
+            return;
+        }
         self.bound_groups = std::array::from_fn(|_| None);
         self.active_pass = ActiveVulkanPass::Render(Box::new(ActiveVkRenderPass {
             color_atts,
@@ -453,7 +462,7 @@ impl CommandRecorder for VulkanCommandRecorder {
             depth_format,
             attachment_tex_ids,
             opacity_class: desc.opacity_class,
-            render_extent: render_extent.expect("non-empty pass has extent"),
+            render_extent,
             bound_pipeline: None,
             bound_vb_mask: 0,
             bound_index: None,

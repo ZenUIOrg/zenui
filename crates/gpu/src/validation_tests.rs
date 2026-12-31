@@ -663,4 +663,77 @@ fn bindings_pipelines_and_draw_state_validators_cover_all_vuid_boundaries() {
     };
     assert_eq!(mip_extent(&m3d, 32), Extent3d::d3(1, 1, 1));
     assert_eq!(mip_extent(&m3d, 64), Extent3d::d3(1, 1, 1));
+
+    // 整数颜色目标（Rg16Uint / R32Uint）禁止开启混合，且非零步幅顶点属性不得超出 array_stride
+    for int_fmt in [TextureFormat::Rg16Uint, TextureFormat::R32Uint] {
+        assert!(
+            validate_render_pipeline_common(
+                &RenderPipelineDescriptor {
+                    label: None,
+                    bind_slot_layouts: &[],
+                    root_constants_bytes: 0,
+                    shader: good_shader,
+                    vertex_buffers: &[],
+                    topology: PrimitiveTopology::TriangleList,
+                    color_targets: &[ColorTargetState {
+                        format: int_fmt,
+                        blend: BlendMode::PremultipliedSrcOver,
+                        write_mask: ColorWrites::ALL,
+                    }],
+                    depth_stencil: None,
+                },
+                &limits,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_render_pipeline_common(
+                &RenderPipelineDescriptor {
+                    label: None,
+                    bind_slot_layouts: &[],
+                    root_constants_bytes: 0,
+                    shader: good_shader,
+                    vertex_buffers: &[],
+                    topology: PrimitiveTopology::TriangleList,
+                    color_targets: &[ColorTargetState {
+                        format: int_fmt,
+                        blend: BlendMode::Replace,
+                        write_mask: ColorWrites::ALL,
+                    }],
+                    depth_stencil: None,
+                },
+                &limits,
+            )
+            .is_ok()
+        );
+    }
+    let out_of_stride_attr = [VertexAttribute {
+        format: VertexFormat::Float32x4,
+        offset: 8,
+        shader_location: 0,
+    }];
+    assert!(
+        validate_render_pipeline_common(
+            &RenderPipelineDescriptor {
+                label: None,
+                bind_slot_layouts: &[],
+                root_constants_bytes: 0,
+                shader: good_shader,
+                vertex_buffers: &[VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &out_of_stride_attr,
+                }],
+                topology: PrimitiveTopology::TriangleList,
+                color_targets: &[],
+                depth_stencil: Some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: CompareFunction::Less,
+                }),
+            },
+            &limits,
+        )
+        .is_err()
+    );
 }

@@ -317,16 +317,24 @@ pub fn validate_texture_descriptor(
             }
         }
         TextureDimension::D3 => {
-            if desc.format.is_depth()
-                || desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
-                || desc.size.width > max_dim_3d
+            if desc.format.is_depth() {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("3D texture does not support depth format {:?}", desc.format),
+                });
+            }
+            if desc.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+                return Err(GpuError::InvalidDescriptor {
+                    message: String::from("3D texture does not support RENDER_ATTACHMENT usage"),
+                });
+            }
+            if desc.size.width > max_dim_3d
                 || desc.size.height > max_dim_3d
                 || desc.size.depth_or_array_layers > max_dim_3d
             {
                 return Err(GpuError::InvalidDescriptor {
                     message: format!(
-                        "3D texture {:?} {:?} usage {:?} invalid for max dimension {max_dim_3d}",
-                        desc.size, desc.format, desc.usage
+                        "3D texture {:?} exceeds max dimension {max_dim_3d}",
+                        desc.size
                     ),
                 });
             }
@@ -818,6 +826,16 @@ pub fn validate_render_pipeline_common(
                 ),
             });
         }
+        if matches!(ct.format, TextureFormat::Rg16Uint | TextureFormat::R32Uint)
+            && ct.blend.to_blend_state().is_some()
+        {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "render pipeline integer color format {:?} does not support blending",
+                    ct.format
+                ),
+            });
+        }
         let is_dual = ct.blend == BlendMode::DualSourceLcd
             || ct.blend.to_blend_state().is_some_and(|bs| {
                 matches!(
@@ -899,11 +917,13 @@ pub fn validate_render_pipeline_common(
             let end = attr.offset.checked_add(attr.format.byte_size());
             if !attr.offset.is_multiple_of(4)
                 || attr.offset > limits.max_vertex_attr_offset
-                || end.is_none_or(|e| e > u64::from(u32::MAX))
+                || end.is_none_or(|e| {
+                    e > u64::from(u32::MAX) || (vb.array_stride > 0 && e > vb.array_stride)
+                })
             {
                 return Err(GpuError::InvalidDescriptor {
                     message: format!(
-                        "vertex attribute offset {} must be 4-byte aligned and within backend limit",
+                        "vertex attribute offset {} must be 4-byte aligned and fit within stride/limits",
                         attr.offset
                     ),
                 });
