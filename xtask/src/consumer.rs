@@ -167,7 +167,7 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
 
     if violations.is_empty() {
         Ok(vec![
-            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-render / zenui-host / zenui-windows"
+            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-metal / zenui-vulkan / zenui-render / zenui-host / zenui-windows"
                 .to_owned(),
         ])
     } else {
@@ -191,6 +191,8 @@ fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
     for forbidden in [
         "zenui-gpu",
         "zenui-dx12",
+        "zenui-metal",
+        "zenui-vulkan",
         "zenui-render",
         "zenui-host",
         "zenui-windows",
@@ -237,7 +239,9 @@ mod tests {
             "packages": [
                 { "name": "zenui" },
                 { "name": "zenui-gpu" },
-                { "name": "zenui-dx12" }
+                { "name": "zenui-dx12" },
+                { "name": "zenui-metal" },
+                { "name": "zenui-vulkan" }
             ],
             "resolve": {
                 "root": "consumer",
@@ -261,6 +265,18 @@ mod tests {
             violations
                 .iter()
                 .any(|message| message.contains("zenui-dx12")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("zenui-metal")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|message| message.contains("zenui-vulkan")),
             "{violations:?}"
         );
     }

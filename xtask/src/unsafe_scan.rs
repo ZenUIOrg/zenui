@@ -1,7 +1,7 @@
 //! unsafe 边界扫描。
 //!
-//! 只有平台白名单 crate（`zenui-windows` 与按 ADR-0095 登记的独立 DX12 后端
-//! `zenui-dx12`）可以包含平台 unsafe；`zenui-perf` 的计数分配器是唯一登记在案的
+//! 只有平台白名单 crate（`zenui-windows` 与独立原生图形后端 `zenui-dx12` /
+//! `zenui-metal` / `zenui-vulkan`）可以包含平台 unsafe；`zenui-perf` 的计数分配器是唯一登记在案的
 //! 例外（验证专用，不进入产品依赖图）。其余 crate（含 `zenui-gpu` 与
 //! `zenui-render`）必须声明 `#![forbid(unsafe_code)]` 且不出现 unsafe 构造。
 //!
@@ -16,7 +16,8 @@ use crate::files;
 use crate::metadata::Workspace;
 
 /// 允许包含平台 `unsafe` 并执行同级生产安全注释审计的 crate 白名单（ADR-0001、ADR-0095）。
-pub const PLATFORM_UNSAFE_CRATES: [&str; 2] = ["zenui-windows", "zenui-dx12"];
+pub const PLATFORM_UNSAFE_CRATES: [&str; 4] =
+    ["zenui-windows", "zenui-dx12", "zenui-metal", "zenui-vulkan"];
 
 /// perf 例外只覆盖计数分配器。
 const PERF_ALLOWED_FILE: &str = "crates/perf/src/alloc.rs";
@@ -649,11 +650,33 @@ mod tests {
             "{violations:?}"
         );
         assert!(
+            violations.iter().any(|message| message.contains(
+                "只有 zenui-windows / zenui-dx12 / zenui-metal / zenui-vulkan 可以包含平台 unsafe"
+            )),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn metal_and_vulkan_share_identical_platform_unsafe_audit() {
+        let temp = TempWorkspace::new("metal-vulkan");
+        let metal = temp.add_crate(
+            "zenui-metal",
+            "// SAFETY: 合法 Metal 指针。\npub fn ok() { unsafe {} }\n",
+        );
+        let vulkan = temp.add_crate("zenui-vulkan", "pub fn bad() { unsafe {} }\n");
+        let violations = check(&temp.workspace(vec![metal, vulkan]))
+            .err()
+            .expect("undocumented vulkan unsafe must fail");
+        assert!(
             violations
                 .iter()
-                .any(|message| message
-                    .contains("只有 zenui-windows / zenui-dx12 可以包含平台 unsafe")),
+                .any(|m| m.contains("zenui-vulkan") && m.contains("unsafe 块缺少说明")),
             "{violations:?}"
+        );
+        assert!(
+            !violations.iter().any(|m| m.contains("zenui-metal")),
+            "documented zenui-metal should pass: {violations:?}"
         );
     }
 

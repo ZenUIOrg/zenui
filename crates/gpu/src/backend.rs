@@ -306,6 +306,19 @@ pub trait RenderDevice {
         format: TextureFormat,
     ) -> Result<ReadbackPixels, GpuError>;
 
+    /// 将缓冲区区间同步拷回 CPU 内存（承接计算着色器输出验证与回读）。
+    fn readback_buffer(
+        &self,
+        buffer: BufferId,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, GpuError> {
+        let _ = (buffer, offset, size);
+        Err(GpuError::UnsupportedFeature {
+            feature: String::from("readback_buffer"),
+        })
+    }
+
     /// 发射围栏并在 `timeout_ms` 毫秒上限内等待 GPU 完成（`true` 表示已到达，`false` 表示超时）。
     fn signal_and_wait_fence(&self, timeout_ms: u32) -> Result<bool, GpuError>;
 

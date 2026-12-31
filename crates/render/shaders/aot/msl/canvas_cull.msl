@@ -1,0 +1,173 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct _mslBufferSizes {
+    uint size1;
+    uint size2;
+    uint size3;
+};
+
+struct CanvasCullUniform {
+    metal::float4 cam_scale_min_px;
+    metal::float4 viewport_phys;
+    metal::uint4 counts_flags;
+};
+struct GpuCanvasNode {
+    metal::float4 world_rect;
+    float corner_radius;
+    uint rgba_packed;
+    uint z_rank;
+    uint flags;
+};
+struct GpuCanvasQuad {
+    metal::float4 bounds;
+    metal::float4 clip_rect;
+    metal::float4 radii;
+    metal::float4 border_widths;
+    metal::float4 bg_color;
+    metal::float4 border_or_bg2_;
+    metal::float4 extra;
+    metal::float4 radii_y;
+    metal::uint4 shape_clip;
+};
+typedef GpuCanvasNode type_4[1];
+typedef uint type_5[1];
+typedef GpuCanvasQuad type_6[1];
+
+float canvas_srgb_u8_to_linear(
+    uint c
+) {
+    float s = static_cast<float>(c) / 255.0;
+    if (s <= 0.04045) {
+        return s / 12.92;
+    }
+    return metal::pow((s + 0.055) / 1.055, 2.4);
+}
+
+metal::float4 canvas_unpack_color(
+    uint rgba_packed,
+    bool is_linear_fp16_
+) {
+    uint r = rgba_packed & 255u;
+    uint g = (rgba_packed >> 8u) & 255u;
+    uint b = (rgba_packed >> 16u) & 255u;
+    uint a = (rgba_packed >> 24u) & 255u;
+    float af = static_cast<float>(a) / 255.0;
+    if (is_linear_fp16_) {
+        float _e19 = canvas_srgb_u8_to_linear(r);
+        float _e20 = canvas_srgb_u8_to_linear(g);
+        float _e21 = canvas_srgb_u8_to_linear(b);
+        return metal::float4(_e19, _e20, _e21, af);
+    }
+    return metal::float4(static_cast<float>(r) / 255.0, static_cast<float>(g) / 255.0, static_cast<float>(b) / 255.0, af);
+}
+
+struct cs_cullInput {
+};
+[[max_total_threads_per_threadgroup(64)]] kernel void cs_cull(
+  metal::uint3 gid [[thread_position_in_grid]]
+, constant CanvasCullUniform& u_cull [[buffer(0)]]
+, device type_4 const& in_nodes [[buffer(1)]]
+, device type_5& out_vis [[buffer(2)]]
+, device type_6& out_quads [[buffer(3)]]
+, constant _mslBufferSizes& _buffer_sizes [[buffer(30)]]
+) {
+    bool local = {};
+    bool local_1 = {};
+    bool local_2 = {};
+    bool local_3 = {};
+    bool local_4 = {};
+    bool local_5 = {};
+    bool local_6 = {};
+    bool local_7 = {};
+    bool local_8 = {};
+    uint idx = gid.x;
+    uint _e5 = u_cull.counts_flags.x;
+    if (idx >= _e5) {
+        return;
+    }
+    GpuCanvasNode n = in_nodes[idx];
+    float scale = u_cull.cam_scale_min_px.z;
+    float _e19 = u_cull.cam_scale_min_px.x;
+    float x0_ = (n.world_rect.x - _e19) * scale;
+    float _e27 = u_cull.cam_scale_min_px.y;
+    float y0_ = (n.world_rect.y - _e27) * scale;
+    float w_phys = n.world_rect.z * scale;
+    float h_phys = n.world_rect.w * scale;
+    float x1_ = x0_ + w_phys;
+    float y1_ = y0_ + h_phys;
+    float vp_w = u_cull.viewport_phys.x;
+    float vp_h = u_cull.viewport_phys.y;
+    float min_px = u_cull.cam_scale_min_px.w;
+    bool enabled = (n.flags & 1u) != 0u;
+    uint alpha_u8_ = (n.rgba_packed >> 24u) & 255u;
+    if (x1_ > 0.0) {
+        local = y1_ > 0.0;
+    } else {
+        local = false;
+    }
+    bool _e67 = local;
+    if (_e67) {
+        local_1 = x0_ < vp_w;
+    } else {
+        local_1 = false;
+    }
+    bool _e72 = local_1;
+    if (_e72) {
+        local_2 = y0_ < vp_h;
+    } else {
+        local_2 = false;
+    }
+    bool in_frustum = local_2;
+    if (w_phys >= min_px) {
+        local_3 = h_phys >= min_px;
+    } else {
+        local_3 = false;
+    }
+    bool _e83 = local_3;
+    if (_e83) {
+        local_4 = w_phys > 0.0;
+    } else {
+        local_4 = false;
+    }
+    bool _e89 = local_4;
+    if (_e89) {
+        local_5 = h_phys > 0.0;
+    } else {
+        local_5 = false;
+    }
+    bool passes_size = local_5;
+    if (enabled) {
+        local_6 = alpha_u8_ > 0u;
+    } else {
+        local_6 = false;
+    }
+    bool _e101 = local_6;
+    if (_e101) {
+        local_7 = in_frustum;
+    } else {
+        local_7 = false;
+    }
+    bool _e105 = local_7;
+    if (_e105) {
+        local_8 = passes_size;
+    } else {
+        local_8 = false;
+    }
+    bool visible = local_8;
+    if (!(visible)) {
+        out_vis[idx] = 0u;
+        out_quads[idx] = GpuCanvasQuad {metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::uint4(0u)};
+        return;
+    }
+    float r_phys = metal::clamp(n.corner_radius * scale, 0.0, 0.5 * metal::min(w_phys, h_phys));
+    uint p_pack = (r_phys > 0.000001) ? 536879104u : 0u;
+    uint _e151 = u_cull.counts_flags.y;
+    metal::float4 _e154 = canvas_unpack_color(n.rgba_packed, _e151 != 0u);
+    out_vis[idx] = 1u;
+    out_quads[idx] = GpuCanvasQuad {metal::float4(x0_, y0_, x1_, y1_), metal::float4(0.0, 0.0, vp_w, vp_h), metal::float4(r_phys), metal::float4(0.0), _e154, metal::float4(0.0), metal::float4(0.0), metal::float4(r_phys), metal::uint4(0u, 0u, p_pack, p_pack)};
+    return;
+}

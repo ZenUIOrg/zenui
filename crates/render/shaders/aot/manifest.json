@@ -4,8 +4,125 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "fbd206e4a96e3f0b9964e4190df82500639310b00c289c0fa9956423331322cf",
+  "bundle_sha256": "63b999b08d67580039165582ac01b6880ed72d27e80b96d20dbd5c4db3b2bc1d",
   "shaders": [
+    {
+      "name": "canvas_cull",
+      "wgsl_sha256": "f5f8a57cec4f9da5981be168d78be7c8502c0a1ac814142fe2c2c910c3056778",
+      "hlsl_sha256": "cefc86067f0a545a06a8191c589e3b12b41da091e8312c47aafae3ed0df8e129",
+      "artifact_sha256": "f73d77eb7aa8f838641f17432be9213158190325a4cd2c7941df7afb5970369d",
+      "dxil": [
+        {
+          "stage": "compute",
+          "wgsl_entry": "cs_cull",
+          "hlsl_entry": "cs_cull",
+          "msl_entry": "cs_cull",
+          "path": "dxil/canvas_cull.cs_cull.dxil",
+          "sha256": "da6efee7f6f68921439020438a885844f91e504e9fe0b5d3818a65da9074c859",
+          "byte_len": 3252
+        }
+      ],
+      "msl": {
+        "path": "msl/canvas_cull.msl",
+        "sha256": "fc39d401298712a5b5e4c7167346e0aa4d26db25b0c8f5018ba70cfebcb936f2",
+        "byte_len": 4913
+      },
+      "spirv": {
+        "path": "spv/canvas_cull.spv",
+        "sha256": "04e427605b2575f0f669292149de82887a3237cc17a0390dc972527fa8f812f1",
+        "byte_len": 5732
+      },
+      "bindings": {
+        "hlsl": {
+          "bindings": [
+            {
+              "group": 0,
+              "binding": 0,
+              "space": 0,
+              "register": 0
+            },
+            {
+              "group": 0,
+              "binding": 1,
+              "space": 0,
+              "register": 1
+            },
+            {
+              "group": 0,
+              "binding": 2,
+              "space": 0,
+              "register": 2
+            },
+            {
+              "group": 0,
+              "binding": 3,
+              "space": 0,
+              "register": 3
+            }
+          ],
+          "samplers": [],
+          "immediates_target": null
+        },
+        "msl_entries": [
+          {
+            "entry_point": "cs_cull",
+            "resources": [
+              {
+                "group": 0,
+                "binding": 0,
+                "buffer_slot": 0,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 1,
+                "buffer_slot": 1,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 2,
+                "buffer_slot": 2,
+                "texture_slot": null,
+                "sampler_slot": null
+              },
+              {
+                "group": 0,
+                "binding": 3,
+                "buffer_slot": 3,
+                "texture_slot": null,
+                "sampler_slot": null
+              }
+            ],
+            "sizes_buffer_slot": 30,
+            "dummy_sizes_buffer_min_bytes": 64,
+            "immediates_buffer_slot": null
+          }
+        ],
+        "spirv": {
+          "bindings": [
+            {
+              "group": 0,
+              "binding": 0
+            },
+            {
+              "group": 0,
+              "binding": 1
+            },
+            {
+              "group": 0,
+              "binding": 2
+            },
+            {
+              "group": 0,
+              "binding": 3
+            }
+          ]
+        }
+      }
+    },
     {
       "name": "clip_mask",
       "wgsl_sha256": "7e0d915b60e82bbc92af4209efacf65cf919cef9ceb7b5f67d5a7b5e42d0fafa",

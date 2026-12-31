@@ -12,7 +12,7 @@ use super::{
     LayerBlitInstance, QuadInstance, QuadKind, ShadowInstance, ShadowKind, SpriteInstance,
 };
 
-pub(super) const QUAD_STRIDE: u64 = 144;
+pub(in crate::gpu) const QUAD_STRIDE: u64 = 144;
 pub(super) const SHADOW_STRIDE: u64 = 128;
 pub(in crate::gpu) const SPRITE_STRIDE: u64 = 96;
 pub(super) const LAYER_BLIT_STRIDE: u64 = 64;
@@ -202,7 +202,7 @@ pub(in crate::gpu) fn create_shadow_pipeline_with_depth(
         .expect("sdf shadow pipeline")
 }
 
-pub(super) fn create_clear_pipeline(
+pub(in crate::gpu) fn create_clear_pipeline(
     device: &impl RenderDevice,
     vp_bgl: BindSlotLayoutId,
     format: TextureFormat,

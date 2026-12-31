@@ -17,10 +17,12 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CLEAR_FLAG_DEPTH, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_VIEWPORT,
-    ID3D12CommandAllocator, ID3D12CommandList, ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
-    ID3D12PipelineState, ID3D12Resource,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_UAV_BARRIER,
+    D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12DescriptorHeap,
+    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
 };
 use windows::core::Interface;
 use zenui_gpu::{
@@ -530,6 +532,24 @@ impl Dx12CommandRecorder {
                     unsafe { emit_transition(list, &entry.resource, entry.current_state, needed) };
                 }
                 entry.current_state = needed;
+            } else if needed == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                && let Some(ref list) = self.cmd_list
+            {
+                let mut barriers = [D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(entry.resource.clone())),
+                        }),
+                    },
+                }];
+                // SAFETY: 命令列表打开且 `entry.resource` 有效；提交后显式释放 `ManuallyDrop` COM 引用杜绝泄漏。
+                unsafe {
+                    list.ResourceBarrier(&barriers);
+                    std::mem::ManuallyDrop::drop(&mut (*barriers[0].Anonymous.UAV).pResource);
+                    std::mem::ManuallyDrop::drop(&mut barriers[0].Anonymous.UAV);
+                }
             }
         } else {
             self.tracked.insert(

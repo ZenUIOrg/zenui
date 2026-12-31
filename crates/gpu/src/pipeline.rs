@@ -74,6 +74,11 @@ pub enum BindingSlotKind {
         /// 最小可见窗口字节数。
         min_size: u64,
     },
+    /// 可读写存储缓冲（HLSL 下沉为 `RWByteAddressBuffer` RAW UAV；供计算剔除等无 `arrayLength()` 管线）。
+    StorageBuffer {
+        /// 最小可见窗口字节数。
+        min_size: u64,
+    },
     /// 2D 采样浮点纹理。
     Texture2d {
         /// 是否允许硬件双线性过滤。

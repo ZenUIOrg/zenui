@@ -16,10 +16,9 @@ use zenui_gpu::{
     ExternalTextureDesc, ExternalTextureHandle, GpuAdapterInfo, GpuError, LiveResourceCounts,
     PowerPreference, PresentParams, ReadbackPixels, RenderBackend, RenderDevice,
     RenderPipelineDescriptor, RenderPipelineId, RenderSurface, SamplerDescriptor, SamplerId,
-    ShaderSourcePayload, StaticBindLayoutDescriptor, SurfaceAlphaMode, SurfaceConfig,
-    TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureFormat, TextureId,
-    TextureViewDescriptor, TextureViewId, TransientPoolStats, TransientResourceRole,
-    UploadRingSlice, VertexStepMode,
+    StaticBindLayoutDescriptor, SurfaceAlphaMode, SurfaceConfig, TextureCopyOrigin,
+    TextureDataLayout, TextureDescriptor, TextureFormat, TextureId, TextureViewDescriptor,
+    TextureViewId, TransientPoolStats, TransientResourceRole, UploadRingSlice, VertexStepMode,
 };
 
 pub use super::wgpu_conv::adapter_info_from_wgpu;
@@ -864,7 +863,7 @@ impl RenderDevice for WgpuDevice {
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipelineId, GpuError> {
-        let wgsl = extract_wgpu_wgsl_source(desc.shader.source)?;
+        let wgsl = wgpu_conv::extract_wgpu_wgsl_source(desc.shader.source)?;
         let max_vb = self.inner.device.limits().max_vertex_buffers as usize;
         if desc.vertex_buffers.len() > max_vb {
             return Err(GpuError::InvalidDescriptor {
@@ -954,7 +953,7 @@ impl RenderDevice for WgpuDevice {
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
-        let wgsl = extract_wgpu_wgsl_source(desc.shader.source)?;
+        let wgsl = wgpu_conv::extract_wgpu_wgsl_source(desc.shader.source)?;
         let owned_bgls = self.resolve_bind_group_layouts(desc.bind_slot_layouts)?;
         let bgls: Vec<Option<&wgpu::BindGroupLayout>> = owned_bgls.iter().map(Some).collect();
         let pipeline = self.with_error_scope(|| {
@@ -1251,6 +1250,32 @@ impl RenderDevice for WgpuDevice {
         })
     }
 
+    fn readback_buffer(
+        &self,
+        buffer: BufferId,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, GpuError> {
+        let t = self.inner.tables.lock().expect("wgpu tables lock");
+        let e = t
+            .buffers
+            .get(&buffer.raw())
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                message: format!("unknown buffer id {}", buffer.raw()),
+            })?;
+        let (src, buf_size, usage) = (e.raw.clone(), e.size, e.usage);
+        drop(t);
+        wgpu_conv::wgpu_readback_buffer_slice(
+            &self.inner.device,
+            &self.inner.queue,
+            &src,
+            buf_size,
+            usage,
+            offset,
+            size,
+        )
+    }
+
     fn signal_and_wait_fence(&self, timeout_ms: u32) -> Result<bool, GpuError> {
         let target = self.inner.fence_signaled.fetch_add(1, Ordering::AcqRel) + 1;
         self.wait_fence(target, timeout_ms)
@@ -1468,20 +1493,5 @@ impl RenderSurface<WgpuDevice> for WgpuSurface<'_> {
 
     fn supports_color_space(&self, color_space: ColorSpace) -> bool {
         color_space == ColorSpace::LegacySrgb8
-    }
-}
-
-fn extract_wgpu_wgsl_source<'a>(source: ShaderSourcePayload<'a>) -> Result<&'a str, GpuError> {
-    match source {
-        ShaderSourcePayload::Wgsl(src) => Ok(src),
-        ShaderSourcePayload::Aot(aot) => aot.wgsl.ok_or_else(|| GpuError::UnsupportedFeature {
-            feature: format!(
-                "wgpu transitional adapter requires WGSL source in AOT bundle `{}`",
-                aot.name
-            ),
-        }),
-        _ => Err(GpuError::UnsupportedFeature {
-            feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
-        }),
     }
 }

@@ -32,12 +32,11 @@ use zenui_gpu::{
 #[path = "sdf_pipeline_builders.rs"]
 mod builders;
 
-pub(super) use self::builders::pack_sprite;
 use self::builders::{
-    LAYER_BLIT_STRIDE, QUAD_STRIDE, SHADOW_STRIDE, create_clear_pipeline,
-    create_layer_blit_pipeline, create_quad_pipeline, create_shadow_pipeline, pack_layer_blit,
-    pack_quad, pack_shadow, upload_instance_buffer,
+    LAYER_BLIT_STRIDE, SHADOW_STRIDE, create_layer_blit_pipeline, create_quad_pipeline,
+    create_shadow_pipeline, pack_layer_blit, pack_quad, pack_shadow, upload_instance_buffer,
 };
+pub(super) use self::builders::{QUAD_STRIDE, create_clear_pipeline, pack_sprite};
 pub(super) use self::builders::{
     SPRITE_ATTRS, SPRITE_STRIDE, create_layer_blit_pipeline_with_depth,
     create_quad_pipeline_with_depth, create_shadow_pipeline_with_depth,

@@ -1,7 +1,7 @@
 //! Stage 3C-1 离线多后端 AOT 着色器管线完整性与运行期消费回归测试。
 //!
 //! 覆盖：
-//! - 全部 27 份离线 AOT 生产着色器（57 份 DXIL 入口 + 27 份 MSL 2.3 + 27 份 SPIR-V 1.3）
+//! - 全部 28 份离线 AOT 生产着色器（58 份 DXIL 入口 + 28 份 MSL 2.3 + 28 份 SPIR-V 1.3）
 //!   的清单一致性、`BUNDLE_SHA256`、逐文件 SHA-256、DXBC 零售校验和（拒收 `BYPASS`/`PREVIEW_BYPASS`）、
 //!   `PSV0` 采样器空间与 `ByteAddressBuffer` RAW SRV 约束、MSL 2.3 入口名以及 SPIR-V 1.3 魔数；
 //! - 多片元入口着色器（`isolation_blend`）`payload_for_entries` 精确分流；
@@ -81,7 +81,7 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
                 "{label}: sampler range must match nagaSamplerHeap[2048]"
             );
             samplers += 1;
-        } else if res_type == 4 {
+        } else if res_type == 4 || res_type == 7 {
             raw_srvs += 1;
         }
     }
@@ -89,11 +89,11 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 }
 
 #[test]
-fn stage3c1_all_27_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
+fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     assert_eq!(
         aot_shaders::ALL_SHADERS.len(),
-        27,
-        "expected all 27 production AOT shaders"
+        28,
+        "expected all 28 production AOT shaders"
     );
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -138,7 +138,7 @@ fn stage3c1_all_27_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         }
 
         // 1. DXIL: verify every entry's retail DXBC checksum, SHA-256, PSV0 contract, and platform embedding.
-        let min_entries = if shader.name == "early_z_prepass" {
+        let min_entries = if matches!(shader.name, "early_z_prepass" | "canvas_cull") {
             1
         } else {
             2
@@ -250,8 +250,8 @@ fn stage3c1_all_27_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     }
 
     assert_eq!(
-        total_dxil, 57,
-        "27 shaders have 57 total VS+FS DXIL entries (including vertex-only early_z_prepass)"
+        total_dxil, 58,
+        "28 shaders have 58 total VS+FS+CS DXIL entries (including vertex-only early_z_prepass and compute canvas_cull)"
     );
     assert!(
         total_sampler_heaps >= 10,

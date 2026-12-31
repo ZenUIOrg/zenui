@@ -1,0 +1,288 @@
+//! `zenui-vulkan` 跨平台 SPIR-V、`VkPipelineCache`、Dynamic Rendering、Wayland 协商、DMA-BUF 与 Linux 原生测试。
+
+use zenui_gpu::{
+    AotBindingManifest, ClearColor, ColorSpace, ExternalAlphaMode, ExternalOrientation,
+    ExternalSyncKind, HlslAotBindingMap, LoadOp, PsoCacheKey, PsoCachePolicy, ResourceState,
+    SpirvAotBindingMap, SpirvBindingTarget, StoreOp, TextureFormat, TransientFirstUseOp,
+};
+
+use crate::{
+    DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
+    DmaBufPlane, DmaBufSurfaceDesc, LinuxDisplayServer, SPIRV_MAGIC, VulkanCacheDecodeError,
+    VulkanImageLayout, WaylandProtocolCaps, decode_spirv_words, decode_vk_cache_file,
+    drm_fourcc_to_texture_format, encode_vk_cache_file, negotiate_linux_presentation,
+    persist_vk_cache_atomic, plan_aliasing_first_use, plan_dynamic_attachment, plan_state_barrier,
+    should_use_disk_pipeline_cache, validate_spirv_binding_manifest, validate_spirv_bytes,
+};
+
+#[test]
+fn spirv_validator_and_binding_manifest_check_magic_alignment_and_duplicates() {
+    let words: [u32; 6] = [SPIRV_MAGIC, 0x0001_0300, 0, 16, 0, 0x0002_0011];
+    let mut bytes = Vec::with_capacity(24);
+    for w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let (hdr, decoded) = decode_spirv_words(&bytes).expect("valid SPIR-V 1.3");
+    assert_eq!(
+        (hdr.major, hdr.minor, hdr.id_bound, hdr.word_count),
+        (1, 3, 16, 6)
+    );
+    assert_eq!(decoded, words);
+    assert_eq!(validate_spirv_bytes(&bytes).expect("validate"), hdr);
+
+    // 非 4 字节对齐或坏魔数拒收
+    assert!(validate_spirv_bytes(&bytes[..22]).is_err());
+    let mut bad_magic = bytes.clone();
+    bad_magic[0] ^= 0xFF;
+    assert!(validate_spirv_bytes(&bad_magic).is_err());
+
+    let mut manifest = AotBindingManifest {
+        hlsl: HlslAotBindingMap::default(),
+        msl_entries: Vec::new(),
+        spirv: SpirvAotBindingMap {
+            bindings: vec![
+                SpirvBindingTarget {
+                    group: 0,
+                    binding: 0,
+                },
+                SpirvBindingTarget {
+                    group: 0,
+                    binding: 1,
+                },
+            ],
+        },
+    };
+    validate_spirv_binding_manifest(&manifest).expect("valid SPIR-V manifest");
+    manifest.spirv.bindings.push(SpirvBindingTarget {
+        group: 0,
+        binding: 1,
+    });
+    assert!(validate_spirv_binding_manifest(&manifest).is_err());
+}
+
+#[test]
+fn vk_pipeline_cache_header_binds_uuid_key_and_sha256_and_bypasses_lavapipe() {
+    let uuid = [0x42u8; 16];
+    let key = PsoCacheKey {
+        adapter_luid: 0xDEAD_BEEF,
+        vendor_id: 0x10DE,
+        device_id: 0x2684,
+        subsys_id: 0,
+        revision: 1,
+        driver_version: 55000,
+        shader_bundle_sha256: [0xCD; 32],
+        root_sig_hash: [0x33; 32],
+        pso_desc_hash: [0x44; 32],
+        schema_version: 1,
+    };
+    let policy = PsoCachePolicy::default();
+    assert!(should_use_disk_pipeline_cache(policy, false));
+    assert!(!should_use_disk_pipeline_cache(policy, true));
+
+    let payload = b"vk-pipeline-cache-blob-v1";
+    let encoded = encode_vk_cache_file(uuid, &key, payload);
+    let (hdr, decoded) = decode_vk_cache_file(&encoded, uuid, &key).expect("decode cache");
+    assert_eq!(hdr.pipeline_cache_uuid, uuid);
+    assert_eq!(decoded, payload);
+
+    let mut bad_uuid = uuid;
+    bad_uuid[0] ^= 1;
+    assert_eq!(
+        decode_vk_cache_file(&encoded, bad_uuid, &key),
+        Err(VulkanCacheDecodeError::UuidMismatch)
+    );
+
+    let mut bad_key = key;
+    bad_key.driver_version += 1;
+    assert_eq!(
+        decode_vk_cache_file(&encoded, uuid, &bad_key),
+        Err(VulkanCacheDecodeError::KeyMismatch)
+    );
+
+    let mut corrupt = encoded.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        decode_vk_cache_file(&corrupt, uuid, &key),
+        Err(VulkanCacheDecodeError::ChecksumMismatch)
+    );
+
+    let dir = std::env::temp_dir().join(format!("zenui-vk-cache-{}", std::process::id()));
+    let path = dir.join("pipeline.zvpc");
+    persist_vk_cache_atomic(&path, uuid, &key, payload).expect("atomic persist");
+    let raw = std::fs::read(&path).expect("read persisted cache");
+    let (_, disk_payload) = decode_vk_cache_file(&raw, uuid, &key).expect("decode persisted");
+    assert_eq!(disk_payload, payload);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dynamic_rendering_and_synchronization2_enforce_aliasing_first_use() {
+    assert!(
+        plan_dynamic_attachment(LoadOp::<ClearColor>::Load, StoreOp::Store, false, true).is_err()
+    );
+    let cleared = plan_dynamic_attachment(
+        LoadOp::Clear(ClearColor::BLACK),
+        StoreOp::Store,
+        false,
+        true,
+    )
+    .expect("clear allowed after aliasing");
+    assert!(cleared.clear);
+    assert_eq!(cleared.layout, VulkanImageLayout::ColorAttachmentOptimal);
+
+    let bar = plan_state_barrier(ResourceState::RenderTarget, ResourceState::ShaderResource);
+    assert_eq!(bar.old_layout, VulkanImageLayout::ColorAttachmentOptimal);
+    assert_eq!(bar.new_layout, VulkanImageLayout::ShaderReadOnlyOptimal);
+
+    let alias = plan_aliasing_first_use(TransientFirstUseOp::Discard, ResourceState::RenderTarget)
+        .expect("aliasing transition");
+    assert_eq!(alias.old_layout, VulkanImageLayout::Undefined);
+    assert_eq!(alias.new_layout, VulkanImageLayout::ColorAttachmentOptimal);
+}
+
+#[test]
+fn wayland_negotiation_and_dmabuf_validation_degrade_safely() {
+    let full_wayland = WaylandProtocolCaps {
+        xdg_shell: true,
+        drm_syncobj_v1: true,
+        color_management_v1: true,
+        linux_dmabuf_v1: true,
+        vk_explicit_sync_ready: true,
+        x11_fallback_available: true,
+    };
+    let plan = negotiate_linux_presentation(
+        LinuxDisplayServer::Wayland,
+        full_wayland,
+        ColorSpace::LinearScRgb,
+    );
+    assert_eq!(plan.display_server, LinuxDisplayServer::Wayland);
+    assert!(plan.explicit_sync_enabled);
+    assert!(plan.dmabuf_import_enabled);
+    assert_eq!(plan.effective_color_space, ColorSpace::LinearScRgb);
+    assert_eq!(plan.effective_format, TextureFormat::Rgba16Float);
+
+    // 缺失 syncobj 与 color_management 时自动安全降级，绝不伪报
+    let minimal_wayland = WaylandProtocolCaps {
+        xdg_shell: true,
+        ..Default::default()
+    };
+    let deg = negotiate_linux_presentation(
+        LinuxDisplayServer::Wayland,
+        minimal_wayland,
+        ColorSpace::LinearScRgb,
+    );
+    assert_eq!(deg.display_server, LinuxDisplayServer::Wayland);
+    assert!(!deg.explicit_sync_enabled);
+    assert_eq!(deg.effective_color_space, ColorSpace::LegacySrgb8);
+    assert_eq!(deg.effective_format, TextureFormat::Bgra8Unorm);
+
+    // 缺失 xdg_shell 时回退至 X11 或无头
+    let x11_fallback = negotiate_linux_presentation(
+        LinuxDisplayServer::Wayland,
+        WaylandProtocolCaps {
+            x11_fallback_available: true,
+            ..Default::default()
+        },
+        ColorSpace::LegacySrgb8,
+    );
+    assert_eq!(x11_fallback.display_server, LinuxDisplayServer::X11);
+
+    assert_eq!(
+        drm_fourcc_to_texture_format(DRM_FORMAT_ARGB8888),
+        Some(TextureFormat::Bgra8Unorm)
+    );
+    assert_eq!(
+        drm_fourcc_to_texture_format(DRM_FORMAT_ABGR16161616F),
+        Some(TextureFormat::Rgba16Float)
+    );
+
+    let mut dmabuf = DmaBufSurfaceDesc {
+        width: 128,
+        height: 64,
+        drm_fourcc: DRM_FORMAT_ARGB8888,
+        drm_modifier: DRM_FORMAT_MOD_LINEAR,
+        planes: vec![DmaBufPlane {
+            offset: 0,
+            stride: 512,
+            fd_index: 0,
+        }],
+        color_space: ColorSpace::LegacySrgb8,
+        alpha_mode: ExternalAlphaMode::Premultiplied,
+        orientation: ExternalOrientation::TopLeft,
+        sync: ExternalSyncKind::SharedFence { value: 7 },
+    };
+    let ext = dmabuf.to_external_texture_desc().expect("valid dmabuf");
+    assert_eq!(ext.format, TextureFormat::Bgra8Unorm);
+    assert_eq!(ext.sync, ExternalSyncKind::SharedFence { value: 7 });
+
+    dmabuf.drm_modifier = DRM_FORMAT_MOD_INVALID;
+    assert!(dmabuf.to_external_texture_desc().is_err());
+    dmabuf.drm_modifier = DRM_FORMAT_MOD_LINEAR;
+    dmabuf.planes[0].stride = 100;
+    assert!(dmabuf.to_external_texture_desc().is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
+    use zenui_gpu::{
+        BufferDescriptor, BufferUsages, ClearColor, CommandRecorder, DeviceRequest,
+        LiveResourceCounts, RenderBackend, RenderDevice, TextureDescriptor, TextureUsages,
+        TextureViewDescriptor,
+    };
+
+    let backend = crate::VulkanBackend::new();
+    let Ok(dev) = backend.create_headless_device(&DeviceRequest::default()) else {
+        // CI runner without Vulkan 1.3 ICD / Lavapipe skips gracefully.
+        return;
+    };
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
+    assert_eq!(dev.adapter_info().backend, "Vulkan");
+    assert!(dev.capabilities().compute_shaders);
+    assert!(
+        !dev.wait_fence(999_999, 0)
+            .expect("unsignaled timeline fence")
+    );
+
+    // 缓冲读写 + 离屏纹理清屏与读回 + 零泄漏校验
+    let buf = dev
+        .create_buffer(&BufferDescriptor {
+            label: Some("vk smoke buf"),
+            size: 16,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        })
+        .expect("buf");
+    let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    dev.write_buffer(buf, 0, &src).expect("write");
+    let back = dev.readback_buffer(buf, 0, 16).expect("readback");
+    assert_eq!(back, src);
+
+    let tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("vk clear tex"),
+            4,
+            4,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        ))
+        .expect("tex");
+    let view = dev
+        .create_texture_view(tex, &TextureViewDescriptor::default())
+        .expect("view");
+    let mut rec = dev.create_command_recorder(Some("vk clear"));
+    rec.clear_resource(view, ClearColor::from_premul_rgba8([64, 128, 192, 255]));
+    dev.submit(dev.finish_recorder(rec)).expect("submit");
+    let pixels = dev
+        .readback_texture(
+            tex,
+            zenui_gpu::Extent3d::d2(4, 4),
+            TextureFormat::Rgba8Unorm,
+        )
+        .expect("readback_texture");
+    assert_eq!(pixels.pixel_4(0, 0), Some([64, 128, 192, 255]));
+
+    dev.destroy_texture_view(view);
+    dev.destroy_texture(tex);
+    dev.destroy_buffer(buf);
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
+}

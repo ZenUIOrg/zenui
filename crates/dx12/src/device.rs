@@ -1431,6 +1431,15 @@ impl RenderDevice for Dx12Device {
         self.readback_texture_impl(texture, extent, format)
     }
 
+    fn readback_buffer(
+        &self,
+        buffer: BufferId,
+        offset: u64,
+        size: u64,
+    ) -> Result<Vec<u8>, GpuError> {
+        self.readback_buffer_impl(buffer, offset, size)
+    }
+
     fn signal_and_wait_fence(&self, timeout_ms: u32) -> Result<bool, GpuError> {
         self.signal_and_wait_fence_impl(timeout_ms)
     }

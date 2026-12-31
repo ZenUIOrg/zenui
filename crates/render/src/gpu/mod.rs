@@ -19,6 +19,7 @@ pub(crate) mod filter_graph;
 mod filter_pipeline;
 mod filter_resources;
 mod filter_schedule;
+pub mod infinite_canvas;
 mod isolation_layer;
 mod mask_pipeline;
 mod native_dispatch;
