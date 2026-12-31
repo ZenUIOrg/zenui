@@ -824,6 +824,8 @@ fn stage5_infinite_canvas_zero_leak_and_error_guards() {
         );
         if expect_hit {
             assert_eq!(oracle, Some(88));
+        } else {
+            assert_eq!(oracle, None);
         }
         if px_x.is_nan() {
             assert_eq!(oracle, None);

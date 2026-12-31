@@ -7,8 +7,9 @@ use zenui_gpu::{
     BackendCapabilities, ColorSpaceSupportFlags, DeviceRequest, GpuAdapterInfo, GpuError,
 };
 
-use crate::native::{VkPipelineCachePersist, VulkanDeviceOptions};
+use crate::native::VulkanDeviceOptions;
 use crate::native_pipeline::load_initial_vk_pipeline_cache;
+use crate::native_resources::VkPipelineCachePersist;
 
 pub(crate) struct VulkanInitHandles {
     pub(crate) entry: ash::Entry,
@@ -23,6 +24,12 @@ pub(crate) struct VulkanInitHandles {
     pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
     pub(crate) min_ubo_align: u64,
     pub(crate) min_ssbo_align: u64,
+    pub(crate) max_buffer_size: u64,
+    pub(crate) max_uniform_buffer_range: u64,
+    pub(crate) max_vertex_input_bindings: usize,
+    pub(crate) max_vertex_input_stride: u64,
+    pub(crate) max_vertex_attr_offset: u64,
+    pub(crate) max_compute_workgroup_count: [u32; 3],
     pub(crate) adapter_info: GpuAdapterInfo,
     pub(crate) capabilities: BackendCapabilities,
     pub(crate) adapter_luid: Option<u64>,
@@ -247,6 +254,21 @@ pub(crate) fn init_vulkan_device_handles(
     };
     let min_ubo_align = props.limits.min_uniform_buffer_offset_alignment.max(1);
     let min_ssbo_align = props.limits.min_storage_buffer_offset_alignment.max(1);
+    let mut props13 = vk::PhysicalDeviceVulkan13Properties::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props13);
+    // SAFETY: 物理设备已通过 Vulkan 1.3 版本检查，查询扩展属性结构体链存活。
+    unsafe { instance.get_physical_device_properties2(pd, &mut props2) };
+    let max_buffer_size = if props13.max_buffer_size == 0 {
+        256 * 1024 * 1024
+    } else {
+        props13.max_buffer_size
+    };
+    let max_uniform_buffer_range = u64::from(props.limits.max_uniform_buffer_range).max(16_384);
+    let max_vertex_input_bindings = (props.limits.max_vertex_input_bindings as usize).clamp(1, 16);
+    let max_vertex_input_stride = u64::from(props.limits.max_vertex_input_binding_stride).max(2048);
+    let max_vertex_attr_offset =
+        u64::from(props.limits.max_vertex_input_attribute_offset).max(2047);
+    let max_compute_workgroup_count = props.limits.max_compute_work_group_count;
     let adapter_info = GpuAdapterInfo {
         name: dev_name,
         backend: String::from("Vulkan"),
@@ -285,6 +307,12 @@ pub(crate) fn init_vulkan_device_handles(
         mem_props,
         min_ubo_align,
         min_ssbo_align,
+        max_buffer_size,
+        max_uniform_buffer_range,
+        max_vertex_input_bindings,
+        max_vertex_input_stride,
+        max_vertex_attr_offset,
+        max_compute_workgroup_count,
         adapter_info,
         capabilities,
         adapter_luid,

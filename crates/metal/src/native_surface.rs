@@ -1,4 +1,4 @@
-//! CoreAnimation `CAMetalLayer` 原生呈现表面与 RAII 帧句柄（`#[cfg(target_os = "macos")]`）。
+//! CoreAnimation `CAMetalLayer` 原生呈现表面、RAII 帧句柄及同步纹理上传/读回辅助（`#[cfg(target_os = "macos")]`）。
 
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -18,16 +18,18 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use zenui_gpu::{
-    AcquireOutcome, BufferId, BufferUsages, ColorSpace, Extent3d, GpuError, PresentParams,
-    PsoCacheKey, PsoCachePolicy, ReadbackPixels, RenderDevice, RenderSurface, ShaderSourcePayload,
-    SurfaceConfig, TextureFormat, TextureId, TextureViewId,
+    AcquireOutcome, BufferId, ColorSpace, Extent3d, GpuError, PresentParams, PsoCacheKey,
+    PsoCachePolicy, ReadbackPixels, RenderDevice, RenderSurface, ShaderSourcePayload,
+    SurfaceConfig, TextureCopyOrigin, TextureDataLayout, TextureDimension, TextureFormat,
+    TextureId, TextureViewId, validate_readback_buffer, validate_readback_texture,
+    validate_write_texture_region,
 };
 
 use crate::abi::{validate_metallib_container, validate_msl_source};
 use crate::archive::{decode_archive_file, persist_archive_atomic, should_use_disk_archive};
 use crate::color::{CG_COLOR_SPACE_EXTENDED_LINEAR_SRGB, resolve_metal_layer_color_config};
 use crate::native::MetalDevice;
-use crate::native_conv::{to_mtl_pixel_format, validate_metal_texture_readback};
+use crate::native_conv::to_mtl_pixel_format;
 use crate::present_state::MetalSurfacePresentTracker;
 
 static NEXT_ARCHIVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -195,14 +197,21 @@ impl RenderSurface<MetalDevice> for MetalSurface {
     }
 
     fn configure(&mut self, device: &MetalDevice, config: SurfaceConfig) -> Result<(), GpuError> {
+        if config.width == 0 || config.height == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("MetalSurface dimensions must be > 0"),
+            });
+        }
         self.device = device.clone();
         let resolved = resolve_metal_layer_color_config(&config);
         self.layer.setDevice(Some(device.raw_device()));
         self.layer
             .setPixelFormat(to_mtl_pixel_format(resolved.format));
+        // 允许将 `PersistentTarget` 通过 `copy_texture_region` 直接 Blit 至交换链帧纹理。
+        self.layer.setFramebufferOnly(false);
         self.layer.setDrawableSize(CGSize {
-            width: f64::from(config.width.max(1)),
-            height: f64::from(config.height.max(1)),
+            width: f64::from(config.width),
+            height: f64::from(config.height),
         });
         self.layer
             .setWantsExtendedDynamicRangeContent(resolved.wants_edr);
@@ -252,8 +261,8 @@ impl RenderSurface<MetalDevice> for MetalSurface {
         mut frame: Self::Frame,
         _params: PresentParams<'_>,
     ) -> Result<(), GpuError> {
-        let cb = self.device.raw_queue().commandBuffer();
         frame.consumed = true;
+        let cb = self.device.raw_queue().commandBuffer();
         let Some(cb) = cb else {
             self.device.destroy_texture_view(frame.view_id);
             self.device.destroy_texture(frame.texture_id);
@@ -261,10 +270,13 @@ impl RenderSurface<MetalDevice> for MetalSurface {
                 message: String::from("Metal present commandBuffer nil"),
             });
         };
-        let base_drawable: &ProtocolObject<dyn MTLDrawable> =
-            ProtocolObject::from_ref(&*frame.drawable);
-        cb.presentDrawable(base_drawable);
-        cb.commit();
+        {
+            let _submit_guard = self.device.lock_queue_submit();
+            let base_drawable: &ProtocolObject<dyn MTLDrawable> =
+                ProtocolObject::from_ref(&*frame.drawable);
+            cb.presentDrawable(base_drawable);
+            cb.commit();
+        }
         self.device.destroy_texture_view(frame.view_id);
         self.device.destroy_texture(frame.texture_id);
         self.tracker.commit_presented(true);
@@ -277,6 +289,122 @@ impl RenderSurface<MetalDevice> for MetalSurface {
 }
 
 impl MetalDevice {
+    /// 通过临时共享暂存缓冲 + `MTLBlitCommandEncoder` 向 `MTLStorageMode::Private` 纹理写入区域。
+    pub(crate) fn write_texture_region_impl(
+        &self,
+        dst: TextureCopyOrigin,
+        data: &[u8],
+        layout: TextureDataLayout,
+        extent: Extent3d,
+    ) -> Result<(), GpuError> {
+        let Some((tex, meta)) = self.get_texture_meta(dst.texture) else {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!("unknown Metal texture {}", dst.texture.raw()),
+            });
+        };
+        let Some(tr) = validate_write_texture_region(&meta, dst, data.len(), layout, extent)?
+        else {
+            return Ok(());
+        };
+        let bpp = usize::try_from(meta.format.bytes_per_pixel()).unwrap_or(4);
+        let row_bytes = (extent.width as usize).checked_mul(bpp).ok_or_else(|| {
+            GpuError::InvalidDescriptor {
+                message: String::from("Metal write_texture_region row_bytes overflow"),
+            }
+        })?;
+        let staging_bpr = row_bytes
+            .checked_next_multiple_of(bpp.max(4))
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                message: String::from("Metal write_texture_region staging_bpr overflow"),
+            })?;
+        let staging_bpi = staging_bpr
+            .checked_mul(extent.height as usize)
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                message: String::from("Metal write_texture_region staging_bpi overflow"),
+            })?;
+        let staging_total = staging_bpi
+            .checked_mul(extent.depth_or_array_layers as usize)
+            .ok_or_else(|| GpuError::InvalidDescriptor {
+                message: String::from("Metal write_texture_region staging_total overflow"),
+            })?;
+        let staging = self
+            .raw_device()
+            .newBufferWithLength_options(
+                staging_total.max(4),
+                MTLResourceOptions::StorageModeShared,
+            )
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("Metal texture upload staging buffer alloc failed"),
+            })?;
+        {
+            let dst_ptr: NonNull<u8> = staging.contents().cast();
+            // SAFETY: `validate_write_texture_region` 已保证每个 `(z, y)` 行都在 `data` 边界内，
+            // 且 `staging` 长度为 `staging_total >= z*staging_bpi + y*staging_bpr + row_bytes`。
+            unsafe {
+                if staging_bpr != row_bytes {
+                    std::ptr::write_bytes(dst_ptr.as_ptr(), 0, staging_total);
+                }
+                for z in 0..(extent.depth_or_array_layers as usize) {
+                    for y in 0..(extent.height as usize) {
+                        let src_off = tr.start + z * tr.bytes_per_image + y * tr.bytes_per_row;
+                        let dst_off = z * staging_bpi + y * staging_bpr;
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr().add(src_off),
+                            dst_ptr.as_ptr().add(dst_off),
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+        }
+        let cb = self
+            .raw_queue()
+            .commandBuffer()
+            .ok_or_else(|| GpuError::Validation {
+                message: String::from("Metal write_texture_region commandBuffer nil"),
+            })?;
+        let blit = cb
+            .blitCommandEncoder()
+            .ok_or_else(|| GpuError::Validation {
+                message: String::from("Metal write_texture_region blitCommandEncoder nil"),
+            })?;
+        let src_bpi = if meta.dimension == TextureDimension::D3 {
+            staging_bpi
+        } else {
+            0
+        };
+        // SAFETY: `staging` 经 `staging_total` 边界校验，`tex` 区域经 `validate_write_texture_region` 校验。
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                &staging,
+                0,
+                staging_bpr,
+                src_bpi,
+                MTLSize {
+                    width: extent.width as usize,
+                    height: extent.height as usize,
+                    depth: extent.depth_or_array_layers as usize,
+                },
+                &tex,
+                0,
+                dst.mip_level as usize,
+                MTLOrigin {
+                    x: dst.origin.x as usize,
+                    y: dst.origin.y as usize,
+                    z: dst.origin.z as usize,
+                },
+            );
+        }
+        blit.endEncoding();
+        {
+            let guard = self.lock_queue_submit();
+            let fv = self.encode_signal_and_commit_locked(&guard, &cb)?;
+            self.retire_buffer_at_fence(fv, staging);
+        }
+        self.reclaim_retired_resources();
+        Ok(())
+    }
+
     pub(crate) fn readback_texture_impl(
         &self,
         texture: TextureId,
@@ -288,14 +416,8 @@ impl MetalDevice {
                 message: format!("unknown Metal texture {}", texture.raw()),
             });
         };
-        let (bytes_per_row, total) = validate_metal_texture_readback(
-            meta.size,
-            meta.format,
-            meta.dimension,
-            meta.usage,
-            extent,
-            format,
-        )?;
+        let (bytes_per_row, total_u64) = validate_readback_texture(&meta, extent, format)?;
+        let total = total_u64 as usize;
         let rb = self
             .raw_device()
             .newBufferWithLength_options(total.max(4), MTLResourceOptions::StorageModeShared)
@@ -313,7 +435,7 @@ impl MetalDevice {
             .ok_or_else(|| GpuError::ReadbackFailed {
                 message: String::from("Metal readback blitCommandEncoder nil"),
             })?;
-        // SAFETY: `validate_metal_texture_readback` 已校验源纹理与目标共享缓冲格式、范围和字节长度。
+        // SAFETY: `validate_readback_texture` 已校验源纹理与目标共享缓冲格式、范围和字节长度。
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                 &tex,
@@ -328,11 +450,14 @@ impl MetalDevice {
                 &rb,
                 0,
                 bytes_per_row as usize,
-                total,
+                0,
             );
         }
         blit.endEncoding();
-        cb.commit();
+        {
+            let _guard = self.lock_queue_submit();
+            cb.commit();
+        }
         cb.waitUntilCompleted();
         if cb.status() == MTLCommandBufferStatus::Error {
             return Err(GpuError::ReadbackFailed {
@@ -367,36 +492,31 @@ impl MetalDevice {
                 message: format!("unknown Metal buffer {}", buffer.raw()),
             });
         };
-        if !usage.contains(BufferUsages::COPY_SRC)
-            || !offset.is_multiple_of(4)
-            || !size.is_multiple_of(4)
-            || offset.checked_add(size).is_none_or(|e| e > buf_size)
-        {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!("invalid Metal readback_buffer slice {offset}..+{size}"),
-            });
-        }
-        let byte_len = usize::try_from(size).map_err(|_| GpuError::InvalidDescriptor {
-            message: format!("Metal readback_buffer size {size} exceeds usize"),
-        })?;
+        let byte_len = validate_readback_buffer(buf_size, usage, offset, size)?;
         if byte_len == 0 {
             return Ok(Vec::new());
         }
-        if !self.signal_and_wait_fence(10_000)? {
-            return Err(GpuError::ReadbackFailed {
-                message: String::from("Metal readback_buffer fence wait timed out"),
-            });
-        }
-        let mut out = vec![0u8; byte_len];
-        let src: NonNull<u8> = buf.contents().cast();
-        // SAFETY: 设备围栏已完成且 `offset..offset+size <= buf_size`，从共享缓冲拷贝安全。
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                src.as_ptr().add(offset as usize),
-                out.as_mut_ptr(),
-                byte_len,
-            );
-        }
+        let out = {
+            let _guard = self.lock_queue_submit();
+            let last_fence = self.last_signaled_fence();
+            if last_fence > 0 && !self.wait_fence_raw(last_fence, 10_000)? {
+                return Err(GpuError::ReadbackFailed {
+                    message: String::from("Metal readback_buffer fence wait timed out"),
+                });
+            }
+            let mut dst = vec![0u8; byte_len];
+            let src: NonNull<u8> = buf.contents().cast();
+            // SAFETY: 设备围栏已完成且持有 `queue_submit_lock`，`offset..offset+byte_len <= buf_size`，拷贝安全。
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(offset as usize),
+                    dst.as_mut_ptr(),
+                    byte_len,
+                );
+            }
+            dst
+        };
+        self.reclaim_retired_resources();
         Ok(out)
     }
 }

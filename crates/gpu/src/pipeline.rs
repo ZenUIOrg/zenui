@@ -429,6 +429,19 @@ pub enum VertexFormat {
     Unorm8x4,
 }
 
+impl VertexFormat {
+    /// 返回单个属性元素的字节宽度。
+    #[must_use]
+    pub const fn byte_size(self) -> u64 {
+        match self {
+            Self::Uint32 | Self::Unorm8x4 => 4,
+            Self::Float32x2 | Self::Uint32x2 => 8,
+            Self::Float32x3 => 12,
+            Self::Float32x4 | Self::Uint32x4 => 16,
+        }
+    }
+}
+
 /// 顶点缓冲步进模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VertexStepMode {

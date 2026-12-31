@@ -26,6 +26,8 @@ mod native_pipeline;
 mod native_recorder;
 #[cfg(target_os = "linux")]
 mod native_recorder_pass;
+#[cfg(target_os = "linux")]
+mod native_resources;
 
 #[cfg(test)]
 mod tests;

@@ -2,20 +2,29 @@
 //!
 //! 关键不变量：
 //! - Vulkan 禁止在 `vkCmdBeginRendering` 与 `vkCmdEndRendering` 之间执行图像布局转换；
-//! - 本模块在 `end_render_pass()` 统一完成 RTV+SRV 并发冲突检查、推常量边界检查、全部采样纹理与
-//!   附件前置布局转换、默认视口/剪裁初始化以及命令重放。
+//! - 本模块在 `end_render_pass()` 统一完成全部采样纹理前置布局转换、附件布局转换、默认视口/剪裁设置
+//!   以及已校验渲染命令的顺序重放；通道内所有引用的句柄均已通过 `Arc` 钉扎在录制器中。
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 use ash::vk;
 use zenui_gpu::{
-    ClearColor, IndexFormat, LoadOp, RectU32, StoreOp, TextureFormat, TextureId, ViewportRect,
+    AliasingBarrier, BarrierResource, ClearColor, IndexFormat, LoadOp, RectU32, ResourceBarrier,
+    ResourceState, StoreOp, TargetOpacityClass, TextureFormat, TextureId, TextureUsages,
+    TextureViewId, ViewportRect,
 };
 
-use crate::native::VkBindGroupEntry;
-use crate::native_conv::{to_vk_image_aspect, to_vk_index_type, to_vk_load_op, to_vk_store_op};
-use crate::native_recorder::VulkanCommandRecorder;
+use crate::dynamic_rendering::{plan_aliasing_first_use, plan_state_barrier};
+use crate::native_conv::{
+    to_vk_access_mask2, to_vk_image_aspect, to_vk_image_layout, to_vk_index_type, to_vk_load_op,
+    to_vk_stage_mask2, to_vk_store_op,
+};
+use crate::native_recorder::{ActiveVulkanPass, VulkanCommandRecorder};
+use crate::native_resources::{
+    VkBindGroupObj, VkImageObj, VkImageViewObj, VkPinnedResource, VkPipelineObj,
+};
 
 pub(crate) struct ImageTransitionParams {
     pub(crate) image: vk::Image,
@@ -30,68 +39,23 @@ pub(crate) struct ImageTransitionParams {
 
 pub(crate) struct DeferredColorAtt {
     pub(crate) tex_id: TextureId,
-    pub(crate) image: vk::Image,
-    pub(crate) view: vk::ImageView,
-    pub(crate) format: TextureFormat,
+    pub(crate) view_obj: Arc<VkImageViewObj>,
     pub(crate) load_op: LoadOp<ClearColor>,
     pub(crate) store_op: StoreOp,
 }
 
 pub(crate) struct DeferredDepthAtt {
     pub(crate) tex_id: TextureId,
-    pub(crate) image: vk::Image,
-    pub(crate) view: vk::ImageView,
-    pub(crate) format: TextureFormat,
+    pub(crate) view_obj: Arc<VkImageViewObj>,
     pub(crate) load_op: LoadOp<f32>,
     pub(crate) store_op: StoreOp,
 }
 
-pub(crate) struct PendingPushConstants {
-    buf: [u8; 128],
-    len: usize,
-}
-
-impl PendingPushConstants {
-    pub(crate) const fn new() -> Self {
-        Self {
-            buf: [0u8; 128],
-            len: 0,
-        }
-    }
-
-    pub(crate) fn write(&mut self, offset_bytes: u32, data: &[u8]) {
-        let start = offset_bytes as usize;
-        let end = start + data.len();
-        if end <= self.buf.len() {
-            self.buf[start..end].copy_from_slice(data);
-            self.len = self.len.max(end);
-        }
-    }
-
-    pub(crate) const fn len(&self) -> usize {
-        self.len
-    }
-
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.buf = [0u8; 128];
-        self.len = 0;
-    }
-}
-
 pub(crate) enum RecordedRenderCmd {
-    SetPipeline {
-        pipeline: vk::Pipeline,
-        layout: vk::PipelineLayout,
-        root_constants_bytes: u32,
-        set_layout_count: usize,
-    },
+    SetPipeline(Arc<VkPipelineObj>),
     SetBindSlots {
         group: u32,
-        entry: VkBindGroupEntry,
+        entry: Arc<VkBindGroupObj>,
         dyn_offsets: Vec<u32>,
     },
     SetVertexBuffer {
@@ -124,9 +88,15 @@ pub(crate) enum RecordedRenderCmd {
 pub(crate) struct ActiveVkRenderPass {
     pub(crate) color_atts: Vec<DeferredColorAtt>,
     pub(crate) depth_att: Option<DeferredDepthAtt>,
+    pub(crate) color_formats: Vec<TextureFormat>,
+    pub(crate) depth_format: Option<TextureFormat>,
+    pub(crate) attachment_tex_ids: HashSet<TextureId>,
+    pub(crate) opacity_class: TargetOpacityClass,
     pub(crate) render_extent: vk::Extent2D,
+    pub(crate) bound_pipeline: Option<Arc<VkPipelineObj>>,
+    pub(crate) bound_vb_mask: u16,
+    pub(crate) bound_index: Option<(IndexFormat, u64)>,
     pub(crate) cmds: Vec<RecordedRenderCmd>,
-    pub(crate) has_pipeline: bool,
 }
 
 pub(crate) fn bind_sets_now(
@@ -141,7 +111,7 @@ pub(crate) fn bind_sets_now(
         let Some((set, dyn_offs)) = slot else {
             continue;
         };
-        // SAFETY: 命令缓冲处于录制态，管线布局与描述符集均有效且 `group < set_layout_count`、动态偏移数量已校验。
+        // SAFETY: 命令缓冲处于录制态，管线布局与描述符集均有效且 `group < set_layout_count`、动态偏移数量与边界已校验。
         unsafe {
             dev.cmd_bind_descriptor_sets(cb, bind_point, layout, group as u32, &[*set], dyn_offs);
         }
@@ -167,7 +137,7 @@ impl VulkanCommandRecorder {
             });
         let barriers = [barrier];
         let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
-        // SAFETY: 命令缓冲录制中且位于渲染通道外部，图像句柄有效。
+        // SAFETY: 命令缓冲录制中且位于渲染通道外部，图像句柄经 `Arc` 钉扎存活。
         unsafe {
             self.device.raw_device().cmd_pipeline_barrier2(cb, &dep);
         }
@@ -202,109 +172,58 @@ impl VulkanCommandRecorder {
             return;
         };
 
-        // 1) 精确回放绑定槽位与推常量边界，仅收集当前管线布局范围内被 `Draw`/`DrawIndexed` 消费的采样纹理并校验 RTV+SRV 冲突
-        let mut sim_groups: [Option<Vec<TextureId>>; 8] = std::array::from_fn(|_| None);
-        let mut sim_pc_max: Option<u32> = None;
+        // 1) 收集当前通道全部实际绘制命令消费的采样纹理（RTV+SRV 冲突已在 draw/draw_indexed 实时拦截）
+        let mut sim_groups: [Option<Vec<(TextureId, Arc<VkImageObj>)>>; 8] =
+            std::array::from_fn(|_| None);
         let mut sim_set_count: usize = 0;
-        let mut sim_pending_pc_end: u32 = 0;
-        let mut sampled_textures = Vec::new();
+        let mut sampled_textures: Vec<(TextureId, Arc<VkImageObj>)> = Vec::new();
         for cmd in &rp.cmds {
             match cmd {
-                RecordedRenderCmd::SetPipeline {
-                    root_constants_bytes,
-                    set_layout_count,
-                    ..
-                } => {
-                    if sim_pending_pc_end > 0 && sim_pending_pc_end > *root_constants_bytes {
-                        self.latch_invalid(format!(
-                            "Vulkan render push constants 0..{sim_pending_pc_end} exceed pipeline range {root_constants_bytes}"
-                        ));
-                        return;
-                    }
-                    sim_pending_pc_end = 0;
-                    sim_pc_max = Some(*root_constants_bytes);
-                    sim_set_count = *set_layout_count;
-                }
-                RecordedRenderCmd::SetRootConstants { offset_bytes, data } => {
-                    let len = data.len() as u32;
-                    let Some(end) = offset_bytes.checked_add(len) else {
-                        self.latch_invalid("Vulkan render push constants offset overflow");
-                        return;
-                    };
-                    if let Some(max_pc) = sim_pc_max {
-                        if end > max_pc {
-                            self.latch_invalid(format!(
-                                "Vulkan render push constants {offset_bytes}..+{len} exceed pipeline range {max_pc}"
-                            ));
-                            return;
-                        }
-                    } else {
-                        sim_pending_pc_end = sim_pending_pc_end.max(end);
-                    }
+                RecordedRenderCmd::SetPipeline(pipe) => {
+                    sim_set_count = pipe.group_layout_fingerprints.len();
                 }
                 RecordedRenderCmd::SetBindSlots { group, entry, .. } => {
                     sim_groups[*group as usize] = Some(entry.sampled_textures.clone());
                 }
                 RecordedRenderCmd::Draw { .. } | RecordedRenderCmd::DrawIndexed { .. } => {
                     for slot in sim_groups.iter().take(sim_set_count).flatten() {
-                        sampled_textures.extend_from_slice(slot);
+                        sampled_textures.extend(slot.iter().cloned());
                     }
                 }
                 _ => {}
             }
         }
-        let mut att_tex_ids = HashSet::with_capacity(rp.color_atts.len() + 1);
-        for c in &rp.color_atts {
-            att_tex_ids.insert(c.tex_id);
-        }
-        if let Some(ref d) = rp.depth_att {
-            att_tex_ids.insert(d.tex_id);
-        }
-        for &tex_id in &sampled_textures {
-            if att_tex_ids.contains(&tex_id) {
-                self.latch_invalid(format!(
-                    "Vulkan render pass samples and writes texture {} simultaneously",
-                    tex_id.raw()
-                ));
-                return;
-            }
-        }
 
         // 2) 在 `cmd_begin_rendering` 前批量完成所有采样纹理至 `SHADER_READ_ONLY_OPTIMAL` 的布局转换
         let mut transitioned = HashSet::with_capacity(sampled_textures.len());
-        for tex_id in sampled_textures {
+        for (tex_id, img_obj) in sampled_textures {
             if !transitioned.insert(tex_id) {
                 continue;
             }
-            if let Some((image, meta, dev_lay)) = self.device.get_image_full_details(tex_id) {
-                let cur_lay = self.current_layout(tex_id, dev_lay);
-                if cur_lay != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
-                    self.transition_image(
-                        cb,
-                        &ImageTransitionParams {
-                            image,
-                            aspect: to_vk_image_aspect(meta.format),
-                            old_layout: cur_lay,
-                            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-                            src_access: vk::AccessFlags2::MEMORY_WRITE,
-                            dst_stage: vk::PipelineStageFlags2::ALL_GRAPHICS,
-                            dst_access: vk::AccessFlags2::SHADER_READ,
-                        },
-                    );
-                    self.set_local_layout(tex_id, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-                }
+            let cur_lay = self.current_layout(tex_id, &img_obj);
+            if cur_lay != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+                self.transition_image(
+                    cb,
+                    &ImageTransitionParams {
+                        image: img_obj.image,
+                        aspect: to_vk_image_aspect(img_obj.meta.format),
+                        old_layout: cur_lay,
+                        new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                        src_access: vk::AccessFlags2::MEMORY_WRITE,
+                        dst_stage: vk::PipelineStageFlags2::ALL_GRAPHICS,
+                        dst_access: vk::AccessFlags2::SHADER_READ,
+                    },
+                );
+                self.set_local_layout(tex_id, img_obj, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
             }
         }
 
-        // 3) 在通道前转换全部颜色与深度附件布局并构造 Dynamic Rendering 附件描述
+        // 3) 转换全部颜色与深度附件布局并构造 Dynamic Rendering 附件描述
         let mut vk_color_atts = Vec::with_capacity(rp.color_atts.len());
         for att in &rp.color_atts {
-            let dev_lay = self
-                .device
-                .get_image_full_details(att.tex_id)
-                .map_or(vk::ImageLayout::UNDEFINED, |(_, _, l)| l);
-            let cur_lay = self.current_layout(att.tex_id, dev_lay);
+            let img_obj = &att.view_obj.image;
+            let cur_lay = self.current_layout(att.tex_id, img_obj);
             let old_layout = if matches!(att.load_op, LoadOp::Load) {
                 cur_lay
             } else {
@@ -314,8 +233,8 @@ impl VulkanCommandRecorder {
             self.transition_image(
                 cb,
                 &ImageTransitionParams {
-                    image: att.image,
-                    aspect: to_vk_image_aspect(att.format),
+                    image: img_obj.image,
+                    aspect: to_vk_image_aspect(img_obj.meta.format),
                     old_layout,
                     new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -325,7 +244,11 @@ impl VulkanCommandRecorder {
                         | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                 },
             );
-            self.set_local_layout(att.tex_id, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            self.set_local_layout(
+                att.tex_id,
+                img_obj.clone(),
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            );
             let clear = match att.load_op {
                 LoadOp::Clear(c) => vk::ClearValue {
                     color: vk::ClearColorValue {
@@ -336,7 +259,7 @@ impl VulkanCommandRecorder {
             };
             vk_color_atts.push(
                 vk::RenderingAttachmentInfo::default()
-                    .image_view(att.view)
+                    .image_view(att.view_obj.view)
                     .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                     .load_op(to_vk_load_op(att.load_op))
                     .store_op(to_vk_store_op(att.store_op))
@@ -345,11 +268,8 @@ impl VulkanCommandRecorder {
         }
 
         let vk_depth_att = rp.depth_att.as_ref().map(|da| {
-            let dev_lay = self
-                .device
-                .get_image_full_details(da.tex_id)
-                .map_or(vk::ImageLayout::UNDEFINED, |(_, _, l)| l);
-            let cur_lay = self.current_layout(da.tex_id, dev_lay);
+            let img_obj = &da.view_obj.image;
+            let cur_lay = self.current_layout(da.tex_id, img_obj);
             let old_layout = if matches!(da.load_op, LoadOp::Load) {
                 cur_lay
             } else {
@@ -359,8 +279,8 @@ impl VulkanCommandRecorder {
             self.transition_image(
                 cb,
                 &ImageTransitionParams {
-                    image: da.image,
-                    aspect: to_vk_image_aspect(da.format),
+                    image: img_obj.image,
+                    aspect: to_vk_image_aspect(img_obj.meta.format),
                     old_layout,
                     new_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -371,28 +291,29 @@ impl VulkanCommandRecorder {
                         | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
                 },
             );
-            self.set_local_layout(da.tex_id, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            self.set_local_layout(
+                da.tex_id,
+                img_obj.clone(),
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            );
             let clear = match da.load_op {
                 LoadOp::Clear(d) => vk::ClearValue {
                     depth_stencil: vk::ClearDepthStencilValue {
-                        depth: d,
+                        depth: d.clamp(0.0, 1.0),
                         stencil: 0,
                     },
                 },
                 _ => vk::ClearValue::default(),
             };
             vk::RenderingAttachmentInfo::default()
-                .image_view(da.view)
+                .image_view(da.view_obj.view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 .load_op(to_vk_load_op(da.load_op))
                 .store_op(to_vk_store_op(da.store_op))
                 .clear_value(clear)
         });
 
-        let extent = vk::Extent2D {
-            width: rp.render_extent.width.max(1),
-            height: rp.render_extent.height.max(1),
-        };
+        let extent = rp.render_extent;
         let mut info = vk::RenderingInfo::default()
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
@@ -425,35 +346,19 @@ impl VulkanCommandRecorder {
         }
 
         // 4) 重放通道内全部已校验命令
-        let mut cur_pipeline: Option<(vk::PipelineLayout, u32, usize)> = None;
-        let mut pending_push = PendingPushConstants::new();
+        let mut cur_pipeline: Option<(vk::PipelineLayout, usize)> = None;
         let mut pending_sets: [Option<(vk::DescriptorSet, Vec<u32>)>; 8] =
             std::array::from_fn(|_| None);
         let mut sets_dirty = true;
 
         for cmd in rp.cmds {
             match cmd {
-                RecordedRenderCmd::SetPipeline {
-                    pipeline,
-                    layout,
-                    root_constants_bytes,
-                    set_layout_count,
-                } => {
-                    // SAFETY: 位于动态渲染通道内，管线与管线布局有效，前置推常量范围已在步骤 1 校验。
+                RecordedRenderCmd::SetPipeline(pipe) => {
+                    // SAFETY: 位于动态渲染通道内，管线经 `Arc` 钉扎存活。
                     unsafe {
-                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                        if pending_push.len() > 0 {
-                            dev.cmd_push_constants(
-                                cb,
-                                layout,
-                                vk::ShaderStageFlags::ALL_GRAPHICS,
-                                0,
-                                pending_push.as_slice(),
-                            );
-                            pending_push.clear();
-                        }
+                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipe.pipeline);
                     }
-                    cur_pipeline = Some((layout, root_constants_bytes, set_layout_count));
+                    cur_pipeline = Some((pipe.layout, pipe.group_layout_fingerprints.len()));
                     sets_dirty = true;
                 }
                 RecordedRenderCmd::SetBindSlots {
@@ -469,7 +374,7 @@ impl VulkanCommandRecorder {
                     buffer,
                     offset,
                 } => {
-                    // SAFETY: 顶点缓冲有效且已校验偏移界限。
+                    // SAFETY: 顶点缓冲经 `Arc` 钉扎存活，槽位、4 字节对齐与范围均已校验。
                     unsafe {
                         dev.cmd_bind_vertex_buffers(cb, slot, &[buffer], &[offset]);
                     }
@@ -479,14 +384,14 @@ impl VulkanCommandRecorder {
                     format,
                     offset,
                 } => {
-                    // SAFETY: 索引缓冲有效且已校验偏移界限。
+                    // SAFETY: 索引缓冲经 `Arc` 钉扎存活，元素对齐与范围均已校验。
                     unsafe {
                         dev.cmd_bind_index_buffer(cb, buffer, offset, to_vk_index_type(format));
                     }
                 }
                 RecordedRenderCmd::SetRootConstants { offset_bytes, data } => {
-                    if let Some((layout, _, _)) = cur_pipeline {
-                        // SAFETY: 步骤 1 已校验偏移与长度 4 字节对齐且在当前管线推常量上限内。
+                    if let Some((layout, _)) = cur_pipeline {
+                        // SAFETY: 已在录制期校验当前已绑定管线且区间在推常量上限内并 4 字节对齐。
                         unsafe {
                             dev.cmd_push_constants(
                                 cb,
@@ -496,8 +401,6 @@ impl VulkanCommandRecorder {
                                 &data,
                             );
                         }
-                    } else {
-                        pending_push.write(offset_bytes, &data);
                     }
                 }
                 RecordedRenderCmd::SetScissor(rect) => {
@@ -511,7 +414,7 @@ impl VulkanCommandRecorder {
                             height: rect.height,
                         },
                     };
-                    // SAFETY: 图形管线已启用动态剪裁状态。
+                    // SAFETY: 剪裁矩形已校验落在渲染区域内。
                     unsafe {
                         dev.cmd_set_scissor(cb, 0, &[scissor]);
                     }
@@ -525,7 +428,7 @@ impl VulkanCommandRecorder {
                         min_depth: viewport.min_depth,
                         max_depth: viewport.max_depth,
                     };
-                    // SAFETY: 图形管线已启用动态视口状态。
+                    // SAFETY: 视口参数已通过有限性、正尺寸与深度区间校验。
                     unsafe {
                         dev.cmd_set_viewport(cb, 0, &[vp]);
                     }
@@ -534,7 +437,7 @@ impl VulkanCommandRecorder {
                     vertices,
                     instances,
                 } => {
-                    if let Some((layout, _, set_layout_count)) = cur_pipeline {
+                    if let Some((layout, set_layout_count)) = cur_pipeline {
                         if sets_dirty {
                             bind_sets_now(
                                 dev,
@@ -546,7 +449,7 @@ impl VulkanCommandRecorder {
                             );
                             sets_dirty = false;
                         }
-                        // SAFETY: 图形管线与描述符集均已绑定。
+                        // SAFETY: 图形管线、顶点缓冲与兼容描述符集均已校验绑定。
                         unsafe {
                             dev.cmd_draw(
                                 cb,
@@ -563,7 +466,7 @@ impl VulkanCommandRecorder {
                     base_vertex,
                     instances,
                 } => {
-                    if let Some((layout, _, set_layout_count)) = cur_pipeline {
+                    if let Some((layout, set_layout_count)) = cur_pipeline {
                         if sets_dirty {
                             bind_sets_now(
                                 dev,
@@ -575,7 +478,7 @@ impl VulkanCommandRecorder {
                             );
                             sets_dirty = false;
                         }
-                        // SAFETY: 图形管线、描述符集与索引缓冲均已绑定。
+                        // SAFETY: 图形管线、顶点/索引缓冲、索引越界与兼容描述符集均已校验通过。
                         unsafe {
                             dev.cmd_draw_indexed(
                                 cb,
@@ -594,6 +497,322 @@ impl VulkanCommandRecorder {
         // SAFETY: 与上方 `cmd_begin_rendering` 严格配对。
         unsafe {
             dev.cmd_end_rendering(cb);
+        }
+    }
+
+    pub(crate) fn clear_resource_impl(&mut self, view: TextureViewId, color: ClearColor) {
+        if self.error.is_some() {
+            return;
+        }
+        if !matches!(self.active_pass, ActiveVulkanPass::None) {
+            self.latch_invalid("clear_resource cannot run inside an active pass");
+            return;
+        }
+        let (Some(view_obj), Some(cb)) = (self.device.get_image_view(view), self.cmd_buf) else {
+            self.latch_invalid("clear_resource unknown view");
+            return;
+        };
+        if self.device.get_image(view_obj.texture_id).is_none() {
+            self.latch_invalid("clear_resource view references destroyed texture");
+            return;
+        }
+        let img_obj = view_obj.image.clone();
+        if !img_obj
+            .meta
+            .usage
+            .contains(TextureUsages::RENDER_ATTACHMENT)
+        {
+            self.latch_invalid("clear_resource target lacks RENDER_ATTACHMENT usage");
+            return;
+        }
+        if img_obj.meta.format.is_depth() {
+            let d = color.r as f32;
+            if !d.is_finite() || !(0.0..=1.0).contains(&d) {
+                self.latch_invalid("clear_resource depth value must be finite in [0.0, 1.0]");
+                return;
+            }
+        }
+        let tex_id = view_obj.texture_id;
+        let prev_lay = self.current_layout(tex_id, &img_obj);
+        let aspect = to_vk_image_aspect(img_obj.meta.format);
+        self.transition_image(
+            cb,
+            &ImageTransitionParams {
+                image: img_obj.image,
+                aspect,
+                old_layout: prev_lay,
+                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                src_access: vk::AccessFlags2::MEMORY_WRITE,
+                dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+                dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+            },
+        );
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        if img_obj.meta.format.is_depth() {
+            let depth_val = vk::ClearDepthStencilValue {
+                depth: color.r as f32,
+                stencil: 0,
+            };
+            // SAFETY: 深度图像经 `Arc` 钉扎存活，已转至 `TRANSFER_DST_OPTIMAL` 且深度值在 `[0, 1]`。
+            unsafe {
+                self.device.raw_device().cmd_clear_depth_stencil_image(
+                    cb,
+                    img_obj.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &depth_val,
+                    &[range],
+                );
+            }
+        } else {
+            let clear = vk::ClearColorValue {
+                float32: [
+                    color.r as f32,
+                    color.g as f32,
+                    color.b as f32,
+                    color.a as f32,
+                ],
+            };
+            // SAFETY: 颜色图像经 `Arc` 钉扎存活，已转至 `TRANSFER_DST_OPTIMAL` 且位于通道外部。
+            unsafe {
+                self.device.raw_device().cmd_clear_color_image(
+                    cb,
+                    img_obj.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
+        }
+        self.pending_aliasing_init.remove(&tex_id.raw());
+        self.set_local_layout(tex_id, img_obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        self.kept_alive.push(VkPinnedResource::ImageView(view_obj));
+    }
+
+    pub(crate) fn resource_barrier_impl(&mut self, barriers: &[ResourceBarrier]) {
+        if self.error.is_some() {
+            return;
+        }
+        if !matches!(self.active_pass, ActiveVulkanPass::None) {
+            self.latch_invalid("resource_barrier cannot run inside an active pass");
+            return;
+        }
+        if barriers.is_empty() {
+            return;
+        }
+        let Some(cb) = self.cmd_buf else {
+            return;
+        };
+        let mut resolved = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            let plan = plan_state_barrier(b.before, b.after);
+            let src_stage = to_vk_stage_mask2(plan.src_stage);
+            let src_access = to_vk_access_mask2(plan.src_access);
+            let dst_stage = to_vk_stage_mask2(plan.dst_stage);
+            let dst_access = to_vk_access_mask2(plan.dst_access);
+            match b.resource {
+                BarrierResource::Texture(tex_id) => {
+                    let Some(img_obj) = self.device.get_image(tex_id) else {
+                        self.latch_invalid(format!(
+                            "resource_barrier unknown Vulkan texture {}",
+                            tex_id.raw()
+                        ));
+                        return;
+                    };
+                    let mut new_lay = to_vk_image_layout(plan.new_layout);
+                    // 无头设备未启用 `VK_KHR_swapchain`，绝不下发 `PRESENT_SRC_KHR` 布局。
+                    if new_lay == vk::ImageLayout::PRESENT_SRC_KHR {
+                        new_lay = vk::ImageLayout::GENERAL;
+                    }
+                    let usage = img_obj.meta.usage;
+                    let layout_ok = match new_lay {
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => {
+                            !img_obj.meta.format.is_depth()
+                                && usage.contains(TextureUsages::RENDER_ATTACHMENT)
+                        }
+                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => {
+                            img_obj.meta.format.is_depth()
+                                && usage.contains(TextureUsages::RENDER_ATTACHMENT)
+                        }
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                            usage.contains(TextureUsages::TEXTURE_BINDING)
+                        }
+                        _ => true,
+                    };
+                    if !layout_ok {
+                        self.latch_invalid(format!(
+                            "resource_barrier target state {:?} incompatible with texture {} usage",
+                            b.after,
+                            tex_id.raw()
+                        ));
+                        return;
+                    }
+                    resolved.push((
+                        src_stage,
+                        src_access,
+                        dst_stage,
+                        dst_access,
+                        Some((tex_id, img_obj, new_lay)),
+                        None,
+                    ));
+                }
+                BarrierResource::Buffer(buf_id) => {
+                    let Some(buf_obj) = self.device.get_buffer(buf_id) else {
+                        self.latch_invalid(format!(
+                            "resource_barrier unknown Vulkan buffer {}",
+                            buf_id.raw()
+                        ));
+                        return;
+                    };
+                    resolved.push((
+                        src_stage,
+                        src_access,
+                        dst_stage,
+                        dst_access,
+                        None,
+                        Some(buf_obj),
+                    ));
+                }
+            }
+        }
+        let mut img_barriers = Vec::new();
+        let mut buf_barriers = Vec::new();
+        for (src_stage, src_access, dst_stage, dst_access, tex_opt, buf_opt) in resolved {
+            if let Some((tex_id, img_obj, new_lay)) = tex_opt {
+                let cur_lay = self.current_layout(tex_id, &img_obj);
+                img_barriers.push(
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(src_stage)
+                        .src_access_mask(src_access)
+                        .dst_stage_mask(dst_stage)
+                        .dst_access_mask(dst_access)
+                        .old_layout(cur_lay)
+                        .new_layout(new_lay)
+                        .image(img_obj.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: to_vk_image_aspect(img_obj.meta.format),
+                            base_mip_level: 0,
+                            level_count: vk::REMAINING_MIP_LEVELS,
+                            base_array_layer: 0,
+                            layer_count: vk::REMAINING_ARRAY_LAYERS,
+                        }),
+                );
+                self.set_local_layout(tex_id, img_obj.clone(), new_lay);
+                self.kept_alive.push(VkPinnedResource::Image(img_obj));
+            }
+            if let Some(buf_obj) = buf_opt {
+                buf_barriers.push(
+                    vk::BufferMemoryBarrier2::default()
+                        .src_stage_mask(src_stage)
+                        .src_access_mask(src_access)
+                        .dst_stage_mask(dst_stage)
+                        .dst_access_mask(dst_access)
+                        .buffer(buf_obj.buffer)
+                        .offset(0)
+                        .size(vk::WHOLE_SIZE),
+                );
+                self.kept_alive.push(VkPinnedResource::Buffer(buf_obj));
+            }
+        }
+        if !img_barriers.is_empty() || !buf_barriers.is_empty() {
+            let dep = vk::DependencyInfo::default()
+                .image_memory_barriers(&img_barriers)
+                .buffer_memory_barriers(&buf_barriers);
+            // SAFETY: 所有句柄经 `Arc` 钉扎存活，目标布局已校验合法，命令缓冲处于通道外部。
+            unsafe {
+                self.device.raw_device().cmd_pipeline_barrier2(cb, &dep);
+            }
+        }
+    }
+
+    pub(crate) fn aliasing_barrier_impl(&mut self, barriers: &[AliasingBarrier]) {
+        if self.error.is_some() {
+            return;
+        }
+        if !matches!(self.active_pass, ActiveVulkanPass::None) {
+            self.latch_invalid("aliasing_barrier cannot run inside an active pass");
+            return;
+        }
+        if barriers.is_empty() {
+            return;
+        }
+        let Some(cb) = self.cmd_buf else {
+            return;
+        };
+        let mut img_barriers = Vec::with_capacity(barriers.len());
+        let mut pending = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            if let Some(before_id) = b.before
+                && self.device.get_image(before_id).is_none()
+            {
+                self.latch_invalid(format!(
+                    "aliasing_barrier unknown before Vulkan texture {}",
+                    before_id.raw()
+                ));
+                return;
+            }
+            let Some(img_obj) = self.device.get_image(b.after) else {
+                self.latch_invalid(format!(
+                    "aliasing_barrier unknown Vulkan texture {}",
+                    b.after.raw()
+                ));
+                return;
+            };
+            let dst_state = if !img_obj
+                .meta
+                .usage
+                .contains(TextureUsages::RENDER_ATTACHMENT)
+            {
+                ResourceState::Common
+            } else if img_obj.meta.format.is_depth() {
+                ResourceState::DepthWrite
+            } else {
+                ResourceState::RenderTarget
+            };
+            let plan = match plan_aliasing_first_use(b.first_use, dst_state) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.latch_err(err);
+                    return;
+                }
+            };
+            let new_lay = to_vk_image_layout(plan.new_layout);
+            img_barriers.push(
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(to_vk_stage_mask2(plan.src_stage))
+                    .src_access_mask(to_vk_access_mask2(plan.src_access))
+                    .dst_stage_mask(to_vk_stage_mask2(plan.dst_stage))
+                    .dst_access_mask(to_vk_access_mask2(plan.dst_access))
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(new_lay)
+                    .image(img_obj.image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: to_vk_image_aspect(img_obj.meta.format),
+                        base_mip_level: 0,
+                        level_count: vk::REMAINING_MIP_LEVELS,
+                        base_array_layer: 0,
+                        layer_count: vk::REMAINING_ARRAY_LAYERS,
+                    }),
+            );
+            pending.push((b.after, img_obj, new_lay));
+        }
+        for (tex_id, img_obj, new_lay) in pending {
+            self.set_local_layout(tex_id, img_obj.clone(), new_lay);
+            self.pending_aliasing_init.insert(tex_id.raw());
+            self.kept_alive.push(VkPinnedResource::Image(img_obj));
+        }
+        if !img_barriers.is_empty() {
+            let dep = vk::DependencyInfo::default().image_memory_barriers(&img_barriers);
+            // SAFETY: 别名目标图像经 `Arc` 钉扎存活，强制从 `UNDEFINED` 丢弃旧元数据且位于通道外。
+            unsafe {
+                self.device.raw_device().cmd_pipeline_barrier2(cb, &dep);
+            }
         }
     }
 }

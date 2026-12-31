@@ -1,26 +1,31 @@
-//! Linux Vulkan 1.3 描述符集、图形/计算管线构建、缓存加载与纹理传输（`#[cfg(target_os = "linux")]`）。
+//! Linux Vulkan 1.3 缓冲/纹理创建、描述符集、图形/计算管线构建与同步纹理传输（`#[cfg(target_os = "linux")]`）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::CString;
+use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
 
 use ash::vk;
 use zenui_gpu::{
     BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource,
-    BindingSlotKind, BufferDescriptor, BufferId, BufferUsages, CommandRecorder,
-    ComputePipelineDescriptor, ComputePipelineId, Extent3d, GpuError, Origin3d, PsoCacheKey,
+    BindingSlotKind, BufferBindingLimits, BufferDescriptor, BufferId, BufferUsages,
+    ComputePipelineDescriptor, ComputePipelineId, DynamicUboSpec, Extent3d, GpuError, PsoCacheKey,
     ReadbackPixels, RenderDevice, RenderPipelineDescriptor, RenderPipelineId, ShaderSourcePayload,
     TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureId, TextureUsages,
+    TextureId, TextureUsages, ValidatedTexMeta, validate_buffer_binding,
+    validate_buffer_descriptor, validate_compute_pipeline_common, validate_readback_texture,
+    validate_render_pipeline_common, validate_texture_descriptor, validate_write_texture_region,
 };
 
-use crate::native::{
-    VkBindGroupEntry, VkPipelineCachePersist, VkPipelineEntry, VulkanDevice, VulkanDeviceOptions,
-};
+use crate::native::{VulkanDevice, VulkanDeviceOptions};
 use crate::native_conv::{
-    VkTexMeta, to_vk_blend_factor, to_vk_blend_op, to_vk_buffer_usage, to_vk_color_write,
-    to_vk_compare, to_vk_descriptor_type, to_vk_format, to_vk_image_aspect, to_vk_image_usage,
-    to_vk_topology, to_vk_vertex_format, to_vk_vertex_input_rate, validate_vulkan_texture_readback,
-    validate_vulkan_texture_write,
+    to_vk_blend_factor, to_vk_blend_op, to_vk_buffer_usage, to_vk_color_write, to_vk_compare,
+    to_vk_descriptor_type, to_vk_format, to_vk_image_aspect, to_vk_image_usage, to_vk_topology,
+    to_vk_vertex_format, to_vk_vertex_input_rate,
+};
+use crate::native_resources::{
+    VkBindGroupObj, VkBufferObj, VkImageObj, VkPinnedResource, VkPipelineCachePersist,
+    VkPipelineObj,
 };
 use crate::spirv::{
     VULKAN_CACHE_SCHEMA_VERSION, decode_spirv_words, decode_vk_cache_file,
@@ -69,21 +74,18 @@ pub(crate) fn load_initial_vk_pipeline_cache(
 }
 
 impl VulkanDevice {
-    pub(crate) fn create_buffer_impl(
+    /// 分配底层托管 `VkBufferObj`（不写入设备句柄表，供内部暂存/读回零污染复用）。
+    pub(crate) fn create_raw_buffer_obj(
         &self,
-        desc: &BufferDescriptor<'_>,
-    ) -> Result<BufferId, GpuError> {
-        if desc.size == 0 {
-            return Err(GpuError::InvalidDescriptor {
-                message: String::from("Vulkan buffer size must be > 0"),
-            });
-        }
-        let usage = to_vk_buffer_usage(desc.usage)
+        size: u64,
+        usage: BufferUsages,
+    ) -> Result<Arc<VkBufferObj>, GpuError> {
+        let vk_usage = to_vk_buffer_usage(usage)
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
         let info = vk::BufferCreateInfo::default()
-            .size(desc.size)
-            .usage(usage)
+            .size(size)
+            .usage(vk_usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         // SAFETY: 逻辑设备有效。
         let buffer = unsafe { self.raw_device().create_buffer(&info, None) }.map_err(|e| {
@@ -127,25 +129,33 @@ impl VulkanDevice {
                 message: format!("vkBindBufferMemory failed: {e}"),
             });
         }
-        Ok(self.insert_buffer(buffer, memory, desc.size, desc.usage))
+        Ok(Arc::new(VkBufferObj {
+            core: self.core_arc(),
+            buffer,
+            memory,
+            size,
+            usage,
+        }))
+    }
+
+    pub(crate) fn create_buffer_impl(
+        &self,
+        desc: &BufferDescriptor<'_>,
+    ) -> Result<BufferId, GpuError> {
+        validate_buffer_descriptor(desc, self.max_buffer_size())?;
+        let obj = self.create_raw_buffer_obj(desc.size, desc.usage)?;
+        Ok(self.insert_buffer(obj))
     }
 
     pub(crate) fn create_texture_impl(
         &self,
         desc: &TextureDescriptor<'_>,
     ) -> Result<TextureId, GpuError> {
-        if desc.size.width == 0
-            || desc.size.height == 0
-            || desc.size.depth_or_array_layers == 0
-            || desc.mip_level_count == 0
-            || (desc.dimension == TextureDimension::D2 && desc.size.depth_or_array_layers != 1)
-        {
-            return Err(GpuError::InvalidDescriptor {
-                message: String::from(
-                    "Vulkan texture dimensions/mip must be > 0 and D2 depth_or_array_layers must be 1",
-                ),
-            });
-        }
+        validate_texture_descriptor(
+            desc,
+            self.capabilities().max_texture_dimension_2d,
+            self.capabilities().max_texture_dimension_3d,
+        )?;
         let image_type = match desc.dimension {
             TextureDimension::D2 => vk::ImageType::TYPE_2D,
             TextureDimension::D3 => vk::ImageType::TYPE_3D,
@@ -211,17 +221,20 @@ impl VulkanDevice {
                 message: format!("vkBindImageMemory failed: {e}"),
             });
         }
-        Ok(self.insert_image(
+        let obj = Arc::new(VkImageObj {
+            core: self.core_arc(),
             image,
             memory,
-            VkTexMeta {
+            meta: ValidatedTexMeta {
                 size: desc.size,
                 format: desc.format,
                 dimension: desc.dimension,
                 usage: desc.usage,
                 mip_levels: desc.mip_level_count,
             },
-        ))
+            committed_layout: AtomicI32::new(vk::ImageLayout::UNDEFINED.as_raw()),
+        });
+        Ok(self.insert_image(obj))
     }
 
     pub(crate) fn create_shader_module_from_payload(
@@ -264,8 +277,8 @@ impl VulkanDevice {
         bind_slot_layouts: &[BindSlotLayoutId],
         root_constants_bytes: u32,
         stages: vk::ShaderStageFlags,
-    ) -> Result<vk::PipelineLayout, GpuError> {
-        let set_layouts = self.collect_descriptor_set_layouts(bind_slot_layouts)?;
+    ) -> Result<(vk::PipelineLayout, Vec<[u8; 32]>), GpuError> {
+        let (set_layouts, fps) = self.collect_bind_slot_layouts(bind_slot_layouts)?;
         let pc_range = vk::PushConstantRange {
             stage_flags: stages,
             offset: 0,
@@ -277,24 +290,24 @@ impl VulkanDevice {
             info = info.push_constant_ranges(&pc_slice);
         }
         // SAFETY: 所有描述符集布局句柄有效。
-        unsafe { self.raw_device().create_pipeline_layout(&info, None) }.map_err(|e| {
-            GpuError::Validation {
+        let pipe_layout = unsafe { self.raw_device().create_pipeline_layout(&info, None) }
+            .map_err(|e| GpuError::Validation {
                 message: format!("vkCreatePipelineLayout failed: {e}"),
-            }
-        })
+            })?;
+        Ok((pipe_layout, fps))
     }
 
     pub(crate) fn create_bind_group_impl(
         &self,
         desc: &BindGroupDescriptor<'_>,
     ) -> Result<BindGroupId, GpuError> {
-        let (set_layout, layout_entries) = self.get_bind_slot_layout(desc.layout)?;
-        if desc.entries.len() != layout_entries.len() {
+        let layout_obj = self.get_bind_slot_layout(desc.layout)?;
+        if desc.entries.len() != layout_obj.entries.len() {
             return Err(GpuError::InvalidDescriptor {
                 message: format!(
                     "Vulkan bind group entry count {} != layout count {}",
                     desc.entries.len(),
-                    layout_entries.len()
+                    layout_obj.entries.len()
                 ),
             });
         }
@@ -307,10 +320,13 @@ impl VulkanDevice {
         let mut seen = HashSet::with_capacity(desc.entries.len());
         let mut items: Vec<(u32, vk::DescriptorType, WritePayload)> =
             Vec::with_capacity(desc.entries.len());
+        let mut pinned_buffers = Vec::new();
+        let mut pinned_views = Vec::new();
+        let mut pinned_samplers = Vec::new();
         let mut sampled_textures = Vec::new();
         let mut ro_storage_buffers = Vec::new();
         let mut rw_storage_buffers = Vec::new();
-        let mut dynamic_offset_count = 0usize;
+        let mut dynamic_ubos = Vec::new();
 
         for &BindSlotEntry { binding, resource } in desc.entries {
             if !seen.insert(binding) {
@@ -318,7 +334,8 @@ impl VulkanDevice {
                     message: format!("duplicate Vulkan bind group binding {binding}"),
                 });
             }
-            let slot_kind = layout_entries
+            let slot_kind = layout_obj
+                .entries
                 .iter()
                 .find(|e| e.binding == binding)
                 .map(|e| e.kind)
@@ -338,36 +355,38 @@ impl VulkanDevice {
                         size,
                     },
                 ) => {
-                    let (vk_buf, buf_size, buf_usage) = self
-                        .get_buffer_details(buffer)
-                        .ok_or_else(|| GpuError::InvalidDescriptor {
-                            message: format!("unknown Vulkan buffer {}", buffer.raw()),
-                        })?;
-                    if !buf_usage.contains(BufferUsages::UNIFORM) {
-                        return Err(GpuError::InvalidDescriptor {
-                            message: format!(
-                                "Vulkan buffer {} lacks UNIFORM usage for binding {binding}",
-                                buffer.raw()
-                            ),
-                        });
-                    }
-                    if !offset.is_multiple_of(self.min_ubo_align()) {
-                        return Err(GpuError::InvalidDescriptor {
-                            message: format!(
-                                "Vulkan UBO offset {offset} not aligned to {}",
-                                self.min_ubo_align()
-                            ),
-                        });
-                    }
-                    let eff = validate_buffer_binding_range(buf_size, offset, size, min_size)?;
-                    if dynamic_offset {
-                        dynamic_offset_count += 1;
-                    }
-                    WritePayload::Buffer(vk::DescriptorBufferInfo {
-                        buffer: vk_buf,
+                    let buf_obj =
+                        self.get_buffer(buffer)
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                message: format!("unknown Vulkan buffer {}", buffer.raw()),
+                            })?;
+                    let range = validate_buffer_binding(
+                        buf_obj.size,
+                        buf_obj.usage,
+                        BufferUsages::UNIFORM,
+                        BufferBindingLimits {
+                            offset_align: self.min_ubo_align(),
+                            min_size,
+                            max_range: Some(self.max_uniform_buffer_range()),
+                        },
                         offset,
-                        range: size.unwrap_or(eff),
-                    })
+                        size,
+                    )?;
+                    if dynamic_offset {
+                        dynamic_ubos.push(DynamicUboSpec {
+                            binding,
+                            base_offset: offset,
+                            window_size: range,
+                            buffer_size: buf_obj.size,
+                        });
+                    }
+                    let info = vk::DescriptorBufferInfo {
+                        buffer: buf_obj.buffer,
+                        offset,
+                        range,
+                    };
+                    pinned_buffers.push(buf_obj);
+                    WritePayload::Buffer(info)
                 }
                 (
                     BindingSlotKind::ReadOnlyStorageBuffer { min_size }
@@ -378,54 +397,61 @@ impl VulkanDevice {
                         size,
                     },
                 ) => {
-                    let (vk_buf, buf_size, buf_usage) = self
-                        .get_buffer_details(buffer)
-                        .ok_or_else(|| GpuError::InvalidDescriptor {
-                            message: format!("unknown Vulkan buffer {}", buffer.raw()),
-                        })?;
-                    if !buf_usage.contains(BufferUsages::STORAGE) {
-                        return Err(GpuError::InvalidDescriptor {
-                            message: format!(
-                                "Vulkan buffer {} lacks STORAGE usage for binding {binding}",
-                                buffer.raw()
-                            ),
-                        });
-                    }
-                    if !offset.is_multiple_of(self.min_ssbo_align()) {
-                        return Err(GpuError::InvalidDescriptor {
-                            message: format!(
-                                "Vulkan SSBO offset {offset} not aligned to {}",
-                                self.min_ssbo_align()
-                            ),
-                        });
-                    }
-                    let eff = validate_buffer_binding_range(buf_size, offset, size, min_size)?;
+                    let buf_obj =
+                        self.get_buffer(buffer)
+                            .ok_or_else(|| GpuError::InvalidDescriptor {
+                                message: format!("unknown Vulkan buffer {}", buffer.raw()),
+                            })?;
+                    let range = validate_buffer_binding(
+                        buf_obj.size,
+                        buf_obj.usage,
+                        BufferUsages::STORAGE,
+                        BufferBindingLimits {
+                            offset_align: self.min_ssbo_align(),
+                            min_size,
+                            max_range: None,
+                        },
+                        offset,
+                        size,
+                    )?;
                     if matches!(slot_kind, BindingSlotKind::StorageBuffer { .. }) {
                         rw_storage_buffers.push(buffer);
                     } else {
                         ro_storage_buffers.push(buffer);
                     }
-                    WritePayload::Buffer(vk::DescriptorBufferInfo {
-                        buffer: vk_buf,
+                    let info = vk::DescriptorBufferInfo {
+                        buffer: buf_obj.buffer,
                         offset,
-                        range: size.unwrap_or(eff),
-                    })
+                        range,
+                    };
+                    pinned_buffers.push(buf_obj);
+                    WritePayload::Buffer(info)
                 }
                 (
                     BindingSlotKind::Texture2d { .. } | BindingSlotKind::Texture3d { .. },
                     BindSlotResource::TextureView(view_id),
                 ) => {
-                    let (vk_view, tex_id, _, meta, _) =
-                        self.get_image_view_full_details(view_id).ok_or_else(|| {
-                            GpuError::InvalidDescriptor {
-                                message: format!("unknown Vulkan view {}", view_id.raw()),
-                            }
-                        })?;
+                    let view_obj = self.get_image_view(view_id).ok_or_else(|| {
+                        GpuError::InvalidDescriptor {
+                            message: format!("unknown Vulkan view {}", view_id.raw()),
+                        }
+                    })?;
+                    // 拒绝游离视图（底层纹理句柄已从设备表销毁）。
+                    if self.get_image(view_obj.texture_id).is_none() {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!(
+                                "Vulkan view {} references destroyed texture {}",
+                                view_id.raw(),
+                                view_obj.texture_id.raw()
+                            ),
+                        });
+                    }
+                    let meta = view_obj.image.meta;
                     if !meta.usage.contains(TextureUsages::TEXTURE_BINDING) {
                         return Err(GpuError::InvalidDescriptor {
                             message: format!(
                                 "Vulkan texture {} lacks TEXTURE_BINDING usage",
-                                tex_id.raw()
+                                view_obj.texture_id.raw()
                             ),
                         });
                     }
@@ -441,24 +467,28 @@ impl VulkanDevice {
                             ),
                         });
                     }
-                    sampled_textures.push(tex_id);
-                    WritePayload::Image(vk::DescriptorImageInfo {
+                    let info = vk::DescriptorImageInfo {
                         sampler: vk::Sampler::null(),
-                        image_view: vk_view,
+                        image_view: view_obj.view,
                         image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    })
+                    };
+                    sampled_textures.push((view_obj.texture_id, view_obj.image.clone()));
+                    pinned_views.push(view_obj);
+                    WritePayload::Image(info)
                 }
                 (BindingSlotKind::Sampler, BindSlotResource::Sampler(samp_id)) => {
-                    let samp =
+                    let samp_obj =
                         self.get_sampler(samp_id)
                             .ok_or_else(|| GpuError::InvalidDescriptor {
                                 message: format!("unknown Vulkan sampler {}", samp_id.raw()),
                             })?;
-                    WritePayload::Image(vk::DescriptorImageInfo {
-                        sampler: samp,
+                    let info = vk::DescriptorImageInfo {
+                        sampler: samp_obj.sampler,
                         image_view: vk::ImageView::null(),
                         image_layout: vk::ImageLayout::UNDEFINED,
-                    })
+                    };
+                    pinned_samplers.push(samp_obj);
+                    WritePayload::Image(info)
                 }
                 _ => {
                     return Err(GpuError::InvalidDescriptor {
@@ -471,9 +501,10 @@ impl VulkanDevice {
             items.push((binding, ty, payload));
         }
 
-        // 所有参数全部校验通过后再分配描述符集，确保无效描述符零泄漏。
-        let set = self.allocate_descriptor_set(set_layout)?;
+        // 按 `binding` 升序排列动态偏移条目，与 Vulkan 规范的 `pDynamicOffsets` 顺序严格一致。
+        dynamic_ubos.sort_by_key(|u| u.binding);
 
+        let set = self.allocate_descriptor_set(layout_obj.layout)?;
         let buf_infos: Vec<vk::DescriptorBufferInfo> = items
             .iter()
             .filter_map(|(_, _, p)| match p {
@@ -515,41 +546,30 @@ impl VulkanDevice {
             };
             writes.push(w);
         }
-        // SAFETY: 所有引用到的缓冲/图像视图/采样器与 `buf_infos`/`img_infos` 均存活，且 `set` 尚未发布。
+        // SAFETY: 全部引用的缓冲/图像视图/采样器均已由 `pinned_*` 钉扎存活，且 `set` 尚未发布。
         unsafe { self.raw_device().update_descriptor_sets(&writes, &[]) };
 
-        Ok(self.insert_bind_group(VkBindGroupEntry {
+        Ok(self.insert_bind_group(Arc::new(VkBindGroupObj {
+            core: self.core_arc(),
             set,
+            layout_fingerprint: layout_obj.fingerprint,
+            _layout: layout_obj,
+            _pinned_buffers: pinned_buffers,
+            _pinned_views: pinned_views,
+            _pinned_samplers: pinned_samplers,
             sampled_textures,
             ro_storage_buffers,
             rw_storage_buffers,
-            dynamic_offset_count,
-        }))
+            dynamic_ubos,
+        })))
     }
 
     pub(crate) fn create_render_pipeline_impl(
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipelineId, GpuError> {
-        if desc.color_targets.len() > 8 {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!(
-                    "Vulkan render pipeline color_targets {} exceeds 8",
-                    desc.color_targets.len()
-                ),
-            });
-        }
-        if desc.root_constants_bytes > self.capabilities().max_root_constants_bytes
-            || !desc.root_constants_bytes.is_multiple_of(4)
-        {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!(
-                    "Vulkan push constant size {} invalid or exceeds {}",
-                    desc.root_constants_bytes,
-                    self.capabilities().max_root_constants_bytes
-                ),
-            });
-        }
+        let uses_dual_source_lcd =
+            validate_render_pipeline_common(desc, &self.render_pipeline_limits())?;
         let vs_entry =
             CString::new(desc.shader.vertex_entry.unwrap_or("vs_main")).map_err(|_| {
                 GpuError::InvalidDescriptor {
@@ -657,12 +677,12 @@ impl VulkanDevice {
             rendering_ci = rendering_ci.depth_attachment_format(to_vk_format(ds.format));
         }
 
-        let pipe_layout = match self.create_pipeline_layout_for(
+        let (pipe_layout, group_layout_fingerprints) = match self.create_pipeline_layout_for(
             desc.bind_slot_layouts,
             desc.root_constants_bytes,
             vk::ShaderStageFlags::ALL_GRAPHICS,
         ) {
-            Ok(l) => l,
+            Ok(v) => v,
             Err(err) => {
                 // SAFETY: 管线布局失败清理临时着色器模块。
                 unsafe { self.raw_device().destroy_shader_module(module, None) };
@@ -696,29 +716,24 @@ impl VulkanDevice {
                 message: format!("vkCreateGraphicsPipelines failed: {e}"),
             }
         })?;
-        Ok(self.insert_render_pipeline(VkPipelineEntry {
+        Ok(self.insert_render_pipeline(Arc::new(VkPipelineObj {
+            core: self.core_arc(),
             pipeline: pipelines[0],
             layout: pipe_layout,
             root_constants_bytes: desc.root_constants_bytes,
-            set_layout_count: desc.bind_slot_layouts.len(),
-        }))
+            group_layout_fingerprints,
+            color_formats: desc.color_targets.iter().map(|c| c.format).collect(),
+            depth_format: desc.depth_stencil.map(|d| d.format),
+            vertex_buffer_count: desc.vertex_buffers.len(),
+            uses_dual_source_lcd,
+        })))
     }
 
     pub(crate) fn create_compute_pipeline_impl(
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
-        if desc.root_constants_bytes > self.capabilities().max_root_constants_bytes
-            || !desc.root_constants_bytes.is_multiple_of(4)
-        {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!(
-                    "Vulkan compute push constant size {} invalid or exceeds {}",
-                    desc.root_constants_bytes,
-                    self.capabilities().max_root_constants_bytes
-                ),
-            });
-        }
+        validate_compute_pipeline_common(desc, 8, self.capabilities().max_root_constants_bytes)?;
         let cs_entry =
             CString::new(desc.shader.compute_entry.unwrap_or("cs_main")).map_err(|_| {
                 GpuError::InvalidDescriptor {
@@ -726,12 +741,12 @@ impl VulkanDevice {
                 }
             })?;
         let module = self.create_shader_module_from_payload(desc.shader.source)?;
-        let pipe_layout = match self.create_pipeline_layout_for(
+        let (pipe_layout, group_layout_fingerprints) = match self.create_pipeline_layout_for(
             desc.bind_slot_layouts,
             desc.root_constants_bytes,
             vk::ShaderStageFlags::COMPUTE,
         ) {
-            Ok(l) => l,
+            Ok(v) => v,
             Err(err) => {
                 // SAFETY: 管线布局失败清理着色器模块。
                 unsafe { self.raw_device().destroy_shader_module(module, None) };
@@ -759,12 +774,17 @@ impl VulkanDevice {
                 message: format!("vkCreateComputePipelines failed: {e}"),
             }
         })?;
-        Ok(self.insert_compute_pipeline(VkPipelineEntry {
+        Ok(self.insert_compute_pipeline(Arc::new(VkPipelineObj {
+            core: self.core_arc(),
             pipeline: pipelines[0],
             layout: pipe_layout,
             root_constants_bytes: desc.root_constants_bytes,
-            set_layout_count: desc.bind_slot_layouts.len(),
-        }))
+            group_layout_fingerprints,
+            color_formats: Vec::new(),
+            depth_format: None,
+            vertex_buffer_count: 0,
+            uses_dual_source_lcd: false,
+        })))
     }
 
     pub(crate) fn write_texture_region_impl(
@@ -774,121 +794,137 @@ impl VulkanDevice {
         layout: TextureDataLayout,
         extent: Extent3d,
     ) -> Result<(), GpuError> {
-        let Some((image, meta, prev_lay)) = self.get_image_full_details(dst.texture) else {
-            return Err(GpuError::InvalidDescriptor {
+        let img = self
+            .get_image(dst.texture)
+            .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown Vulkan texture {}", dst.texture.raw()),
-            });
-        };
-        let Some((start, end, row_texels, rows_per_img)) =
-            validate_vulkan_texture_write(&meta, dst, data.len(), layout, extent)?
+            })?;
+        let Some(tr) = validate_write_texture_region(&img.meta, dst, data.len(), layout, extent)?
         else {
             return Ok(());
         };
-        let payload = &data[start..end];
-        let staging = self.create_buffer(&BufferDescriptor {
-            label: Some("vulkan texture upload staging"),
-            size: (payload.len() as u64).max(4),
-            usage: BufferUsages::COPY_SRC,
-        })?;
-        if let Err(err) = self.write_buffer_inner(staging, 0, payload, false) {
-            self.destroy_buffer(staging);
-            return Err(err);
-        }
-        let stg_buf = self.get_buffer_details(staging).expect("just created").0;
-        let cb = match self.allocate_command_buffer() {
-            Ok(cb) => cb,
-            Err(err) => {
-                self.destroy_buffer(staging);
-                return Err(err);
+        let payload = &data[tr.start..tr.end];
+        let staging =
+            self.create_raw_buffer_obj((payload.len() as u64).max(4), BufferUsages::COPY_SRC)?;
+        self.write_raw_buffer_obj(&staging, 0, payload)?;
+
+        let fence = {
+            let queue_guard = self.lock_queue_submit();
+            let prev_lay = img.committed_layout();
+            let cb = self.allocate_command_buffer()?;
+            let aspect = to_vk_image_aspect(img.meta.format);
+            let to_dst = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(prev_lay)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(img.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: vk::REMAINING_MIP_LEVELS,
+                    base_array_layer: 0,
+                    layer_count: vk::REMAINING_ARRAY_LAYERS,
+                });
+            let region = vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: tr.row_texels,
+                buffer_image_height: if extent.depth_or_array_layers > 1 {
+                    tr.rows_per_image
+                } else {
+                    0
+                },
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: aspect,
+                    mip_level: dst.mip_level,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D {
+                    x: dst.origin.x as i32,
+                    y: dst.origin.y as i32,
+                    z: dst.origin.z as i32,
+                },
+                image_extent: vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: extent.depth_or_array_layers,
+                },
+            };
+            let has_sampled = img.meta.usage.contains(TextureUsages::TEXTURE_BINDING);
+            let final_lay = if has_sampled {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL
+            };
+            // SAFETY: `staging` 与 `img` 均经 `Arc` 钉扎存活，目标布局严格遵守 `TEXTURE_BINDING` 用途要求。
+            let end_res = unsafe {
+                let b1 = [to_dst];
+                self.raw_device().cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&b1),
+                );
+                self.raw_device().cmd_copy_buffer_to_image(
+                    cb,
+                    staging.buffer,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+                if has_sampled {
+                    let b2 = [vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .image(img.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: vk::REMAINING_MIP_LEVELS,
+                            base_array_layer: 0,
+                            layer_count: vk::REMAINING_ARRAY_LAYERS,
+                        })];
+                    self.raw_device().cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().image_memory_barriers(&b2),
+                    );
+                } else {
+                    let mb = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_access_mask(
+                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                        )];
+                    self.raw_device().cmd_pipeline_barrier2(
+                        cb,
+                        &vk::DependencyInfo::default().memory_barriers(&mb),
+                    );
+                }
+                self.raw_device().end_command_buffer(cb)
+            };
+            if let Err(e) = end_res {
+                self.free_unused_command_buffer(cb);
+                return Err(GpuError::Validation {
+                    message: format!("vkEndCommandBuffer(upload) failed: {e}"),
+                });
             }
-        };
-        let aspect = to_vk_image_aspect(meta.format);
-        let to_dst = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .old_layout(prev_lay)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .image(image)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: aspect,
-                base_mip_level: 0,
-                level_count: vk::REMAINING_MIP_LEVELS,
-                base_array_layer: 0,
-                layer_count: vk::REMAINING_ARRAY_LAYERS,
-            });
-        let region = vk::BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: row_texels,
-            buffer_image_height: rows_per_img,
-            image_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: aspect,
-                mip_level: dst.mip_level,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            image_offset: vk::Offset3D {
-                x: dst.origin.x as i32,
-                y: dst.origin.y as i32,
-                z: dst.origin.z as i32,
-            },
-            image_extent: vk::Extent3D {
-                width: extent.width,
-                height: extent.height,
-                depth: extent.depth_or_array_layers,
-            },
-        };
-        let to_read = vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .dst_access_mask(vk::AccessFlags2::SHADER_READ)
-            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image(image)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: aspect,
-                base_mip_level: 0,
-                level_count: vk::REMAINING_MIP_LEVELS,
-                base_array_layer: 0,
-                layer_count: vk::REMAINING_ARRAY_LAYERS,
-            });
-        // SAFETY: 暂存缓冲与目标图像有效且经过全量边界校验。
-        let end_res = unsafe {
-            let b1 = [to_dst];
-            self.raw_device().cmd_pipeline_barrier2(
+            self.submit_cb_locked(
+                &queue_guard,
                 cb,
-                &vk::DependencyInfo::default().image_memory_barriers(&b1),
-            );
-            self.raw_device().cmd_copy_buffer_to_image(
-                cb,
-                stg_buf,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-            );
-            let b2 = [to_read];
-            self.raw_device().cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default().image_memory_barriers(&b2),
-            );
-            self.raw_device().end_command_buffer(cb)
+                vec![(img.clone(), final_lay)],
+                vec![
+                    VkPinnedResource::Image(img),
+                    VkPinnedResource::Buffer(staging),
+                ],
+            )?
         };
-        if let Err(e) = end_res {
-            self.free_unused_command_buffer(cb);
-            self.destroy_buffer(staging);
-            return Err(GpuError::Validation {
-                message: format!("vkEndCommandBuffer(upload) failed: {e}"),
-            });
-        }
-        let mut final_layouts = HashMap::with_capacity(1);
-        final_layouts.insert(dst.texture.raw(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let fence_res = self.submit_cb_returning_fence(cb, final_layouts, false);
-        let wait_res = fence_res.and_then(|fence| self.wait_fence(fence, 10_000));
-        // `destroy_buffer` 经围栏退役队列延迟释放，即使超时也不会销毁在途暂存缓冲。
-        self.destroy_buffer(staging);
-        if !wait_res? {
+        if !self.wait_fence(fence, 10_000)? {
             return Err(GpuError::ReadbackFailed {
                 message: String::from("Vulkan write_texture_region fence wait timed out"),
             });
@@ -902,36 +938,104 @@ impl VulkanDevice {
         extent: Extent3d,
         format: TextureFormat,
     ) -> Result<ReadbackPixels, GpuError> {
-        let Some((_, meta, _)) = self.get_image_full_details(texture) else {
-            return Err(GpuError::InvalidDescriptor {
+        let img = self
+            .get_image(texture)
+            .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown Vulkan texture {}", texture.raw()),
-            });
+            })?;
+        let (bytes_per_row, total) = validate_readback_texture(&img.meta, extent, format)?;
+        let staging = self.create_raw_buffer_obj(
+            total.max(4),
+            BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        )?;
+        let bpp = format.bytes_per_pixel();
+        let fence = {
+            let queue_guard = self.lock_queue_submit();
+            let prev_lay = img.committed_layout();
+            let cb = self.allocate_command_buffer()?;
+            let aspect = to_vk_image_aspect(img.meta.format);
+            let to_src = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(prev_lay)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(img.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: aspect,
+                    base_mip_level: 0,
+                    level_count: vk::REMAINING_MIP_LEVELS,
+                    base_array_layer: 0,
+                    layer_count: vk::REMAINING_ARRAY_LAYERS,
+                });
+            let region = vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: bytes_per_row / bpp,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: aspect,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width: extent.width,
+                    height: extent.height,
+                    depth: 1,
+                },
+            };
+            let host_bar = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(
+                    vk::AccessFlags2::MEMORY_READ
+                        | vk::AccessFlags2::MEMORY_WRITE
+                        | vk::AccessFlags2::HOST_READ,
+                );
+            // SAFETY: 源图像与目标暂存缓冲经 `Arc` 钉扎存活，范围与行步长已校验。
+            let end_res = unsafe {
+                let b1 = [to_src];
+                self.raw_device().cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().image_memory_barriers(&b1),
+                );
+                self.raw_device().cmd_copy_image_to_buffer(
+                    cb,
+                    img.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    staging.buffer,
+                    &[region],
+                );
+                let mb = [host_bar];
+                self.raw_device()
+                    .cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mb));
+                self.raw_device().end_command_buffer(cb)
+            };
+            if let Err(e) = end_res {
+                self.free_unused_command_buffer(cb);
+                return Err(GpuError::ReadbackFailed {
+                    message: format!("vkEndCommandBuffer(readback) failed: {e}"),
+                });
+            }
+            self.submit_cb_locked(
+                &queue_guard,
+                cb,
+                vec![(img.clone(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL)],
+                vec![
+                    VkPinnedResource::Image(img),
+                    VkPinnedResource::Buffer(staging.clone()),
+                ],
+            )?
         };
-        let (bytes_per_row, total) = validate_vulkan_texture_readback(&meta, extent, format)?;
-        let staging = self.create_buffer(&BufferDescriptor {
-            label: Some("vulkan texture readback"),
-            size: total.max(4),
-            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ | BufferUsages::COPY_SRC,
-        })?;
-        let mut rec = self.create_command_recorder(Some("readback_texture"));
-        rec.copy_texture_to_buffer(
-            TextureCopyOrigin {
-                texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-            },
-            staging,
-            TextureDataLayout {
-                offset: 0,
-                bytes_per_row,
-                rows_per_image: Some(extent.height),
-            },
-            extent,
-        );
-        let submit_res = self.submit(self.finish_recorder(rec));
-        let bytes_res = submit_res.and_then(|()| self.readback_buffer(staging, 0, total));
-        self.destroy_buffer(staging);
-        let bytes = bytes_res?;
+        if !self.wait_fence(fence, 10_000)? {
+            return Err(GpuError::ReadbackFailed {
+                message: String::from("Vulkan readback_texture fence wait timed out"),
+            });
+        }
+        let bytes = self.read_raw_buffer_obj(&staging, 0, total as usize)?;
         Ok(ReadbackPixels {
             bytes,
             bytes_per_row,
@@ -940,46 +1044,4 @@ impl VulkanDevice {
             format,
         })
     }
-}
-
-fn validate_buffer_binding_range(
-    buf_size: u64,
-    offset: u64,
-    size: Option<u64>,
-    min_size: u64,
-) -> Result<u64, GpuError> {
-    if offset >= buf_size {
-        return Err(GpuError::InvalidDescriptor {
-            message: format!("Vulkan buffer binding offset {offset} >= buffer size {buf_size}"),
-        });
-    }
-    let eff = match size {
-        Some(0) => {
-            return Err(GpuError::InvalidDescriptor {
-                message: String::from("Vulkan buffer binding size must be > 0"),
-            });
-        }
-        Some(s) => {
-            let end = offset
-                .checked_add(s)
-                .ok_or_else(|| GpuError::InvalidDescriptor {
-                    message: String::from("Vulkan buffer binding offset + size overflow"),
-                })?;
-            if end > buf_size {
-                return Err(GpuError::InvalidDescriptor {
-                    message: format!(
-                        "Vulkan buffer binding {offset}..{end} exceeds buffer size {buf_size}"
-                    ),
-                });
-            }
-            s
-        }
-        None => buf_size - offset,
-    };
-    if min_size > 0 && eff < min_size {
-        return Err(GpuError::InvalidDescriptor {
-            message: format!("Vulkan buffer binding size {eff} < min_size {min_size}"),
-        });
-    }
-    Ok(eff)
 }
