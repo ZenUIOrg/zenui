@@ -741,3 +741,182 @@ fn typed_accessors_return_the_theme_values() {
         "the accessor reads the mode-specific theme"
     );
 }
+
+#[test]
+fn spacing_unit_fixed_point_serialization_and_eq_hash() {
+    use std::collections::HashSet;
+
+    use crate::token::{SpacingLengthUnit, SpacingUnit};
+
+    assert_eq!(SpacingUnit::default(), SpacingUnit::default_rem());
+    assert_eq!(SpacingUnit::default_rem().unit(), SpacingLengthUnit::Rem);
+    assert_eq!(SpacingUnit::default_rem().q64(), 16);
+    assert_eq!(SpacingUnit::rem_q64(16).to_css_value(), "0.25rem");
+    assert_eq!(SpacingUnit::rem_q64(14).to_css_value(), "0.21875rem");
+    assert_eq!(SpacingUnit::rem_q64(18).to_css_value(), "0.28125rem");
+    assert_eq!(SpacingUnit::px_q64(256).to_css_value(), "4px");
+    assert_eq!(SpacingUnit::px_q64(224).to_css_value(), "3.5px");
+    assert_eq!(SpacingUnit::px_q64(0).to_css_value(), "0px");
+
+    let mut set = HashSet::new();
+    assert!(set.insert(SpacingUnit::rem_q64(14)));
+    assert!(!set.insert(SpacingUnit::rem_q64(14)));
+    assert!(set.insert(SpacingUnit::px_q64(14)));
+}
+
+#[test]
+fn style_presets_are_pure_data_and_compose_orthogonally_with_modes() {
+    use crate::token::SpacingUnit;
+
+    assert_eq!(Theme::nova(), Theme::light());
+    assert_eq!(
+        Theme::light().with_style_preset(StylePreset::Nova),
+        Theme::light()
+    );
+    assert_eq!(
+        Theme::maia().with_style_preset(StylePreset::Nova),
+        Theme::light()
+    );
+
+    let vega = Theme::vega();
+    assert_eq!(vega.spacing_unit(), Some(SpacingUnit::rem_q64(18)));
+    assert_eq!(vega.radius(RadiusToken::Large), Ok(RadiusValue::Points(10)));
+    assert_eq!(vega.control_radius(), None);
+    assert_eq!(vega.focus_ring_width(), 3);
+
+    let maia = Theme::maia();
+    assert_eq!(maia.radius(RadiusToken::Large), Ok(RadiusValue::Points(12)));
+    assert_eq!(maia.spacing_unit(), Some(SpacingUnit::rem_q64(18)));
+    assert_eq!(maia.control_radius(), Some(RadiusValue::Full));
+    assert_eq!(maia.focus_ring_width(), 3);
+
+    let lyra = Theme::lyra();
+    assert_eq!(lyra.radius(RadiusToken::Large), Ok(RadiusValue::Points(0)));
+    assert_eq!(lyra.spacing_unit(), None);
+    assert_eq!(lyra.control_radius(), None);
+    assert_eq!(lyra.focus_ring_width(), 1);
+
+    let mira = Theme::mira();
+    assert_eq!(mira.radius(RadiusToken::Large), Ok(RadiusValue::Points(8)));
+    assert_eq!(mira.spacing_unit(), Some(SpacingUnit::rem_q64(14)));
+    assert_eq!(mira.control_radius(), None);
+    assert_eq!(mira.focus_ring_width(), 2);
+
+    let dark_maia = Theme::dark().with_style_preset(StylePreset::Maia);
+    assert_eq!(dark_maia.mode(), ThemeMode::Dark);
+    assert_eq!(
+        dark_maia.color(ColorToken::Background),
+        Theme::dark().color(ColorToken::Background)
+    );
+    assert_eq!(dark_maia.control_radius(), Some(RadiusValue::Full));
+}
+
+#[test]
+fn cascade_theme_vars_emit_derived_radius_control_focus_ring_and_open_custom_vars() {
+    use crate::cascade::{CustomPropId, PropertyId};
+    use crate::token::SpacingUnit;
+
+    let lookup = |vars: &crate::cascade::ThemeVars, name: &str| -> Option<String> {
+        let PropertyId::Custom(id) = PropertyId::try_from_css_name(name).expect("valid custom")
+        else {
+            panic!("expected custom prop");
+        };
+        vars.get(id).map(str::to_owned)
+    };
+
+    // Default Nova emits single-knob derived calc expressions and control/ring hooks.
+    let nova_vars = Theme::nova().to_cascade_theme_vars();
+    assert_eq!(lookup(&nova_vars, "--spacing").as_deref(), Some("0.25rem"));
+    assert_eq!(lookup(&nova_vars, "--radius").as_deref(), Some("10px"));
+    assert_eq!(
+        lookup(&nova_vars, "--radius-sm").as_deref(),
+        Some("calc(var(--radius) * 0.6)")
+    );
+    assert_eq!(
+        lookup(&nova_vars, "--radius-md").as_deref(),
+        Some("calc(var(--radius) * 0.8)")
+    );
+    assert_eq!(
+        lookup(&nova_vars, "--radius-lg").as_deref(),
+        Some("var(--radius)")
+    );
+    assert_eq!(
+        lookup(&nova_vars, "--radius-xl").as_deref(),
+        Some("calc(var(--radius) * 1.4)")
+    );
+    assert_eq!(
+        lookup(&nova_vars, "--radius-control").as_deref(),
+        Some("var(--radius-lg)")
+    );
+    assert_eq!(
+        lookup(&nova_vars, "--focus-ring-width").as_deref(),
+        Some("3px")
+    );
+    assert_eq!(
+        lookup(&nova_vars, "--ring-width-focus").as_deref(),
+        Some("var(--focus-ring-width)")
+    );
+
+    // Explicit per-tier override pins only that tier while siblings remain derived.
+    let mut custom = Theme::light()
+        .with_radius(RadiusValue::Points(0))
+        .with_control_radius(RadiusValue::Full)
+        .with_focus_ring_width(1)
+        .with_spacing_unit(SpacingUnit::rem_q64(14));
+    custom
+        .set(
+            TokenId::Radius(RadiusToken::Medium),
+            TokenValue::Radius(RadiusValue::Points(20)),
+        )
+        .expect("override radius.md");
+    custom
+        .set_custom_var("--brand-surface", "rgb(12, 34, 56)")
+        .expect("valid open var");
+    assert_eq!(
+        custom
+            .custom_vars()
+            .get("--brand-surface")
+            .map(String::as_str),
+        Some("rgb(12, 34, 56)")
+    );
+
+    // Invalid names and overlong values are rejected without mutating theme or global interner.
+    assert!(matches!(
+        custom.set_custom_var("not-custom-prop", "1px"),
+        Err(InvalidThemeVarError::InvalidName(_))
+    ));
+    assert!(matches!(
+        custom.set_custom_var("--", "1px"),
+        Err(InvalidThemeVarError::InvalidName(_))
+    ));
+    let long_val = "x".repeat(crate::cascade::MAX_INTERNED_VALUE_BYTES + 1);
+    assert!(matches!(
+        custom.set_custom_var("--z-too-long-sentinel-940", long_val),
+        Err(InvalidThemeVarError::TooLong { .. })
+    ));
+    assert!(CustomPropId::lookup_existing("--z-too-long-sentinel-940").is_none());
+
+    let vars = custom.to_cascade_theme_vars();
+    assert_eq!(lookup(&vars, "--spacing").as_deref(), Some("0.21875rem"));
+    assert_eq!(lookup(&vars, "--radius").as_deref(), Some("0px"));
+    assert_eq!(
+        lookup(&vars, "--radius-sm").as_deref(),
+        Some("calc(var(--radius) * 0.6)")
+    );
+    assert_eq!(lookup(&vars, "--radius-md").as_deref(), Some("20px"));
+    assert_eq!(
+        lookup(&vars, "--radius-control").as_deref(),
+        Some("calc(infinity * 1px)")
+    );
+    assert_eq!(lookup(&vars, "--focus-ring-width").as_deref(), Some("1px"));
+    assert_eq!(
+        lookup(&vars, "--brand-surface").as_deref(),
+        Some("rgb(12, 34, 56)")
+    );
+
+    assert_eq!(
+        custom.remove_custom_var("--brand-surface").as_deref(),
+        Some("rgb(12, 34, 56)")
+    );
+    assert!(custom.remove_custom_var("--brand-surface").is_none());
+}

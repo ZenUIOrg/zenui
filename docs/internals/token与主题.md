@@ -125,7 +125,8 @@ shadcn 的 `:root` 给出 40 个颜色变量与 `--radius`，`.dark` 给出同�
 | `--font-sans`、`--font-heading`、`--font-mono` | 不适用 |
 
 - **取值**：浅色主题的颜色是 `:root` 的 oklch 源值，深色主题的颜色是 `.dark` 的 oklch 源值，都经 [`Oklch::to_rgba`](#oklch-转换) 转换成 RGBA 字节。`var(--x)` 引用取目标角色的源值；`--chart-1`…`--chart-5` 引用 Tailwind 蓝色档位，按那五个档位的 oklch 源值转换。
-- **圆角**：`--radius: 0.625rem` 按 1rem = 16 逻辑点换算是 10 逻辑点；`sm`/`md`/`lg`/`xl`/`2xl`/`3xl`/`4xl` 是它的 0.6、0.8、1、1.4、1.8、2.2、2.6 倍。
+- **圆角**：`--radius: 0.625rem` 按 1rem = 16 逻辑点换算是 10 逻辑点；未通过 `Theme::set` 单独覆写的 `sm`/`md`/`lg`/`xl`/`2xl`/`3xl`/`4xl` 在级联变量中统一按 `calc(var(--radius) * {0.6, 0.8, 1.0, 1.4, 1.8, 2.2, 2.6})` 派生（默认基线仍解析为精确的 6/8/10/14/18/22/26 逻辑点），使 Rust `Theme::with_radius` 与作者 CSS `:root { --radius: ... }` 均可单旋钮联动全部 7 档圆角；控件专用 `--radius-control` 默认跟随 `var(--radius-lg)`（对应 Tailwind `rounded-control`），可独立设为胶囊（`RadiusValue::Full`）而不影响卡片表面 `rounded-xl`。
+- **间距密度与焦点环**：`SpacingUnit` 以 1/64 定点步进表示 `--spacing`（`rem` 或 `px`，保持 `Copy + Eq + Hash`、零 `f32`），驱动全部 Tailwind v4 `calc(var(--spacing) * N)` 工具类随系统 `text_scale` 等比缩放；`--focus-ring-width`（默认 `3px`）经 `--ring-width-focus` 驱动组件 `ring-focus` 焦点/非法环宽度，同时保持标准 Tailwind `ring-3 == 3px` 纯净语义。
 - **字体**：`--font-sans`、`--font-heading`、`--font-mono` 在参考应用里由字体加载器给出家族名（Geist 与 Geist Mono），不是主题取值。ZenUI 的字体由 `TextAssets` 按家族名登记字体字节，token 登记里没有字体家族类别，因此这三个变量记为不适用。
 - **专有角色**：`primary-hover`、`primary-pressed`、`destructive-hover`、`disabled-foreground`、`ring-border`、`muted-hover`、`muted-pressed` 没有 shadcn 变量，按规则派生：hover 是主色与背景按 80% 合成，pressed 是 70%；`disabled-foreground` 与 `ring-border` 是各自来源与背景按 50% 合成；`muted-hover` 与 `muted-pressed` 在浅色下是 oklch(0.94 0 0) 与 oklch(0.90 0 0)，在深色下是 `accent` 与 oklch(0.42 0 0)。`overlay`、`shadow`、`success`、`warning`、`info` 保持原有取值。
 
@@ -147,12 +148,13 @@ shadcn 自身的取值有三组低于 AA，读数固定在测试里：
 
 `Theme` 把每个 `TokenId` 映射到 `TokenValue`：
 
-- `Theme::light()` 使用登记的基础值，颜色是 shadcn `:root` 的取值。
+- `Theme::light()` 使用登记的基础值，颜色是 shadcn `:root` 的取值（与 `Theme::nova()` 完全一致）。
 - `Theme::dark()` 复用非颜色 token，替换全部颜色。
 - `Theme::high_contrast(HighContrastColors)` 用宿主采样的系统颜色替换全部颜色。
 - `Theme::empty()` 返回没有任何值的自定义主题。
+- `Theme::nova()`、`Theme::vega()`、`Theme::maia()`、`Theme::lyra()`、`Theme::mira()` 与 `Theme::with_style_preset(StylePreset)` 提供五套纯数据风格预设（仅调整 `--radius`、`--radius-control`、`--spacing` 与 `--focus-ring-width` 全局变量，零额外样式表），可与亮色、深色、高对比度或自定义色板正交组合并在运行期实时切换。
 
-前三种主题覆盖全部 134 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。应用覆盖从内建主题出发改写个别 token，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
+前三种主题覆盖全部 134 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。单旋钮与开放变量覆写入口包括 `set_radius`/`with_radius`、`set_control_radius`/`with_control_radius`、`set_focus_ring_width`/`with_focus_ring_width`、`set_spacing_unit`/`with_spacing_unit` 与 `set_custom_var`/`remove_custom_var`（后者校验合法 `--*` 自定义属性名与长度上限，非法输入返回 `InvalidThemeVarError` 且不写入全局驻留池）。应用覆盖从内建主题出发改写个别 token 或全局变量，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
 
 ```rust,ignore
 let mut theme = Theme::light();

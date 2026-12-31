@@ -118,13 +118,61 @@ struct ActiveKeyframeInstance {
     cached_linear_spin: Option<(f32, f32)>,
 }
 
+/// 按属性升序存放的紧凑过渡轨道表（单元素活跃过渡通常 0–4 条，零 BTree 节点堆分配与单态化开销）。
+#[derive(Clone, Debug, Default)]
+struct TransitionTrackMap(Vec<(AnimatableProp, PropertyTransitionTrack)>);
+
+impl TransitionTrackMap {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn get(&self, prop: &AnimatableProp) -> Option<&PropertyTransitionTrack> {
+        let idx = self.0.binary_search_by_key(prop, |&(k, _)| k).ok()?;
+        Some(&self.0[idx].1)
+    }
+
+    fn insert(&mut self, prop: AnimatableProp, track: PropertyTransitionTrack) {
+        match self.0.binary_search_by_key(&prop, |&(k, _)| k) {
+            Ok(idx) => self.0[idx].1 = track,
+            Err(idx) => self.0.insert(idx, (prop, track)),
+        }
+    }
+
+    fn remove(&mut self, prop: &AnimatableProp) {
+        if let Ok(idx) = self.0.binary_search_by_key(prop, |&(k, _)| k) {
+            self.0.remove(idx);
+        }
+    }
+
+    fn retain(&mut self, mut f: impl FnMut(&AnimatableProp, &mut PropertyTransitionTrack) -> bool) {
+        self.0.retain_mut(|(k, v)| f(k, v));
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &AnimatableProp> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &PropertyTransitionTrack> {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
 /// 单个元素或伪元素的完整动效状态。
 #[derive(Clone, Debug)]
 struct NodeMotionState {
     last_target: Arc<ComputedStyle>,
     last_animated: Arc<ComputedStyle>,
     last_display_none: bool,
-    transitions: BTreeMap<AnimatableProp, PropertyTransitionTrack>,
+    transitions: TransitionTrackMap,
     animations: Vec<ActiveKeyframeInstance>,
 }
 
@@ -575,7 +623,7 @@ impl MotionEngine {
                     last_target: Arc::clone(target),
                     last_animated: Arc::clone(&animated),
                     last_display_none: animated.layout.display == DisplayVal::None,
-                    transitions: BTreeMap::new(),
+                    transitions: TransitionTrackMap::new(),
                     animations: Vec::new(),
                 },
             );
@@ -624,7 +672,7 @@ impl MotionEngine {
                         last_target: Arc::clone(initial_ref),
                         last_animated: Arc::clone(initial_ref),
                         last_display_none: prev_was_display_none,
-                        transitions: BTreeMap::new(),
+                        transitions: TransitionTrackMap::new(),
                         animations: Vec::new(),
                     },
                 );

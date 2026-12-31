@@ -370,8 +370,7 @@ pub(super) fn check_resolved_s01_wide_outcome(
         }
         StandardProperty::Cursor => {
             let has_inherited_override = inherited
-                .inherited_text_overrides
-                .as_deref()
+                .inherited_text_overrides()
                 .is_some_and(|map| map.contains_key(&StandardProperty::Cursor))
                 || parent_style.is_some_and(|p| has_text_override(p, StandardProperty::Cursor));
             if is_supported_cursor(style.props.cursor)

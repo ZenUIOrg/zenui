@@ -525,7 +525,7 @@ pub(super) fn try_incremental_emit(
             dirty_tnodes.push(tnode);
         }
     }
-    dirty_tnodes.sort_unstable_by_key(|n| u64::from(*n));
+    crate::sort_util::sort_taffy_nodes(&mut dirty_tnodes);
     dirty_tnodes.dedup();
 
     let next_key = SceneKey::new(
@@ -1135,7 +1135,7 @@ pub(super) fn try_incremental_emit(
             },
         )
         .collect();
-    patched_items.sort_unstable_by_key(|p| p.item_idx);
+    crate::sort_util::sort_by_u64_key(&mut patched_items, |p| u64::from(p.item_idx));
 
     if any_a11y_changed {
         *a11y_generation = a11y_generation.wrapping_add(1).max(1);

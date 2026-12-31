@@ -67,20 +67,45 @@ fn zenui_semantic_color_pairs() -> &'static [(String, String)] {
                 out.push((var_name.to_owned(), css));
             }
         }
-        // 注册 `--radius` 与 `--radius-*`（ZenUI / shadcn 基线 10px = 0.625rem），
+        // 注册 `--radius` 与派生 `--radius-*`（ZenUI / shadcn 基线 10px = 0.625rem）、
+        // 控件圆角 `--radius-control`、焦点环宽度 `--focus-ring-width` / `--ring-width-focus`
         // 以及 shadcn 常用动效变量，使工具类下沉为 `var(--...)` 并响应运行期 `Theme` 覆写。
         out.push(("--radius".to_owned(), "10px".to_owned()));
         out.push(("--radius-none".to_owned(), "0px".to_owned()));
-        out.push(("--radius-sm".to_owned(), "6px".to_owned()));
-        out.push(("--radius-md".to_owned(), "8px".to_owned()));
-        out.push(("--radius-lg".to_owned(), "10px".to_owned()));
-        out.push(("--radius-xl".to_owned(), "14px".to_owned()));
-        out.push(("--radius-2xl".to_owned(), "18px".to_owned()));
-        out.push(("--radius-3xl".to_owned(), "22px".to_owned()));
-        out.push(("--radius-4xl".to_owned(), "26px".to_owned()));
+        out.push((
+            "--radius-sm".to_owned(),
+            "calc(var(--radius) * 0.6)".to_owned(),
+        ));
+        out.push((
+            "--radius-md".to_owned(),
+            "calc(var(--radius) * 0.8)".to_owned(),
+        ));
+        out.push(("--radius-lg".to_owned(), "var(--radius)".to_owned()));
+        out.push((
+            "--radius-xl".to_owned(),
+            "calc(var(--radius) * 1.4)".to_owned(),
+        ));
+        out.push((
+            "--radius-2xl".to_owned(),
+            "calc(var(--radius) * 1.8)".to_owned(),
+        ));
+        out.push((
+            "--radius-3xl".to_owned(),
+            "calc(var(--radius) * 2.2)".to_owned(),
+        ));
+        out.push((
+            "--radius-4xl".to_owned(),
+            "calc(var(--radius) * 2.6)".to_owned(),
+        ));
         out.push((
             "--radius-full".to_owned(),
             "calc(infinity * 1px)".to_owned(),
+        ));
+        out.push(("--radius-control".to_owned(), "var(--radius-lg)".to_owned()));
+        out.push(("--focus-ring-width".to_owned(), "3px".to_owned()));
+        out.push((
+            "--ring-width-focus".to_owned(),
+            "var(--focus-ring-width)".to_owned(),
         ));
         out.push((
             "--animate-accordion-down".to_owned(),

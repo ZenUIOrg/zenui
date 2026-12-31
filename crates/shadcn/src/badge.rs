@@ -62,7 +62,7 @@ impl BadgeVariant {
 fn badge_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/badge flex w-fit shrink-0 items-center justify-center overflow-hidden whitespace-nowrap h-5 gap-1 rounded-4xl border border-transparent px-2 py-0.5 text-xs font-medium transition-all has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-[3px] aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&>icon]:pointer-events-none [&>icon]:size-3!"
+        "group/badge flex w-fit shrink-0 items-center justify-center overflow-hidden whitespace-nowrap h-5 gap-1 rounded-4xl border border-transparent px-2 py-0.5 text-xs font-medium transition-all has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 focus-visible:border-ring focus-visible:ring-focus focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-focus aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&>icon]:pointer-events-none [&>icon]:size-3!"
     )
 }
 
@@ -340,7 +340,7 @@ mod tests {
                 .as_deref()
                 .unwrap_or(&[])
                 .is_empty(),
-            "aria-invalid Badge must emit a 3px destructive ring via aria-invalid:ring-[3px]"
+            "aria-invalid Badge must emit a destructive ring via aria-invalid:ring-focus"
         );
     }
 

@@ -36,6 +36,7 @@ mod image;
 mod layout;
 mod paint;
 mod scene;
+mod sort_util;
 mod text;
 
 /// 当前构建是否编入了 Parley 内置复杂脚本与 CJK 词典分词数据（`complex-scripts` feature）。

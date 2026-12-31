@@ -62,7 +62,7 @@ pub(super) fn band_parents(snapshot: &PresentationSnapshot) -> HashMap<NodeId, V
         }
     }
     for spans in parents.values_mut() {
-        spans.sort_by_key(|span| span.from_row);
+        crate::sort_util::sort_by_u64_key(spans, |span| span.from_row as u64);
     }
     parents
 }

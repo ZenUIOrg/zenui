@@ -110,6 +110,11 @@ impl<'a, T> Iterator for AncestorChainIter<'a, T> {
 }
 
 impl<T> AncestorChain<T> {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
     pub(crate) fn push(&self, entry: T) -> Self {
         Self {
             head: Some(Arc::new(AncestorChainNode {

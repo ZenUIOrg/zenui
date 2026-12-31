@@ -957,7 +957,7 @@ pub(super) fn average_conic_tile_2d(
             cuts.push(turn_of(px - cx, py - cy));
         }
         cuts.push(1.0);
-        cuts.sort_by(|a, b| a.total_cmp(b));
+        crate::sort_util::sort_f64s(&mut cuts);
         for win in cuts.windows(2) {
             if win[1] - win[0] > 0.0 {
                 sectors.push((win[0], win[1]));
@@ -981,7 +981,7 @@ pub(super) fn average_conic_tile_2d(
             return eval_wrapped_entries_at(entries, repeating, tau_center, cs, hue, true)
                 .to_alpha_color::<Srgb>();
         }
-        u_cuts.sort_by(|a, b| a.total_cmp(b));
+        crate::sort_util::sort_f64s(&mut u_cuts);
         let u_min = u_cuts[0];
         let u_max = u_cuts[u_cuts.len() - 1];
         ext_u_range = Some((u_min, u_max));
@@ -991,7 +991,7 @@ pub(super) fn average_conic_tile_2d(
                 u_cuts.push(seam);
             }
         }
-        u_cuts.sort_by(|a, b| a.total_cmp(b));
+        crate::sort_util::sort_f64s(&mut u_cuts);
         for win in u_cuts.windows(2) {
             if win[1] - win[0] <= u_eps {
                 continue;

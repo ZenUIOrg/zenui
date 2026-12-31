@@ -1,6 +1,6 @@
 //! [`TreeRelationFacts`] 的 O(K) 拓扑增量同步辅助（增删子树与父节点子序变更）。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use super::super::facts::{Environment, NodeId, PseudoStateFlags, TreeNode};
 use super::super::facts_index::{TreeIndex, preorder_indices};
@@ -123,10 +123,10 @@ impl TreeRelationFacts {
             }
         }
         for list in preceding_subscribers.values_mut() {
-            list.sort_unstable_by_key(|&(ord, id)| (ord, id));
+            list.sort_unstable();
         }
         for list in following_subscribers.values_mut() {
-            list.sort_unstable_by_key(|&(ord, id)| (ord, id));
+            list.sort_unstable();
         }
 
         // 3. 按拓扑前序自顶向下计算 `own`、`ancestors` 与兄弟分段下标集合（严格父先于子）。
@@ -190,12 +190,12 @@ impl TreeRelationFacts {
             Vec::new()
         };
         let mut child_counts = if !tree_child_deps.is_empty() {
-            vec![BTreeMap::new(); len]
+            vec![Vec::new(); len]
         } else {
             Vec::new()
         };
         let mut descendant_counts = if !tree_descendant_deps.is_empty() {
-            vec![BTreeMap::new(); len]
+            vec![Vec::new(); len]
         } else {
             Vec::new()
         };
@@ -212,18 +212,17 @@ impl TreeRelationFacts {
             if !tree_child_deps.is_empty() && !nodes[i].synthetic_spacer {
                 let matched_child = own[i].bitand(&tree_child_deps);
                 for bit in matched_child.iter_ones() {
-                    *child_counts[pi].entry(bit).or_insert(0) += 1;
+                    add_count(&mut child_counts[pi], bit, 1);
                 }
             }
             if !tree_descendant_deps.is_empty() && !nodes[i].synthetic_spacer {
                 let matched_desc = own[i].bitand(&tree_descendant_deps);
                 for bit in matched_desc.iter_ones() {
-                    *descendant_counts[pi].entry(bit).or_insert(0) += 1;
+                    add_count(&mut descendant_counts[pi], bit, 1);
                 }
-                let child_desc: Vec<(CompoundId, u32)> =
-                    descendant_counts[i].iter().map(|(&k, &v)| (k, v)).collect();
+                let child_desc: Vec<(CompoundId, u32)> = descendant_counts[i].clone();
                 for (bit, cnt) in child_desc {
-                    *descendant_counts[pi].entry(bit).or_insert(0) += cnt;
+                    add_count(&mut descendant_counts[pi], bit, cnt);
                 }
             }
         }
@@ -397,10 +396,10 @@ impl TreeRelationFacts {
                     .resize(len, RelationBitset::EMPTY);
             }
             if !self.tree_child_deps.is_empty() {
-                self.child_counts.resize_with(len, BTreeMap::new);
+                self.child_counts.resize_with(len, Vec::new);
             }
             if !self.tree_descendant_deps.is_empty() {
-                self.descendant_counts.resize_with(len, BTreeMap::new);
+                self.descendant_counts.resize_with(len, Vec::new);
             }
         }
 
@@ -929,26 +928,39 @@ impl TreeRelationFacts {
     }
 }
 
-pub(super) fn adjust_count(
-    map: &mut BTreeMap<CompoundId, u32>,
-    bit: CompoundId,
-    added: bool,
-) -> bool {
-    if added {
-        let entry = map.entry(bit).or_insert(0);
-        let was_zero = *entry == 0;
-        *entry = entry.saturating_add(1);
-        was_zero
-    } else {
-        let Some(entry) = map.get_mut(&bit) else {
-            return false;
-        };
-        *entry = entry.saturating_sub(1);
-        if *entry == 0 {
-            map.remove(&bit);
-            true
-        } else {
-            false
+fn add_count(map: &mut Vec<(CompoundId, u32)>, bit: CompoundId, delta: u32) {
+    if delta == 0 {
+        return;
+    }
+    match map.binary_search_by_key(&bit, |&(k, _)| k) {
+        Ok(idx) => map[idx].1 = map[idx].1.saturating_add(delta),
+        Err(idx) => map.insert(idx, (bit, delta)),
+    }
+}
+
+pub(super) fn adjust_count(map: &mut Vec<(CompoundId, u32)>, bit: CompoundId, added: bool) -> bool {
+    match map.binary_search_by_key(&bit, |&(k, _)| k) {
+        Ok(idx) => {
+            if added {
+                map[idx].1 = map[idx].1.saturating_add(1);
+                false
+            } else {
+                map[idx].1 = map[idx].1.saturating_sub(1);
+                if map[idx].1 == 0 {
+                    map.remove(idx);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        Err(idx) => {
+            if added {
+                map.insert(idx, (bit, 1));
+                true
+            } else {
+                false
+            }
         }
     }
 }

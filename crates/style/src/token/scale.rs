@@ -467,3 +467,78 @@ impl ScrollbarWidthToken {
         super::category_tokens(super::TokenKind::ScrollbarWidth)
     }
 }
+
+/// 间距密度基准单位（用于主题 `--spacing` 变量，严格无 `f32` 以维持 `Eq + Hash`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpacingLengthUnit {
+    /// 相对根字号的 `rem` 单位（随系统 `text_scale` 等比缩放）。
+    Rem,
+    /// 固定逻辑像素 `px` 单位。
+    Px,
+}
+
+/// 1/64 定点表示的 `--spacing` 步进基准（无 `f32`，保持 `Copy + Eq + Hash`）。
+///
+/// Tailwind v4 的间距工具类（如 `p-4`、`gap-2`、`h-8`）全部展开为 `calc(var(--spacing) * N)`：
+/// - 默认 Nova / Lyra：`SpacingUnit::rem_q64(16)`（`0.25rem`，16px 根字号下为 `4px`）；
+/// - 紧凑 Mira：`SpacingUnit::rem_q64(14)`（`0.21875rem`，16px 根字号下为 `3.5px`）；
+/// - 舒展 Vega / Maia：`SpacingUnit::rem_q64(18)`（`0.28125rem`，16px 根字号下为 `4.5px`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SpacingUnit {
+    unit: SpacingLengthUnit,
+    q64: u16,
+}
+
+impl SpacingUnit {
+    /// 以 1/64 `rem` 定点步进构造间距基准（如 `16` 表示 `0.25rem`）。
+    #[must_use]
+    pub const fn rem_q64(q64: u16) -> Self {
+        Self {
+            unit: SpacingLengthUnit::Rem,
+            q64,
+        }
+    }
+
+    /// 以 1/64 `px` 定点步进构造间距基准（如 `256` 表示 `4px`）。
+    #[must_use]
+    pub const fn px_q64(q64: u16) -> Self {
+        Self {
+            unit: SpacingLengthUnit::Px,
+            q64,
+        }
+    }
+
+    /// 标准 Tailwind v4 默认间距基准（`0.25rem` = `16/64 rem`）。
+    #[must_use]
+    pub const fn default_rem() -> Self {
+        Self::rem_q64(16)
+    }
+
+    /// 长度单位（`rem` 或 `px`）。
+    #[must_use]
+    pub const fn unit(self) -> SpacingLengthUnit {
+        self.unit
+    }
+
+    /// 1/64 定点原始计数。
+    #[must_use]
+    pub const fn q64(self) -> u16 {
+        self.q64
+    }
+
+    /// 序列化为无损标准 CSS 长度值（如 `"0.25rem"`、`"0.21875rem"`、`"4px"`）。
+    #[must_use]
+    pub fn to_css_value(self) -> String {
+        let val = f64::from(self.q64) / 64.0;
+        match self.unit {
+            SpacingLengthUnit::Rem => format!("{val}rem"),
+            SpacingLengthUnit::Px => format!("{val}px"),
+        }
+    }
+}
+
+impl Default for SpacingUnit {
+    fn default() -> Self {
+        Self::default_rem()
+    }
+}

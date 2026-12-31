@@ -118,7 +118,7 @@ pub(crate) fn evaluated_color_from_parts(
                 ),
                 elem_line_height_px: computed_line_height_px(
                     inherited.line_height,
-                    inherited.line_height_exact,
+                    inherited.line_height_exact(),
                     inherited.font_size.to_f64_px(),
                 ),
                 viewport_width_px: env.viewport_width.to_f64_px(),
@@ -148,9 +148,9 @@ pub(crate) fn parent_evaluated_color(
 ) -> EvaluatedColor {
     evaluated_color_from_parts(
         inherited.color,
-        inherited.color_css.as_deref(),
-        inherited.color_system,
-        inherited.color_exact,
+        inherited.color_css().map(Arc::as_ref),
+        inherited.color_system(),
+        inherited.color_exact(),
         inherited,
         env,
         used_color_scheme,
@@ -235,7 +235,7 @@ pub(crate) fn reset_property_to_initial(
         P::AlignSelf => style.layout.align_self = init.layout.align_self,
         P::JustifyContent => style.layout.justify_content = init.layout.justify_content,
         P::JustifyItems => {
-            if let Some(leg) = inherited.legacy_justify_items {
+            if let Some(leg) = inherited.legacy_justify_items() {
                 style.layout.justify_items = leg.to_align_val();
                 style.set_legacy_justify_items(Some(leg));
             } else {
@@ -921,7 +921,7 @@ pub(crate) fn apply_forced_colors(
     } else if color_inherited_from_parent {
         // 中间 `forced-color-adjust: auto` 祖先继承父级已被强制为 `CanvasText` 的 `color` 时，
         // 必须向后代透传 `inherited.unforced_color`，确保任意深度的 `forced-color-adjust: none` 后代取到未强制色。
-        style.set_unforced_color(inherited.unforced_color.clone());
+        style.set_unforced_color(inherited.unforced_color().cloned());
     }
 
     let final_fg_rgba = style.text.color;
@@ -1329,15 +1329,20 @@ fn apply_inherited_fields(
 ) {
     style.props.direction = dir;
     style.text.color = inherited.color;
-    style.set_color_css(inherited.color_css.clone());
-    style.set_color_system(inherited.color_system);
-    style.set_color_exact(inherited.color_exact);
+    let rare = inherited.rare();
+    if let Some(r) = rare {
+        style.set_color_css(r.color_css.clone());
+        style.set_color_system(r.color_system);
+        style.set_color_exact(r.color_exact);
+    } else {
+        style.set_color_css(None);
+        style.set_color_system(None);
+        style.set_color_exact(None);
+    }
     style.set_written_inherited(inherited.written_inherited);
     let needs_prop_state = inherited.root_font_size_px.is_some()
         || inherited.root_line_height_px.is_some()
-        || inherited.container_fonts.iter().next().is_some()
-        || inherited.ancestor_style_containers.iter().next().is_some()
-        || inherited.resolved_containers.iter().next().is_some()
+        || inherited.has_container_chains()
         || (!is_current
             && (inherited.custom_props.is_some()
                 || inherited.parent_slots.is_some()
@@ -1346,9 +1351,11 @@ fn apply_inherited_fields(
         let p = style.prop_state_mut();
         p.root_font_size_px = inherited.root_font_size_px;
         p.root_line_height_px = inherited.root_line_height_px;
-        p.ancestor_container_fonts = inherited.container_fonts.clone();
-        p.ancestor_style_containers = inherited.ancestor_style_containers.clone();
-        p.ancestor_resolved_containers = inherited.resolved_containers.clone();
+        if let Some(r) = rare {
+            p.ancestor_container_fonts = r.container_fonts.clone();
+            p.ancestor_style_containers = r.ancestor_style_containers.clone();
+            p.ancestor_resolved_containers = r.resolved_containers.clone();
+        }
         if !is_current {
             p.parent_custom_props_snapshot = inherited.custom_props.clone();
             p.parent_slots_snapshot = inherited.parent_slots.clone();
@@ -1358,7 +1365,7 @@ fn apply_inherited_fields(
     style.text.font_family = inherited.font_family;
     style.text.font_size = inherited.font_size;
     style.text.font_weight = inherited.font_weight;
-    style.set_font_weight_exact(inherited.font_weight_exact);
+    style.set_font_weight_exact(rare.and_then(|r| r.font_weight_exact));
     style.text.font_style = inherited.font_style;
     style.set_font_oblique_angle_cdeg(inherited.font_oblique_angle_cdeg);
     style.text.font_stretch = inherited.font_stretch;
@@ -1367,7 +1374,7 @@ fn apply_inherited_fields(
     style.text.font_features = inherited.font_features;
     style.text.font_variations = inherited.font_variations;
     style.text.line_height = inherited.line_height;
-    style.set_line_height_exact(inherited.line_height_exact);
+    style.set_line_height_exact(rare.and_then(|r| r.line_height_exact));
     style.text.letter_spacing = inherited.letter_spacing;
     style.text.word_spacing = inherited.word_spacing;
     style.text.text_align = inherited.text_align;
@@ -1410,14 +1417,16 @@ pub(crate) fn initial_style_from_inherited(
 ) -> ComputedStyle {
     let mut style = ComputedStyle::initial();
     style.layout.border_width = super::types::BoxEdges::all(FixedPx::from_px_i32(3));
-    if inherited.inherited_text_overrides.is_some() {
-        style.cssom_mut().computed_text_overrides = inherited.inherited_text_overrides.clone();
-    }
-    if inherited.inherited_system_colors.is_some() {
-        style.cssom_mut().system_color_props = inherited.inherited_system_colors.clone();
+    if let Some(rare) = inherited.rare() {
+        if rare.inherited_text_overrides.is_some() {
+            style.cssom_mut().computed_text_overrides = rare.inherited_text_overrides.clone();
+        }
+        if rare.inherited_system_colors.is_some() {
+            style.cssom_mut().system_color_props = rare.inherited_system_colors.clone();
+        }
     }
     apply_inherited_fields(&mut style, inherited, dir, is_current);
-    if let Some(leg) = inherited.legacy_justify_items {
+    if let Some(leg) = inherited.legacy_justify_items() {
         style.layout.justify_items = leg.to_align_val();
         style.set_legacy_justify_items(Some(leg));
     }

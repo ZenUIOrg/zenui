@@ -229,15 +229,13 @@ impl FontFeatureSettingsId {
         if entries.len() > MAX_INTERNED_FONT_SETTINGS_ENTRIES {
             return Err(InternCapacityError);
         }
-        let mut by_tag: std::collections::BTreeMap<[u8; 4], u32> =
-            std::collections::BTreeMap::new();
-        for feat in entries {
-            by_tag.insert(feat.tag, feat.value);
+        let mut canonical: Vec<OpenTypeFeature> = Vec::with_capacity(entries.len());
+        for &feat in entries {
+            match canonical.binary_search_by_key(&feat.tag, |f| f.tag) {
+                Ok(idx) => canonical[idx].value = feat.value,
+                Err(idx) => canonical.insert(idx, feat),
+            }
         }
-        let canonical: Vec<OpenTypeFeature> = by_tag
-            .into_iter()
-            .map(|(tag, value)| OpenTypeFeature { tag, value })
-            .collect();
         let css = format_features_css(&canonical);
         Self::try_intern_with_css(&css, &canonical)
     }
@@ -380,12 +378,14 @@ impl FontVariationSettingsId {
         if entries.len() > MAX_INTERNED_FONT_SETTINGS_ENTRIES {
             return Err(InternCapacityError);
         }
-        let mut by_tag: std::collections::BTreeMap<[u8; 4], OpenTypeVariation> =
-            std::collections::BTreeMap::new();
+        let mut canonical: Vec<OpenTypeVariation> = Vec::with_capacity(entries.len());
         for &var in entries {
-            by_tag.insert(var.tag, OpenTypeVariation::new(var.tag, var.value()));
+            let norm = OpenTypeVariation::new(var.tag, var.value());
+            match canonical.binary_search_by_key(&norm.tag, |v| v.tag) {
+                Ok(idx) => canonical[idx] = norm,
+                Err(idx) => canonical.insert(idx, norm),
+            }
         }
-        let canonical: Vec<OpenTypeVariation> = by_tag.into_values().collect();
         let css = format_variations_css(&canonical);
         Self::try_intern_with_css(&css, &canonical)
     }

@@ -215,7 +215,7 @@ fn collect_all_var_ids(
 pub(crate) fn extract_active_referenced_custom_ids(
     raw: &str,
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     full_cascade: bool,
 ) -> Vec<CustomPropId> {
     let mut out = Vec::new();
@@ -240,7 +240,7 @@ pub(crate) fn extract_active_referenced_custom_ids(
 fn collect_active_var_ids(
     raw: &str,
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     full_cascade: bool,
     active_attrs: &mut Vec<String>,
     out: &mut Vec<CustomPropId>,
@@ -839,8 +839,7 @@ pub(crate) fn resolve_direction(
 ) -> Result<(CascadeDirection, bool, Option<PropertyTrace>), ResolveError> {
     let fallback_dir =
         resolve_facts_direction_hint(facts, !has_parent).unwrap_or(inherited.direction);
-    let mut active: Vec<usize> = (0..cands.len()).collect();
-    active.sort_by_key(|&i| cands[i].key);
+    let mut active = super::sort_util::sorted_indices_by_cascade_key(cands, |c| c.key);
 
     let mut chosen: Option<(usize, CssValue, bool)> = None;
     let mut reverted_past_author = false;
@@ -1311,8 +1310,7 @@ pub(super) fn winning_candidate_var_raw(
     env: &Environment,
 ) -> Result<Option<WinningVarRaw>, ResolveError> {
     let include_font_rel = target_prop == StandardProperty::FontSize;
-    let mut active: Vec<usize> = (0..cands.len()).collect();
-    active.sort_by_key(|&i| cands[i].key);
+    let mut active = super::sort_util::sorted_indices_by_cascade_key(cands, |c| c.key);
     let mut max_ll: Option<u32> = None;
 
     while let Some(idx) = active.pop() {

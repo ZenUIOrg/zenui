@@ -286,7 +286,9 @@ impl Theme {
             }
         };
 
-        if is_custom_or_modified(TokenId::Spacing(SpacingToken::Step1))
+        if let Some(unit) = self.spacing_unit() {
+            let _ = vars.insert("--spacing", unit.to_css_value());
+        } else if is_custom_or_modified(TokenId::Spacing(SpacingToken::Step1))
             && let Ok(pts) = self.spacing(SpacingToken::Step1)
         {
             let _ = vars.insert("--spacing", format!("{pts}px"));
@@ -349,34 +351,79 @@ impl Theme {
                 }
             }
         }
-        // 无条件发射 `--radius`（shadcn 基线 10px = 0.625rem）与全部 `--radius-*` 档位，
-        // 使 `rounded-sm..4xl` 与 `calc(var(--radius) - 5px)` 在所有主题下严格对齐 ZenUI / shadcn 规格。
-        if let Ok(val) = self.radius(RadiusToken::Large) {
-            let css = match val {
+        // 无条件发射 `--radius`（shadcn 基线 10px = 0.625rem）与全部 `--radius-*` 派生档位：
+        // 未被显式覆写的档位经 `calc(var(--radius) * {0.6..2.6})` 派生，使 Rust `Theme::with_radius`
+        // 与作者 CSS `:root { --radius: ... }` 均可单旋钮联动全套圆角档位。
+        let format_radius = |val: RadiusValue| -> String {
+            match val {
                 RadiusValue::Points(pts) => format!("{pts}px"),
                 RadiusValue::Full => "calc(infinity * 1px)".to_owned(),
-            };
-            let _ = vars.insert("--radius", css);
+            }
+        };
+        let has_base_radius = if let Ok(val) = self.radius(RadiusToken::Large) {
+            let _ = vars.insert("--radius", format_radius(val));
+            true
+        } else {
+            false
+        };
+        if let Ok(val) = self.radius(RadiusToken::None) {
+            let _ = vars.insert("--radius-none", format_radius(val));
         }
-        for (token, var_name) in [
-            (RadiusToken::None, "--radius-none"),
-            (RadiusToken::Small, "--radius-sm"),
-            (RadiusToken::Medium, "--radius-md"),
-            (RadiusToken::Large, "--radius-lg"),
-            (RadiusToken::XLarge, "--radius-xl"),
-            (RadiusToken::TwoXLarge, "--radius-2xl"),
-            (RadiusToken::ThreeXLarge, "--radius-3xl"),
-            (RadiusToken::FourXLarge, "--radius-4xl"),
-            (RadiusToken::Full, "--radius-full"),
+        for (token, var_name, derived_expr) in [
+            (
+                RadiusToken::Small,
+                "--radius-sm",
+                "calc(var(--radius) * 0.6)",
+            ),
+            (
+                RadiusToken::Medium,
+                "--radius-md",
+                "calc(var(--radius) * 0.8)",
+            ),
+            (RadiusToken::Large, "--radius-lg", "var(--radius)"),
+            (
+                RadiusToken::XLarge,
+                "--radius-xl",
+                "calc(var(--radius) * 1.4)",
+            ),
+            (
+                RadiusToken::TwoXLarge,
+                "--radius-2xl",
+                "calc(var(--radius) * 1.8)",
+            ),
+            (
+                RadiusToken::ThreeXLarge,
+                "--radius-3xl",
+                "calc(var(--radius) * 2.2)",
+            ),
+            (
+                RadiusToken::FourXLarge,
+                "--radius-4xl",
+                "calc(var(--radius) * 2.6)",
+            ),
         ] {
-            if let Ok(val) = self.radius(token) {
-                let css = match val {
-                    RadiusValue::Points(pts) => format!("{pts}px"),
-                    RadiusValue::Full => "calc(infinity * 1px)".to_owned(),
-                };
-                let _ = vars.insert(var_name, css);
+            if token != RadiusToken::Large
+                && self.is_explicitly_overridden(TokenId::Radius(token))
+                && let Ok(val) = self.radius(token)
+            {
+                let _ = vars.insert(var_name, format_radius(val));
+            } else if has_base_radius {
+                let _ = vars.insert(var_name, derived_expr);
             }
         }
+        if let Ok(val) = self.radius(RadiusToken::Full) {
+            let _ = vars.insert("--radius-full", format_radius(val));
+        }
+        if let Some(ctrl_rad) = self.control_radius() {
+            let _ = vars.insert("--radius-control", format_radius(ctrl_rad));
+        } else if has_base_radius {
+            let _ = vars.insert("--radius-control", "var(--radius-lg)");
+        }
+        let _ = vars.insert(
+            "--focus-ring-width",
+            format!("{}px", self.focus_ring_width()),
+        );
+        let _ = vars.insert("--ring-width-focus", "var(--focus-ring-width)");
         for (token, var_name) in [
             (FontSizeToken::XSmall, "--text-xs"),
             (FontSizeToken::Small, "--text-sm"),
@@ -449,6 +496,9 @@ impl Theme {
                     ),
                 );
             }
+        }
+        for (name, val) in self.custom_vars() {
+            let _ = vars.insert(name, val.as_str());
         }
     }
 }

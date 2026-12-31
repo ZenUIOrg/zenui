@@ -1061,9 +1061,7 @@ fn run_motion_pass_core(
     }
 
     summary.motion_updated_nodes = updated_nodes.into_iter().collect();
-    summary
-        .motion_updated_nodes
-        .sort_unstable_by_key(|n| u64::from(*n));
+    crate::sort_util::sort_taffy_nodes(&mut summary.motion_updated_nodes);
     Ok(summary)
 }
 
@@ -1123,7 +1121,7 @@ fn try_run_motion_pass_incremental(
         };
         candidates.push(tnode);
     }
-    candidates.sort_unstable_by_key(|n| u64::from(*n));
+    crate::sort_util::sort_taffy_nodes(&mut candidates);
     candidates.dedup();
 
     // 零脏节点且零活跃轨道：O(1) 直接返回空闲汇总。

@@ -65,7 +65,7 @@ pub fn slider_indicator_recipe() -> &'static Sheet {
 pub fn slider_thumb_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "block size-3 shrink-0 rounded-full border border-ring bg-white ring-ring/50 select-none transition-[color,box-shadow] hover:ring-3 focus-visible:ring-3 focus-visible:outline-hidden active:ring-3 disabled:pointer-events-none forced-colors:border-[ButtonText] forced-colors:bg-[Canvas]"
+        "block size-3 shrink-0 rounded-full border border-ring bg-white ring-ring/50 select-none transition-[color,box-shadow] hover:ring-focus focus-visible:ring-focus focus-visible:outline-hidden active:ring-focus disabled:pointer-events-none forced-colors:border-[ButtonText] forced-colors:bg-[Canvas]"
     )
 }
 

@@ -250,7 +250,7 @@ pub(super) fn unique_period_positions(
             pts.push(e.pos);
         }
     }
-    pts.sort_by(|a, b| a.total_cmp(b));
+    crate::sort_util::sort_f64s(&mut pts);
     let mut dedup: Vec<f64> = Vec::with_capacity(pts.len());
     for v in pts {
         if dedup.last().is_none_or(|&prev| (v - prev).abs() > eps) {

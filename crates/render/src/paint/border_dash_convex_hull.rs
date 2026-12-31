@@ -1027,7 +1027,7 @@ pub(super) fn split_outer_cubic_by_lines(
             ts.push(t);
         }
     }
-    ts.sort_by(f64::total_cmp);
+    crate::sort_util::sort_f64s(&mut ts);
     ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-10);
     if ts.len() <= 2 {
         return vec![(cb, is_line)];

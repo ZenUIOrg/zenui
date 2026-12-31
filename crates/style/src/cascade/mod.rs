@@ -106,6 +106,7 @@ mod shorthand_bg_font;
 mod shorthand_expand;
 mod shorthand_grid_flex;
 mod slab;
+mod sort_util;
 mod text_types;
 mod typed_inline;
 pub mod types;

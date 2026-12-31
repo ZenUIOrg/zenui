@@ -118,7 +118,7 @@ impl ButtonSize {
 fn button_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/button flex w-fit shrink-0 items-center justify-center whitespace-nowrap transition-all outline-none select-none disabled:pointer-events-none disabled:opacity-50 aria-disabled:opacity-50 [&_icon]:pointer-events-none [&_icon]:shrink-0 focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive dark:aria-invalid:border-destructive/50 rounded-lg border border-transparent bg-clip-padding text-sm font-medium focus-visible:ring-3 aria-invalid:ring-3 active:not-aria-[haspopup]:translate-y-px [&_icon:not([class*='size-'])]:size-4"
+        "group/button flex w-fit shrink-0 items-center justify-center whitespace-nowrap transition-all outline-none select-none disabled:pointer-events-none disabled:opacity-50 aria-disabled:opacity-50 [&_icon]:pointer-events-none [&_icon]:shrink-0 focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive dark:aria-invalid:border-destructive/50 rounded-control border border-transparent bg-clip-padding text-sm font-medium focus-visible:ring-focus aria-invalid:ring-focus active:not-aria-[haspopup]:translate-y-px [&_icon:not([class*='size-'])]:size-4"
     )
 }
 
@@ -159,11 +159,11 @@ fn button_size_sheet(size: ButtonSize) -> &'static Sheet {
         ),
         ButtonSize::Xs => recipe!(
             root = ::zenui_runtime;
-            "h-6 gap-1 rounded-[min(var(--radius-md),10px)] px-2 text-xs in-data-[slot=button-group]:rounded-lg has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 [&_icon:not([class*='size-'])]:size-3"
+            "h-6 gap-1 rounded-[min(var(--radius-md),10px)] px-2 text-xs in-data-[slot=button-group]:rounded-control has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 [&_icon:not([class*='size-'])]:size-3"
         ),
         ButtonSize::Sm => recipe!(
             root = ::zenui_runtime;
-            "h-7 gap-1 rounded-[min(var(--radius-md),12px)] px-2.5 text-[0.8rem] in-data-[slot=button-group]:rounded-lg has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 [&_icon:not([class*='size-'])]:size-3.5"
+            "h-7 gap-1 rounded-[min(var(--radius-md),12px)] px-2.5 text-[0.8rem] in-data-[slot=button-group]:rounded-control has-[>[data-icon=inline-end]]:pe-1.5 has-[>[data-icon=inline-start]]:ps-1.5 [&_icon:not([class*='size-'])]:size-3.5"
         ),
         ButtonSize::Lg => recipe!(
             root = ::zenui_runtime;
@@ -175,11 +175,11 @@ fn button_size_sheet(size: ButtonSize) -> &'static Sheet {
         ),
         ButtonSize::IconXs => recipe!(
             root = ::zenui_runtime;
-            "size-6 rounded-[min(var(--radius-md),10px)] in-data-[slot=button-group]:rounded-lg [&_icon:not([class*='size-'])]:size-3"
+            "size-6 rounded-[min(var(--radius-md),10px)] in-data-[slot=button-group]:rounded-control [&_icon:not([class*='size-'])]:size-3"
         ),
         ButtonSize::IconSm => recipe!(
             root = ::zenui_runtime;
-            "size-7 rounded-[min(var(--radius-md),12px)] in-data-[slot=button-group]:rounded-lg"
+            "size-7 rounded-[min(var(--radius-md),12px)] in-data-[slot=button-group]:rounded-control"
         ),
         ButtonSize::IconLg => recipe!(
             root = ::zenui_runtime;
@@ -586,7 +586,7 @@ mod tests {
             );
         }
 
-        // in-data-[slot=button-group]:rounded-lg 覆写 ButtonSize::Xs 的小圆角。
+        // in-data-[slot=button-group]:rounded-control 覆写 ButtonSize::Xs 的小圆角。
         let [xs_base, xs_var, xs_size] = button_variants(ButtonVariant::Outline, ButtonSize::Xs);
         let xs_set = Compose::run(
             ComposeInput::new()
@@ -635,7 +635,7 @@ mod tests {
         .style;
         assert_ne!(
             standalone.paint.border_radius, grouped.paint.border_radius,
-            "in-data-[slot=button-group]:rounded-lg must override ButtonSize::Xs radius"
+            "in-data-[slot=button-group]:rounded-control must override ButtonSize::Xs radius"
         );
     }
 }

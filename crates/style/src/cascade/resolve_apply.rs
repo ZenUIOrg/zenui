@@ -589,7 +589,7 @@ pub(crate) fn apply_standard_longhand(
                     // CSS Box Alignment 3：`justify-items: legacy` 若父级是 `legacy <dir>` 则沿用，否则计算为 `normal`。
                     match txt.as_ref() {
                         "legacy" => {
-                            if let Some(leg) = inherited.legacy_justify_items {
+                            if let Some(leg) = inherited.legacy_justify_items() {
                                 style.layout.justify_items = leg.to_align_val();
                                 style.set_legacy_justify_items(Some(leg));
                                 txt = Cow::Borrowed(leg.as_css_str());

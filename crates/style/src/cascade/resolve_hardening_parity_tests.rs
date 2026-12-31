@@ -1159,8 +1159,10 @@ fn deep_ancestor_container_chain_builds_compares_bounds_lookup_and_drops_without
             leaf_style.props.container_type = ContainerTypeVal::InlineSize;
             leaf_style.props.container_name = Some(Arc::from("mid"));
             let lp = leaf_style.prop_state_mut();
-            lp.ancestor_container_fonts = cur_inherited.container_fonts.clone();
-            lp.ancestor_style_containers = cur_inherited.ancestor_style_containers.clone();
+            if let Some(r) = cur_inherited.rare() {
+                lp.ancestor_container_fonts = r.container_fonts.clone();
+                lp.ancestor_style_containers = r.ancestor_style_containers.clone();
+            }
         }
         cur_inherited = Inherited::from_parent(&leaf_style);
     }
@@ -1181,11 +1183,13 @@ fn deep_ancestor_container_chain_builds_compares_bounds_lookup_and_drops_without
         let mut step = ComputedStyle::initial();
         step.props.container_type = ContainerTypeVal::InlineSize;
         let sp = step.prop_state_mut();
-        sp.ancestor_container_fonts = cur_inherited.container_fonts.clone();
-        sp.ancestor_style_containers = cur_inherited.ancestor_style_containers.clone();
+        if let Some(r) = cur_inherited.rare() {
+            sp.ancestor_container_fonts = r.container_fonts.clone();
+            sp.ancestor_style_containers = r.ancestor_style_containers.clone();
+        }
         cur_inherited = Inherited::from_parent(&step);
     }
-    let dbg = format!("{:?}", cur_inherited.container_fonts);
+    let dbg = format!("{:?}", cur_inherited.rare().unwrap().container_fonts);
     assert!(dbg.starts_with('['));
     drop(cur_inherited);
 }

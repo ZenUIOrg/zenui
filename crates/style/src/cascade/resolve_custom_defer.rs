@@ -1450,8 +1450,7 @@ impl<'a> CustomResolver<'a> {
                         .cloned()
                 } else {
                     self.inherited
-                        .parent_slot_meta
-                        .as_ref()
+                        .parent_slot_meta()
                         .and_then(|meta| meta.font_size_custom_unscaled.as_ref())
                         .and_then(|m| m.get(&id))
                         .cloned()
@@ -1460,8 +1459,7 @@ impl<'a> CustomResolver<'a> {
             .flatten()
             .or_else(|| {
                 self.inherited
-                    .font_size_custom_unscaled
-                    .as_ref()
+                    .font_size_custom_unscaled()
                     .and_then(|m| m.get(&id))
                     .cloned()
             });

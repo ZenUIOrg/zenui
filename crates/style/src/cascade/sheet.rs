@@ -1099,17 +1099,15 @@ impl CompiledSheet {
         let names: Vec<&str> = pairs.iter().map(|&(n, _)| n).collect();
         let ids = CustomPropId::try_intern_batch(&names)
             .map_err(|e| SheetParseError::Intern(DeclInternError::PropertyCapacity(e)))?;
-        let mut merged: BTreeMap<CustomPropId, Arc<str>> = self
-            .data
-            .theme_defaults
-            .iter()
-            .map(|(id, v)| (*id, Arc::clone(v)))
-            .collect();
-        for (id, &(_, val)) in ids.into_iter().zip(pairs) {
-            merged.insert(id, Arc::from(val));
+        let mut merged: Vec<(CustomPropId, Arc<str>)> =
+            Vec::with_capacity(self.data.theme_defaults.len() + ids.len());
+        for (id, v) in self.data.theme_defaults.iter() {
+            merged.push((*id, Arc::clone(v)));
         }
-        let defaults: Arc<[(CustomPropId, Arc<str>)]> =
-            Arc::from(merged.into_iter().collect::<Vec<_>>());
+        for (id, &(_, val)) in ids.into_iter().zip(pairs) {
+            merged.push((id, Arc::from(val)));
+        }
+        let defaults = super::sort_util::sort_and_dedup_theme_defaults(merged);
         let mut data = match Arc::try_unwrap(self.data) {
             Ok(inner) => inner,
             Err(shared) => CompiledSheetData {
