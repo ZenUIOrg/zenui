@@ -422,6 +422,27 @@ struct SingleLineMeasure {
     baseline: f32,
 }
 
+/// Windows 注册表/字体目录核实缺席字体白名单来源：支持直接传入已解析列表或延迟到首次
+/// 遇到非内置命名族时才触发的一次性探测回调，避免未渲染 `font-mono` 的启动期扫描注册表。
+#[cfg(windows)]
+enum VerifiedAbsentFonts {
+    Resolved(Arc<[String]>),
+    Lazy(fn() -> Arc<[String]>),
+}
+
+#[cfg(windows)]
+impl VerifiedAbsentFonts {
+    fn contains_ignore_ascii_case(&mut self, name: &str) -> bool {
+        if let Self::Lazy(probe) = *self {
+            *self = Self::Resolved(probe());
+        }
+        match self {
+            Self::Resolved(list) => list.iter().any(|absent| absent.eq_ignore_ascii_case(name)),
+            Self::Lazy(_) => unreachable!("lazy absent-fonts probe just resolved"),
+        }
+    }
+}
+
 pub(crate) struct TextShaper {
     fonts: FontContext,
     layouts: LayoutContext<()>,
@@ -438,7 +459,7 @@ pub(crate) struct TextShaper {
     /// 宿主经 Windows 注册表核实未安装的等宽前缀家族（如 `SFMono-Regular`/`Menlo`/`Monaco`），
     /// 允许 Tailwind `font-mono` 在未安装这些字体时安全命中 `Consolas` 而零 DirectWrite 扫描。
     #[cfg(windows)]
-    verified_absent_families: Arc<[String]>,
+    verified_absent_families: VerifiedAbsentFonts,
     /// 可选宿主注入的动态按需系统字体解析状态（关闭 `system-fonts` 时取代静态 `dwrite.dll` 导入）。
     dynamic_system_fonts: Option<DynamicSystemFontState>,
     /// 逐 `FontFamilyId` 缓存的 Parley 家族列表。
@@ -749,6 +770,30 @@ impl TextShaper {
         verified_absent_families: Arc<[String]>,
         system_font_provider: Option<Arc<dyn SystemFontProvider>>,
     ) -> Self {
+        Self::new_windows_with_absent(
+            VerifiedAbsentFonts::Resolved(verified_absent_families),
+            system_font_provider,
+        )
+    }
+
+    /// 使用延迟缺席字体探测回调与可选动态系统字体提供器构建启动快路径整形器：
+    /// 仅在首次遇到非 `Segoe UI`/`Consolas` 命名族时调用 `absent_probe`，冷启动默认零注册表扫描。
+    #[cfg(windows)]
+    pub(crate) fn new_windows_lazy_absent(
+        absent_probe: fn() -> Arc<[String]>,
+        system_font_provider: Option<Arc<dyn SystemFontProvider>>,
+    ) -> Self {
+        Self::new_windows_with_absent(
+            VerifiedAbsentFonts::Lazy(absent_probe),
+            system_font_provider,
+        )
+    }
+
+    #[cfg(windows)]
+    fn new_windows_with_absent(
+        verified_absent_families: VerifiedAbsentFonts,
+        system_font_provider: Option<Arc<dyn SystemFontProvider>>,
+    ) -> Self {
         if let Some(boot) = win_boot_fonts::get()
             && let Some((fonts, registered_mask)) = boot.build_context()
         {
@@ -807,10 +852,11 @@ impl TextShaper {
             return;
         }
         let ok = win_boot_fonts::get().is_some_and(|boot| {
+            let absent = &mut self.verified_absent_families;
             boot.try_satisfy_run(
                 &mut self.fonts,
                 &mut self.boot_registered_mask,
-                &self.verified_absent_families,
+                &mut |name| absent.contains_ignore_ascii_case(name),
                 style,
                 display,
                 inline_boxes,
@@ -956,7 +1002,7 @@ impl TextShaper {
             #[cfg(windows)]
             boot_registered_mask: 0,
             #[cfg(windows)]
-            verified_absent_families: Arc::from([] as [String; 0]),
+            verified_absent_families: VerifiedAbsentFonts::Resolved(Arc::from([] as [String; 0])),
             dynamic_system_fonts: None,
             family_lists: HashMap::new(),
             dictionary,

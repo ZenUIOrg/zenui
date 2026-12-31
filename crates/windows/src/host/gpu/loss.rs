@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use zenui_dx12::{Dx12Device, Dx12DeviceOptions};
 use zenui_gpu::{DeviceRequest, GpuError, PsoCachePolicy};
@@ -210,23 +211,12 @@ impl Error for DeviceLostError {}
 /// 一次丢失事件允许的恢复尝试次数。
 pub(in crate::host) const MAX_RECOVERY_ATTEMPTS: u32 = 3;
 
-/// 构造宿主原生 DX12 设备的 PSO 磁盘缓存与 AOT 着色器包校验配置。
+/// 构造宿主原生 DX12 设备的按适配器分桶目录 PSO 缓存配置（v2 缓存不再因单着色器变动驱逐整库）。
 pub(in crate::host) fn host_dx12_options() -> Dx12DeviceOptions {
-    let bundle_sha256 = zenui_render::gpu::aot_shaders::BUNDLE_SHA256;
-    let pso_cache_path = if cfg!(test) {
-        // 测试期改用系统临时目录下按着色器包摘要分桶的独立缓存文件：不污染生产
-        // `%LOCALAPPDATA%`，避免跨分支着色器摘要不同时互相驱逐，同时让数百个 `Host::open`
-        // 用例共享驱动级 `ID3D12PipelineLibrary1` PSO 缓存（WARP 自动绕过磁盘）。
-        let mut prefix = String::with_capacity(16);
-        for byte in &bundle_sha256[..8] {
-            use std::fmt::Write as _;
-            let _ = write!(&mut prefix, "{byte:02x}");
-        }
-        Some(
-            std::env::temp_dir()
-                .join("zenui-test-pso-cache")
-                .join(format!("dx12-{prefix}.bin")),
-        )
+    let pso_cache_dir = if cfg!(test) {
+        // 测试期使用系统临时目录下的独立分桶目录：不污染生产 `%LOCALAPPDATA%`，
+        // 同时让数百个 `Host::open` 用例共享驱动级 `ID3D12PipelineLibrary1` PSO 缓存（WARP 自动绕过磁盘）。
+        Some(std::env::temp_dir().join("zenui-test-pso-cache"))
     } else {
         std::env::var_os("LOCALAPPDATA")
             .filter(|v| !v.is_empty())
@@ -234,14 +224,14 @@ pub(in crate::host) fn host_dx12_options() -> Dx12DeviceOptions {
                 let mut path = PathBuf::from(base);
                 path.push("ZenUI");
                 path.push("pso-cache");
-                path.push("dx12.bin");
                 path
             })
     };
     Dx12DeviceOptions {
-        shader_bundle_sha256: bundle_sha256,
+        shader_bundle_sha256: [0u8; 32],
         pso_cache_policy: PsoCachePolicy::default(),
-        pso_cache_path,
+        pso_cache_path: None,
+        pso_cache_dir,
     }
 }
 
@@ -252,4 +242,65 @@ pub(in crate::host) fn request_dx12_device() -> Result<Dx12Device, HostError> {
         GpuError::NoAdapter => HostError::NoAdapter,
         other => HostError::Device(other.to_string()),
     })
+}
+
+/// 在后台 MTA 线程中提前初始化 DX12 设备的 RAII 句柄，使 `Host::open` 期间的 Win32 窗口、
+/// 场景缓存、主题与光标加载与 D3D12 驱动/适配器初始化并发重叠；若 `Host::open` 提前返回错误，
+/// 析构自动汇合后台线程，杜绝悬垂线程泄漏。
+pub(in crate::host) struct Dx12InitHandle {
+    handle: Option<std::thread::JoinHandle<Result<Dx12Device, HostError>>>,
+}
+
+struct ComMtaGuard {
+    initialized: bool,
+}
+
+impl ComMtaGuard {
+    fn enter() -> Self {
+        // SAFETY: 独立后台线程按多线程套间初始化 COM，仅在 `S_OK`/`S_FALSE` 时配对释放。
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            initialized: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: 仅与上方成功的 `CoInitializeEx` 配对。
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// 在独立 MTA 线程上启动 `request_dx12_device()`；线程创建失败时在 `join()` 阶段无缝回退同步创建。
+pub(in crate::host) fn spawn_dx12_device_init() -> Dx12InitHandle {
+    let handle = std::thread::Builder::new()
+        .name(String::from("zenui-dx12-init"))
+        .spawn(|| {
+            let _com = ComMtaGuard::enter();
+            request_dx12_device()
+        })
+        .ok();
+    Dx12InitHandle { handle }
+}
+
+impl Dx12InitHandle {
+    pub(in crate::host) fn join(mut self) -> Result<Dx12Device, HostError> {
+        match self.handle.take() {
+            Some(handle) => handle.join().map_err(|_| {
+                HostError::Device(String::from("DX12 initialization worker thread panicked"))
+            })?,
+            None => request_dx12_device(),
+        }
+    }
+}
+
+impl Drop for Dx12InitHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }

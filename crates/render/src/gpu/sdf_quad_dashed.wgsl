@@ -147,28 +147,28 @@ fn se_arc_octant(rx: f32, ry: f32, p: f32, v_end_in: f32) -> f32 {
     }
 
     var acc = 0.0;
+    let split_big = max(rx, ry) > 512.0;
+    let n_segs = min(select(1u, 2u, split_big), u_vp.params.x);
     if v_split > 1e-7 {
         let t_end = safe_pow_pos(v_split, 0.5 * p);
         acc = acc + ry * v_split;
-        if max(rx, ry) > 512.0 {
-            let t_mid = 0.5 * t_end;
-            acc = acc + se_excess_y_gl6(rx, ry, p, 0.0, t_mid)
-                + se_excess_y_gl6(rx, ry, p, t_mid, t_end);
-        } else {
-            acc = acc + se_excess_y_gl6(rx, ry, p, 0.0, t_end);
+        let t_mid = 0.5 * t_end;
+        for (var si: u32 = 0u; si < n_segs; si = si + 1u) {
+            let a = select(0.0, t_mid, si != 0u);
+            let b = select(t_end, t_mid, split_big && si == 0u);
+            acc = acc + se_excess_y_gl6(rx, ry, p, a, b);
         }
     }
     if v_end > v_split + 1e-7 {
         let omu_a = se_one_minus_u(safe_pow_pos(v_split, p), p);
         let omu_b = se_one_minus_u(safe_pow_pos(v_end, p), p);
         acc = acc + rx * max(omu_b - omu_a, 0.0);
-        if max(rx, ry) > 512.0 {
-            let sv_mid = 0.5 * (sqrt(max(v_split, 0.0)) + sqrt(max(v_end, 0.0)));
-            let v_mid = sv_mid * sv_mid;
-            acc = acc + se_excess_x_gl6(rx, ry, p, v_split, v_mid)
-                + se_excess_x_gl6(rx, ry, p, v_mid, v_end);
-        } else {
-            acc = acc + se_excess_x_gl6(rx, ry, p, v_split, v_end);
+        let sv_mid = 0.5 * (sqrt(max(v_split, 0.0)) + sqrt(max(v_end, 0.0)));
+        let v_mid = sv_mid * sv_mid;
+        for (var si: u32 = 0u; si < n_segs; si = si + 1u) {
+            let a = select(v_split, v_mid, si != 0u);
+            let b = select(v_end, v_mid, split_big && si == 0u);
+            acc = acc + se_excess_x_gl6(rx, ry, p, a, b);
         }
     }
     return acc;
@@ -186,7 +186,14 @@ fn se_quadrant_arclen(rx: f32, ry: f32, p: f32) -> f32 {
         return DASH_HALF_PI * rx;
     }
     let vd = exp2(-1.0 / p);
-    return se_arc_octant(rx, ry, p, vd) + se_arc_octant(ry, rx, p, vd);
+    let loop2 = min(2u, u_vp.params.x);
+    var total = 0.0;
+    for (var oct: u32 = 0u; oct < loop2; oct = oct + 1u) {
+        let a = select(rx, ry, oct != 0u);
+        let b = select(ry, rx, oct != 0u);
+        total = total + se_arc_octant(a, b, p, vd);
+    }
+    return total;
 }
 
 // 统一计算四角内缩半径（与 `sdf_quad.wgsl` 严格同源：逐轴按 `corner_inset_radius_factor` 扣减 + CSS 零轴归一 + 叠角夹紧）。
@@ -254,12 +261,39 @@ fn vs_quad(in: QuadVsIn) -> QuadVsOut {
     let inner_r = compute_inner_radii(in.bounds, in.radii, in.radii_y, in.border_widths, cp);
     let irx = inner_r[0];
     let iry = inner_r[1];
-    out.corner_arclens = vec4<f32>(
-        se_quadrant_arclen(irx.x, iry.x, cp.x),
-        se_quadrant_arclen(irx.y, iry.y, cp.y),
-        se_quadrant_arclen(irx.z, iry.z, cp.z),
-        se_quadrant_arclen(irx.w, iry.w, cp.w),
-    );
+    // 顶点着色器每虚线边框仅执行 4 个顶点；通过受界循环共用唯一一份 `se_quadrant_arclen` 展开体，
+    // 消除 4 份重复内联带来的 ~40 KiB DXIL 膨胀，求值结果逐比特一致。
+    let loop4 = min(4u, u_vp.params.x);
+    var arclens = vec4<f32>(0.0);
+    for (var ci: u32 = 0u; ci < loop4; ci = ci + 1u) {
+        var rx = irx.w;
+        var ry = iry.w;
+        var p = cp.w;
+        if ci == 0u {
+            rx = irx.x;
+            ry = iry.x;
+            p = cp.x;
+        } else if ci == 1u {
+            rx = irx.y;
+            ry = iry.y;
+            p = cp.y;
+        } else if ci == 2u {
+            rx = irx.z;
+            ry = iry.z;
+            p = cp.z;
+        }
+        let len = se_quadrant_arclen(rx, ry, p);
+        if ci == 0u {
+            arclens.x = len;
+        } else if ci == 1u {
+            arclens.y = len;
+        } else if ci == 2u {
+            arclens.z = len;
+        } else {
+            arclens.w = len;
+        }
+    }
+    out.corner_arclens = arclens;
     return out;
 }
 

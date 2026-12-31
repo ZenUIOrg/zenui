@@ -411,8 +411,11 @@ fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejec
     let empty_aot = AotShaderPayload {
         name: "sdf_clear_empty_aot",
         dxil_vs: None,
+        dxil_vs_sha256: None,
         dxil_ps: None,
+        dxil_ps_sha256: None,
         dxil_cs: None,
+        dxil_cs_sha256: None,
         msl: None,
         spirv: None,
         wgsl: None,

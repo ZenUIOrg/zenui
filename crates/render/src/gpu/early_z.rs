@@ -31,18 +31,11 @@ use super::aot_shaders;
 use super::atlas_pool::AtlasPageKind;
 use super::clip_mask::{VIEWPORT_UNIFORM_SIZE, pack_viewport_uniform_with_depth};
 use super::sdf_atlas::SdfMaskAtlas;
-use super::sdf_image::{
-    create_image_pipeline_with_depth, create_lcd_text_pipeline_with_depth,
-    create_sprite_pipeline_with_depth,
-};
 use super::sdf_pipeline::{
-    QuadInstance, QuadKind, SPRITE_ATTRS, SPRITE_STRIDE, SdfBatchBuffers, SdfDrawRun, SdfPipelines,
-    ShadowKind, create_layer_blit_pipeline_with_depth, create_quad_pipeline_with_depth,
-    create_shadow_pipeline_with_depth,
+    QuadInstance, QuadKind, SdfBatchBuffers, SdfDrawRun, SdfPipelineBuildCtx, SdfPipelineKind,
+    SdfPipelines, ShadowKind, build_sdf_pipelines_batch, collect_missing_sdf_pipelines,
 };
 use super::sdf_planner::intersect_rect4;
-use super::sdf_quad_affine::create_affine_quad_pipeline_with_depth;
-use super::slug_text::create_slug_text_pipeline_with_depth;
 
 /// `D16_UNORM` 零碰撞最大遮挡体秩上限（`k ∈ [1, 65534]`；清屏 `1.0` 对应 `k = 0`）。
 pub const MAX_EARLY_Z_OCCLUDERS: u16 = 65_534;
@@ -586,127 +579,57 @@ impl EarlyZPipeline {
         sdf: &mut SdfPipelines,
         steps: &[(u16, SdfDrawRun)],
     ) -> bool {
-        let vp_bgl = sdf.viewport_bg_layout();
-        let atlas_bgl = sdf.atlas_bgl();
-        let slug_bgl = sdf.slug_bgl();
-        let layer_bgl = sdf.layer_bgl();
-        for (_, run) in steps {
-            match run {
-                SdfDrawRun::Quads { kind, range } if range.start < range.end => {
-                    let slot = match kind {
-                        QuadKind::Basic => &mut self.p2_quad_basic,
-                        QuadKind::Dashed => &mut self.p2_quad_dashed,
-                    };
-                    if slot.is_none() {
-                        *slot = Some(create_quad_pipeline_with_depth(
-                            &self.device,
-                            vp_bgl,
-                            self.format,
-                            *kind,
-                            Some(PASS2_DEPTH_STATE),
-                        ));
-                    }
+        let (missing, need_spandrel_lut, need_lcd) =
+            collect_missing_sdf_pipelines(steps.iter().map(|(_, run)| run), |kind| match kind {
+                SdfPipelineKind::QuadBasic => self.p2_quad_basic.is_some(),
+                SdfPipelineKind::QuadDashed => self.p2_quad_dashed.is_some(),
+                SdfPipelineKind::AffineQuad => self.p2_affine_quad.is_some(),
+                SdfPipelineKind::ShadowRing => self.p2_shadow_ring.is_some(),
+                SdfPipelineKind::ShadowBlur => self.p2_shadow_blur.is_some(),
+                SdfPipelineKind::ShadowSharpOffset => self.p2_shadow_sharp.is_some(),
+                SdfPipelineKind::Sprite => self.p2_sprite.is_some(),
+                SdfPipelineKind::LcdText => self.p2_lcd_text.is_some() || self.p2_lcd_failed,
+                SdfPipelineKind::Image => self.p2_image.is_some(),
+                SdfPipelineKind::Slug => self.p2_slug.is_some(),
+                SdfPipelineKind::LayerBlit => self.p2_layer_blit.is_some(),
+            });
+        if need_lcd && self.p2_lcd_failed {
+            return false;
+        }
+        let spandrel_bgl = need_spandrel_lut
+            .then(|| sdf.ensure_spandrel_lut())
+            .flatten();
+        if !missing.is_empty() {
+            let ctx = SdfPipelineBuildCtx {
+                vp_bgl: sdf.viewport_bg_layout(),
+                atlas_bgl: sdf.atlas_bgl(),
+                slug_bgl: sdf.slug_bgl(),
+                layer_bgl: sdf.layer_bgl(),
+                spandrel_bgl,
+                format: self.format,
+                depth_stencil: Some(PASS2_DEPTH_STATE),
+            };
+            // 将本批已创建的全部管线存入对应槽位后再判定 LCD 是否可用，确保析构期 0 句柄泄漏。
+            for (kind, pipeline) in build_sdf_pipelines_batch(&self.device, &ctx, &missing) {
+                match kind {
+                    SdfPipelineKind::QuadBasic => self.p2_quad_basic = pipeline,
+                    SdfPipelineKind::QuadDashed => self.p2_quad_dashed = pipeline,
+                    SdfPipelineKind::AffineQuad => self.p2_affine_quad = pipeline,
+                    SdfPipelineKind::ShadowRing => self.p2_shadow_ring = pipeline,
+                    SdfPipelineKind::ShadowBlur => self.p2_shadow_blur = pipeline,
+                    SdfPipelineKind::ShadowSharpOffset => self.p2_shadow_sharp = pipeline,
+                    SdfPipelineKind::Sprite => self.p2_sprite = pipeline,
+                    SdfPipelineKind::LcdText => match pipeline {
+                        Some(p) => self.p2_lcd_text = Some(p),
+                        None => self.p2_lcd_failed = true,
+                    },
+                    SdfPipelineKind::Image => self.p2_image = pipeline,
+                    SdfPipelineKind::Slug => self.p2_slug = pipeline,
+                    SdfPipelineKind::LayerBlit => self.p2_layer_blit = pipeline,
                 }
-                SdfDrawRun::AffineQuads(range)
-                    if range.start < range.end && self.p2_affine_quad.is_none() =>
-                {
-                    self.p2_affine_quad = Some(create_affine_quad_pipeline_with_depth(
-                        &self.device,
-                        vp_bgl,
-                        self.format,
-                        Some(PASS2_DEPTH_STATE),
-                    ));
-                }
-                SdfDrawRun::Shadows { kind, range } if range.start < range.end => {
-                    let bgl = (*kind == ShadowKind::Blur && sdf.use_spandrel_lut())
-                        .then(|| sdf.ensure_spandrel_lut())
-                        .flatten();
-                    let slot = match kind {
-                        ShadowKind::Ring => &mut self.p2_shadow_ring,
-                        ShadowKind::Blur => &mut self.p2_shadow_blur,
-                        ShadowKind::SharpOffset => &mut self.p2_shadow_sharp,
-                    };
-                    if slot.is_none() {
-                        *slot = Some(create_shadow_pipeline_with_depth(
-                            &self.device,
-                            vp_bgl,
-                            bgl,
-                            self.format,
-                            *kind,
-                            Some(PASS2_DEPTH_STATE),
-                        ));
-                    }
-                }
-                SdfDrawRun::Sprites {
-                    page_kind, range, ..
-                } if range.start < range.end => {
-                    if *page_kind == AtlasPageKind::LcdRgba8 {
-                        if self.p2_lcd_text.is_none() && !self.p2_lcd_failed {
-                            match create_lcd_text_pipeline_with_depth(
-                                &self.device,
-                                vp_bgl,
-                                atlas_bgl,
-                                self.format,
-                                &SPRITE_ATTRS,
-                                SPRITE_STRIDE,
-                                Some(PASS2_DEPTH_STATE),
-                            ) {
-                                Some(p) => self.p2_lcd_text = Some(p),
-                                None => self.p2_lcd_failed = true,
-                            }
-                        }
-                        if self.p2_lcd_text.is_none() {
-                            return false;
-                        }
-                    } else if self.p2_sprite.is_none() {
-                        self.p2_sprite = Some(create_sprite_pipeline_with_depth(
-                            &self.device,
-                            vp_bgl,
-                            atlas_bgl,
-                            self.format,
-                            &SPRITE_ATTRS,
-                            SPRITE_STRIDE,
-                            Some(PASS2_DEPTH_STATE),
-                        ));
-                    }
-                }
-                SdfDrawRun::Images { range, .. }
-                    if range.start < range.end && self.p2_image.is_none() =>
-                {
-                    self.p2_image = Some(create_image_pipeline_with_depth(
-                        &self.device,
-                        vp_bgl,
-                        atlas_bgl,
-                        self.format,
-                        Some(PASS2_DEPTH_STATE),
-                    ));
-                }
-                SdfDrawRun::SlugTexts(range)
-                    if range.start < range.end && self.p2_slug.is_none() =>
-                {
-                    self.p2_slug = Some(create_slug_text_pipeline_with_depth(
-                        &self.device,
-                        vp_bgl,
-                        slug_bgl,
-                        self.format,
-                        Some(PASS2_DEPTH_STATE),
-                    ));
-                }
-                SdfDrawRun::LayerBlits(range)
-                    if range.start < range.end && self.p2_layer_blit.is_none() =>
-                {
-                    self.p2_layer_blit = Some(create_layer_blit_pipeline_with_depth(
-                        &self.device,
-                        vp_bgl,
-                        layer_bgl,
-                        self.format,
-                        Some(PASS2_DEPTH_STATE),
-                    ));
-                }
-                _ => {}
             }
         }
-        true
+        !(need_lcd && self.p2_lcd_text.is_none())
     }
 
     /// 预确保本帧 Pass 2 所需的全部深度测试管线就绪；若任一必备管线（如双源 LCD 深度管线）无法创建则返回 `false` 以无缝回退标准路径。

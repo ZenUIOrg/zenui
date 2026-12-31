@@ -8,8 +8,16 @@ use zenui_gpu::{
 };
 
 use super::super::aot_shaders;
+use super::super::atlas_pool::AtlasPageKind;
+use super::super::sdf_image::{
+    create_image_pipeline_with_depth, create_lcd_text_pipeline_with_depth,
+    create_sprite_pipeline_with_depth,
+};
+use super::super::sdf_quad_affine::create_affine_quad_pipeline_with_depth;
+use super::super::slug_text::create_slug_text_pipeline_with_depth;
 use super::{
-    LayerBlitInstance, QuadInstance, QuadKind, ShadowInstance, ShadowKind, SpriteInstance,
+    LayerBlitInstance, QuadInstance, QuadKind, SdfDrawRun, ShadowInstance, ShadowKind,
+    SpriteInstance,
 };
 
 pub(in crate::gpu) const QUAD_STRIDE: u64 = 144;
@@ -68,15 +76,6 @@ pub(in crate::gpu) const SPRITE_ATTRS: [VertexAttribute; 6] = [
 const LAYER_BLIT_ATTRS: [VertexAttribute; 4] =
     [f32x4_attr(0), f32x4_attr(1), f32x4_attr(2), f32x4_attr(3)];
 
-pub(super) fn create_quad_pipeline(
-    device: &impl RenderDevice,
-    vp_bgl: BindSlotLayoutId,
-    format: TextureFormat,
-    kind: QuadKind,
-) -> RenderPipelineId {
-    create_quad_pipeline_with_depth(device, vp_bgl, format, kind, None)
-}
-
 pub(in crate::gpu) fn create_quad_pipeline_with_depth(
     device: &impl RenderDevice,
     vp_bgl: BindSlotLayoutId,
@@ -123,16 +122,6 @@ pub(in crate::gpu) fn create_quad_pipeline_with_depth(
             depth_stencil,
         })
         .expect("sdf quad pipeline")
-}
-
-pub(super) fn create_shadow_pipeline(
-    device: &impl RenderDevice,
-    vp_bgl: BindSlotLayoutId,
-    spandrel_bgl: Option<BindSlotLayoutId>,
-    format: TextureFormat,
-    kind: ShadowKind,
-) -> RenderPipelineId {
-    create_shadow_pipeline_with_depth(device, vp_bgl, spandrel_bgl, format, kind, None)
 }
 
 pub(in crate::gpu) fn create_shadow_pipeline_with_depth(
@@ -235,15 +224,6 @@ pub(in crate::gpu) fn create_clear_pipeline(
             depth_stencil: None,
         })
         .expect("sdf clear pipeline")
-}
-
-pub(super) fn create_layer_blit_pipeline(
-    device: &impl RenderDevice,
-    vp_bgl: BindSlotLayoutId,
-    layer_bgl: BindSlotLayoutId,
-    format: TextureFormat,
-) -> RenderPipelineId {
-    create_layer_blit_pipeline_with_depth(device, vp_bgl, layer_bgl, format, None)
 }
 
 pub(in crate::gpu) fn create_layer_blit_pipeline_with_depth(
@@ -429,5 +409,205 @@ pub(in crate::gpu) fn premul_clear_color_for_format(
         }
     } else {
         ClearColor::from_straight_rgba8(rgba)
+    }
+}
+
+/// 批量并行编译（`std::thread::scope`）识别的 Tier-0 SDF 管线种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum SdfPipelineKind {
+    QuadBasic,
+    QuadDashed,
+    AffineQuad,
+    ShadowRing,
+    ShadowBlur,
+    ShadowSharpOffset,
+    Sprite,
+    LcdText,
+    Image,
+    Slug,
+    LayerBlit,
+}
+
+/// 批量创建 SDF 管线所需的只读绑定布局与目标格式上下文。
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct SdfPipelineBuildCtx {
+    pub(in crate::gpu) vp_bgl: BindSlotLayoutId,
+    pub(in crate::gpu) atlas_bgl: BindSlotLayoutId,
+    pub(in crate::gpu) slug_bgl: BindSlotLayoutId,
+    pub(in crate::gpu) layer_bgl: BindSlotLayoutId,
+    pub(in crate::gpu) spandrel_bgl: Option<BindSlotLayoutId>,
+    pub(in crate::gpu) format: TextureFormat,
+    pub(in crate::gpu) depth_stencil: Option<DepthStencilState>,
+}
+
+fn build_one_sdf_pipeline(
+    device: &impl RenderDevice,
+    ctx: &SdfPipelineBuildCtx,
+    kind: SdfPipelineKind,
+) -> Option<RenderPipelineId> {
+    match kind {
+        SdfPipelineKind::QuadBasic => Some(create_quad_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.format,
+            QuadKind::Basic,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::QuadDashed => Some(create_quad_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.format,
+            QuadKind::Dashed,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::AffineQuad => Some(create_affine_quad_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.format,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::ShadowRing => Some(create_shadow_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            None,
+            ctx.format,
+            ShadowKind::Ring,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::ShadowBlur => Some(create_shadow_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.spandrel_bgl,
+            ctx.format,
+            ShadowKind::Blur,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::ShadowSharpOffset => Some(create_shadow_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            None,
+            ctx.format,
+            ShadowKind::SharpOffset,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::Sprite => Some(create_sprite_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.atlas_bgl,
+            ctx.format,
+            &SPRITE_ATTRS,
+            SPRITE_STRIDE,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::LcdText => create_lcd_text_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.atlas_bgl,
+            ctx.format,
+            &SPRITE_ATTRS,
+            SPRITE_STRIDE,
+            ctx.depth_stencil,
+        ),
+        SdfPipelineKind::Image => Some(create_image_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.atlas_bgl,
+            ctx.format,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::Slug => Some(create_slug_text_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.slug_bgl,
+            ctx.format,
+            ctx.depth_stencil,
+        )),
+        SdfPipelineKind::LayerBlit => Some(create_layer_blit_pipeline_with_depth(
+            device,
+            ctx.vp_bgl,
+            ctx.layer_bgl,
+            ctx.format,
+            ctx.depth_stencil,
+        )),
+    }
+}
+
+/// 扫描本帧绘制 run 列表，去重收集缺失管线并上报是否需要 Spandrel 3D LUT / LCD 双源管线。
+pub(in crate::gpu) fn collect_missing_sdf_pipelines<'a>(
+    runs: impl IntoIterator<Item = &'a SdfDrawRun>,
+    is_ready_or_skipped: impl Fn(SdfPipelineKind) -> bool,
+) -> (Vec<SdfPipelineKind>, bool, bool) {
+    let mut missing = Vec::new();
+    let mut need_spandrel_lut = false;
+    let mut need_lcd = false;
+    let mut push = |kind: SdfPipelineKind| {
+        if !is_ready_or_skipped(kind) && !missing.contains(&kind) {
+            missing.push(kind);
+        }
+    };
+    for run in runs {
+        match run {
+            SdfDrawRun::Quads { kind, range } if range.start < range.end => match kind {
+                QuadKind::Basic => push(SdfPipelineKind::QuadBasic),
+                QuadKind::Dashed => push(SdfPipelineKind::QuadDashed),
+            },
+            SdfDrawRun::AffineQuads(range) if range.start < range.end => {
+                push(SdfPipelineKind::AffineQuad);
+            }
+            SdfDrawRun::Shadows { kind, range } if range.start < range.end => match kind {
+                ShadowKind::Ring => push(SdfPipelineKind::ShadowRing),
+                ShadowKind::Blur => {
+                    need_spandrel_lut = true;
+                    push(SdfPipelineKind::ShadowBlur);
+                }
+                ShadowKind::SharpOffset => push(SdfPipelineKind::ShadowSharpOffset),
+            },
+            SdfDrawRun::Sprites {
+                page_kind, range, ..
+            } if range.start < range.end => {
+                if *page_kind == AtlasPageKind::LcdRgba8 {
+                    need_lcd = true;
+                    push(SdfPipelineKind::LcdText);
+                } else {
+                    push(SdfPipelineKind::Sprite);
+                }
+            }
+            SdfDrawRun::Images { range, .. } if range.start < range.end => {
+                push(SdfPipelineKind::Image);
+            }
+            SdfDrawRun::SlugTexts(range) if range.start < range.end => {
+                push(SdfPipelineKind::Slug);
+            }
+            SdfDrawRun::LayerBlits(range) if range.start < range.end => {
+                push(SdfPipelineKind::LayerBlit);
+            }
+            _ => {}
+        }
+    }
+    (missing, need_spandrel_lut, need_lcd)
+}
+
+/// 按去重后的缺失管线列表批量编译：0/1 项走当前线程零线程开销，>= 2 项通过 `std::thread::scope`
+/// 多核并行编译（首项留在调用线程减少一次线程创建），显著缩短冷启动首帧 PSO 编译时延。
+pub(in crate::gpu) fn build_sdf_pipelines_batch<D: RenderDevice + Sync>(
+    device: &D,
+    ctx: &SdfPipelineBuildCtx,
+    missing: &[SdfPipelineKind],
+) -> Vec<(SdfPipelineKind, Option<RenderPipelineId>)> {
+    match missing {
+        [] => Vec::new(),
+        [only] => vec![(*only, build_one_sdf_pipeline(device, ctx, *only))],
+        [first, rest @ ..] => std::thread::scope(|scope| {
+            let handles: Vec<_> = rest
+                .iter()
+                .map(|&kind| scope.spawn(move || (kind, build_one_sdf_pipeline(device, ctx, kind))))
+                .collect();
+            let mut results = Vec::with_capacity(missing.len());
+            results.push((*first, build_one_sdf_pipeline(device, ctx, *first)));
+            for handle in handles {
+                results.push(handle.join().expect("parallel SDF PSO compile worker"));
+            }
+            results
+        }),
     }
 }

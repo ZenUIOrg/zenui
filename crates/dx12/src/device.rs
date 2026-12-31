@@ -10,7 +10,6 @@
 //!   `BYPASS`/`PREVIEW_BYPASS` 与受损校验和，并在非 WARP 适配器上可选启用 `ID3D12PipelineLibrary1` 磁盘缓存。
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,14 +38,14 @@ use zenui_gpu::{
     BackendCapabilities, BindGroupDescriptor, BindGroupId, BindSlotLayoutId, BufferDescriptor,
     BufferId, BufferUsages, ComputePipelineDescriptor, ComputePipelineId, DeviceEpoch,
     DeviceLossEvent, DeviceRequest, Extent3d, ExternalTextureDesc, ExternalTextureHandle,
-    GpuAdapterInfo, GpuError, LiveResourceCounts, Origin3d, PsoCacheKey, PsoCachePolicy,
-    ReadbackPixels, RenderBackend, RenderDevice, RenderPipelineDescriptor, RenderPipelineId,
-    SamplerDescriptor, SamplerId, StaticBindLayoutDescriptor, TextureCopyOrigin, TextureDataLayout,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureId, TextureUsages,
-    TextureViewDescriptor, TextureViewId, TransientHeapClass, TransientPoolStats,
-    TransientResourceRole, UploadRingSlice,
+    GpuAdapterInfo, GpuError, LiveResourceCounts, Origin3d, PsoCacheKey, ReadbackPixels,
+    RenderDevice, RenderPipelineDescriptor, RenderPipelineId, SamplerDescriptor, SamplerId,
+    StaticBindLayoutDescriptor, TextureCopyOrigin, TextureDataLayout, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureId, TextureUsages, TextureViewDescriptor,
+    TextureViewId, TransientHeapClass, TransientPoolStats, TransientResourceRole, UploadRingSlice,
 };
 
+use crate::Dx12DeviceOptions;
 use crate::adapter::{Dx12AdapterHardwareIds, select_and_create_device};
 use crate::conv::{map_win32_error, to_d3d12_sampler_desc, to_dxgi_view_format};
 use crate::device_loss::{DeviceLossSlot, DeviceRemovalWatcher};
@@ -56,7 +55,7 @@ use crate::heaps::{
     SPACE8_INDEX_SRV_SLOTS, TransientPlacedHeapPool, TransientTextureKey,
     build_texture_resource_desc, canonical_sampler_slot,
 };
-use crate::pso_cache::{Dx12PipelineLibrary, PSO_CACHE_SCHEMA_VERSION};
+use crate::pso_cache::{Dx12PipelineLibrary, PSO_CACHE_SCHEMA_VERSION, PsoLibraryRuntime};
 use crate::recorder::{Dx12CommandBuffer, Dx12CommandRecorder, TrackedResourceKind};
 use crate::root_sig::{CachedRootSignature, Dx12BindSlotLayout, RootSignatureCache};
 
@@ -67,49 +66,6 @@ const CPU_DSV_POOL_CAPACITY: u32 = 512;
 pub(crate) const MAX_VERTEX_BUFFERS: usize = 16;
 pub(crate) const MAX_VERTEX_ATTRIBUTES: usize = 32;
 pub(crate) const MAX_COLOR_TARGETS: usize = 8;
-
-/// 创建 [`Dx12Device`] 时的可选磁盘 PSO 缓存配置。
-#[derive(Clone, Debug, Default)]
-pub struct Dx12DeviceOptions {
-    /// 离线着色器包整包 SHA-256（进入磁盘 PSO 缓存联合键）。
-    pub shader_bundle_sha256: [u8; 32],
-    /// 磁盘 PSO 缓存生命周期策略（默认对 WARP 绕过、原子写入、失配自动重建）。
-    pub pso_cache_policy: PsoCachePolicy,
-    /// 可选磁盘 PSO 缓存文件路径；为 `None` 时不读写磁盘。
-    pub pso_cache_path: Option<PathBuf>,
-}
-
-/// 原生 Direct3D 12 图形后端入口（实现 [`RenderBackend`]）。
-#[derive(Clone, Debug, Default)]
-pub struct Dx12Backend {
-    options: Dx12DeviceOptions,
-}
-
-impl Dx12Backend {
-    /// 使用默认选项创建 DX12 后端入口。
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 携带磁盘 PSO 缓存选项创建 DX12 后端入口。
-    #[must_use]
-    pub fn with_options(options: Dx12DeviceOptions) -> Self {
-        Self { options }
-    }
-}
-
-impl RenderBackend for Dx12Backend {
-    type Device = Dx12Device;
-
-    fn name(&self) -> &'static str {
-        "dx12"
-    }
-
-    fn create_headless_device(&self, request: &DeviceRequest) -> Result<Self::Device, GpuError> {
-        Dx12Device::create(request, &self.options)
-    }
-}
 
 /// 包装 Win32 Event `HANDLE` 供主队列围栏同步复用。
 pub(crate) struct FenceEvent(pub(crate) HANDLE);
@@ -279,7 +235,6 @@ pub(crate) struct Dx12DeviceState {
     pub(crate) sampler_state: GlobalSamplerState,
     pub(crate) transient_pool: TransientPlacedHeapPool,
     pub(crate) root_sig_cache: RootSignatureCache,
-    pub(crate) pso_library: Option<Dx12PipelineLibrary>,
     pub(crate) retired: VecDeque<RetiredEntry>,
     /// 存在未提交命令录制器/命令缓冲期间暂挂的回收条目（避免热槽位与着色器可见描述符在提交前被覆盖）。
     pub(crate) deferred_retirements: Vec<RetiredEntry>,
@@ -464,6 +419,8 @@ pub(crate) struct Dx12DeviceInner {
     pub(crate) upload_ring: Mutex<UploadRingState>,
     pub(crate) pending_uploads: Mutex<PendingUploadsState>,
     pub(crate) state: Mutex<Dx12DeviceState>,
+    /// 独立于 `state` 的 PSO 管线库与去抖异步刷盘运行时；须声明于 `device` 之前保证析构顺序。
+    pub(crate) pso_runtime: Arc<PsoLibraryRuntime>,
     pub(crate) loss_slot: Arc<DeviceLossSlot>,
     pub(crate) removal_watcher: Mutex<Option<DeviceRemovalWatcher>>,
     pub(crate) queue: ID3D12CommandQueue,
@@ -539,10 +496,6 @@ impl Drop for Dx12DeviceInner {
             ring.recyclable_chunks.clear();
         }
         if let Ok(mut st) = self.state.lock() {
-            if let Some(ref mut lib) = st.pso_library {
-                let _ = lib.flush_to_disk();
-            }
-            st.pso_library = None;
             st.deferred_retirements.clear();
             st.deferred_placed_releases.clear();
             st.destroyed_buffer_states.clear();
@@ -559,6 +512,8 @@ impl Drop for Dx12DeviceInner {
             // 最后清空 Placed-Heap 池：此时全部活跃/空闲 `ID3D12Resource` 均已释放，可安全释放 `ID3D12Heap`。
             st.transient_pool.clear_all();
         }
+        // 在主设备锁外汇合异步刷盘线程、同步刷盘并释放 `ID3D12PipelineLibrary1`（严格先于 `device` 析构）。
+        self.pso_runtime.shutdown_and_flush();
     }
 }
 
@@ -630,6 +585,14 @@ impl Dx12Device {
         crate::finish_startup_span("init_sampler_table", t_stage);
 
         let t_stage = trace.then(Instant::now);
+        let resolved_pso_cache_path = options.pso_cache_path.clone().or_else(|| {
+            options.pso_cache_dir.as_ref().map(|dir| {
+                dir.join(format!(
+                    "dx12-{:016x}-v{}.bin",
+                    selected.hardware_ids.adapter_luid, PSO_CACHE_SCHEMA_VERSION
+                ))
+            })
+        });
         let lib_key = PsoCacheKey {
             adapter_luid: selected.hardware_ids.adapter_luid,
             vendor_id: selected.hardware_ids.vendor_id,
@@ -637,22 +600,24 @@ impl Dx12Device {
             subsys_id: selected.hardware_ids.subsys_id,
             revision: selected.hardware_ids.revision,
             driver_version: selected.hardware_ids.driver_version,
-            shader_bundle_sha256: options.shader_bundle_sha256,
+            // DX12 逐管线名称已包含各阶段 DXIL SHA-256 与 DXBC 摘要，此处固定置零避免单着色器改动驱逐整库。
+            shader_bundle_sha256: [0u8; 32],
             root_sig_hash: [0u8; 32],
             pso_desc_hash: [0u8; 32],
             schema_version: PSO_CACHE_SCHEMA_VERSION,
         };
-        let pso_library = if options.pso_cache_path.is_some() {
+        let pso_library = if resolved_pso_cache_path.is_some() {
             Dx12PipelineLibrary::open_or_create(
                 &selected.device,
                 &selected.adapter_info,
                 lib_key,
                 options.pso_cache_policy,
-                options.pso_cache_path.clone(),
+                resolved_pso_cache_path,
             )?
         } else {
             None
         };
+        let pso_runtime = PsoLibraryRuntime::new(pso_library);
         crate::finish_startup_span("open_pso_library", t_stage);
         crate::finish_startup_span("create_total", t_total);
 
@@ -675,7 +640,6 @@ impl Dx12Device {
             sampler_state,
             transient_pool: TransientPlacedHeapPool::new(request.suballocated_block_bytes),
             root_sig_cache: RootSignatureCache::default(),
-            pso_library,
             retired: VecDeque::new(),
             deferred_retirements: Vec::new(),
             deferred_placed_releases: Vec::new(),
@@ -703,6 +667,7 @@ impl Dx12Device {
                 upload_ring: Mutex::new(UploadRingState::default()),
                 pending_uploads: Mutex::new(PendingUploadsState::default()),
                 state: Mutex::new(state),
+                pso_runtime,
                 loss_slot: Arc::new(DeviceLossSlot::new()),
                 removal_watcher: Mutex::new(None),
             }),
@@ -745,11 +710,7 @@ impl Dx12Device {
 
     /// 立即将磁盘 PSO 缓存库刷盘（未启用或无新 PSO 时返回 `Ok(false)`）。
     pub fn flush_pso_cache_to_disk(&self) -> Result<bool, GpuError> {
-        let mut st = self.inner.state.lock().expect("dx12 state lock");
-        match st.pso_library.as_mut() {
-            Some(lib) => lib.flush_to_disk(),
-            None => Ok(false),
-        }
+        self.inner.pso_runtime.flush_if_dirty()
     }
 
     /// 查询当前设备是否已丢失，若丢失则返回带当前纪元的 [`DeviceLossEvent`]。

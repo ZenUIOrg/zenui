@@ -78,7 +78,7 @@ const fn sha(hex: &[u8; 64]) -> [u8; 32] {
 
 /// 离线 AOT 着色器包整包 SHA-256 摘要（用于磁盘 PSO 缓存联合键）。
 pub const BUNDLE_SHA256: [u8; 32] =
-    sha(b"c9664bea710ab81fad3e16653e783da02b8f99071235bd515b175f79576549c9");
+    sha(b"fff140821740d6f0966f6a1a93863a2004624ec009da2cd763abae95216960a9");
 
 /// 离线 AOT 目录登记的生产着色器总数（不受 Windows 可选 feature 裁剪影响）。
 pub const TOTAL_CATALOG_SHADERS: usize = 28;
@@ -135,16 +135,22 @@ impl AotShaderEntry {
     ) -> AotShaderPayload<'static> {
         let find = |stage: &str, entry: Option<&str>| {
             let entry_name = entry?;
-            self.dxil_entries
+            let item = self
+                .dxil_entries
                 .iter()
-                .find(|item| item.stage == stage && item.wgsl_entry == entry_name)
-                .and_then(|item| item.dxil)
+                .find(|item| item.stage == stage && item.wgsl_entry == entry_name)?;
+            Some((item.dxil?, item.dxil_sha256))
         };
+        let vs = find("vertex", vs_entry);
+        let ps = find("fragment", fs_entry);
         AotShaderPayload {
             name: self.name,
-            dxil_vs: find("vertex", vs_entry),
-            dxil_ps: find("fragment", fs_entry),
+            dxil_vs: vs.map(|(b, _)| b),
+            dxil_vs_sha256: vs.map(|(_, h)| h),
+            dxil_ps: ps.map(|(b, _)| b),
+            dxil_ps_sha256: ps.map(|(_, h)| h),
             dxil_cs: None,
+            dxil_cs_sha256: None,
             msl: self.msl,
             spirv: self.spirv,
             wgsl: self.wgsl,
@@ -155,16 +161,20 @@ impl AotShaderEntry {
     #[must_use]
     pub fn payload(&self) -> AotShaderPayload<'static> {
         let first = |stage: &str| {
-            self.dxil_entries
-                .iter()
-                .find(|item| item.stage == stage)
-                .and_then(|item| item.dxil)
+            let item = self.dxil_entries.iter().find(|item| item.stage == stage)?;
+            Some((item.dxil?, item.dxil_sha256))
         };
+        let vs = first("vertex");
+        let ps = first("fragment");
+        let cs = first("compute");
         AotShaderPayload {
             name: self.name,
-            dxil_vs: first("vertex"),
-            dxil_ps: first("fragment"),
-            dxil_cs: first("compute"),
+            dxil_vs: vs.map(|(b, _)| b),
+            dxil_vs_sha256: vs.map(|(_, h)| h),
+            dxil_ps: ps.map(|(b, _)| b),
+            dxil_ps_sha256: ps.map(|(_, h)| h),
+            dxil_cs: cs.map(|(b, _)| b),
+            dxil_cs_sha256: cs.map(|(_, h)| h),
             msl: self.msl,
             spirv: self.spirv,
             wgsl: self.wgsl,
@@ -768,8 +778,8 @@ pub const SDF_QUAD_AFFINE: AotShaderEntry = AotShaderEntry {
 /// 离线 AOT 着色器 `sdf_quad_dashed`。
 pub const SDF_QUAD_DASHED: AotShaderEntry = AotShaderEntry {
     name: "sdf_quad_dashed",
-    wgsl_sha256: sha(b"95dc5c958bd9f42a363144276ea52ddd5f401be4bf28d70fc3421187a1c87533"),
-    artifact_sha256: sha(b"6f3a331714fe08ea4996449124773bfa828c156ac4daf4f899ac411f0a5b3cde"),
+    wgsl_sha256: sha(b"d6ba341fe08f35f885f2680d75f62d5a4d1c75339a1a6182603b18678410cad2"),
+    artifact_sha256: sha(b"df5a4fec14f29b6e4253790202be9a5cf65edb2e10d9fd687eba72911a7c0db8"),
     dxil_entries: &[
         AotDxilEntry {
             stage: "vertex",
@@ -777,7 +787,7 @@ pub const SDF_QUAD_DASHED: AotShaderEntry = AotShaderEntry {
             hlsl_entry: "vs_quad",
             msl_entry: "vs_quad",
             dxil: platform_dxil!("../../shaders/aot/dxil/sdf_quad_dashed.vs_quad.dxil"),
-            dxil_sha256: sha(b"7020ecb7af71fd2250879eeb460dff9e64a1a94977153e778477bb9ef37cebd3"),
+            dxil_sha256: sha(b"901ab13bc243e29fb8ed459d5963503e9281e620114ac33fe42eb951ae960ef8"),
         },
         AotDxilEntry {
             stage: "fragment",
@@ -785,7 +795,7 @@ pub const SDF_QUAD_DASHED: AotShaderEntry = AotShaderEntry {
             hlsl_entry: "fs_quad",
             msl_entry: "fs_quad",
             dxil: platform_dxil!("../../shaders/aot/dxil/sdf_quad_dashed.fs_quad.dxil"),
-            dxil_sha256: sha(b"bc9a964975012bbdfd546480b28da04c52e5ab2bd55dc7e869ea146432de4d1a"),
+            dxil_sha256: sha(b"b155b22c21be64c8347ae9b12fd8f753551c2e4d80674a7424485ce4dc5b1210"),
         },
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_quad_dashed.msl"),
@@ -800,8 +810,8 @@ pub const SDF_QUAD_DASHED: AotShaderEntry = AotShaderEntry {
 #[cfg(any(not(target_os = "windows"), feature = "shadow-blur-gl10"))]
 pub const SDF_SHADOW_BLUR_GL10: AotShaderEntry = AotShaderEntry {
     name: "sdf_shadow_blur_gl10",
-    wgsl_sha256: sha(b"507d0c8e2115a13b03f7f455f036148ee1465d272cf65454abea5ca618431073"),
-    artifact_sha256: sha(b"c2a562d03527f5aa1ed323754bed1f5b7d207ac1faf0fd2fbd475f857f973ff9"),
+    wgsl_sha256: sha(b"5608f51c1fefc81d29349312abf5300d529b90f75170784ac4c14800a5478fa3"),
+    artifact_sha256: sha(b"3eb65c894cdcf82098e8bfe48624e86ea86c627b3db206d1d8f879d883097e55"),
     dxil_entries: &[
         AotDxilEntry {
             stage: "vertex",
@@ -817,7 +827,7 @@ pub const SDF_SHADOW_BLUR_GL10: AotShaderEntry = AotShaderEntry {
             hlsl_entry: "fs_shadow_blur",
             msl_entry: "fs_shadow_blur",
             dxil: platform_dxil!("../../shaders/aot/dxil/sdf_shadow_blur_gl10.fs_shadow_blur.dxil"),
-            dxil_sha256: sha(b"920729188c5d2cf02b144e4522817752385f272c80ee7d2dd3893f774e7559a2"),
+            dxil_sha256: sha(b"dad6235d8ee9526024f6008999e3f3d37e09bb2010834ed627550959c22b3de6"),
         },
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_shadow_blur_gl10.msl"),
@@ -832,8 +842,8 @@ pub const SDF_SHADOW_BLUR_GL10: AotShaderEntry = AotShaderEntry {
 /// 离线 AOT 着色器 `sdf_shadow_blur_lut`。
 pub const SDF_SHADOW_BLUR_LUT: AotShaderEntry = AotShaderEntry {
     name: "sdf_shadow_blur_lut",
-    wgsl_sha256: sha(b"37e4617e93a8244d8d0636a9d304e655f2560071de4497f18f14b1cb768fbc1c"),
-    artifact_sha256: sha(b"aa9114a98d2d3a064b48ebec2d88ea83769e10fa18c54dce3176623193f92430"),
+    wgsl_sha256: sha(b"c829a00b1fe3b9722f06e2541a79df16233528d1cec4f591a794c4789051c73f"),
+    artifact_sha256: sha(b"1c2cc84cf775c585f982eb60ced481c70747d42960d58b61b9ece9ab3404e86f"),
     dxil_entries: &[
         AotDxilEntry {
             stage: "vertex",
@@ -849,7 +859,7 @@ pub const SDF_SHADOW_BLUR_LUT: AotShaderEntry = AotShaderEntry {
             hlsl_entry: "fs_shadow_blur",
             msl_entry: "fs_shadow_blur",
             dxil: platform_dxil!("../../shaders/aot/dxil/sdf_shadow_blur_lut.fs_shadow_blur.dxil"),
-            dxil_sha256: sha(b"727e203b3f646767c2f64967501bf292a69ae887fbc234d9b89f9d5986041208"),
+            dxil_sha256: sha(b"ee4113b284eeb3aea7825f50304826b40f82c3ae354c3cb33b00fa1b290bab92"),
         },
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_shadow_blur_lut.msl"),

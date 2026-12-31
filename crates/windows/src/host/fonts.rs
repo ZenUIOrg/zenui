@@ -821,4 +821,80 @@ mod tests {
             "TextAssets Cambria fallback after Cambria Math must load cambriaz.ttf for Bold Italic"
         );
     }
+
+    #[test]
+    fn windows_lazy_absent_font_probe_deferred_until_non_boot_named_family() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zenui_macro::view;
+        use zenui_render::{InteractionPaths, Scene, SceneCache, SceneEnv, Viewport};
+        use zenui_runtime::Runtime;
+
+        static PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counting_probe() -> Arc<[String]> {
+            PROBE_CALLS.fetch_add(1, Ordering::Relaxed);
+            Arc::from([
+                String::from("SFMono-Regular"),
+                String::from("Menlo"),
+                String::from("Monaco"),
+            ])
+        }
+        PROBE_CALLS.store(0, Ordering::Relaxed);
+
+        let vp = Viewport::new(400.0, 200.0, 1.0).expect("viewport");
+        let env = SceneEnv::default();
+        let paths = InteractionPaths::default();
+
+        // 1. 纯默认 Segoe UI 文本构造与布局期间绝不触发注册表/字体目录扫描回调。
+        let mut rt_sans = Runtime::new();
+        rt_sans
+            .mount(|| {
+                view! {
+                    root = ::zenui_runtime;
+                    <view class="p-2">
+                        <text>"Default Segoe UI Boot Path"</text>
+                    </view>
+                }
+            })
+            .expect("mount sans");
+        let snap_sans = rt_sans.presentation().expect("snap sans");
+        let mut cache = SceneCache::with_windows_font_support_lazy_absent(
+            counting_probe,
+            windows_system_font_provider(),
+        );
+        let _scene_sans =
+            Scene::build_cached(&snap_sans, vp, &env, &paths, &mut cache).expect("scene sans");
+        assert_eq!(
+            PROBE_CALLS.load(Ordering::Relaxed),
+            0,
+            "default Segoe UI layout must not eagerly invoke absent-font registry scan"
+        );
+
+        // 2. 首次渲染 `font-mono` 时按需执行一次回调并缓存结果，后续再次布局不再重复调用。
+        let mut rt_mono = Runtime::new();
+        rt_mono
+            .mount(|| {
+                view! {
+                    root = ::zenui_runtime;
+                    <view class="p-2">
+                        <text class="font-mono">"fn main() {}"</text>
+                    </view>
+                }
+            })
+            .expect("mount mono");
+        let snap_mono = rt_mono.presentation().expect("snap mono");
+        let _scene_mono_1 =
+            Scene::build_cached(&snap_mono, vp, &env, &paths, &mut cache).expect("scene mono 1");
+        assert_eq!(
+            PROBE_CALLS.load(Ordering::Relaxed),
+            1,
+            "first font-mono layout must invoke lazy absent-font probe exactly once"
+        );
+        let _scene_mono_2 =
+            Scene::build_cached(&snap_mono, vp, &env, &paths, &mut cache).expect("scene mono 2");
+        assert_eq!(
+            PROBE_CALLS.load(Ordering::Relaxed),
+            1,
+            "subsequent layouts must reuse cached absent-font probe result"
+        );
+    }
 }

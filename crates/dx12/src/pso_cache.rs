@@ -16,8 +16,8 @@ use zenui_gpu::{PsoCacheKey, compute_sha256};
 /// 磁盘 PSO 缓存文件魔数。
 pub const PSO_CACHE_MAGIC: [u8; 8] = *b"ZDX12PSO";
 
-/// 当前磁盘 PSO 缓存二进制头版本号。
-pub const PSO_CACHE_SCHEMA_VERSION: u32 = 1;
+/// 当前磁盘 PSO 缓存二进制头版本号（v2：DX12 改用逐阶段摘要名称与按适配器 LUID 分桶文件，头部 `shader_bundle_sha256` 置零）。
+pub const PSO_CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// 固定编码头长度：魔数 8 + 版本 4 + LUID 8 + PCI(4×4) 16 + 驱动版本 8 + 3×SHA256 96 + 长度 8 + 主体摘要 32 = 180 字节。
 const HEADER_LEN: usize = 8 + 4 + 8 + 16 + 8 + 32 * 3 + 8 + 32;
@@ -178,9 +178,21 @@ pub struct Dx12PipelineLibrary {
     key: PsoCacheKey,
     policy: zenui_gpu::PsoCachePolicy,
     cache_path: Option<std::path::PathBuf>,
+    stored_names: std::collections::HashSet<String>,
+    flush_gen: u64,
     dirty: bool,
     loaded_from_disk: bool,
     rebuilt_after_mismatch: bool,
+}
+
+/// 持 `pso_library` 锁期间捕获的序列化快照，供锁外 SHA-256 与原子落盘使用。
+#[cfg(windows)]
+pub(crate) struct PsoFlushSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) key: PsoCacheKey,
+    pub(crate) policy: zenui_gpu::PsoCachePolicy,
+    pub(crate) cache_path: std::path::PathBuf,
+    pub(crate) blob: Vec<u8>,
 }
 
 #[cfg(windows)]
@@ -226,6 +238,8 @@ impl Dx12PipelineLibrary {
                                 key,
                                 policy,
                                 cache_path,
+                                stored_names: std::collections::HashSet::new(),
+                                flush_gen: 0,
                                 dirty: false,
                                 loaded_from_disk,
                                 rebuilt_after_mismatch,
@@ -279,6 +293,8 @@ impl Dx12PipelineLibrary {
             key,
             policy,
             cache_path,
+            stored_names: std::collections::HashSet::new(),
+            flush_gen: 0,
             dirty: false,
             loaded_from_disk,
             rebuilt_after_mismatch,
@@ -297,65 +313,98 @@ impl Dx12PipelineLibrary {
         self.rebuilt_after_mismatch
     }
 
+    /// 返回缓存落盘目标路径（若启用磁盘持久化）。
+    #[must_use]
+    pub fn cache_path(&self) -> Option<&Path> {
+        self.cache_path.as_deref()
+    }
+
     /// 尝试按稳定名称从库中加载图形 PSO；未命中或失配返回 `None`。
     pub fn load_graphics_pso(
-        &self,
+        &mut self,
         name: &str,
         desc: &windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> {
         let wide = encode_wide_nul(name);
         // SAFETY: `wide` 以 NUL 结尾且在调用期间存活；`desc` 由调用方保证各内部指针有效。
-        unsafe {
+        let hit = unsafe {
             self.library
                 .LoadGraphicsPipeline(windows::core::PCWSTR::from_raw(wide.as_ptr()), desc)
                 .ok()
+        };
+        if hit.is_some() {
+            self.stored_names.insert(name.to_owned());
         }
+        hit
     }
 
     /// 尝试按稳定名称从库中加载计算 PSO；未命中或失配返回 `None`。
     pub fn load_compute_pso(
-        &self,
+        &mut self,
         name: &str,
         desc: &windows::Win32::Graphics::Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC,
     ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> {
         let wide = encode_wide_nul(name);
         // SAFETY: `wide` 以 NUL 结尾且在调用期间存活；`desc` 由调用方保证各内部指针有效。
-        unsafe {
+        let hit = unsafe {
             self.library
                 .LoadComputePipeline(windows::core::PCWSTR::from_raw(wide.as_ptr()), desc)
                 .ok()
+        };
+        if hit.is_some() {
+            self.stored_names.insert(name.to_owned());
         }
+        hit
     }
 
-    /// 将新建 PSO 存入内存库并标记待持久化（重复名称静默忽略）。
+    /// 将新建 PSO 存入内存库并标记待持久化；已存在名称先由 `stored_names` 短路，避免触发 D3D12 调试层重复名告警。
+    ///
+    /// 返回本次调用是否新增了需落盘的脏条目。
     pub fn store_pso(
         &mut self,
         name: &str,
         pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
-    ) {
+    ) -> bool {
+        if self.stored_names.contains(name) {
+            return false;
+        }
         let wide = encode_wide_nul(name);
         // SAFETY: `wide` 以 NUL 结尾，`pso` 为有效 COM 对象。
         let res = unsafe {
             self.library
                 .StorePipeline(windows::core::PCWSTR::from_raw(wide.as_ptr()), pso)
         };
-        if res.is_ok() {
-            self.dirty = true;
+        match res {
+            Ok(()) => {
+                self.stored_names.insert(name.to_owned());
+                self.dirty = true;
+                self.cache_path.is_some()
+            }
+            Err(err) if err.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                // 从磁盘加载的既有库中已包含该名称，记入集合防止后续重复调用。
+                self.stored_names.insert(name.to_owned());
+                false
+            }
+            Err(_) => false,
         }
     }
 
-    /// 将内存库序列化并持久化至配置路径（`dirty == false` 时跳过写入）。
-    pub fn flush_to_disk(&mut self) -> Result<bool, zenui_gpu::GpuError> {
+    /// 若库脏且配置了落盘路径，序列化为独立字节快照、递增 `flush_gen` 并清除脏标记；
+    /// `Serialize` 失败时保持 `dirty = true` 不丢失写入意图。
+    pub(crate) fn take_dirty_snapshot(
+        &mut self,
+    ) -> Result<Option<PsoFlushSnapshot>, zenui_gpu::GpuError> {
         let Some(ref path) = self.cache_path else {
-            return Ok(false);
+            return Ok(None);
         };
         if !self.dirty {
-            return Ok(false);
+            return Ok(None);
         }
         // SAFETY: 无额外前置条件，返回序列化所需字节数。
         let size = unsafe { self.library.GetSerializedSize() };
         if size == 0 {
-            return Ok(false);
+            self.dirty = false;
+            return Ok(None);
         }
         let mut blob = vec![0u8; size];
         // SAFETY: `blob` 具有精确 `size` 字节可写缓冲区，生命周期覆盖整个调用。
@@ -366,17 +415,278 @@ impl Dx12PipelineLibrary {
                     message: format!("ID3D12PipelineLibrary::Serialize failed: {err}"),
                 })?;
         }
-        let encoded = encode_pso_cache_file(&self.key, &blob);
-        if self.policy.atomic_persist {
-            persist_pso_cache_atomic(path, &encoded)
-        } else {
-            fs::write(path, &encoded)
-        }
-        .map_err(|err| zenui_gpu::GpuError::Validation {
-            message: format!("PSO cache disk write failed: {err}"),
-        })?;
+        self.flush_gen = self.flush_gen.saturating_add(1);
         self.dirty = false;
+        Ok(Some(PsoFlushSnapshot {
+            generation: self.flush_gen,
+            key: self.key,
+            policy: self.policy,
+            cache_path: path.clone(),
+            blob,
+        }))
+    }
+
+    /// 当锁外落盘失败且尚未产生更新代际快照时恢复脏标记，留待下次刷盘重试。
+    pub(crate) fn restore_dirty_if_generation(&mut self, generation: u64) {
+        if self.flush_gen == generation {
+            self.dirty = true;
+        }
+    }
+
+    /// 将内存库序列化并持久化至配置路径（`dirty == false` 时跳过写入）。
+    pub fn flush_to_disk(&mut self) -> Result<bool, zenui_gpu::GpuError> {
+        let Some(snapshot) = self.take_dirty_snapshot()? else {
+            return Ok(false);
+        };
+        if let Err(err) = persist_pso_snapshot(&snapshot) {
+            self.restore_dirty_if_generation(snapshot.generation);
+            return Err(err);
+        }
         Ok(true)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn persist_pso_snapshot(snapshot: &PsoFlushSnapshot) -> Result<(), zenui_gpu::GpuError> {
+    let encoded = encode_pso_cache_file(&snapshot.key, &snapshot.blob);
+    if snapshot.policy.atomic_persist {
+        persist_pso_cache_atomic(&snapshot.cache_path, &encoded)
+    } else {
+        fs::write(&snapshot.cache_path, &encoded)
+    }
+    .map_err(|err| zenui_gpu::GpuError::Validation {
+        message: format!("PSO cache disk write failed: {err}"),
+    })
+}
+
+/// 独立于 `Dx12DeviceState` 的 PSO 管线库运行时与去抖异步刷盘协调器。
+///
+/// 锁序严格与主设备四层锁（`queue_submit_lock -> upload_ring -> pending_uploads -> state`）解耦：
+/// - `library` 与 `io_lock` 均为互不嵌套的叶锁（先锁 `library` 仅取 `Serialize` 快照并释放，
+///   再锁 `io_lock` 按单调 `flush_gen` 在锁外执行 SHA-256 与原子落盘）；
+/// - `worker -> coord.state` 严格单向，后台线程只持 `Weak<Self>` 绝不延长设备生命期或触发自连接死锁。
+#[cfg(windows)]
+pub(crate) struct PsoLibraryRuntime {
+    library: std::sync::Mutex<Option<Dx12PipelineLibrary>>,
+    io_lock: std::sync::Mutex<u64>,
+    coord: std::sync::Arc<PsoFlushCoordinator>,
+    worker_started: std::sync::atomic::AtomicBool,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(windows)]
+struct PsoFlushCoordState {
+    deadline: Option<std::time::Instant>,
+    shutdown: bool,
+}
+
+#[cfg(windows)]
+struct PsoFlushCoordinator {
+    state: std::sync::Mutex<PsoFlushCoordState>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+const PSO_FLUSH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+// SAFETY: `Dx12PipelineLibrary` 内部 COM 接口受 `library` 互斥锁串行保护，所有其余字段均为标准线程安全同步原语。
+#[cfg(windows)]
+unsafe impl Send for PsoLibraryRuntime {}
+// SAFETY: 同上。
+#[cfg(windows)]
+unsafe impl Sync for PsoLibraryRuntime {}
+
+#[cfg(windows)]
+impl PsoLibraryRuntime {
+    pub(crate) fn new(library: Option<Dx12PipelineLibrary>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            library: std::sync::Mutex::new(library),
+            io_lock: std::sync::Mutex::new(0),
+            coord: std::sync::Arc::new(PsoFlushCoordinator {
+                state: std::sync::Mutex::new(PsoFlushCoordState {
+                    deadline: None,
+                    shutdown: false,
+                }),
+                cv: std::sync::Condvar::new(),
+            }),
+            worker_started: std::sync::atomic::AtomicBool::new(false),
+            worker: std::sync::Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn load_graphics_pso(
+        &self,
+        name: &str,
+        desc: &windows::Win32::Graphics::Direct3D12::D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> {
+        let mut guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_mut()?.load_graphics_pso(name, desc)
+    }
+
+    pub(crate) fn load_compute_pso(
+        &self,
+        name: &str,
+        desc: &windows::Win32::Graphics::Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> {
+        let mut guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_mut()?.load_compute_pso(name, desc)
+    }
+
+    pub(crate) fn store_pso_and_schedule(
+        self: &std::sync::Arc<Self>,
+        name: &str,
+        pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+    ) {
+        let should_flush = {
+            let mut guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_mut().is_some_and(|lib| lib.store_pso(name, pso))
+        };
+        if should_flush {
+            self.schedule_flush();
+        }
+    }
+
+    fn schedule_flush(self: &std::sync::Arc<Self>) {
+        let next_deadline = std::time::Instant::now() + PSO_FLUSH_DEBOUNCE;
+        if !self.worker_started.load(Ordering::Acquire) {
+            let mut worker_guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+            if worker_guard.is_none() {
+                let mut coord_state = self.coord.state.lock().unwrap_or_else(|p| p.into_inner());
+                if coord_state.shutdown {
+                    return;
+                }
+                coord_state.deadline = Some(next_deadline);
+                let weak = std::sync::Arc::downgrade(self);
+                let coord = std::sync::Arc::clone(&self.coord);
+                match std::thread::Builder::new()
+                    .name(String::from("zenui-dx12-pso-flush"))
+                    .spawn(move || run_pso_flush_worker(weak, coord))
+                {
+                    Ok(handle) => {
+                        *worker_guard = Some(handle);
+                        self.worker_started.store(true, Ordering::Release);
+                    }
+                    Err(_) => {
+                        // 线程创建失败时仍保留脏标记，由设备析构同步刷盘兜底。
+                        coord_state.deadline = None;
+                    }
+                }
+                return;
+            }
+        }
+        let mut coord_state = self.coord.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !coord_state.shutdown {
+            coord_state.deadline = Some(next_deadline);
+            self.coord.cv.notify_one();
+        }
+    }
+
+    /// 若库脏则短持 `library` 锁序列化快照，在锁外按单调 `flush_gen` 执行 SHA-256 与原子落盘。
+    pub(crate) fn flush_if_dirty(&self) -> Result<bool, zenui_gpu::GpuError> {
+        let snapshot = {
+            let mut guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(ref mut lib) = *guard else {
+                return Ok(false);
+            };
+            lib.take_dirty_snapshot()?
+        };
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        let mut last_written = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if snapshot.generation <= *last_written {
+            return Ok(false);
+        }
+        match persist_pso_snapshot(&snapshot) {
+            Ok(()) => {
+                *last_written = snapshot.generation;
+                Ok(true)
+            }
+            Err(err) => {
+                drop(last_written);
+                let mut guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(ref mut lib) = *guard {
+                    lib.restore_dirty_if_generation(snapshot.generation);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 停止并汇合异步刷盘线程，执行最终同步刷盘，并释放底层 `ID3D12PipelineLibrary1`。
+    pub(crate) fn shutdown_and_flush(&self) {
+        let handle = {
+            let mut worker_guard = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+            let mut coord_state = self.coord.state.lock().unwrap_or_else(|p| p.into_inner());
+            coord_state.shutdown = true;
+            coord_state.deadline = None;
+            self.coord.cv.notify_all();
+            worker_guard.take()
+        };
+        if let Some(handle) = handle
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+        let _ = self.flush_if_dirty();
+        let mut guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_path(&self) -> Option<std::path::PathBuf> {
+        let guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .and_then(|lib| lib.cache_path().map(Path::to_path_buf))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded_from_disk(&self) -> bool {
+        let guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(Dx12PipelineLibrary::loaded_from_disk)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stored_count(&self) -> usize {
+        let guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().map_or(0, |lib| lib.stored_names.len())
+    }
+}
+
+#[cfg(windows)]
+fn run_pso_flush_worker(
+    weak: std::sync::Weak<PsoLibraryRuntime>,
+    coord: std::sync::Arc<PsoFlushCoordinator>,
+) {
+    let mut state = coord.state.lock().unwrap_or_else(|p| p.into_inner());
+    loop {
+        if state.shutdown {
+            break;
+        }
+        let Some(deadline) = state.deadline else {
+            state = coord.cv.wait(state).unwrap_or_else(|p| p.into_inner());
+            continue;
+        };
+        let now = std::time::Instant::now();
+        if now < deadline {
+            let (next_state, _) = coord
+                .cv
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|p| p.into_inner());
+            state = next_state;
+            continue;
+        }
+        state.deadline = None;
+        drop(state);
+        let Some(runtime) = weak.upgrade() else {
+            break;
+        };
+        let _ = runtime.flush_if_dirty();
+        drop(runtime);
+        state = coord.state.lock().unwrap_or_else(|p| p.into_inner());
     }
 }
 

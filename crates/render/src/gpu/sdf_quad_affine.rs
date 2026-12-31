@@ -128,14 +128,6 @@ pub(super) fn pack_affine_quad(out: &mut Vec<u8>, q: AffineQuadInstance) {
     }
 }
 
-pub(super) fn create_affine_quad_pipeline(
-    device: &impl RenderDevice,
-    vp_bgl: BindSlotLayoutId,
-    format: TextureFormat,
-) -> RenderPipelineId {
-    create_affine_quad_pipeline_with_depth(device, vp_bgl, format, None)
-}
-
 pub(super) fn create_affine_quad_pipeline_with_depth(
     device: &impl RenderDevice,
     vp_bgl: BindSlotLayoutId,
