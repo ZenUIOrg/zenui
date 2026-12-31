@@ -392,7 +392,9 @@ pub(crate) fn reorder_in_flow_slots<T: Copy>(
         return None;
     }
     let slots: Vec<usize> = in_flow.iter().map(|&(idx, _, _)| idx).collect();
-    in_flow.sort_by_key(|&(_, order, _)| order);
+    crate::sort_util::sort_by_u64_key(&mut in_flow, |&(_, order, _)| {
+        u64::from(crate::sort_util::i32_order_key(order))
+    });
     let mut out = items.to_vec();
     for (slot_idx, (_, _, item)) in slots.into_iter().zip(in_flow) {
         out[slot_idx] = item;

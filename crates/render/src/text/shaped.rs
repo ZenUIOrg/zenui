@@ -211,7 +211,9 @@ impl ShapedText {
             raw_clusters.push((start, byte_pos, end, true, true));
         }
 
-        raw_clusters.sort_by_key(|c| (c.0, c.1));
+        crate::sort_util::sort_by_u128_key(&mut raw_clusters, |c| {
+            ((c.0 as u128) << 64) | (c.1 as u128)
+        });
         let mut clusters: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(raw_clusters.len());
         for (start, _disp_start, end, boundary, separator) in raw_clusters {
             if let Some(last) = clusters.last_mut()

@@ -118,7 +118,7 @@ pub(crate) fn apply_typography_and_effects(
         }
         P::FontWeight => {
             let parent_font_weight = inherited
-                .font_weight_exact
+                .font_weight_exact()
                 .map_or(f64::from(inherited.font_weight), MathF64::to_f64);
             let Some(w) = eval_font_weight(value, calc_ctx, parent_font_weight) else {
                 return Ok(None);

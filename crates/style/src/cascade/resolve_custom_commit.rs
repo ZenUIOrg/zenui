@@ -27,8 +27,8 @@ pub(crate) enum VarLookup {
 impl<'a> CustomResolver<'a> {
     #[inline]
     fn inherited_is_pure_theme(&self) -> bool {
-        self.inherited.attr_tainted_custom.is_none()
-            && self.inherited.missing_theme_causes.is_none()
+        self.inherited.attr_tainted_custom().is_none()
+            && self.inherited.missing_theme_causes().is_none()
             && self
                 .inherited
                 .custom_props
@@ -67,8 +67,7 @@ impl<'a> CustomResolver<'a> {
         if self.fast_inherited_only {
             return self
                 .inherited
-                .font_size_custom_unscaled
-                .as_ref()
+                .font_size_custom_unscaled()
                 .and_then(|m| m.get(&id))
                 .map(String::as_str);
         }
@@ -90,8 +89,7 @@ impl<'a> CustomResolver<'a> {
         if self.fast_inherited_only {
             if let Some(missing) = self
                 .inherited
-                .missing_theme_causes
-                .as_ref()
+                .missing_theme_causes()
                 .and_then(|m| m.get(&id))
                 && self.env.is_strict_missing_var(missing)
             {
@@ -119,8 +117,7 @@ impl<'a> CustomResolver<'a> {
                     if self.delta_from_inherited
                         && let Some(missing) = self
                             .inherited
-                            .missing_theme_causes
-                            .as_ref()
+                            .missing_theme_causes()
                             .and_then(|m| m.get(&id))
                         && self.env.is_strict_missing_var(missing)
                     {
@@ -151,8 +148,7 @@ impl<'a> CustomResolver<'a> {
         if self.fast_inherited_only {
             if let Some(missing) = self
                 .inherited
-                .missing_theme_causes
-                .as_ref()
+                .missing_theme_causes()
                 .and_then(|m| m.get(&id))
                 && self.env.is_strict_missing_var(missing)
             {
@@ -168,8 +164,7 @@ impl<'a> CustomResolver<'a> {
                     value: s.clone(),
                     attr_tainted: self
                         .inherited
-                        .attr_tainted_custom
-                        .as_ref()
+                        .attr_tainted_custom()
                         .is_some_and(|set| set.contains(&id)),
                 },
                 Some(CustomPropValue::GuaranteedInvalid) => VarLookup::GuaranteedInvalid,
@@ -193,8 +188,7 @@ impl<'a> CustomResolver<'a> {
                     if self.delta_from_inherited
                         && let Some(missing) = self
                             .inherited
-                            .missing_theme_causes
-                            .as_ref()
+                            .missing_theme_causes()
                             .and_then(|m| m.get(&id))
                         && self.env.is_strict_missing_var(missing)
                     {
@@ -206,8 +200,7 @@ impl<'a> CustomResolver<'a> {
                             attr_tainted: self.delta_from_inherited
                                 && self
                                     .inherited
-                                    .attr_tainted_custom
-                                    .as_ref()
+                                    .attr_tainted_custom()
                                     .is_some_and(|set| set.contains(&id)),
                         },
                         Some(CustomPropValue::GuaranteedInvalid) => VarLookup::GuaranteedInvalid,
@@ -240,17 +233,17 @@ impl<'a> CustomResolver<'a> {
             {
                 style.custom = Some(Arc::clone(custom));
             }
-            if let Some(ref unscaled) = self.inherited.font_size_custom_unscaled
+            if let Some(unscaled) = self.inherited.font_size_custom_unscaled()
                 && !unscaled.is_empty()
             {
                 style.cssom_mut().font_size_custom_unscaled = Some(Arc::clone(unscaled));
             }
-            if let Some(ref tainted) = self.inherited.attr_tainted_custom
+            if let Some(tainted) = self.inherited.attr_tainted_custom()
                 && !tainted.is_empty()
             {
                 style.cssom_mut().attr_tainted_custom = Some(Arc::clone(tainted));
             }
-            if let Some(ref causes) = self.inherited.missing_theme_causes
+            if let Some(causes) = self.inherited.missing_theme_causes()
                 && !causes.is_empty()
             {
                 if causes.values().all(|c| self.env.is_strict_missing_var(c)) {
@@ -331,7 +324,7 @@ impl<'a> CustomResolver<'a> {
             }
             let base_tainted = self
                 .delta_from_inherited
-                .then_some(self.inherited.attr_tainted_custom.as_ref())
+                .then_some(self.inherited.attr_tainted_custom())
                 .flatten();
             let mut tainted_changed = false;
             for (&id, state) in &self.states {
@@ -368,7 +361,7 @@ impl<'a> CustomResolver<'a> {
             }
             let base_missing = self
                 .delta_from_inherited
-                .then_some(self.inherited.missing_theme_causes.as_ref())
+                .then_some(self.inherited.missing_theme_causes())
                 .flatten();
             let has_delta_missing = self.states.keys().any(|id| {
                 self.missing_theme_causes.contains_key(id)
@@ -492,7 +485,7 @@ impl<'a> CustomResolver<'a> {
             style.cssom_mut().attr_tainted_custom = Some(Arc::new(tainted_set));
         }
         if !missing_map.is_empty() {
-            let arc = match self.inherited.missing_theme_causes.as_ref() {
+            let arc = match self.inherited.missing_theme_causes() {
                 Some(inherited) if inherited.as_ref() == &missing_map => Arc::clone(inherited),
                 _ => Arc::new(missing_map),
             };

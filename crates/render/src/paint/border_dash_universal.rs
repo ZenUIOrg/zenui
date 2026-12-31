@@ -640,7 +640,7 @@ fn reroute_midline_excursions(ring: &SlabRing, raw_segs: &[MidSeg]) -> (Vec<MidS
                 }
             }
         }
-        ts.sort_by(f64::total_cmp);
+        crate::sort_util::sort_f64s(&mut ts);
         ts.dedup_by(|a, b| (*a - *b).abs() <= 1e-7);
         for win in ts.windows(2) {
             let a = Pt2::new(s.ax + s.dx * win[0], s.ay + s.dy * win[0]);

@@ -3,8 +3,8 @@
 //! 对齐 shadcn `bases/ui-sdk/ui/toggle-group.tsx` 与 `style-nova.css`：
 //! - 全部单选/多选按下集合、文档序归整、`deselectable` 门控与 roving tab stop 委托给
 //!   无样式 [`zenui_ui::ToggleGroup`] 与 [`zenui_ui::Toggle`]；
-//! - 支持 `spacing == 0` 紧贴拼接模式：水平使用逻辑 `rounded-s-lg`/`rounded-e-lg`/`border-s-0`/
-//!   `first:border-s`（LTR 与 RTL 自动镜像），垂直使用 `rounded-t-lg`/`rounded-b-lg`/`border-t-0`/
+//! - 支持 `spacing == 0` 紧贴拼接模式：水平使用逻辑 `rounded-s-control`/`rounded-e-control`/`border-s-0`/
+//!   `first:border-s`（LTR 与 RTL 自动镜像），垂直使用 `rounded-t-control`/`rounded-b-control`/`border-t-0`/
 //!   `first:border-t`；`spacing > 0` 通过 `--gap` CSS 变量与 `gap-[calc(var(--spacing)*var(--gap))]`
 //!   随主题 `--spacing` 刻度缩放；
 //! - 规范行为类型（`ToggleGroupContext`、`ToggleGroupContextBuilder`、`ToggleGroupController`、
@@ -30,7 +30,7 @@ use crate::toggle::{ToggleSize, ToggleVariant, toggle_variants};
 pub fn toggle_group_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/toggle-group flex w-fit flex-row items-center rounded-lg gap-[calc(var(--spacing)*var(--gap))] data-[size=sm]:rounded-[min(var(--radius-md),10px)] data-vertical:flex-col data-vertical:items-stretch"
+        "group/toggle-group flex w-fit flex-row items-center rounded-control gap-[calc(var(--spacing)*var(--gap))] data-[size=sm]:rounded-[min(var(--radius-md),10px)] data-vertical:flex-col data-vertical:items-stretch"
     )
 }
 
@@ -42,7 +42,7 @@ pub fn toggle_group_recipe() -> &'static Sheet {
 pub fn toggle_group_item_recipe() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "shrink-0 focus:z-10 focus-visible:z-10 group-data-vertical/toggle-group:w-auto group-data-[spacing=0]/toggle-group:rounded-none group-data-[spacing=0]/toggle-group:px-2 group-data-[spacing=0]/toggle-group:has-[>[data-icon=inline-end]]:pe-1.5 group-data-[spacing=0]/toggle-group:has-[>[data-icon=inline-start]]:ps-1.5 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-s-lg group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-e-lg group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:first:rounded-s-[min(var(--radius-md),10px)] group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:last:rounded-e-[min(var(--radius-md),10px)] group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-t-lg group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-b-lg group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:first:rounded-t-[min(var(--radius-md),10px)] group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:last:rounded-b-[min(var(--radius-md),10px)] group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-s-0 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-s group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-t-0 group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-t"
+        "shrink-0 focus:z-10 focus-visible:z-10 group-data-vertical/toggle-group:w-auto group-data-[spacing=0]/toggle-group:rounded-none group-data-[spacing=0]/toggle-group:px-2 group-data-[spacing=0]/toggle-group:has-[>[data-icon=inline-end]]:pe-1.5 group-data-[spacing=0]/toggle-group:has-[>[data-icon=inline-start]]:ps-1.5 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-s-control group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-e-control group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:first:rounded-s-[min(var(--radius-md),10px)] group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:last:rounded-e-[min(var(--radius-md),10px)] group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:first:rounded-t-control group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:last:rounded-b-control group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:first:rounded-t-[min(var(--radius-md),10px)] group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:group-data-[size=sm]/toggle-group:last:rounded-b-[min(var(--radius-md),10px)] group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-s-0 group-data-horizontal/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-s group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:border-t-0 group-data-vertical/toggle-group:group-data-[spacing=0]/toggle-group:data-[variant=outline]:first:border-t"
     )
 }
 

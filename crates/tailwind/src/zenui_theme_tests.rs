@@ -1087,3 +1087,178 @@ fn shimmer_consumes_custom_var_knobs_and_logical_scroll_fade_flips_in_rtl() {
         LinearGradientDirection::ToRight
     );
 }
+
+#[test]
+fn variable_driven_theme_knobs_and_ring_3_purity_resolve_cleanly() {
+    use zenui_style::cascade::CompiledSheet;
+    use zenui_style::token::{RadiusToken, RadiusValue, SpacingUnit};
+
+    let mut ds = DesignSystem::zenui();
+    let lowered = ds
+        .lower_candidates_with_defaults(
+            &[
+                "rounded-sm",
+                "rounded-md",
+                "rounded-lg",
+                "rounded-xl",
+                "rounded-2xl",
+                "rounded-3xl",
+                "rounded-4xl",
+                "rounded-control",
+                "ring-focus",
+                "ring-3",
+                "ring-ring/50",
+                "p-4",
+            ],
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("lower variable-driven utilities");
+    assert!(
+        lowered.unknown.is_empty(),
+        "unexpected unknown tokens: {:?}",
+        lowered.unknown
+    );
+
+    let layers = StyleLayers {
+        base: &[],
+        components: &[],
+        utilities: &[&lowered.sheet],
+        inline: &[],
+    };
+    let resolve_class = |class: &str, theme: &Theme| {
+        let mut env = Environment::new();
+        env.theme_vars = Arc::new(theme.to_cascade_theme_vars());
+        let facts = Facts::standalone(NodeFacts::new("div").with_class(class));
+        Resolve::resolve_layers(&layers, &facts, &Inherited::root(&env), None, &env)
+            .unwrap_or_else(|e| panic!("resolve `{class}` failed: {e}"))
+    };
+    let rad_px = |st: &zenui_style::cascade::ComputedStyle| match st.paint.border_radius.top_left {
+        LengthPercentage::Px(px) => px.to_f32_px(),
+        other => panic!("expected px radius, got {other:?}"),
+    };
+
+    // 1. Default Nova resolves exact 6/8/10/14/18/22/26px tiers and control == 10px.
+    let nova = Theme::nova();
+    for (cls, expected) in [
+        ("rounded-sm", 6.0),
+        ("rounded-md", 8.0),
+        ("rounded-lg", 10.0),
+        ("rounded-xl", 14.0),
+        ("rounded-2xl", 18.0),
+        ("rounded-3xl", 22.0),
+        ("rounded-4xl", 26.0),
+        ("rounded-control", 10.0),
+    ] {
+        let got = rad_px(&resolve_class(cls, &nova));
+        assert!(
+            (got - expected).abs() < 0.05,
+            "Nova {cls}: got {got}, expected {expected}"
+        );
+    }
+
+    // 2. Single-knob Rust Theme::with_radius(0) drives every non-overridden tier to 0px,
+    //    while explicit Theme::set(RadiusToken::Medium, 20) pins only rounded-md.
+    let mut sharp_with_pin = Theme::light().with_radius(RadiusValue::Points(0));
+    sharp_with_pin
+        .set(
+            TokenId::Radius(RadiusToken::Medium),
+            TokenValue::Radius(RadiusValue::Points(20)),
+        )
+        .expect("pin radius-md");
+    assert_eq!(rad_px(&resolve_class("rounded-sm", &sharp_with_pin)), 0.0);
+    assert_eq!(rad_px(&resolve_class("rounded-md", &sharp_with_pin)), 20.0);
+    assert_eq!(rad_px(&resolve_class("rounded-xl", &sharp_with_pin)), 0.0);
+    assert_eq!(
+        rad_px(&resolve_class("rounded-control", &sharp_with_pin)),
+        0.0
+    );
+
+    // 3. CSS `:root { --radius: 0px }` also propagates across all 7 derived tiers on `:root` and descendants.
+    let css_override =
+        CompiledSheet::parse_css(":root { --radius: 0px; }", CapabilityMatrix::CURRENT)
+            .expect("parse :root override");
+    let css_layers = StyleLayers {
+        base: &[&css_override],
+        components: &[],
+        utilities: &[&lowered.sheet],
+        inline: &[],
+    };
+    let mut env = Environment::new();
+    env.theme_vars = Arc::new(nova.to_cascade_theme_vars());
+    let mut tree = zenui_style::cascade::ElementTree::new();
+    let root_id = tree.add_node(None, NodeFacts::new("view")).expect("root");
+    let mut child_ids = Vec::new();
+    for cls in [
+        "rounded-sm",
+        "rounded-md",
+        "rounded-lg",
+        "rounded-xl",
+        "rounded-control",
+    ] {
+        let cid = tree
+            .add_node(Some(root_id), NodeFacts::new("div").with_class(cls))
+            .expect("child");
+        child_ids.push((cls, cid));
+    }
+    let tree = Arc::new(tree);
+    let root_facts = Facts::in_tree(Arc::clone(&tree), root_id);
+    let root_style =
+        Resolve::resolve_layers(&css_layers, &root_facts, &Inherited::root(&env), None, &env)
+            .expect("resolve :root");
+    let child_inherited = Inherited::from_parent(&root_style);
+    for (cls, cid) in child_ids {
+        let facts = Facts::in_tree(Arc::clone(&tree), cid);
+        let st = Resolve::resolve_layers(&css_layers, &facts, &child_inherited, None, &env)
+            .expect("resolve child under :root override");
+        assert_eq!(rad_px(&st), 0.0, "CSS :root --radius:0px must zero `{cls}`");
+    }
+
+    // 4. Maia decouples control radius (pill) from card/surface rounded-xl (12 * 1.4 = 16.8px).
+    let maia = Theme::maia();
+    assert!(rad_px(&resolve_class("rounded-control", &maia)) > 1000.0);
+    assert!((rad_px(&resolve_class("rounded-xl", &maia)) - 16.8).abs() < 0.05);
+
+    // 5. SpacingUnit scales Tailwind `p-4` (`calc(var(--spacing) * 4)`) across Mira/Nova/Vega.
+    let pad_top = |theme: &Theme| match resolve_class("p-4", theme).layout.padding.top {
+        LengthPercentage::Px(px) => px.to_f32_px(),
+        other => panic!("expected px padding, got {other:?}"),
+    };
+    assert!((pad_top(&Theme::mira()) - 14.0).abs() < 0.05);
+    assert!((pad_top(&Theme::nova()) - 16.0).abs() < 0.05);
+    assert!((pad_top(&Theme::vega()) - 18.0).abs() < 0.05);
+    assert!(
+        (pad_top(&Theme::light().with_spacing_unit(SpacingUnit::px_q64(320))) - 20.0).abs() < 0.05
+    );
+
+    // 6. `ring-focus` tracks `--focus-ring-width` (1px Lyra / 2px Mira / 3px Nova),
+    //    while standard Tailwind `ring-3` remains pure 3px regardless of preset.
+    let ring_spread = |ring_cls: &str, theme: &Theme| {
+        let mut e = Environment::new();
+        e.theme_vars = Arc::new(theme.to_cascade_theme_vars());
+        let facts = Facts::standalone(
+            NodeFacts::new("div")
+                .with_class(ring_cls)
+                .with_class("ring-ring/50"),
+        );
+        let st = Resolve::resolve_layers(&layers, &facts, &Inherited::root(&e), None, &e)
+            .expect("resolve ring");
+        // Tailwind v4 `box-shadow` emits 5 layers: inset-shadow, inset-ring, ring-offset, ring (index 3), drop-shadow.
+        let shadows = st
+            .paint
+            .box_shadow
+            .as_deref()
+            .expect("expected ring box-shadow layers");
+        assert!(
+            shadows.len() >= 4,
+            "expected >=4 tailwind shadow layers, got {shadows:?}"
+        );
+        shadows[3].spread_radius.to_f32_px()
+    };
+    assert!((ring_spread("ring-focus", &Theme::lyra()) - 1.0).abs() < 0.05);
+    assert!((ring_spread("ring-focus", &Theme::mira()) - 2.0).abs() < 0.05);
+    assert!((ring_spread("ring-focus", &Theme::nova()) - 3.0).abs() < 0.05);
+    assert!(
+        (ring_spread("ring-3", &Theme::lyra()) - 3.0).abs() < 0.05,
+        "standard Tailwind `ring-3` must stay pure 3px even under Lyra"
+    );
+}

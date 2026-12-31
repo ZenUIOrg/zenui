@@ -167,9 +167,8 @@ impl<'a> CustomResolver<'a> {
             BTreeMap::new()
         } else {
             inherited
-                .font_size_custom_unscaled
-                .as_deref()
-                .cloned()
+                .font_size_custom_unscaled()
+                .map(|m| (**m).clone())
                 .unwrap_or_default()
         };
         Self {
@@ -630,9 +629,7 @@ impl<'a> CustomResolver<'a> {
         let def = self.prop_defs.get(&id).cloned();
         let (winner_info, reverted_past_author) = if let Some(list) = self.raw_custom.get(&id) {
             let order = self.sorted_custom_order.entry(id).or_insert_with(|| {
-                let mut indices: Vec<usize> = (0..list.len()).collect();
-                indices.sort_by_key(|&i| list[i].key);
-                indices
+                super::sort_util::sorted_indices_by_cascade_key(list, |c| c.key)
             });
             let mut max_ll = max_ll_exclusive;
             let mut found = None;
@@ -1410,8 +1407,7 @@ impl<'a> CustomResolver<'a> {
                     if self.delta_from_inherited
                         && let Some(missing) = self
                             .inherited
-                            .missing_theme_causes
-                            .as_ref()
+                            .missing_theme_causes()
                             .and_then(|m| m.get(&cid))
                         && self.env.is_strict_missing_var(missing)
                     {
@@ -1423,8 +1419,7 @@ impl<'a> CustomResolver<'a> {
                             attr_tainted: self.delta_from_inherited
                                 && self
                                     .inherited
-                                    .attr_tainted_custom
-                                    .as_ref()
+                                    .attr_tainted_custom()
                                     .is_some_and(|set| set.contains(&cid)),
                         },
                         Some(CustomPropValue::GuaranteedInvalid) => CustomLookup::GuaranteedInvalid,
@@ -1514,14 +1509,12 @@ impl<'a> CustomResolver<'a> {
             self.sync_inherited_font_size_unscaled(id, false);
             let inherited_tainted = self
                 .inherited
-                .attr_tainted_custom
-                .as_ref()
+                .attr_tainted_custom()
                 .is_some_and(|set| set.contains(&id));
             self.set_attr_tainted(id, inherited_tainted);
             if let Some(cause) = self
                 .inherited
-                .missing_theme_causes
-                .as_ref()
+                .missing_theme_causes()
                 .and_then(|m| m.get(&id))
             {
                 self.missing_theme_causes.insert(id, cause.clone());

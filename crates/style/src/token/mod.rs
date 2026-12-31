@@ -39,7 +39,8 @@ pub use effects::{
 pub use paint::{OpacityToken, TransformToken};
 pub use scale::{
     BorderWidthToken, BreakpointToken, FontSizeToken, FontWeightToken, LetterSpacingToken,
-    LineHeight, LineHeightToken, RadiusToken, RadiusValue, ScrollbarWidthToken, SpacingToken,
+    LineHeight, LineHeightToken, RadiusToken, RadiusValue, ScrollbarWidthToken, SpacingLengthUnit,
+    SpacingToken, SpacingUnit,
 };
 
 use crate::{LetterSpacing, PaintTransform};

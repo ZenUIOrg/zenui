@@ -345,7 +345,9 @@ impl InfiniteCanvasScene {
     /// 按确定性 `(z_rank, id)` 升序整理节点并构建分块空间索引。
     #[must_use]
     pub fn from_nodes(mut nodes: Vec<InfiniteCanvasNode>, chunk_size: f32) -> Self {
-        nodes.sort_by_key(|n| (n.z_rank, n.id));
+        crate::sort_util::sort_by_u128_key(&mut nodes, |n| {
+            (u128::from(n.z_rank) << 64) | u128::from(n.id)
+        });
         let grid = SpatialChunkGrid::build(&nodes, chunk_size);
         Self { nodes, grid }
     }

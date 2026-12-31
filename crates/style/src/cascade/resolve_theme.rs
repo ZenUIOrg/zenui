@@ -483,8 +483,7 @@ impl CustomResolver<'_> {
                 .is_some_and(|set| set.contains(&id))
         } else {
             self.inherited
-                .parent_slot_meta
-                .as_ref()
+                .parent_slot_meta()
                 .and_then(|meta| meta.attr_tainted_custom.as_ref())
                 .is_some_and(|set| set.contains(&id))
         };
@@ -497,8 +496,7 @@ impl CustomResolver<'_> {
                 .cloned()
         } else {
             self.inherited
-                .parent_slot_meta
-                .as_ref()
+                .parent_slot_meta()
                 .and_then(|meta| meta.missing_theme_causes.as_ref())
                 .and_then(|m| m.get(&id))
                 .cloned()
@@ -603,7 +601,7 @@ impl CustomResolver<'_> {
                 .map_or(root_fs * 1.2, MathF64::to_f64),
             elem_line_height_px: computed_line_height_px(
                 self.inherited.line_height,
-                self.inherited.line_height_exact,
+                self.inherited.line_height_exact(),
                 self.inherited.font_size.to_f64_px(),
             ),
             viewport_width_px: self.env.viewport_width.to_f64_px(),

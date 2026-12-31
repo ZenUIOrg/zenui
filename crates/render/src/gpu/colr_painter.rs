@@ -439,7 +439,9 @@ impl<'a, 'b> ZenColrPainter<'a, 'b> {
         if out.is_empty() {
             return out;
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::sort_util::sort_by_u64_key(&mut out, |a| {
+            u64::from(crate::sort_util::f32_total_key(a.0))
+        });
         // COLR 规范：若多个色标位于 offset 1.0，仅保留最后一个。
         while out.len() >= 2 && (out[out.len() - 2].0 - 1.0).abs() <= 1e-6 {
             out.remove(out.len() - 2);
@@ -990,7 +992,15 @@ fn set_lum(c: [f32; 3], target_l: f32) -> [f32; 3] {
 
 fn set_sat(mut c: [f32; 3], s: f32) -> [f32; 3] {
     let mut idx = [0usize, 1, 2];
-    idx.sort_by(|&a, &b| c[a].total_cmp(&c[b]));
+    if c[idx[0]].total_cmp(&c[idx[1]]).is_gt() {
+        idx.swap(0, 1);
+    }
+    if c[idx[1]].total_cmp(&c[idx[2]]).is_gt() {
+        idx.swap(1, 2);
+    }
+    if c[idx[0]].total_cmp(&c[idx[1]]).is_gt() {
+        idx.swap(0, 1);
+    }
     let (i_min, i_mid, i_max) = (idx[0], idx[1], idx[2]);
     if c[i_max] > c[i_min] {
         c[i_mid] = ((c[i_mid] - c[i_min]) * s) / (c[i_max] - c[i_min]);

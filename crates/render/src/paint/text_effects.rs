@@ -414,7 +414,9 @@ pub(super) fn merge_horizontal_spans(
     if intervals.len() <= 1 {
         return intervals;
     }
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    crate::sort_util::sort_by_u128_key(&mut intervals, |&(a, b)| {
+        crate::sort_util::f64_pair_total_key(a, b)
+    });
     let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
     for (a, b) in intervals {
         if let Some(last) = merged.last_mut()
@@ -554,7 +556,7 @@ pub(crate) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
         xs.push(r.x0);
         xs.push(r.x1);
     }
-    xs.sort_by(f64::total_cmp);
+    crate::sort_util::sort_f64s(&mut xs);
     xs.dedup_by(|a, b| a.total_cmp(b).is_eq());
     let m = xs.len().saturating_sub(1);
     if m == 0 {
@@ -569,7 +571,7 @@ pub(crate) fn disjoint_rect_union(rects: &[KurboRect]) -> Vec<KurboRect> {
             events.push((r.y1, -1, lx, rx));
         }
     }
-    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    crate::sort_util::sort_by_u64_key(&mut events, |e| crate::sort_util::f64_total_key(e.0));
 
     let mut tree = vec![SegNode::default(); (m * 4).max(4)];
     let mut out: Vec<KurboRect> = Vec::with_capacity(valid.len());

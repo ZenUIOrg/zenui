@@ -284,7 +284,7 @@ pub(super) fn build_native_visual_plan_for_scene(
         });
     }
 
-    visuals.sort_by_key(|v| v.item_index);
+    crate::sort_util::sort_by_u64_key(&mut visuals, |v| u64::from(v.item_index));
 
     // 3. 按绘制序重新划分严格连续不重叠的 `VisualSlice` 序列并产出 1:1 省略表。
     let mut slices = Vec::new();

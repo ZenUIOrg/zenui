@@ -87,11 +87,10 @@ pub(super) fn eval_physical_slot(
     let mut active = match cands.len() {
         0 => CandPopper::Single(None),
         1 => CandPopper::Single(Some(0)),
-        n => {
-            let mut v: Vec<usize> = (0..n).collect();
-            v.sort_by_key(|&i| cands[i].key);
-            CandPopper::Sorted(v)
-        }
+        _ => CandPopper::Sorted(super::sort_util::sorted_indices_by_cascade_key(
+            cands,
+            |c| c.key,
+        )),
     };
 
     let mut chosen: Option<(usize, Option<Cow<'_, CssValue>>)> = None;

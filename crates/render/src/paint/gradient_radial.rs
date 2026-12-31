@@ -955,7 +955,7 @@ pub(super) fn cap_radial_ring_batches(
             ));
         }
     }
-    rings.sort_by(|a, b| a.r_lo.total_cmp(&b.r_lo));
+    crate::sort_util::sort_by_u64_key(&mut rings, |r| crate::sort_util::f64_total_key(r.r_lo));
     let mut grouped = group_radial_ring_batches(&rings, dr_sep);
     if grouped.len() <= MAX_RADIAL_RING_BATCHES {
         return materialize_batches(rings, grouped);

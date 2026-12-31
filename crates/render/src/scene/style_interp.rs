@@ -665,7 +665,7 @@ impl VisualLineIndex {
                 )
             })
             .collect();
-        raw.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::sort_util::sort_by_u64_key(&mut raw, |a| crate::sort_util::f64_total_key(a.0));
         let mut lines: Vec<VisualLine> = Vec::with_capacity(raw.len());
         for (b, fs, ul) in raw {
             if let Some(prev) = lines.last_mut()
@@ -692,7 +692,7 @@ impl VisualLineIndex {
             .enumerate()
             .map(|(idx, l)| (l.mid_y, idx))
             .collect();
-        mid_order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::sort_util::sort_by_u64_key(&mut mid_order, |a| crate::sort_util::f64_total_key(a.0));
         Self { lines, mid_order }
     }
 

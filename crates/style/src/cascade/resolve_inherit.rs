@@ -110,8 +110,7 @@ pub(crate) fn copy_property_from_parent(
     if prop != P::Color {
         let parent_cc = if prop.is_inherited() {
             inherited
-                .inherited_current_color_exprs
-                .as_ref()
+                .inherited_current_color_exprs()
                 .and_then(|m| m.get(&prop).cloned())
         } else {
             parent_style.and_then(|p| p.current_color_template_owned(prop))
@@ -134,8 +133,7 @@ pub(crate) fn copy_property_from_parent(
     style.clear_layer_inherit_seed(prop);
     let parent_override = if prop.is_inherited() {
         inherited
-            .inherited_text_overrides
-            .as_ref()
+            .inherited_text_overrides()
             .and_then(|m| m.get(&prop).cloned())
     } else if prop != P::BackgroundSize {
         parent_style.and_then(|p| {
@@ -149,8 +147,7 @@ pub(crate) fn copy_property_from_parent(
     };
     let parent_sys = if prop.is_inherited() {
         inherited
-            .inherited_system_colors
-            .as_ref()
+            .inherited_system_colors()
             .and_then(|m| m.get(&prop).copied())
     } else {
         parent_style.and_then(|p| p.system_color_prop(prop))
@@ -180,7 +177,7 @@ pub(crate) fn copy_property_from_parent(
             current_color_props.insert(P::Color);
             if env.forced_colors == ForcedColorsPref::Active
                 && style.props.forced_color_adjust == ForcedColorAdjust::None
-                && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color
+                && let Some(&(uc, ref ucss, usys, uexact)) = inherited.unforced_color()
             {
                 style.text.color = uc;
                 style.set_color_css(ucss.clone());
@@ -201,9 +198,9 @@ pub(crate) fn copy_property_from_parent(
                 return;
             }
             style.text.color = inherited.color;
-            style.set_color_css(inherited.color_css.clone());
-            style.set_color_system(inherited.color_system);
-            style.set_color_exact(inherited.color_exact);
+            style.set_color_css(inherited.color_css().cloned());
+            style.set_color_system(inherited.color_system());
+            style.set_color_exact(inherited.color_exact());
             exact_colors.insert(
                 P::Color,
                 parent_evaluated_color(inherited, env, used_color_scheme),
@@ -224,7 +221,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::FontWeight => {
             style.text.font_weight = inherited.font_weight;
-            style.set_font_weight_exact(inherited.font_weight_exact);
+            style.set_font_weight_exact(inherited.font_weight_exact());
             return;
         }
         P::FontStyle => {
@@ -254,7 +251,7 @@ pub(crate) fn copy_property_from_parent(
         }
         P::LineHeight => {
             style.text.line_height = inherited.line_height;
-            style.set_line_height_exact(inherited.line_height_exact);
+            style.set_line_height_exact(inherited.line_height_exact());
             return;
         }
         P::LetterSpacing => {

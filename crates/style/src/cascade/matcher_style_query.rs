@@ -14,7 +14,8 @@ use zenui_css_value_parse::value::{CssWideKeyword, validate_declaration_value_st
 use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
 use super::color_spaces::ExactColor;
-use super::computed::{ContainerStyleSnapshot, CustomProps, Inherited, RegisteredProps};
+use super::computed::{CustomProps, Inherited, RegisteredProps};
+use super::computed_ancestors::ContainerStyleSnapshot;
 use super::facts::{Environment, NodeFacts};
 use super::matcher_conditions::TriBool;
 use super::property::CustomPropId;
@@ -77,11 +78,12 @@ impl<'a> StyleContainerContext<'a> {
         outer_cq_h_px: f64,
         (outer_cq_w_is_viewport_fallback, outer_cq_h_is_viewport_fallback): (bool, bool),
     ) -> Self {
+        let rare = inherited.rare();
         Self {
             custom_props: inherited.custom_props.as_deref(),
             slots: inherited.parent_slots.as_deref(),
-            parent_custom_props: inherited.parent_parent_custom_props.as_deref(),
-            parent_slots: inherited.parent_parent_slots.as_deref(),
+            parent_custom_props: rare.and_then(|r| r.parent_parent_custom_props.as_deref()),
+            parent_slots: rare.and_then(|r| r.parent_parent_slots.as_deref()),
             has_parent: inherited.parent_has_grandparent,
             font_size_px,
             line_height_px,
@@ -92,9 +94,9 @@ impl<'a> StyleContainerContext<'a> {
             outer_cq_w_is_viewport_fallback,
             outer_cq_h_is_viewport_fallback,
             color: inherited.color,
-            color_css: inherited.color_css.as_deref(),
-            color_system: inherited.color_system,
-            color_exact: inherited.color_exact,
+            color_css: rare.and_then(|r| r.color_css.as_deref()),
+            color_system: rare.and_then(|r| r.color_system),
+            color_exact: rare.and_then(|r| r.color_exact),
             color_scheme: inherited.color_scheme.as_deref(),
             attrs,
         }

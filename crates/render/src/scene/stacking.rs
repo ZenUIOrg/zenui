@@ -888,6 +888,22 @@ fn emit_in_flow_slice(
     }
 }
 
+fn sort_stacking_buckets(
+    neg_scs: &mut [(i32, u32, u32)],
+    zero_and_pos_auto: &mut [(u32, u32)],
+    pos_scs: &mut [(i32, u32, u32)],
+    non_sc_scrollbars: &mut [(u32, u32, u32)],
+) {
+    crate::sort_util::sort_by_u64_key(neg_scs, |&(z, order, _)| {
+        crate::sort_util::i32_u32_order_key(z, order)
+    });
+    crate::sort_util::sort_by_u64_key(zero_and_pos_auto, |&(order, _)| u64::from(order));
+    crate::sort_util::sort_by_u64_key(pos_scs, |&(z, order, _)| {
+        crate::sort_util::i32_u32_order_key(z, order)
+    });
+    crate::sort_util::sort_by_u64_key(non_sc_scrollbars, |&(order, _, _)| u64::from(order));
+}
+
 fn emit_stacking_context(
     tree: &CollectedTree,
     subtree_ends: &[u32],
@@ -912,10 +928,12 @@ fn emit_stacking_context(
         &mut pos_scs,
         &mut non_sc_scrollbars,
     );
-    neg_scs.sort_by_key(|&(z, order, _)| (z, order));
-    zero_and_pos_auto.sort_by_key(|&(order, _)| order);
-    pos_scs.sort_by_key(|&(z, order, _)| (z, order));
-    non_sc_scrollbars.sort_by_key(|&(order, _, _)| order);
+    sort_stacking_buckets(
+        &mut neg_scs,
+        &mut zero_and_pos_auto,
+        &mut pos_scs,
+        &mut non_sc_scrollbars,
+    );
 
     let has_in_flow = node.children.iter().any(|&c| {
         let ch = &tree.nodes[c as usize];
@@ -997,10 +1015,12 @@ pub(super) fn assemble_display_list(
         &mut pos_scs,
         &mut non_sc_scrollbars,
     );
-    neg_scs.sort_by_key(|&(z, order, _)| (z, order));
-    zero_and_pos_auto.sort_by_key(|&(order, _)| order);
-    pos_scs.sort_by_key(|&(z, order, _)| (z, order));
-    non_sc_scrollbars.sort_by_key(|&(order, _, _)| order);
+    sort_stacking_buckets(
+        &mut neg_scs,
+        &mut zero_and_pos_auto,
+        &mut pos_scs,
+        &mut non_sc_scrollbars,
+    );
 
     for &(_, _, child_sc) in &neg_scs {
         emit_stacking_context(tree, &subtree_ends, child_sc, &mut out);

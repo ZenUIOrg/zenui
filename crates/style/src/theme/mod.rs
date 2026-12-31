@@ -23,16 +23,21 @@
 //! assert!(Theme::empty().color(ColorToken::Primary).is_err());
 //! ```
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::LetterSpacing;
 use crate::PaintTransform;
+use crate::cascade::PropertyId;
 use crate::token::{
     BorderWidthToken, BreakpointToken, ColorToken, CubicBezier, FontSizeToken, FontWeightToken,
     LetterSpacingToken, LineHeight, LineHeightToken, MotionDurationToken, MotionEasingToken,
     OpacityToken, RadiusToken, RadiusValue, ScrollbarWidthToken, ShadowToken, ShadowValue,
-    SpacingToken, TOKEN_COUNT, TOKENS, TokenId, TokenKind, TokenValue, TransformToken, ZLayerToken,
+    SpacingToken, SpacingUnit, TOKEN_COUNT, TOKENS, TokenId, TokenKind, TokenValue, TransformToken,
+    ZLayerToken,
 };
+
+const DEFAULT_FOCUS_RING_WIDTH_PX: u8 = 3;
 
 pub(crate) mod cascade_bridge;
 pub(crate) mod oklch;
@@ -94,15 +99,68 @@ pub struct HighContrastColors {
     pub window_frame: [u8; 4],
 }
 
-/// 一个主题：token 到值的映射。
+/// 纯数据变量驱动的 shadcn 风格预设（零额外样式表、运行期 O(1) 实时切换）。
+///
+/// 五套预设只调整全局 CSS 变量（`--radius`、`--radius-control`、`--spacing` 与 `--focus-ring-width`），
+/// 在同一套 canonical 组件皮肤上即时呈现不同密度、圆角与焦点环风格；可与任意亮/暗/高对比度或自定义色板正交组合。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum StylePreset {
+    /// 现代均衡基线（`--radius: 10px`、`--radius-control: var(--radius-lg)`、`--spacing: 0.25rem`、`--focus-ring-width: 3px`）。
+    Nova,
+    /// 舒展经典风格（`--radius: 10px`、`--radius-control: var(--radius-lg)`、`--spacing: 0.28125rem`、`--focus-ring-width: 3px`）。
+    Vega,
+    /// 柔润胶囊控件风格（`--radius: 12px`、控件全圆角胶囊而卡片保持圆角矩形、`--spacing: 0.28125rem`、`--focus-ring-width: 3px`）。
+    Maia,
+    /// 利落直角工具风格（`--radius: 0px`、`--spacing: 0.25rem`、`--focus-ring-width: 1px`）。
+    Lyra,
+    /// 紧凑桌面 IDE 密度（`--radius: 8px`、`--spacing: 0.21875rem`、`--focus-ring-width: 2px`）。
+    Mira,
+}
+
+/// 写入主题开放自定义变量（`--*`）时名称非法或长度超限的错误。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InvalidThemeVarError {
+    /// 变量名不是合法 CSS 自定义属性名（必须以 `--` 开头且包含至少一个后续字节）。
+    InvalidName(String),
+    /// 变量名或变量值超过有界字节上限。
+    TooLong {
+        /// 触发超限的变量名。
+        name: String,
+    },
+}
+
+impl fmt::Display for InvalidThemeVarError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(name) => {
+                write!(f, "invalid theme CSS custom property name `{name}`")
+            }
+            Self::TooLong { name } => {
+                write!(f, "theme CSS custom property `{name}` exceeds length limit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidThemeVarError {}
+
+/// 一个主题：token 到值的映射与全局变量驱动参数。
 ///
 /// `light`、`dark` 与 `high_contrast` 覆盖全部 token；`empty` 从一个没有任何
-/// 值的主题开始。应用覆盖走 [`Theme::set`]：从内建主题出发改写个别 token，
-/// 或从 `empty` 开始逐项构造自定义主题。
+/// 值的主题开始。应用覆盖走 [`Theme::set`]、[`Theme::with_radius`]、[`Theme::with_control_radius`]、
+/// [`Theme::with_focus_ring_width`]、[`Theme::with_spacing_unit`]、[`Theme::with_style_preset`]
+/// 与开放 [`Theme::set_custom_var`]：从内建主题出发改写局部变量，或从 `empty` 开始逐项构造自定义主题。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Theme {
     mode: ThemeMode,
     values: [Option<TokenValue>; TOKEN_COUNT],
+    derived_radius_overrides: u8,
+    spacing_unit: Option<SpacingUnit>,
+    control_radius: Option<RadiusValue>,
+    focus_ring_width_px: u8,
+    custom_vars: BTreeMap<String, String>,
 }
 
 impl Default for Theme {
@@ -113,7 +171,7 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// 浅色外观：使用 token 登记的基础值。
+    /// 浅色外观：使用 token 登记的基础值（等同于 Nova 风格预设）。
     pub fn light() -> Self {
         let mut values = [None; TOKEN_COUNT];
         for descriptor in TOKENS {
@@ -122,6 +180,11 @@ impl Theme {
         Self {
             mode: ThemeMode::Light,
             values,
+            derived_radius_overrides: 0,
+            spacing_unit: None,
+            control_radius: None,
+            focus_ring_width_px: DEFAULT_FOCUS_RING_WIDTH_PX,
+            custom_vars: BTreeMap::new(),
         }
     }
 
@@ -148,7 +211,81 @@ impl Theme {
         Self {
             mode: ThemeMode::Custom,
             values: [None; TOKEN_COUNT],
+            derived_radius_overrides: 0,
+            spacing_unit: None,
+            control_radius: None,
+            focus_ring_width_px: DEFAULT_FOCUS_RING_WIDTH_PX,
+            custom_vars: BTreeMap::new(),
         }
+    }
+
+    /// 浅色 Nova 预设（现代均衡基线，与 [`Theme::light`] 完全一致）。
+    #[must_use]
+    pub fn nova() -> Self {
+        Self::light().with_style_preset(StylePreset::Nova)
+    }
+
+    /// 浅色 Vega 预设（舒展间距 `0.28125rem`）。
+    #[must_use]
+    pub fn vega() -> Self {
+        Self::light().with_style_preset(StylePreset::Vega)
+    }
+
+    /// 浅色 Maia 预设（柔润 `12px` 基底圆角 + 胶囊控件 `--radius-control` + `0.28125rem` 间距）。
+    #[must_use]
+    pub fn maia() -> Self {
+        Self::light().with_style_preset(StylePreset::Maia)
+    }
+
+    /// 浅色 Lyra 预设（全直角 `0px` 圆角 + `1px` 利落焦点环）。
+    #[must_use]
+    pub fn lyra() -> Self {
+        Self::light().with_style_preset(StylePreset::Lyra)
+    }
+
+    /// 浅色 Mira 预设（紧凑桌面密度 `0.21875rem` + `8px` 基底圆角 + `2px` 焦点环）。
+    #[must_use]
+    pub fn mira() -> Self {
+        Self::light().with_style_preset(StylePreset::Mira)
+    }
+
+    /// 在保留当前色板与模式（light/dark/高对比度/自定义）的前提下应用纯数据 [`StylePreset`]。
+    #[must_use]
+    pub fn with_style_preset(mut self, preset: StylePreset) -> Self {
+        let default_large = TokenId::Radius(RadiusToken::Large).descriptor().base();
+        match preset {
+            StylePreset::Nova => {
+                self.values[TokenId::Radius(RadiusToken::Large).index()] = Some(default_large);
+                self.spacing_unit = None;
+                self.control_radius = None;
+                self.focus_ring_width_px = DEFAULT_FOCUS_RING_WIDTH_PX;
+            }
+            StylePreset::Vega => {
+                self.values[TokenId::Radius(RadiusToken::Large).index()] = Some(default_large);
+                self.spacing_unit = Some(SpacingUnit::rem_q64(18));
+                self.control_radius = None;
+                self.focus_ring_width_px = DEFAULT_FOCUS_RING_WIDTH_PX;
+            }
+            StylePreset::Maia => {
+                self.set_radius(RadiusValue::Points(12));
+                self.spacing_unit = Some(SpacingUnit::rem_q64(18));
+                self.control_radius = Some(RadiusValue::Full);
+                self.focus_ring_width_px = DEFAULT_FOCUS_RING_WIDTH_PX;
+            }
+            StylePreset::Lyra => {
+                self.set_radius(RadiusValue::Points(0));
+                self.spacing_unit = None;
+                self.control_radius = None;
+                self.focus_ring_width_px = 1;
+            }
+            StylePreset::Mira => {
+                self.set_radius(RadiusValue::Points(8));
+                self.spacing_unit = Some(SpacingUnit::rem_q64(14));
+                self.control_radius = None;
+                self.focus_ring_width_px = 2;
+            }
+        }
+        self
     }
 
     fn from_colors(mode: ThemeMode, color: impl Fn(ColorToken) -> [u8; 4]) -> Self {
@@ -161,7 +298,139 @@ impl Theme {
             };
             values[id.index()] = Some(value);
         }
-        Self { mode, values }
+        Self {
+            mode,
+            values,
+            derived_radius_overrides: 0,
+            spacing_unit: None,
+            control_radius: None,
+            focus_ring_width_px: DEFAULT_FOCUS_RING_WIDTH_PX,
+            custom_vars: BTreeMap::new(),
+        }
+    }
+
+    /// 仅记录 CSS 投影语义依赖显式钉死的 6 个派生圆角档位，避免其余 128 个 token 破坏 `PartialEq`。
+    const fn derived_radius_bit(token: TokenId) -> u8 {
+        match token {
+            TokenId::Radius(RadiusToken::Small) => 1 << 0,
+            TokenId::Radius(RadiusToken::Medium) => 1 << 1,
+            TokenId::Radius(RadiusToken::XLarge) => 1 << 2,
+            TokenId::Radius(RadiusToken::TwoXLarge) => 1 << 3,
+            TokenId::Radius(RadiusToken::ThreeXLarge) => 1 << 4,
+            TokenId::Radius(RadiusToken::FourXLarge) => 1 << 5,
+            _ => 0,
+        }
+    }
+
+    pub(crate) const fn is_derived_radius_overridden(&self, token: RadiusToken) -> bool {
+        (self.derived_radius_overrides & Self::derived_radius_bit(TokenId::Radius(token))) != 0
+    }
+
+    /// 单旋钮设置全局基底圆角 `--radius`（写入 `RadiusToken::Large`）。
+    ///
+    /// `--radius-lg` 直接跟随 `--radius`，未被单独覆写的其余 6 档圆角（`--radius-sm`、`--radius-md`、
+    /// `--radius-xl`、`--radius-2xl`、`--radius-3xl`、`--radius-4xl`）自动按
+    /// `calc(var(--radius) * {0.6..2.6})` 等比派生。
+    pub fn set_radius(&mut self, value: RadiusValue) {
+        let id = TokenId::Radius(RadiusToken::Large);
+        self.values[id.index()] = Some(TokenValue::Radius(value));
+    }
+
+    /// 链式单旋钮设置全局基底圆角 `--radius`。
+    #[must_use]
+    pub fn with_radius(mut self, value: RadiusValue) -> Self {
+        self.set_radius(value);
+        self
+    }
+
+    /// 设置交互控件专用圆角 `--radius-control`（`None` 恢复默认派生 `var(--radius-lg)`）。
+    pub fn set_control_radius(&mut self, value: Option<RadiusValue>) {
+        self.control_radius = value;
+    }
+
+    /// 链式设置交互控件专用圆角 `--radius-control`（例如 `RadiusValue::Full` 实现 Maia 胶囊按钮而卡片保持圆角矩形）。
+    #[must_use]
+    pub fn with_control_radius(mut self, value: RadiusValue) -> Self {
+        self.control_radius = Some(value);
+        self
+    }
+
+    /// 当前显式设置的交互控件圆角覆写（`None` 表示跟随 `var(--radius-lg)`）。
+    #[must_use]
+    pub const fn control_radius(&self) -> Option<RadiusValue> {
+        self.control_radius
+    }
+
+    /// 设置全局焦点/非法状态环宽度 `--focus-ring-width`（逻辑像素，默认 `3`）。
+    pub fn set_focus_ring_width(&mut self, px: u8) {
+        self.focus_ring_width_px = px;
+    }
+
+    /// 链式设置全局焦点/非法状态环宽度 `--focus-ring-width`（逻辑像素）。
+    #[must_use]
+    pub fn with_focus_ring_width(mut self, px: u8) -> Self {
+        self.focus_ring_width_px = px;
+        self
+    }
+
+    /// 当前生效的全局焦点环宽度（逻辑像素，默认 `3`）。
+    #[must_use]
+    pub const fn focus_ring_width(&self) -> u8 {
+        self.focus_ring_width_px
+    }
+
+    /// 设置高精度定点 `--spacing` 密度基准（`None` 恢复默认 `0.25rem` 或 `SpacingToken::Step1`）。
+    pub fn set_spacing_unit(&mut self, unit: Option<SpacingUnit>) {
+        self.spacing_unit = unit;
+    }
+
+    /// 链式设置高精度定点 `--spacing` 密度基准。
+    #[must_use]
+    pub fn with_spacing_unit(mut self, unit: SpacingUnit) -> Self {
+        self.spacing_unit = Some(unit);
+        self
+    }
+
+    /// 当前显式设置的定点 `--spacing` 密度基准（若未显式设置则为 `None`）。
+    #[must_use]
+    pub const fn spacing_unit(&self) -> Option<SpacingUnit> {
+        self.spacing_unit
+    }
+
+    /// 写入或覆盖一条开放 CSS 自定义变量（`--*`），在投影至级联 [`crate::cascade::ThemeVars`] 时以最高主题优先级生效。
+    ///
+    /// # Errors
+    ///
+    /// `name` 不是合法 CSS 自定义属性名时返回 [`InvalidThemeVarError::InvalidName`]；
+    /// 名称或值超过驻留字节上限时返回 [`InvalidThemeVarError::TooLong`]。
+    pub fn set_custom_var(
+        &mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<(), InvalidThemeVarError> {
+        let name = name.into();
+        let value = value.into();
+        if !PropertyId::is_valid_custom_name(&name) {
+            return Err(InvalidThemeVarError::InvalidName(name));
+        }
+        if name.len() > crate::cascade::MAX_INTERNED_NAME_BYTES
+            || value.len() > crate::cascade::MAX_INTERNED_VALUE_BYTES
+        {
+            return Err(InvalidThemeVarError::TooLong { name });
+        }
+        self.custom_vars.insert(name, value);
+        Ok(())
+    }
+
+    /// 移除一条已登记的开放自定义变量（若存在则返回原值）。
+    pub fn remove_custom_var(&mut self, name: &str) -> Option<String> {
+        self.custom_vars.remove(name)
+    }
+
+    /// 只读访问本主题附加的开放自定义变量表（按名称确定性排序）。
+    #[must_use]
+    pub fn custom_vars(&self) -> &BTreeMap<String, String> {
+        &self.custom_vars
     }
 
     /// 主题的模式；应用覆盖不改变它。
@@ -197,6 +466,7 @@ impl Theme {
             });
         }
         self.values[token.index()] = Some(value);
+        self.derived_radius_overrides |= Self::derived_radius_bit(token);
         Ok(())
     }
 

@@ -68,7 +68,7 @@ impl ToggleSize {
 fn toggle_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
-        "group/toggle flex w-fit shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border border-transparent text-sm font-medium outline-none transition-all hover:bg-muted hover:text-foreground aria-pressed:bg-muted data-[state=on]:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 disabled:pointer-events-none disabled:opacity-50 aria-disabled:opacity-50 [&_icon]:pointer-events-none [&_icon]:shrink-0 [&_icon:not([class*='size-'])]:size-4 forced-colors:data-pressed:bg-[Highlight] forced-colors:data-pressed:text-[HighlightText]"
+        "group/toggle flex w-fit shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-control border border-transparent text-sm font-medium outline-none transition-all hover:bg-muted hover:text-foreground aria-pressed:bg-muted data-[state=on]:bg-muted focus-visible:border-ring focus-visible:ring-focus focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-focus aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 disabled:pointer-events-none disabled:opacity-50 aria-disabled:opacity-50 [&_icon]:pointer-events-none [&_icon]:shrink-0 [&_icon:not([class*='size-'])]:size-4 forced-colors:data-pressed:bg-[Highlight] forced-colors:data-pressed:text-[HighlightText]"
     )
 }
 

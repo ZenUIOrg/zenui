@@ -528,7 +528,7 @@ fn push_unique_dep(deps: &mut Vec<CustomPropId>, cid: CustomPropId) {
 fn substitute_inside_attr_custom(
     input: &str,
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     strict_missing: StrictMissing<'_>,
     from_theme: bool,
     full_cascade: bool,
@@ -751,7 +751,7 @@ fn eval_custom_attr_fallback(
     attr_name: &str,
     fallback: Option<AttrFallback<'_>>,
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     strict_missing: StrictMissing<'_>,
     from_theme: bool,
     full_cascade: bool,
@@ -818,7 +818,7 @@ fn eval_attr_in_custom_step_inner(
     src: &str,
     inner: &[SpannedToken],
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     strict_missing: StrictMissing<'_>,
     from_theme: bool,
     full_cascade: bool,
@@ -985,7 +985,7 @@ pub(crate) fn eval_attr_in_custom_step(
     src: &str,
     inner: &[SpannedToken],
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     strict_missing: StrictMissing<'_>,
     from_theme: bool,
     full_cascade: bool,
@@ -1026,7 +1026,7 @@ pub(crate) fn probe_attr_type_syntax_active(
     trimmed: &str,
     parsed_syntax: Option<&PropertySyntax>,
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     full_cascade: bool,
     active_attrs: &mut Vec<String>,
     depth: usize,
@@ -1078,7 +1078,7 @@ pub(crate) fn probe_attr_type_syntax_active(
 pub(crate) fn extract_active_pending_targets(
     raw: &str,
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     full_cascade: bool,
 ) -> Vec<CustomPropId> {
     let mut out = Vec::new();
@@ -1103,7 +1103,7 @@ pub(crate) fn extract_active_pending_targets(
 fn collect_pending_targets(
     raw: &str,
     facts: &Facts,
-    lookup_var: &impl Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     full_cascade: bool,
     active_attrs: &mut Vec<String>,
     out: &mut Vec<CustomPropId>,

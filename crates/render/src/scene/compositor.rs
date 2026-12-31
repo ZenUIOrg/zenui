@@ -249,7 +249,7 @@ pub(super) fn classify_linear_spin_timeline(
     for stop in &timeline.stops {
         offsets.push(stop.offset().clamp(0.0, 1.0));
     }
-    offsets.sort_by(|a, b| a.total_cmp(b));
+    crate::sort_util::sort_f64s(&mut offsets);
     offsets.dedup_by(|a, b| (*a - *b).abs() <= 1e-7);
 
     let mut probes: Vec<f64> = Vec::with_capacity(offsets.len() * 2);
@@ -355,7 +355,7 @@ pub(super) fn build_compositor_plan(
         }
     }
 
-    layers.sort_unstable_by_key(|l| l.item_index);
+    crate::sort_util::sort_by_u64_key(&mut layers, |l| u64::from(l.item_index));
 
     // 独立性约束：若两个已接受离载图层的保守扫掠盒相交，仅保留绘制顺序在后的图层并退回在前的图层
     // 至 CPU 主路径，避免单一图层退化或隔离不透明度底衬假设被早绘旋转图层破坏。

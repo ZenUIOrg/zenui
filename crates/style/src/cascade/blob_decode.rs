@@ -7,7 +7,7 @@
 //!   预检三池剩余容量并一次性提交，再调用 `finalize_compiled_rules` 与
 //!   `extract_sheet_viewport_media_deps` 单源重建全部派生摘要；任一错误均保证三池零污染。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use zenui_css_value_parse::at_rule::{
@@ -607,12 +607,12 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         keyframe_layers.push(sk.layer);
     }
 
-    let mut sorted_defaults: BTreeMap<CustomPropId, Arc<str>> = BTreeMap::new();
-    for (p_idx, v) in staged_defaults {
-        sorted_defaults.insert(custom_ids[p_idx], v);
-    }
-    let theme_defaults: Arc<[(CustomPropId, Arc<str>)]> =
-        Arc::from(sorted_defaults.into_iter().collect::<Vec<_>>());
+    let theme_defaults = super::sort_util::sort_and_dedup_theme_defaults(
+        staged_defaults
+            .into_iter()
+            .map(|(p_idx, v)| (custom_ids[p_idx], v))
+            .collect(),
+    );
 
     let (self_viewport_media, descendant_viewport_media) =
         extract_sheet_viewport_media_deps(&rules, &properties, &keyframe_conditions, &layer_order);

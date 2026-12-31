@@ -10,7 +10,7 @@
 //!   `preceding`/`following` 分段有序下标，所有匹配均复用 [`super::matcher`] 的单一纯局部求值函数，
 //!   杜绝双份实现分叉。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use zenui_css_value_parse::parser::RuleCondition;
 use zenui_css_value_parse::selector::{
@@ -1389,9 +1389,9 @@ pub(crate) struct TreeRelationFacts {
     /// 树内全部后代依赖位（`:has(C)`）。
     tree_descendant_deps: RelationBitset,
     /// 仅对 `tree_child_deps` 内的位维护每节点直接子命中计数（免疫高扇出父节点）。
-    child_counts: Vec<BTreeMap<CompoundId, u32>>,
+    child_counts: Vec<Vec<(CompoundId, u32)>>,
     /// 仅对 `tree_descendant_deps` 内的位维护每节点严格后代命中计数（O(depth) 增量更新）。
-    descendant_counts: Vec<BTreeMap<CompoundId, u32>>,
+    descendant_counts: Vec<Vec<(CompoundId, u32)>>,
     /// 每节点所属的分段作者兄弟坐标（跳过合成 spacer 且在窗口化未挂载边界分段）。
     sibling_coords: Vec<Option<SiblingCoord>>,
     /// 按 `(parent, segment)` 记录需要维护 `preceding`/`following` 下标集的位集。
@@ -1445,13 +1445,11 @@ impl TreeRelationFacts {
             RelationAxis::Child => self
                 .child_counts
                 .get(node.index())
-                .and_then(|m| m.get(&cid))
-                .is_some_and(|&c| c > 0),
+                .is_some_and(|m| m.binary_search_by_key(&cid, |&(k, _)| k).is_ok()),
             RelationAxis::Descendant => self
                 .descendant_counts
                 .get(node.index())
-                .and_then(|m| m.get(&cid))
-                .is_some_and(|&c| c > 0),
+                .is_some_and(|m| m.binary_search_by_key(&cid, |&(k, _)| k).is_ok()),
             RelationAxis::Preceding => self
                 .sibling_coords
                 .get(node.index())

@@ -4,8 +4,6 @@
 //! `font-feature-settings`（后者覆写前者）；当字体缺少原生 `smcp`/`c2sc`/`pcap`/`c2pc`
 //! GSUB 特性表时，触发确定性的 `0.8 × font-size` 大写合成小型大写回退。
 
-use std::collections::BTreeMap;
-
 use parley::FontData;
 use parley::setting::{FontFeature, FontVariation, Tag};
 use skrifa::FontRef;
@@ -164,46 +162,52 @@ pub(crate) fn resolve_font_features(
     {
         return Vec::new();
     }
-    let mut merged: BTreeMap<[u8; 4], u16> = BTreeMap::new();
+    let mut merged: Vec<([u8; 4], u16)> = Vec::new();
+    let upsert = |list: &mut Vec<([u8; 4], u16)>, tag: [u8; 4], val: u16| match list
+        .binary_search_by_key(&tag, |&(t, _)| t)
+    {
+        Ok(idx) => list[idx].1 = val,
+        Err(idx) => list.insert(idx, (tag, val)),
+    };
 
     // 1. `font-variant-numeric`
     if numeric != FontVariantNumericFlags::NORMAL {
         if numeric.contains(FontVariantNumericFlags::ORDINAL) {
-            merged.insert(*b"ordn", 1);
+            upsert(&mut merged, *b"ordn", 1);
         }
         if numeric.contains(FontVariantNumericFlags::SLASHED_ZERO) {
-            merged.insert(*b"zero", 1);
+            upsert(&mut merged, *b"zero", 1);
         }
         if numeric.contains(FontVariantNumericFlags::LINING_NUMS) {
-            merged.insert(*b"lnum", 1);
+            upsert(&mut merged, *b"lnum", 1);
         }
         if numeric.contains(FontVariantNumericFlags::OLDSTYLE_NUMS) {
-            merged.insert(*b"onum", 1);
+            upsert(&mut merged, *b"onum", 1);
         }
         if numeric.contains(FontVariantNumericFlags::PROPORTIONAL_NUMS) {
-            merged.insert(*b"pnum", 1);
+            upsert(&mut merged, *b"pnum", 1);
         }
         if numeric.contains(FontVariantNumericFlags::TABULAR_NUMS) {
-            merged.insert(*b"tnum", 1);
+            upsert(&mut merged, *b"tnum", 1);
         }
         if numeric.contains(FontVariantNumericFlags::DIAGONAL_FRACTIONS) {
-            merged.insert(*b"frac", 1);
+            upsert(&mut merged, *b"frac", 1);
         }
         if numeric.contains(FontVariantNumericFlags::STACKED_FRACTIONS) {
-            merged.insert(*b"afrc", 1);
+            upsert(&mut merged, *b"afrc", 1);
         }
     }
 
     // 2. `font-variant-caps`（含 `pcap -> smcp` / `c2pc -> c2sc` 单源原生回退）
     let caps_plan = resolve_caps_plan(caps, explicit, primary_font);
     for &tag in caps_plan.tags {
-        merged.insert(tag, 1);
+        upsert(&mut merged, tag, 1);
     }
 
     // 3. 显式 `font-feature-settings` 始终具有最高优先级，覆盖前述同名标签。
     for feat in explicit.entries() {
         let val = feat.value.min(u32::from(u16::MAX)) as u16;
-        merged.insert(feat.tag, val);
+        upsert(&mut merged, feat.tag, val);
     }
 
     merged

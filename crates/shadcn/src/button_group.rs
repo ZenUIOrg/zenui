@@ -5,8 +5,8 @@
 //!   `ButtonGroupText`（多态 `render`）与 `ButtonGroupSeparator`（委托无样式 [`zenui_ui::Separator`]，
 //!   默认垂直方向）；
 //! - 水平方向使用逻辑 `rounded-e-none` / `rounded-s-none` / `border-s-0` 仅拉平相邻槽位之间的
-//!   拼接边并去双边框，外侧首尾圆角保留子项自身的 `rounded-lg`（与 [`crate::Button`] 配方中的
-//!   `in-data-[slot=button-group]:rounded-lg` 协同一致，在 LTR 与 RTL 下均自动镜像）；
+//!   拼接边并去双边框，外侧首尾圆角保留子项自身的 `rounded-control`（与 [`crate::Button`] 配方中的
+//!   `in-data-[slot=button-group]:rounded-control` 协同一致，在 LTR 与 RTL 下均自动镜像）；
 //! - 嵌套 `ButtonGroup` 通过 `has-[>[data-slot=button-group]]:gap-2` 自动留出分组间隙。
 
 use zenui_macro::{component, recipe, view};

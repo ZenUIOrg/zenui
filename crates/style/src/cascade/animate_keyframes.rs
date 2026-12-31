@@ -210,13 +210,19 @@ impl CompiledKeyframeTimeline {
     /// 将 [`KeyframesDef`] 按元素当前 `base_style` 与 `env` 预编译为可零解析逐帧求值的时间线。
     #[must_use]
     pub fn compile(kf: &KeyframesDef, base_style: &ComputedStyle, env: &Environment) -> Self {
-        let mut grouped: BTreeMap<u32, Vec<Decl>> = BTreeMap::new();
+        let mut grouped: Vec<(u32, Vec<Decl>)> = Vec::new();
         for stop in &kf.stops {
             for &offset_bp in &stop.offsets_bp {
                 if offset_bp > 1_000_000 {
                     continue;
                 }
-                let entry = grouped.entry(offset_bp).or_default();
+                let entry = match grouped.binary_search_by_key(&offset_bp, |&(k, _)| k) {
+                    Ok(idx) => &mut grouped[idx].1,
+                    Err(idx) => {
+                        grouped.insert(idx, (offset_bp, Vec::new()));
+                        &mut grouped[idx].1
+                    }
+                };
                 for decl in stop.decls.iter() {
                     // CSS Animations 1 规定 `@keyframes` 内 `!important` 声明被忽略。
                     if !decl.important {
@@ -245,11 +251,14 @@ impl CompiledKeyframeTimeline {
             let mut timing_override: Option<EasingFunction> = None;
 
             // 先按声明顺序展开全部标准物理属性与自定义属性（后声明覆盖前声明）。
-            type ShorthandCache =
-                BTreeMap<(StandardProperty, String), Option<Vec<(StandardProperty, CssValue)>>>;
+            type ShorthandCacheEntry = (
+                StandardProperty,
+                String,
+                Option<Vec<(StandardProperty, CssValue)>>,
+            );
             let mut resolved_standard: BTreeMap<StandardProperty, CssValue> = BTreeMap::new();
             let mut resolved_custom: BTreeMap<CustomPropId, String> = BTreeMap::new();
-            let mut pending_shorthand_cache: ShorthandCache = BTreeMap::new();
+            let mut pending_shorthand_cache: Vec<ShorthandCacheEntry> = Vec::new();
 
             for decl in &decls {
                 match decl.property {
@@ -322,20 +331,27 @@ impl CompiledKeyframeTimeline {
                                     shorthand,
                                     raw_text,
                                 } => {
-                                    let key = (shorthand, raw_text);
-                                    let pairs = pending_shorthand_cache
-                                        .entry(key)
-                                        .or_insert_with_key(|(sh, raw)| {
-                                            let sub =
-                                                substitute_keyframe_vars(raw, base_style, env)?;
-                                            expand_shorthand_after_var(
-                                                *sh,
-                                                &sub,
-                                                dir,
-                                                env.capability,
-                                            )
-                                        });
-                                    if let Some(list) = pairs {
+                                    let idx = if let Some(pos) =
+                                        pending_shorthand_cache.iter().position(|(sh, raw, _)| {
+                                            *sh == shorthand && *raw == raw_text
+                                        }) {
+                                        pos
+                                    } else {
+                                        let computed =
+                                            substitute_keyframe_vars(&raw_text, base_style, env)
+                                                .and_then(|sub| {
+                                                    expand_shorthand_after_var(
+                                                        shorthand,
+                                                        &sub,
+                                                        dir,
+                                                        env.capability,
+                                                    )
+                                                });
+                                        pending_shorthand_cache
+                                            .push((shorthand, raw_text, computed));
+                                        pending_shorthand_cache.len() - 1
+                                    };
+                                    if let Some(list) = &pending_shorthand_cache[idx].2 {
                                         for (t, v) in list {
                                             if *t == target {
                                                 resolved_standard.insert(*t, v.clone());

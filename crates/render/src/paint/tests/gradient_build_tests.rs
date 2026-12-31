@@ -117,7 +117,7 @@ fn project_nonlinear_preserves_none_flag_hard_stop_and_caps_pathological_stop_li
         false,
         1.0,
         &[],
-        |u| u,
+        &|u| u,
     )
     .expect("projected stops");
     let has_flag_discontinuity = stops.windows(2).any(|w| {

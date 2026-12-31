@@ -676,7 +676,7 @@ fn resolve_layers_core_with_scratch(
         .map_or(initial_root_fs_px * 1.2, MathF64::to_f64);
     let parent_lh_px = computed_line_height_px(
         inherited.line_height,
-        inherited.line_height_exact,
+        inherited.line_height_exact(),
         inherited.font_size.to_f64_px(),
     );
     let (outer_cq_w, outer_cq_h) = resolve_container_unit_basis_opt(facts, inherited);
@@ -983,7 +983,7 @@ fn resolve_layers_core_with_scratch(
         }
         if line_height_cyclic {
             style.text.line_height = inherited.line_height;
-            style.set_line_height_exact(inherited.line_height_exact);
+            style.set_line_height_exact(inherited.line_height_exact());
             let non_default = cands
                 .iter()
                 .find(|c| Some(c.key) == lh_cyclic_key)
@@ -1080,7 +1080,7 @@ fn resolve_layers_core_with_scratch(
     // 而根元素无作者胜出声明（含 `revert`/`revert-layer`）时默认取当前 `color-scheme` 的 `CanvasText`）。
     let parent_color_for_self_eval = if env.forced_colors == ForcedColorsPref::Active
         && style.props.forced_color_adjust == ForcedColorAdjust::None
-        && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color
+        && let Some(&(uc, ref ucss, usys, uexact)) = inherited.unforced_color()
     {
         style.text.color = uc;
         style.set_color_css(ucss.clone());
@@ -1165,7 +1165,7 @@ fn resolve_layers_core_with_scratch(
     // 阶段 6a½：对从父级自动继承的符号 `currentColor` 属性按本元素最终 `color` 重新求值，
     // 确保 `text-shadow`/`caret-color`/`accent-color`/`fill`/`stroke`/`scrollbar-color`/`list-style-image`
     // 等继承属性在后代覆盖 `color` 后解析至后代自身前景色并继续向更深后代传播。
-    if let Some(ref cc_map) = inherited.inherited_current_color_exprs {
+    if let Some(cc_map) = inherited.inherited_current_color_exprs() {
         for (&prop, expr) in cc_map.as_ref() {
             reapply_current_color_expr(
                 prop,
@@ -1320,7 +1320,7 @@ fn is_default_root_color_context(
         && !inherited.from_parent
         && parent_style.is_none()
         && inherited.color == env.default_root_color.unwrap_or(ColorRgba::BLACK)
-        && inherited.color_css.is_none()
-        && inherited.color_system.is_none()
-        && inherited.color_exact.is_none()
+        && inherited.color_css().is_none()
+        && inherited.color_system().is_none()
+        && inherited.color_exact().is_none()
 }

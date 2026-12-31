@@ -659,7 +659,7 @@ pub(super) fn materialize_stops_for_range(
             }
         }
         xs.push(x_b);
-        xs.sort_by(|lhs, rhs| lhs.total_cmp(rhs));
+        crate::sort_util::sort_f64s(&mut xs);
 
         let mut prev_x = -1.0_f64;
         for x in xs {
@@ -767,7 +767,7 @@ fn emit_smooth_interval(
     prefer_right_a: bool,
     prefer_right_b: bool,
     extra_budget: &mut usize,
-    eval_t_at_u: &impl Fn(f64) -> f64,
+    eval_t_at_u: &dyn Fn(f64) -> f64,
 ) -> bool {
     let first_t = entries[0].pos;
     let last_t = entries[entries.len() - 1].pos;
@@ -1025,7 +1025,7 @@ fn emit_smooth_interval(
         *extra_budget -= 1;
     }
 
-    segs.sort_by(|a, b| a.u0.total_cmp(&b.u0));
+    crate::sort_util::sort_by_u64_key(&mut segs, |s| crate::sort_util::f64_total_key(s.u0));
     let interp = e0.color.interpolate(e1.color, cs, hue);
     let mut hue_safe = true;
     let last_idx = segs.len().saturating_sub(1);
@@ -1061,7 +1061,7 @@ fn resample_nonlinear_1d_bounded(
     wraps_unit_circle: bool,
     collapsed_zones: &[(f64, f64, DynamicColor)],
     seed_knots: &[f64],
-    eval_t_at_u: &impl Fn(f64) -> f64,
+    eval_t_at_u: &dyn Fn(f64) -> f64,
 ) -> (Vec<ColorStop>, ColorSpaceTag) {
     const RESAMPLE_STEPS: usize = 512;
     let polar_non_shorter = is_polar_color_space(cs) && !matches!(hue, HueDirection::Shorter);
@@ -1116,7 +1116,7 @@ fn resample_nonlinear_1d_bounded(
         }
     }
     grid.push(1.0_f64);
-    grid.sort_by(|a, b| a.total_cmp(b));
+    crate::sort_util::sort_f64s(&mut grid);
     let mut knots: Vec<f64> = Vec::with_capacity(grid.len());
     for u in grid {
         if knots.last().is_none_or(|&prev| (u - prev).abs() > 1e-7) {
@@ -1162,7 +1162,7 @@ fn resample_nonlinear_1d_bounded(
         }
         if !seam_knots.is_empty() {
             knots.extend(seam_knots);
-            knots.sort_by(|a, b| a.total_cmp(b));
+            crate::sort_util::sort_f64s(&mut knots);
             knots.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
         }
     }
@@ -1310,7 +1310,7 @@ pub(super) fn project_nonlinear_stops_1d(
     wraps_unit_circle: bool,
     periods_on_major: f64,
     collapsed_zones: &[(f64, f64, DynamicColor)],
-    eval_t_at_u: impl Fn(f64) -> f64,
+    eval_t_at_u: &dyn Fn(f64) -> f64,
 ) -> Option<(Vec<ColorStop>, ColorSpaceTag)> {
     let polar_non_shorter = is_polar_color_space(cs) && !matches!(hue, HueDirection::Shorter);
     // 非 `Shorter` 极坐标每区间硬预留 5 色标（2 端点 + 3 次 `s`-二分细分），归纳保证步长 `<= 90° < 180°`。
@@ -1337,7 +1337,7 @@ pub(super) fn project_nonlinear_stops_1d(
             exact.push(z1);
         }
     }
-    exact.sort_by(|a, b| a.total_cmp(b));
+    crate::sort_util::sort_f64s(&mut exact);
     let mut exact_dedup: Vec<f64> = Vec::with_capacity(exact.len().min(max_knots));
     for u in exact {
         if exact_dedup
@@ -1361,7 +1361,7 @@ pub(super) fn project_nonlinear_stops_1d(
             wraps_unit_circle,
             collapsed_zones,
             &[],
-            &eval_t_at_u,
+            eval_t_at_u,
         ));
     }
 
@@ -1393,8 +1393,7 @@ pub(super) fn project_nonlinear_stops_1d(
             }
         }
     }
-    knots.sort_by(|a, b| a.total_cmp(b));
-
+    crate::sort_util::sort_f64s(&mut knots);
     let total_intervals = knots.len().saturating_sub(1);
     let min_per_interval = if polar_non_shorter { 5 } else { 2 };
     let base_extra = if polar_non_shorter { 3 } else { 0 };
@@ -1461,7 +1460,7 @@ pub(super) fn project_nonlinear_stops_1d(
             increasing,
             !increasing,
             &mut extra_budget,
-            &eval_t_at_u,
+            eval_t_at_u,
         );
         if !hue_safe {
             if repeating && periods_on_major > 32.0 {
@@ -1475,7 +1474,7 @@ pub(super) fn project_nonlinear_stops_1d(
                 wraps_unit_circle,
                 collapsed_zones,
                 &exact_dedup,
-                &eval_t_at_u,
+                eval_t_at_u,
             ));
         }
     }

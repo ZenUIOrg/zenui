@@ -458,7 +458,7 @@ pub(super) fn plan_visual_slices_for_scene(
     }
 
     // 5. 按绘制序划分严格不重叠的连续视觉层切片，并收集主交换链省略下标。
-    accepted.sort_by_key(|a| a.0);
+    crate::sort_util::sort_by_u64_key(&mut accepted, |a| u64::from(a.0));
     accepted.dedup_by_key(|a| a.0);
 
     let mut slices = Vec::new();

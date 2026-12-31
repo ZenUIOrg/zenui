@@ -287,7 +287,7 @@ const BREAKPOINT_CROSS_EPS: f64 = 1e-4;
 
 fn sort_and_dedup_f64(values: &mut Vec<f64>) {
     values.retain(|v| v.is_finite());
-    values.sort_by(f64::total_cmp);
+    super::sort_util::sort_f64s(values);
     values.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
 }
 

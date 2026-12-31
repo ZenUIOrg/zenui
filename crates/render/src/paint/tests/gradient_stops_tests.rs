@@ -656,7 +656,7 @@ fn srgb_missing_carry_forward_outer_pad_and_macroscopic_polar_seam_fallback() {
         false,
         0.5,
         &[],
-        |u| 20.0 * u,
+        &|u| 20.0 * u,
     );
     let (stops_macro, cs_macro) =
         projected.expect("macroscopic repeating polar must NOT collapse to None");

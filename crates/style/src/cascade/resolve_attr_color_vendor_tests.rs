@@ -288,7 +288,9 @@ fn node_facts_id_and_classes_synthesize_html_attrs_for_selectors_attr_and_style_
 
     // 刻意构造无 `parent_attrs` 的直接父级 `Inherited`（模拟直连节点属性回退路径）验证 `::before`。
     let mut pseudo_inherited = Inherited::from_parent(&p_tr.style);
-    pseudo_inherited.parent_attrs = None;
+    if let Some(r) = pseudo_inherited.rare.as_mut() {
+        Arc::make_mut(r).parent_attrs = None;
+    }
     let pseudo_tr = Resolve::resolve_layers_with_trace(
         &layers,
         &Facts::in_tree(Arc::clone(&tree), p)

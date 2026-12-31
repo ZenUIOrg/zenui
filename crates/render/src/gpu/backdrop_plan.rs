@@ -89,7 +89,9 @@ pub(super) fn collect_scope_steps(
         }
     }
     visit(root_span_idx, dl, pt, child_spans, &mut direct);
-    direct.sort_by_key(|item| dl.effect_spans[item.span_idx() as usize].item_start);
+    crate::sort_util::sort_by_u64_key(&mut direct, |item| {
+        u64::from(dl.effect_spans[item.span_idx() as usize].item_start)
+    });
 
     let mut steps: Vec<ScopeStep> = Vec::new();
     let mut consumer_run: Vec<u32> = Vec::new();

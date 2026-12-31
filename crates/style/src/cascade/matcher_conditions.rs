@@ -17,9 +17,9 @@ use zenui_css_value_parse::value::CssValue;
 
 use super::calc_eval::computed_line_height_px;
 use super::capability::CapabilityProfile;
-#[cfg(feature = "runtime-css")]
-use super::computed::ContainerStyleSnapshot;
 use super::computed::{ContainerFontMetrics, ContainerTypeVal, Inherited, ResolvedContainerEntry};
+#[cfg(feature = "runtime-css")]
+use super::computed_ancestors::ContainerStyleSnapshot;
 use super::deps::MatchDepRecorder;
 use super::facts::{
     ContainerTypeFact, ElementTree, Environment, Facts, FactsInner, NodeId, PseudoStateFlags,
@@ -273,20 +273,21 @@ fn has_named_tree_container_starting_at(
 /// 判断是否存在匹配 `target_name` 的具名容器祖先（含 `container-type: normal`），供纯具名 `@container <name>` 使用。
 ///
 /// 按 CSS Conditional Rules Level 5：伪元素可匹配其宿主元素，常规元素仅检查严格祖先；
-/// 当传入连续的已解析继承链时，以 `Inherited.ancestor_style_containers` 覆盖已解析后缀（尊重 CSS
+/// 当传入连续的已解析继承链时，以 `Inherited.rare().ancestor_style_containers` 覆盖已解析后缀（尊重 CSS
 /// `container-name: none` / `container` 重置与重命名），仅在未命中时继续检索最高已解析节点之上的未解析树前缀。
 fn has_named_container_ancestor(facts: &Facts, inherited: &Inherited, target_name: &str) -> bool {
     let matches_resolved = || {
-        inherited
-            .ancestor_style_containers
-            .iter()
-            .take(MAX_NAMED_CONTAINER_HOPS)
-            .any(|entry| {
-                entry
-                    .names
-                    .as_deref()
-                    .is_some_and(|n| container_name_entry_matches(n, target_name))
-            })
+        inherited.rare().is_some_and(|r| {
+            r.ancestor_style_containers
+                .iter()
+                .take(MAX_NAMED_CONTAINER_HOPS)
+                .any(|entry| {
+                    entry
+                        .names
+                        .as_deref()
+                        .is_some_and(|n| container_name_entry_matches(n, target_name))
+                })
+        })
     };
     if is_contiguous_in_tree(facts, inherited) {
         if matches_resolved() {
@@ -394,16 +395,16 @@ fn eval_container_query(
             let vw = env.viewport_width.to_f64_px();
             let vh = env.viewport_height.to_f64_px();
             let style_ctx = if let Some(target_name) = query.name.as_deref() {
-                let Some(snap) = inherited
-                    .ancestor_style_containers
-                    .iter()
-                    .take(MAX_NAMED_CONTAINER_HOPS)
-                    .find(|e| {
-                        e.names
-                            .as_deref()
-                            .is_some_and(|n| container_name_entry_matches(n, target_name))
-                    })
-                else {
+                let Some(snap) = inherited.rare().and_then(|r| {
+                    r.ancestor_style_containers
+                        .iter()
+                        .take(MAX_NAMED_CONTAINER_HOPS)
+                        .find(|e| {
+                            e.names
+                                .as_deref()
+                                .is_some_and(|n| container_name_entry_matches(n, target_name))
+                        })
+                }) else {
                     return false;
                 };
                 let outer_cq_w = snap.outer_cq_w.map_or(vw, FixedPx::to_f64_px);
@@ -420,15 +421,14 @@ fn eval_container_query(
                 if !inherited.from_parent {
                     return false;
                 }
+                let p_outer_w = inherited.rare().and_then(|r| r.parent_outer_cq_w);
+                let p_outer_h = inherited.rare().and_then(|r| r.parent_outer_cq_h);
                 let (outer_cq_w, outer_cq_h, outer_cq_fallback) =
                     if is_contiguous_in_tree(facts, inherited) {
                         (
-                            inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
-                            inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
-                            (
-                                inherited.parent_outer_cq_w.is_none(),
-                                inherited.parent_outer_cq_h.is_none(),
-                            ),
+                            p_outer_w.map_or(vw, FixedPx::to_f64_px),
+                            p_outer_h.map_or(vh, FixedPx::to_f64_px),
+                            (p_outer_w.is_none(), p_outer_h.is_none()),
                         )
                     } else {
                         match &facts.inner {
@@ -439,8 +439,8 @@ fn eval_container_query(
                                     tree.parent(*node).and_then(|p| tree.parent(p))
                                 };
                                 let (tree_w, tree_h) = find_outer_cq_basis_opt(facts, start_parent);
-                                let eff_w = tree_w.or(inherited.parent_outer_cq_w);
-                                let eff_h = tree_h.or(inherited.parent_outer_cq_h);
+                                let eff_w = tree_w.or(p_outer_w);
+                                let eff_h = tree_h.or(p_outer_h);
                                 (
                                     eff_w.map_or(vw, FixedPx::to_f64_px),
                                     eff_h.map_or(vh, FixedPx::to_f64_px),
@@ -448,18 +448,15 @@ fn eval_container_query(
                                 )
                             }
                             FactsInner::Standalone { .. } => (
-                                inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
-                                inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
-                                (
-                                    inherited.parent_outer_cq_w.is_none(),
-                                    inherited.parent_outer_cq_h.is_none(),
-                                ),
+                                p_outer_w.map_or(vw, FixedPx::to_f64_px),
+                                p_outer_h.map_or(vh, FixedPx::to_f64_px),
+                                (p_outer_w.is_none(), p_outer_h.is_none()),
                             ),
                         }
                     };
                 let attrs = inherited
-                    .parent_attrs
-                    .as_deref()
+                    .rare()
+                    .and_then(|r| r.parent_attrs.as_deref())
                     .map(ContainerAttrs::Map)
                     .or_else(|| direct_parent_facts_attrs(facts));
                 let font_metrics =
@@ -502,8 +499,8 @@ fn eval_container_query(
             };
             if matched_is_parent && inherited.from_parent {
                 let attrs = inherited
-                    .parent_attrs
-                    .as_deref()
+                    .rare()
+                    .and_then(|r| r.parent_attrs.as_deref())
                     .map(ContainerAttrs::Map)
                     .or_else(|| direct_parent_facts_attrs(facts));
                 Some(StyleContainerContext::from_direct_parent(
@@ -521,10 +518,13 @@ fn eval_container_query(
                 ))
             } else {
                 inherited
-                    .ancestor_style_containers
-                    .iter()
-                    .take(MAX_NAMED_CONTAINER_HOPS)
-                    .find(|e| container_style_snapshot_matches(e, filter))
+                    .rare()
+                    .and_then(|r| {
+                        r.ancestor_style_containers
+                            .iter()
+                            .take(MAX_NAMED_CONTAINER_HOPS)
+                            .find(|e| container_style_snapshot_matches(e, filter))
+                    })
                     .map(|snap| {
                         StyleContainerContext::from_snapshot(
                             snap,
@@ -657,11 +657,15 @@ fn direct_parent_font_metrics(
             .map_or(fs_px * 1.2, FixedPx::to_f64_px);
         return (fs_px, lh_px);
     }
-    if let Some((fs, lh_px)) = inherited.direct_parent_container_metrics {
+    if let Some((fs, lh_px)) = inherited
+        .rare()
+        .and_then(|r| r.direct_parent_container_metrics)
+    {
         return (fs.to_f64_px(), lh_px.to_f64());
     }
     let fs_px = inherited.font_size.to_f64_px();
-    let lh_px = computed_line_height_px(inherited.line_height, inherited.line_height_exact, fs_px);
+    let lh_px =
+        computed_line_height_px(inherited.line_height, inherited.line_height_exact(), fs_px);
     (fs_px, lh_px)
 }
 
@@ -682,12 +686,12 @@ fn resolve_container_font_metrics(
     if matched_is_inherited_parent && inherited.from_parent {
         return direct_parent_font_metrics(Some(matched_node), inherited);
     }
-    if let Some(entry) = inherited
-        .container_fonts
-        .iter()
-        .take(MAX_NAMED_CONTAINER_HOPS)
-        .find(|e| container_font_entry_matches(e, filter))
-    {
+    if let Some(entry) = inherited.rare().and_then(|r| {
+        r.container_fonts
+            .iter()
+            .take(MAX_NAMED_CONTAINER_HOPS)
+            .find(|e| container_font_entry_matches(e, filter))
+    }) {
         return (entry.font_size.to_f64_px(), entry.line_height_px.to_f64());
     }
     let fallback_fs = env.initial_root_font_size.to_f64_px();
@@ -801,7 +805,8 @@ fn resolve_from_resolved_containers(
     root_line_height_px: f64,
     env: &Environment,
 ) -> Option<Option<(ResolvedContainer, bool)>> {
-    let (idx, entry) = inherited
+    let rare = inherited.rare()?;
+    let (idx, entry) = rare
         .resolved_containers
         .iter()
         .take(MAX_NAMED_CONTAINER_HOPS)
@@ -812,7 +817,7 @@ fn resolve_from_resolved_containers(
     };
     let vw = env.viewport_width.to_f64_px();
     let vh = env.viewport_height.to_f64_px();
-    let is_direct_parent = idx == 0 && inherited.parent_is_resolved_container;
+    let is_direct_parent = idx == 0 && rare.parent_is_resolved_container;
     Some(Some((
         ResolvedContainer {
             width_px: w.to_f64_px(),
@@ -1023,10 +1028,12 @@ pub(crate) fn resolve_container_unit_basis_opt(
     facts: &Facts,
     inherited: &Inherited,
 ) -> (Option<FixedPx>, Option<FixedPx>) {
+    let nearest_w = inherited.rare().and_then(|r| r.nearest_inline_cq_w);
+    let nearest_h = inherited.rare().and_then(|r| r.nearest_block_cq_h);
     if is_contiguous_in_tree(facts, inherited)
         || (matches!(facts.inner, FactsInner::Standalone { .. }) && inherited.from_parent)
     {
-        return (inherited.nearest_inline_cq_w, inherited.nearest_block_cq_h);
+        return (nearest_w, nearest_h);
     }
     let mut cq_w: Option<FixedPx> = None;
     let mut cq_h: Option<FixedPx> = None;
@@ -1065,10 +1072,10 @@ pub(crate) fn resolve_container_unit_basis_opt(
         }
         FactsInner::Standalone { .. } => {
             if !inline_matched {
-                cq_w = inherited.nearest_inline_cq_w;
+                cq_w = nearest_w;
             }
             if !block_matched {
-                cq_h = inherited.nearest_block_cq_h;
+                cq_h = nearest_h;
             }
         }
     }

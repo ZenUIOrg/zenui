@@ -604,7 +604,7 @@ impl SlabRing {
                 }
             }
         }
-        ys.sort_by(f64::total_cmp);
+        crate::sort_util::sort_f64s(&mut ys);
         ys.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
         if ys.len() < 2 {
             return SlabBuildResult::Empty;
@@ -741,7 +741,7 @@ impl SlabRing {
             }
         }
         for xs in line_xs.values_mut() {
-            xs.sort_by(f64::total_cmp);
+            crate::sort_util::sort_f64s(xs);
             xs.dedup_by(|a, b| (*a - *b).abs() <= 1e-6);
         }
 

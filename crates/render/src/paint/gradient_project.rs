@@ -98,7 +98,7 @@ fn build_minor_averaged_1d_gradient(
     for k in 1..uniform_steps {
         seeds.push(k as f64 / uniform_steps as f64);
     }
-    seeds.sort_by(|a, b| a.total_cmp(b));
+    crate::sort_util::sort_f64s(&mut seeds);
     let mut knots: Vec<f64> = Vec::with_capacity(seeds.len());
     for u in seeds {
         if knots.last().is_none_or(|&prev| (u - prev).abs() > 1e-12) {
@@ -194,7 +194,7 @@ fn build_minor_averaged_1d_gradient(
         segs.push(right);
     }
 
-    segs.sort_by(|a, b| a.u0.total_cmp(&b.u0));
+    crate::sort_util::sort_by_u64_key(&mut segs, |s| crate::sort_util::f64_total_key(s.u0));
     let mut stops = Vec::with_capacity(segs.len() + 2);
     let push_stop = |stops: &mut Vec<ColorStop>, u: f64, c: AlphaColor<Srgb>| {
         let offset = u.clamp(0.0, 1.0) as f32;
@@ -306,7 +306,7 @@ pub(super) fn project_diagonal_linear_averaged(
             for k in 1..64 {
                 t_seeds.push(k as f64 / 64.0);
             }
-            t_seeds.sort_by(|a, b| a.total_cmp(b));
+            crate::sort_util::sort_f64s(&mut t_seeds);
             let mut fracs: Vec<f64> = Vec::with_capacity(t_seeds.len());
             for f in t_seeds {
                 if fracs.last().is_none_or(|&p| (f - p).abs() > 1e-12) {
@@ -770,7 +770,7 @@ pub(super) fn project_radial_1d(
         false,
         periods_on_major,
         &collapsed_zones,
-        eval_t_at_u,
+        &eval_t_at_u,
     ) else {
         return BuiltGradient::Solid(average_radial_line_1d(
             entries, repeating, a, s0, ds, cs, hue,
@@ -1463,7 +1463,7 @@ pub(super) fn project_conic_1d(
         true,
         periods_on_major,
         &collapsed_zones,
-        eval_t_at_u,
+        &eval_t_at_u,
     ) else {
         return BuiltGradient::Solid(average_conic_line_1d(
             entries,

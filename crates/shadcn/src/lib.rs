@@ -39,6 +39,8 @@ mod slider;
 mod spinner;
 mod switch;
 mod textarea;
+#[cfg(test)]
+mod theme_presets_tests;
 mod toggle;
 mod toggle_group;
 
