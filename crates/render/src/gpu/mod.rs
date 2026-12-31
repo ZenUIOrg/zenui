@@ -1195,6 +1195,7 @@ impl GpuRenderer {
             }
             self.reset_last_sdf_stats();
             persistent.set_last_encoded_rects(Vec::new());
+            persistent.set_pending_frame_pure_sdf(persistent.last_frame_was_pure_sdf());
             stats.set_ops_encoded(0, true);
             return Ok(stats);
         }
@@ -1278,7 +1279,7 @@ impl GpuRenderer {
                 self.scroll_tile_ring
                     .record_blit(&op, self.scroll_frame_seq);
                 persistent.set_last_encoded_rects(vec![op.present_damage_phys()]);
-                persistent.set_last_frame_pure_sdf(full_pure);
+                persistent.set_pending_frame_pure_sdf(full_pure);
                 stats.set_glyph_fallbacks(glyph_fallbacks);
                 stats.set_ops_encoded(ops_encoded, true);
                 stats.set_scroll_blitted(true);
@@ -1351,7 +1352,7 @@ impl GpuRenderer {
                 &mut tile_budget,
             )?;
             persistent.set_last_encoded_rects(encoded_phys_rects);
-            persistent.set_last_frame_pure_sdf(
+            persistent.set_pending_frame_pure_sdf(
                 resolved_filters.is_empty() && persistent.last_frame_was_pure_sdf() && full_pure,
             );
             stats.set_glyph_fallbacks(glyph_fallbacks);
@@ -1395,7 +1396,7 @@ impl GpuRenderer {
                 &mut tile_budget,
             )?;
             persistent.set_last_encoded_rects(full_phys_rect);
-            persistent.set_last_frame_pure_sdf(false);
+            persistent.set_pending_frame_pure_sdf(false);
             stats.set_glyph_fallbacks(encoded.glyph_fallbacks);
             stats.set_ops_encoded(encoded.ops_encoded, false);
             return Ok(stats);
@@ -1448,7 +1449,7 @@ impl GpuRenderer {
             &mut tile_budget,
         )?;
         persistent.set_last_encoded_rects(full_phys_rect);
-        persistent.set_last_frame_pure_sdf(resolved_filters.is_empty() && full_pure);
+        persistent.set_pending_frame_pure_sdf(resolved_filters.is_empty() && full_pure);
         stats.set_glyph_fallbacks(glyph_fallbacks);
         stats.set_ops_encoded(ops_encoded, false);
         Ok(stats)

@@ -786,6 +786,7 @@ impl Host {
                     return Ok(false);
                 }
                 if reconfigured {
+                    window.persistent_target.invalidate();
                     return Err(HostError::Render(zenui_render::RenderError::Render {
                         message: error.to_string(),
                     }));
