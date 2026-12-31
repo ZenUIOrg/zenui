@@ -435,6 +435,13 @@ fn surface_lease_enforces_epoch_adapter_and_crop_invariants() {
     lease.validate_for_consume(e1, Some(0x1234)).expect("valid");
     assert!(lease.validate_for_consume(e2, Some(0x1234)).is_err());
     assert!(lease.validate_for_consume(e1, Some(0x5678)).is_err());
+    let missing_luid_lease = SurfaceLease::new(handle, 1, 10, None, desc);
+    assert!(
+        missing_luid_lease
+            .validate_for_consume(e1, Some(0x1234))
+            .is_err(),
+        "missing adapter_luid must be rejected when device reports a LUID"
+    );
     lease.invalidate();
     assert!(lease.validate_for_consume(e1, Some(0x1234)).is_err());
 

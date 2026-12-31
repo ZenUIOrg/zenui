@@ -1,7 +1,7 @@
 //! Stage 3C-1 离线多后端 AOT 着色器管线完整性与运行期消费回归测试。
 //!
 //! 覆盖：
-//! - 全部 26 份离线 AOT 生产着色器（56 份 DXIL 入口 + 26 份 MSL 2.3 + 26 份 SPIR-V 1.3）
+//! - 全部 27 份离线 AOT 生产着色器（57 份 DXIL 入口 + 27 份 MSL 2.3 + 27 份 SPIR-V 1.3）
 //!   的清单一致性、`BUNDLE_SHA256`、逐文件 SHA-256、DXBC 零售校验和（拒收 `BYPASS`/`PREVIEW_BYPASS`）、
 //!   `PSV0` 采样器空间与 `ByteAddressBuffer` RAW SRV 约束、MSL 2.3 入口名以及 SPIR-V 1.3 魔数；
 //! - 多片元入口着色器（`isolation_blend`）`payload_for_entries` 精确分流；
@@ -89,11 +89,11 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 }
 
 #[test]
-fn stage3c1_all_26_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
+fn stage3c1_all_27_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     assert_eq!(
         aot_shaders::ALL_SHADERS.len(),
-        26,
-        "expected all 26 production AOT shaders"
+        27,
+        "expected all 27 production AOT shaders"
     );
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -138,9 +138,14 @@ fn stage3c1_all_26_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         }
 
         // 1. DXIL: verify every entry's retail DXBC checksum, SHA-256, PSV0 contract, and platform embedding.
+        let min_entries = if shader.name == "early_z_prepass" {
+            1
+        } else {
+            2
+        };
         assert!(
-            shader.dxil_entries.len() >= 2,
-            "{}: expected at least VS + FS DXIL entries",
+            shader.dxil_entries.len() >= min_entries,
+            "{}: expected at least {min_entries} DXIL entries",
             shader.name
         );
         for d in shader.dxil_entries {
@@ -245,8 +250,8 @@ fn stage3c1_all_26_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     }
 
     assert_eq!(
-        total_dxil, 56,
-        "26 shaders have 56 total VS+FS DXIL entries"
+        total_dxil, 57,
+        "27 shaders have 57 total VS+FS DXIL entries (including vertex-only early_z_prepass)"
     );
     assert!(
         total_sampler_heaps >= 10,
@@ -372,7 +377,7 @@ fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejec
                     visibility: ShaderStageFlags::VERTEX_FRAGMENT,
                     kind: BindingSlotKind::UniformBuffer {
                         dynamic_offset: true,
-                        min_size: 80,
+                        min_size: 96,
                     },
                 },
                 StaticBindSlotEntry {
@@ -558,8 +563,8 @@ fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejec
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         })
         .expect("ubo");
-    // ViewportUniform (80 B): scale_size, params, clear_color = (0.0, 1.0, 0.5, 1.0), origin/clip, rect.
-    let mut ubo_bytes = [0u8; 80];
+    // ViewportUniform (96 B): scale_size, params, clear_color = (0.0, 1.0, 0.5, 1.0), origin/clip, rect, depth.
+    let mut ubo_bytes = [0u8; 96];
     for (i, v) in [0.5f32, 0.5, 4.0, 4.0].iter().enumerate() {
         ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -587,7 +592,7 @@ fn stage3c1_platform_device_compiles_and_draws_with_aot_shader_payload_and_rejec
                     resource: BindSlotResource::Buffer {
                         buffer: ubo,
                         offset: 0,
-                        size: Some(80),
+                        size: Some(96),
                     },
                 },
                 BindSlotEntry {

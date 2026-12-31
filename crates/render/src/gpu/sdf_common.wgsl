@@ -16,6 +16,8 @@ struct ViewportUniform {
     origin_clip_offset: vec4<f32>,
     // 当前激活 R8Unorm 裁剪掩码在目标坐标系中的有效矩形 [cx0, cy0, cx1, cy1]
     clip_mask_rect: vec4<f32>,
+    // [early_z_depth (默认 0.0；条件 Early-Z Pass 2 为 (65535 - k) / 65535.0), 0.0, 0.0, 0.0]
+    depth_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -44,7 +46,7 @@ fn active_clip_mask_coverage(pos: vec2<f32>) -> f32 {
 fn px_to_ndc(px: vec2<f32>) -> vec4<f32> {
     let ndc_x = px.x * u_vp.scale_size.x - 1.0;
     let ndc_y = 1.0 - px.y * u_vp.scale_size.y;
-    return vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    return vec4<f32>(ndc_x, ndc_y, u_vp.depth_params.x, 1.0);
 }
 
 // 轴对齐精确像素盒覆盖率（在任意整数与小数 DPI 下保持解析面积一致）。

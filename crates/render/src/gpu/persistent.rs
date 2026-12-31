@@ -91,6 +91,8 @@ pub struct PersistentTarget {
     uncommitted_dirty: Damage,
     last_encoded_rects: Vec<RectU32>,
     last_committed_scene_id: Option<u64>,
+    last_frame_pure_sdf: bool,
+    pending_frame_pure_sdf: Option<bool>,
 }
 
 impl PersistentTarget {
@@ -113,6 +115,8 @@ impl PersistentTarget {
             uncommitted_dirty: Damage::none(),
             last_encoded_rects: Vec::new(),
             last_committed_scene_id: None,
+            last_frame_pure_sdf: false,
+            pending_frame_pure_sdf: None,
         }
     }
 
@@ -175,6 +179,16 @@ impl PersistentTarget {
         self.last_encoded_rects = rects;
     }
 
+    /// 上一次成功提交至持久纹理的帧（及全部未重写区域）是否严格停留在纯 Tier-0 SDF 路径。
+    pub(crate) const fn last_frame_was_pure_sdf(&self) -> bool {
+        self.last_frame_pure_sdf
+    }
+
+    /// 暂存本帧编码阶段的纯 Tier-0 SDF 判定；仅在 [`Self::commit_submitted`] 时提交生效。
+    pub(crate) fn set_pending_frame_pure_sdf(&mut self, pure_sdf: bool) {
+        self.pending_frame_pure_sdf = Some(pure_sdf);
+    }
+
     /// 底层已分配持久纹理的物理像素尺寸 `(alloc_width, alloc_height)`。
     pub(crate) const fn alloc_size(&self) -> (u32, u32) {
         (self.alloc_width as u32, self.alloc_height as u32)
@@ -186,6 +200,8 @@ impl PersistentTarget {
         self.uncommitted_dirty = Damage::none();
         self.last_encoded_rects.clear();
         self.last_committed_scene_id = None;
+        self.last_frame_pure_sdf = false;
+        self.pending_frame_pure_sdf = None;
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 
@@ -278,6 +294,7 @@ impl PersistentTarget {
 
     /// 记录尚未提交到 GPU 的脏区（例如 `Timeout`/`Occluded` 或渲染失败前保留，避免丢脏）。
     pub fn note_uncommitted(&mut self, damage: &Damage, viewport: Viewport) {
+        self.pending_frame_pure_sdf = None;
         if !self.valid {
             return;
         }
@@ -286,10 +303,12 @@ impl PersistentTarget {
 
     /// 在命令队列提交成功后提交本帧事务：清空未提交脏区并确认持久纹理有效。
     pub fn commit_submitted(&mut self, scene_id: u64, was_full_frame: bool) {
+        let pending_pure = self.pending_frame_pure_sdf.take();
         if was_full_frame || self.valid {
             self.valid = true;
             self.uncommitted_dirty = Damage::none();
             self.last_committed_scene_id = Some(scene_id);
+            self.last_frame_pure_sdf = pending_pure.unwrap_or(false);
         }
     }
 

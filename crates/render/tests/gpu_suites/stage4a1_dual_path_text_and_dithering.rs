@@ -234,7 +234,7 @@ fn run_direct_lcd_probe(
                     visibility: ShaderStageFlags::VERTEX_FRAGMENT,
                     kind: BindingSlotKind::UniformBuffer {
                         dynamic_offset: true,
-                        min_size: 80,
+                        min_size: 96,
                     },
                 },
                 StaticBindSlotEntry {
@@ -432,7 +432,7 @@ fn run_direct_lcd_probe(
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         })
         .expect("ubo");
-    let mut ubo_bytes = [0u8; 80];
+    let mut ubo_bytes = [0u8; 96];
     for (i, v) in [0.25f32, 0.25, 8.0, 8.0].iter().enumerate() {
         ubo_bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -479,7 +479,7 @@ fn run_direct_lcd_probe(
                     resource: BindSlotResource::Buffer {
                         buffer: ubo,
                         offset: 0,
-                        size: Some(80),
+                        size: Some(96),
                     },
                 },
                 BindSlotEntry {

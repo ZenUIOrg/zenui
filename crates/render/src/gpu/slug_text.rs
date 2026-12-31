@@ -175,6 +175,16 @@ pub(super) fn create_slug_text_pipeline(
     slug_bgl: BindSlotLayoutId,
     format: TextureFormat,
 ) -> RenderPipelineId {
+    create_slug_text_pipeline_with_depth(device, vp_bgl, slug_bgl, format, None)
+}
+
+pub(super) fn create_slug_text_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    slug_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    depth_stencil: Option<zenui_gpu::DepthStencilState>,
+) -> RenderPipelineId {
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("zenui slug bezier text pipeline"),
@@ -199,7 +209,7 @@ pub(super) fn create_slug_text_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("slug text pipeline")
 }

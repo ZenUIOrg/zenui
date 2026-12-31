@@ -13,6 +13,8 @@ mod clip_chain;
 mod clip_mask;
 mod color_glyph;
 mod context;
+mod early_z;
+mod external_surface;
 pub(crate) mod filter_graph;
 mod filter_pipeline;
 mod filter_resources;
@@ -26,6 +28,7 @@ mod optical_material;
 mod output_pass;
 mod palette;
 mod persistent;
+mod scroll_blit;
 pub(crate) mod sdf_atlas;
 mod sdf_backdrop;
 mod sdf_culling;
@@ -46,6 +49,8 @@ mod wgpu_conv;
 mod wgpu_recorder;
 
 pub use context::{GpuContext, ImageTextureStats, RenderError, RenderTargetConfig};
+pub use early_z::{EarlyZPolicy, EarlyZStats, MAX_EARLY_Z_OCCLUDERS, early_z_depth_for_rank};
+pub use external_surface::ExternalSurfaceDraw;
 pub use optical_material::{
     KawaseLevelPlan, MAX_KAWASE_LEVELS, OpticalMaterialSpec, PhaseLockedLevel,
     build_phase_locked_pyramid, kawase_level_plan, optical_safe_gutter_px,
@@ -95,8 +100,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenui_gpu::{
-    BindGroupId, ClearColor, CommandRecorder, RectU32, RenderDevice, SurfaceLease,
-    TargetOpacityClass, TextureFormat as GpuTextureFormat, TextureId, TextureViewId,
+    BindGroupId, ClearColor, CommandRecorder, ExternalTextureDesc, ExternalTextureHandle, GpuError,
+    RectU32, RenderDevice, SurfaceLease, TargetOpacityClass, TextureFormat as GpuTextureFormat,
+    TextureId, TextureViewId,
 };
 use zenui_style::Color;
 pub use zenui_style::theme::HighContrastColors;
@@ -132,6 +138,17 @@ pub struct GpuRenderer {
     output_pass: Option<output_pass::OutputPassPipeline>,
     /// 按需初始化的现代光学材质引擎（连续 Dual Kawase / Progressive Blur / Liquid Glass / Acrylic / Mica）。
     optical_material: Option<optical_material::OpticalMaterialEngine>,
+    /// 按需初始化的零拷贝外部表面注册表（声明在 `sdf_pipelines` 之前，先于父 `atlas_bgl` 销毁）。
+    external_surfaces: Option<external_surface::ExternalSurfaceRegistry>,
+    /// 按需初始化的条件根级深度预通与 Pass 2 Early-Z 管线（声明在 `sdf_pipelines` 之前，先于父布局销毁）。
+    early_z: Option<early_z::EarlyZPipeline>,
+    /// 条件 Early-Z 策略与最近一帧观测统计。
+    early_z_policy: early_z::EarlyZPolicy,
+    last_early_z_stats: early_z::EarlyZStats,
+    /// 自适应滚动瓦片环与 `Tier-1S` 非自别名搬移暂存纹理。
+    scroll_tile_ring: crate::scene::ScrollTileRing,
+    scroll_blit_scratch: Option<scroll_blit::OwnedScrollScratch>,
+    scroll_frame_seq: u64,
     /// 多页格式分离图集、`Slug` 曲线分带缓存与隔离不透明度离屏池（均声明在 `sdf_pipelines` 之前，
     /// 确保析构时子 `BindGroupId` 严格先于父 `BindSlotLayoutId` 销毁）。
     sdf_atlas: sdf_atlas::SdfMaskAtlas,
@@ -172,6 +189,13 @@ impl GpuRenderer {
             filter_pipelines: None,
             output_pass: None,
             optical_material: None,
+            external_surfaces: None,
+            early_z: None,
+            early_z_policy: early_z::EarlyZPolicy::Auto,
+            last_early_z_stats: early_z::EarlyZStats::default(),
+            scroll_tile_ring: crate::scene::ScrollTileRing::default(),
+            scroll_blit_scratch: None,
+            scroll_frame_seq: 0,
             sdf_pipelines: None,
             sdf_atlas: sdf_atlas::SdfMaskAtlas::new(),
             slug_cache: slug_text::SlugGlyphCache::new(),
@@ -226,11 +250,27 @@ impl GpuRenderer {
                 self.optical_material = None;
             }
         }
+        if let Some(ext) = self.external_surfaces.as_mut() {
+            ext.clear_ephemeral_bgs();
+            ext.set_format(next_gpu_fmt);
+        }
+        if let Some(ez) = self.early_z.as_mut() {
+            ez.clear_ephemeral_bgs();
+            if ez.format() != next_gpu_fmt {
+                self.early_z = None;
+            }
+        }
+        if self.config.format != config.format {
+            self.scroll_blit_scratch = None;
+        }
+        self.scroll_tile_ring.invalidate(None);
         if let Some(sdf) = self.sdf_pipelines.as_mut()
             && sdf.format() != next_gpu_fmt
         {
             // 先释放引用旧 `vp_bgl` / `atlas_bgl` / `slug_bgl` / `layer_bgl` 的子管线与绑定组，再销毁 `SdfPipelines`。
+            // `external_surfaces` 持有独立 `vp_bgl`/`tex_bgl`，已在上方通过 `set_format` 保留活跃租约。
             self.native_vector = None;
+            self.early_z = None;
             self.images.clear_bind_groups(&self.backend);
             self.sdf_atlas.clear_gpu_for_layout_change();
             self.slug_cache.clear_gpu_for_layout_change();
@@ -252,6 +292,7 @@ impl GpuRenderer {
         self.last_sparse_strips = 0;
         self.last_isolation_layers = 0;
         self.last_clip_mask_slots = 0;
+        self.last_early_z_stats = early_z::EarlyZStats::default();
     }
 
     /// 返回最近一帧原生 GPU SDF 管线发出的 `(quads, shadows)` 实例数（诊断与回归验证用）。
@@ -319,7 +360,7 @@ impl GpuRenderer {
         self.last_clip_mask_slots
     }
 
-    /// 释放输出 Pass 与光学材质管线在上一帧创建的临时源纹理绑定组（应在对应命令提交完成或帧切换时调用）。
+    /// 释放输出 Pass、光学材质、外部表面与 Early-Z 管线在上一帧退役的临时绑定组与缓冲（提交完成或帧切换时调用）。
     pub fn clear_post_ephemeral_bgs(&mut self) {
         if let Some(op) = self.output_pass.as_mut() {
             op.clear_ephemeral_bgs();
@@ -327,6 +368,71 @@ impl GpuRenderer {
         if let Some(om) = self.optical_material.as_mut() {
             om.clear_ephemeral_bgs();
         }
+        if let Some(ext) = self.external_surfaces.as_mut() {
+            ext.clear_ephemeral_bgs();
+        }
+        if let Some(ez) = self.early_z.as_mut() {
+            ez.clear_ephemeral_bgs();
+        }
+    }
+
+    /// 配置条件根级纯深度 Early-Z 策略（默认 [`EarlyZPolicy::Auto`]）。
+    pub fn set_early_z_policy(&mut self, policy: early_z::EarlyZPolicy) {
+        self.early_z_policy = policy;
+    }
+
+    /// 读取当前条件 Early-Z 策略。
+    pub const fn early_z_policy(&self) -> early_z::EarlyZPolicy {
+        self.early_z_policy
+    }
+
+    /// 返回最近一帧条件 Early-Z 的决策与执行观测统计。
+    pub const fn last_early_z_stats(&self) -> early_z::EarlyZStats {
+        self.last_early_z_stats
+    }
+
+    /// 返回自适应滚动瓦片环的观测统计。
+    pub const fn scroll_tile_ring_stats(&self) -> crate::scene::ScrollTileRingStats {
+        self.scroll_tile_ring.stats()
+    }
+
+    /// 在当前渲染器设备上登记外部 GPU 纹理视图（`<canvas>` / 3D / 硬件视频）并返回 [`SurfaceLease`]。
+    pub fn register_external_surface_lease(
+        &mut self,
+        view_id: TextureViewId,
+        desc: ExternalTextureDesc,
+        owner_generation: u64,
+        committed_serial: u64,
+    ) -> Result<SurfaceLease, GpuError> {
+        let gpu_fmt = self.config.gpu_format();
+        let reg = self.external_surfaces.get_or_insert_with(|| {
+            external_surface::ExternalSurfaceRegistry::new(&self.backend, gpu_fmt)
+        });
+        reg.register_lease(view_id, desc, owner_generation, committed_serial)
+    }
+
+    /// 注销已登记的外部表面租约，立即释放其设备外部句柄与绑定组。
+    pub fn unregister_external_surface_lease(&mut self, handle: ExternalTextureHandle) {
+        if let Some(reg) = self.external_surfaces.as_mut() {
+            reg.unregister_lease(handle);
+        }
+    }
+
+    /// 在给定 [`CommandRecorder`] 内零拷贝绘制一张已登记外部表面租约（严格校验纪元、LUID、围栏与非自别名）。
+    pub fn encode_external_surface<R: CommandRecorder>(
+        &mut self,
+        recorder: &mut R,
+        dst_view: TextureViewId,
+        dst_size: (u32, u32),
+        draw: &external_surface::ExternalSurfaceDraw,
+    ) -> Result<(), RenderError> {
+        let samplers = self.sdf_atlas.ensure_shared_samplers(&self.backend);
+        let Some(reg) = self.external_surfaces.as_mut() else {
+            return Err(RenderError::Render {
+                message: String::from("external surface handle not registered in renderer"),
+            });
+        };
+        reg.encode(recorder, dst_view, dst_size, samplers, draw)
     }
 
     /// 录制双轨宽色域/HDR/EDR/PQ 输出 Pass，将扩展线性 `Rgba16Float` 持久目标转换写入交换链后备缓冲。
@@ -431,7 +537,7 @@ impl GpuRenderer {
             let sdf = self
                 .sdf_pipelines
                 .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
-            sdf.upload_viewport_for_size(target_size, [0, 0, 0, 0]);
+            sdf.upload_viewport_for_external_surface(target_size);
             (
                 sdf.viewport_bg(),
                 sdf.atlas_bgl(),
@@ -553,10 +659,11 @@ impl GpuRenderer {
         target_tex_size: (u32, u32),
         opacity_class: TargetOpacityClass,
         clear_rects: Option<&[[u32; 4]]>,
+        tier1s_blit: Option<&crate::scene::ScrollBlitOp>,
         recorder: &mut R,
         glyph_fallbacks: &mut u64,
         tile_budget: &mut usize,
-    ) -> Result<u64, RenderError> {
+    ) -> Result<(u64, bool, bool), RenderError> {
         let empty_backdrops = HashMap::new();
         let gpu_fmt = self.config.gpu_format();
         let is_partial_main = clear_rects.is_some() && resolved_filters.is_empty();
@@ -580,13 +687,24 @@ impl GpuRenderer {
             &mut self.sdf_batches,
         );
 
+        // `Tier-1S` 仅在整帧全部展示项严格停留在纯 Tier-0 SDF（零 `VelloOnly`/零字形回退）时
+        // 方可执行搬移与局部裁剪重绘；否则零拷贝立即中止，由调用方无损回退至增量/全帧渲染。
+        if tier1s_blit.is_some()
+            && !hybrid.is_some_and(|p| p.full_frame_pure_sdf && !p.any_vello_work)
+        {
+            return Ok((0, false, false));
+        }
+
         let use_sdf_path = hybrid.is_some_and(|p| {
             !p.any_vello_work || self.sdf_batches.has_pre() || self.sdf_batches.has_post()
         });
         let Some(plan) = hybrid.filter(|_| use_sdf_path) else {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
-            return self.render_native_vector_full(
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
+            let ops = self.render_native_vector_full(
                 frame,
                 scale,
                 palette,
@@ -603,7 +721,8 @@ impl GpuRenderer {
                 recorder,
                 glyph_fallbacks,
                 tile_budget,
-            );
+            )?;
+            return Ok((ops, false, false));
         };
 
         self.last_sdf_stats = (
@@ -620,7 +739,11 @@ impl GpuRenderer {
         self.last_isolation_layers = 0;
         self.last_clip_mask_slots = 0;
         if plan.any_vello_work {
-            return self.execute_native_hybrid_frame(
+            self.last_early_z_stats = early_z::EarlyZStats::default();
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
+            let ops = self.execute_native_hybrid_frame(
                 frame,
                 scale,
                 palette,
@@ -638,7 +761,8 @@ impl GpuRenderer {
                 recorder,
                 glyph_fallbacks,
                 tile_budget,
-            );
+            )?;
+            return Ok((ops, false, false));
         }
         *glyph_fallbacks += plan.pure_sdf_glyph_fallbacks;
 
@@ -657,6 +781,57 @@ impl GpuRenderer {
         let has_post = self.sdf_batches.has_post();
         let pre_handles_clear = has_pre || !has_post;
 
+        // 条件根级纯深度整数内切核 Early-Z：仅限全帧、无局部裁剪、零离屏滤镜且纯 `pre_runs` 的 Tier-0 帧。
+        let early_z_plan = if clear_rects.is_none() && resolved_filters.is_empty() && !has_post {
+            early_z::plan_early_z_for_batches(
+                self.early_z_policy,
+                &self.sdf_batches,
+                (u32::from(self.config.width), u32::from(self.config.height)),
+            )
+        } else {
+            None
+        };
+
+        if let Some(ez_plan) = early_z_plan {
+            let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
+            let ez = self
+                .early_z
+                .get_or_insert_with(|| early_z::EarlyZPipeline::new(&self.backend, gpu_fmt));
+            if ez.prepare_pass2_pipelines(sdf, &ez_plan) {
+                if let Some((op_view, _, _)) = opacity_gpu {
+                    sdf.encode_opacity_pass(
+                        recorder,
+                        op_view,
+                        &self.sdf_batches.opacity_runs,
+                        &self.sdf_atlas,
+                        &image_bgs,
+                        slug_bg,
+                    );
+                }
+                ez.encode(
+                    recorder,
+                    sdf,
+                    &ez_plan,
+                    target_view_id,
+                    target_tex_size,
+                    opacity_class,
+                    palette.background,
+                    bg_clear,
+                    &self.sdf_atlas,
+                    &image_bgs,
+                    slug_bg,
+                    layer_bg,
+                );
+                self.last_early_z_stats = ez_plan.stats;
+                return Ok((plan.pure_sdf_ops_count, plan.full_frame_pure_sdf, false));
+            }
+        }
+
+        self.last_early_z_stats = early_z::EarlyZStats::default();
+        if let Some(ez) = self.early_z.as_mut() {
+            ez.note_idle_frame();
+        }
+
         // 纯 Tier-0 SDF 路径：离屏隔离不透明度预渲染 + 全帧或零 `scratch` 裁剪重放。
         {
             let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
@@ -668,6 +843,16 @@ impl GpuRenderer {
                     &self.sdf_atlas,
                     &image_bgs,
                     slug_bg,
+                );
+            }
+            if let Some(op) = tier1s_blit {
+                scroll_blit::record_tier1s_scroll_copy(
+                    recorder,
+                    &self.backend,
+                    &mut self.scroll_blit_scratch,
+                    target_texture.expect("persistent texture ready"),
+                    gpu_fmt,
+                    op,
                 );
             }
             if let Some(rects) = clear_rects {
@@ -714,7 +899,11 @@ impl GpuRenderer {
             }
         }
 
-        Ok(plan.pure_sdf_ops_count)
+        Ok((
+            plan.pure_sdf_ops_count,
+            plan.full_frame_pure_sdf,
+            tier1s_blit.is_some(),
+        ))
     }
 
     /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`。
@@ -755,6 +944,7 @@ impl GpuRenderer {
             .map_err(|error| RenderError::Render {
                 message: error.to_string(),
             })?;
+        self.clear_post_ephemeral_bgs();
         Ok(stats)
     }
 
@@ -844,6 +1034,9 @@ impl GpuRenderer {
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
             let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
             let native = self.native_vector.as_mut().expect("native vector ready");
             let encoded = backdrop_graph::render_frame_with_backdrops(
@@ -899,7 +1092,7 @@ impl GpuRenderer {
             HashMap::new()
         };
 
-        let ops_encoded = self.execute_hybrid_target(
+        let (ops_encoded, _, _) = self.execute_hybrid_target(
             frame,
             scene.viewport().scale(),
             palette,
@@ -911,6 +1104,7 @@ impl GpuRenderer {
             target_view_id,
             target_tex_size,
             TargetOpacityClass::OpaqueScanout,
+            None,
             None,
             recorder,
             &mut glyph_fallbacks,
@@ -982,6 +1176,7 @@ impl GpuRenderer {
             self.config.subpixel_layout(),
         );
         let persistent_tex_size = persistent.alloc_size();
+        let had_uncommitted_dirty = persistent.has_uncommitted_dirty();
         let effective_damage = persistent.effective_damage(stats.damage(), scene.viewport());
         // 在任何 GPU 编码或提交前先登记未提交脏区，确保中途出错或跳过提交时绝不丢脏。
         persistent.note_uncommitted(stats.damage(), scene.viewport());
@@ -995,19 +1190,32 @@ impl GpuRenderer {
                 pipes.note_idle_frame();
             }
             self.sdf_opacity.note_idle_frame();
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
             self.reset_last_sdf_stats();
             persistent.set_last_encoded_rects(Vec::new());
+            persistent.set_pending_frame_pure_sdf(persistent.last_frame_was_pure_sdf());
             stats.set_ops_encoded(0, true);
             return Ok(stats);
         }
 
-        let partial_plan = if can_try_partial {
-            crate::paint::plan_partial_encode(
+        // `Tier-1S` 0-LSB 整数物理像素滚动解耦：须前帧持久目标与当前帧均严格停留在纯 Tier-0 SDF，
+        // 满足全套门禁后经非自别名暂存纹理搬移存活像素，仅重绘新暴露边缘条带与滚动条轨道。
+        let tier1s_plan = if can_try_partial
+            && persistent.last_frame_was_pure_sdf()
+            && !had_uncommitted_dirty
+            && !filter_graph::frame_has_active_backdrops(frame)
+            && !filter_graph::frame_has_active_filters(frame)
+            && persistent.texture_id().is_some()
+        {
+            scroll_blit::try_plan_tier1s_scroll_blit(
+                paint,
                 frame,
-                &effective_damage,
-                scale,
                 self.config.width,
                 self.config.height,
+                scale,
+                gpu_fmt,
             )
         } else {
             None
@@ -1044,6 +1252,53 @@ impl GpuRenderer {
         let mut glyph_fallbacks = 0_u64;
         let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
 
+        if let Some((op, plan)) = tier1s_plan {
+            let p_tex = persistent.texture_id().expect("persistent texture ready");
+            let clear_rects = scroll_blit::plan_clear_rects(&plan);
+            let empty_filters = HashMap::new();
+            let (ops_encoded, full_pure, blitted) = self.execute_hybrid_target(
+                frame,
+                scale,
+                palette,
+                device_max,
+                (max_filter_w, max_filter_h),
+                &empty_filters,
+                Some(&plan),
+                Some(p_tex),
+                persistent_view_id,
+                persistent_tex_size,
+                TargetOpacityClass::OpaqueScanout,
+                Some(&clear_rects),
+                Some(&op),
+                recorder,
+                &mut glyph_fallbacks,
+                &mut tile_budget,
+            )?;
+            if blitted {
+                self.scroll_frame_seq = self.scroll_frame_seq.saturating_add(1);
+                self.scroll_tile_ring
+                    .record_blit(&op, self.scroll_frame_seq);
+                persistent.set_last_encoded_rects(vec![op.present_damage_phys()]);
+                persistent.set_pending_frame_pure_sdf(full_pure);
+                stats.set_glyph_fallbacks(glyph_fallbacks);
+                stats.set_ops_encoded(ops_encoded, true);
+                stats.set_scroll_blitted(true);
+                return Ok(stats);
+            }
+        }
+
+        let partial_plan = if can_try_partial {
+            crate::paint::plan_partial_encode(
+                frame,
+                &effective_damage,
+                scale,
+                self.config.width,
+                self.config.height,
+            )
+        } else {
+            None
+        };
+
         if let Some(plan) = partial_plan {
             let resolved_filters = if !plan.active_filter_spans.is_empty() {
                 let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
@@ -1073,20 +1328,12 @@ impl GpuRenderer {
                 HashMap::new()
             };
 
-            let clear_rects: Vec<[u32; 4]> = plan
-                .clear_rects
-                .iter()
-                .filter_map(|r| {
-                    let w = u32::from(r.x1.saturating_sub(r.x0));
-                    let h = u32::from(r.y1.saturating_sub(r.y0));
-                    (w > 0 && h > 0).then_some([u32::from(r.x0), u32::from(r.y0), w, h])
-                })
-                .collect();
+            let clear_rects = scroll_blit::plan_clear_rects(&plan);
             let encoded_phys_rects: Vec<RectU32> = clear_rects
                 .iter()
                 .map(|r| RectU32::new(r[0], r[1], r[2], r[3]))
                 .collect();
-            let ops_encoded = self.execute_hybrid_target(
+            let (ops_encoded, full_pure, _) = self.execute_hybrid_target(
                 frame,
                 scale,
                 palette,
@@ -1099,11 +1346,15 @@ impl GpuRenderer {
                 persistent_tex_size,
                 TargetOpacityClass::OpaqueScanout,
                 Some(&clear_rects),
+                None,
                 recorder,
                 &mut glyph_fallbacks,
                 &mut tile_budget,
             )?;
             persistent.set_last_encoded_rects(encoded_phys_rects);
+            persistent.set_pending_frame_pure_sdf(
+                resolved_filters.is_empty() && persistent.last_frame_was_pure_sdf() && full_pure,
+            );
             stats.set_glyph_fallbacks(glyph_fallbacks);
             stats.set_ops_encoded(ops_encoded, true);
             return Ok(stats);
@@ -1119,6 +1370,9 @@ impl GpuRenderer {
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
             let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
             let native = self.native_vector.as_mut().expect("native vector ready");
             let encoded = backdrop_graph::render_frame_with_backdrops(
@@ -1142,6 +1396,7 @@ impl GpuRenderer {
                 &mut tile_budget,
             )?;
             persistent.set_last_encoded_rects(full_phys_rect);
+            persistent.set_pending_frame_pure_sdf(false);
             stats.set_glyph_fallbacks(encoded.glyph_fallbacks);
             stats.set_ops_encoded(encoded.ops_encoded, false);
             return Ok(stats);
@@ -1175,7 +1430,7 @@ impl GpuRenderer {
             HashMap::new()
         };
 
-        let ops_encoded = self.execute_hybrid_target(
+        let (ops_encoded, full_pure, _) = self.execute_hybrid_target(
             frame,
             scale,
             palette,
@@ -1188,11 +1443,13 @@ impl GpuRenderer {
             persistent_tex_size,
             TargetOpacityClass::OpaqueScanout,
             None,
+            None,
             recorder,
             &mut glyph_fallbacks,
             &mut tile_budget,
         )?;
         persistent.set_last_encoded_rects(full_phys_rect);
+        persistent.set_pending_frame_pure_sdf(resolved_filters.is_empty() && full_pure);
         stats.set_glyph_fallbacks(glyph_fallbacks);
         stats.set_ops_encoded(ops_encoded, false);
         Ok(stats)

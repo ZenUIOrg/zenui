@@ -150,6 +150,8 @@ struct WgpuDeviceInner {
     capabilities: BackendCapabilities,
     next_id: AtomicU64,
     submit_count: AtomicU64,
+    fence_signaled: AtomicU64,
+    fence_completed: AtomicU64,
     tables: RwLock<ResourceTables>,
     upload_ring: Mutex<UploadRingState>,
 }
@@ -188,6 +190,8 @@ impl WgpuDevice {
                 capabilities,
                 next_id: AtomicU64::new(1),
                 submit_count: AtomicU64::new(0),
+                fence_signaled: AtomicU64::new(0),
+                fence_completed: AtomicU64::new(0),
                 tables: RwLock::new(ResourceTables::default()),
                 upload_ring: Mutex::new(UploadRingState::default()),
             }),
@@ -1071,7 +1075,10 @@ impl RenderDevice for WgpuDevice {
             tables
                 .external_textures
                 .get(&handle.id())
-                .is_some_and(|(stored, _, _)| *stored == handle)
+                .is_some_and(|(stored, _, view)| {
+                    *stored == handle
+                        && view.is_none_or(|v| tables.texture_views.contains_key(&v.raw()))
+                })
         })
     }
 
@@ -1095,9 +1102,13 @@ impl RenderDevice for WgpuDevice {
     fn submit(&self, command_buffer: Self::CommandBuffer) -> Result<(), GpuError> {
         let cb = command_buffer.0?;
         self.inner.submit_count.fetch_add(1, Ordering::Relaxed);
-        self.with_error_scope(|| {
+        let res = self.with_error_scope(|| {
             self.inner.queue.submit(std::iter::once(cb));
-        })
+        });
+        if res.is_ok() {
+            self.inner.fence_signaled.fetch_add(1, Ordering::Release);
+        }
+        res
     }
 
     fn readback_texture(
@@ -1241,12 +1252,30 @@ impl RenderDevice for WgpuDevice {
     }
 
     fn signal_and_wait_fence(&self, timeout_ms: u32) -> Result<bool, GpuError> {
+        let target = self.inner.fence_signaled.fetch_add(1, Ordering::AcqRel) + 1;
+        self.wait_fence(target, timeout_ms)
+    }
+
+    fn wait_fence(&self, target: u64, timeout_ms: u32) -> Result<bool, GpuError> {
+        if target == 0 || self.inner.fence_completed.load(Ordering::Acquire) >= target {
+            return Ok(true);
+        }
+        let signaled = self.inner.fence_signaled.load(Ordering::Acquire);
+        if signaled < target {
+            // 尚未在本设备提交或发信到达 `target`，绝不误报就绪。
+            return Ok(false);
+        }
         let poll = wgpu::PollType::Wait {
             submission_index: None,
             timeout: Some(Duration::from_millis(u64::from(timeout_ms))),
         };
         match self.inner.device.poll(poll) {
-            Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded) => Ok(true),
+            Ok(wgpu::PollStatus::QueueEmpty | wgpu::PollStatus::WaitSucceeded) => {
+                self.inner
+                    .fence_completed
+                    .fetch_max(signaled, Ordering::Release);
+                Ok(self.inner.fence_completed.load(Ordering::Acquire) >= target)
+            }
             Ok(wgpu::PollStatus::Poll) => Ok(false),
             Err(wgpu::PollError::Timeout) => Ok(false),
             Err(error) => Err(GpuError::FenceFailed {

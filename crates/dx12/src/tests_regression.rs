@@ -1215,7 +1215,7 @@ fn depth_texture_copies_and_orphaned_views_rejected_and_upload_ring_reset_defers
                     visibility: ShaderStageFlags::VERTEX_FRAGMENT,
                     kind: BindingSlotKind::UniformBuffer {
                         dynamic_offset: true,
-                        min_size: 80,
+                        min_size: 96,
                     },
                 },
                 StaticBindSlotEntry {
@@ -1236,7 +1236,7 @@ fn depth_texture_copies_and_orphaned_views_rejected_and_upload_ring_reset_defers
                     resource: BindSlotResource::Buffer {
                         buffer: slice_a.buffer,
                         offset: slice_a.offset,
-                        size: Some(80),
+                        size: Some(96),
                     },
                 },
                 BindSlotEntry {

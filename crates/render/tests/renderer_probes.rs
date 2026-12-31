@@ -298,7 +298,13 @@ mod windows_gpu_probe {
         let ext_handle = device
             .register_external_texture_view(ext_desc, ext_view)
             .expect("register external view");
-        let lease = SurfaceLease::new(ext_handle, device.epoch().get(), 1, None, ext_desc);
+        let lease = SurfaceLease::new(
+            ext_handle,
+            device.epoch().get(),
+            1,
+            device.adapter_luid(),
+            ext_desc,
+        );
 
         let target_tex = device
             .create_texture(&TextureDescriptor::d2(

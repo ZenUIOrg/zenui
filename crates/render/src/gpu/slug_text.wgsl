@@ -3,7 +3,7 @@
 //
 // 依据 Eric Lengyel 于 2026-03-17 经 USPTO Form SB/43 奉献至公有领域的美国专利 US10373352
 // 水平/垂直分带二次贝塞尔解析绕数覆盖率算法洁净室实现（零采样器、零 arrayLength()、全三后端 AOT）：
-// - `@group(0)` 与全部 Tier-0/Tier-1 共享 80 B `ViewportUniform` + `t_clip_mask`，可在同一有序 `RenderPass` 内联绘制；
+// - `@group(0)` 与全部 Tier-0/Tier-1 共享 96 B `ViewportUniform` + `t_clip_mask`，可在同一有序 `RenderPass` 内联绘制；
 // - `@group(1) @binding(0)` 为只读曲线存储缓冲（每条二次贝塞尔占 2 个 `vec4<f32>`：`[p0.xy, p1.xy]` 与 `[p2.xy, 0, 0]`）；
 // - `@group(1) @binding(1)` 为只读分带索引存储缓冲（前 `band_count` 个 `vec4<u32>` 存 `[h_off, h_cnt, v_off, v_cnt]`，
 //   其后按每 `vec4<u32>` 打包 4 条按 `max_x` / `max_y` 降序排列的曲线索引，支持早期跳出）。

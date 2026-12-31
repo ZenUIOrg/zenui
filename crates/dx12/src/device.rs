@@ -747,49 +747,6 @@ impl Dx12Device {
         self.poll_device_loss_impl()
     }
 
-    /// 采纳外部或交换链已创建的 `ID3D12Resource` 为 [`TextureId`] 与 [`TextureViewId`]（不参与瞬态别名池）。
-    pub(crate) fn adopt_external_texture_resource(
-        &self,
-        resource: ID3D12Resource,
-        size: Extent3d,
-        format: TextureFormat,
-        usage: TextureUsages,
-        initial_state: D3D12_RESOURCE_STATES,
-        is_surface_frame: bool,
-    ) -> Result<(TextureId, TextureViewId), GpuError> {
-        let tex_raw = self.alloc_raw_id();
-        let tex_id = TextureId::from_raw(tex_raw).expect("non-zero id");
-        {
-            let mut st = self.inner.state.lock().expect("dx12 state lock");
-            st.textures.insert(
-                tex_raw,
-                Dx12Texture {
-                    backing: TextureBacking::External(resource),
-                    dimension: TextureDimension::D2,
-                    size,
-                    mip_level_count: 1,
-                    format,
-                    usage,
-                    state: initial_state,
-                    heap_class: None,
-                    needs_aliasing_first_use: false,
-                    is_surface_frame,
-                },
-            );
-        }
-        match self.create_texture_view_inner(
-            tex_id,
-            &TextureViewDescriptor::default(),
-            is_surface_frame,
-        ) {
-            Ok(view_id) => Ok((tex_id, view_id)),
-            Err(err) => {
-                self.destroy_texture(tex_id);
-                Err(err)
-            }
-        }
-    }
-
     pub(crate) fn alloc_raw_id(&self) -> u64 {
         self.inner.next_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -799,7 +756,7 @@ impl Dx12Device {
         unsafe { self.inner.fence.GetCompletedValue() }
     }
 
-    fn create_texture_view_inner(
+    pub(crate) fn create_texture_view_inner(
         &self,
         texture: TextureId,
         desc: &TextureViewDescriptor<'_>,
@@ -1419,17 +1376,16 @@ impl RenderDevice for Dx12Device {
     fn unregister_external_texture(&self, handle: ExternalTextureHandle) {
         let adopted = {
             let mut st = self.inner.state.lock().expect("dx12 state lock");
-            if st
-                .external_textures
-                .get(&handle.id())
+            let id = handle.id();
+            st.external_textures
+                .get(&id)
                 .is_some_and(|e| e.handle == handle)
-            {
-                st.external_textures
-                    .remove(&handle.id())
-                    .and_then(|e| e.adopted_texture)
-            } else {
-                None
-            }
+                .then(|| {
+                    st.external_textures
+                        .remove(&id)
+                        .and_then(|e| e.adopted_texture)
+                })
+                .flatten()
         };
         if let Some(tex_id) = adopted {
             self.destroy_texture(tex_id);
@@ -1441,9 +1397,17 @@ impl RenderDevice for Dx12Device {
             return false;
         }
         let st = self.inner.state.lock().expect("dx12 state lock");
-        st.external_textures
-            .get(&handle.id())
-            .is_some_and(|e| e.handle == handle)
+        let Some(entry) = st.external_textures.get(&handle.id()) else {
+            return false;
+        };
+        if entry.handle != handle {
+            return false;
+        }
+        entry.view.is_none_or(|view_id| {
+            st.texture_views
+                .get(&view_id.raw())
+                .is_some_and(|v| st.textures.contains_key(&v.texture_id.raw()))
+        })
     }
 
     fn create_command_recorder(&self, _label: Option<&str>) -> Self::Recorder {
@@ -1471,20 +1435,31 @@ impl RenderDevice for Dx12Device {
         self.signal_and_wait_fence_impl(timeout_ms)
     }
 
+    fn wait_fence(&self, target: u64, timeout_ms: u32) -> Result<bool, GpuError> {
+        Self::wait_fence(self, target, timeout_ms)
+    }
+
+    fn adapter_luid(&self) -> Option<u64> {
+        Some(self.inner.hardware_ids.adapter_luid)
+    }
+
     fn live_resource_counts(&self) -> LiveResourceCounts {
         let st = self.inner.state.lock().expect("dx12 state lock");
+        let buffers = st
+            .buffers
+            .values()
+            .filter(|b| !b.is_internal_upload_ring)
+            .count();
+        let textures = st.textures.values().filter(|t| !t.is_surface_frame).count();
+        let texture_views = st
+            .texture_views
+            .values()
+            .filter(|v| !v.is_surface_frame)
+            .count();
         LiveResourceCounts {
-            buffers: st
-                .buffers
-                .values()
-                .filter(|b| !b.is_internal_upload_ring)
-                .count(),
-            textures: st.textures.values().filter(|t| !t.is_surface_frame).count(),
-            texture_views: st
-                .texture_views
-                .values()
-                .filter(|v| !v.is_surface_frame)
-                .count(),
+            buffers,
+            textures,
+            texture_views,
             samplers: st.samplers.len(),
             bind_slot_layouts: st.bind_slot_layouts.len(),
             bind_groups: st.bind_groups.len(),

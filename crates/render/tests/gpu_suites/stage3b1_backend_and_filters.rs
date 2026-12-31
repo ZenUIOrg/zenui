@@ -997,7 +997,7 @@ fn stage3b1_upload_ring_alignment_growth_and_pass_buffer_handle_retention() {
                     visibility: ShaderStageFlags::VERTEX_FRAGMENT,
                     kind: BindingSlotKind::UniformBuffer {
                         dynamic_offset: true,
-                        min_size: 80,
+                        min_size: 96,
                     },
                 },
                 StaticBindSlotEntry {

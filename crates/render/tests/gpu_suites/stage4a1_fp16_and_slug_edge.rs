@@ -239,7 +239,7 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
                         visibility: ShaderStageFlags::VERTEX_FRAGMENT,
                         kind: BindingSlotKind::UniformBuffer {
                             dynamic_offset: true,
-                            min_size: 80,
+                            min_size: 96,
                         },
                     },
                     StaticBindSlotEntry {
@@ -379,7 +379,7 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
             .flat_map(|v| v.iter().flat_map(|u| u.to_le_bytes()))
             .collect();
         let (tw, th) = (400_u32, 200_u32);
-        let mut vp_bytes = [0_u8; 80];
+        let mut vp_bytes = [0_u8; 96];
         for (i, v) in [2.0 / tw as f32, 2.0 / th as f32, tw as f32, th as f32]
             .iter()
             .enumerate()
@@ -390,7 +390,7 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
         let vp_buf = dev
             .create_buffer(&BufferDescriptor {
                 label: None,
-                size: 80,
+                size: 96,
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             })
             .expect("vp");
@@ -484,7 +484,7 @@ fn stage4a1_fp16_parity_offscreen_dither_invariance_and_slug_edge_stability() {
                         resource: BindSlotResource::Buffer {
                             buffer: vp_buf,
                             offset: 0,
-                            size: Some(80),
+                            size: Some(96),
                         },
                     },
                     BindSlotEntry {

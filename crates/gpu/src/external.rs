@@ -168,14 +168,24 @@ impl SurfaceLease {
                 ),
             });
         }
-        if let (Some(expected), Some(actual)) = (self.adapter_luid, current_adapter_luid)
-            && expected != actual
-        {
-            return Err(GpuError::ExternalSurfaceInvalid {
-                message: format!(
-                    "surface lease adapter LUID {expected:#x} does not match current {actual:#x}"
-                ),
-            });
+        if let Some(actual) = current_adapter_luid {
+            match self.adapter_luid {
+                Some(expected) if expected == actual => {}
+                Some(expected) => {
+                    return Err(GpuError::ExternalSurfaceInvalid {
+                        message: format!(
+                            "surface lease adapter LUID {expected:#x} does not match current {actual:#x}"
+                        ),
+                    });
+                }
+                None => {
+                    return Err(GpuError::ExternalSurfaceInvalid {
+                        message: format!(
+                            "surface lease missing adapter LUID for device {actual:#x}"
+                        ),
+                    });
+                }
+            }
         }
         if self.desc.width == 0 || self.desc.height == 0 {
             return Err(GpuError::ExternalSurfaceInvalid {

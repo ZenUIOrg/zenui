@@ -927,13 +927,18 @@ fn create_spin_animation(
     deg_per_sec: f32,
     period_sec: f64,
 ) -> Result<IDCompositionAnimation, ()> {
-    let dt_sec = if stats.timeFrequency > 0 {
-        ((stats.nextEstimatedFrameTime - stats.currentTime) as f64 / stats.timeFrequency as f64)
-            .clamp(0.0, 0.05)
-    } else {
-        0.0
+    let clock = zenui_render::NativeVisualClockEpoch {
+        time_frequency: stats.timeFrequency,
+        current_time: stats.currentTime,
+        next_estimated_frame_time: stats.nextEstimatedFrameTime,
     };
-    let angle_at_begin = (f64::from(start_deg) + f64::from(deg_per_sec) * dt_sec) as f32;
+    let (angle_at_begin, _) = zenui_render::evaluate_spin_angle_at_clock(
+        start_deg,
+        deg_per_sec,
+        period_sec,
+        clock,
+        stats.nextEstimatedFrameTime,
+    );
     // 安全：`device` 为本窗口持有的有效 COM 对象，在 UI 线程配置线性循环旋转曲线。
     unsafe {
         let anim = device.CreateAnimation().map_err(|_| ())?;
@@ -1416,5 +1421,31 @@ mod tests {
             assert!((scrolled_geom.local_pivot_px.0 - geom.local_pivot_px.0).abs() < 1e-3);
             assert!((scrolled_geom.local_pivot_px.1 - geom.local_pivot_px.1).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn spin_animation_clock_anchor_matches_native_visual_plan_evaluator() {
+        let stats = DCOMPOSITION_FRAME_STATISTICS {
+            lastFrameTime: 99_900_000,
+            currentCompositionRate: Default::default(),
+            currentTime: 100_000_000,
+            timeFrequency: 10_000_000,
+            nextEstimatedFrameTime: 100_125_000,
+        };
+        let clock = zenui_render::NativeVisualClockEpoch {
+            time_frequency: stats.timeFrequency,
+            current_time: stats.currentTime,
+            next_estimated_frame_time: stats.nextEstimatedFrameTime,
+        };
+        let (anchor_deg, at_half) = zenui_render::evaluate_spin_angle_at_clock(
+            15.0,
+            360.0,
+            1.0,
+            clock,
+            stats.nextEstimatedFrameTime + 5_000_000,
+        );
+        // 前瞻 12.5ms -> +4.5° (19.5°)；锚定后 0.5s -> +180° (199.5°)。
+        assert!((anchor_deg - 19.5).abs() < 1e-4);
+        assert!((at_half - 199.5).abs() < 1e-4);
     }
 }

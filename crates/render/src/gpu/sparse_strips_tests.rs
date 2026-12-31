@@ -19,8 +19,8 @@ use super::*;
 use crate::gpu::PlatformBackend;
 use crate::gpu::clip_chain::DummyClipChainBuffer;
 use crate::gpu::clip_mask::{
-    ClipMaskPool, ClipMaskShelfPlanner, PendingClipSlotDraw, create_viewport_bgl,
-    pack_viewport_uniform_full,
+    ClipMaskPool, ClipMaskShelfPlanner, PendingClipSlotDraw, VIEWPORT_UNIFORM_SIZE,
+    create_viewport_bgl, pack_viewport_uniform_full,
 };
 use crate::gpu::sdf_atlas::SdfMaskAtlas;
 
@@ -195,7 +195,7 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
         let vp_buf = device
             .create_buffer(&BufferDescriptor {
                 label: Some("ss test vp"),
-                size: 80,
+                size: VIEWPORT_UNIFORM_SIZE,
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             })
             .expect("vp buf");
@@ -248,7 +248,7 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
                         resource: BindSlotResource::Buffer {
                             buffer: vp_buf,
                             offset: 0,
-                            size: Some(80),
+                            size: Some(VIEWPORT_UNIFORM_SIZE),
                         },
                     },
                     BindSlotEntry {
@@ -367,7 +367,7 @@ fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
         let vp_buf = device
             .create_buffer(&BufferDescriptor {
                 label: Some("ss scissor test vp"),
-                size: 80,
+                size: VIEWPORT_UNIFORM_SIZE,
                 usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             })
             .expect("vp buf");
@@ -426,7 +426,7 @@ fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
                         resource: BindSlotResource::Buffer {
                             buffer: vp_buf,
                             offset: 0,
-                            size: Some(80),
+                            size: Some(VIEWPORT_UNIFORM_SIZE),
                         },
                     },
                     BindSlotEntry {

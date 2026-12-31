@@ -1,6 +1,6 @@
 //! 原生 `sdf_image` 2D 图像/外部纹理管线与双源混合 `sdf_lcd_text` 管线构建器（`#![forbid(unsafe_code)]`）。
 //!
-//! - [`ImageInstance`]：112 B 顶点实例数据 + `texture_id` 句柄，支持 `object-fit`、四角精确解析圆角裁剪、
+//! - [`ImageInstance`]：144 B 顶点实例数据 + `texture_id` 句柄，支持 `object-fit`、四角精确解析圆角裁剪、
 //!   `source_crop` 半纹素夹紧、全部 [`ExternalAlphaMode`] 与 [`ExternalOrientation`]；
 //! - [`create_image_pipeline`] 与 [`create_lcd_text_pipeline`] 均复用 `SdfMaskAtlas` 的 `@group(1)` 静态槽位布局
 //!   与共享 `(nearest, linear)` 采样器，零额外布局与采样器开销。
@@ -213,6 +213,16 @@ pub(super) fn create_image_pipeline(
     atlas_bgl: BindSlotLayoutId,
     format: TextureFormat,
 ) -> RenderPipelineId {
+    create_image_pipeline_with_depth(device, vp_bgl, atlas_bgl, format, None)
+}
+
+pub(super) fn create_image_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    atlas_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    depth_stencil: Option<zenui_gpu::DepthStencilState>,
+) -> RenderPipelineId {
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("zenui sdf image pipeline"),
@@ -237,7 +247,7 @@ pub(super) fn create_image_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("sdf image pipeline")
 }
@@ -250,6 +260,26 @@ pub(super) fn create_sprite_pipeline(
     format: TextureFormat,
     sprite_attrs: &[VertexAttribute],
     sprite_stride: u64,
+) -> RenderPipelineId {
+    create_sprite_pipeline_with_depth(
+        device,
+        vp_bgl,
+        atlas_bgl,
+        format,
+        sprite_attrs,
+        sprite_stride,
+        None,
+    )
+}
+
+pub(super) fn create_sprite_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    atlas_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    sprite_attrs: &[VertexAttribute],
+    sprite_stride: u64,
+    depth_stencil: Option<zenui_gpu::DepthStencilState>,
 ) -> RenderPipelineId {
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
@@ -275,7 +305,7 @@ pub(super) fn create_sprite_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("sdf sprite pipeline")
 }
@@ -288,6 +318,26 @@ pub(super) fn create_lcd_text_pipeline(
     format: TextureFormat,
     sprite_attrs: &[VertexAttribute],
     sprite_stride: u64,
+) -> Option<RenderPipelineId> {
+    create_lcd_text_pipeline_with_depth(
+        device,
+        vp_bgl,
+        atlas_bgl,
+        format,
+        sprite_attrs,
+        sprite_stride,
+        None,
+    )
+}
+
+pub(super) fn create_lcd_text_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    atlas_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    sprite_attrs: &[VertexAttribute],
+    sprite_stride: u64,
+    depth_stencil: Option<zenui_gpu::DepthStencilState>,
 ) -> Option<RenderPipelineId> {
     if !device.capabilities().dual_source_blending {
         return None;
@@ -316,14 +366,64 @@ pub(super) fn create_lcd_text_pipeline(
                 blend: BlendMode::DualSourceLcd,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .ok()
 }
 
-/// 校验外部 [`SurfaceLease`]（设备纪元、适配器 LUID、尺寸与 `source_crop`）并经原生 `sdf_image` 管线合成至目标。
+/// 判断外部纹理采样得到的 RGB 值是否已在线性光强空间（硬件 sRGB 格式采样自动解码、浮点格式或线性色域）。
+#[inline]
+pub(super) fn external_source_is_linear(desc: ExternalTextureDesc) -> bool {
+    desc.format.is_srgb()
+        || desc.format.is_float()
+        || matches!(
+            desc.color_space,
+            ColorSpace::LinearScRgb | ColorSpace::LinearEdr
+        )
+}
+
+/// 校验外部表面纹理格式是否为原生 `sdf_image` 管线支持的可采样颜色格式。
+pub(super) fn validate_external_surface_format(
+    format: TextureFormat,
+) -> Result<(), zenui_gpu::GpuError> {
+    if !matches!(
+        format,
+        TextureFormat::Rgba8Unorm
+            | TextureFormat::Bgra8Unorm
+            | TextureFormat::Bgra8UnormSrgb
+            | TextureFormat::Rgba16Float
+            | TextureFormat::Rgb10a2Unorm
+            | TextureFormat::R8Unorm
+            | TextureFormat::R16Float
+    ) {
+        return Err(zenui_gpu::GpuError::ExternalSurfaceInvalid {
+            message: format!("external surface format {format:?} is not a filterable color format"),
+        });
+    }
+    Ok(())
+}
+
+/// 校验外部表面输入色彩空间是否受原生 `sdf_image` 采样管线支持。
 ///
-/// 外部租约绝不进入瞬态别名堆；本函数在完成录制后自动销毁临时单次绑定组与实例缓冲，
+/// 当前原生路径支持 `LegacySrgb8`、`LinearScRgb` 与 `LinearEdr`；`ColorSpace::PqBt2020` 需要
+/// 独立的 ST 2084 PQ EOTF 与 BT.2020 → BT.709 矩阵转换，未支持前显式拒收而非误按 sRGB 解码。
+pub(super) fn validate_external_surface_color_space(
+    color_space: ColorSpace,
+) -> Result<(), zenui_gpu::GpuError> {
+    if matches!(color_space, ColorSpace::PqBt2020) {
+        return Err(zenui_gpu::GpuError::ExternalSurfaceInvalid {
+            message: String::from(
+                "ColorSpace::PqBt2020 external surface input decoding is not supported; use LegacySrgb8, LinearScRgb, or LinearEdr",
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 校验外部 [`SurfaceLease`]（设备纪元、同适配器 LUID、色彩空间、非自别名、共享围栏与 `source_crop`）
+/// 并经原生 `sdf_image` 管线合成至目标。
+///
+/// 外部租约绝不进入瞬态别名堆；本函数在完成录制后由调用方销毁临时单次绑定组与实例缓冲，
 /// 并在 `CommandBuffer` 消费完之后保证 `LiveResourceCounts` 零泄漏。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_external_surface_lease_draw(
@@ -350,8 +450,16 @@ pub(super) fn encode_external_surface_lease_draw(
             message: String::from("external surface lease draw parameters must be finite"),
         });
     }
+    validate_external_surface_format(lease.desc().format).map_err(|e| RenderError::Render {
+        message: e.to_string(),
+    })?;
+    validate_external_surface_color_space(lease.desc().color_space).map_err(|e| {
+        RenderError::Render {
+            message: e.to_string(),
+        }
+    })?;
     lease
-        .validate_for_consume(device.epoch(), None)
+        .validate_for_consume(device.epoch(), device.adapter_luid())
         .map_err(|e| RenderError::Render {
             message: e.to_string(),
         })?;
@@ -361,16 +469,30 @@ pub(super) fn encode_external_surface_lease_draw(
             .map_err(|e| RenderError::Render {
                 message: e.to_string(),
             })?;
-    let desc = lease.desc();
-    if desc.width != reg_desc.width
-        || desc.height != reg_desc.height
-        || desc.format != reg_desc.format
-    {
+    if ext_view == target_view {
         return Err(RenderError::Render {
-            message: String::from(
-                "external surface lease dimensions or format do not match registered texture",
-            ),
+            message: String::from("external surface cannot alias its own render target view"),
         });
+    }
+    let desc = lease.desc();
+    if desc != reg_desc {
+        return Err(RenderError::Render {
+            message: String::from("surface lease descriptor diverged from registered view"),
+        });
+    }
+    if let ExternalSyncKind::SharedFence { value } = desc.sync
+        && value > 0
+    {
+        let ready = device
+            .wait_fence(value, super::external_surface::EXTERNAL_FENCE_TIMEOUT_MS)
+            .map_err(|e| RenderError::Render {
+                message: e.to_string(),
+            })?;
+        if !ready {
+            return Err(RenderError::Render {
+                message: format!("external surface shared fence {value} timed out"),
+            });
+        }
     }
     let w = (dst_rect[2] - dst_rect[0]).max(0.0);
     let h = (dst_rect[3] - dst_rect[1]).max(0.0);
@@ -387,12 +509,7 @@ pub(super) fn encode_external_surface_lease_draw(
         params: [
             if use_linear { 1.0 } else { 0.0 },
             encode_alpha_mode(desc.alpha_mode)
-                + if desc.format.is_srgb()
-                    || matches!(
-                        desc.color_space,
-                        ColorSpace::LinearScRgb | ColorSpace::LinearEdr
-                    )
-                {
+                + if external_source_is_linear(desc) {
                     4.0
                 } else {
                     0.0
@@ -954,7 +1071,10 @@ impl ImageTextureCache {
                 continue;
             };
             if entry.epoch != self.epoch
-                || entry.lease.validate_for_consume(dev_epoch, None).is_err()
+                || entry
+                    .lease
+                    .validate_for_consume(dev_epoch, backend.adapter_luid())
+                    .is_err()
             {
                 continue;
             }
@@ -1001,7 +1121,12 @@ impl ImageTextureCache {
     ) -> Option<BindGroupId> {
         let dev_epoch = backend.epoch();
         let entry = self.images.get_mut(&texture_id)?;
-        if entry.epoch != self.epoch || entry.lease.validate_for_consume(dev_epoch, None).is_err() {
+        if entry.epoch != self.epoch
+            || entry
+                .lease
+                .validate_for_consume(dev_epoch, backend.adapter_luid())
+                .is_err()
+        {
             return None;
         }
         let bg = *entry.bind_group.get_or_insert_with(|| {
@@ -1182,7 +1307,13 @@ impl ImageTextureCache {
                 });
             }
         };
-        let lease = SurfaceLease::new(ext_handle, backend.epoch().get(), cur_seq, None, ext_desc);
+        let lease = SurfaceLease::new(
+            ext_handle,
+            backend.epoch().get(),
+            cur_seq,
+            backend.adapter_luid(),
+            ext_desc,
+        );
         self.images.insert(
             handle.id(),
             CachedImageTexture {

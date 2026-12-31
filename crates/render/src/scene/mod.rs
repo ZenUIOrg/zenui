@@ -39,6 +39,7 @@ mod motion_engine;
 mod motion_pass;
 mod motion_presence;
 mod motion_transform;
+mod native_visual_plan;
 mod overlay;
 mod paint_record;
 mod paint_visuals;
@@ -48,6 +49,7 @@ mod pseudo;
 mod retained;
 mod retained_diff;
 mod scroll;
+mod scroll_decouple;
 mod scroll_snap;
 mod spatial_grid;
 mod stacking;
@@ -73,6 +75,10 @@ pub use hover_stability::{
 pub(crate) use incremental::{ScenePatchManifest, effective_paint_bounds};
 pub use interaction::{InteractionPaths, SceneEnv};
 pub use motion::{MOTION_FRAME_INTERVAL, MotionCheckpoint, Ticker};
+pub use native_visual_plan::{
+    NativeVisualClockEpoch, NativeVisualEntry, NativeVisualPlan, NativeVisualRole,
+    VisualTransform2d, evaluate_spin_angle_at_clock,
+};
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
 pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Visual};
 pub(crate) use paint_record::{
@@ -88,6 +94,11 @@ pub(crate) use property_tree::{
 pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
+pub(crate) use scroll_decouple::plan_tier1s_scroll_decouple;
+pub use scroll_decouple::{
+    DEFAULT_SCROLL_TILE_RING_MAX_BYTES, DEFAULT_SCROLL_TILE_SIZE_PX, ScrollBlitOp,
+    ScrollDecoupleRejection, ScrollTileCoord, ScrollTileRing, ScrollTileRingStats,
+};
 pub(crate) use scroll_snap::scrollbar_gutter_insets;
 pub use scroll_snap::{ScrollSnapTarget, SmoothScrollTracker, SnapScrollKind};
 pub use stacking::SceneLayer;
@@ -1213,6 +1224,27 @@ impl Scene {
         allow_slice_split: bool,
     ) -> VisualSlicePlan {
         visual_slices::plan_visual_slices_for_scene(self, candidates, allow_slice_split)
+    }
+
+    /// 组合合成器旋转离载与独立 FP16 HDR 子视觉构建统一绘制所有权计划 [`NativeVisualPlan`]。
+    ///
+    /// 该计划仅改变绘制所有权；命中测试、UIA、光标、IME 与离屏读回始终以完整 `Scene::display_list` 为唯一权威。
+    #[must_use]
+    pub fn build_native_visual_plan(
+        &self,
+        hdr_candidates: &[HdrOverlayCandidate],
+        allow_slice_split: bool,
+    ) -> NativeVisualPlan {
+        native_visual_plan::build_native_visual_plan_for_scene(
+            self,
+            hdr_candidates,
+            allow_slice_split,
+        )
+    }
+
+    /// 本帧全部滚动容器共享句柄，供绘制记录缓存与 `Tier-1S` 滚动解耦零拷贝复用。
+    pub(crate) fn scroll_containers_arc(&self) -> &Arc<Vec<ScrollContainer>> {
+        &self.scroll_containers
     }
 
     /// 本帧场景的正交属性树集合（变换树、裁剪树、效果树）。

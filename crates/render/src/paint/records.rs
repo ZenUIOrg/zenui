@@ -17,7 +17,8 @@ use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Rect, Viewport};
 use crate::scene::{
     ClipId, Damage, DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectId,
-    ElementPart, PagedItems, PropertyTrees, Scene, ScenePatchManifest, effective_paint_bounds,
+    ElementPart, PagedItems, PropertyTrees, Scene, ScenePatchManifest, ScrollBlitOp,
+    ScrollContainer, ScrollDecoupleRejection, effective_paint_bounds, plan_tier1s_scroll_decouple,
 };
 
 /// 一帧待编码的属性树与展示列表；只有成功呈现后才成为已应用状态。
@@ -26,6 +27,8 @@ pub(crate) struct PaintFrame {
     pub(crate) display_list: DisplayList,
     /// 窗口根的已应用滚动偏移；整页滚动按整个视口计入 damage。
     pub(crate) offset: i32,
+    /// 本帧全部滚动容器度量（供 `Tier-1S` 0-LSB 整数物理像素滚动解耦对比）。
+    pub(crate) scroll_containers: Arc<Vec<ScrollContainer>>,
     pub(crate) caret_visible: bool,
     /// 场景携带的主题派生调色板；编码与清屏共用这一份。
     pub(crate) palette: RenderPalette,
@@ -79,6 +82,7 @@ pub struct PaintStats {
     records_compared: u64,
     ops_encoded: u64,
     partial_encode: bool,
+    scroll_blitted: bool,
     damaged_elements: u64,
     damage_area: u64,
     full_rebuild: bool,
@@ -111,6 +115,11 @@ impl PaintStats {
         self.partial_encode
     }
 
+    /// 本帧是否走了 `Tier-1S` 0-LSB 整数物理像素滚动搬移 + 边缘增量重绘路径。
+    pub fn scroll_blitted(&self) -> bool {
+        self.scroll_blitted
+    }
+
     /// 与 damage 矩形相交的已发射元素数。
     pub fn damaged_elements(&self) -> u64 {
         self.damaged_elements
@@ -139,6 +148,10 @@ impl PaintStats {
         self.ops_encoded = ops_encoded;
         self.partial_encode = partial_encode;
     }
+
+    pub(crate) fn set_scroll_blitted(&mut self, scroll_blitted: bool) {
+        self.scroll_blitted = scroll_blitted;
+    }
 }
 
 /// 上次成功呈现的绘制记录与呈现环境。
@@ -148,6 +161,7 @@ struct Applied {
     by_key: HashMap<DisplayItemKey, usize>,
     order: Vec<DisplayItemKey>,
     offset: i32,
+    scroll_containers: Arc<Vec<ScrollContainer>>,
     viewport: Viewport,
     palette: RenderPalette,
     caret_visible: bool,
@@ -181,6 +195,7 @@ impl PaintCache {
                 records_compared: 0,
                 ops_encoded: 0,
                 partial_encode: false,
+                scroll_blitted: false,
                 damaged_elements: 0,
                 damage_area: 0,
                 full_rebuild: false,
@@ -231,6 +246,42 @@ impl PaintCache {
         self.frame.as_ref()
     }
 
+    /// 检查当前待编码帧相对上次已提交基线是否满足 `Tier-1S` 0-LSB 整数物理像素滚动解耦全部门禁。
+    pub fn plan_tier1s_scroll(
+        &self,
+        viewport_phys: (u32, u32),
+        target_is_fp16: bool,
+    ) -> Result<ScrollBlitOp, ScrollDecoupleRejection> {
+        let (Some(applied), Some(frame)) = (self.applied.as_ref(), self.frame.as_ref()) else {
+            return Err(ScrollDecoupleRejection::BaselineOrRevisionMismatch);
+        };
+        if self.stats.full_rebuild
+            || applied.viewport != frame.viewport
+            || applied.palette != frame.palette
+            || applied.caret_visible != frame.caret_visible
+            || applied.revision != frame.revision
+            || !applied.omitted_items.is_empty()
+            || !frame.omitted_items.is_empty()
+        {
+            return Err(ScrollDecoupleRejection::BaselineOrRevisionMismatch);
+        }
+        plan_tier1s_scroll_decouple(
+            applied.property_trees.as_ref(),
+            &applied.display_list,
+            &applied.by_key,
+            applied.offset,
+            &applied.scroll_containers,
+            frame.property_trees.as_ref(),
+            &frame.display_list,
+            frame.offset,
+            &frame.scroll_containers,
+            frame.viewport,
+            viewport_phys,
+            frame.palette,
+            target_is_fp16,
+        )
+    }
+
     /// 成功呈现：待编码帧成为新的已应用基线。
     pub fn commit(&mut self) {
         let Some(frame) = self.frame.take() else {
@@ -243,6 +294,7 @@ impl PaintCache {
             prev.property_trees = frame.property_trees;
             prev.display_list = frame.display_list;
             prev.offset = frame.offset;
+            prev.scroll_containers = frame.scroll_containers;
             prev.viewport = frame.viewport;
             prev.palette = frame.palette;
             prev.caret_visible = frame.caret_visible;
@@ -271,6 +323,7 @@ impl PaintCache {
             by_key,
             order,
             offset: frame.offset,
+            scroll_containers: frame.scroll_containers,
             viewport: frame.viewport,
             palette: frame.palette,
             caret_visible: frame.caret_visible,
@@ -292,6 +345,7 @@ impl PaintCache {
             records_compared: 0,
             ops_encoded: 0,
             partial_encode: false,
+            scroll_blitted: false,
             damaged_elements: 0,
             damage_area: 0,
             full_rebuild: false,
@@ -307,6 +361,7 @@ impl PaintCache {
     ) -> PaintStats {
         let viewport = scene.viewport();
         let offset = scene.scroll_offset();
+        let scroll_containers = Arc::clone(scene.scroll_containers_arc());
         let caret_visible = scene.caret_visible();
         let pt_arc = scene.property_trees_arc();
         let pt = pt_arc.as_ref();
@@ -377,6 +432,7 @@ impl PaintCache {
                 property_trees: Arc::clone(&applied.property_trees),
                 display_list: applied.display_list.clone(),
                 offset,
+                scroll_containers,
                 viewport,
                 palette,
                 caret_visible,
@@ -392,6 +448,7 @@ impl PaintCache {
                 records_compared: 0,
                 ops_encoded: 0,
                 partial_encode: false,
+                scroll_blitted: false,
                 damaged_elements: damaged,
                 damage_area,
                 full_rebuild: false,
@@ -425,6 +482,7 @@ impl PaintCache {
                 records_compared: compared,
                 ops_encoded: 0,
                 partial_encode: false,
+                scroll_blitted: false,
                 damaged_elements: damaged,
                 damage_area,
                 full_rebuild: false,
@@ -434,6 +492,7 @@ impl PaintCache {
                 property_trees: Arc::clone(pt_arc),
                 display_list: next_dl,
                 offset,
+                scroll_containers,
                 caret_visible,
                 viewport,
                 palette,
@@ -481,6 +540,7 @@ impl PaintCache {
             records_compared: compared,
             ops_encoded: 0,
             partial_encode: false,
+            scroll_blitted: false,
             damaged_elements,
             damage_area,
             full_rebuild: full,
@@ -490,6 +550,7 @@ impl PaintCache {
             property_trees: Arc::clone(pt_arc),
             display_list: next_dl,
             offset,
+            scroll_containers,
             caret_visible,
             viewport,
             palette,

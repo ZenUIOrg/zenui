@@ -1006,7 +1006,7 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
         let handle = dev
             .register_external_texture_view(desc, src_view)
             .expect("register ext");
-        let mut lease = SurfaceLease::new(handle, dev.epoch().get(), 1, None, desc);
+        let mut lease = SurfaceLease::new(handle, dev.epoch().get(), 1, dev.adapter_luid(), desc);
 
         let dst_tex = dev
             .create_texture(&TextureDescriptor::d2(
