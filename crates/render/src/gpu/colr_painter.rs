@@ -440,7 +440,7 @@ impl<'a, 'b> ZenColrPainter<'a, 'b> {
             return out;
         }
         crate::sort_util::sort_by_u64_key(&mut out, |a| {
-            crate::sort_util::f64_total_key(f64::from(a.0))
+            u64::from(crate::sort_util::f32_total_key(a.0))
         });
         // COLR 规范：若多个色标位于 offset 1.0，仅保留最后一个。
         while out.len() >= 2 && (out[out.len() - 2].0 - 1.0).abs() <= 1e-6 {

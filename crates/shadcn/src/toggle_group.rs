@@ -3,8 +3,8 @@
 //! 对齐 shadcn `bases/ui-sdk/ui/toggle-group.tsx` 与 `style-nova.css`：
 //! - 全部单选/多选按下集合、文档序归整、`deselectable` 门控与 roving tab stop 委托给
 //!   无样式 [`zenui_ui::ToggleGroup`] 与 [`zenui_ui::Toggle`]；
-//! - 支持 `spacing == 0` 紧贴拼接模式：水平使用逻辑 `rounded-s-lg`/`rounded-e-lg`/`border-s-0`/
-//!   `first:border-s`（LTR 与 RTL 自动镜像），垂直使用 `rounded-t-lg`/`rounded-b-lg`/`border-t-0`/
+//! - 支持 `spacing == 0` 紧贴拼接模式：水平使用逻辑 `rounded-s-control`/`rounded-e-control`/`border-s-0`/
+//!   `first:border-s`（LTR 与 RTL 自动镜像），垂直使用 `rounded-t-control`/`rounded-b-control`/`border-t-0`/
 //!   `first:border-t`；`spacing > 0` 通过 `--gap` CSS 变量与 `gap-[calc(var(--spacing)*var(--gap))]`
 //!   随主题 `--spacing` 刻度缩放；
 //! - 规范行为类型（`ToggleGroupContext`、`ToggleGroupContextBuilder`、`ToggleGroupController`、

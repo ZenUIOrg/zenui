@@ -273,7 +273,7 @@ fn has_named_tree_container_starting_at(
 /// 判断是否存在匹配 `target_name` 的具名容器祖先（含 `container-type: normal`），供纯具名 `@container <name>` 使用。
 ///
 /// 按 CSS Conditional Rules Level 5：伪元素可匹配其宿主元素，常规元素仅检查严格祖先；
-/// 当传入连续的已解析继承链时，以 `Inherited.ancestor_style_containers` 覆盖已解析后缀（尊重 CSS
+/// 当传入连续的已解析继承链时，以 `Inherited.rare().ancestor_style_containers` 覆盖已解析后缀（尊重 CSS
 /// `container-name: none` / `container` 重置与重命名），仅在未命中时继续检索最高已解析节点之上的未解析树前缀。
 fn has_named_container_ancestor(facts: &Facts, inherited: &Inherited, target_name: &str) -> bool {
     let matches_resolved = || {

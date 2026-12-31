@@ -1080,7 +1080,7 @@ fn resolve_layers_core_with_scratch(
     // 而根元素无作者胜出声明（含 `revert`/`revert-layer`）时默认取当前 `color-scheme` 的 `CanvasText`）。
     let parent_color_for_self_eval = if env.forced_colors == ForcedColorsPref::Active
         && style.props.forced_color_adjust == ForcedColorAdjust::None
-        && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color().cloned()
+        && let Some(&(uc, ref ucss, usys, uexact)) = inherited.unforced_color()
     {
         style.text.color = uc;
         style.set_color_css(ucss.clone());

@@ -920,3 +920,68 @@ fn cascade_theme_vars_emit_derived_radius_control_focus_ring_and_open_custom_var
     );
     assert!(custom.remove_custom_var("--brand-surface").is_none());
 }
+
+#[test]
+fn theme_equality_is_canonical_across_roundtrips_presets_and_derived_radius_pins() {
+    use std::sync::Arc;
+
+    // 1. Round-tripping any non-derived token via Theme::set restores exact equality & cache hit.
+    let mut roundtrip = Theme::light();
+    let orig_primary = roundtrip
+        .get(TokenId::Color(ColorToken::Primary))
+        .expect("light primary");
+    roundtrip
+        .set(
+            TokenId::Color(ColorToken::Primary),
+            TokenValue::Color([1, 2, 3, 255]),
+        )
+        .expect("set custom primary");
+    assert_ne!(roundtrip, Theme::light());
+    roundtrip
+        .set(TokenId::Color(ColorToken::Primary), orig_primary)
+        .expect("restore primary");
+    assert_eq!(roundtrip, Theme::light());
+    assert!(Arc::ptr_eq(
+        &roundtrip.to_cascade_theme_vars_cached(),
+        &Theme::light().to_cascade_theme_vars_cached()
+    ));
+
+    // 2. with_radius / with_focus_ring_width idempotency and preset equivalence.
+    assert_eq!(
+        Theme::light().with_radius(RadiusValue::Points(10)),
+        Theme::light()
+    );
+    assert_eq!(
+        Theme::empty().with_radius(RadiusValue::Points(10)),
+        Theme::empty().with_style_preset(StylePreset::Nova)
+    );
+    assert_eq!(Theme::light().with_focus_ring_width(3), Theme::light());
+    assert_eq!(
+        Theme::lyra()
+            .with_radius(RadiusValue::Points(10))
+            .with_focus_ring_width(3),
+        Theme::light()
+    );
+    assert!(Arc::ptr_eq(
+        &Theme::light()
+            .with_radius(RadiusValue::Points(10))
+            .with_focus_ring_width(3)
+            .to_cascade_theme_vars_cached(),
+        &Theme::light().to_cascade_theme_vars_cached()
+    ));
+
+    // 3. Pinning a derived radius tier IS semantically observable (`6px` vs `calc(var(--radius) * 0.6)`),
+    //    so it must remain unequal to Theme::light() and miss the canonical light cache.
+    let mut pinned = Theme::light();
+    pinned
+        .set(
+            TokenId::Radius(RadiusToken::Small),
+            TokenValue::Radius(RadiusValue::Points(6)),
+        )
+        .expect("pin radius.sm");
+    assert_ne!(pinned, Theme::light());
+    assert!(!Arc::ptr_eq(
+        &pinned.to_cascade_theme_vars_cached(),
+        &Theme::light().to_cascade_theme_vars_cached()
+    ));
+}

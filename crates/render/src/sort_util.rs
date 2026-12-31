@@ -1,5 +1,13 @@
 //! 非泛型共享排序工具：收敛 `core::slice::sort` 单态化膨胀，同时保持 16 项以内零堆分配与精确稳定语义。
 
+/// 将 IEEE 754 `f32` 无损映射为与 [`f32::total_cmp`] 严格保序的 `u32` 键（含 sNaN/qNaN 载荷区分）。
+#[inline]
+pub(crate) const fn f32_total_key(x: f32) -> u32 {
+    let bits = x.to_bits();
+    let mask = ((bits as i32) >> 31) as u32 | (1u32 << 31);
+    bits ^ mask
+}
+
 /// 将 IEEE 754 `f64` 无损映射为与 [`f64::total_cmp`] 严格保序的 `u64` 键。
 #[inline]
 pub(crate) const fn f64_total_key(x: f64) -> u64 {
@@ -193,6 +201,41 @@ pub(crate) fn sort_by_u128_key<T>(slice: &mut [T], mut key: impl FnMut(&T) -> u1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f32_total_key_matches_total_cmp_across_special_values() {
+        let samples = [
+            f32::from_bits(0xffc0_0001),
+            f32::from_bits(0xff80_0001),
+            -f32::NAN,
+            f32::NEG_INFINITY,
+            -1e20,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(1),
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            1e20,
+            f32::INFINITY,
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0x7fc0_0001),
+            f32::NAN,
+        ];
+        for &a in &samples {
+            for &b in &samples {
+                assert_eq!(
+                    f32_total_key(a).cmp(&f32_total_key(b)),
+                    a.total_cmp(&b),
+                    "mismatch for {a:?} ({:#x}) vs {b:?} ({:#x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        }
+    }
 
     #[test]
     fn f64_total_key_matches_total_cmp_across_special_values() {

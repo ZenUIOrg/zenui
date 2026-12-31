@@ -177,7 +177,7 @@ pub(crate) fn copy_property_from_parent(
             current_color_props.insert(P::Color);
             if env.forced_colors == ForcedColorsPref::Active
                 && style.props.forced_color_adjust == ForcedColorAdjust::None
-                && let Some((uc, ref ucss, usys, uexact)) = inherited.unforced_color().cloned()
+                && let Some(&(uc, ref ucss, usys, uexact)) = inherited.unforced_color()
             {
                 style.text.color = uc;
                 style.set_color_css(ucss.clone());

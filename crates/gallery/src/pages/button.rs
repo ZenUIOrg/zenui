@@ -255,7 +255,7 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
                 <view class="flex flex-col gap-4 p-5 rounded-xl border border-border bg-card text-card-foreground">
                     <view class="flex flex-col gap-0.5 bg-transparent">
                         <text class="text-sm font-semibold text-foreground">"Sizes & Button Group"</text>
-                        <text class="text-xs text-muted-foreground">"4 text heights (24 / 28 / 32 / 36px), 4 square icon sizes, and in-data-[slot=button-group]:rounded-lg"</text>
+                        <text class="text-xs text-muted-foreground">"4 text heights (24 / 28 / 32 / 36px), 4 square icon sizes, and in-data-[slot=button-group]:rounded-control"</text>
                     </view>
 
                     <view class="flex flex-row flex-wrap items-center gap-3 bg-transparent">

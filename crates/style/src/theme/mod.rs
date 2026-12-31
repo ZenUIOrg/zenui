@@ -37,7 +37,7 @@ use crate::token::{
     ZLayerToken,
 };
 
-const _: () = assert!(TOKEN_COUNT <= 192);
+const DEFAULT_FOCUS_RING_WIDTH_PX: u8 = 3;
 
 pub(crate) mod cascade_bridge;
 pub(crate) mod oklch;
@@ -122,7 +122,7 @@ pub enum StylePreset {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InvalidThemeVarError {
-    /// 变量名不是合法 CSS 自定义属性标识符（必须以 `--` 开头且符合 CSS 标识符语法）。
+    /// 变量名不是合法 CSS 自定义属性名（必须以 `--` 开头且包含至少一个后续字节）。
     InvalidName(String),
     /// 变量名或变量值超过有界字节上限。
     TooLong {
@@ -156,10 +156,10 @@ impl std::error::Error for InvalidThemeVarError {}
 pub struct Theme {
     mode: ThemeMode,
     values: [Option<TokenValue>; TOKEN_COUNT],
-    explicit_overrides: [u64; 3],
+    derived_radius_overrides: u8,
     spacing_unit: Option<SpacingUnit>,
     control_radius: Option<RadiusValue>,
-    focus_ring_width_px: Option<u8>,
+    focus_ring_width_px: u8,
     custom_vars: BTreeMap<String, String>,
 }
 
@@ -180,10 +180,10 @@ impl Theme {
         Self {
             mode: ThemeMode::Light,
             values,
-            explicit_overrides: [0; 3],
+            derived_radius_overrides: 0,
             spacing_unit: None,
             control_radius: None,
-            focus_ring_width_px: None,
+            focus_ring_width_px: DEFAULT_FOCUS_RING_WIDTH_PX,
             custom_vars: BTreeMap::new(),
         }
     }
@@ -211,10 +211,10 @@ impl Theme {
         Self {
             mode: ThemeMode::Custom,
             values: [None; TOKEN_COUNT],
-            explicit_overrides: [0; 3],
+            derived_radius_overrides: 0,
             spacing_unit: None,
             control_radius: None,
-            focus_ring_width_px: None,
+            focus_ring_width_px: DEFAULT_FOCUS_RING_WIDTH_PX,
             custom_vars: BTreeMap::new(),
         }
     }
@@ -256,35 +256,33 @@ impl Theme {
         match preset {
             StylePreset::Nova => {
                 self.values[TokenId::Radius(RadiusToken::Large).index()] = Some(default_large);
-                self.clear_explicit_override(TokenId::Radius(RadiusToken::Large));
                 self.spacing_unit = None;
                 self.control_radius = None;
-                self.focus_ring_width_px = None;
+                self.focus_ring_width_px = DEFAULT_FOCUS_RING_WIDTH_PX;
             }
             StylePreset::Vega => {
                 self.values[TokenId::Radius(RadiusToken::Large).index()] = Some(default_large);
-                self.clear_explicit_override(TokenId::Radius(RadiusToken::Large));
                 self.spacing_unit = Some(SpacingUnit::rem_q64(18));
                 self.control_radius = None;
-                self.focus_ring_width_px = None;
+                self.focus_ring_width_px = DEFAULT_FOCUS_RING_WIDTH_PX;
             }
             StylePreset::Maia => {
                 self.set_radius(RadiusValue::Points(12));
                 self.spacing_unit = Some(SpacingUnit::rem_q64(18));
                 self.control_radius = Some(RadiusValue::Full);
-                self.focus_ring_width_px = None;
+                self.focus_ring_width_px = DEFAULT_FOCUS_RING_WIDTH_PX;
             }
             StylePreset::Lyra => {
                 self.set_radius(RadiusValue::Points(0));
                 self.spacing_unit = None;
                 self.control_radius = None;
-                self.focus_ring_width_px = Some(1);
+                self.focus_ring_width_px = 1;
             }
             StylePreset::Mira => {
                 self.set_radius(RadiusValue::Points(8));
                 self.spacing_unit = Some(SpacingUnit::rem_q64(14));
                 self.control_radius = None;
-                self.focus_ring_width_px = Some(2);
+                self.focus_ring_width_px = 2;
             }
         }
         self
@@ -303,37 +301,39 @@ impl Theme {
         Self {
             mode,
             values,
-            explicit_overrides: [0; 3],
+            derived_radius_overrides: 0,
             spacing_unit: None,
             control_radius: None,
-            focus_ring_width_px: None,
+            focus_ring_width_px: DEFAULT_FOCUS_RING_WIDTH_PX,
             custom_vars: BTreeMap::new(),
         }
     }
 
-    fn mark_explicit_override(&mut self, token: TokenId) {
-        let idx = token.index();
-        self.explicit_overrides[idx / 64] |= 1u64 << (idx % 64);
+    /// 仅记录 CSS 投影语义依赖显式钉死的 6 个派生圆角档位，避免其余 128 个 token 破坏 `PartialEq`。
+    const fn derived_radius_bit(token: TokenId) -> u8 {
+        match token {
+            TokenId::Radius(RadiusToken::Small) => 1 << 0,
+            TokenId::Radius(RadiusToken::Medium) => 1 << 1,
+            TokenId::Radius(RadiusToken::XLarge) => 1 << 2,
+            TokenId::Radius(RadiusToken::TwoXLarge) => 1 << 3,
+            TokenId::Radius(RadiusToken::ThreeXLarge) => 1 << 4,
+            TokenId::Radius(RadiusToken::FourXLarge) => 1 << 5,
+            _ => 0,
+        }
     }
 
-    fn clear_explicit_override(&mut self, token: TokenId) {
-        let idx = token.index();
-        self.explicit_overrides[idx / 64] &= !(1u64 << (idx % 64));
-    }
-
-    pub(crate) fn is_explicitly_overridden(&self, token: TokenId) -> bool {
-        let idx = token.index();
-        (self.explicit_overrides[idx / 64] & (1u64 << (idx % 64))) != 0
+    pub(crate) const fn is_derived_radius_overridden(&self, token: RadiusToken) -> bool {
+        (self.derived_radius_overrides & Self::derived_radius_bit(TokenId::Radius(token))) != 0
     }
 
     /// 单旋钮设置全局基底圆角 `--radius`（写入 `RadiusToken::Large`）。
     ///
-    /// 未被单独覆写的其余 7 档圆角（`--radius-sm`..`--radius-4xl`）自动按
+    /// `--radius-lg` 直接跟随 `--radius`，未被单独覆写的其余 6 档圆角（`--radius-sm`、`--radius-md`、
+    /// `--radius-xl`、`--radius-2xl`、`--radius-3xl`、`--radius-4xl`）自动按
     /// `calc(var(--radius) * {0.6..2.6})` 等比派生。
     pub fn set_radius(&mut self, value: RadiusValue) {
         let id = TokenId::Radius(RadiusToken::Large);
         self.values[id.index()] = Some(TokenValue::Radius(value));
-        self.mark_explicit_override(id);
     }
 
     /// 链式单旋钮设置全局基底圆角 `--radius`。
@@ -363,23 +363,20 @@ impl Theme {
 
     /// 设置全局焦点/非法状态环宽度 `--focus-ring-width`（逻辑像素，默认 `3`）。
     pub fn set_focus_ring_width(&mut self, px: u8) {
-        self.focus_ring_width_px = Some(px);
+        self.focus_ring_width_px = px;
     }
 
     /// 链式设置全局焦点/非法状态环宽度 `--focus-ring-width`（逻辑像素）。
     #[must_use]
     pub fn with_focus_ring_width(mut self, px: u8) -> Self {
-        self.focus_ring_width_px = Some(px);
+        self.focus_ring_width_px = px;
         self
     }
 
-    /// 当前生效的全局焦点环宽度（逻辑像素，未覆写时返回默认 `3`）。
+    /// 当前生效的全局焦点环宽度（逻辑像素，默认 `3`）。
     #[must_use]
     pub const fn focus_ring_width(&self) -> u8 {
-        match self.focus_ring_width_px {
-            Some(px) => px,
-            None => 3,
-        }
+        self.focus_ring_width_px
     }
 
     /// 设置高精度定点 `--spacing` 密度基准（`None` 恢复默认 `0.25rem` 或 `SpacingToken::Step1`）。
@@ -469,7 +466,7 @@ impl Theme {
             });
         }
         self.values[token.index()] = Some(value);
-        self.mark_explicit_override(token);
+        self.derived_radius_overrides |= Self::derived_radius_bit(token);
         Ok(())
     }
 

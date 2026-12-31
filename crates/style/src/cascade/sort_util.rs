@@ -101,3 +101,55 @@ pub(crate) fn sort_and_dedup_theme_defaults(
     }
     Arc::from(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cascade::{CascadeSpecificity, Importance, Origin};
+
+    #[test]
+    fn sort_and_dedup_theme_defaults_sorts_by_id_and_keeps_last_duplicate() {
+        let a = CustomPropId::intern("--z-sort-util-a").expect("a");
+        let b = CustomPropId::intern("--z-sort-util-b").expect("b");
+        let c = CustomPropId::intern("--z-sort-util-c").expect("c");
+        let result = sort_and_dedup_theme_defaults(vec![
+            (c, Arc::from("c1")),
+            (a, Arc::from("a1")),
+            (b, Arc::from("b1")),
+            (a, Arc::from("a2")),
+            (c, Arc::from("c2")),
+            (a, Arc::from("a3")),
+        ]);
+        let mut expected = vec![
+            (a, Arc::<str>::from("a3")),
+            (b, Arc::<str>::from("b1")),
+            (c, Arc::<str>::from("c2")),
+        ];
+        expected.sort_by_key(|(id, _)| *id);
+        assert_eq!(&*result, expected.as_slice());
+    }
+
+    #[test]
+    fn sorted_indices_by_cascade_key_is_stable_across_small_and_large_slices() {
+        for n in [0usize, 1, 5, 16, 17, 40] {
+            let items: Vec<(CascadeKey, usize)> = (0..n)
+                .map(|i| {
+                    let key = CascadeKey::new(
+                        Origin::Utilities,
+                        Importance::Normal,
+                        0,
+                        CascadeSpecificity::new(0, (i % 4) as u16, 0),
+                        0,
+                        (i % 3) as u32,
+                        0,
+                    );
+                    (key, i)
+                })
+                .collect();
+            let got = sorted_indices_by_cascade_key(&items, |x| x.0);
+            let mut expected: Vec<usize> = (0..n).collect();
+            expected.sort_by_key(|&i| items[i].0);
+            assert_eq!(got, expected, "mismatch for n={n}");
+        }
+    }
+}

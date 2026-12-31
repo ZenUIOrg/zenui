@@ -254,10 +254,10 @@ impl Theme {
 
     /// 将本主题的语义色与基础公共令牌投影到新的级联 [`ThemeVars`] 中。
     ///
-    /// - 全部已填值的 [`ColorToken`] 写入 `--color-<slug>`（供 Tailwind 语义工具类与原始 CSS `var()` 共用）；
-    /// - 写入基础 `--spacing`、`--animate-spin`、`--animate-pulse`、`--default-transition-duration` 与
-    ///   `--default-transition-timing-function`，确保无 Tailwind 表的原始 CSS 也能引用标准基础变量；
-    /// - 不覆盖 Tailwind 4.3.5 调色板/圆角/字号档位（这些由 `CompiledSheet` 主题默认值按需提供）。
+    /// - 全部已填值的 [`ColorToken`] 写入 `--color-<slug>` 与短别名 `--<slug>`（供 Tailwind 语义工具类与原始 CSS `var()` 共用）；
+    /// - 写入基础 `--spacing`、`--radius`、派生 `--radius-*`、`--radius-control`、`--focus-ring-width`/`--ring-width-focus`、
+    ///   `--animate-*`、`--default-transition-duration`、`--default-transition-timing-function` 以及开放自定义变量；
+    /// - 不覆盖 Tailwind 4.3.5 调色板/字号/字重默认档位（仅在自定义或显式修改对应令牌时覆写）。
     #[must_use]
     pub fn to_cascade_theme_vars(&self) -> ThemeVars {
         let mut vars = ThemeVars::new();
@@ -265,16 +265,13 @@ impl Theme {
         vars
     }
 
-    /// 将本主题的语义色、基础公共令牌与显式覆盖的设计令牌写入已有 [`ThemeVars`]（覆盖同名变量）。
+    /// 将本主题的语义色、变量驱动皮肤基元、显式覆盖的设计令牌与开放 `--*` 变量写入已有 [`ThemeVars`]（覆盖同名变量）。
     ///
-    /// - 全部已填值的 [`ColorToken`] 写入 `--color-<slug>`；
-    /// - 仅对自定义主题或相对内建默认值显式修改的非颜色令牌（圆角、字号、字重、行高、字距、阴影、
-    ///   步进间距 `space.1`、标准过渡时长与缓动）投影对应 CSS 变量，避免未修改内建主题覆盖 Tailwind 4.3.5
-    ///   默认档位；
-    /// - `BreakpointToken`（编译期 `@media`）、`BorderWidthToken`（字面量下沉）、Tailwind 4.3.5
-    ///   编译期多层阴影工具类（`shadow-*` 按上游规则展开为 `--tw-shadow` 与 `--tw-shadow-color`；
-    ///   `--shadow-sm/md/lg` 供原始 `css!`/`style="..."` `var(--shadow-*)` 消费）与完整 `theme!` API
-    ///   不在 S01 主题变量重下沉范围内。
+    /// - 全部已填值的 [`ColorToken`] 写入 `--color-<slug>` 与短别名 `--<slug>`；
+    /// - 无条件发射单旋钮 `--radius`、派生 `--radius-*`（未被 `Theme::set` 单独钉死的档位经 `calc(var(--radius) * ...)` 派生）、
+    ///   `--radius-control` 与 `--focus-ring-width`/`--ring-width-focus`；
+    /// - 其余非颜色令牌（字号、字重、行高、字距、阴影、步进间距 `space.1`、标准过渡时长与缓动）仅在自定义主题或相对内建默认值显式修改时投影，
+    ///   避免未修改内建主题覆盖 Tailwind 4.3.5 默认档位；最后按确定性顺序写入 [`Theme::custom_vars`]。
     pub fn apply_to_cascade_theme_vars(&self, vars: &mut ThemeVars) {
         let is_custom_or_modified = |id: TokenId| -> bool {
             match self.mode() {
@@ -403,7 +400,7 @@ impl Theme {
             ),
         ] {
             if token != RadiusToken::Large
-                && self.is_explicitly_overridden(TokenId::Radius(token))
+                && self.is_derived_radius_overridden(token)
                 && let Ok(val) = self.radius(token)
             {
                 let _ = vars.insert(var_name, format_radius(val));
