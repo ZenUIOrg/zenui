@@ -205,6 +205,11 @@ pub(super) fn to_wgpu_binding_type(kind: BindingSlotKind) -> wgpu::BindingType {
             has_dynamic_offset: false,
             min_binding_size: NonZeroU64::new(min_size),
         },
+        BindingSlotKind::StorageBuffer { min_size } => wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: NonZeroU64::new(min_size),
+        },
         BindingSlotKind::Texture2d { filterable } => wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable },
             view_dimension: wgpu::TextureViewDimension::D2,
@@ -379,5 +384,89 @@ pub(super) fn to_wgpu_topology(topology: PrimitiveTopology) -> wgpu::PrimitiveTo
     match topology {
         PrimitiveTopology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
         PrimitiveTopology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
+    }
+}
+
+pub(super) fn wgpu_readback_buffer_slice(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+    offset: u64,
+    size: u64,
+) -> Result<Vec<u8>, GpuError> {
+    let buf_size = src.size();
+    if !src.usage().contains(wgpu::BufferUsages::COPY_SRC)
+        || !offset.is_multiple_of(4)
+        || !size.is_multiple_of(4)
+        || offset.checked_add(size).is_none_or(|e| e > buf_size)
+    {
+        return Err(GpuError::InvalidDescriptor {
+            message: format!("invalid readback_buffer slice {offset}..+{size} for {buf_size}"),
+        });
+    }
+    let byte_len = usize::try_from(size).map_err(|_| GpuError::InvalidDescriptor {
+        message: format!("readback_buffer size {size} exceeds usize"),
+    })?;
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("zenui wgpu buffer readback"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("zenui wgpu buffer readback"),
+    });
+    enc.copy_buffer_to_buffer(src, offset, &staging, 0, size);
+    queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging
+        .slice(..size)
+        .map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| GpuError::ReadbackFailed {
+            message: e.to_string(),
+        })?;
+    rx.recv()
+        .map_err(|e| GpuError::ReadbackFailed {
+            message: e.to_string(),
+        })?
+        .map_err(|e| GpuError::ReadbackFailed {
+            message: e.to_string(),
+        })?;
+    let mapped =
+        staging
+            .slice(..size)
+            .get_mapped_range()
+            .map_err(|e| GpuError::ReadbackFailed {
+                message: e.to_string(),
+            })?;
+    let bytes = mapped[..byte_len].to_vec();
+    drop(mapped);
+    staging.unmap();
+    Ok(bytes)
+}
+
+pub(super) fn extract_wgpu_wgsl_source<'a>(
+    source: zenui_gpu::ShaderSourcePayload<'a>,
+) -> Result<&'a str, GpuError> {
+    match source {
+        zenui_gpu::ShaderSourcePayload::Wgsl(src) => Ok(src),
+        zenui_gpu::ShaderSourcePayload::Aot(aot) => {
+            aot.wgsl.ok_or_else(|| GpuError::UnsupportedFeature {
+                feature: format!(
+                    "wgpu transitional adapter requires WGSL source in AOT bundle `{}`",
+                    aot.name
+                ),
+            })
+        }
+        _ => Err(GpuError::UnsupportedFeature {
+            feature: String::from("wgpu transitional adapter only compiles WGSL sources"),
+        }),
     }
 }

@@ -747,6 +747,7 @@ pub struct Psv0AuditSummary {
     pub sampler_heaps: u32,
     pub sampler_index_buffers: u32,
     pub raw_srvs: u32,
+    pub raw_uavs: u32,
 }
 
 /// 解析 DXBC 容器内 `PSV0` 块，断言不存在落入保留比较采样器空间 `space = 1` 的采样器绑定，
@@ -835,10 +836,12 @@ pub fn validate_dxil_psv0_samplers(
     }
 
     // DirectXShaderCompiler DxilPipelineStateValidation.h `PSVResourceType`：
-    // 1 = Sampler, 2 = CBV, 3 = SRVTyped, 4 = SRVRaw (ByteAddressBuffer), 5 = SRVStructured.
+    // 1 = Sampler, 2 = CBV, 3 = SRVTyped, 4 = SRVRaw (ByteAddressBuffer),
+    // 5 = SRVStructured, 7 = UAVRaw (RWByteAddressBuffer).
     const PSV_RES_TYPE_SAMPLER: u32 = 1;
     const PSV_RES_TYPE_SRV_RAW: u32 = 4;
     const PSV_RES_TYPE_SRV_STRUCTURED: u32 = 5;
+    const PSV_RES_TYPE_UAV_RAW: u32 = 7;
 
     let mut summary = Psv0AuditSummary::default();
     for i in 0..resource_count {
@@ -863,6 +866,9 @@ pub fn validate_dxil_psv0_samplers(
             }
             PSV_RES_TYPE_SRV_RAW => {
                 summary.raw_srvs += 1;
+            }
+            PSV_RES_TYPE_UAV_RAW => {
+                summary.raw_uavs += 1;
             }
             PSV_RES_TYPE_SRV_STRUCTURED if space == u32::from(HLSL_SAMPLER_INDEX_BUFFER_SPACE) => {
                 summary.sampler_index_buffers += 1;
@@ -895,9 +901,9 @@ pub fn verify_shader_psv_contract(
         .msl_entries
         .iter()
         .any(|e| e.sizes_buffer_slot.is_some());
-    if uses_dynamic_storage && psv.raw_srvs == 0 {
+    if uses_dynamic_storage && psv.raw_srvs == 0 && psv.raw_uavs == 0 {
         return Err(format!(
-            "{shader_name}: 动态存储缓冲着色器未在 PSV0 中观察到 ByteAddressBuffer RAW SRV ({psv:?})"
+            "{shader_name}: 动态存储缓冲着色器未在 PSV0 中观察到 ByteAddressBuffer/RWByteAddressBuffer RAW 视图 ({psv:?})"
         ));
     }
     Ok(())
@@ -1132,6 +1138,21 @@ fn fs_main() -> DualOut {
                 sampler_heaps: 1,
                 sampler_index_buffers: 1,
                 raw_srvs: 1,
+                raw_uavs: 0,
+            }
+        );
+
+        // Compute shader RAW SRV (type=4) + two RAW UAVs (type=7, u0 & u1) must both be counted.
+        let compute_uav = synth_dxbc_with_psv0(&[(4, 0, 0, 0), (7, 0, 0, 0), (7, 0, 1, 1)]);
+        let uav_summary =
+            validate_dxil_psv0_samplers("cs", "cs_cull", &compute_uav).expect("valid UAV PSV0");
+        assert_eq!(
+            uav_summary,
+            Psv0AuditSummary {
+                sampler_heaps: 0,
+                sampler_index_buffers: 0,
+                raw_srvs: 1,
+                raw_uavs: 2,
             }
         );
 

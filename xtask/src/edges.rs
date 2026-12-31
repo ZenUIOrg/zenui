@@ -83,6 +83,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("zenui-gpu", &[]),
     ("zenui-dx12", &["zenui-gpu"]),
+    ("zenui-metal", &["zenui-gpu"]),
+    ("zenui-vulkan", &["zenui-gpu"]),
     (
         "zenui-render",
         &[
@@ -454,6 +456,47 @@ fn is_windows_target_cfg(target: Option<&str>) -> bool {
     cfg_expr_implies_windows(inner)
 }
 
+/// 判定 Cargo 目标条件是否将依赖严格限定在指定 `target_os`（如 `"macos"`、`"linux"`）。
+fn is_target_os_cfg(target: Option<&str>, os_name: &str) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    let Some(inner) = strip_cfg_call(target, "cfg") else {
+        return false;
+    };
+    cfg_expr_implies_target_os(inner, os_name)
+}
+
+fn cfg_expr_implies_target_os(expr: &str, os_name: &str) -> bool {
+    let trimmed = expr.trim();
+    if let Some((key, value)) = trimmed.split_once('=')
+        && key.trim() == "target_os"
+        && value
+            .trim()
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            == Some(os_name)
+    {
+        return true;
+    }
+    if let Some(inner) = strip_cfg_call(trimmed, "all") {
+        return split_top_level_csv(inner).is_some_and(|parts| {
+            parts
+                .into_iter()
+                .any(|p| cfg_expr_implies_target_os(p, os_name))
+        });
+    }
+    false
+}
+
+fn is_macos_target_cfg(target: Option<&str>) -> bool {
+    is_target_os_cfg(target, "macos")
+}
+
+fn is_linux_target_cfg(target: Option<&str>) -> bool {
+    is_target_os_cfg(target, "linux")
+}
+
 fn strip_cfg_call<'a>(input: &'a str, name: &str) -> Option<&'a str> {
     let trimmed = input.trim();
     let rest = trimmed.strip_prefix(name)?;
@@ -619,7 +662,13 @@ fn check_special_rules(
     if package.name == "zenui"
         && matches!(
             dependency.name.as_str(),
-            "zenui-gpu" | "zenui-dx12" | "zenui-render" | "zenui-host" | "zenui-windows"
+            "zenui-gpu"
+                | "zenui-dx12"
+                | "zenui-metal"
+                | "zenui-vulkan"
+                | "zenui-render"
+                | "zenui-host"
+                | "zenui-windows"
         )
     {
         violations.push(format!(
@@ -631,6 +680,20 @@ fn check_special_rules(
     if dependency.name == "zenui-dx12" && !is_windows_target_cfg(dependency.target.as_deref()) {
         violations.push(format!(
             "依赖边：{} → zenui-dx12（{}）必须用 cfg(windows) 限定",
+            package.name,
+            dependency.kind.label()
+        ));
+    }
+    if dependency.name == "zenui-metal" && !is_macos_target_cfg(dependency.target.as_deref()) {
+        violations.push(format!(
+            "依赖边：{} → zenui-metal（{}）必须用 cfg(target_os = \"macos\") 限定",
+            package.name,
+            dependency.kind.label()
+        ));
+    }
+    if dependency.name == "zenui-vulkan" && !is_linux_target_cfg(dependency.target.as_deref()) {
+        violations.push(format!(
+            "依赖边：{} → zenui-vulkan（{}）必须用 cfg(target_os = \"linux\") 限定",
             package.name,
             dependency.kind.label()
         ));
@@ -699,6 +762,66 @@ fn check_special_rules(
                         ));
                     }
                 }
+            }
+        }
+    }
+    if package.name == "zenui-metal" {
+        if dependency.workspace && dependency.name != "zenui-gpu" {
+            violations.push(format!(
+                "Metal 后端边界：zenui-metal 只允许依赖 workspace crate `zenui-gpu`，发现 {}（{}）",
+                dependency.name,
+                dependency.kind.label()
+            ));
+        }
+        if !dependency.workspace {
+            let is_allowed_apple = dependency.name == "objc2"
+                || dependency.name.starts_with("objc2-")
+                || dependency.name == "dispatch2";
+            if is_win32_crate(&dependency.name)
+                || (!is_allowed_apple && is_concrete_gpu_backend_crate(&dependency.name))
+            {
+                violations.push(format!(
+                    "Metal 后端边界：zenui-metal 不得依赖 `{}`（{}）",
+                    dependency.name,
+                    dependency.kind.label()
+                ));
+            }
+            if is_allowed_apple && !is_macos_target_cfg(dependency.target.as_deref()) {
+                violations.push(format!(
+                    "Metal 后端边界：zenui-metal → `{}`（{}）必须用 cfg(target_os = \"macos\") 限定",
+                    dependency.name,
+                    dependency.kind.label()
+                ));
+            }
+        }
+    }
+    if package.name == "zenui-vulkan" {
+        if dependency.workspace && dependency.name != "zenui-gpu" {
+            violations.push(format!(
+                "Vulkan 后端边界：zenui-vulkan 只允许依赖 workspace crate `zenui-gpu`，发现 {}（{}）",
+                dependency.name,
+                dependency.kind.label()
+            ));
+        }
+        if !dependency.workspace {
+            let is_ash = dependency.name == "ash" || dependency.name.starts_with("ash-");
+            if is_win32_crate(&dependency.name)
+                || (!is_ash && is_concrete_gpu_backend_crate(&dependency.name))
+                || dependency.name == "objc2"
+                || dependency.name.starts_with("objc2-")
+            {
+                violations.push(format!(
+                    "Vulkan 后端边界：zenui-vulkan 不得依赖 `{}`（{}）",
+                    dependency.name,
+                    dependency.kind.label()
+                ));
+            }
+            if is_ash && !is_linux_target_cfg(dependency.target.as_deref()) {
+                violations.push(format!(
+                    "Vulkan 后端边界：zenui-vulkan → `{}`（{}）必须用 cfg(target_os = \"linux\") 限定",
+                    dependency.name,
+                    dependency.kind.label()
+                ));
             }
         }
     }
@@ -1227,6 +1350,79 @@ mod tests {
                     |message| message.contains(expected_loc) && message.contains(expected_kind)
                 ),
                 "missing violation ({expected_loc}, {expected_kind}): {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metal_and_vulkan_backend_boundaries_enforce_symmetric_isolation() {
+        let valid_ws = Workspace {
+            root: PathBuf::from("nonexistent"),
+            target_directory: PathBuf::from("nonexistent/target"),
+            packages: vec![
+                pkg("zenui-gpu", vec![]),
+                pkg(
+                    "zenui-metal",
+                    vec![
+                        ws_dep("zenui-gpu", DepKind::Normal, None),
+                        ext_dep(
+                            "objc2-metal",
+                            DepKind::Normal,
+                            Some("cfg(target_os = \"macos\")"),
+                            &[],
+                        ),
+                    ],
+                ),
+                pkg(
+                    "zenui-vulkan",
+                    vec![
+                        ws_dep("zenui-gpu", DepKind::Normal, None),
+                        ext_dep(
+                            "ash",
+                            DepKind::Normal,
+                            Some("cfg(target_os = \"linux\")"),
+                            &[],
+                        ),
+                    ],
+                ),
+            ],
+        };
+        check(&valid_ws).expect("symmetric metal and vulkan crates should pass");
+
+        let invalid_ws = Workspace {
+            root: PathBuf::from("nonexistent"),
+            target_directory: PathBuf::from("nonexistent/target"),
+            packages: vec![
+                pkg(
+                    "zenui-metal",
+                    vec![
+                        ws_dep("zenui-runtime", DepKind::Normal, None),
+                        ext_dep("wgpu", DepKind::Normal, None, &[]),
+                        ext_dep("objc2-metal", DepKind::Normal, None, &[]),
+                    ],
+                ),
+                pkg(
+                    "zenui-vulkan",
+                    vec![
+                        ws_dep("zenui-render", DepKind::Normal, None),
+                        ext_dep("naga", DepKind::Normal, None, &[]),
+                        ext_dep("ash", DepKind::Normal, None, &[]),
+                    ],
+                ),
+            ],
+        };
+        let violations = check(&invalid_ws).err().expect("invalid edges must fail");
+        for needle in [
+            "zenui-metal 只允许依赖 workspace crate `zenui-gpu`",
+            "zenui-metal 不得依赖 `wgpu`",
+            "zenui-metal → `objc2-metal`",
+            "zenui-vulkan 只允许依赖 workspace crate `zenui-gpu`",
+            "zenui-vulkan 不得依赖 `naga`",
+            "zenui-vulkan → `ash`",
+        ] {
+            assert!(
+                violations.iter().any(|m| m.contains(needle)),
+                "missing `{needle}` in {violations:?}"
             );
         }
     }

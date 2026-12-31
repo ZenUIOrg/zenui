@@ -1,7 +1,7 @@
 //! 真实 D3D12 运行期 PSO 加载验证（Stage 3C-1 硬退出门禁）。
 //!
-//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 27 份离线 AOT 生产着色器的
-//! 31 组图形管线（含 `early_z_prepass` 纯顶点深度预通、`sdf_quad_affine` 仿射圆角/超椭圆、
+//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 28 份离线 AOT 生产着色器的
+//! 32 组管线（31 组图形管线 + 1 组 `canvas_cull` 计算管线，含 `early_z_prepass` 纯顶点深度预通、`sdf_quad_affine` 仿射圆角/超椭圆、
 //! `isolation_blend` 双片元入口、`output_pass` 双轨 HDR/PQ 输出、`optical_material` 四片元入口、
 //! `sdf_lcd_text` 双源混合、`slug_text` 二次贝塞尔、`sparse_strips_*` `ByteAddressBuffer` RAW SRV
 //! 与 `nagaSamplerHeap[2048]` + `space8` 采样器索引缓冲）构造真实根签名与 `ID3D12PipelineState`，
@@ -15,20 +15,21 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_SHADER_MODEL_6_0, D3D12_APPEND_ALIGNED_ELEMENT,
     D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_INV_SRC1_COLOR, D3D12_BLEND_ONE,
     D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO, D3D12_COLOR_WRITE_ENABLE_ALL,
-    D3D12_COLOR_WRITE_ENABLE_RED, D3D12_COMPARISON_FUNC_LESS,
+    D3D12_COLOR_WRITE_ENABLE_RED, D3D12_COMPARISON_FUNC_LESS, D3D12_COMPUTE_PIPELINE_STATE_DESC,
     D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CULL_MODE_NONE, D3D12_DEPTH_STENCIL_DESC,
     D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
     D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-    D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_SHADER_MODEL,
-    D3D12_FEATURE_SHADER_MODEL, D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, D3D12_INPUT_ELEMENT_DESC,
-    D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_FLAG_NONE,
+    D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS,
+    D3D12_FEATURE_DATA_SHADER_MODEL, D3D12_FEATURE_SHADER_MODEL, D3D12_FILL_MODE_SOLID,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+    D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_FLAG_NONE,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC, D3D12_RENDER_TARGET_BLEND_DESC,
     D3D12_RESOURCE_BINDING_TIER_2, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
     D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
-    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_SHADER_BYTECODE,
-    D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL, D3D12CreateDevice,
-    D3D12SerializeRootSignature, ID3D12Device, ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_PIXEL,
+    D3D12CreateDevice, D3D12SerializeRootSignature, ID3D12Device, ID3D12PipelineState,
+    ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R8_UNORM,
@@ -427,11 +428,97 @@ fn create_pso(
     result
 }
 
+fn create_zenui_compute_root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
+    let ranges = [
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+            NumDescriptors: 2,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 0,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 4,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 2,
+        },
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 4,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: 6,
+        },
+    ];
+    let params = [D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                NumDescriptorRanges: ranges.len() as u32,
+                pDescriptorRanges: ranges.as_ptr(),
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    // SAFETY: 所有指针指向当前栈帧存活切片；序列化 blob 由 COM 指针托管释放。
+    unsafe {
+        let mut blob = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &mut blob, None)
+            .expect("D3D12SerializeRootSignature(compute)");
+        let blob = blob.expect("compute root sig blob");
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device
+            .CreateRootSignature(0, bytes)
+            .expect("CreateRootSignature(compute)")
+    }
+}
+
 fn verify_shader_psos(
     device: &ID3D12Device,
     root_sig: &ID3D12RootSignature,
+    compute_root_sig: &ID3D12RootSignature,
     shader: &AotShaderEntry,
 ) -> usize {
+    if let Some(cs) = shader.dxil_entries.iter().find(|e| e.stage == "compute") {
+        let cs_bytes = cs
+            .dxil
+            .unwrap_or_else(|| panic!("{}: missing embedded Windows CS DXIL", shader.name));
+        validate_dxbc_container(cs_bytes)
+            .unwrap_or_else(|e| panic!("{}: CS DXBC invalid: {e}", shader.name));
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(compute_root_sig.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: cs_bytes.as_ptr().cast(),
+                BytecodeLength: cs_bytes.len(),
+            },
+            NodeMask: 0,
+            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+            ..Default::default()
+        };
+        // SAFETY: `desc` 内计算字节码与根签名 COM 引用有效。
+        let res: windows::core::Result<ID3D12PipelineState> =
+            unsafe { device.CreateComputePipelineState(&desc) };
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        let pso = res.unwrap_or_else(|err| {
+            panic!(
+                "D3D12 CreateComputePipelineState failed for `{}` ({}): {err}",
+                shader.name, cs.wgsl_entry
+            )
+        });
+        drop(pso);
+        return 1;
+    }
+
     let vs = shader
         .dxil_entries
         .iter()
@@ -520,17 +607,18 @@ fn verify_shader_psos(
 }
 
 #[test]
-fn d3d12_loads_all_27_aot_shaders_31_psos_and_rejects_bypass_signature() {
+fn d3d12_loads_all_28_aot_shaders_32_psos_and_rejects_bypass_signature() {
     let device = create_d3d12_warp_device();
     let root_sig = create_zenui_abi_root_signature(&device);
+    let compute_root_sig = create_zenui_compute_root_signature(&device);
 
     let mut total_psos = 0usize;
     for shader in aot_shaders::ALL_SHADERS {
-        total_psos += verify_shader_psos(&device, &root_sig, shader);
+        total_psos += verify_shader_psos(&device, &root_sig, &compute_root_sig, shader);
     }
     assert_eq!(
-        total_psos, 31,
-        "expected all 31 graphics PSOs across 27 AOT shaders (isolation_blend has 2 FS, optical_material has 4 FS, early_z_prepass is depth-only VS)"
+        total_psos, 32,
+        "expected all 32 PSOs across 28 AOT shaders (31 graphics + 1 compute canvas_cull)"
     );
 
     // 负向验证 1：即使本机开启 Windows 开发者模式，零售校验函数也必须严格拒收 BYPASS 哨兵。

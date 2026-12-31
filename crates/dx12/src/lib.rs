@@ -28,6 +28,8 @@ mod device_loss;
 #[cfg(windows)]
 mod device_pipeline;
 #[cfg(windows)]
+mod device_readback;
+#[cfg(windows)]
 mod device_transfer;
 #[cfg(windows)]
 mod heaps;
@@ -46,6 +48,8 @@ mod surface;
 mod tests;
 #[cfg(all(test, windows))]
 mod tests_regression;
+#[cfg(all(test, windows))]
+mod tests_uav_readback;
 
 pub use present_state::{
     DEFAULT_MAX_DIRTY_AREA_DEN, DEFAULT_MAX_DIRTY_AREA_NUM, DEFAULT_MAX_DIRTY_RECTS,

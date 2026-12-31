@@ -43,6 +43,11 @@ pub use accessibility::{
     RangeValue, ScrollGeometry, TableInfo, TableItemInfo, TextGeometry, role_control_type,
 };
 pub use assets::{FontAsset, TextAssetError, TextAssets};
+pub use gpu::infinite_canvas::{
+    CanvasCpuOracleResult, CanvasGpuCullReadback, CanvasGpuRenderStats, GPU_CANVAS_NODE_STRIDE,
+    InfiniteCanvasCamera, InfiniteCanvasGpuEngine, InfiniteCanvasNode, InfiniteCanvasScene,
+    MAX_CANVAS_NODES, SpatialChunkGrid,
+};
 pub use gpu::{
     EarlyZPolicy, EarlyZStats, ExternalSurfaceDraw, GpuContext, GpuRenderer, HighContrastColors,
     KawaseLevelPlan, MAX_EARLY_Z_OCCLUDERS, MAX_KAWASE_LEVELS, OpticalMaterialSpec,

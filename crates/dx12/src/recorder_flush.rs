@@ -3,8 +3,8 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_INDEX_BUFFER_VIEW, D3D12_RESOURCE_STATE_INDEX_BUFFER,
-    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATES,
-    D3D12_VERTEX_BUFFER_VIEW, ID3D12Resource,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+    D3D12_RESOURCE_STATES, D3D12_VERTEX_BUFFER_VIEW, ID3D12Resource,
 };
 use zenui_gpu::{TargetOpacityClass, TextureFormat, TextureId};
 
@@ -147,7 +147,9 @@ impl Dx12CommandRecorder {
             ));
         }
 
-        self.apply_merged_read_transitions(transitions);
+        if !self.apply_merged_read_transitions(transitions) {
+            return false;
+        }
 
         let Some(ref list) = self.cmd_list else {
             return false;
@@ -319,7 +321,9 @@ impl Dx12CommandRecorder {
                 ));
             }
         }
-        self.apply_merged_read_transitions(transitions);
+        if !self.apply_merged_read_transitions(transitions) {
+            return false;
+        }
 
         let Some(ref list) = self.cmd_list else {
             return false;
@@ -390,7 +394,8 @@ impl Dx12CommandRecorder {
         true
     }
 
-    /// 合并同一资源在本次绘制/派发中的全部只读需求状态（如同一 DEFAULT 缓冲同时充当 VB/CBV/SRV 时取按位或）。
+    /// 合并同一资源在本次绘制/派发中的全部只读需求状态（如同一 DEFAULT 缓冲同时充当 VB/CBV/SRV 时取按位或）；
+    /// 若同一资源同时出现 `UNORDERED_ACCESS` 与任意其他只读/写状态则直接判定读写冲突并中止本次绘制/派发。
     fn apply_merged_read_transitions(
         &mut self,
         transitions: Vec<(
@@ -399,7 +404,7 @@ impl Dx12CommandRecorder {
             D3D12_RESOURCE_STATES,
             bool,
         )>,
-    ) {
+    ) -> bool {
         let mut merged: Vec<(
             TrackedResourceKind,
             ID3D12Resource,
@@ -408,6 +413,14 @@ impl Dx12CommandRecorder {
         )> = Vec::with_capacity(transitions.len());
         for (kind, res, needed, fixed) in transitions {
             if let Some(existing) = merged.iter_mut().find(|(k, _, _, _)| *k == kind) {
+                if existing.2 == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                    || needed == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                {
+                    self.latch_invalid(
+                        "read-write hazard: storage buffer bound as UAV and another slot in the same draw/dispatch",
+                    );
+                    return false;
+                }
                 existing.2 |= needed;
             } else {
                 merged.push((kind, res, needed, fixed));
@@ -416,5 +429,6 @@ impl Dx12CommandRecorder {
         for (kind, res, needed, fixed) in merged {
             self.ensure_state(kind, &res, needed, fixed);
         }
+        true
     }
 }

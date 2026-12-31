@@ -4,18 +4,19 @@ use std::collections::HashMap;
 use std::ptr;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BLEND_DESC, D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CULL_MODE_NONE,
-    D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_FILL_MODE_SOLID,
+    D3D12_BLEND_DESC, D3D12_BUFFER_SRV, D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV,
+    D3D12_BUFFER_UAV_FLAG_RAW, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D12_CULL_MODE_NONE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_FILL_MODE_SOLID,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, D3D12_INPUT_ELEMENT_DESC, D3D12_INPUT_LAYOUT_DESC,
     D3D12_PIPELINE_STATE_FLAG_NONE, D3D12_RASTERIZER_DESC, D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, D3D12_SHADER_BYTECODE,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER,
-    D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_TEX2D_SRV, D3D12_TEX3D_SRV,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATES, D3D12_SHADER_BYTECODE, D3D12_SHADER_RESOURCE_VIEW_DESC,
+    D3D12_SHADER_RESOURCE_VIEW_DESC_0, D3D12_SRV_DIMENSION_BUFFER, D3D12_SRV_DIMENSION_TEXTURE2D,
+    D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_TEX2D_SRV, D3D12_TEX3D_SRV, D3D12_UAV_DIMENSION_BUFFER,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC_0, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
@@ -87,6 +88,11 @@ impl Dx12Device {
                 size_bytes: u32,
             },
             RawSrv {
+                resource: ID3D12Resource,
+                first_element: u64,
+                num_elements: u32,
+            },
+            RawUav {
                 resource: ID3D12Resource,
                 first_element: u64,
                 num_elements: u32,
@@ -258,6 +264,67 @@ impl Dx12Device {
                         is_fixed_state: buf.is_fixed_state,
                     });
                 }
+                (
+                    BindingSlotKind::StorageBuffer { min_size },
+                    BindSlotResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    },
+                ) => {
+                    let Some(buf) = st.buffers.get(&buffer.raw()) else {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!("unknown storage buffer id {}", buffer.raw()),
+                        });
+                    };
+                    if !buf.usage.contains(BufferUsages::STORAGE) || buf.is_fixed_state {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: String::from(
+                                "read-write storage buffer requires default-heap STORAGE usage",
+                            ),
+                        });
+                    }
+                    if !offset.is_multiple_of(u64::from(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT))
+                        || offset > buf.logical_size
+                    {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!(
+                                "storage buffer RAW UAV offset {offset} must be {D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT}-byte aligned and within {}",
+                                buf.logical_size
+                            ),
+                        });
+                    }
+                    let win = size.unwrap_or(buf.logical_size - offset);
+                    if win == 0
+                        || !win.is_multiple_of(4)
+                        || offset.checked_add(win).is_none_or(|e| e > buf.logical_size)
+                        || win < min_size
+                    {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!(
+                                "storage buffer UAV slice {offset}..+{win} invalid for size {} / min_size {min_size}",
+                                buf.logical_size
+                            ),
+                        });
+                    }
+                    let num_elements =
+                        u32::try_from(win / 4).map_err(|_| GpuError::InvalidDescriptor {
+                            message: String::from(
+                                "storage buffer RAW UAV element count exceeds u32",
+                            ),
+                        })?;
+                    resolved_table.push(ResolvedTableEntry::RawUav {
+                        resource: buf.resource.clone(),
+                        first_element: offset / 4,
+                        num_elements,
+                    });
+                    referenced_resources.push(BoundResourceRef {
+                        kind: TrackedResourceKind::Buffer(buffer),
+                        resource: buf.resource.clone(),
+                        needed_state: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        is_fixed_state: false,
+                    });
+                }
                 (BindingSlotKind::Texture2d { .. }, BindSlotResource::TextureView(view_id)) => {
                     let Some(view) = st.texture_views.get(&view_id.raw()) else {
                         return Err(GpuError::InvalidDescriptor {
@@ -400,6 +467,34 @@ impl Dx12Device {
                             self.inner
                                 .device
                                 .CreateShaderResourceView(&resource, Some(&srv), cpu);
+                        }
+                    }
+                    ResolvedTableEntry::RawUav {
+                        resource,
+                        first_element,
+                        num_elements,
+                    } => {
+                        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    FirstElement: first_element,
+                                    NumElements: num_elements,
+                                    StructureByteStride: 0,
+                                    CounterOffsetInBytes: 0,
+                                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                                },
+                            },
+                        };
+                        // SAFETY: 创建与 HLSL `RWByteAddressBuffer` 精确对齐的 RAW UAV。
+                        unsafe {
+                            self.inner.device.CreateUnorderedAccessView(
+                                &resource,
+                                None,
+                                Some(&uav),
+                                cpu,
+                            );
                         }
                     }
                     ResolvedTableEntry::Tex2dSrv {

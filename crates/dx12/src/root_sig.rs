@@ -15,13 +15,13 @@ use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
-    D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_ROOT_CONSTANTS,
-    D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER,
-    D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-    D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-    D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
-    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_VISIBILITY_ALL, D3D12SerializeRootSignature,
-    ID3D12Device, ID3D12RootSignature,
+    D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+    D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR,
+    D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
+    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT, D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    D3D12_SHADER_VISIBILITY_ALL, D3D12SerializeRootSignature, ID3D12Device, ID3D12RootSignature,
 };
 use zenui_gpu::{
     BindingSlotKind, GpuError, HLSL_SAMPLER_INDEX_BUFFER_SPACE, NAGA_SAMPLER_HEAP_CAPACITY,
@@ -82,6 +82,7 @@ impl Dx12BindSlotLayout {
                     ..
                 }
                 | BindingSlotKind::ReadOnlyStorageBuffer { .. }
+                | BindingSlotKind::StorageBuffer { .. }
                 | BindingSlotKind::Texture2d { .. }
                 | BindingSlotKind::Texture3d { .. } => table_entries.push(entry),
                 BindingSlotKind::Sampler => has_sampler = true,
@@ -144,6 +145,10 @@ pub(crate) fn layout_fingerprint(layout: &Dx12BindSlotLayout) -> [u8; 32] {
             }
             BindingSlotKind::ReadOnlyStorageBuffer { min_size } => {
                 buf.push(2);
+                buf.extend_from_slice(&min_size.to_le_bytes());
+            }
+            BindingSlotKind::StorageBuffer { min_size } => {
+                buf.push(6);
                 buf.extend_from_slice(&min_size.to_le_bytes());
             }
             BindingSlotKind::Texture2d { filterable } => {
@@ -284,6 +289,7 @@ impl RootSignatureCache {
                         BindingSlotKind::ReadOnlyStorageBuffer { .. }
                         | BindingSlotKind::Texture2d { .. }
                         | BindingSlotKind::Texture3d { .. } => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        BindingSlotKind::StorageBuffer { .. } => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
                         BindingSlotKind::Sampler => {
                             unreachable!("samplers excluded from table_entries")
                         }

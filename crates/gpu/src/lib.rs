@@ -17,6 +17,7 @@ mod handle;
 mod pipeline;
 mod shader_bundle;
 mod transient;
+mod validation;
 
 pub use adapter::{
     AcquireOutcome, AcquireStatus, BackendCapabilities, DEFAULT_MAX_NON_SAMPLER_BINDINGS,
@@ -68,6 +69,20 @@ pub use transient::{
     AliasingBarrier, BarrierResource, ResourceBarrier, ResourceState, TransientFirstUseOp,
     TransientHeapClass, TransientPoolStats, TransientResourceRole,
 };
+pub use validation::{
+    BufferBindingLimits, BufferCopyValidation, DynamicUboSpec, RenderPipelineLimits,
+    ValidatedTexMeta, ValidatedTextureTransfer, canonicalize_bind_slot_layout, mip_extent,
+    validate_buffer_binding, validate_buffer_descriptor, validate_compute_pipeline_common,
+    validate_copy_buffer_to_buffer, validate_copy_texture_region, validate_copy_texture_to_buffer,
+    validate_draw_indexed_bounds, validate_draw_ranges, validate_dynamic_offsets,
+    validate_index_buffer_binding, validate_readback_buffer, validate_readback_texture,
+    validate_render_pipeline_common, validate_root_constants_write, validate_scissor_rect,
+    validate_stage_upload_slice, validate_texture_descriptor, validate_texture_view_descriptor,
+    validate_vertex_buffer_binding, validate_viewport, validate_write_buffer,
+    validate_write_texture_region,
+};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod validation_tests;

@@ -17,10 +17,12 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CLEAR_FLAG_DEPTH, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, D3D12_VIEWPORT,
-    ID3D12CommandAllocator, ID3D12CommandList, ID3D12DescriptorHeap, ID3D12GraphicsCommandList,
-    ID3D12PipelineState, ID3D12Resource,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_UAV_BARRIER,
+    D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList, ID3D12DescriptorHeap,
+    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
 };
 use windows::core::Interface;
 use zenui_gpu::{
@@ -186,9 +188,11 @@ impl Dx12CommandBuffer {
         let mut st = device.inner.state.lock().expect("dx12 state lock");
         st.poll_retirements(completed);
 
-        // 检查是否有资源的设备权威状态（含录制期销毁资源的墓碑状态）与本命令列表 `first_state` 不一致，若是则生成前置修补屏障列表。
+        // 检查是否有资源的设备权威状态（含录制期销毁资源的墓碑状态）与本命令列表 `first_state` 不一致，
+        // 以及跨提交连续 `UNORDERED_ACCESS`（需显式 UAV 屏障避免前后 `ExecuteCommandLists` 并行重叠）。
         let mut fixup_specs: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
             Vec::new();
+        let mut fixup_uavs: Vec<ID3D12Resource> = Vec::new();
         for (kind, entry) in &payload.tracked {
             if entry.is_fixed_state {
                 continue;
@@ -205,16 +209,18 @@ impl Dx12CommandBuffer {
                     .map(|t| t.state)
                     .or_else(|| st.destroyed_texture_states.get(&id.raw()).copied()),
             };
-            if let Some(dev_state) = cur_dev_state
-                && dev_state != entry.first_state
-            {
-                fixup_specs.push((entry.resource.clone(), dev_state, entry.first_state));
+            if let Some(dev_state) = cur_dev_state {
+                if dev_state != entry.first_state {
+                    fixup_specs.push((entry.resource.clone(), dev_state, entry.first_state));
+                } else if dev_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                    fixup_uavs.push(entry.resource.clone());
+                }
             }
         }
 
         let mut fixup_alloc = None;
         let mut submit_lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
-        if !fixup_specs.is_empty() {
+        if !fixup_specs.is_empty() || !fixup_uavs.is_empty() {
             let alloc = st.acquire_command_allocator(&device.inner.device, completed)?;
             // SAFETY: 仅在命令列表成功创建后才构造并释放 `D3D12_RESOURCE_BARRIER`，杜绝错误早返泄漏 COM 引用。
             let fixup_list: ID3D12GraphicsCommandList = unsafe {
@@ -223,13 +229,30 @@ impl Dx12CommandBuffer {
                     .device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
                     .map_err(|e| map_win32_error("CreateCommandList(fixup)", e))?;
-                let barriers: Vec<D3D12_RESOURCE_BARRIER> = fixup_specs
-                    .iter()
-                    .map(|(res, before, after)| transition_barrier(res, *before, *after))
-                    .collect();
+                let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                    Vec::with_capacity(fixup_specs.len() + fixup_uavs.len());
+                for (res, before, after) in &fixup_specs {
+                    barriers.push(transition_barrier(res, *before, *after));
+                }
+                for res in &fixup_uavs {
+                    barriers.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                            }),
+                        },
+                    });
+                }
                 list.ResourceBarrier(&barriers);
-                for b in barriers {
-                    drop_transition_barrier(b);
+                for mut b in barriers {
+                    if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+                        std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                        std::mem::ManuallyDrop::drop(&mut b.Anonymous.UAV);
+                    } else {
+                        drop_transition_barrier(b);
+                    }
                 }
                 list.Close()
                     .map_err(|e| map_win32_error("CommandList::Close(fixup)", e))?;
@@ -530,6 +553,24 @@ impl Dx12CommandRecorder {
                     unsafe { emit_transition(list, &entry.resource, entry.current_state, needed) };
                 }
                 entry.current_state = needed;
+            } else if needed == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                && let Some(ref list) = self.cmd_list
+            {
+                let mut barriers = [D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(entry.resource.clone())),
+                        }),
+                    },
+                }];
+                // SAFETY: 命令列表打开且 `entry.resource` 有效；提交后显式释放 `ManuallyDrop` COM 引用杜绝泄漏。
+                unsafe {
+                    list.ResourceBarrier(&barriers);
+                    std::mem::ManuallyDrop::drop(&mut (*barriers[0].Anonymous.UAV).pResource);
+                    std::mem::ManuallyDrop::drop(&mut barriers[0].Anonymous.UAV);
+                }
             }
         } else {
             self.tracked.insert(

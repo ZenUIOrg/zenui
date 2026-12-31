@@ -276,6 +276,14 @@
         { "stage": "vertex", "name": "vs_early_z" }
       ],
       "samplers": []
+    },
+    {
+      "name": "canvas_cull",
+      "parts": ["canvas_cull.wgsl"],
+      "entry_points": [
+        { "stage": "compute", "name": "cs_cull" }
+      ],
+      "samplers": []
     }
   ]
 }

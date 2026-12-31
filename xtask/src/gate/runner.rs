@@ -159,6 +159,8 @@ pub fn classify_lane(package: &str, target: &str, _kind: &str) -> TestLane {
     match package {
         "zenui-windows"
         | "zenui-dx12"
+        | "zenui-metal"
+        | "zenui-vulkan"
         | "zenui-conformance"
         | "zenui-platform-tests"
         | "zenui-gallery" => TestLane::GpuUiaSerial,
