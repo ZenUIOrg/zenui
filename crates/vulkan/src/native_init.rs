@@ -36,6 +36,7 @@ pub(crate) struct VulkanInitHandles {
     pub(crate) max_vertex_attr_offset: u64,
     pub(crate) max_compute_workgroup_count: [u32; 3],
     pub(crate) max_viewport_dimensions: [u32; 2],
+    pub(crate) max_framebuffer_dimensions: [u32; 2],
     pub(crate) viewport_bounds_range: [f32; 2],
     pub(crate) independent_blend: bool,
     pub(crate) adapter_info: GpuAdapterInfo,
@@ -282,6 +283,10 @@ pub(crate) fn init_vulkan_device_handles(
     let max_vertex_attr_offset = u64::from(props.limits.max_vertex_input_attribute_offset);
     let max_compute_workgroup_count = props.limits.max_compute_work_group_count;
     let max_viewport_dimensions = props.limits.max_viewport_dimensions;
+    let max_framebuffer_dimensions = [
+        props.limits.max_framebuffer_width.max(1),
+        props.limits.max_framebuffer_height.max(1),
+    ];
     let viewport_bounds_range = props.limits.viewport_bounds_range;
     let adapter_info = GpuAdapterInfo {
         name: dev_name,
@@ -333,6 +338,7 @@ pub(crate) fn init_vulkan_device_handles(
         max_vertex_attr_offset,
         max_compute_workgroup_count,
         max_viewport_dimensions,
+        max_framebuffer_dimensions,
         viewport_bounds_range,
         independent_blend: base_feats.independent_blend != 0,
         adapter_info,

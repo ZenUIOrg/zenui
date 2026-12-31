@@ -115,6 +115,7 @@ struct VulkanDeviceInner {
     max_vertex_attr_offset: u64,
     max_compute_workgroup_count: [u32; 3],
     max_viewport_dimensions: [u32; 2],
+    max_framebuffer_dimensions: [u32; 2],
     viewport_bounds_range: [f32; 2],
     independent_blend: bool,
     adapter_info: GpuAdapterInfo,
@@ -230,6 +231,7 @@ impl VulkanDevice {
                 max_vertex_attr_offset: h.max_vertex_attr_offset,
                 max_compute_workgroup_count: h.max_compute_workgroup_count,
                 max_viewport_dimensions: h.max_viewport_dimensions,
+                max_framebuffer_dimensions: h.max_framebuffer_dimensions,
                 viewport_bounds_range: h.viewport_bounds_range,
                 independent_blend: h.independent_blend,
                 adapter_info: h.adapter_info,
@@ -318,6 +320,10 @@ impl VulkanDevice {
 
     pub(crate) fn max_viewport_dimensions(&self) -> [u32; 2] {
         self.inner.max_viewport_dimensions
+    }
+
+    pub(crate) fn max_framebuffer_dimensions(&self) -> [u32; 2] {
+        self.inner.max_framebuffer_dimensions
     }
 
     pub(crate) fn viewport_bounds_range(&self) -> [f32; 2] {

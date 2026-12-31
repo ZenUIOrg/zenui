@@ -255,11 +255,11 @@ fn wayland_negotiation_and_dmabuf_validation_degrade_safely() {
 #[test]
 fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
     use zenui_gpu::{
-        BarrierResource, BufferDescriptor, BufferUsages, ClearColor, ColorAttachment,
-        CommandRecorder, DeviceRequest, Extent3d, LiveResourceCounts, Origin3d, RenderBackend,
-        RenderDevice, RenderPassDescriptor, ResourceBarrier, TargetOpacityClass, TextureCopyOrigin,
-        TextureDataLayout, TextureDescriptor, TextureDimension, TextureUsages,
-        TextureViewDescriptor,
+        AliasingBarrier, BarrierResource, BufferDescriptor, BufferUsages, ClearColor,
+        ColorAttachment, CommandRecorder, DeviceRequest, Extent3d, LiveResourceCounts, Origin3d,
+        RenderBackend, RenderDevice, RenderPassDescriptor, ResourceBarrier, TargetOpacityClass,
+        TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureDimension, TextureUsages,
+        TextureViewDescriptor, TransientHeapClass,
     };
 
     let backend = crate::VulkanBackend::new();
@@ -425,6 +425,85 @@ fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
     let mip1_out = dev.readback_buffer(mip1_buf, 0, 8).expect("read mip1");
     assert_eq!(&mip1_out[..8], &mip1_src[..8]);
 
+    // 别名激活后写入 mip 1 再经 `clear_resource` 清零 mip 0，须保持 mip 1 完整且清除后同步到附件布局
+    let src2 = dev
+        .create_texture(&TextureDescriptor {
+            label: Some("vk mip1 copy src"),
+            size: Extent3d::d2(2, 2),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+        })
+        .expect("src2");
+    dev.write_texture_region(
+        TextureCopyOrigin {
+            texture: src2,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        &mip1_src,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 8,
+            rows_per_image: None,
+        },
+        Extent3d::d2(2, 2),
+    )
+    .expect("upload src2");
+    let mut rec_alias = dev.create_command_recorder(Some("vk alias multimip clear_resource"));
+    rec_alias.aliasing_barrier(&[AliasingBarrier {
+        before: None,
+        after: mip_tex,
+        heap_class: TransientHeapClass::RtDsTexturesOnly,
+        first_use: TransientFirstUseOp::Clear,
+    }]);
+    rec_alias.copy_texture_region(
+        TextureCopyOrigin {
+            texture: src2,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        TextureCopyOrigin {
+            texture: mip_tex,
+            mip_level: 1,
+            origin: Origin3d::ZERO,
+        },
+        Extent3d::d2(2, 2),
+    );
+    rec_alias.clear_resource(mip_view, ClearColor::WHITE);
+    rec_alias.resource_barrier(&[ResourceBarrier {
+        resource: BarrierResource::Texture(mip_tex),
+        before: ResourceState::RenderTarget,
+        after: ResourceState::ShaderResource,
+    }]);
+    rec_alias.copy_texture_to_buffer(
+        TextureCopyOrigin {
+            texture: mip_tex,
+            mip_level: 1,
+            origin: Origin3d::ZERO,
+        },
+        mip1_buf,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 256,
+            rows_per_image: None,
+        },
+        Extent3d::d2(2, 2),
+    );
+    dev.submit(dev.finish_recorder(rec_alias))
+        .expect("submit alias multimip");
+    let mip1_after_alias = dev
+        .readback_buffer(mip1_buf, 0, 8)
+        .expect("read mip1 alias");
+    assert_eq!(&mip1_after_alias[..8], &mip1_src[..8]);
+    let mip0_after_clear = dev
+        .readback_texture(mip_tex, Extent3d::d2(4, 4), TextureFormat::Rgba8Unorm)
+        .expect("read mip0 clear");
+    assert_eq!(mip0_after_clear.pixel_4(0, 0), Some([255, 255, 255, 255]));
+
+    dev.destroy_texture(src2);
     dev.destroy_buffer(mip1_buf);
     dev.destroy_texture_view(mip_view);
     dev.destroy_texture(mip_tex);

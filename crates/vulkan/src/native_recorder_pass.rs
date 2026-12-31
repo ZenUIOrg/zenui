@@ -251,11 +251,10 @@ impl VulkanCommandRecorder {
         let mut vk_color_atts = Vec::with_capacity(rp.color_atts.len());
         for att in &rp.color_atts {
             let img_obj = &att.view_obj.image;
-            let was_aliased = self.pending_aliasing_init.remove(&att.tex_id.raw());
-            // 多 mip 纹理的渲染视图仅覆盖 mip 0，若整图从 `UNDEFINED` 转换会丢弃 mip 1..N，故必须保留既有布局。
-            let old_layout = if matches!(att.load_op, LoadOp::Load)
-                || (!was_aliased && img_obj.meta.mip_levels > 1)
-            {
+            self.pending_aliasing_init.remove(&att.tex_id.raw());
+            // 多 mip 纹理的渲染视图仅覆盖 mip 0；别名屏障本身已完成首用 `UNDEFINED` 转换并更新 `local_layouts`，
+            // 因此只要 `mip_levels > 1` 均须走保留路径以防丢弃 mip 1..N。
+            let old_layout = if matches!(att.load_op, LoadOp::Load) || img_obj.meta.mip_levels > 1 {
                 self.layout_for_preserve(
                     att.tex_id,
                     img_obj,
@@ -301,10 +300,8 @@ impl VulkanCommandRecorder {
 
         let vk_depth_att = rp.depth_att.as_ref().map(|da| {
             let img_obj = &da.view_obj.image;
-            let was_aliased = self.pending_aliasing_init.remove(&da.tex_id.raw());
-            let old_layout = if matches!(da.load_op, LoadOp::Load)
-                || (!was_aliased && img_obj.meta.mip_levels > 1)
-            {
+            self.pending_aliasing_init.remove(&da.tex_id.raw());
+            let old_layout = if matches!(da.load_op, LoadOp::Load) || img_obj.meta.mip_levels > 1 {
                 self.layout_for_preserve(
                     da.tex_id,
                     img_obj,
@@ -571,8 +568,8 @@ impl VulkanCommandRecorder {
             }
         }
         let tex_id = view_obj.texture_id;
-        let was_aliased = self.pending_aliasing_init.remove(&tex_id.raw());
-        let prev_lay = if was_aliased || img_obj.meta.mip_levels == 1 {
+        self.pending_aliasing_init.remove(&tex_id.raw());
+        let prev_lay = if img_obj.meta.mip_levels == 1 {
             vk::ImageLayout::UNDEFINED
         } else {
             self.layout_for_preserve(tex_id, &img_obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -626,7 +623,26 @@ impl VulkanCommandRecorder {
                 );
             }
         }
-        self.set_local_layout(tex_id, img_obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        // 清除命令位于 `ALL_TRANSFER`/`TRANSFER_WRITE`，写后立即同步并归位附件布局，避免后续渲染目标屏障产生读写竞争。
+        let post_lay = if img_obj.meta.format.is_depth() {
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        };
+        self.transition_image(
+            cb,
+            &ImageTransitionParams {
+                image: img_obj.image,
+                aspect,
+                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                new_layout: post_lay,
+                src_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+                src_access: vk::AccessFlags2::TRANSFER_WRITE,
+                dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                dst_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+            },
+        );
+        self.set_local_layout(tex_id, img_obj, post_lay);
         self.kept_alive.push(VkPinnedResource::ImageView(view_obj));
     }
 

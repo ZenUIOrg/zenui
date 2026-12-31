@@ -447,9 +447,12 @@ impl CommandRecorder for VulkanCommandRecorder {
 
         let render_extent = render_extent.expect("non-empty pass has extent");
         let max_vp = self.device.max_viewport_dimensions();
-        if render_extent.width > max_vp[0] || render_extent.height > max_vp[1] {
+        let max_fb = self.device.max_framebuffer_dimensions();
+        let max_w = max_vp[0].min(max_fb[0]);
+        let max_h = max_vp[1].min(max_fb[1]);
+        if render_extent.width > max_w || render_extent.height > max_h {
             self.latch_invalid(format!(
-                "Vulkan render pass extent {}x{} exceeds maxViewportDimensions {max_vp:?}",
+                "Vulkan render pass extent {}x{} exceeds viewport/framebuffer limit {max_w}x{max_h}",
                 render_extent.width, render_extent.height
             ));
             return;
