@@ -39,6 +39,7 @@ use crate::device::{
 };
 use crate::recorder::TrackedResourceKind;
 use crate::root_sig::{Dx12BindSlotLayout, MAX_BIND_GROUPS, layout_fingerprint};
+use crate::{emit_startup_trace_span, startup_trace_enabled};
 
 impl Dx12Device {
     pub(crate) fn create_bind_group_impl(
@@ -812,8 +813,12 @@ impl Dx12Device {
 
         let pso_cache_name = compute_graphics_pso_name(&root_sig.hash, vs_dxil, ps_dxil, desc);
 
+        let trace = startup_trace_enabled();
+        let t_pso = trace.then(std::time::Instant::now);
+        let mut cache_hit = false;
         let pso_res = if let Some(ref mut lib) = st.pso_library {
             if let Some(hit) = lib.load_graphics_pso(&pso_cache_name, &pso_desc) {
+                cache_hit = true;
                 Ok(hit)
             } else {
                 // SAFETY: `pso_desc` 内部字节码、输入布局与根签名均在调用期间有效。
@@ -828,6 +833,11 @@ impl Dx12Device {
             unsafe { self.inner.device.CreateGraphicsPipelineState(&pso_desc) }
         };
         drop(std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature));
+        if let Some(t) = t_pso {
+            let label = desc.label.unwrap_or("<unnamed>");
+            let status = if cache_hit { "hit" } else { "miss" };
+            emit_startup_trace_span(&format!("pso_graphics({label}, {status})"), t.elapsed());
+        }
 
         let pso = pso_res.map_err(|e| map_win32_error("CreateGraphicsPipelineState", e))?;
         let raw = self.alloc_raw_id();
@@ -907,8 +917,12 @@ impl Dx12Device {
             ..Default::default()
         };
         let cache_name = compute_compute_pso_name(&root_sig.hash, cs_dxil);
+        let trace = startup_trace_enabled();
+        let t_pso = trace.then(std::time::Instant::now);
+        let mut cache_hit = false;
         let pso_res = if let Some(ref mut lib) = st.pso_library {
             if let Some(hit) = lib.load_compute_pso(&cache_name, &pso_desc) {
+                cache_hit = true;
                 Ok(hit)
             } else {
                 // SAFETY: `pso_desc` 内部字节码与根签名在调用期间有效。
@@ -923,6 +937,11 @@ impl Dx12Device {
             unsafe { self.inner.device.CreateComputePipelineState(&pso_desc) }
         };
         drop(std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature));
+        if let Some(t) = t_pso {
+            let label = desc.label.unwrap_or("<unnamed>");
+            let status = if cache_hit { "hit" } else { "miss" };
+            emit_startup_trace_span(&format!("pso_compute({label}, {status})"), t.elapsed());
+        }
 
         let pso = pso_res.map_err(|e| map_win32_error("CreateComputePipelineState", e))?;
         let raw = self.alloc_raw_id();

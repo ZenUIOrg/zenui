@@ -928,12 +928,15 @@ impl State {
         if !captured.is_empty() {
             self.commit_memo_links(memo, &captured);
         } else {
-            let (saved_direct_deps, saved_memo_gens) = self.snapshot_old_direct_deps(memo);
-            let (lifted, needs_deferred_lift) =
-                self.clean_frontier_lift_from(memo, &saved_direct_deps, None);
-            self.commit_memo_links(memo, &lifted);
-            if needs_deferred_lift {
-                self.push_pending_panic_lift(memo, saved_direct_deps, saved_memo_gens);
+            #[cfg(panic = "unwind")]
+            {
+                let (saved_direct_deps, saved_memo_gens) = self.snapshot_old_direct_deps(memo);
+                let (lifted, needs_deferred_lift) =
+                    self.clean_frontier_lift_from(memo, &saved_direct_deps, None);
+                self.commit_memo_links(memo, &lifted);
+                if needs_deferred_lift {
+                    self.push_pending_panic_lift(memo, saved_direct_deps, saved_memo_gens);
+                }
             }
         }
 
@@ -1069,14 +1072,25 @@ fn commit_eval_step(
 fn finish_outermost_resolve(state: &Rc<RefCell<State>>) {
     let (needs_lifts, needs_drain) = {
         let borrowed = state.borrow();
-        if !borrowed.reactive.stack.is_empty() || borrowed.reactive.draining_panic_lifts {
+        if !borrowed.reactive.stack.is_empty() || borrowed.reactive.is_draining_panic_lifts() {
             return;
         }
+        let has_lifts = {
+            #[cfg(panic = "unwind")]
+            {
+                !borrowed.reactive.pending_panic_lifts.is_empty()
+            }
+            #[cfg(not(panic = "unwind"))]
+            {
+                false
+            }
+        };
         (
-            !borrowed.reactive.pending_panic_lifts.is_empty(),
+            has_lifts,
             !borrowed.pending_disposals.is_empty() || !borrowed.pending_value_drops.is_empty(),
         )
     };
+    #[cfg(panic = "unwind")]
     if needs_lifts {
         super::panic_lift::drain_pending_panic_lifts(state);
     }
@@ -1084,7 +1098,7 @@ fn finish_outermost_resolve(state: &Rc<RefCell<State>>) {
         let still_needs_drain = {
             let borrowed = state.borrow();
             borrowed.reactive.stack.is_empty()
-                && !borrowed.reactive.draining_panic_lifts
+                && !borrowed.reactive.is_draining_panic_lifts()
                 && (!borrowed.pending_disposals.is_empty()
                     || !borrowed.pending_value_drops.is_empty())
         };

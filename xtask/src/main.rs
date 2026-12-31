@@ -2,6 +2,7 @@
 //!
 //! - `gate [--fast|--pr|--ci-mirror]`：本地高速门禁编排器，采用统一特征单次编译与
 //!   无头并发 ∥ GPU/UIA 串行双泳道调度；
+//! - `binary-size [--profile <name|all>] [--json]`：构建并解析可执行文件总字节数与 PE 节区占用；
 //! - `size-report`：读取 `cargo metadata` 与成员目录，报告生产文件行数热点、
 //!   按层分配的顶层集成测试目标与上限；
 //! - `check-architecture`：校验依赖边、unsafe 边界、文件与分层测试目标预算，并编译只依赖
@@ -18,6 +19,7 @@
 
 use std::process::ExitCode;
 
+mod binary_size;
 mod budgets;
 mod consumer;
 mod docs;
@@ -46,6 +48,7 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("gate") => gate::run(args.collect()),
+        Some("binary-size") => binary_size::run(args.collect()),
         Some("size-report") => size_report::run(),
         Some("check-architecture") => check_architecture(),
         Some("check-docs") => docs::run(args.next().as_deref() == Some("--warn")),
@@ -55,10 +58,10 @@ fn run() -> Result<(), String> {
             run_check_shaders(verify_dxc)
         }
         Some(other) => Err(format!(
-            "未知命令 `{other}`；可用命令：gate、size-report、check-architecture、check-docs、build-shaders、check-shaders"
+            "未知命令 `{other}`；可用命令：gate、binary-size、size-report、check-architecture、check-docs、build-shaders、check-shaders"
         )),
         None => Err(
-            "缺少命令；可用命令：gate、size-report、check-architecture、check-docs、build-shaders、check-shaders"
+            "缺少命令；可用命令：gate、binary-size、size-report、check-architecture、check-docs、build-shaders、check-shaders"
                 .to_owned(),
         ),
     }

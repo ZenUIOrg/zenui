@@ -46,6 +46,8 @@ pub struct CatalogSamplerSpec {
 pub struct CatalogShaderSpec {
     pub name: String,
     #[serde(default)]
+    pub windows_feature: Option<String>,
+    #[serde(default)]
     pub preamble: Option<String>,
     pub parts: Vec<String>,
     pub entry_points: Vec<CatalogEntryPoint>,

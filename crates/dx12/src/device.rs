@@ -571,8 +571,13 @@ pub struct Dx12Device {
 impl Dx12Device {
     /// 按 [`DeviceRequest`] 与可选磁盘 PSO 缓存配置创建原生 D3D12 设备。
     pub fn create(request: &DeviceRequest, options: &Dx12DeviceOptions) -> Result<Self, GpuError> {
+        let trace = crate::startup_trace_enabled();
+        let t_total = trace.then(Instant::now);
+        let t_stage = trace.then(Instant::now);
         let selected = select_and_create_device(request)?;
+        crate::finish_startup_span("select_adapter", t_stage);
 
+        let t_stage = trace.then(Instant::now);
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             Priority: 0,
@@ -619,8 +624,12 @@ impl Dx12Device {
             false,
             0,
         )?;
+        crate::finish_startup_span("create_queue_and_heaps", t_stage);
+        let t_stage = trace.then(Instant::now);
         let sampler_state = GlobalSamplerState::new(&selected.device, &cbv_srv_pool)?;
+        crate::finish_startup_span("init_sampler_table", t_stage);
 
+        let t_stage = trace.then(Instant::now);
         let lib_key = PsoCacheKey {
             adapter_luid: selected.hardware_ids.adapter_luid,
             vendor_id: selected.hardware_ids.vendor_id,
@@ -644,6 +653,8 @@ impl Dx12Device {
         } else {
             None
         };
+        crate::finish_startup_span("open_pso_library", t_stage);
+        crate::finish_startup_span("create_total", t_total);
 
         let epoch = DeviceEpoch::new(NEXT_DEVICE_EPOCH.fetch_add(1, Ordering::Relaxed))
             .expect("device epoch non-zero");

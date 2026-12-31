@@ -10,9 +10,11 @@ rust-version.workspace = true
 description = "Win32 host with a DX12 surface for ZenUI presentation snapshots"
 
 [features]
-default = ["complex-scripts"]
-# 转发 `zenui-render/complex-scripts` 复杂文字整形能力。
+default = []
+# 转发 `zenui-render/complex-scripts` 复杂文字整形与内置词典分词能力（默认关闭）。
 complex-scripts = ["zenui-render/complex-scripts"]
+# 转发 `zenui-render/shadow-blur-gl10` 纯 GL10 阴影回退着色器（默认关闭，仅用于等价测试）。
+shadow-blur-gl10 = ["zenui-render/shadow-blur-gl10"]
 
 [dependencies]
 # 文本资产类型跨平台转发；模板在非 Windows 上也要能加载并校验资产。

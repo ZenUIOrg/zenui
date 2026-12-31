@@ -75,3 +75,29 @@ pub use pso_cache::Dx12PipelineLibrary;
 pub use recorder::{Dx12CommandBuffer, Dx12CommandRecorder};
 #[cfg(windows)]
 pub use surface::{Dx12Surface, Dx12SurfaceFrame, PresentOutcome};
+
+/// 环境变量 `ZENUI_STARTUP_TRACE` 设置时返回 `true`（未设置时仅一次原子读，零开销）。
+#[cfg(windows)]
+#[inline]
+pub(crate) fn startup_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ZENUI_STARTUP_TRACE").is_some())
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+pub(crate) fn emit_startup_trace_span(stage: &str, elapsed: std::time::Duration) {
+    eprintln!(
+        "[zenui-dx12] {stage}: {:.2}ms",
+        elapsed.as_secs_f64() * 1000.0
+    );
+}
+
+#[cfg(windows)]
+#[inline]
+pub(crate) fn finish_startup_span(stage: &str, started: Option<std::time::Instant>) {
+    if let Some(t) = started {
+        emit_startup_trace_span(stage, t.elapsed());
+    }
+}

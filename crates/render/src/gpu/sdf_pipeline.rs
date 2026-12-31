@@ -519,6 +519,11 @@ impl SdfPipelines {
         let caps = device.capabilities();
         let use_spandrel_lut =
             caps.r16_float_linear_filtering && caps.max_texture_dimension_3d >= SPANDREL_LUT_UV_DIM;
+        #[cfg(all(target_os = "windows", not(feature = "shadow-blur-gl10")))]
+        assert!(
+            use_spandrel_lut,
+            "Windows D3D12 Tier-2 must support R16Float 3D linear filtering for Spandrel LUT; enable `shadow-blur-gl10` for pure GL10 fallback"
+        );
         Self::new_with_spandrel_mode(device, format, use_spandrel_lut)
     }
 

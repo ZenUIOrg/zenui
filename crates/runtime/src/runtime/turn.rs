@@ -491,7 +491,7 @@ impl Runtime {
         // 该行在 `FieldDepTable` 中已驻留的全部观察字段。Todo Store 的提交在
         // `finish_transaction` 里同步应用，这里跳过以免重复。
         let state_rc = self.state.clone();
-        let todo_store = state_rc.borrow().todo_store.id();
+        let todo_store = state_rc.borrow().todo_store_id();
         let pending = Rc::clone(&state_rc.borrow().pending);
         {
             let mut pending = pending.borrow_mut();
@@ -507,7 +507,7 @@ impl Runtime {
                 if !changes.membership.is_empty() {
                     state.pending_quarantine_stores.insert(store);
                 }
-                if store == todo_store {
+                if Some(store) == todo_store {
                     updated.clear();
                     continue;
                 }

@@ -269,6 +269,9 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Test (default-off complex-scripts)
+        run: cargo test -p zenui-render --test renderer_probes --test scene --locked
+
   # Clippy 的平台无关 owner；Windows 的编译检查仍由 windows-lint 承担。
   clippy:
     name: clippy (blacksmith-4vcpu-ubuntu-2604)
@@ -561,6 +564,11 @@ jobs:
               cargo test -p zenui-windows -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --doc --locked -- --test-threads=1
               cargo test -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --lib --locked -- --test-threads=1
               cargo test -p zenui-windows -p zenui-dx12 -p zenui-render -p zenui-conformance -p zenui-platform-tests --examples --no-run --locked
+              # 可选 feature 专项回归：验证 `complex-scripts` CJK 词典分词与 `shadow-blur-gl10` 32-PSO / LUT↔GL10 等价性。
+              cargo test -p zenui-render --features complex-scripts,shadow-blur-gl10 --lib --locked -- --test-threads=1 gpu_spandrel_lut_and_gl10_fallback
+              cargo test -p zenui-render --features complex-scripts --test renderer_probes --test scene --locked -- --test-threads=1
+              cargo test -p zenui-windows --features complex-scripts,shadow-blur-gl10 --lib --locked -- --test-threads=1 d3d12_loads_all_28_aot_shaders
+              cargo test -p zenui-windows --features complex-scripts --test hidden_smoke --locked -- --test-threads=1 double_click_uses_the_dictionary_word_boundaries_for_cjk
     env:
       CARGO_TERM_COLOR: always
       CARGO_TARGET_DIR: ${{ github.workspace }}/target

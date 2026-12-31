@@ -53,6 +53,7 @@
     },
     {
       "name": "sdf_shadow_blur_gl10",
+      "windows_feature": "shadow-blur-gl10",
       "parts": ["sdf_common.wgsl", "sdf_shadow_blur_gl10_hook.wgsl", "sdf_shadow_blur.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_shadow" },

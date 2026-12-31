@@ -5,6 +5,7 @@
 
 use std::any::Any;
 use std::fmt;
+#[cfg(panic = "unwind")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// 一次被运行时捕获的用户闭包 panic。
@@ -60,6 +61,7 @@ impl std::error::Error for PanicInfo {}
 /// payload 的 `Drop` 同样是用户代码，若它 panic，会由第二层 unwind 边界
 /// 收敛，不会从本函数逃逸。containment 依赖 `panic = "unwind"` 构建；
 /// `panic = "abort"` 下进程直接终止，不承诺恢复。
+#[cfg(panic = "unwind")]
 pub fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, PanicInfo> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(value) => Ok(value),
@@ -67,6 +69,14 @@ pub fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, PanicInfo> {
     }
 }
 
+/// `panic = "abort"` 下用户闭包 panic 直接终止进程，不再生成 unwind 捕获或载荷析构代码。
+#[cfg(not(panic = "unwind"))]
+#[inline]
+pub fn catch_panic<R>(f: impl FnOnce() -> R) -> Result<R, PanicInfo> {
+    Ok(f())
+}
+
+#[cfg(panic = "unwind")]
 #[cold]
 #[inline(never)]
 fn finish_panic_payload(payload: Box<dyn Any + Send>) -> PanicInfo {
@@ -83,6 +93,7 @@ fn finish_panic_payload(payload: Box<dyn Any + Send>) -> PanicInfo {
 /// 保存，直接遗忘。病态的 `Drop` 因此最多泄漏两份 payload（`Drop` panic 时
 /// 主 payload 的 `Box` 分配无法回收，次级 payload 被遗忘），不能突破
 /// containment。
+#[cfg(panic = "unwind")]
 fn dispose_payload(payload: Box<dyn Any + Send>) {
     if let Err(secondary) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
         std::mem::forget(secondary);

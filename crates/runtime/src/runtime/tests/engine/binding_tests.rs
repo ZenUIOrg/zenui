@@ -2895,15 +2895,17 @@ fn equal_store_writes_do_not_bump_field_or_row_dependencies() {
     let window = app.show("main").expect("show the window");
     app.click_label("seed").expect("seed the row");
     let (id, row, runtime, store) = {
-        let state = app.state.borrow();
-        let row = state.todo_store.ids()[0];
-        let id = state.todo_store.key_of(row).expect("todo row");
-        (id, row, state.id, state.todo_store.id())
+        let mut state = app.state.borrow_mut();
+        let runtime = state.id;
+        let todo = state.ensure_todo_store();
+        let row = todo.ids()[0];
+        let id = todo.key_of(row).expect("todo row");
+        (id, row, runtime, todo.id())
     };
     assert!(app.texts().iter().any(|text| text == "row"));
 
     let (view_key, store_key) = crate::context::install(&app.state, || {
-        let model = app.state.borrow().todo_store.clone();
+        let model = app.state.borrow_mut().ensure_todo_store().clone();
         let view: crate::store::Field<String> =
             crate::store::RowStoreField::field(&model, row, crate::store::TITLE_FIELD);
         let store = crate::store::Store::new();
@@ -3568,10 +3570,9 @@ fn a_faulting_for_source_keeps_the_committed_projection() {
             source.id as usize
         };
         // 修复 b 的键，并在同一帧让源失效：失败帧不能把拟议行集变成已提交顺序。
-        let b = state.todo_store.ids()[1];
-        state
-            .todo_store
-            .update(b, |row| row.title = String::from("bb"))
+        let todo = state.ensure_todo_store().clone();
+        let b = todo.ids()[1];
+        todo.update(b, |row| row.title = String::from("bb"))
             .expect("heal b");
         state.reactive.memos_hot[memo_id].set_disposed(true);
         state.detach_source_consumers(crate::reactive::compact_dep::CompactDep::memo(

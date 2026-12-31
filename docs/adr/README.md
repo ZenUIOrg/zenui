@@ -24,7 +24,7 @@
 | [0017](0017-device-loss-recovery.md) | Device loss is signal-classified and recovered with bounded attempts | superseded-in-part | 2026-11-25 | superseded by [0098](0098-dxgi-flip-sequential-dirty-rects-and-low-latency-frame-pacing.md) |
 | [0018](0018-application-session-and-quit.md) | 应用会话按显式策略结束，不依赖最后一个窗口的隐式退出 | accepted | 2026-11-24 | - |
 | [0019](0019-text-edit-origin-and-revision.md) | Text edit lineage classifies settlements, stale values and external resets | accepted | 2026-11-26 | supersedes [0014](0014-text-edit-history.md) |
-| [0020](0020-application-segmentation-data.md) | Application segmentation data enters Parley through its dictionary provider | accepted | 2026-11-26 | - |
+| [0020](0020-application-segmentation-data.md) | Application segmentation data enters Parley through its dictionary provider | superseded-in-part | 2026-11-26 | superseded by [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) |
 | [0021](0021-text-assets-contract.md) | Text assets are validated at cache construction and default to no system fallback | accepted | 2026-11-26 | - |
 | [0022](0022-system-preferences.md) | System preferences are host inputs for high contrast and text scale | superseded-in-part | 2026-11-26 | superseded by [0073](0073-style-engine-is-a-css-cascade.md) |
 | [0026](0026-published-presentation-updates-and-deltas.md) | ADR-0026: Published presentation updates and renderer-side delta application | accepted | 2026-11-27 | - |
@@ -77,7 +77,7 @@
 | [0073](0073-style-engine-is-a-css-cascade.md) | 样式引擎按 CSS 级联建模，Tailwind 是前端 | accepted | 2026-12-06 | supersedes [0022](0022-system-preferences.md), [0045](0045-design-tokens-and-theming.md), [0060](0060-grid-and-size-conditions.md), [0067](0067-bounded-relation-conditions-and-skin-as-data.md), [0069](0069-condition-stacking.md), [0070](0070-shadcn-theme-roles-and-oklch.md), [0072](0072-high-contrast-state-fills.md) |
 | [0074](0074-cascade-order-follows-tailwind.md) | 级联顺序取自 Tailwind v4.3.5 | accepted | 2026-12-06 | supersedes [0066](0066-unstyled-primitives-and-part-model.md), [0068](0068-shadcn-skin-crate-and-second-public-path.md) |
 | [0075](0075-box-model-and-css-defaults.md) | 盒模型与 CSS 默认值 | accepted | 2026-12-06 | - |
-| [0076](0076-authoring-surfaces-and-css-text.md) | 作者面：运行时 class、开放属性、CSS 文本与作用域样式表 | accepted | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md) |
+| [0076](0076-authoring-surfaces-and-css-text.md) | 作者面：运行时 class、开放属性、CSS 文本与作用域样式表 | superseded-in-part | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md); superseded by [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) |
 | [0077](0077-paint-groups-and-transform-aware-hit-testing.md) | 绘制组、变换后的几何消费者与层叠上下文 | superseded-in-part | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md); superseded by [0087](0087-unified-wgsl-render-graph-for-filters-and-effects.md) |
 | [0078](0078-incremental-emit-and-damage-closed-encode.md) | 增量发射与损伤闭合编码 | accepted | 2026-12-06 | supersedes [0042](0042-incremental-presentation-contract.md) |
 | [0079](0079-motion-on-computed-values.md) | 计算值上的动效与布局过渡 | accepted | 2026-12-06 | supersedes [0052](0052-renderer-owned-motion-and-paint-effects.md) |
@@ -103,6 +103,7 @@
 | [0099](0099-reactive-engine-v2-push-pull-tarjan-scc-and-soa-arenas.md) | 响应式内核 2.0：6 态 Push-Pull、Tarjan 原子 SCC 与安全 SoA 存储 | accepted | 2026-12-27 | supersedes [0036](0036-user-closure-panic-containment.md), [0037](0037-data-positions-read-sources-and-once.md) |
 | [0100](0100-scrollbar-drag-fast-path-and-pointer-consumption.md) | 滚动条 thumb 拖动输入快路径、客户区 `WM_POINTER*` 消费与流式批处理预算 | accepted | 2026-12-28 | supersedes [0010](0010-scroll-is-presentation-state.md) |
 | [0101](0101-text-caret-hittest-and-multiclick-semantics.md) | 文本光标指标、垂直优先命中与多击选段契约 | accepted | 2026-12-30 | supersedes [0051](0051-text-editor-model.md) |
+| [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) | 默认关闭按需重型特性、分级发布 Profile 与 D3D12 阴影 LUT 默认化 | accepted | 2026-12-31 | supersedes [0020](0020-application-segmentation-data.md), [0076](0076-authoring-surfaces-and-css-text.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |
