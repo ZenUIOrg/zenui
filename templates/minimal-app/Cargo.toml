@@ -63,3 +63,31 @@ opt-level = "s"
 opt-level = "s"
 [profile.release.package.zenui-windows]
 opt-level = "s"
+
+[profile.release-dist]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+[profile.release-size]
+inherits = "release-dist"
+opt-level = "s"
+
+[profile.release-size.package.vello_common]
+opt-level = 3
+[profile.release-size.package.fearless_simd]
+opt-level = 3
+[profile.release-size.package.kurbo]
+opt-level = 3
+[profile.release-size.package.taffy]
+opt-level = 3
+[profile.release-size.package.harfrust]
+opt-level = 3
+[profile.release-size.package.skrifa]
+opt-level = 3
+
+[profile.release-abort]
+inherits = "release-size"
+panic = "abort"

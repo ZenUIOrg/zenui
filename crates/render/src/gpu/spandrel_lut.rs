@@ -843,7 +843,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "shadow-blur-gl10"))]
     #[test]
     fn gpu_spandrel_lut_and_gl10_fallback_match_within_1_lsb_and_zero_live_resources() {
         use crate::gpu::PlatformBackend;
@@ -997,6 +997,94 @@ mod tests {
             max_diff <= 1,
             "hardware 3D R16Float LUT and pure-GL10 fallback must agree within 1 LSB everywhere, got max_diff={max_diff}"
         );
+        assert_eq!(
+            device.live_resource_counts(),
+            LiveResourceCounts::ZERO,
+            "SpandrelLutGpu and SdfPipelines must leave zero live resources on drop"
+        );
+    }
+
+    #[cfg(all(windows, not(feature = "shadow-blur-gl10")))]
+    #[test]
+    fn gpu_spandrel_lut_renders_blur_shadows_with_zero_live_resources() {
+        use crate::gpu::PlatformBackend;
+        use crate::gpu::sdf_pipeline::{
+            SdfBatchBuffers, SdfPassTarget, SdfPipelines, ShadowInstance, ShadowKind,
+        };
+        use zenui_gpu::{
+            ClearColor, DeviceRequest, LiveResourceCounts, RenderBackend, TargetOpacityClass,
+        };
+
+        let Ok(device) =
+            PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+        else {
+            return;
+        };
+        let w = 128u32;
+        let h = 96u32;
+        let fmt = TextureFormat::Rgba8Unorm;
+        let mut batches = SdfBatchBuffers::default();
+        batches.push_shadow_to(
+            SdfPassTarget::Pre,
+            ShadowInstance {
+                kind: ShadowKind::Blur,
+                is_inset: false,
+                shadow_bounds: [20.0, 20.0, 88.0, 72.0],
+                clip_rect: [0.0, 0.0, w as f32, h as f32],
+                cutout_bounds: [20.0, 16.0, 88.0, 68.0],
+                cutout_radii: [12.0; 4],
+                color: [0.0, 0.0, 0.0, 0.65],
+                params: [6.0, 23.0, 0.0, 0.0],
+                shadow_radii: [12.0; 4],
+                clip_chain: [0; 4],
+            },
+        );
+        let tex = device
+            .create_texture(&TextureDescriptor::d2(
+                Some("spandrel lut target"),
+                w,
+                h,
+                fmt,
+                TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            ))
+            .expect("target tex");
+        let view = device
+            .create_texture_view(tex, &TextureViewDescriptor::default())
+            .expect("target view");
+        let mut pipes = SdfPipelines::new(&device, fmt);
+        assert!(pipes.use_spandrel_lut(), "Windows D3D12 uses Spandrel LUT");
+        pipes.upload_frame((w, h), [255, 255, 255, 255], None, false, &batches);
+        let empty_atlas = crate::gpu::sdf_atlas::SdfMaskAtlas::new();
+        let empty_images = std::collections::HashMap::new();
+        let mut rec = device.create_command_recorder(Some("spandrel lut"));
+        pipes.encode_runs(
+            &mut rec,
+            view,
+            TargetOpacityClass::OpaqueScanout,
+            Some(ClearColor::from_premul_rgba8([255, 255, 255, 255])),
+            &batches.pre_runs,
+            &empty_atlas,
+            &empty_images,
+            None,
+            None,
+        );
+        let cmd = device.finish_recorder(rec);
+        device.submit(cmd).expect("submit spandrel lut");
+        let rb = device
+            .readback_texture(tex, Extent3d::d2(w, h), fmt)
+            .expect("readback");
+        let mut non_white = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                if rb.pixel_4(x, y).expect("pixel") != [255, 255, 255, 255] {
+                    non_white += 1;
+                }
+            }
+        }
+        assert!(non_white > 100, "expected shadow pixels, got {non_white}");
+        drop(pipes);
+        device.destroy_texture_view(view);
+        device.destroy_texture(tex);
         assert_eq!(
             device.live_resource_counts(),
             LiveResourceCounts::ZERO,

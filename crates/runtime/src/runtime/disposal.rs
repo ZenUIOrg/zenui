@@ -33,7 +33,7 @@ impl Drop for DisposingGuard {
 pub(crate) fn drain_disposals(state: &Rc<RefCell<State>>) {
     {
         let borrowed = state.borrow();
-        if !borrowed.reactive.stack.is_empty() || borrowed.reactive.draining_panic_lifts {
+        if !borrowed.reactive.stack.is_empty() || borrowed.reactive.is_draining_panic_lifts() {
             return;
         }
     }
@@ -74,7 +74,7 @@ pub(super) fn drop_pending_values(state: &Rc<RefCell<State>>) {
     let has_values = {
         let borrowed = state.borrow();
         borrowed.reactive.stack.is_empty()
-            && !borrowed.reactive.draining_panic_lifts
+            && !borrowed.reactive.is_draining_panic_lifts()
             && !borrowed.pending_value_drops.is_empty()
     };
     if !has_values {

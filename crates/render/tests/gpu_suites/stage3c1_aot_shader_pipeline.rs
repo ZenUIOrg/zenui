@@ -90,10 +90,16 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 
 #[test]
 fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
+    let expected_shaders = if aot_shaders::HAS_SHADOW_BLUR_GL10 {
+        aot_shaders::TOTAL_CATALOG_SHADERS
+    } else {
+        aot_shaders::TOTAL_CATALOG_SHADERS - 1
+    };
     assert_eq!(
         aot_shaders::ALL_SHADERS.len(),
-        28,
-        "expected all 28 production AOT shaders"
+        expected_shaders,
+        "expected {expected_shaders} embedded production AOT shaders (has_gl10={})",
+        aot_shaders::HAS_SHADOW_BLUR_GL10
     );
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -249,9 +255,16 @@ fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         );
     }
 
+    let expected_dxil = if aot_shaders::HAS_SHADOW_BLUR_GL10 {
+        58
+    } else {
+        56
+    };
     assert_eq!(
-        total_dxil, 58,
-        "28 shaders have 58 total VS+FS+CS DXIL entries (including vertex-only early_z_prepass and compute canvas_cull)"
+        total_dxil,
+        expected_dxil,
+        "expected {expected_dxil} embedded VS+FS+CS DXIL entries (has_gl10={})",
+        aot_shaders::HAS_SHADOW_BLUR_GL10
     );
     assert!(
         total_sampler_heaps >= 10,

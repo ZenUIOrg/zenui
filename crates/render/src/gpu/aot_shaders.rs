@@ -80,6 +80,15 @@ const fn sha(hex: &[u8; 64]) -> [u8; 32] {
 pub const BUNDLE_SHA256: [u8; 32] =
     sha(b"c9664bea710ab81fad3e16653e783da02b8f99071235bd515b175f79576549c9");
 
+/// 离线 AOT 目录登记的生产着色器总数（不受 Windows 可选 feature 裁剪影响）。
+pub const TOTAL_CATALOG_SHADERS: usize = 28;
+
+/// 当前构建是否嵌入纯 GL10 高斯阴影回退着色器（非 Windows 始终启用；Windows 需开启 `shadow-blur-gl10`）。
+pub const HAS_SHADOW_BLUR_GL10: bool = cfg!(any(
+    not(target_os = "windows"),
+    feature = "shadow-blur-gl10"
+));
+
 /// 单个阶段 DXIL 入口的离线字节码与完整性元数据。
 #[derive(Clone, Copy, Debug)]
 pub struct AotDxilEntry {
@@ -788,6 +797,7 @@ pub const SDF_QUAD_DASHED: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `sdf_shadow_blur_gl10`。
+#[cfg(any(not(target_os = "windows"), feature = "shadow-blur-gl10"))]
 pub const SDF_SHADOW_BLUR_GL10: AotShaderEntry = AotShaderEntry {
     name: "sdf_shadow_blur_gl10",
     wgsl_sha256: sha(b"507d0c8e2115a13b03f7f455f036148ee1465d272cf65454abea5ca618431073"),
@@ -1065,6 +1075,7 @@ pub const ALL_SHADERS: &[&AotShaderEntry] = &[
     &SDF_QUAD,
     &SDF_QUAD_AFFINE,
     &SDF_QUAD_DASHED,
+    #[cfg(any(not(target_os = "windows"), feature = "shadow-blur-gl10"))]
     &SDF_SHADOW_BLUR_GL10,
     &SDF_SHADOW_BLUR_LUT,
     &SDF_SHADOW_RING,

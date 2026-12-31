@@ -31,12 +31,13 @@ fn assert_quiescent_invariants(state: &State, ctx: &str) {
         r.pending_field_reclaims.is_empty(),
         "{ctx}: pending_field_reclaims non-empty"
     );
+    #[cfg(panic = "unwind")]
     assert!(
         r.pending_panic_lifts.is_empty(),
         "{ctx}: pending_panic_lifts non-empty"
     );
     assert!(
-        !r.draining_panic_lifts,
+        !r.is_draining_panic_lifts(),
         "{ctx}: draining_panic_lifts leaked"
     );
 

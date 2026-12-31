@@ -1059,11 +1059,11 @@ impl crate::runtime::State {
         row: zenui_core::model::RowId,
         field: zenui_core::model::FieldId,
     ) {
-        let todo = if store == self.todo_store.id() {
-            self.todo_store.key_of(row).map(|todo| todo.key())
-        } else {
-            None
-        };
+        let todo = self
+            .todo_store_ref()
+            .filter(|todo_store| store == todo_store.id())
+            .and_then(|todo_store| todo_store.key_of(row))
+            .map(|todo| todo.key());
         let key = crate::node::FieldKey::new(self.id, store, Some(row), field, todo);
         self.note_field_write_attempt(key);
     }

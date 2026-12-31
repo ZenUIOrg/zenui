@@ -17,6 +17,7 @@ use vello_common::kurbo::{Affine, Diagonal2, Rect as KurboRect};
 use vello_cpu::{Pixmap, RenderContext, Resources};
 use zenui_test_support::TUFFY;
 
+#[cfg(feature = "complex-scripts")]
 #[test]
 fn complex_script_dictionary_changes_word_boundaries() {
     let mut analysis = parley_engine::Analysis::default();
@@ -35,6 +36,28 @@ fn complex_script_dictionary_changes_word_boundaries() {
         boundaries,
         [true, false, true, false, true, false],
         "the compiled dictionary splits the six CJK characters into three words"
+    );
+}
+
+#[cfg(not(feature = "complex-scripts"))]
+#[test]
+fn default_without_complex_scripts_falls_back_to_per_char_cjk_boundaries() {
+    let mut analysis = parley_engine::Analysis::default();
+    parley_engine::Analyzer::new().analyze(
+        "中文文本测试",
+        &parley_engine::AnalysisOptions::default(),
+        &mut analysis,
+        &parley_engine::AnalysisDataSources::default(),
+    );
+    let boundaries: Vec<_> = analysis
+        .char_info()
+        .iter()
+        .map(|info| info.is_word_boundary())
+        .collect();
+    assert_eq!(
+        boundaries,
+        [true, true, true, true, true, true],
+        "without compiled dictionaries Parley WB999 treats each CJK character as a word boundary"
     );
 }
 

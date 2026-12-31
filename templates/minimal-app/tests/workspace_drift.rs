@@ -137,11 +137,13 @@ fn release_profile_matches_the_root_workspace() {
     };
     let template = normalized(Path::new("Cargo.toml"));
     let root_manifest = normalized(&root.join("Cargo.toml"));
-    assert_eq!(
-        profiles(&template, "release"),
-        profiles(&root_manifest, "release"),
-        "templates/minimal-app release profile drifted from the root workspace"
-    );
+    for family in ["release", "release-dist", "release-size", "release-abort"] {
+        assert_eq!(
+            profiles(&template, family),
+            profiles(&root_manifest, family),
+            "templates/minimal-app {family} profile drifted from the root workspace"
+        );
+    }
 }
 
 #[test]

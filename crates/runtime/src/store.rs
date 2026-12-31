@@ -201,17 +201,21 @@ impl Store {
 
     /// 行身份对应的业务键；行已删除时返回 `None`。
     pub fn key_of(self, row: RowId) -> Option<TodoId> {
-        with_state_of(self.runtime, |state| state.todo_store.key_of(row))
+        with_state_of(self.runtime, |state| {
+            state.todo_store_ref().and_then(|store| store.key_of(row))
+        })
     }
 
     /// 业务键当前对应的行身份；键不在 Store 中时返回 `None`。
     pub fn row_id(self, id: TodoId) -> Option<RowId> {
-        with_state_of(self.runtime, |state| state.todo_store.id_of_key(id))
+        with_state_of(self.runtime, |state| {
+            state.todo_store_ref().and_then(|store| store.id_of_key(id))
+        })
     }
 
     /// 运行时持有的模型 Store 句柄；只在 SDK 内部用于 `For` 的行解析。
     pub(crate) fn model_store(self) -> ModelStore<TodoRow> {
-        with_state_of(self.runtime, |state| state.todo_store.clone())
+        with_state_of(self.runtime, |state| state.ensure_todo_store().clone())
     }
 
     /// 当前过滤结果是否为空。
@@ -229,7 +233,8 @@ impl Store {
     /// 业务键在构造时解析为行身份；删除并以同一标题重建后，旧句柄读到 `Missing`。
     pub fn title(self, id: TodoId) -> Field<String> {
         let (store, row) = with_state_of(self.runtime, |state| {
-            (state.todo_store.id(), state.todo_store.id_of_key(id))
+            let todo = state.ensure_todo_store();
+            (todo.id(), todo.id_of_key(id))
         });
         Field::from_key(FieldKey::new(
             self.runtime,
@@ -251,7 +256,8 @@ impl Store {
     /// 当前线程未安装该句柄所属的 runtime 时 panic（调用契约错误）。
     pub fn completed(self, id: TodoId) -> Field<bool> {
         let (store, row) = with_state_of(self.runtime, |state| {
-            (state.todo_store.id(), state.todo_store.id_of_key(id))
+            let todo = state.ensure_todo_store();
+            (todo.id(), todo.id_of_key(id))
         });
         Field::from_key(FieldKey::new(
             self.runtime,
@@ -496,11 +502,11 @@ impl<R: ModelRow> RowStoreField<R> for ModelStore<R> {
             state.register_store_reader(store, crate::runtime::StoreReader::of(self.clone()));
             // Todo 行经 `RowView::field` 与 `Store::title` 必须得到同一个键，
             // 否则两条 accessor 路径的写入失效互不相通。
-            let todo = if store == state.todo_store.id() {
-                state.todo_store.key_of(row).map(|todo| todo.0)
-            } else {
-                None
-            };
+            let todo = state
+                .todo_store_ref()
+                .filter(|todo_store| store == todo_store.id())
+                .and_then(|todo_store| todo_store.key_of(row))
+                .map(|todo| todo.0);
             (state.id, store, todo)
         });
         // 直接持有 Store 的调用方没有 `For` 的 attach 路径；字段句柄本身
@@ -626,11 +632,14 @@ impl crate::runtime::State {
     pub(crate) fn store_rows(&mut self, filter: Filter) -> RowSet {
         let id = filter_id(filter);
         let slot = filter_slot(filter) as usize;
-        let membership = self
-            .todo_store
-            .membership_revision(id)
-            .expect("the Todo filter is registered");
-        let order = self.todo_store.order_revision();
+        let (membership, order) = {
+            let todo_store = self.ensure_todo_store();
+            let membership = todo_store
+                .membership_revision(id)
+                .expect("the Todo filter is registered");
+            let order = todo_store.order_revision();
+            (membership, order)
+        };
         if let Some(cached) = &self.rowset_cache[slot]
             && cached.membership == membership
             && cached.order == order
@@ -645,18 +654,20 @@ impl crate::runtime::State {
         self.store_counters.query_evals += 1;
         // 旧 QueryCache 对空过滤不扫描，非空过滤扫描全部存活行；
         // `row_visits` 保持“本次重建访问的行数”，而不是结果行数。
-        let empty = self
-            .todo_store
-            .filter_is_empty(id)
-            .expect("the Todo filter is registered");
-        let set = self
-            .todo_store
-            .rowset_from_filter(id)
-            .expect("the Todo filter is registered");
+        let (empty, set, total_rows) = {
+            let todo_store = self.ensure_todo_store();
+            let empty = todo_store
+                .filter_is_empty(id)
+                .expect("the Todo filter is registered");
+            let set = todo_store
+                .rowset_from_filter(id)
+                .expect("the Todo filter is registered");
+            (empty, set, todo_store.len() as u64)
+        };
         if !empty {
             self.store_counters.cache_builds += 1;
             self.store_counters.id_materializations += 1;
-            self.store_counters.row_visits += self.todo_store.len() as u64;
+            self.store_counters.row_visits += total_rows;
         }
         self.rowset_cache[slot] = Some(CachedRowSet {
             membership,
@@ -671,16 +682,19 @@ impl crate::runtime::State {
     }
 
     pub(crate) fn store_keys(&mut self, filter: Filter) -> Vec<TodoId> {
-        self.store_rows(filter)
-            .ids()
+        let rows = self.store_rows(filter);
+        let Some(todo_store) = self.todo_store_ref() else {
+            return Vec::new();
+        };
+        rows.ids()
             .iter()
-            .filter_map(|row| self.todo_store.key_of(*row))
+            .filter_map(|row| todo_store.key_of(*row))
             .collect()
     }
 
     pub(crate) fn store_is_empty(&mut self, filter: Filter) -> bool {
         let empty = self
-            .todo_store
+            .ensure_todo_store()
             .filter_is_empty(filter_id(filter))
             .expect("the Todo filter is registered");
         if self.phase == Phase::Memo {
@@ -751,7 +765,8 @@ impl crate::runtime::State {
             return Err(error);
         }
 
-        let store = self.todo_store.clone();
+        let store = self.ensure_todo_store().clone();
+        let store_id = store.id();
         let mut next_key = self.next_todo_key;
         let mut log = WriteLog::default();
         let outcome = store.transaction(|tx| {
@@ -767,8 +782,8 @@ impl crate::runtime::State {
                 // 文本编辑器用尝试代数区分“写了旧值”和“没有写”。仅对存在观察者的
                 // 字段记录尝试，避免插入大量未挂载行时污染字段历史表。
                 for (id, field) in log.fields {
-                    if let Some(row) = self.todo_store.id_of_key(id) {
-                        self.note_field_write(self.todo_store.id(), row, field);
+                    if let Some(row) = store.id_of_key(id) {
+                        self.note_field_write(store_id, row, field);
                     }
                 }
                 self.store_counters.commits += 1;
@@ -798,7 +813,9 @@ impl crate::runtime::State {
             return;
         }
         let runtime = self.id;
-        let store = self.todo_store.id();
+        let store = self
+            .todo_store_id()
+            .expect("apply_commit runs after todo store initialization");
         let mut coarse_rows = false;
         for row in &changes.inserted {
             coarse_rows = true;
@@ -847,7 +864,10 @@ impl crate::runtime::State {
         }
         self.queue_row_purge(&purged);
         for (row, field) in &changes.fields {
-            if let Some(key) = self.todo_store.key_of(*row) {
+            if let Some(key) = self
+                .todo_store_ref()
+                .and_then(|todo_store| todo_store.key_of(*row))
+            {
                 self.bump_field_if_observed(FieldKey::new(
                     runtime,
                     store,
@@ -992,5 +1012,42 @@ impl<T: 'static> zenui_view::IntoHandlerPayload for WriteOp<T> {
             Ok(()) => zenui_view::HandlerOutcome::Ok,
             Err(error) => zenui_view::HandlerOutcome::Err(error.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod lazy_todo_store_tests {
+    use super::*;
+    use crate::Runtime;
+
+    #[test]
+    fn runtime_new_leaves_todo_store_unallocated_until_accessed() {
+        let app = Runtime::new();
+        assert!(
+            app.state.borrow().todo_store_ref().is_none(),
+            "Runtime::new must not allocate TodoRow store eagerly"
+        );
+        assert_eq!(
+            app.storage_report().store_readers,
+            0,
+            "fresh non-Todo Runtime must register zero store readers"
+        );
+
+        let empty = crate::context::install(&app.state, || {
+            let store = Store::new();
+            assert_eq!(store.row_id(TodoId::from_key(RowKey::from_raw(1))), None);
+            assert!(app.state.borrow().todo_store_ref().is_none());
+            store.is_empty(Filter::All)
+        });
+        assert!(empty);
+        assert!(
+            app.state.borrow().todo_store_ref().is_some(),
+            "first Store query lazily allocates TodoRow store"
+        );
+        assert_eq!(
+            app.storage_report().store_readers,
+            1,
+            "lazy initialization registers the Todo store reader"
+        );
     }
 }

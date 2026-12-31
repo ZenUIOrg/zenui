@@ -616,9 +616,17 @@ fn d3d12_loads_all_28_aot_shaders_32_psos_and_rejects_bypass_signature() {
     for shader in aot_shaders::ALL_SHADERS {
         total_psos += verify_shader_psos(&device, &root_sig, &compute_root_sig, shader);
     }
+    let expected_psos = if aot_shaders::HAS_SHADOW_BLUR_GL10 {
+        32
+    } else {
+        31
+    };
     assert_eq!(
-        total_psos, 32,
-        "expected all 32 PSOs across 28 AOT shaders (31 graphics + 1 compute canvas_cull)"
+        total_psos,
+        expected_psos,
+        "expected {expected_psos} PSOs across {} embedded AOT shaders (has_gl10={})",
+        aot_shaders::ALL_SHADERS.len(),
+        aot_shaders::HAS_SHADOW_BLUR_GL10
     );
 
     // 负向验证 1：即使本机开启 Windows 开发者模式，零售校验函数也必须严格拒收 BYPASS 哨兵。

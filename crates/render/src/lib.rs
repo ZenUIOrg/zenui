@@ -38,6 +38,12 @@ mod paint;
 mod scene;
 mod text;
 
+/// 当前构建是否编入了 Parley 内置复杂脚本与 CJK 词典分词数据（`complex-scripts` feature）。
+#[must_use]
+pub const fn has_compiled_complex_scripts() -> bool {
+    cfg!(feature = "complex-scripts")
+}
+
 pub use accessibility::{
     AccessibilitySnapshot, AccessibleNode, ControlType, GridInfo, GridItemInfo, LiveRegion,
     RangeValue, ScrollGeometry, TableInfo, TableItemInfo, TextGeometry, role_control_type,

@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-11-26
+superseded_by: [0102]
 ---
 
 # Application segmentation data enters Parley through its dictionary provider

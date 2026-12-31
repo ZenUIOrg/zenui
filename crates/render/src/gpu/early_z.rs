@@ -581,12 +581,15 @@ impl EarlyZPipeline {
         view
     }
 
-    fn ensure_pass2_pipelines(&mut self, sdf: &SdfPipelines, steps: &[(u16, SdfDrawRun)]) -> bool {
+    fn ensure_pass2_pipelines(
+        &mut self,
+        sdf: &mut SdfPipelines,
+        steps: &[(u16, SdfDrawRun)],
+    ) -> bool {
         let vp_bgl = sdf.viewport_bg_layout();
         let atlas_bgl = sdf.atlas_bgl();
         let slug_bgl = sdf.slug_bgl();
         let layer_bgl = sdf.layer_bgl();
-        let spandrel_bgl = sdf.spandrel_bgl();
         for (_, run) in steps {
             match run {
                 SdfDrawRun::Quads { kind, range } if range.start < range.end => {
@@ -616,7 +619,7 @@ impl EarlyZPipeline {
                 }
                 SdfDrawRun::Shadows { kind, range } if range.start < range.end => {
                     let bgl = (*kind == ShadowKind::Blur && sdf.use_spandrel_lut())
-                        .then_some(spandrel_bgl)
+                        .then(|| sdf.ensure_spandrel_lut())
                         .flatten();
                     let slot = match kind {
                         ShadowKind::Ring => &mut self.p2_shadow_ring,
@@ -709,7 +712,7 @@ impl EarlyZPipeline {
     /// 预确保本帧 Pass 2 所需的全部深度测试管线就绪；若任一必备管线（如双源 LCD 深度管线）无法创建则返回 `false` 以无缝回退标准路径。
     pub(super) fn prepare_pass2_pipelines(
         &mut self,
-        sdf: &SdfPipelines,
+        sdf: &mut SdfPipelines,
         plan: &EarlyZPlan,
     ) -> bool {
         self.ensure_pass2_pipelines(sdf, &plan.pass2_steps)
@@ -720,7 +723,7 @@ impl EarlyZPipeline {
     pub(super) fn encode<R: CommandRecorder>(
         &mut self,
         recorder: &mut R,
-        sdf: &SdfPipelines,
+        sdf: &mut SdfPipelines,
         plan: &EarlyZPlan,
         target_view: TextureViewId,
         target_tex_size: (u32, u32),

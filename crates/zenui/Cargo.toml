@@ -20,8 +20,9 @@ zenui-style.workspace = true
 zenui-ui.workspace = true
 
 [features]
-default = ["dynamic-class"]
-# 转发 `zenui-runtime/dynamic-class`；纯静态 `class="..."` / `recipe!` 应用可关闭以裁剪运行期 Tailwind 编译器。
+default = []
+# 转发 `zenui-runtime/dynamic-class`；默认关闭以移除运行期 Tailwind 编译器符号，
+# 仅在应用使用运行期动态字符串 `class={Signal<String>}` 时按需启用。
 dynamic-class = ["zenui-runtime/dynamic-class"]
 
 [dev-dependencies]

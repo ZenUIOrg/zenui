@@ -42,11 +42,18 @@ cargo run --profile dev-ui -p zenui-gallery --bin zenui-gallery
 cargo run -p xtask --features shaders --locked -- check-shaders
 ```
 
-涉及示例与探针时运行对应命令：
+涉及示例与探针时运行对应命令（内置 CJK 词典分词探针需显式启用 `complex-scripts`）：
 
 ```sh,ignore
 cargo test -p zenui-core --example syntax_model_shapes
 cargo test -p zenui-render --test renderer_probes
+cargo test -p zenui-render --features complex-scripts --test renderer_probes
+```
+
+量测最小模板在不同发布 profile 下的 PE 体积与节区占用：
+
+```sh,ignore
+cargo run -p xtask --locked -- binary-size --profile all
 ```
 
 这些检查验证实际的格式、类型和单元行为；`check-docs` 校验文档链接、索引可达性、ADR/验收元数据、架构表、代码块标记与注释引用。它不引入编号台账，也不要求每个 PR 都有文档 diff。修改模板时，同时运行[模板说明](templates/minimal-app/README.md)中 `## 检查` 的命令。

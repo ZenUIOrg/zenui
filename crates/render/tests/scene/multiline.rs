@@ -527,24 +527,51 @@ fn word_boundaries_follow_the_scene_segmentation_for_latin_and_cjk() {
     assert_eq!(scene.word_before(node(2), 8), Some(6));
     assert_eq!(scene.word_after(node(2), 8), Some(11));
     assert_eq!(
-        scene.word_after(node(2), 11),
-        Some(14),
-        "Ctrl+Right from a word end skips the whitespace"
+        scene.word_after(node(2), 5),
+        Some(11),
+        "Ctrl+Right from a Latin word end skips the whitespace to the next Latin word end"
     );
     assert_eq!(scene.word_before(node(2), 6), Some(0));
     assert_eq!(scene.word_before(node(2), 0), None);
     assert_eq!(scene.word_after(node(2), 16), None);
 
-    // 中文使用同一份分词语料：编译词典把四个字切成两个词。
-    assert_eq!(scene.word_range(node(2), 12), Some((12, 14)));
-    assert_eq!(scene.word_range(node(2), 15), Some((14, 16)));
-    assert_eq!(scene.word_before(node(2), 14), Some(12));
-    assert_eq!(scene.word_after(node(2), 14), Some(16));
-    assert_eq!(
-        scene.word_range(node(2), 16),
-        Some((14, 16)),
-        "the document end selects the last word"
-    );
+    #[cfg(feature = "complex-scripts")]
+    {
+        assert_eq!(
+            scene.word_after(node(2), 11),
+            Some(14),
+            "Ctrl+Right from a word end skips the whitespace"
+        );
+        // 中文使用同一份分词语料：编译词典把四个字切成两个词。
+        assert_eq!(scene.word_range(node(2), 12), Some((12, 14)));
+        assert_eq!(scene.word_range(node(2), 15), Some((14, 16)));
+        assert_eq!(scene.word_before(node(2), 14), Some(12));
+        assert_eq!(scene.word_after(node(2), 14), Some(16));
+        assert_eq!(
+            scene.word_range(node(2), 16),
+            Some((14, 16)),
+            "the document end selects the last word"
+        );
+    }
+
+    #[cfg(not(feature = "complex-scripts"))]
+    {
+        // 未编入内置词典时，Parley 按 WB999 将每个汉字独立成词边界。
+        assert_eq!(
+            scene.word_after(node(2), 11),
+            Some(13),
+            "Ctrl+Right without compiled dictionaries advances to the first CJK character"
+        );
+        assert_eq!(scene.word_range(node(2), 12), Some((12, 13)));
+        assert_eq!(scene.word_range(node(2), 15), Some((15, 16)));
+        assert_eq!(scene.word_before(node(2), 14), Some(13));
+        assert_eq!(scene.word_after(node(2), 14), Some(15));
+        assert_eq!(
+            scene.word_range(node(2), 16),
+            Some((15, 16)),
+            "the document end selects the last CJK character"
+        );
+    }
 }
 
 #[test]

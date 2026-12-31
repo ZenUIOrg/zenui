@@ -794,7 +794,7 @@ impl GpuRenderer {
         };
 
         if let Some(ez_plan) = early_z_plan {
-            let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
+            let sdf = self.sdf_pipelines.as_mut().expect("sdf initialized");
             let ez = self
                 .early_z
                 .get_or_insert_with(|| early_z::EarlyZPipeline::new(&self.backend, gpu_fmt));

@@ -902,7 +902,9 @@ pub(crate) struct State {
     /// 这里。每次非 turn 刷新开始时清空，避免旧的旁路错误留给下一次刷新。
     refresh_errors: Vec<MountError>,
     /// Todo 是通用行模型的第一个实例化；行身份与业务键都由它维护。
-    pub(crate) todo_store: zenui_core::model::Store<TodoRow>,
+    /// 仅在应用首次访问 [`crate::store::Store`] 时惰性构造，避免非 Todo 应用在
+    /// `Runtime::new()` 中预分配行表与读取器。
+    pub(crate) todo_store: Option<Box<zenui_core::model::Store<TodoRow>>>,
     /// 按 `StoreId` 注册的通用行读取器；`Field<T>` 读取与删除行失效都经它。
     pub(crate) store_readers: BTreeMap<StoreId, StoreReader>,
     /// 业务键种子；只在事务成功提交后推进，失败的事务不消耗键。

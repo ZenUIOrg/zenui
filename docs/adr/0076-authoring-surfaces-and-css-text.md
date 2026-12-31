@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-06
 supersedes: [0067]
+superseded_by: [0102]
 ---
 
 # 作者面：运行时 class、开放属性、CSS 文本与作用域样式表

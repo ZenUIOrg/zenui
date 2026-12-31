@@ -10,9 +10,14 @@ rust-version.workspace = true
 description = "Platform-neutral Taffy/Parley scene construction for ZenUI presentation snapshots"
 
 [features]
-default = ["complex-scripts", "system-fonts"]
-# 启用阿拉伯/印度/东南亚等复杂文字整形与 ICU 正规化表（约 3.65 MB）；默认开启以保证全语种完整度。
+default = ["system-fonts"]
+# 启用阿拉伯/印度/东南亚与 CJK 词典分词及 ICU 正规化表（约 3.65 MiB）；默认关闭，
+# 仅在需要内置多语种词典分词或复杂脚本整形时按需开启（外部仍可经 `DictionaryProvider` 注入语料）。
 complex-scripts = ["parley/complex-scripts"]
+# 在 Windows D3D12 平台上额外嵌入纯 GL10 高斯模糊阴影回退着色器（约 173 KiB DXIL）；
+# D3D12 Tier-2 与 WARP 均保证支持 `R16Float` 3D Spandrel LUT，默认关闭以节省二进制体积，
+# 仅在执行 LUT↔GL10 像素等价测试或显式验证回退管线时开启。
+shadow-blur-gl10 = []
 # 启用 parley/fontique 默认系统字体后端（Windows 下会静态链接 `dwrite.dll`）；
 # Windows 宿主 `zenui-windows` 可关闭本 feature 并注入动态按需 `LoadLibraryExW("dwrite.dll")` 提供器，
 # 让拉丁启动页零 `dwrite.dll` 导入，同时保留非拉丁/特殊字体族的完整系统回退能力。

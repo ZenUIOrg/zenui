@@ -587,6 +587,18 @@ fn generate_aot_rust_module(
     out.push_str(&format!(
         "pub const BUNDLE_SHA256: [u8; 32] =\n    {bundle_expr};\n\n"
     ));
+    out.push_str("/// 离线 AOT 目录登记的生产着色器总数（不受 Windows 可选 feature 裁剪影响）。\n");
+    out.push_str(&format!(
+        "pub const TOTAL_CATALOG_SHADERS: usize = {};\n\n",
+        manifest.shaders.len()
+    ));
+    out.push_str(
+        "/// 当前构建是否嵌入纯 GL10 高斯阴影回退着色器（非 Windows 始终启用；Windows 需开启 `shadow-blur-gl10`）。\n",
+    );
+    out.push_str("pub const HAS_SHADOW_BLUR_GL10: bool = cfg!(any(\n");
+    out.push_str("    not(target_os = \"windows\"),\n");
+    out.push_str("    feature = \"shadow-blur-gl10\"\n");
+    out.push_str("));\n\n");
 
     out.push_str("/// 单个阶段 DXIL 入口的离线字节码与完整性元数据。\n");
     out.push_str("#[derive(Clone, Copy, Debug)]\n");
@@ -674,13 +686,14 @@ fn generate_aot_rust_module(
     out.push_str("    }\n");
     out.push_str("}\n\n");
 
-    let mut const_names = Vec::with_capacity(manifest.shaders.len());
+    let mut const_entries: Vec<(String, Option<String>)> =
+        Vec::with_capacity(manifest.shaders.len());
     for rec in &manifest.shaders {
         let spec = spec_by_name
             .get(rec.name.as_str())
             .ok_or_else(|| format!("目录缺少着色器 `{}`", rec.name))?;
         let const_name = rec.name.to_ascii_uppercase();
-        const_names.push(const_name.clone());
+        const_entries.push((const_name.clone(), spec.windows_feature.clone()));
 
         let wgsl_sha = format_sha_expr(&rec.wgsl_sha256)?;
         let art_sha = format_sha_expr(&rec.artifact_sha256)?;
@@ -700,6 +713,11 @@ fn generate_aot_rust_module(
         };
 
         out.push_str(&format!("/// 离线 AOT 着色器 `{}`。\n", rec.name));
+        if let Some(feat) = &spec.windows_feature {
+            out.push_str(&format!(
+                "#[cfg(any(not(target_os = \"windows\"), feature = {feat:?}))]\n"
+            ));
+        }
         out.push_str(&format!(
             "pub const {const_name}: AotShaderEntry = AotShaderEntry {{\n"
         ));
@@ -756,7 +774,12 @@ fn generate_aot_rust_module(
 
     out.push_str("/// 全部离线 AOT 生产着色器条目表（按逻辑名排序）。\n");
     out.push_str("pub const ALL_SHADERS: &[&AotShaderEntry] = &[\n");
-    for name in &const_names {
+    for (name, windows_feature) in &const_entries {
+        if let Some(feat) = windows_feature {
+            out.push_str(&format!(
+                "    #[cfg(any(not(target_os = \"windows\"), feature = {feat:?}))]\n"
+            ));
+        }
         out.push_str(&format!("    &{name},\n"));
     }
     out.push_str("];\n");

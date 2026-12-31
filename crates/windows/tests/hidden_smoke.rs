@@ -4359,11 +4359,20 @@ fn double_click_uses_the_dictionary_word_boundaries_for_cjk() {
     host.pump().expect("process the first click");
     post_click(&host, point, scale);
     host.pump().expect("process the double click");
-    assert_eq!(
-        word_edit(&host, node).1,
-        Some((11, 13)),
-        "double-click selects 你好, not the whole CJK run"
-    );
+    if zenui_render::has_compiled_complex_scripts() {
+        assert_eq!(
+            word_edit(&host, node).1,
+            Some((11, 13)),
+            "double-click selects 你好, not the whole CJK run"
+        );
+    } else {
+        // 未编入内置词典时，Parley 按 WB999 将单字“好”视为独立词。
+        assert_eq!(
+            word_edit(&host, node).1,
+            Some((12, 13)),
+            "without compiled dictionaries double-click selects the single CJK character 好"
+        );
+    }
 
     post_close(&host);
     host.run().expect("process the close");

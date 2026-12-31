@@ -710,9 +710,7 @@ impl State {
     }
 
     pub(super) fn new(source: crate::clock::ClockSource) -> Self {
-        let todo_store = zenui_core::model::Store::new(crate::store::todo_schema());
-        let mut store_readers = BTreeMap::new();
-        store_readers.insert(todo_store.id(), StoreReader::of(todo_store.clone()));
+        let store_readers = BTreeMap::new();
         let mut owners = BTreeMap::new();
         owners.insert(
             0,
@@ -763,7 +761,7 @@ impl State {
             outgoing_staging_owners: Vec::new(),
             subtree_structure: element_ref::SubtreeStructureState::default(),
             refresh_errors: Vec::new(),
-            todo_store: todo_store.clone(),
+            todo_store: None,
             store_readers,
             next_todo_key: 1,
             rowset_cache: [None, None, None],
@@ -1752,6 +1750,29 @@ impl State {
     /// 登记一个通用行 Store 的类型擦除读取器；同一 Store 重复登记覆盖。
     pub(crate) fn register_store_reader(&mut self, store: StoreId, reader: StoreReader) {
         self.store_readers.insert(store, reader);
+    }
+
+    /// 若内置 Todo Store 已惰性初始化，返回其 [`StoreId`]；未触及过时零分配返回 `None`。
+    #[inline]
+    pub(crate) fn todo_store_id(&self) -> Option<StoreId> {
+        self.todo_store.as_ref().map(|store| store.id())
+    }
+
+    /// 若内置 Todo Store 已惰性初始化，返回其只读借用；未触及过时不触发分配。
+    #[inline]
+    pub(crate) fn todo_store_ref(&self) -> Option<&zenui_core::model::Store<TodoRow>> {
+        self.todo_store.as_deref()
+    }
+
+    /// 惰性构造内置 Todo Store 并登记其读取器，供 [`crate::store::Store`] 首次访问时使用。
+    pub(crate) fn ensure_todo_store(&mut self) -> &zenui_core::model::Store<TodoRow> {
+        if self.todo_store.is_none() {
+            let store = zenui_core::model::Store::new(crate::store::todo_schema());
+            self.store_readers
+                .insert(store.id(), StoreReader::of(store.clone()));
+            self.todo_store = Some(Box::new(store));
+        }
+        self.todo_store.as_deref().expect("todo store initialized")
     }
 
     /// 回收已释放 Store 的读取器条目。

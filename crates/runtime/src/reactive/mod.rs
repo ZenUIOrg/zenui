@@ -15,6 +15,7 @@ pub(crate) mod consumer_arena;
 pub(crate) mod engine;
 pub(crate) mod graph;
 pub(crate) mod link_arena;
+#[cfg(panic = "unwind")]
 pub(crate) mod panic_lift;
 pub(crate) mod value_slot;
 

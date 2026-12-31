@@ -106,6 +106,7 @@ impl Host {
             ),
             None => None,
         };
+        visibility::trace_startup("open:text_assets_validated");
         // primary 由宿主实现首次打开；已打开时只聚焦。
         runtime.show(primary).map_err(HostError::Open)?;
         // primary 的首次挂载属于它自己的 turn。
@@ -139,6 +140,7 @@ impl Host {
         install_loss_callback(&device, &loss, 1);
         let (init_w, init_h) = client_size(hwnd)?;
         let dcomp = DCompWindowState::new(hwnd, init_w, init_h)?;
+        visibility::trace_startup("open:dcomp_init");
         let prefer_flip_sequential = config.visible && !adapter_is_warp;
         let initial_surface_cfg = resolve_window_surface_config(
             &device,
@@ -151,12 +153,14 @@ impl Host {
         let (backdrop_surface, backdrop_config, surface, surface_config) =
             create_window_surfaces(&device, &dcomp, initial_surface_cfg, prefer_flip_sequential)
                 .map_err(SurfaceInitError::into_host_error)?;
+        visibility::trace_startup("open:swapchain_created");
         let format = surface_config.working_target_format();
         let target = target_config(format, surface_config.width, surface_config.height)?;
         let renderer = GpuRenderer::from_backend_device(device.clone(), target);
         visibility::trace_startup("open:surfaces_configured");
         let theme_light = zenui_style::theme::Theme::light();
         let theme_dark = zenui_style::theme::Theme::dark();
+        visibility::trace_startup("open:theme_init");
 
         // worker 只向当前存在的一个 HWND 投递一条合并后的消息；runtime 访问留在
         // UI 线程，关闭标志阻止宿主析构后的迟到投递。

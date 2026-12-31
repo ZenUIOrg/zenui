@@ -542,6 +542,7 @@ impl SccEntry {
 /// 当无环 `Memo` 在未捕获任何追踪依赖前 panic，且其旧依赖闭包触及尚未 `Clean`（或待复提）的上游
 /// `Memo` 时，先按当前已知干净前沿提交临时 `Link32` 保持 `I-STATE`，待整个求值栈排空后再按
 /// 两阶段结算上游并基于当轮最终前沿重写 `Link32`。
+#[cfg(panic = "unwind")]
 #[derive(Clone, Debug)]
 pub(crate) struct PendingPanicLift {
     pub(crate) memo: u32,
@@ -605,10 +606,15 @@ pub(crate) struct ReactiveGraph {
     pub(crate) pending_field_reclaims: Vec<u32>,
     pub(crate) push_stack: Vec<u32>,
     pub(crate) resolved_deps_scratch: Vec<(CompactDep, u64)>,
+    #[cfg(panic = "unwind")]
     pub(crate) lift_seen: Vec<u32>,
+    #[cfg(panic = "unwind")]
     pub(crate) lift_stamp: u32,
+    #[cfg(panic = "unwind")]
     pub(crate) lift_stack: Vec<u32>,
+    #[cfg(panic = "unwind")]
     pub(crate) pending_panic_lifts: Vec<PendingPanicLift>,
+    #[cfg(panic = "unwind")]
     pub(crate) draining_panic_lifts: bool,
 }
 
@@ -658,10 +664,15 @@ impl ReactiveGraph {
             pending_field_reclaims: Vec::new(),
             push_stack: Vec::new(),
             resolved_deps_scratch: Vec::new(),
+            #[cfg(panic = "unwind")]
             lift_seen: Vec::new(),
+            #[cfg(panic = "unwind")]
             lift_stamp: 0,
+            #[cfg(panic = "unwind")]
             lift_stack: Vec::new(),
+            #[cfg(panic = "unwind")]
             pending_panic_lifts: Vec::new(),
+            #[cfg(panic = "unwind")]
             draining_panic_lifts: false,
         }
     }
@@ -1020,18 +1031,41 @@ impl ReactiveGraph {
         }
     }
 
+    /// 当前是否正处于延迟 panic 前沿复提阶段（`panic = "abort"` 下恒为 `false`）。
+    #[inline]
+    pub(crate) const fn is_draining_panic_lifts(&self) -> bool {
+        #[cfg(panic = "unwind")]
+        {
+            self.draining_panic_lifts
+        }
+        #[cfg(not(panic = "unwind"))]
+        {
+            false
+        }
+    }
+
     /// 仅当全部执行栈、未提交依赖缓冲与延迟 panic 前沿复提均已排空（图处于静默点）时
     /// 才回收待释放字段槽，避免嵌套求值、SCC 成员提交或两阶段复提尚未完成时触发提前回收或 ID 复用别名。
     #[inline]
     pub(crate) fn is_quiescent(&self) -> bool {
+        let lifts_clear = {
+            #[cfg(panic = "unwind")]
+            {
+                self.pending_panic_lifts.is_empty() && !self.draining_panic_lifts
+            }
+            #[cfg(not(panic = "unwind"))]
+            {
+                true
+            }
+        };
         self.stack.is_empty()
             && self.scc_stack.is_empty()
             && self.eval_deps_buf.is_empty()
             && self.scc_deps_buf.is_empty()
-            && self.pending_panic_lifts.is_empty()
-            && !self.draining_panic_lifts
+            && lifts_clear
     }
 
+    #[cfg(panic = "unwind")]
     #[inline]
     pub(crate) fn is_pending_panic_lift(&self, memo: u32) -> bool {
         self.pending_panic_lifts
@@ -1063,6 +1097,7 @@ impl ReactiveGraph {
     }
 
     /// 一次性分配一对连续且不回绕冲突的 stamp（供 Clean-Frontier Lifting 两段遍历共享）。
+    #[cfg(panic = "unwind")]
     #[inline]
     pub(crate) fn alloc_lift_stamp_pair(&mut self) -> (u32, u32) {
         if self.lift_stamp >= u32::MAX - 1 {

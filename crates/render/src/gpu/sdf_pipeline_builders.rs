@@ -155,10 +155,15 @@ pub(in crate::gpu) fn create_shadow_pipeline_with_depth(
                 "fs_shadow_blur",
                 &aot_shaders::SDF_SHADOW_BLUR_LUT,
             ),
+            #[cfg(any(not(target_os = "windows"), feature = "shadow-blur-gl10"))]
             None => (
                 "zenui sdf shadow blur spandrel gl10",
                 "fs_shadow_blur",
                 &aot_shaders::SDF_SHADOW_BLUR_GL10,
+            ),
+            #[cfg(all(target_os = "windows", not(feature = "shadow-blur-gl10")))]
+            None => unreachable!(
+                "Windows D3D12 Tier-2 guarantees Spandrel 3D LUT support; enable `zenui-render/shadow-blur-gl10` for GL10 fallback"
             ),
         },
         ShadowKind::SharpOffset => (

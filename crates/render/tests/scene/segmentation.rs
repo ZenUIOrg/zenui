@@ -66,6 +66,6 @@ fn an_application_provider_serves_word_and_line_segmentation() {
     assert_eq!(
         provider.loads.load(Ordering::Relaxed),
         injected,
-        "without an injected provider Parley uses the compiled dictionaries"
+        "without an injected provider Parley does not query the application provider"
     );
 }

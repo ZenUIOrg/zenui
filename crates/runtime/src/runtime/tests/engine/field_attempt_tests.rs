@@ -346,7 +346,7 @@ fn a_todo_removal_without_membership_is_recorded_in_the_persistent_quarantine() 
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <MemoFaultProbe /> })
         .expect("mount the memo fault probe");
-    let todo = app.state.borrow().todo_store.id();
+    let todo = app.state.borrow_mut().ensure_todo_store().id();
     app.state.borrow().pending.borrow_mut().record(
         todo,
         &ChangeSet {
