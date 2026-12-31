@@ -17,10 +17,10 @@ use zenui_render::zenui_gpu::{
     TextureUsages, TextureViewDescriptor,
 };
 use zenui_render::{
-    EarlyZPolicy, ExternalSurfaceDraw, GpuRenderer, HdrOverlayCandidate, InteractionPaths,
-    NativeVisualClockEpoch, PaintCache, PersistentTarget, RenderTargetConfig, Scene, SceneCache,
-    SceneEnv, ScrollDecoupleRejection, ScrollOffset, Viewport, VisualSlice,
-    evaluate_spin_angle_at_clock,
+    CompositorAnimation, EarlyZPolicy, ExternalSurfaceDraw, GpuRenderer, HdrOverlayCandidate,
+    InteractionPaths, NativeVisualClockEpoch, NativeVisualRole, PaintCache, PersistentTarget,
+    RenderTargetConfig, Scene, SceneCache, SceneEnv, ScrollDecoupleRejection, ScrollOffset,
+    Viewport, VisualSlice, evaluate_spin_angle_at_clock,
 };
 
 use super::context;
@@ -418,6 +418,30 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
         );
     }
 
+    let plan_scroll = |snap: &PresentationSnapshot,
+                       vp: Viewport,
+                       phys: (u32, u32),
+                       env1: SceneEnv,
+                       fp16: bool| {
+        let mut scache = SceneCache::new();
+        let mut paint = PaintCache::new();
+        let s0 = Scene::build_cached(
+            snap,
+            vp,
+            &SceneEnv::default(),
+            &InteractionPaths::default(),
+            &mut scache,
+        )
+        .expect("s0");
+        paint.prepare(&s0);
+        paint.commit();
+        let s1 = Scene::build_cached(snap, vp, &env1, &InteractionPaths::default(), &mut scache)
+            .expect("s1");
+        paint.prepare(&s1);
+        paint.plan_tier1s_scroll(phys, fp16)
+    };
+    let vp1 = Viewport::new(320.0, 200.0, 1.0).expect("vp");
+
     // 3. 半透明与圆角滚动容器 -> `NonOpaqueOrTransparentSurface`。
     for is_rounded in [false, true] {
         let snap = if is_rounded {
@@ -442,30 +466,14 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
             })
         };
         let cid = find_node_by_label(&snap, "c");
-        let vp = Viewport::new(320.0, 200.0, 1.0).expect("vp");
-        let mut scache = SceneCache::new();
-        let mut paint = PaintCache::new();
-        let s0 = Scene::build_cached(
-            &snap,
-            vp,
-            &SceneEnv::default(),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s0");
-        paint.prepare(&s0);
-        paint.commit();
-        let s1 = Scene::build_cached(
-            &snap,
-            vp,
-            &SceneEnv::default().with_scroll_offsets(vec![(cid, ScrollOffset::new(0, 24))]),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s1");
-        paint.prepare(&s1);
         assert_eq!(
-            paint.plan_tier1s_scroll((320, 200), false),
+            plan_scroll(
+                &snap,
+                vp1,
+                (320, 200),
+                SceneEnv::default().with_scroll_offsets(vec![(cid, ScrollOffset::new(0, 24))]),
+                false
+            ),
             Err(ScrollDecoupleRejection::NonOpaqueOrTransparentSurface)
         );
     }
@@ -480,34 +488,16 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
             </view>
         }
     });
-    {
-        let vp = Viewport::new(320.0, 200.0, 1.0).expect("vp");
-        let mut scache = SceneCache::new();
-        let mut paint = PaintCache::new();
-        let s0 = Scene::build_cached(
+    assert_eq!(
+        plan_scroll(
             &bf_snap,
-            vp,
-            &SceneEnv::default(),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s0");
-        paint.prepare(&s0);
-        paint.commit();
-        let s1 = Scene::build_cached(
-            &bf_snap,
-            vp,
-            &SceneEnv::default().with_scroll_offset(16),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s1");
-        paint.prepare(&s1);
-        assert_eq!(
-            paint.plan_tier1s_scroll((320, 200), false),
-            Err(ScrollDecoupleRejection::HasCrossBoundaryEffectOrBlend)
-        );
-    }
+            vp1,
+            (320, 200),
+            SceneEnv::default().with_scroll_offset(16),
+            false
+        ),
+        Err(ScrollDecoupleRejection::HasCrossBoundaryEffectOrBlend)
+    );
 
     // 5. 8-bit 目标含屏幕空间 IGN 抖动渐变 -> `HasScreenSpaceDitheredGradient`；FP16 线性目标允许。
     let grad_snap = mount_snapshot(|| {
@@ -518,37 +508,128 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
             </view>
         }
     });
-    {
-        let vp = Viewport::new(320.0, 200.0, 1.0).expect("vp");
-        let mut scache = SceneCache::new();
-        let mut paint = PaintCache::new();
-        let s0 = Scene::build_cached(
+    assert_eq!(
+        plan_scroll(
             &grad_snap,
-            vp,
-            &SceneEnv::default(),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s0");
-        paint.prepare(&s0);
-        paint.commit();
-        let s1 = Scene::build_cached(
-            &grad_snap,
-            vp,
-            &SceneEnv::default().with_scroll_offset(20),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s1");
-        paint.prepare(&s1);
+            vp1,
+            (320, 200),
+            SceneEnv::default().with_scroll_offset(20),
+            false
+        ),
+        Err(ScrollDecoupleRejection::HasScreenSpaceDitheredGradient)
+    );
+    let fp16_op = plan_scroll(
+        &grad_snap,
+        vp1,
+        (320, 200),
+        SceneEnv::default().with_scroll_offset(20),
+        true,
+    )
+    .expect("FP16 linear target has no 8-bit IGN gradient dither and allows Tier-1S");
+    assert_eq!(fp16_op.dy_phys, -20);
+
+    // 6. 小数 CSS `transform` 引起非整数物理平移 -> 严拒以守住 0-LSB（避免 f32 指数段跨越误差）。
+    let frac_tx_snap = mount_snapshot(|| {
+        view! {
+            <view style="width: 320px; height: 240px; background: #0f172a; padding-top: 8px">
+                <view label="sc" style="width: 320px; height: 200px; overflow: auto; background: #ffffff">
+                    <view style="height: 60px; margin-top: 120px; transform: translateY(0.1px); transform-origin: 0 0; background: #000000" />
+                    <view style="height: 100px; background: #e2e8f0" />
+                </view>
+            </view>
+        }
+    });
+    let frac_cid = find_node_by_label(&frac_tx_snap, "sc");
+    assert_eq!(
+        plan_scroll(
+            &frac_tx_snap,
+            Viewport::new(320.0, 240.0, 1.0).expect("vp"),
+            (320, 240),
+            SceneEnv::default().with_scroll_offsets(vec![(frac_cid, ScrollOffset::new(0, 37))]),
+            false
+        ),
+        Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation)
+    );
+
+    // 7. 缩放容器拒收；纯整数平移容器使用世界空间 `padding_box`。
+    let scale_sc_snap = mount_snapshot(|| {
+        view! {
+            <view style="width: 320px; height: 200px; background: #0f172a">
+                <view label="sc" style="width: 240px; height: 160px; overflow: auto; background: #ffffff; transform: scale(0.5, 1.0)">
+                    <view style="height: 360px; background: #3b82f6" />
+                </view>
+            </view>
+        }
+    });
+    let scale_cid = find_node_by_label(&scale_sc_snap, "sc");
+    assert_eq!(
+        plan_scroll(
+            &scale_sc_snap,
+            vp1,
+            (320, 200),
+            SceneEnv::default().with_scroll_offsets(vec![(scale_cid, ScrollOffset::new(0, 20))]),
+            false
+        ),
+        Err(ScrollDecoupleRejection::UnsupportedContainerClipOrTransform)
+    );
+    let translated_sc_snap = mount_snapshot(|| {
+        view! {
+            <view style="width: 320px; height: 200px; background: #0f172a; display: flex">
+                <view style="width: 20px; height: 180px; background: #ef4444" />
+                <view label="sc" style="width: 200px; height: 160px; overflow: auto; background: #ffffff; transform: translate(20px, 10px)">
+                    <view style="height: 120px; background: #3b82f6" />
+                    <view style="height: 120px; background: #22c55e" />
+                    <view style="height: 120px; background: #f59e0b" />
+                </view>
+            </view>
+        }
+    });
+    let tx_cid = find_node_by_label(&translated_sc_snap, "sc");
+    let tx_op = plan_scroll(
+        &translated_sc_snap,
+        vp1,
+        (320, 200),
+        SceneEnv::default().with_scroll_offsets(vec![(tx_cid, ScrollOffset::new(0, 20))]),
+        false,
+    )
+    .expect("integer-translated opaque container uses world padding_box");
+    assert_eq!(tx_op.full_clip_phys.x, 40);
+    assert_eq!(tx_op.full_clip_phys.y, 10);
+
+    // 8. `background-clip: content-box` 与负偏移 `outline` 容器 -> `NonOpaqueOrTransparentSurface`。
+    for is_outline in [false, true] {
+        let snap = if is_outline {
+            mount_snapshot(|| {
+                view! {
+                    <view style="width: 320px; height: 200px; background: #0f172a">
+                        <view label="c" style="width: 240px; height: 160px; overflow: auto; background: #ffffff; outline: 4px solid #ef4444; outline-offset: -8px">
+                            <view style="height: 360px; background: #3b82f6" />
+                        </view>
+                    </view>
+                }
+            })
+        } else {
+            mount_snapshot(|| {
+                view! {
+                    <view style="width: 320px; height: 200px; background: #0f172a">
+                        <view label="c" style="width: 240px; height: 160px; overflow: auto; padding: 16px; background: #ffffff; background-clip: content-box">
+                            <view style="height: 360px; background: #3b82f6" />
+                        </view>
+                    </view>
+                }
+            })
+        };
+        let cid = find_node_by_label(&snap, "c");
         assert_eq!(
-            paint.plan_tier1s_scroll((320, 200), false),
-            Err(ScrollDecoupleRejection::HasScreenSpaceDitheredGradient)
+            plan_scroll(
+                &snap,
+                vp1,
+                (320, 200),
+                SceneEnv::default().with_scroll_offsets(vec![(cid, ScrollOffset::new(0, 20))]),
+                false
+            ),
+            Err(ScrollDecoupleRejection::NonOpaqueOrTransparentSurface)
         );
-        let fp16_op = paint
-            .plan_tier1s_scroll((320, 200), true)
-            .expect("FP16 linear target has no 8-bit IGN gradient dither and allows Tier-1S");
-        assert_eq!(fp16_op.dy_phys, -20);
     }
 
     assert_eq!(dev.live_resource_counts(), baseline);
@@ -570,7 +651,7 @@ fn stage4b2_native_visual_plan_unifies_spin_and_hdr_slices_and_preserves_readbac
         view! {
             <view style="width: 320px; height: 180px; background: #0f172a; padding: 16px; display: flex; gap: 24px; align-items: center">
                 <view label="spin_wrap" style="width: 48px; height: 48px; display: flex; align-items: center; justify-content: center">
-                    <icon name="loader" class="animate-spin" style="width: 32px; height: 32px; color: #38bdf8" />
+                    <icon name="loader-2" class="size-8 animate-spin" style="color: #38bdf8" />
                 </view>
                 <view label="hdr_leaf" style="width: 120px; height: 96px; background: #f43f5e" />
             </view>
@@ -578,7 +659,16 @@ fn stage4b2_native_visual_plan_unifies_spin_and_hdr_slices_and_preserves_readbac
     });
     let hdr_node = find_node_by_label(&snap, "hdr_leaf");
     let vp = Viewport::new(320.0, 180.0, 1.0).expect("vp");
-    let scene = Scene::build(&snap, vp).expect("scene");
+    let mut cache = SceneCache::new();
+    let scene = Scene::build_cached_with_delta(
+        &snap,
+        None,
+        vp,
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("scene");
 
     let candidates = [HdrOverlayCandidate {
         node_id: hdr_node,
@@ -587,9 +677,41 @@ fn stage4b2_native_visual_plan_unifies_spin_and_hdr_slices_and_preserves_readbac
     }];
     let plan = scene.build_native_visual_plan(&candidates, false);
     assert!(
-        !plan.visuals.is_empty(),
-        "NativeVisualPlan must capture HDR overlay and/or eligible spin offload visual"
+        plan.visuals
+            .iter()
+            .any(|v| matches!(v.role, NativeVisualRole::HdrOverlay { .. })),
+        "NativeVisualPlan must include the eligible HdrOverlay visual"
     );
+    let spin_entry = plan
+        .visuals
+        .iter()
+        .find(|v| matches!(v.role, NativeVisualRole::SpinAnimation { .. }))
+        .expect("NativeVisualPlan must also include the eligible SpinAnimation visual");
+    let eval_clock = NativeVisualClockEpoch {
+        time_frequency: 10_000_000,
+        current_time: 10_000_000,
+        next_estimated_frame_time: 10_100_000,
+    };
+    let spin_tf = plan
+        .evaluate_visual_transform(spin_entry.visual_id, eval_clock, 12_600_000)
+        .expect("spin visual transform evaluated");
+    match spin_entry.animation {
+        Some(CompositorAnimation::LinearInfiniteRotate {
+            start_deg,
+            deg_per_sec,
+            period_sec,
+        }) => {
+            let (_, expected_deg) = evaluate_spin_angle_at_clock(
+                start_deg,
+                deg_per_sec,
+                period_sec,
+                eval_clock,
+                12_600_000,
+            );
+            assert!((spin_tf.rotation_deg - expected_deg).abs() < 1e-4);
+        }
+        other => panic!("expected LinearInfiniteRotate animation, got {other:?}"),
+    }
     // 校验 `slices` 严格连续覆盖且不重叠。
     let mut expected_cursor = 0usize;
     for slice in &plan.slices {
@@ -925,6 +1047,21 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
                 .is_err(),
             "mismatched adapter_luid must be rejected"
         );
+        let missing_luid_lease = SurfaceLease::new(draw.lease.handle(), 1, 1, None, desc_straight);
+        assert!(
+            renderer
+                .encode_external_surface(
+                    &mut rec_err,
+                    dst_view,
+                    (128, 128),
+                    &ExternalSurfaceDraw {
+                        lease: missing_luid_lease,
+                        ..draw
+                    },
+                )
+                .is_err(),
+            "missing adapter_luid must be rejected on adapters reporting LUID"
+        );
     }
     renderer.unregister_external_surface_lease(draw.lease.handle());
     assert!(
@@ -933,9 +1070,53 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
             .is_err(),
         "unregistered handle must be rejected"
     );
+    // 底层视图被销毁后继续编码必须干净返回 `Err`（不 panic、不绑定过期视图）。
+    let stale_tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage4b2 stale ext"),
+            4,
+            4,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        ))
+        .expect("stale tex");
+    let stale_view = dev
+        .create_texture_view(stale_tex, &TextureViewDescriptor::default())
+        .expect("stale view");
+    let stale_desc = ExternalTextureDesc {
+        width: 4,
+        height: 4,
+        format: TextureFormat::Rgba8Unorm,
+        color_space: ColorSpace::LegacySrgb8,
+        alpha_mode: ExternalAlphaMode::Opaque,
+        source_crop: None,
+        orientation: ExternalOrientation::TopLeft,
+        sync: ExternalSyncKind::SameQueue,
+    };
+    let stale_lease = renderer
+        .register_external_surface_lease(stale_view, stale_desc, 1, 1)
+        .expect("stale lease");
+    dev.destroy_texture_view(stale_view);
+    assert!(
+        renderer
+            .encode_external_surface(
+                &mut rec_err,
+                dst_view,
+                (128, 128),
+                &ExternalSurfaceDraw {
+                    lease: stale_lease,
+                    ..draw
+                },
+            )
+            .is_err(),
+        "destroyed backing texture view must fail cleanly without panicking"
+    );
+    renderer.unregister_external_surface_lease(stale_lease.handle());
+    dev.destroy_texture(stale_tex);
     drop(dev.finish_recorder(rec_err));
 
-    // FP16 线性外部 HDR 纹理（`1.5, 0.5, 0.25, 1.0`）直通写入 `Rgba16Float` 目标保留 > 1.0 高光。
+    // FP16 线性外部 HDR 纹理（`1.5, 0.5, 0.25, 1.0`）直通写入 `Rgba16Float` 目标保留 > 1.0 高光，
+    // 并在 8-bit `Bgra8Unorm` 目标下执行精确 linear -> sRGB 编码（不再暗化为 55/255）。
     let mut hdr_bytes = Vec::with_capacity(8 * 8 * 8);
     for _ in 0..64 {
         hdr_bytes.extend_from_slice(&pack_rgba16f([1.5, 0.5, 0.25, 1.0]));
@@ -953,6 +1134,67 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
     let ext_fp16_view = dev
         .create_texture_view(ext_fp16_tex, &TextureViewDescriptor::default())
         .expect("ext fp16 view");
+
+    // 先在 8-bit `Bgra8Unorm` 目标绘制 `Rgba16Float`（线性 0.25 应编码为 sRGB ~137/255），
+    // 再切换至 `Rgba16Float` 目标复用同一活跃租约（验证 format-changing resize 保留活跃租约）。
+    let fp16_desc = ExternalTextureDesc {
+        width: 8,
+        height: 8,
+        format: TextureFormat::Rgba16Float,
+        color_space: ColorSpace::LinearScRgb,
+        alpha_mode: ExternalAlphaMode::Opaque,
+        source_crop: None,
+        orientation: ExternalOrientation::Rotate90,
+        sync: ExternalSyncKind::SameQueue,
+    };
+    let fp16_lease = renderer
+        .register_external_surface_lease(ext_fp16_view, fp16_desc, 2, 1)
+        .expect("fp16 lease");
+    let mut rec_lin_to_sdr = dev.create_command_recorder(Some("lin to sdr"));
+    renderer
+        .encode_external_surface(
+            &mut rec_lin_to_sdr,
+            dst_view,
+            (128, 128),
+            &ExternalSurfaceDraw {
+                lease: fp16_lease,
+                dst_rect: zenui_render::Rect::new(0.0, 0.0, 32.0, 32.0),
+                clip_rect: zenui_render::Rect::new(0.0, 0.0, 128.0, 128.0),
+                corner_radii: [0.0; 4],
+                opacity: 1.0,
+                linear_filter: false,
+            },
+        )
+        .expect("linear ext -> sdr target");
+    dev.submit(dev.finish_recorder(rec_lin_to_sdr))
+        .expect("submit lin to sdr");
+    renderer.clear_post_ephemeral_bgs();
+    let rb_sdr = dev
+        .readback_texture(dst_tex, Extent3d::d2(128, 128), TextureFormat::Bgra8Unorm)
+        .expect("rb lin to sdr");
+    let p_sdr = rb_sdr.pixel_4(16, 16).unwrap();
+    // Bgra8Unorm: [B, G, R, A]；线性 [1.5, 0.5, 0.25] -> sRGB ~[255, 188, 137]。
+    assert!(
+        p_sdr[2] == 255 && (p_sdr[1] as i32 - 188).abs() <= 2 && (p_sdr[0] as i32 - 137).abs() <= 2,
+        "linear->sRGB encode mismatch on 8-bit target: {p_sdr:?}"
+    );
+
+    // 硬件 sRGB 外部纹理 (`Bgra8UnormSrgb` byte 188 ≈ linear 0.50) 写入 `Rgba16Float` 目标不得二次伽马解码。
+    let srgb_ext_tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("stage4b2 ext bgra srgb"),
+            8,
+            8,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        ))
+        .expect("srgb ext");
+    let srgb_pixels: Vec<u8> = [188_u8, 188, 188, 255].repeat(64);
+    upload_tex(&dev, srgb_ext_tex, &srgb_pixels, 8 * 4, 8, 8);
+    let srgb_ext_view = dev
+        .create_texture_view(srgb_ext_tex, &TextureViewDescriptor::default())
+        .expect("srgb ext view");
+
     let dst_fp16_tex = dev
         .create_texture(&TextureDescriptor::d2(
             Some("stage4b2 dst fp16"),
@@ -967,19 +1209,23 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
         .expect("dst fp16 view");
 
     renderer.resize(RenderTargetConfig::new(TextureFormat::Rgba16Float, 32, 32).expect("fp16 cfg"));
-    let fp16_desc = ExternalTextureDesc {
-        width: 8,
-        height: 8,
-        format: TextureFormat::Rgba16Float,
-        color_space: ColorSpace::LinearScRgb,
-        alpha_mode: ExternalAlphaMode::Opaque,
-        source_crop: None,
-        orientation: ExternalOrientation::Rotate90,
-        sync: ExternalSyncKind::SameQueue,
-    };
-    let fp16_lease = renderer
-        .register_external_surface_lease(ext_fp16_view, fp16_desc, 2, 1)
-        .expect("fp16 lease");
+    let srgb_lease = renderer
+        .register_external_surface_lease(
+            srgb_ext_view,
+            ExternalTextureDesc {
+                width: 8,
+                height: 8,
+                format: TextureFormat::Bgra8UnormSrgb,
+                color_space: ColorSpace::LegacySrgb8,
+                alpha_mode: ExternalAlphaMode::Premultiplied,
+                source_crop: None,
+                orientation: ExternalOrientation::TopLeft,
+                sync: ExternalSyncKind::SameQueue,
+            },
+            3,
+            1,
+        )
+        .expect("srgb lease");
     let mut rec_fp16 = dev.create_command_recorder(Some("fp16 ext"));
     rec_fp16.begin_render_pass(&zenui_render::zenui_gpu::RenderPassDescriptor {
         label: Some("clear fp16"),
@@ -999,14 +1245,29 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
             (32, 32),
             &ExternalSurfaceDraw {
                 lease: fp16_lease,
-                dst_rect: zenui_render::Rect::new(4.0, 4.0, 24.0, 24.0),
+                dst_rect: zenui_render::Rect::new(0.0, 0.0, 16.0, 32.0),
                 clip_rect: zenui_render::Rect::new(0.0, 0.0, 32.0, 32.0),
                 corner_radii: [0.0; 4],
                 opacity: 1.0,
                 linear_filter: false,
             },
         )
-        .expect("encode fp16 ext");
+        .expect("encode fp16 ext after format resize");
+    renderer
+        .encode_external_surface(
+            &mut rec_fp16,
+            dst_fp16_view,
+            (32, 32),
+            &ExternalSurfaceDraw {
+                lease: srgb_lease,
+                dst_rect: zenui_render::Rect::new(16.0, 0.0, 16.0, 32.0),
+                clip_rect: zenui_render::Rect::new(0.0, 0.0, 32.0, 32.0),
+                corner_radii: [0.0; 4],
+                opacity: 1.0,
+                linear_filter: false,
+            },
+        )
+        .expect("encode srgb ext to fp16");
     dev.submit(dev.finish_recorder(rec_fp16))
         .expect("submit fp16");
     renderer.clear_post_ephemeral_bgs();
@@ -1018,13 +1279,23 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
             TextureFormat::Rgba16Float,
         )
         .expect("rb fp16");
-    let off = 16 * (rb_fp16.bytes_per_row as usize) + 16 * 8;
+    let off = 16 * (rb_fp16.bytes_per_row as usize) + 8 * 8;
     let px = unpack_rgba16f(&rb_fp16.bytes[off..off + 8]);
     assert!(
-        (px[0] - 1.5).abs() < 0.02 && (px[1] - 0.5).abs() < 0.02 && (px[2] - 0.25).abs() < 0.02
+        (px[0] - 1.5).abs() < 0.02 && (px[1] - 0.5).abs() < 0.02 && (px[2] - 0.25).abs() < 0.02,
+        "FP16 HDR passthrough mismatch: {px:?}"
+    );
+    let off_srgb = 16 * (rb_fp16.bytes_per_row as usize) + 24 * 8;
+    let px_srgb = unpack_rgba16f(&rb_fp16.bytes[off_srgb..off_srgb + 8]);
+    assert!(
+        (px_srgb[0] - 0.503).abs() < 0.02 && (px_srgb[1] - 0.503).abs() < 0.02,
+        "Bgra8UnormSrgb on FP16 target must not double-decode gamma: {px_srgb:?}"
     );
 
+    renderer.unregister_external_surface_lease(srgb_lease.handle());
     renderer.unregister_external_surface_lease(fp16_lease.handle());
+    dev.destroy_texture_view(srgb_ext_view);
+    dev.destroy_texture(srgb_ext_tex);
     dev.destroy_texture_view(dst_fp16_view);
     dev.destroy_texture(dst_fp16_tex);
     dev.destroy_texture_view(ext_fp16_view);

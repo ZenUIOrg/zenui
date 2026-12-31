@@ -260,7 +260,8 @@ impl PaintCache {
             || applied.palette != frame.palette
             || applied.caret_visible != frame.caret_visible
             || applied.revision != frame.revision
-            || applied.omitted_items.as_ref() != frame.omitted_items.as_ref()
+            || !applied.omitted_items.is_empty()
+            || !frame.omitted_items.is_empty()
         {
             return Err(ScrollDecoupleRejection::BaselineOrRevisionMismatch);
         }

@@ -134,19 +134,40 @@ fn fs_image(in: ImageVsOut) -> @location(0) vec4<f32> {
 
     let source_is_linear = in.params.y >= 3.5;
     let alpha_mode = select(in.params.y, in.params.y - 4.0, source_is_linear);
-    let decode_srgb = target_is_linear_fp16() && !source_is_linear;
+    let target_linear = target_is_linear_fp16();
+    let decode_srgb = target_linear && !source_is_linear;
+    let encode_srgb = !target_linear && source_is_linear;
 
     var pm: vec4<f32>;
     if alpha_mode < 0.5 {
         // Premultiplied
-        pm = select(texel, premul_srgb_to_linear(texel), decode_srgb);
+        if decode_srgb {
+            pm = premul_srgb_to_linear(texel);
+        } else if encode_srgb {
+            if texel.a <= 1e-6 {
+                pm = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            } else {
+                let straight = texel.rgb / texel.a;
+                pm = vec4<f32>(linear_to_srgb_vec3(straight) * texel.a, texel.a);
+            }
+        } else {
+            pm = texel;
+        }
     } else if alpha_mode < 1.5 {
         // Straight
-        let rgb = select(texel.rgb, srgb_to_linear_vec3(texel.rgb), decode_srgb);
+        let rgb = select(
+            select(texel.rgb, srgb_to_linear_vec3(texel.rgb), decode_srgb),
+            linear_to_srgb_vec3(texel.rgb),
+            encode_srgb,
+        );
         pm = vec4<f32>(rgb * texel.a, texel.a);
     } else {
         // Opaque
-        let rgb = select(texel.rgb, srgb_to_linear_vec3(texel.rgb), decode_srgb);
+        let rgb = select(
+            select(texel.rgb, srgb_to_linear_vec3(texel.rgb), decode_srgb),
+            linear_to_srgb_vec3(texel.rgb),
+            encode_srgb,
+        );
         pm = vec4<f32>(rgb, 1.0);
     }
 

@@ -67,7 +67,7 @@ pub(super) fn f32s_to_bytes(vals: &[f32]) -> Vec<u8> {
 }
 
 pub(super) fn make_vp_uniform_bytes(w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(80);
+    let mut out = Vec::with_capacity(96);
     // scale_size: [2/w, 2/h, w, h]
     out.extend_from_slice(&f32s_to_bytes(&[
         2.0 / w as f32,
@@ -85,7 +85,9 @@ pub(super) fn make_vp_uniform_bytes(w: u32, h: u32, clear: [f32; 4]) -> Vec<u8> 
     out.extend_from_slice(&f32s_to_bytes(&[0.0, 0.0, 0.0, 0.0]));
     // clip_mask_rect
     out.extend_from_slice(&f32s_to_bytes(&[0.0, 0.0, 0.0, 0.0]));
-    assert_eq!(out.len(), 80);
+    // depth_params: [early_z_depth (=0.0), 0.0, 0.0, 0.0]
+    out.extend_from_slice(&f32s_to_bytes(&[0.0, 0.0, 0.0, 0.0]));
+    assert_eq!(out.len(), 96);
     out
 }
 
@@ -123,7 +125,7 @@ pub(super) fn create_vp_group0(
                     visibility: ShaderStageFlags::VERTEX_FRAGMENT,
                     kind: BindingSlotKind::UniformBuffer {
                         dynamic_offset,
-                        min_size: 80,
+                        min_size: 96,
                     },
                 },
                 StaticBindSlotEntry {
@@ -198,7 +200,7 @@ pub(super) fn create_vp_group0(
                     resource: BindSlotResource::Buffer {
                         buffer: ubo,
                         offset: 0,
-                        size: Some(80),
+                        size: Some(96),
                     },
                 },
                 BindSlotEntry {
@@ -264,8 +266,8 @@ fn sdf_clear_dynamic_ubo_draws_exact_pixels_and_rejects_bypass_dxil() {
 
     // 准备 2 个 256B 对齐的动态 UBO 槽：槽 0 绿色，槽 1 蓝色。
     let mut ubo_bytes = vec![0u8; 512];
-    ubo_bytes[..80].copy_from_slice(&make_vp_uniform_bytes(16, 16, [0.0, 1.0, 0.0, 1.0]));
-    ubo_bytes[256..336].copy_from_slice(&make_vp_uniform_bytes(16, 16, [0.0, 0.0, 1.0, 1.0]));
+    ubo_bytes[..96].copy_from_slice(&make_vp_uniform_bytes(16, 16, [0.0, 1.0, 0.0, 1.0]));
+    ubo_bytes[256..352].copy_from_slice(&make_vp_uniform_bytes(16, 16, [0.0, 0.0, 1.0, 1.0]));
     let g0 = create_vp_group0(&dev, true, &ubo_bytes);
     let (g0_layout, g0_bg) = (g0.layout, g0.bg);
 
@@ -865,7 +867,7 @@ fn pipeline_library_cache_bypasses_warp_and_roundtrips_and_recovers_from_corrupt
                 visibility: ShaderStageFlags::VERTEX_FRAGMENT,
                 kind: BindingSlotKind::UniformBuffer {
                     dynamic_offset: false,
-                    min_size: 80,
+                    min_size: 96,
                 },
             }],
         })

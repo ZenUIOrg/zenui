@@ -12,10 +12,10 @@ use std::collections::HashMap;
 
 use zenui_gpu::{
     BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource,
-    BufferDescriptor, BufferId, BufferUsages, ColorAttachment, ColorSpace, CommandRecorder,
-    ExternalAlphaMode, ExternalOrientation, ExternalSyncKind, ExternalTextureDesc,
-    ExternalTextureHandle, GpuError, LoadOp, RectU32, RenderDevice, RenderPassDescriptor,
-    RenderPipelineId, StoreOp, SurfaceLease, TargetOpacityClass, TextureFormat, TextureViewId,
+    BufferDescriptor, BufferId, BufferUsages, ColorAttachment, CommandRecorder, ExternalAlphaMode,
+    ExternalOrientation, ExternalSyncKind, ExternalTextureDesc, ExternalTextureHandle, GpuError,
+    LoadOp, RectU32, RenderDevice, RenderPassDescriptor, RenderPipelineId, StoreOp, SurfaceLease,
+    TargetOpacityClass, TextureFormat, TextureViewId,
 };
 
 use crate::layout::geometry::Rect;
@@ -27,8 +27,10 @@ use super::atlas_pool::SharedAtlasSamplers;
 use super::clip_mask::{
     DummyWhiteMask, VIEWPORT_UNIFORM_SIZE, create_viewport_bgl, pack_viewport_uniform_full,
 };
+use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
-    IMAGE_STRIDE, ImageInstance, create_image_pipeline, external_uv_and_clamp, pack_image,
+    IMAGE_STRIDE, ImageInstance, create_image_pipeline, external_source_is_linear,
+    external_uv_and_clamp, pack_image,
 };
 
 /// 跨队列共享围栏等待超时上限（毫秒）。
@@ -81,12 +83,9 @@ pub(super) struct ExternalSurfaceRegistry {
 }
 
 impl ExternalSurfaceRegistry {
-    pub(super) fn new(
-        device: &PlatformDevice,
-        format: TextureFormat,
-        tex_bgl: BindSlotLayoutId,
-    ) -> Self {
+    pub(super) fn new(device: &PlatformDevice, format: TextureFormat) -> Self {
         let vp_bgl = create_viewport_bgl(device);
+        let tex_bgl = SdfMaskAtlas::create_bind_group_layout(device);
         let dummy_mask = DummyWhiteMask::new(device);
         let dummy_clip_chain = device
             .create_buffer(&BufferDescriptor {
@@ -98,7 +97,7 @@ impl ExternalSurfaceRegistry {
         let align = device
             .capabilities()
             .min_uniform_buffer_offset_alignment
-            .max(16);
+            .max(256);
         let vp_stride = (VIEWPORT_UNIFORM_SIZE as u32).next_multiple_of(align);
         let vp_capacity = u64::from(vp_stride) * 16;
         let vp_buf = device
@@ -195,6 +194,23 @@ impl ExternalSurfaceRegistry {
         owner_generation: u64,
         committed_serial: u64,
     ) -> Result<SurfaceLease, GpuError> {
+        if !matches!(
+            desc.format,
+            TextureFormat::Rgba8Unorm
+                | TextureFormat::Bgra8Unorm
+                | TextureFormat::Bgra8UnormSrgb
+                | TextureFormat::Rgba16Float
+                | TextureFormat::Rgb10a2Unorm
+                | TextureFormat::R8Unorm
+                | TextureFormat::R16Float
+        ) {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: format!(
+                    "external surface format {:?} is not a filterable color format",
+                    desc.format
+                ),
+            });
+        }
         let handle = self.device.register_external_texture_view(desc, view_id)?;
         let lease = SurfaceLease::new(
             handle,
@@ -224,7 +240,11 @@ impl ExternalSurfaceRegistry {
 
     /// 撤销并注销一个外部表面租约对应的设备句柄与绑定组。
     pub(super) fn unregister_lease(&mut self, handle: ExternalTextureHandle) {
-        if let Some(mut entry) = self.entries.remove(&handle.id()) {
+        let matches = self
+            .entries
+            .get(&handle.id())
+            .is_some_and(|e| e.handle == handle);
+        if matches && let Some(mut entry) = self.entries.remove(&handle.id()) {
             if let Some(bg) = entry.bind_group.take() {
                 self.device.destroy_bind_group(bg);
             }
@@ -345,6 +365,36 @@ impl ExternalSurfaceRegistry {
             });
         }
         let desc = draw.lease.desc();
+        // 先完成全部本地注册表、非自别名与底层视图存活校验，避免非法调用卡在围栏等待上。
+        {
+            let Some(entry) = self.entries.get(&handle.id()) else {
+                return Err(RenderError::Render {
+                    message: String::from("external surface handle not registered in renderer"),
+                });
+            };
+            if entry.handle != handle {
+                return Err(RenderError::Render {
+                    message: String::from("external surface handle generation mismatch"),
+                });
+            }
+            if entry.view_id == dst_view {
+                return Err(RenderError::Render {
+                    message: String::from(
+                        "external surface cannot alias its own render target view",
+                    ),
+                });
+            }
+            if entry.desc != desc {
+                return Err(RenderError::Render {
+                    message: String::from("surface lease descriptor diverged from registered view"),
+                });
+            }
+            if self.device.texture_view_info(entry.view_id).is_none() {
+                return Err(RenderError::Render {
+                    message: String::from("external surface backing texture view was destroyed"),
+                });
+            }
+        }
         // 2. 跨队列共享围栏同步（仅当生产者指定 `SharedFence { value }` 时等待到达）。
         if let ExternalSyncKind::SharedFence { value } = desc.sync
             && value > 0
@@ -362,47 +412,44 @@ impl ExternalSurfaceRegistry {
             }
         }
 
-        let Some(entry) = self.entries.get_mut(&handle.id()) else {
-            return Err(RenderError::Render {
-                message: String::from("external surface handle not registered in renderer"),
-            });
-        };
-        if entry.view_id == dst_view {
-            return Err(RenderError::Render {
-                message: String::from("external surface cannot alias its own render target view"),
-            });
-        }
-        if entry.desc != desc {
-            return Err(RenderError::Render {
-                message: String::from("surface lease descriptor diverged from registered view"),
-            });
-        }
         if dst_size.0 == 0 || dst_size.1 == 0 {
             return Ok(());
         }
 
-        let tex_bg = *entry.bind_group.get_or_insert_with(|| {
-            self.device
-                .create_bind_group(&BindGroupDescriptor {
-                    label: Some("zenui ext surface tex bg"),
-                    layout: self.tex_bgl,
-                    entries: &[
-                        BindSlotEntry {
-                            binding: 0,
-                            resource: BindSlotResource::TextureView(entry.view_id),
-                        },
-                        BindSlotEntry {
-                            binding: 1,
-                            resource: BindSlotResource::Sampler(samplers.nearest),
-                        },
-                        BindSlotEntry {
-                            binding: 2,
-                            resource: BindSlotResource::Sampler(samplers.linear),
-                        },
-                    ],
-                })
-                .expect("ext surface tex bg")
-        });
+        let entry = self
+            .entries
+            .get_mut(&handle.id())
+            .expect("entry validated above");
+        let tex_bg = match entry.bind_group {
+            Some(bg) => bg,
+            None => {
+                let bg = self
+                    .device
+                    .create_bind_group(&BindGroupDescriptor {
+                        label: Some("zenui ext surface tex bg"),
+                        layout: self.tex_bgl,
+                        entries: &[
+                            BindSlotEntry {
+                                binding: 0,
+                                resource: BindSlotResource::TextureView(entry.view_id),
+                            },
+                            BindSlotEntry {
+                                binding: 1,
+                                resource: BindSlotResource::Sampler(samplers.nearest),
+                            },
+                            BindSlotEntry {
+                                binding: 2,
+                                resource: BindSlotResource::Sampler(samplers.linear),
+                            },
+                        ],
+                    })
+                    .map_err(|e| RenderError::Render {
+                        message: e.to_string(),
+                    })?;
+                entry.bind_group = Some(bg);
+                bg
+            }
+        };
 
         let opacity = if draw.opacity.is_finite() {
             draw.opacity.clamp(0.0, 1.0)
@@ -455,10 +502,7 @@ impl ExternalSurfaceRegistry {
             ExternalAlphaMode::Straight => 1.0_f32,
             ExternalAlphaMode::Opaque => 2.0_f32,
         };
-        let source_is_linear = matches!(
-            desc.color_space,
-            ColorSpace::LinearScRgb | ColorSpace::LinearEdr
-        ) || desc.format.is_float();
+        let source_is_linear = external_source_is_linear(desc);
         let alpha_encoded = alpha_code + if source_is_linear { 4.0 } else { 0.0 };
         let orient_code = match desc.orientation {
             ExternalOrientation::TopLeft => 0.0_f32,
@@ -598,5 +642,6 @@ impl Drop for ExternalSurfaceRegistry {
         self.device.destroy_buffer(self.inst_buf);
         self.device.destroy_buffer(self.dummy_clip_chain);
         self.device.destroy_bind_slot_layout(self.vp_bgl);
+        self.device.destroy_bind_slot_layout(self.tex_bgl);
     }
 }

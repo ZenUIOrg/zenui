@@ -268,8 +268,8 @@ impl GpuRenderer {
             && sdf.format() != next_gpu_fmt
         {
             // 先释放引用旧 `vp_bgl` / `atlas_bgl` / `slug_bgl` / `layer_bgl` 的子管线与绑定组，再销毁 `SdfPipelines`。
+            // `external_surfaces` 持有独立 `vp_bgl`/`tex_bgl`，已在上方通过 `set_format` 保留活跃租约。
             self.native_vector = None;
-            self.external_surfaces = None;
             self.early_z = None;
             self.images.clear_bind_groups(&self.backend);
             self.sdf_atlas.clear_gpu_for_layout_change();
@@ -405,12 +405,8 @@ impl GpuRenderer {
         committed_serial: u64,
     ) -> Result<SurfaceLease, GpuError> {
         let gpu_fmt = self.config.gpu_format();
-        let atlas_bgl = self
-            .sdf_pipelines
-            .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt))
-            .atlas_bgl();
         let reg = self.external_surfaces.get_or_insert_with(|| {
-            external_surface::ExternalSurfaceRegistry::new(&self.backend, gpu_fmt, atlas_bgl)
+            external_surface::ExternalSurfaceRegistry::new(&self.backend, gpu_fmt)
         });
         reg.register_lease(view_id, desc, owner_generation, committed_serial)
     }
@@ -696,6 +692,9 @@ impl GpuRenderer {
         let Some(plan) = hybrid.filter(|_| use_sdf_path) else {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
             return self.render_native_vector_full(
                 frame,
                 scale,
@@ -730,6 +729,10 @@ impl GpuRenderer {
         self.last_isolation_layers = 0;
         self.last_clip_mask_slots = 0;
         if plan.any_vello_work {
+            self.last_early_z_stats = early_z::EarlyZStats::default();
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
             return self.execute_native_hybrid_frame(
                 frame,
                 scale,
@@ -780,35 +783,37 @@ impl GpuRenderer {
 
         if let Some(ez_plan) = early_z_plan {
             let sdf = self.sdf_pipelines.as_ref().expect("sdf initialized");
-            if let Some((op_view, _, _)) = opacity_gpu {
-                sdf.encode_opacity_pass(
-                    recorder,
-                    op_view,
-                    &self.sdf_batches.opacity_runs,
-                    &self.sdf_atlas,
-                    &image_bgs,
-                    slug_bg,
-                );
-            }
             let ez = self
                 .early_z
                 .get_or_insert_with(|| early_z::EarlyZPipeline::new(&self.backend, gpu_fmt));
-            ez.encode(
-                recorder,
-                sdf,
-                &ez_plan,
-                target_view_id,
-                target_tex_size,
-                opacity_class,
-                palette.background,
-                bg_clear,
-                &self.sdf_atlas,
-                &image_bgs,
-                slug_bg,
-                layer_bg,
-            );
-            self.last_early_z_stats = ez_plan.stats;
-            return Ok(plan.pure_sdf_ops_count);
+            if ez.prepare_pass2_pipelines(sdf, &ez_plan) {
+                if let Some((op_view, _, _)) = opacity_gpu {
+                    sdf.encode_opacity_pass(
+                        recorder,
+                        op_view,
+                        &self.sdf_batches.opacity_runs,
+                        &self.sdf_atlas,
+                        &image_bgs,
+                        slug_bg,
+                    );
+                }
+                ez.encode(
+                    recorder,
+                    sdf,
+                    &ez_plan,
+                    target_view_id,
+                    target_tex_size,
+                    opacity_class,
+                    palette.background,
+                    bg_clear,
+                    &self.sdf_atlas,
+                    &image_bgs,
+                    slug_bg,
+                    layer_bg,
+                );
+                self.last_early_z_stats = ez_plan.stats;
+                return Ok(plan.pure_sdf_ops_count);
+            }
         }
 
         self.last_early_z_stats = early_z::EarlyZStats::default();
@@ -1004,6 +1009,9 @@ impl GpuRenderer {
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
             let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
             let native = self.native_vector.as_mut().expect("native vector ready");
             let encoded = backdrop_graph::render_frame_with_backdrops(
@@ -1350,6 +1358,9 @@ impl GpuRenderer {
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
+            if let Some(ez) = self.early_z.as_mut() {
+                ez.note_idle_frame();
+            }
             let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
             let native = self.native_vector.as_mut().expect("native vector ready");
             let encoded = backdrop_graph::render_frame_with_backdrops(

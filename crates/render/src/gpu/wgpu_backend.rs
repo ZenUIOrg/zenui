@@ -1071,7 +1071,10 @@ impl RenderDevice for WgpuDevice {
             tables
                 .external_textures
                 .get(&handle.id())
-                .is_some_and(|(stored, _, _)| *stored == handle)
+                .is_some_and(|(stored, _, view)| {
+                    *stored == handle
+                        && view.is_none_or(|v| tables.texture_views.contains_key(&v.raw()))
+                })
         })
     }
 

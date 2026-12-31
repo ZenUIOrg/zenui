@@ -37,7 +37,10 @@ impl NativeVisualClockEpoch {
         if self.time_frequency <= 0 {
             return 0.0;
         }
-        ((self.next_estimated_frame_time - self.current_time) as f64 / self.time_frequency as f64)
+        (self
+            .next_estimated_frame_time
+            .saturating_sub(self.current_time) as f64
+            / self.time_frequency as f64)
             .clamp(0.0, 0.05)
     }
 

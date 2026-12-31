@@ -375,6 +375,17 @@ pub(super) fn create_lcd_text_pipeline_with_depth(
 ///
 /// 外部租约绝不进入瞬态别名堆；本函数在完成录制后自动销毁临时单次绑定组与实例缓冲，
 /// 并在 `CommandBuffer` 消费完之后保证 `LiveResourceCounts` 零泄漏。
+/// 判断外部纹理采样得到的 RGB 值是否已在线性光强空间（硬件 sRGB 格式采样自动解码、浮点格式或线性色域）。
+#[inline]
+pub(super) fn external_source_is_linear(desc: ExternalTextureDesc) -> bool {
+    desc.format.is_srgb()
+        || desc.format.is_float()
+        || matches!(
+            desc.color_space,
+            ColorSpace::LinearScRgb | ColorSpace::LinearEdr
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_external_surface_lease_draw(
     device: &PlatformDevice,
@@ -437,12 +448,7 @@ pub(super) fn encode_external_surface_lease_draw(
         params: [
             if use_linear { 1.0 } else { 0.0 },
             encode_alpha_mode(desc.alpha_mode)
-                + if desc.format.is_srgb()
-                    || matches!(
-                        desc.color_space,
-                        ColorSpace::LinearScRgb | ColorSpace::LinearEdr
-                    )
-                {
+                + if external_source_is_linear(desc) {
                     4.0
                 } else {
                     0.0

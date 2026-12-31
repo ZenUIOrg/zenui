@@ -4,7 +4,7 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "03c0dd03b02e532eabf685a30fc654d094f21919bb191ccc0721ac15221f2e39",
+  "bundle_sha256": "fbd206e4a96e3f0b9964e4190df82500639310b00c289c0fa9956423331322cf",
   "shaders": [
     {
       "name": "clip_mask",
@@ -1920,9 +1920,9 @@
     },
     {
       "name": "sdf_image",
-      "wgsl_sha256": "b90d9aeecca767c4e5a68d2d79bc2aafd22eb4743968ba284464037fa7aa57ca",
-      "hlsl_sha256": "c6a375ea87c7c07663f63f29938cbc3ceab3fe23a79d199604a9f66190a0ba28",
-      "artifact_sha256": "fd50fa85b3ad842496482ac250aed18a566f2253e245f6d0ce1738b965f71b2f",
+      "wgsl_sha256": "58671715a7528b5a499168a2216cbf4f93ea1cdb6624c6226d03b9dbe525fda6",
+      "hlsl_sha256": "94cfe0337ad77d3896e7a63d7b201699c8d4aac8ad874a03c46872b4f0d7787f",
+      "artifact_sha256": "e32351344101155b24a7d67decb6d846dd278fb0e4701645e57326ab289da1e6",
       "dxil": [
         {
           "stage": "vertex",
@@ -1939,19 +1939,19 @@
           "hlsl_entry": "fs_image",
           "msl_entry": "fs_image",
           "path": "dxil/sdf_image.fs_image.dxil",
-          "sha256": "fb9d462678b151babbd07e9c99003fc981d2926fa6f1b305dc6f35929a179001",
-          "byte_len": 24674
+          "sha256": "628d9013c471c7cbf5497930bdfcd459385563592ca085e5b1adac6bac1e7561",
+          "byte_len": 25694
         }
       ],
       "msl": {
         "path": "msl/sdf_image.msl",
-        "sha256": "ec9bc7ca5cbff6f86be979bd921f21dab6962f87b930ac0c6498671cefd588ed",
-        "byte_len": 63923
+        "sha256": "681ca2a6b81144b839c05addd58490999e71cf209902c4b4e2e430a73e798553",
+        "byte_len": 64770
       },
       "spirv": {
         "path": "spv/sdf_image.spv",
-        "sha256": "46a6352795b64f25c368ef1e93b0792d5363af70b1de61539a3689016cddd3d3",
-        "byte_len": 67812
+        "sha256": "b76c88e1f2323ec5ba2a4bdf95f8a45fb789fdae7ca8798fde7cd1ffcf416aa7",
+        "byte_len": 68592
       },
       "bindings": {
         "hlsl": {
@@ -3763,9 +3763,9 @@
     },
     {
       "name": "slug_text",
-      "wgsl_sha256": "8a5b189e84d19bb9fc0f2db13206f74d2943417236bcbd82628cc7538707f5bb",
+      "wgsl_sha256": "8c90600275836c7d568b5478bad2d9237a1863442c37a364a9b67db9d578db7d",
       "hlsl_sha256": "937f48a54aca5f0e285eef61ee3f7cf9dd1259de14167b0310ce77ce9dbb7294",
-      "artifact_sha256": "38f782f59ab37212552fdc4d7c9b85ead3096ed353e3c6d4d14f03a7b60c9ff7",
+      "artifact_sha256": "ba37f970fb6d0408e2474d73f7d943b7bf994cd5abc4e180e3c6ac7cbe22c10d",
       "dxil": [
         {
           "stage": "vertex",

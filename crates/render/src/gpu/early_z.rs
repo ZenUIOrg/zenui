@@ -581,7 +581,7 @@ impl EarlyZPipeline {
         view
     }
 
-    fn ensure_pass2_pipelines(&mut self, sdf: &SdfPipelines, steps: &[(u16, SdfDrawRun)]) {
+    fn ensure_pass2_pipelines(&mut self, sdf: &SdfPipelines, steps: &[(u16, SdfDrawRun)]) -> bool {
         let vp_bgl = sdf.viewport_bg_layout();
         let atlas_bgl = sdf.atlas_bgl();
         let slug_bgl = sdf.slug_bgl();
@@ -652,6 +652,9 @@ impl EarlyZPipeline {
                                 None => self.p2_lcd_failed = true,
                             }
                         }
+                        if self.p2_lcd_text.is_none() {
+                            return false;
+                        }
                     } else if self.p2_sprite.is_none() {
                         self.p2_sprite = Some(create_sprite_pipeline_with_depth(
                             &self.device,
@@ -700,6 +703,16 @@ impl EarlyZPipeline {
                 _ => {}
             }
         }
+        true
+    }
+
+    /// 预确保本帧 Pass 2 所需的全部深度测试管线就绪；若任一必备管线（如双源 LCD 深度管线）无法创建则返回 `false` 以无缝回退标准路径。
+    pub(super) fn prepare_pass2_pipelines(
+        &mut self,
+        sdf: &SdfPipelines,
+        plan: &EarlyZPlan,
+    ) -> bool {
+        self.ensure_pass2_pipelines(sdf, &plan.pass2_steps)
     }
 
     /// 执行 Pass 1（纯深度整数内切核预通）+ Pass 2（`LessEqual` 只读深度测试全量着色）。
@@ -861,7 +874,8 @@ impl EarlyZPipeline {
         }
         let rank_vp_bg = self.rank_vp_bg.expect("rank vp bg");
 
-        self.ensure_pass2_pipelines(sdf, &plan.pass2_steps);
+        let ready = self.ensure_pass2_pipelines(sdf, &plan.pass2_steps);
+        debug_assert!(ready, "prepare_pass2_pipelines must succeed before encode");
 
         // 3. Pass 1：纯深度预通（清屏 1.0，CompareFunction::Less，写入各像素最前景遮挡体深度）。
         recorder.begin_render_pass(&RenderPassDescriptor {

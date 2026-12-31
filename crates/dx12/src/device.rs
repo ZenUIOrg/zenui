@@ -1397,9 +1397,17 @@ impl RenderDevice for Dx12Device {
             return false;
         }
         let st = self.inner.state.lock().expect("dx12 state lock");
-        st.external_textures
-            .get(&handle.id())
-            .is_some_and(|e| e.handle == handle)
+        let Some(entry) = st.external_textures.get(&handle.id()) else {
+            return false;
+        };
+        if entry.handle != handle {
+            return false;
+        }
+        entry.view.is_none_or(|view_id| {
+            st.texture_views
+                .get(&view_id.raw())
+                .is_some_and(|v| st.textures.contains_key(&v.texture_id.raw()))
+        })
     }
 
     fn create_command_recorder(&self, _label: Option<&str>) -> Self::Recorder {
