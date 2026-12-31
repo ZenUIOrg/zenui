@@ -80,6 +80,14 @@ impl VulkanDevice {
         size: u64,
         usage: BufferUsages,
     ) -> Result<Arc<VkBufferObj>, GpuError> {
+        if size == 0 || size > self.max_buffer_size() {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "Vulkan buffer size {size} invalid or exceeds max_buffer_size {}",
+                    self.max_buffer_size()
+                ),
+            });
+        }
         let vk_usage = to_vk_buffer_usage(usage)
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST;
@@ -409,7 +417,7 @@ impl VulkanDevice {
                         BufferBindingLimits {
                             offset_align: self.min_ssbo_align(),
                             min_size,
-                            max_range: None,
+                            max_range: Some(self.max_storage_buffer_range()),
                         },
                         offset,
                         size,
@@ -733,7 +741,11 @@ impl VulkanDevice {
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
-        validate_compute_pipeline_common(desc, 8, self.capabilities().max_root_constants_bytes)?;
+        validate_compute_pipeline_common(
+            desc,
+            self.max_bound_descriptor_sets(),
+            self.capabilities().max_root_constants_bytes,
+        )?;
         let cs_entry =
             CString::new(desc.shader.compute_entry.unwrap_or("cs_main")).map_err(|_| {
                 GpuError::InvalidDescriptor {
@@ -917,6 +929,7 @@ impl VulkanDevice {
             self.submit_cb_locked(
                 &queue_guard,
                 cb,
+                Vec::new(),
                 vec![(img.clone(), final_lay)],
                 vec![
                     VkPinnedResource::Image(img),
@@ -925,7 +938,7 @@ impl VulkanDevice {
             )?
         };
         if !self.wait_fence(fence, 10_000)? {
-            return Err(GpuError::ReadbackFailed {
+            return Err(GpuError::FenceFailed {
                 message: String::from("Vulkan write_texture_region fence wait timed out"),
             });
         }
@@ -989,7 +1002,9 @@ impl VulkanDevice {
             let host_bar = vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
                 .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                )
                 .dst_access_mask(
                     vk::AccessFlags2::MEMORY_READ
                         | vk::AccessFlags2::MEMORY_WRITE
@@ -1023,6 +1038,7 @@ impl VulkanDevice {
             self.submit_cb_locked(
                 &queue_guard,
                 cb,
+                Vec::new(),
                 vec![(img.clone(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL)],
                 vec![
                     VkPinnedResource::Image(img),

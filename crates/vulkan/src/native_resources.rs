@@ -222,9 +222,17 @@ pub(crate) enum VkPinnedResource {
     Pipeline(Arc<VkPipelineObj>),
 }
 
-/// 已提交队列等待时间线围栏到达的命令缓冲及其钉扎资源。
+/// 录制完成待提交的命令缓冲、入口期望布局与末态布局载荷。
+pub(crate) struct VkSubmissionPayload {
+    pub(crate) cb: vk::CommandBuffer,
+    pub(crate) initial_layouts: Vec<(Arc<VkImageObj>, vk::ImageLayout)>,
+    pub(crate) final_layouts: Vec<(Arc<VkImageObj>, vk::ImageLayout)>,
+    pub(crate) kept_alive: Vec<VkPinnedResource>,
+}
+
+/// 已提交队列等待时间线围栏到达的一批命令缓冲（含可选前置修补缓冲）及其钉扎资源。
 pub(crate) struct VkInFlightSubmission {
     pub(crate) fence_val: u64,
-    pub(crate) cb: vk::CommandBuffer,
+    pub(crate) cbs: Vec<vk::CommandBuffer>,
     pub(crate) _kept_alive: Vec<VkPinnedResource>,
 }

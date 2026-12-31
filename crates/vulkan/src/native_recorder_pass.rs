@@ -12,8 +12,8 @@ use std::sync::Arc;
 use ash::vk;
 use zenui_gpu::{
     AliasingBarrier, BarrierResource, ClearColor, IndexFormat, LoadOp, RectU32, ResourceBarrier,
-    ResourceState, StoreOp, TargetOpacityClass, TextureFormat, TextureId, TextureUsages,
-    TextureViewId, ViewportRect,
+    ResourceState, StoreOp, TargetOpacityClass, TextureDimension, TextureFormat, TextureId,
+    TextureUsages, TextureViewId, ViewportRect,
 };
 
 use crate::dynamic_rendering::{plan_aliasing_first_use, plan_state_barrier};
@@ -99,6 +99,29 @@ pub(crate) struct ActiveVkRenderPass {
     pub(crate) cmds: Vec<RecordedRenderCmd>,
 }
 
+type SampledTexList = Vec<(TextureId, Arc<VkImageObj>)>;
+
+fn clear_color_value_for_format(color: ClearColor, format: TextureFormat) -> vk::ClearColorValue {
+    match format {
+        TextureFormat::Rg16Uint | TextureFormat::R32Uint => vk::ClearColorValue {
+            uint32: [
+                color.r.max(0.0) as u32,
+                color.g.max(0.0) as u32,
+                color.b.max(0.0) as u32,
+                color.a.max(0.0) as u32,
+            ],
+        },
+        _ => vk::ClearColorValue {
+            float32: [
+                color.r as f32,
+                color.g as f32,
+                color.b as f32,
+                color.a as f32,
+            ],
+        },
+    }
+}
+
 pub(crate) fn bind_sets_now(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -173,10 +196,9 @@ impl VulkanCommandRecorder {
         };
 
         // 1) 收集当前通道全部实际绘制命令消费的采样纹理（RTV+SRV 冲突已在 draw/draw_indexed 实时拦截）
-        let mut sim_groups: [Option<Vec<(TextureId, Arc<VkImageObj>)>>; 8] =
-            std::array::from_fn(|_| None);
+        let mut sim_groups: [Option<SampledTexList>; 8] = std::array::from_fn(|_| None);
         let mut sim_set_count: usize = 0;
-        let mut sampled_textures: Vec<(TextureId, Arc<VkImageObj>)> = Vec::new();
+        let mut sampled_textures: SampledTexList = Vec::new();
         for cmd in &rp.cmds {
             match cmd {
                 RecordedRenderCmd::SetPipeline(pipe) => {
@@ -200,7 +222,11 @@ impl VulkanCommandRecorder {
             if !transitioned.insert(tex_id) {
                 continue;
             }
-            let cur_lay = self.current_layout(tex_id, &img_obj);
+            let cur_lay = self.layout_for_preserve(
+                tex_id,
+                &img_obj,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
             if cur_lay != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
                 self.transition_image(
                     cb,
@@ -223,9 +249,12 @@ impl VulkanCommandRecorder {
         let mut vk_color_atts = Vec::with_capacity(rp.color_atts.len());
         for att in &rp.color_atts {
             let img_obj = &att.view_obj.image;
-            let cur_lay = self.current_layout(att.tex_id, img_obj);
             let old_layout = if matches!(att.load_op, LoadOp::Load) {
-                cur_lay
+                self.layout_for_preserve(
+                    att.tex_id,
+                    img_obj,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                )
             } else {
                 self.pending_aliasing_init.remove(&att.tex_id.raw());
                 vk::ImageLayout::UNDEFINED
@@ -251,9 +280,7 @@ impl VulkanCommandRecorder {
             );
             let clear = match att.load_op {
                 LoadOp::Clear(c) => vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: [c.r as f32, c.g as f32, c.b as f32, c.a as f32],
-                    },
+                    color: clear_color_value_for_format(c, img_obj.meta.format),
                 },
                 _ => vk::ClearValue::default(),
             };
@@ -269,9 +296,12 @@ impl VulkanCommandRecorder {
 
         let vk_depth_att = rp.depth_att.as_ref().map(|da| {
             let img_obj = &da.view_obj.image;
-            let cur_lay = self.current_layout(da.tex_id, img_obj);
             let old_layout = if matches!(da.load_op, LoadOp::Load) {
-                cur_lay
+                self.layout_for_preserve(
+                    da.tex_id,
+                    img_obj,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                )
             } else {
                 self.pending_aliasing_init.remove(&da.tex_id.raw());
                 vk::ImageLayout::UNDEFINED
@@ -517,12 +547,13 @@ impl VulkanCommandRecorder {
             return;
         }
         let img_obj = view_obj.image.clone();
-        if !img_obj
-            .meta
-            .usage
-            .contains(TextureUsages::RENDER_ATTACHMENT)
+        if img_obj.meta.dimension != TextureDimension::D2
+            || !img_obj
+                .meta
+                .usage
+                .contains(TextureUsages::RENDER_ATTACHMENT)
         {
-            self.latch_invalid("clear_resource target lacks RENDER_ATTACHMENT usage");
+            self.latch_invalid("clear_resource target must be 2D texture with RENDER_ATTACHMENT");
             return;
         }
         if img_obj.meta.format.is_depth() {
@@ -533,7 +564,12 @@ impl VulkanCommandRecorder {
             }
         }
         let tex_id = view_obj.texture_id;
-        let prev_lay = self.current_layout(tex_id, &img_obj);
+        let was_aliased = self.pending_aliasing_init.remove(&tex_id.raw());
+        let prev_lay = if was_aliased || img_obj.meta.mip_levels == 1 {
+            vk::ImageLayout::UNDEFINED
+        } else {
+            self.layout_for_preserve(tex_id, &img_obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        };
         let aspect = to_vk_image_aspect(img_obj.meta.format);
         self.transition_image(
             cb,
@@ -571,14 +607,7 @@ impl VulkanCommandRecorder {
                 );
             }
         } else {
-            let clear = vk::ClearColorValue {
-                float32: [
-                    color.r as f32,
-                    color.g as f32,
-                    color.b as f32,
-                    color.a as f32,
-                ],
-            };
+            let clear = clear_color_value_for_format(color, img_obj.meta.format);
             // SAFETY: 颜色图像经 `Arc` 钉扎存活，已转至 `TRANSFER_DST_OPTIMAL` 且位于通道外部。
             unsafe {
                 self.device.raw_device().cmd_clear_color_image(
@@ -590,7 +619,6 @@ impl VulkanCommandRecorder {
                 );
             }
         }
-        self.pending_aliasing_init.remove(&tex_id.raw());
         self.set_local_layout(tex_id, img_obj, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
         self.kept_alive.push(VkPinnedResource::ImageView(view_obj));
     }
@@ -685,7 +713,7 @@ impl VulkanCommandRecorder {
         let mut buf_barriers = Vec::new();
         for (src_stage, src_access, dst_stage, dst_access, tex_opt, buf_opt) in resolved {
             if let Some((tex_id, img_obj, new_lay)) = tex_opt {
-                let cur_lay = self.current_layout(tex_id, &img_obj);
+                let cur_lay = self.layout_for_preserve(tex_id, &img_obj, new_lay);
                 img_barriers.push(
                     vk::ImageMemoryBarrier2::default()
                         .src_stage_mask(src_stage)

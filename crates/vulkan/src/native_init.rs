@@ -26,10 +26,16 @@ pub(crate) struct VulkanInitHandles {
     pub(crate) min_ssbo_align: u64,
     pub(crate) max_buffer_size: u64,
     pub(crate) max_uniform_buffer_range: u64,
+    pub(crate) max_storage_buffer_range: u64,
+    pub(crate) max_bound_descriptor_sets: usize,
+    pub(crate) max_color_attachments: usize,
     pub(crate) max_vertex_input_bindings: usize,
+    pub(crate) max_vertex_input_attributes: u32,
     pub(crate) max_vertex_input_stride: u64,
     pub(crate) max_vertex_attr_offset: u64,
     pub(crate) max_compute_workgroup_count: [u32; 3],
+    pub(crate) max_viewport_dimensions: [u32; 2],
+    pub(crate) viewport_bounds_range: [f32; 2],
     pub(crate) adapter_info: GpuAdapterInfo,
     pub(crate) capabilities: BackendCapabilities,
     pub(crate) adapter_luid: Option<u64>,
@@ -263,12 +269,17 @@ pub(crate) fn init_vulkan_device_handles(
     } else {
         props13.max_buffer_size
     };
-    let max_uniform_buffer_range = u64::from(props.limits.max_uniform_buffer_range).max(16_384);
+    let max_uniform_buffer_range = u64::from(props.limits.max_uniform_buffer_range);
+    let max_storage_buffer_range = u64::from(props.limits.max_storage_buffer_range);
+    let max_bound_descriptor_sets = (props.limits.max_bound_descriptor_sets as usize).clamp(1, 8);
+    let max_color_attachments = (props.limits.max_color_attachments as usize).clamp(1, 8);
     let max_vertex_input_bindings = (props.limits.max_vertex_input_bindings as usize).clamp(1, 16);
-    let max_vertex_input_stride = u64::from(props.limits.max_vertex_input_binding_stride).max(2048);
-    let max_vertex_attr_offset =
-        u64::from(props.limits.max_vertex_input_attribute_offset).max(2047);
+    let max_vertex_input_attributes = props.limits.max_vertex_input_attributes.clamp(1, 32);
+    let max_vertex_input_stride = u64::from(props.limits.max_vertex_input_binding_stride);
+    let max_vertex_attr_offset = u64::from(props.limits.max_vertex_input_attribute_offset);
     let max_compute_workgroup_count = props.limits.max_compute_work_group_count;
+    let max_viewport_dimensions = props.limits.max_viewport_dimensions;
+    let viewport_bounds_range = props.limits.viewport_bounds_range;
     let adapter_info = GpuAdapterInfo {
         name: dev_name,
         backend: String::from("Vulkan"),
@@ -309,10 +320,16 @@ pub(crate) fn init_vulkan_device_handles(
         min_ssbo_align,
         max_buffer_size,
         max_uniform_buffer_range,
+        max_storage_buffer_range,
+        max_bound_descriptor_sets,
+        max_color_attachments,
         max_vertex_input_bindings,
+        max_vertex_input_attributes,
         max_vertex_input_stride,
         max_vertex_attr_offset,
         max_compute_workgroup_count,
+        max_viewport_dimensions,
+        viewport_bounds_range,
         adapter_info,
         capabilities,
         adapter_luid,

@@ -20,9 +20,8 @@ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use zenui_gpu::{
     AcquireOutcome, BufferId, ColorSpace, Extent3d, GpuError, PresentParams, PsoCacheKey,
     PsoCachePolicy, ReadbackPixels, RenderDevice, RenderSurface, ShaderSourcePayload,
-    SurfaceConfig, TextureCopyOrigin, TextureDataLayout, TextureDimension, TextureFormat,
-    TextureId, TextureViewId, validate_readback_buffer, validate_readback_texture,
-    validate_write_texture_region,
+    SurfaceConfig, TextureCopyOrigin, TextureDataLayout, TextureFormat, TextureId, TextureViewId,
+    validate_readback_buffer, validate_readback_texture, validate_write_texture_region,
 };
 
 use crate::abi::{validate_metallib_container, validate_msl_source};
@@ -368,7 +367,7 @@ impl MetalDevice {
             .ok_or_else(|| GpuError::Validation {
                 message: String::from("Metal write_texture_region blitCommandEncoder nil"),
             })?;
-        let src_bpi = if meta.dimension == TextureDimension::D3 {
+        let src_bpi = if extent.depth_or_array_layers > 1 {
             staging_bpi
         } else {
             0

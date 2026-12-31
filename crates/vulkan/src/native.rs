@@ -6,7 +6,7 @@
 //!   `destroy_*` 立即更新 `live_resource_counts()` 并在锁外降引用计数，零单线程/并发 UAF；
 //! - 全部 `vkQueueSubmit2` 经 `queue_submit_lock` 串行化递增时间线信号量，并仅在提交成功后原子更新图像布局。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -91,7 +91,7 @@ struct VulkanDeviceState {
     render_pipelines: HashMap<u64, Arc<VkPipelineObj>>,
     compute_pipelines: HashMap<u64, Arc<VkPipelineObj>>,
     external_textures: HashMap<u64, (ExternalTextureHandle, ExternalTextureDesc)>,
-    upload_ring_buffers: Vec<BufferId>,
+    upload_ring_buffers: HashSet<u64>,
     in_flight_submissions: VecDeque<VkInFlightSubmission>,
     transient_stats: TransientPoolStats,
     last_signaled_fence: u64,
@@ -105,10 +105,16 @@ struct VulkanDeviceInner {
     min_ssbo_align: u64,
     max_buffer_size: u64,
     max_uniform_buffer_range: u64,
+    max_storage_buffer_range: u64,
+    max_bound_descriptor_sets: usize,
+    max_color_attachments: usize,
     max_vertex_input_bindings: usize,
+    max_vertex_input_attributes: u32,
     max_vertex_input_stride: u64,
     max_vertex_attr_offset: u64,
     max_compute_workgroup_count: [u32; 3],
+    max_viewport_dimensions: [u32; 2],
+    viewport_bounds_range: [f32; 2],
     adapter_info: GpuAdapterInfo,
     capabilities: BackendCapabilities,
     adapter_luid: Option<u64>,
@@ -148,7 +154,10 @@ impl Drop for VulkanDeviceInner {
             buffers,
         )) = extracted
         {
-            let cbs: Vec<vk::CommandBuffer> = in_flight.iter().map(|s| s.cb).collect();
+            let cbs: Vec<vk::CommandBuffer> = in_flight
+                .iter()
+                .flat_map(|s| s.cbs.iter().copied())
+                .collect();
             if !cbs.is_empty() {
                 let _pool = self
                     .core
@@ -209,10 +218,16 @@ impl VulkanDevice {
                 min_ssbo_align: h.min_ssbo_align,
                 max_buffer_size: h.max_buffer_size,
                 max_uniform_buffer_range: h.max_uniform_buffer_range,
+                max_storage_buffer_range: h.max_storage_buffer_range,
+                max_bound_descriptor_sets: h.max_bound_descriptor_sets,
+                max_color_attachments: h.max_color_attachments,
                 max_vertex_input_bindings: h.max_vertex_input_bindings,
+                max_vertex_input_attributes: h.max_vertex_input_attributes,
                 max_vertex_input_stride: h.max_vertex_input_stride,
                 max_vertex_attr_offset: h.max_vertex_attr_offset,
                 max_compute_workgroup_count: h.max_compute_workgroup_count,
+                max_viewport_dimensions: h.max_viewport_dimensions,
+                viewport_bounds_range: h.viewport_bounds_range,
                 adapter_info: h.adapter_info,
                 capabilities: h.capabilities,
                 adapter_luid: h.adapter_luid,
@@ -228,7 +243,7 @@ impl VulkanDevice {
                     render_pipelines: HashMap::new(),
                     compute_pipelines: HashMap::new(),
                     external_textures: HashMap::new(),
-                    upload_ring_buffers: Vec::new(),
+                    upload_ring_buffers: HashSet::new(),
                     in_flight_submissions: VecDeque::new(),
                     transient_stats: TransientPoolStats::default(),
                     last_signaled_fence: 0,
@@ -265,6 +280,18 @@ impl VulkanDevice {
         self.inner.max_uniform_buffer_range
     }
 
+    pub(crate) fn max_storage_buffer_range(&self) -> u64 {
+        self.inner.max_storage_buffer_range
+    }
+
+    pub(crate) fn max_bound_descriptor_sets(&self) -> usize {
+        self.inner.max_bound_descriptor_sets
+    }
+
+    pub(crate) fn max_color_attachments(&self) -> usize {
+        self.inner.max_color_attachments
+    }
+
     pub(crate) fn max_vertex_input_bindings(&self) -> u32 {
         self.inner.max_vertex_input_bindings as u32
     }
@@ -273,14 +300,22 @@ impl VulkanDevice {
         self.inner.max_compute_workgroup_count
     }
 
+    pub(crate) fn max_viewport_dimensions(&self) -> [u32; 2] {
+        self.inner.max_viewport_dimensions
+    }
+
+    pub(crate) fn viewport_bounds_range(&self) -> [f32; 2] {
+        self.inner.viewport_bounds_range
+    }
+
     pub(crate) fn render_pipeline_limits(&self) -> RenderPipelineLimits {
         RenderPipelineLimits {
-            max_bind_groups: 8,
+            max_bind_groups: self.inner.max_bound_descriptor_sets,
             max_root_constants_bytes: self.inner.capabilities.max_root_constants_bytes,
-            max_color_targets: 8,
+            max_color_targets: self.inner.max_color_attachments,
             max_vertex_buffers: self.inner.max_vertex_input_bindings,
             max_vertex_stride: self.inner.max_vertex_input_stride,
-            max_vertex_location: 32,
+            max_vertex_location: self.inner.max_vertex_input_attributes,
             max_vertex_attr_offset: self.inner.max_vertex_attr_offset,
             dual_source_blending: self.inner.capabilities.dual_source_blending,
         }
@@ -396,7 +431,10 @@ impl VulkanDevice {
             }
         }
         if !finished.is_empty() {
-            let cbs: Vec<vk::CommandBuffer> = finished.iter().map(|s| s.cb).collect();
+            let cbs: Vec<vk::CommandBuffer> = finished
+                .iter()
+                .flat_map(|s| s.cbs.iter().copied())
+                .collect();
             {
                 let _pool = self.inner.core.pool_lock.lock().expect("vulkan pool lock");
                 // SAFETY: 这些命令缓冲对应的 Timeline 值均已完成，不再被 GPU 使用。
@@ -416,21 +454,87 @@ impl VulkanDevice {
         &self,
         _queue_guard: &MutexGuard<'_, ()>,
         cb: vk::CommandBuffer,
+        initial_layouts: Vec<(Arc<VkImageObj>, vk::ImageLayout)>,
         final_layouts: Vec<(Arc<VkImageObj>, vk::ImageLayout)>,
         kept_alive: Vec<VkPinnedResource>,
     ) -> Result<u64, GpuError> {
+        let mut fixups = Vec::new();
+        for (img, expected) in initial_layouts {
+            let actual = img.committed_layout();
+            if actual != expected {
+                fixups.push((img, actual, expected));
+            }
+        }
+        let mut cbs = Vec::with_capacity(if fixups.is_empty() { 1 } else { 2 });
+        if !fixups.is_empty() {
+            let prologue_cb = match self.allocate_command_buffer() {
+                Ok(p) => p,
+                Err(err) => {
+                    self.free_unused_command_buffer(cb);
+                    return Err(err);
+                }
+            };
+            let barriers: Vec<vk::ImageMemoryBarrier2<'_>> = fixups
+                .iter()
+                .map(|(img, actual, expected)| {
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_access_mask(
+                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                        )
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_access_mask(
+                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                        )
+                        .old_layout(*actual)
+                        .new_layout(*expected)
+                        .image(img.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: to_vk_image_aspect(img.meta.format),
+                            base_mip_level: 0,
+                            level_count: vk::REMAINING_MIP_LEVELS,
+                            base_array_layer: 0,
+                            layer_count: vk::REMAINING_ARRAY_LAYERS,
+                        })
+                })
+                .collect();
+            let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+            // SAFETY: 持有 `queue_submit_lock` 保证 `actual` 与设备实态一致，各图像经 `Arc` 钉扎存活。
+            let end_res = unsafe {
+                self.inner
+                    .core
+                    .device
+                    .cmd_pipeline_barrier2(prologue_cb, &dep);
+                self.inner.core.device.end_command_buffer(prologue_cb)
+            };
+            if let Err(e) = end_res {
+                self.free_unused_command_buffer(prologue_cb);
+                self.free_unused_command_buffer(cb);
+                return Err(GpuError::Validation {
+                    message: format!("vkEndCommandBuffer(prologue) failed: {e}"),
+                });
+            }
+            cbs.push(prologue_cb);
+        }
+        cbs.push(cb);
+
         let next_val = {
             let st = self.inner.state.lock().expect("vulkan state lock");
             let Some(val) = st.last_signaled_fence.checked_add(1) else {
                 drop(st);
-                self.free_unused_command_buffer(cb);
+                for b in cbs {
+                    self.free_unused_command_buffer(b);
+                }
                 return Err(GpuError::FenceFailed {
                     message: String::from("Vulkan timeline semaphore value overflow"),
                 });
             };
             val
         };
-        let cb_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+        let cb_infos: Vec<vk::CommandBufferSubmitInfo<'_>> = cbs
+            .iter()
+            .map(|&b| vk::CommandBufferSubmitInfo::default().command_buffer(b))
+            .collect();
         let sig_infos = [vk::SemaphoreSubmitInfo::default()
             .semaphore(self.inner.core.timeline_sem)
             .value(next_val)
@@ -438,7 +542,7 @@ impl VulkanDevice {
         let submit = vk::SubmitInfo2::default()
             .command_buffer_infos(&cb_infos)
             .signal_semaphore_infos(&sig_infos);
-        // SAFETY: 调用方已持有 `queue_submit_lock`，保证队列提交串行且时间线单调递增，`synchronization2` 已启用。
+        // SAFETY: 调用方已持有 `queue_submit_lock`，前置布局修补缓冲与主缓冲在同一次提交内原子有序执行，`synchronization2` 已启用。
         let res = unsafe {
             self.inner.core.device.queue_submit2(
                 self.inner.core.queue,
@@ -447,7 +551,9 @@ impl VulkanDevice {
             )
         };
         if let Err(e) = res {
-            self.free_unused_command_buffer(cb);
+            for b in cbs {
+                self.free_unused_command_buffer(b);
+            }
             return Err(GpuError::DeviceLost {
                 message: format!("vkQueueSubmit2 failed: {e}"),
             });
@@ -460,7 +566,7 @@ impl VulkanDevice {
             }
             st.in_flight_submissions.push_back(VkInFlightSubmission {
                 fence_val: next_val,
-                cb,
+                cbs,
                 _kept_alive: kept_alive,
             });
         }
@@ -470,12 +576,13 @@ impl VulkanDevice {
     pub(crate) fn submit_cb_returning_fence(
         &self,
         cb: vk::CommandBuffer,
+        initial_layouts: Vec<(Arc<VkImageObj>, vk::ImageLayout)>,
         final_layouts: Vec<(Arc<VkImageObj>, vk::ImageLayout)>,
         kept_alive: Vec<VkPinnedResource>,
     ) -> Result<u64, GpuError> {
         let fence = {
             let guard = self.lock_queue_submit();
-            self.submit_cb_locked(&guard, cb, final_layouts, kept_alive)?
+            self.submit_cb_locked(&guard, cb, initial_layouts, final_layouts, kept_alive)?
         };
         self.reclaim_completed();
         Ok(fence)
@@ -554,7 +661,9 @@ impl VulkanDevice {
         data: &[u8],
         alloc_size: u64,
     ) -> Result<(), GpuError> {
-        let len = alloc_size as usize;
+        let len = usize::try_from(alloc_size).map_err(|_| GpuError::InvalidDescriptor {
+            message: format!("Vulkan upload slice size {alloc_size} exceeds usize"),
+        })?;
         let _map = self.inner.core.map_lock.lock().expect("vulkan map lock");
         // SAFETY: `obj` 经 `Arc` 钉扎存活且 `alloc_size <= obj.size`，写入数据后将尾部对齐填充清零。
         unsafe {
@@ -737,6 +846,7 @@ impl RenderDevice for VulkanDevice {
     fn destroy_buffer(&self, id: BufferId) {
         let removed = {
             let mut st = self.inner.state.lock().expect("vulkan state lock");
+            st.upload_ring_buffers.remove(&id.raw());
             st.buffers.remove(&id.raw())
         };
         drop(removed);
@@ -786,7 +896,7 @@ impl RenderDevice for VulkanDevice {
         self.write_raw_buffer_obj_padded(&obj, data, alloc_size)?;
         let id = self.insert_buffer(obj);
         let mut st = self.inner.state.lock().expect("vulkan state lock");
-        st.upload_ring_buffers.push(id);
+        st.upload_ring_buffers.insert(id.raw());
         Ok(UploadRingSlice {
             buffer: id,
             offset: 0,
@@ -799,8 +909,10 @@ impl RenderDevice for VulkanDevice {
             let mut st = self.inner.state.lock().expect("vulkan state lock");
             std::mem::take(&mut st.upload_ring_buffers)
         };
-        for id in ids {
-            self.destroy_buffer(id);
+        for raw in ids {
+            if let Some(id) = BufferId::from_raw(raw) {
+                self.destroy_buffer(id);
+            }
         }
     }
 
@@ -907,7 +1019,8 @@ impl RenderDevice for VulkanDevice {
             .mipmap_mode(to_vk_mipmap_mode(desc.mipmap_filter))
             .address_mode_u(to_vk_address_mode(desc.address_mode_u))
             .address_mode_v(to_vk_address_mode(desc.address_mode_v))
-            .address_mode_w(to_vk_address_mode(desc.address_mode_w));
+            .address_mode_w(to_vk_address_mode(desc.address_mode_w))
+            .max_lod(vk::LOD_CLAMP_NONE);
         // SAFETY: 逻辑设备有效。
         let sampler =
             unsafe { self.inner.core.device.create_sampler(&info, None) }.map_err(|e| {
@@ -1100,8 +1213,13 @@ impl RenderDevice for VulkanDevice {
     }
 
     fn submit(&self, mut command_buffer: Self::CommandBuffer) -> Result<(), GpuError> {
-        let (cb, final_layouts, kept_alive) = command_buffer.take_submission()?;
-        let _ = self.submit_cb_returning_fence(cb, final_layouts, kept_alive)?;
+        let payload = command_buffer.take_submission()?;
+        let _ = self.submit_cb_returning_fence(
+            payload.cb,
+            payload.initial_layouts,
+            payload.final_layouts,
+            payload.kept_alive,
+        )?;
         Ok(())
     }
 
@@ -1157,7 +1275,7 @@ impl RenderDevice for VulkanDevice {
                 message: format!("vkEndCommandBuffer(fence) failed: {e}"),
             });
         }
-        let target = self.submit_cb_returning_fence(cb, Vec::new(), Vec::new())?;
+        let target = self.submit_cb_returning_fence(cb, Vec::new(), Vec::new(), Vec::new())?;
         self.wait_fence(target, timeout_ms)
     }
 
@@ -1189,8 +1307,9 @@ impl RenderDevice for VulkanDevice {
         let st = self.inner.state.lock().expect("vulkan state lock");
         let buffers = st
             .buffers
-            .len()
-            .saturating_sub(st.upload_ring_buffers.len());
+            .keys()
+            .filter(|k| !st.upload_ring_buffers.contains(*k))
+            .count();
         LiveResourceCounts {
             buffers,
             textures: st.images.len(),

@@ -255,9 +255,9 @@ fn wayland_negotiation_and_dmabuf_validation_degrade_safely() {
 #[test]
 fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
     use zenui_gpu::{
-        BufferDescriptor, BufferUsages, ClearColor, CommandRecorder, DeviceRequest,
-        LiveResourceCounts, RenderBackend, RenderDevice, TextureDescriptor, TextureUsages,
-        TextureViewDescriptor,
+        BufferDescriptor, BufferUsages, ClearColor, ColorAttachment, CommandRecorder,
+        DeviceRequest, LiveResourceCounts, RenderBackend, RenderDevice, RenderPassDescriptor,
+        TargetOpacityClass, TextureDescriptor, TextureUsages, TextureViewDescriptor,
     };
 
     let backend = crate::VulkanBackend::new();
@@ -300,7 +300,24 @@ fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
         .expect("view");
     let mut rec = dev.create_command_recorder(Some("vk clear"));
     rec.clear_resource(view, ClearColor::from_premul_rgba8([64, 128, 192, 255]));
-    dev.submit(dev.finish_recorder(rec)).expect("submit");
+    let cmd_clear = dev.finish_recorder(rec);
+
+    // 交错录制 `LoadOp::Load` 与中途 `readback_texture`：提交期前置修补须无 VUID 错且完整保留像素
+    let mut rec_load = dev.create_command_recorder(Some("vk interleaved load"));
+    rec_load.begin_render_pass(&RenderPassDescriptor {
+        label: Some("vk load pass"),
+        color_attachments: &[ColorAttachment {
+            view,
+            load_op: LoadOp::Load,
+            store_op: StoreOp::Store,
+        }],
+        depth_stencil_attachment: None,
+        opacity_class: TargetOpacityClass::AlphaBearing,
+    });
+    rec_load.end_render_pass();
+    let cmd_load = dev.finish_recorder(rec_load);
+
+    dev.submit(cmd_clear).expect("submit clear");
     let pixels = dev
         .readback_texture(
             tex,
@@ -309,6 +326,16 @@ fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
         )
         .expect("readback_texture");
     assert_eq!(pixels.pixel_4(0, 0), Some([64, 128, 192, 255]));
+
+    dev.submit(cmd_load).expect("submit interleaved load");
+    let pixels_after = dev
+        .readback_texture(
+            tex,
+            zenui_gpu::Extent3d::d2(4, 4),
+            TextureFormat::Rgba8Unorm,
+        )
+        .expect("readback_texture after load");
+    assert_eq!(pixels_after.pixel_4(0, 0), Some([64, 128, 192, 255]));
 
     dev.destroy_texture_view(view);
     dev.destroy_texture(tex);

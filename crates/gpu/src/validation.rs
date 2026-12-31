@@ -120,13 +120,22 @@ pub struct RenderPipelineLimits {
     pub dual_source_blending: bool,
 }
 
-/// 计算指定 mip 层级的规范化三维尺寸（最小为 `1`）。
+/// 计算指定 mip 层级的规范化三维尺寸（最小为 `1`；`mip_level >= 32` 时安全夹紧为 `1` 而不溢出）。
 #[must_use]
 pub const fn mip_extent(meta: &ValidatedTexMeta, mip_level: u32) -> Extent3d {
-    let w = meta.size.width >> mip_level;
-    let h = meta.size.height >> mip_level;
+    let w = match meta.size.width.checked_shr(mip_level) {
+        Some(v) => v,
+        None => 0,
+    };
+    let h = match meta.size.height.checked_shr(mip_level) {
+        Some(v) => v,
+        None => 0,
+    };
     let d = match meta.dimension {
-        TextureDimension::D3 => meta.size.depth_or_array_layers >> mip_level,
+        TextureDimension::D3 => match meta.size.depth_or_array_layers.checked_shr(mip_level) {
+            Some(v) => v,
+            None => 0,
+        },
         TextureDimension::D2 => meta.size.depth_or_array_layers,
     };
     Extent3d {
@@ -309,14 +318,15 @@ pub fn validate_texture_descriptor(
         }
         TextureDimension::D3 => {
             if desc.format.is_depth()
+                || desc.usage.contains(TextureUsages::RENDER_ATTACHMENT)
                 || desc.size.width > max_dim_3d
                 || desc.size.height > max_dim_3d
                 || desc.size.depth_or_array_layers > max_dim_3d
             {
                 return Err(GpuError::InvalidDescriptor {
                     message: format!(
-                        "3D texture {:?} {:?} invalid for max dimension {max_dim_3d}",
-                        desc.size, desc.format
+                        "3D texture {:?} {:?} usage {:?} invalid for max dimension {max_dim_3d}",
+                        desc.size, desc.format, desc.usage
                     ),
                 });
             }
@@ -861,10 +871,10 @@ pub fn validate_render_pipeline_common(
     }
     let mut seen_locs = HashSet::new();
     for vb in desc.vertex_buffers {
-        if vb.array_stride > limits.max_vertex_stride {
+        if !vb.array_stride.is_multiple_of(4) || vb.array_stride > limits.max_vertex_stride {
             return Err(GpuError::InvalidDescriptor {
                 message: format!(
-                    "vertex buffer stride {} exceeds max {}",
+                    "vertex buffer stride {} must be 4-byte aligned and <= {}",
                     vb.array_stride, limits.max_vertex_stride
                 ),
             });
@@ -887,12 +897,13 @@ pub fn validate_render_pipeline_common(
                 });
             }
             let end = attr.offset.checked_add(attr.format.byte_size());
-            if attr.offset > limits.max_vertex_attr_offset
+            if !attr.offset.is_multiple_of(4)
+                || attr.offset > limits.max_vertex_attr_offset
                 || end.is_none_or(|e| e > u64::from(u32::MAX))
             {
                 return Err(GpuError::InvalidDescriptor {
                     message: format!(
-                        "vertex attribute offset {} + size overflows backend limit",
+                        "vertex attribute offset {} must be 4-byte aligned and within backend limit",
                         attr.offset
                     ),
                 });
@@ -1078,12 +1089,17 @@ pub fn validate_draw_ranges(first: &Range<u32>, instances: &Range<u32>) -> Resul
     Ok(first.start == first.end || instances.start == instances.end)
 }
 
-/// 校验索引绘制区间完全落在已绑定索引缓冲窗口内，返回相对绑定起点的字节偏移与索引数量。
+/// 校验索引绘制区间不反转且完全落在已绑定索引缓冲窗口内，返回相对绑定起点的字节偏移与索引数量。
 pub fn validate_draw_indexed_bounds(
     indices: &Range<u32>,
     format: IndexFormat,
     bound_bytes: u64,
 ) -> Result<(u64, u32), GpuError> {
+    if indices.start > indices.end {
+        return Err(GpuError::InvalidDescriptor {
+            message: format!("inverted draw_indexed range {indices:?}"),
+        });
+    }
     let elem_size = match format {
         IndexFormat::Uint16 => 2u64,
         IndexFormat::Uint32 => 4u64,

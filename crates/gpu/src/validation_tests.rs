@@ -9,14 +9,14 @@ use crate::{
     TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat,
     TextureId, TextureUsages, TextureViewDescriptor, ValidatedTexMeta, VertexAttribute,
     VertexBufferLayout, VertexFormat, VertexStepMode, ViewportRect, canonicalize_bind_slot_layout,
-    validate_buffer_binding, validate_buffer_descriptor, validate_compute_pipeline_common,
-    validate_copy_buffer_to_buffer, validate_copy_texture_region, validate_copy_texture_to_buffer,
-    validate_draw_indexed_bounds, validate_draw_ranges, validate_dynamic_offsets,
-    validate_index_buffer_binding, validate_readback_buffer, validate_readback_texture,
-    validate_render_pipeline_common, validate_root_constants_write, validate_scissor_rect,
-    validate_stage_upload_slice, validate_texture_descriptor, validate_texture_view_descriptor,
-    validate_vertex_buffer_binding, validate_viewport, validate_write_buffer,
-    validate_write_texture_region,
+    mip_extent, validate_buffer_binding, validate_buffer_descriptor,
+    validate_compute_pipeline_common, validate_copy_buffer_to_buffer, validate_copy_texture_region,
+    validate_copy_texture_to_buffer, validate_draw_indexed_bounds, validate_draw_ranges,
+    validate_dynamic_offsets, validate_index_buffer_binding, validate_readback_buffer,
+    validate_readback_texture, validate_render_pipeline_common, validate_root_constants_write,
+    validate_scissor_rect, validate_stage_upload_slice, validate_texture_descriptor,
+    validate_texture_view_descriptor, validate_vertex_buffer_binding, validate_viewport,
+    validate_write_buffer, validate_write_texture_region,
 };
 
 fn meta_2d(w: u32, h: u32, fmt: TextureFormat, usage: TextureUsages) -> ValidatedTexMeta {
@@ -577,9 +577,90 @@ fn bindings_pipelines_and_draw_state_validators_cover_all_vuid_boundaries() {
     let inv = std::ops::Range { start: 5, end: 2 };
     assert!(validate_draw_ranges(&inv, &(0..1)).is_err());
     assert!(validate_draw_ranges(&(2..2), &(0..1)).unwrap());
+    assert!(validate_draw_indexed_bounds(&inv, IndexFormat::Uint32, 64).is_err());
     assert!(validate_draw_indexed_bounds(&(0..5), IndexFormat::Uint16, 8).is_err());
     assert_eq!(
         validate_draw_indexed_bounds(&(1..4), IndexFormat::Uint16, 8).unwrap(),
         (2, 3)
     );
+
+    // 3D RENDER_ATTACHMENT、未 4B 对齐顶点步幅/属性偏移及大 mip 移位护栏
+    assert!(
+        validate_texture_descriptor(
+            &TextureDescriptor {
+                label: None,
+                size: Extent3d::d3(4, 4, 2),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D3,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            },
+            16_384,
+            2_048,
+        )
+        .is_err()
+    );
+    let unaligned_attr = [VertexAttribute {
+        format: VertexFormat::Float32x2,
+        offset: 2,
+        shader_location: 0,
+    }];
+    assert!(
+        validate_render_pipeline_common(
+            &RenderPipelineDescriptor {
+                label: None,
+                bind_slot_layouts: &[],
+                root_constants_bytes: 0,
+                shader: good_shader,
+                vertex_buffers: &[VertexBufferLayout {
+                    array_stride: 6,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &[],
+                }],
+                topology: PrimitiveTopology::TriangleList,
+                color_targets: &[],
+                depth_stencil: Some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: CompareFunction::Less,
+                }),
+            },
+            &limits,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_render_pipeline_common(
+            &RenderPipelineDescriptor {
+                label: None,
+                bind_slot_layouts: &[],
+                root_constants_bytes: 0,
+                shader: good_shader,
+                vertex_buffers: &[VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &unaligned_attr,
+                }],
+                topology: PrimitiveTopology::TriangleList,
+                color_targets: &[],
+                depth_stencil: Some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: CompareFunction::Less,
+                }),
+            },
+            &limits,
+        )
+        .is_err()
+    );
+    let m3d = ValidatedTexMeta {
+        size: Extent3d::d3(64, 64, 8),
+        format: TextureFormat::Rgba8Unorm,
+        dimension: TextureDimension::D3,
+        usage: TextureUsages::COPY_SRC,
+        mip_levels: 7,
+    };
+    assert_eq!(mip_extent(&m3d, 32), Extent3d::d3(1, 1, 1));
+    assert_eq!(mip_extent(&m3d, 64), Extent3d::d3(1, 1, 1));
 }

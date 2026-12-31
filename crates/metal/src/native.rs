@@ -7,7 +7,7 @@
 //!   `destroy_buffer` / `destroy_texture` 经 `MTLSharedEvent` 围栏退役队列延迟回收，零在途 UAF；
 //! - 严格锁序：`queue_submit_lock < state`，串行化队列提交、围栏递增与主机读写访问。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,7 +23,7 @@ use objc2_metal::{
     MTLDepthStencilState, MTLDevice, MTLEvent, MTLLibrary, MTLPipelineOption,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerDescriptor,
     MTLSamplerState, MTLSharedEvent, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
-    MTLTextureType, MTLVertexDescriptor,
+    MTLTextureType, MTLVertexDescriptor, MTLVertexStepFunction,
 };
 use zenui_gpu::{
     BackendCapabilities, BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId,
@@ -191,7 +191,7 @@ struct MetalDeviceState {
     render_pipelines: HashMap<u64, MetalRenderPipeline>,
     compute_pipelines: HashMap<u64, MetalComputePipeline>,
     external_textures: HashMap<u64, (ExternalTextureHandle, ExternalTextureDesc)>,
-    upload_ring_buffers: Vec<BufferId>,
+    upload_ring_buffers: HashSet<u64>,
     retired_buffers: Vec<(u64, Retained<ProtocolObject<dyn MTLBuffer>>)>,
     retired_textures: Vec<(u64, Retained<ProtocolObject<dyn MTLTexture>>)>,
     transient_stats: TransientPoolStats,
@@ -228,7 +228,7 @@ impl Drop for MetalDeviceInner {
     }
 }
 
-/// 线程安全共享的原生 macOS Metal 3/4 设备句柄。
+/// 支持多句柄克隆共享与内部互斥同步的原生 macOS Metal 3/4 设备句柄。
 #[derive(Clone)]
 pub struct MetalDevice {
     inner: Arc<MetalDeviceInner>,
@@ -346,7 +346,7 @@ impl MetalDevice {
                     render_pipelines: HashMap::new(),
                     compute_pipelines: HashMap::new(),
                     external_textures: HashMap::new(),
-                    upload_ring_buffers: Vec::new(),
+                    upload_ring_buffers: HashSet::new(),
                     retired_buffers: Vec::new(),
                     retired_textures: Vec::new(),
                     transient_stats: TransientPoolStats::default(),
@@ -582,6 +582,7 @@ impl RenderDevice for MetalDevice {
 
     fn destroy_buffer(&self, id: BufferId) {
         let mut st = self.inner.state.lock().expect("metal state lock");
+        st.upload_ring_buffers.remove(&id.raw());
         let fv = st.last_signaled_fence;
         if let Some(entry) = st.buffers.remove(&id.raw())
             && fv > 0
@@ -654,7 +655,7 @@ impl RenderDevice for MetalDevice {
                     | BufferUsages::COPY_DST,
             },
         );
-        st.upload_ring_buffers.push(id);
+        st.upload_ring_buffers.insert(id_raw);
         Ok(UploadRingSlice {
             buffer: id,
             offset: 0,
@@ -667,8 +668,10 @@ impl RenderDevice for MetalDevice {
             let mut st = self.inner.state.lock().expect("metal state lock");
             std::mem::take(&mut st.upload_ring_buffers)
         };
-        for id in ids {
-            self.destroy_buffer(id);
+        for raw in ids {
+            if let Some(id) = BufferId::from_raw(raw) {
+                self.destroy_buffer(id);
+            }
         }
     }
 
@@ -1083,11 +1086,37 @@ impl RenderDevice for MetalDevice {
                 let mtl_slot = map_vertex_buffer_slot(slot_idx as u32)? as usize;
                 // SAFETY: `mtl_slot` 处于 `20..30` 合法顶点布局索引范围。
                 let layout_desc = unsafe { vd.layouts().objectAtIndexedSubscript(mtl_slot) };
-                // SAFETY: 顶点步幅由描述符提供。
-                unsafe {
-                    layout_desc.setStride(vb.array_stride as usize);
+                if vb.array_stride == 0 {
+                    let max_end = vb
+                        .attributes
+                        .iter()
+                        .map(|a| a.offset.saturating_add(a.format.byte_size()))
+                        .max()
+                        .unwrap_or(0);
+                    let const_stride = max_end
+                        .checked_next_multiple_of(4)
+                        .unwrap_or(u64::MAX)
+                        .max(4);
+                    if const_stride > 16_384 {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!(
+                                "Metal zero-stride vertex layout span {const_stride} exceeds 16384"
+                            ),
+                        });
+                    }
+                    layout_desc.setStepFunction(MTLVertexStepFunction::Constant);
+                    // SAFETY: Metal 常量步进顶点布局要求 `stepFunction = Constant`、`stepRate = 0` 且 4B 对齐非零步幅。
+                    unsafe {
+                        layout_desc.setStepRate(0);
+                        layout_desc.setStride(const_stride as usize);
+                    }
+                } else {
+                    // SAFETY: 顶点步幅已校验为 4 字节对齐且 `<= 16384`。
+                    unsafe {
+                        layout_desc.setStride(vb.array_stride as usize);
+                    }
+                    layout_desc.setStepFunction(to_mtl_step_function(vb.step_mode));
                 }
-                layout_desc.setStepFunction(to_mtl_step_function(vb.step_mode));
                 for attr in vb.attributes {
                     // SAFETY: `attr.shader_location < 31` 已由 `validate_render_pipeline_common` 校验。
                     let ad = unsafe {
@@ -1431,8 +1460,9 @@ impl RenderDevice for MetalDevice {
         let st = self.inner.state.lock().expect("metal state lock");
         let buffers = st
             .buffers
-            .len()
-            .saturating_sub(st.upload_ring_buffers.len());
+            .keys()
+            .filter(|k| !st.upload_ring_buffers.contains(*k))
+            .count();
         let textures = st.textures.values().filter(|t| !t.is_surface_frame).count();
         let texture_views = st
             .texture_views

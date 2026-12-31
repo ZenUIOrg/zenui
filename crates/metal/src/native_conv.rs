@@ -37,7 +37,7 @@ pub(crate) fn to_mtl_texture_usage(usage: TextureUsages) -> MTLTextureUsage {
         out |= MTLTextureUsage::ShaderRead;
     }
     if usage.contains(TextureUsages::STORAGE_BINDING) {
-        out |= MTLTextureUsage::ShaderWrite;
+        out |= MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
     }
     if out.is_empty() {
         out = MTLTextureUsage::ShaderRead;

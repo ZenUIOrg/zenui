@@ -463,9 +463,12 @@ impl CommandRecorder for MetalCommandRecorder {
                 self.latch_invalid(format!("unknown color attachment view {}", att.view.raw()));
                 return;
             };
-            if meta.format.is_depth() || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            if meta.dimension != TextureDimension::D2
+                || meta.format.is_depth()
+                || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+            {
                 self.latch_invalid(format!(
-                    "Metal color attachment {} invalid format or missing RENDER_ATTACHMENT",
+                    "Metal color attachment {} must be 2D color texture with RENDER_ATTACHMENT",
                     att.view.raw()
                 ));
                 return;
@@ -520,9 +523,12 @@ impl CommandRecorder for MetalCommandRecorder {
                 self.latch_invalid(format!("unknown depth attachment view {}", ds.view.raw()));
                 return;
             };
-            if !meta.format.is_depth() || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+            if meta.dimension != TextureDimension::D2
+                || !meta.format.is_depth()
+                || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+            {
                 self.latch_invalid(format!(
-                    "Metal depth attachment {} must be depth with RENDER_ATTACHMENT",
+                    "Metal depth attachment {} must be 2D depth with RENDER_ATTACHMENT",
                     ds.view.raw()
                 ));
                 return;
@@ -584,12 +590,15 @@ impl CommandRecorder for MetalCommandRecorder {
     }
 
     fn end_render_pass(&mut self) {
-        if let ActiveMetalPass::Render(rp) =
-            std::mem::replace(&mut self.active_pass, ActiveMetalPass::None)
-        {
-            rp.encoder.endEncoding();
-        } else {
-            self.latch_invalid("end_render_pass called without active render pass");
+        match std::mem::replace(&mut self.active_pass, ActiveMetalPass::None) {
+            ActiveMetalPass::Render(rp) => rp.encoder.endEncoding(),
+            ActiveMetalPass::Compute { encoder, .. } => {
+                encoder.endEncoding();
+                self.latch_invalid("end_render_pass called during active compute pass");
+            }
+            ActiveMetalPass::None => {
+                self.latch_invalid("end_render_pass called without active render pass");
+            }
         }
     }
 
@@ -620,12 +629,15 @@ impl CommandRecorder for MetalCommandRecorder {
     }
 
     fn end_compute_pass(&mut self) {
-        if let ActiveMetalPass::Compute { encoder, .. } =
-            std::mem::replace(&mut self.active_pass, ActiveMetalPass::None)
-        {
-            encoder.endEncoding();
-        } else {
-            self.latch_invalid("end_compute_pass called without active compute pass");
+        match std::mem::replace(&mut self.active_pass, ActiveMetalPass::None) {
+            ActiveMetalPass::Compute { encoder, .. } => encoder.endEncoding(),
+            ActiveMetalPass::Render(rp) => {
+                rp.encoder.endEncoding();
+                self.latch_invalid("end_compute_pass called during active render pass");
+            }
+            ActiveMetalPass::None => {
+                self.latch_invalid("end_compute_pass called without active compute pass");
+            }
         }
     }
 
@@ -638,6 +650,14 @@ impl CommandRecorder for MetalCommandRecorder {
             return;
         };
         if let ActiveMetalPass::Render(ref mut rp) = self.active_pass {
+            if pipe.color_formats != rp.color_formats || pipe.depth_format != rp.depth_format {
+                self.latch_invalid("Metal render pipeline attachment formats mismatch pass");
+                return;
+            }
+            if pipe.uses_dual_source_lcd && rp.opacity_class == TargetOpacityClass::AlphaBearing {
+                self.latch_invalid("DualSourceLcd blending is forbidden on AlphaBearing target");
+                return;
+            }
             rp.encoder.setRenderPipelineState(&pipe.pso);
             if let Some(ref ds) = pipe.depth_stencil {
                 rp.encoder.setDepthStencilState(Some(ds));
@@ -928,8 +948,7 @@ impl CommandRecorder for MetalCommandRecorder {
         }
         self.bind_render_resources();
         if let ActiveMetalPass::Render(ref rp) = self.active_pass
-            && let (Some(ref pipe), Some((ref ib, ib_off, _, fmt))) =
-                (&rp.pipeline, &rp.index_buffer)
+            && let (Some(pipe), Some((ib, ib_off, _, fmt))) = (&rp.pipeline, &rp.index_buffer)
         {
             let abs_off = ib_off.saturating_add(rel_off) as usize;
             // SAFETY: 管线、兼容绑定组与索引缓冲均已校验，`abs_off + count * elem_size <= ib.length()` 且按元素对齐。
@@ -1106,7 +1125,7 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid("blitCommandEncoder returned nil");
             return;
         };
-        let dst_bpi = if meta.dimension == TextureDimension::D3 {
+        let dst_bpi = if extent.depth_or_array_layers > 1 {
             tr.bytes_per_image
         } else {
             0
@@ -1212,8 +1231,10 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid(format!("clear_resource unknown view {}", view.raw()));
             return;
         };
-        if !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
-            self.latch_invalid("clear_resource target lacks RENDER_ATTACHMENT usage");
+        if meta.dimension != TextureDimension::D2
+            || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT)
+        {
+            self.latch_invalid("clear_resource target must be 2D texture with RENDER_ATTACHMENT");
             return;
         }
         if meta.format.is_depth() {
