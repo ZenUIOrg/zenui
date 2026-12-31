@@ -31,6 +31,7 @@ use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
     IMAGE_STRIDE, ImageInstance, create_image_pipeline, external_source_is_linear,
     external_uv_and_clamp, pack_image, validate_external_surface_color_space,
+    validate_external_surface_format,
 };
 
 /// 跨队列共享围栏等待超时上限（毫秒）。
@@ -195,23 +196,7 @@ impl ExternalSurfaceRegistry {
         committed_serial: u64,
     ) -> Result<SurfaceLease, GpuError> {
         validate_external_surface_color_space(desc.color_space)?;
-        if !matches!(
-            desc.format,
-            TextureFormat::Rgba8Unorm
-                | TextureFormat::Bgra8Unorm
-                | TextureFormat::Bgra8UnormSrgb
-                | TextureFormat::Rgba16Float
-                | TextureFormat::Rgb10a2Unorm
-                | TextureFormat::R8Unorm
-                | TextureFormat::R16Float
-        ) {
-            return Err(GpuError::ExternalSurfaceInvalid {
-                message: format!(
-                    "external surface format {:?} is not a filterable color format",
-                    desc.format
-                ),
-            });
-        }
+        validate_external_surface_format(desc.format)?;
         let handle = self.device.register_external_texture_view(desc, view_id)?;
         let lease = SurfaceLease::new(
             handle,

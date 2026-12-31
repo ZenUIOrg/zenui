@@ -26,6 +26,16 @@ use zenui_render::{
 use super::context;
 use super::stage4b1_hdr_and_optical_materials::{pack_rgba16f, unpack_rgba16f, upload_tex};
 
+fn unpack_readback(rb: &zenui_render::zenui_gpu::ReadbackPixels, w: u32, h: u32) -> Vec<u8> {
+    let bpp = rb.format.bytes_per_pixel() as usize;
+    let mut out = Vec::with_capacity((w as usize) * (h as usize) * bpp);
+    for y in 0..h as usize {
+        let row = y * (rb.bytes_per_row as usize);
+        out.extend_from_slice(&rb.bytes[row..row + (w as usize) * bpp]);
+    }
+    out
+}
+
 fn render_fresh_full_frame(
     renderer: &mut GpuRenderer,
     scene: &Scene,
@@ -52,13 +62,7 @@ fn render_fresh_full_frame(
         .expect("ref readback");
     dev.destroy_texture_view(view);
     dev.destroy_texture(tex);
-    let bpp = format.bytes_per_pixel() as usize;
-    let mut out = Vec::with_capacity((w as usize) * (h as usize) * bpp);
-    for y in 0..h as usize {
-        let row = y * (rb.bytes_per_row as usize);
-        out.extend_from_slice(&rb.bytes[row..row + (w as usize) * bpp]);
-    }
-    out
+    unpack_readback(&rb, w, h)
 }
 
 fn readback_persistent(
@@ -68,18 +72,15 @@ fn readback_persistent(
     h: u32,
     format: TextureFormat,
 ) -> Vec<u8> {
-    let dev = renderer.backend_device();
-    let tex = persistent.texture_id().expect("persistent tex");
-    let rb = dev
-        .readback_texture(tex, Extent3d::d2(w, h), format)
+    let rb = renderer
+        .backend_device()
+        .readback_texture(
+            persistent.texture_id().expect("persistent tex"),
+            Extent3d::d2(w, h),
+            format,
+        )
         .expect("persistent readback");
-    let bpp = format.bytes_per_pixel() as usize;
-    let mut out = Vec::with_capacity((w as usize) * (h as usize) * bpp);
-    for y in 0..h as usize {
-        let row = y * (rb.bytes_per_row as usize);
-        out.extend_from_slice(&rb.bytes[row..row + (w as usize) * bpp]);
-    }
-    out
+    unpack_readback(&rb, w, h)
 }
 
 fn max_byte_diff(a: &[u8], b: &[u8]) -> u8 {
@@ -262,7 +263,9 @@ fn stage4b2_tier1s_root_and_container_scroll_0_lsb_exact_with_scrollbar_and_tile
                     label="scroller"
                     style="width: 240px; height: 180px; overflow: auto; background: #f8fafc; padding: 8px; display: flex; flex-direction: column; gap: 10px"
                 >
-                    <view style="width: 400px; height: 60px; background: #ef4444" />
+                    <view style="width: 400px; height: 60px; background: #ef4444">
+                        <text style="font-size: 48px; color: #ffffff">"bbgg"</text>
+                    </view>
                     <view style="width: 400px; height: 60px; background: #3b82f6" />
                     <view style="width: 400px; height: 60px; background: #22c55e" />
                     <view style="width: 400px; height: 60px; background: #eab308" />
@@ -296,7 +299,7 @@ fn stage4b2_tier1s_root_and_container_scroll_0_lsb_exact_with_scrollbar_and_tile
     persistent.commit_submitted(s0.build_id(), !st0.partial_encode());
 
     let env_scrolled =
-        SceneEnv::default().with_scroll_offsets(vec![(scroller_id, ScrollOffset::new(28, 34))]);
+        SceneEnv::default().with_scroll_offsets(vec![(scroller_id, ScrollOffset::new(56, 34))]);
     let s1 = Scene::build_cached(
         &elem_snap,
         vp,
@@ -339,85 +342,6 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
     let dev = ctx.backend_device().clone();
     let baseline = dev.live_resource_counts();
 
-    // 1. 1.25× DPI 下 1px 逻辑滚动 -> `NonIntegerPhysicalDelta`（保 0-LSB）。
-    let tall = mount_snapshot(|| {
-        view! {
-            <view style="width: 320px; display: flex; flex-direction: column; gap: 8px; background: #ffffff">
-                <view style="height: 160px; background: #ef4444" />
-                <view style="height: 160px; background: #3b82f6" />
-                <view style="height: 160px; background: #22c55e" />
-            </view>
-        }
-    });
-    {
-        let vp = Viewport::new(320.0, 200.0, 1.25).expect("vp");
-        let mut scache = SceneCache::new();
-        let mut paint = PaintCache::new();
-        let s0 = Scene::build_cached(
-            &tall,
-            vp,
-            &SceneEnv::default(),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s0");
-        paint.prepare(&s0);
-        paint.commit();
-        let s1 = Scene::build_cached(
-            &tall,
-            vp,
-            &SceneEnv::default().with_scroll_offset(1),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s1");
-        paint.prepare(&s1);
-        assert_eq!(
-            paint.plan_tier1s_scroll((400, 250), false),
-            Err(ScrollDecoupleRejection::NonIntegerPhysicalDelta)
-        );
-    }
-
-    // 2. 存在 `position: fixed` 固定层覆盖滚动区 -> `HasFixedStickyOrNonScrollMutation`。
-    let fixed_snap = mount_snapshot(|| {
-        view! {
-            <view style="width: 320px; display: flex; flex-direction: column; background: #ffffff">
-                <view style="position: fixed; top: 10px; left: 10px; width: 80px; height: 40px; background: #111827" />
-                <view style="height: 160px; background: #ef4444" />
-                <view style="height: 160px; background: #3b82f6" />
-                <view style="height: 160px; background: #22c55e" />
-            </view>
-        }
-    });
-    {
-        let vp = Viewport::new(320.0, 200.0, 1.0).expect("vp");
-        let mut scache = SceneCache::new();
-        let mut paint = PaintCache::new();
-        let s0 = Scene::build_cached(
-            &fixed_snap,
-            vp,
-            &SceneEnv::default(),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s0");
-        paint.prepare(&s0);
-        paint.commit();
-        let s1 = Scene::build_cached(
-            &fixed_snap,
-            vp,
-            &SceneEnv::default().with_scroll_offset(20),
-            &InteractionPaths::default(),
-            &mut scache,
-        )
-        .expect("s1");
-        paint.prepare(&s1);
-        assert_eq!(
-            paint.plan_tier1s_scroll((320, 200), false),
-            Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation)
-        );
-    }
-
     let plan_scroll = |snap: &PresentationSnapshot,
                        vp: Viewport,
                        phys: (u32, u32),
@@ -441,6 +365,49 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
         paint.plan_tier1s_scroll(phys, fp16)
     };
     let vp1 = Viewport::new(320.0, 200.0, 1.0).expect("vp");
+
+    // 1. 1.25× DPI 下 1px 逻辑滚动 -> `NonIntegerPhysicalDelta`（保 0-LSB）。
+    let tall = mount_snapshot(|| {
+        view! {
+            <view style="width: 320px; display: flex; flex-direction: column; gap: 8px; background: #ffffff">
+                <view style="height: 160px; background: #ef4444" />
+                <view style="height: 160px; background: #3b82f6" />
+                <view style="height: 160px; background: #22c55e" />
+            </view>
+        }
+    });
+    assert_eq!(
+        plan_scroll(
+            &tall,
+            Viewport::new(320.0, 200.0, 1.25).expect("vp"),
+            (400, 250),
+            SceneEnv::default().with_scroll_offset(1),
+            false
+        ),
+        Err(ScrollDecoupleRejection::NonIntegerPhysicalDelta)
+    );
+
+    // 2. 存在 `position: fixed` 固定层覆盖滚动区 -> `HasFixedStickyOrNonScrollMutation`。
+    let fixed_snap = mount_snapshot(|| {
+        view! {
+            <view style="width: 320px; display: flex; flex-direction: column; background: #ffffff">
+                <view style="position: fixed; top: 10px; left: 10px; width: 80px; height: 40px; background: #111827" />
+                <view style="height: 160px; background: #ef4444" />
+                <view style="height: 160px; background: #3b82f6" />
+                <view style="height: 160px; background: #22c55e" />
+            </view>
+        }
+    });
+    assert_eq!(
+        plan_scroll(
+            &fixed_snap,
+            vp1,
+            (320, 200),
+            SceneEnv::default().with_scroll_offset(20),
+            false
+        ),
+        Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation)
+    );
 
     // 3. 半透明与圆角滚动容器 -> `NonOpaqueOrTransparentSurface`。
     for is_rounded in [false, true] {
@@ -521,7 +488,7 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
         );
     }
 
-    // 6. 小数 `transform`、小数 `border-top`（1.1px）与非整数 DPI（1.1× 即使滚动凑整）均严拒以保 0-LSB。
+    // 6. 小数 `transform`、小数 `border-top`（1.1px）、非整数 DPI（1.1×）、椭圆模糊阴影与点线外轮廓均严拒以保 0-LSB。
     let frac_tx_snap = mount_snapshot(|| {
         view! {
             <view style="width: 320px; height: 240px; background: #0f172a; padding-top: 8px">
@@ -543,25 +510,45 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
         ),
         Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation)
     );
-    let frac_bw_snap = mount_snapshot(|| {
-        view! {
-            <view style="width: 320px; background: #ffffff">
-                <view style="height: 150px; background: #ffffff" />
-                <view style="height: 60px; background: #ffffff; border-top: 1.1px solid #000000" />
-                <view style="height: 200px; background: #ffffff" />
-            </view>
-        }
-    });
-    assert_eq!(
-        plan_scroll(
-            &frac_bw_snap,
-            Viewport::new(320.0, 240.0, 1.0).expect("vp"),
-            (320, 240),
-            SceneEnv::default().with_scroll_offset(145),
-            false
-        ),
-        Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation)
-    );
+    let tier0_reject_snaps = [
+        mount_snapshot(|| {
+            view! {
+                <view style="width: 320px; background: #ffffff">
+                    <view style="height: 150px; background: #ffffff" />
+                    <view style="height: 60px; background: #ffffff; border-top: 1.1px solid #000000" />
+                    <view style="height: 200px; background: #ffffff" />
+                </view>
+            }
+        }),
+        mount_snapshot(|| {
+            view! {
+                <view style="width: 320px; background: #ffffff">
+                    <view style="height: 60px; margin-top: 60px; border-radius: 16px / 8px; box-shadow: 0px 0px 16px rgba(0, 0, 0, 0.8); background: #ffffff" />
+                    <view style="height: 300px; background: #ffffff" />
+                </view>
+            }
+        }),
+        mount_snapshot(|| {
+            view! {
+                <view style="width: 320px; background: #ffffff">
+                    <view style="height: 60px; margin-top: 60px; outline: 1px dotted #000000; background: #ffffff" />
+                    <view style="height: 300px; background: #ffffff" />
+                </view>
+            }
+        }),
+    ];
+    for snap_case in &tier0_reject_snaps {
+        assert_eq!(
+            plan_scroll(
+                snap_case,
+                Viewport::new(320.0, 240.0, 1.0).expect("vp"),
+                (320, 240),
+                SceneEnv::default().with_scroll_offset(37),
+                false
+            ),
+            Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation)
+        );
+    }
     assert_eq!(
         plan_scroll(
             &tall,
@@ -900,19 +887,23 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
             src_rgba[idx..idx + 4].copy_from_slice(&px);
         }
     }
-    let ext_tex = dev
-        .create_texture(&TextureDescriptor::d2(
-            Some("stage4b2 ext canvas"),
-            16,
-            16,
-            TextureFormat::Rgba8Unorm,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        ))
-        .expect("ext_tex");
+    let mk_tv = |label, w, h, fmt, usage| {
+        let t = dev
+            .create_texture(&TextureDescriptor::d2(Some(label), w, h, fmt, usage))
+            .expect(label);
+        let v = dev
+            .create_texture_view(t, &TextureViewDescriptor::default())
+            .expect(label);
+        (t, v)
+    };
+    let (ext_tex, ext_view) = mk_tv(
+        "stage4b2 ext canvas",
+        16,
+        16,
+        TextureFormat::Rgba8Unorm,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    );
     upload_tex(&dev, ext_tex, &src_rgba, 16 * 4, 16, 16);
-    let ext_view = dev
-        .create_texture_view(ext_tex, &TextureViewDescriptor::default())
-        .expect("ext_view");
 
     // 同步推进一次围栏以验证 `ExternalSyncKind::SharedFence`。
     assert!(dev.signal_and_wait_fence(2_000).expect("fence"));
@@ -920,18 +911,13 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
     let cfg = RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 128, 128).expect("cfg");
     let mut renderer = GpuRenderer::new(&ctx, cfg);
 
-    let dst_tex = dev
-        .create_texture(&TextureDescriptor::d2(
-            Some("stage4b2 ext dst"),
-            128,
-            128,
-            TextureFormat::Bgra8Unorm,
-            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-        ))
-        .expect("dst_tex");
-    let dst_view = dev
-        .create_texture_view(dst_tex, &TextureViewDescriptor::default())
-        .expect("dst_view");
+    let (dst_tex, dst_view) = mk_tv(
+        "stage4b2 ext dst",
+        128,
+        128,
+        TextureFormat::Bgra8Unorm,
+        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+    );
 
     // 测试 Straight / BottomLeft / source_crop 零洋红渗色 + 圆角裁剪 + SharedFence。
     let desc_straight = ExternalTextureDesc {
@@ -1009,22 +995,103 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
         );
     }
 
-    // 负向契约：自别名、失活租约、错误纪元、错误 LUID 与已注销句柄均须明确返错。
+    // 负向契约：使用与渲染器同格式（`Bgra8Unorm`）的目标校验真实自别名、失活、纪元、LUID 与 `PqBt2020` 拒收。
     let mut rec_err = dev.create_command_recorder(Some("ext err"));
-    assert!(
-        renderer
-            .encode_external_surface(&mut rec_err, ext_view, (16, 16), &draw)
-            .is_err(),
-        "self-aliasing external view must be rejected"
+    let (alias_tex, alias_view) = mk_tv(
+        "stage4b2 self alias",
+        4,
+        4,
+        TextureFormat::Bgra8Unorm,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
     );
+    let alias_desc = ExternalTextureDesc {
+        width: 4,
+        height: 4,
+        format: TextureFormat::Bgra8Unorm,
+        color_space: ColorSpace::LegacySrgb8,
+        alpha_mode: ExternalAlphaMode::Opaque,
+        source_crop: None,
+        orientation: ExternalOrientation::TopLeft,
+        sync: ExternalSyncKind::SameQueue,
+    };
+    let alias_lease = renderer
+        .register_external_surface_lease(alias_view, alias_desc, 1, 1)
+        .expect("alias lease");
+    let alias_err = renderer
+        .encode_external_surface(
+            &mut rec_err,
+            alias_view,
+            (4, 4),
+            &ExternalSurfaceDraw {
+                lease: alias_lease,
+                ..draw
+            },
+        )
+        .expect_err("self-aliasing external view must be rejected");
+    assert!(
+        alias_err
+            .to_string()
+            .contains("cannot alias its own render target view"),
+        "unexpected self-alias error: {alias_err}"
+    );
+    let comp_alias_err = renderer
+        .composite_external_surface_lease(
+            &alias_lease,
+            [0.0, 0.0, 4.0, 4.0],
+            [0.0; 4],
+            1.0,
+            false,
+            alias_view,
+            None,
+        )
+        .expect_err("composite_external_surface_lease must reject self-aliasing view");
+    assert!(
+        comp_alias_err
+            .to_string()
+            .contains("cannot alias its own render target view"),
+        "unexpected composite self-alias error: {comp_alias_err}"
+    );
+    renderer.unregister_external_surface_lease(alias_lease.handle());
+    dev.destroy_texture_view(alias_view);
+    dev.destroy_texture(alias_tex);
+
     lease.invalidate();
-    let bad_draw = ExternalSurfaceDraw { lease, ..draw };
-    assert!(
-        renderer
-            .encode_external_surface(&mut rec_err, dst_view, (128, 128), &bad_draw)
-            .is_err(),
-        "invalidated lease must be rejected"
-    );
+    let check_encode_err =
+        |r: &mut GpuRenderer, rec_e: &mut _, bad_lease: SurfaceLease, needle: &str| {
+            let err = r
+                .encode_external_surface(
+                    rec_e,
+                    dst_view,
+                    (128, 128),
+                    &ExternalSurfaceDraw {
+                        lease: bad_lease,
+                        ..draw
+                    },
+                )
+                .expect_err(needle);
+            assert!(
+                err.to_string().contains(needle),
+                "expected `{needle}`, got: {err}"
+            );
+        };
+    let check_comp_err = |r: &mut GpuRenderer, bad_lease: &SurfaceLease, needle: &str| {
+        let err = r
+            .composite_external_surface_lease(
+                bad_lease,
+                [0.0, 0.0, 64.0, 64.0],
+                [0.0; 4],
+                1.0,
+                false,
+                dst_view,
+                None,
+            )
+            .expect_err(needle);
+        assert!(
+            err.to_string().contains(needle),
+            "expected `{needle}`, got: {err}"
+        );
+    };
+    check_encode_err(&mut renderer, &mut rec_err, lease, "invalidated");
     let wrong_epoch_handle = ExternalTextureHandle::new(
         draw.lease.handle().id(),
         draw.lease.handle().generation(),
@@ -1033,41 +1100,7 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
     .unwrap();
     let wrong_epoch_lease =
         SurfaceLease::new(wrong_epoch_handle, 1, 1, dev.adapter_luid(), desc_straight);
-    let check_encode_err =
-        |r: &mut GpuRenderer, rec_e: &mut _, bad_lease: SurfaceLease, msg: &str| {
-            let res = r.encode_external_surface(
-                rec_e,
-                dst_view,
-                (128, 128),
-                &ExternalSurfaceDraw {
-                    lease: bad_lease,
-                    ..draw
-                },
-            );
-            assert!(res.is_err(), "{msg}");
-        };
-    let check_comp_err = |r: &mut GpuRenderer, bad_lease: &SurfaceLease, dst, msg: &str| {
-        assert!(
-            r.composite_external_surface_lease(
-                bad_lease,
-                [0.0, 0.0, 64.0, 64.0],
-                [0.0; 4],
-                1.0,
-                false,
-                dst,
-                None,
-            )
-            .is_err(),
-            "{msg}"
-        );
-    };
-    check_encode_err(
-        &mut renderer,
-        &mut rec_err,
-        wrong_epoch_lease,
-        "wrong epoch",
-    );
-    check_comp_err(&mut renderer, &draw.lease, ext_view, "comp self-alias");
+    check_encode_err(&mut renderer, &mut rec_err, wrong_epoch_lease, "epoch");
     if let Some(luid) = dev.adapter_luid() {
         let wrong_luid = SurfaceLease::new(
             draw.lease.handle(),
@@ -1076,65 +1109,65 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
             Some(luid ^ 0x1234),
             desc_straight,
         );
-        check_encode_err(&mut renderer, &mut rec_err, wrong_luid, "mismatched LUID");
-        check_comp_err(&mut renderer, &wrong_luid, dst_view, "comp mismatched LUID");
+        check_encode_err(&mut renderer, &mut rec_err, wrong_luid, "adapter LUID");
+        check_comp_err(&mut renderer, &wrong_luid, "adapter LUID");
         let missing_luid = SurfaceLease::new(draw.lease.handle(), 1, 1, None, desc_straight);
-        check_encode_err(&mut renderer, &mut rec_err, missing_luid, "missing LUID");
-        check_comp_err(&mut renderer, &missing_luid, dst_view, "comp missing LUID");
+        check_encode_err(&mut renderer, &mut rec_err, missing_luid, "adapter LUID");
+        check_comp_err(&mut renderer, &missing_luid, "adapter LUID");
     }
-    // `ColorSpace::PqBt2020` 外部输入未实现 PQ EOTF 前必须显式拒收而非按 sRGB 误解码。
-    let pq_desc = ExternalTextureDesc {
-        color_space: ColorSpace::PqBt2020,
+    // `ColorSpace::PqBt2020` 在格式完全匹配的真视图上必须按 `PqBt2020` 显式拒收，绝不被格式不匹配掩盖。
+    let (pq10_tex, pq10_view) = mk_tv(
+        "stage4b2 pq10",
+        4,
+        4,
+        TextureFormat::Rgb10a2Unorm,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    );
+    let pq10_desc = ExternalTextureDesc {
         format: TextureFormat::Rgb10a2Unorm,
-        ..desc_straight
+        color_space: ColorSpace::PqBt2020,
+        ..alias_desc
     };
+    let pq_reg_err = renderer
+        .register_external_surface_lease(pq10_view, pq10_desc, 1, 1)
+        .expect_err("ColorSpace::PqBt2020 register must fail");
     assert!(
-        renderer
-            .register_external_surface_lease(ext_view, pq_desc, 1, 1)
-            .is_err()
+        pq_reg_err.to_string().contains("PqBt2020"),
+        "unexpected PQ register error: {pq_reg_err}"
     );
-    let pq_lease = SurfaceLease::new(draw.lease.handle(), 1, 1, dev.adapter_luid(), pq_desc);
-    check_comp_err(&mut renderer, &pq_lease, dst_view, "comp PqBt2020 rejected");
+    dev.destroy_texture_view(pq10_view);
+    dev.destroy_texture(pq10_tex);
+    let pq_same_fmt = SurfaceLease::new(
+        draw.lease.handle(),
+        1,
+        1,
+        dev.adapter_luid(),
+        ExternalTextureDesc {
+            color_space: ColorSpace::PqBt2020,
+            ..desc_straight
+        },
+    );
+    check_encode_err(&mut renderer, &mut rec_err, pq_same_fmt, "PqBt2020");
+    check_comp_err(&mut renderer, &pq_same_fmt, "PqBt2020");
     renderer.unregister_external_surface_lease(draw.lease.handle());
-    check_encode_err(
-        &mut renderer,
-        &mut rec_err,
-        draw.lease,
-        "unregistered handle",
-    );
+    check_encode_err(&mut renderer, &mut rec_err, draw.lease, "no longer valid");
     // 底层视图被销毁后继续编码必须干净返回 `Err`（不 panic、不绑定过期视图）。
-    let stale_tex = dev
-        .create_texture(&TextureDescriptor::d2(
-            Some("stage4b2 stale ext"),
-            4,
-            4,
-            TextureFormat::Rgba8Unorm,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        ))
-        .expect("stale tex");
-    let stale_view = dev
-        .create_texture_view(stale_tex, &TextureViewDescriptor::default())
-        .expect("stale view");
+    let (stale_tex, stale_view) = mk_tv(
+        "stage4b2 stale ext",
+        4,
+        4,
+        TextureFormat::Rgba8Unorm,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    );
     let stale_desc = ExternalTextureDesc {
-        width: 4,
-        height: 4,
         format: TextureFormat::Rgba8Unorm,
-        color_space: ColorSpace::LegacySrgb8,
-        alpha_mode: ExternalAlphaMode::Opaque,
-        source_crop: None,
-        orientation: ExternalOrientation::TopLeft,
-        sync: ExternalSyncKind::SameQueue,
+        ..alias_desc
     };
     let stale_lease = renderer
         .register_external_surface_lease(stale_view, stale_desc, 1, 1)
         .expect("stale lease");
     dev.destroy_texture_view(stale_view);
-    check_encode_err(
-        &mut renderer,
-        &mut rec_err,
-        stale_lease,
-        "destroyed backing view",
-    );
+    check_encode_err(&mut renderer, &mut rec_err, stale_lease, "no longer valid");
     renderer.unregister_external_surface_lease(stale_lease.handle());
     dev.destroy_texture(stale_tex);
     drop(dev.finish_recorder(rec_err));
@@ -1145,19 +1178,14 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
     for _ in 0..64 {
         hdr_bytes.extend_from_slice(&pack_rgba16f([1.5, 0.5, 0.25, 1.0]));
     }
-    let ext_fp16_tex = dev
-        .create_texture(&TextureDescriptor::d2(
-            Some("stage4b2 ext fp16"),
-            8,
-            8,
-            TextureFormat::Rgba16Float,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        ))
-        .expect("ext fp16");
+    let (ext_fp16_tex, ext_fp16_view) = mk_tv(
+        "stage4b2 ext fp16",
+        8,
+        8,
+        TextureFormat::Rgba16Float,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    );
     upload_tex(&dev, ext_fp16_tex, &hdr_bytes, 8 * 8, 8, 8);
-    let ext_fp16_view = dev
-        .create_texture_view(ext_fp16_tex, &TextureViewDescriptor::default())
-        .expect("ext fp16 view");
 
     // 先在 8-bit `Bgra8Unorm` 目标绘制 `Rgba16Float`（线性 0.25 应编码为 sRGB ~137/255），
     // 再切换至 `Rgba16Float` 目标复用同一活跃租约（验证 format-changing resize 保留活跃租约）。
@@ -1204,33 +1232,23 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
     );
 
     // 硬件 sRGB 外部纹理 (`Bgra8UnormSrgb` byte 188 ≈ linear 0.50) 写入 `Rgba16Float` 目标不得二次伽马解码。
-    let srgb_ext_tex = dev
-        .create_texture(&TextureDescriptor::d2(
-            Some("stage4b2 ext bgra srgb"),
-            8,
-            8,
-            TextureFormat::Bgra8UnormSrgb,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        ))
-        .expect("srgb ext");
+    let (srgb_ext_tex, srgb_ext_view) = mk_tv(
+        "stage4b2 ext bgra srgb",
+        8,
+        8,
+        TextureFormat::Bgra8UnormSrgb,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+    );
     let srgb_pixels: Vec<u8> = [188_u8, 188, 188, 255].repeat(64);
     upload_tex(&dev, srgb_ext_tex, &srgb_pixels, 8 * 4, 8, 8);
-    let srgb_ext_view = dev
-        .create_texture_view(srgb_ext_tex, &TextureViewDescriptor::default())
-        .expect("srgb ext view");
 
-    let dst_fp16_tex = dev
-        .create_texture(&TextureDescriptor::d2(
-            Some("stage4b2 dst fp16"),
-            32,
-            32,
-            TextureFormat::Rgba16Float,
-            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-        ))
-        .expect("dst fp16");
-    let dst_fp16_view = dev
-        .create_texture_view(dst_fp16_tex, &TextureViewDescriptor::default())
-        .expect("dst fp16 view");
+    let (dst_fp16_tex, dst_fp16_view) = mk_tv(
+        "stage4b2 dst fp16",
+        32,
+        32,
+        TextureFormat::Rgba16Float,
+        TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+    );
 
     renderer.resize(RenderTargetConfig::new(TextureFormat::Rgba16Float, 32, 32).expect("fp16 cfg"));
     let srgb_lease = renderer
@@ -1391,7 +1409,7 @@ fn stage4b2_conditional_early_z_0_lsb_parity_convex_concave_and_gating() {
         "Early-Z Auto must match Disabled bit-for-bit (0-LSB)"
     );
 
-    // 2. 凹角 `scoop` 与 `notch` 卡片与背景重叠：凹角排除在深度核外，仍保持严格 0-LSB 等价。
+    // 2. 凹角 `scoop`/`notch` 卡片经混合路径绕过 Early-Z（凹角核排除另由 `early_z` 单测覆盖），保持 0-LSB 等价。
     let concave_snap = mount_snapshot(|| {
         view! {
             <view style="position: relative; width: 240px; height: 180px; background: #1e293b">

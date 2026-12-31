@@ -719,11 +719,11 @@ fn try_build_element_sdf_foreground_inner(
                             if !(px.is_finite() && py.is_finite()) {
                                 return None;
                             }
-                            let px_q = (px * 4.0).round();
+                            let px_q = (px * 4.0 + 0.5).floor();
                             let px_floor = (px_q * 0.25).floor();
                             let subpixel_x = ((px_q - px_floor * 4.0) as u8).min(3);
                             let py_base = match smoothing {
-                                GlyphSmoothingMode::HintedSmooth => py.round(),
+                                GlyphSmoothingMode::HintedSmooth => (py + 0.5).floor(),
                                 GlyphSmoothingMode::UnhintedSmooth
                                 | GlyphSmoothingMode::Aliased => py.floor(),
                             };
@@ -947,8 +947,8 @@ fn try_build_element_sdf_foreground_inner(
                                                     )
                                                 }
                                             } else {
-                                                let ox = gx0.round();
-                                                let oy = gy0.round();
+                                                let ox = (gx0 + 0.5).floor();
+                                                let oy = (gy0 + 0.5).floor();
                                                 (
                                                     [ox, oy, gw, 0.0],
                                                     [0.0, gh, 0.0, 1.0],
@@ -1170,10 +1170,10 @@ fn emit_tofu_sprite(
     let size = run.font_size().max(1.0);
     let advance = glyph.advance.max(size * 0.25);
     let inset = (advance * 0.12).min(size * 0.12);
-    let left = (glyph.x + inset) * sx + tx;
-    let right = (glyph.x + advance - inset) * sx + tx;
-    let top = (run.baseline() - size * 0.72) * sy + ty;
-    let bottom = (run.baseline() + size * 0.12) * sy + ty;
+    let left = f64::from(glyph.x + inset) * f64::from(sx) + f64::from(tx);
+    let right = f64::from(glyph.x + advance - inset) * f64::from(sx) + f64::from(tx);
+    let top = f64::from(run.baseline() - size * 0.72) * f64::from(sy) + f64::from(ty);
+    let bottom = f64::from(run.baseline() + size * 0.12) * f64::from(sy) + f64::from(ty);
     if !(left.is_finite() && right.is_finite() && top.is_finite() && bottom.is_finite()) {
         return None;
     }
@@ -1181,13 +1181,15 @@ fn emit_tofu_sprite(
         return Some(());
     }
     let stroke_w = ((size * 0.08).clamp(1.0, 2.0) * sx).clamp(0.5, 4.0);
-    let half_pad = (stroke_w * 0.5).ceil();
-    let gx0 = (left - half_pad).floor();
-    let gy0 = (top - half_pad).floor();
-    let gx1 = (right + half_pad).ceil();
-    let gy1 = (bottom + half_pad).ceil();
-    let tw = (gx1 - gx0) as i64;
-    let th = (gy1 - gy0) as i64;
+    let half_pad = f64::from((stroke_w * 0.5).ceil());
+    let gx0_f64 = (left - half_pad).floor();
+    let gy0_f64 = (top - half_pad).floor();
+    let gx1_f64 = (right + half_pad).ceil();
+    let gy1_f64 = (bottom + half_pad).ceil();
+    let tw = (gx1_f64 - gx0_f64) as i64;
+    let th = (gy1_f64 - gy0_f64) as i64;
+    let gx0 = gx0_f64 as f32;
+    let gy0 = gy0_f64 as f32;
     if tw <= 0 || th <= 0 {
         return Some(());
     }

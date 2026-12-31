@@ -14,7 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use vello_common::kurbo::Rect as KurboRect;
 use zenui_gpu::RectU32;
 use zenui_presentation::NodeId;
-use zenui_style::cascade::{BackgroundBoxVal, BlendModeVal, BorderStyleVal};
+use zenui_style::cascade::{BackgroundBoxVal, BlendModeVal};
 
 use crate::gpu::{RenderPalette, resolve_color};
 use crate::layout::geometry::{Rect, Viewport};
@@ -24,6 +24,7 @@ use crate::scene::{
     PaintKey, PropertyTrees, ScrollAxis, ScrollContainer, Visual, effective_paint_bounds,
     intersect_rect,
 };
+use crate::text::ColorGlyphFormat;
 
 /// 自适应滚动瓦片环默认单块瓦片物理边长（像素）。
 pub const DEFAULT_SCROLL_TILE_SIZE_PX: u32 = 256;
@@ -164,11 +165,10 @@ impl ScrollTileRing {
         (self.tile_size as usize) * (self.tile_size as usize) * self.bytes_per_pixel
     }
 
-    /// 瓦片环当前能同时容纳的最大瓦片数。
+    /// 瓦片环当前能同时容纳的最大瓦片数（严格不超过 `max_bytes` 字节预算）。
     #[must_use]
     pub const fn max_tiles(&self) -> usize {
         match self.max_bytes.checked_div(self.tile_bytes()) {
-            Some(0) => 1,
             Some(n) => n,
             None => 0,
         }
@@ -235,13 +235,18 @@ impl ScrollTileRing {
 
     /// 登记本帧访问的瓦片坐标并按 LRU 维持显存预算上限。
     pub fn touch_tiles(&mut self, coords: &[ScrollTileCoord], frame_seq: u64) {
+        let limit = self.max_tiles();
+        if limit == 0 {
+            self.resident.clear();
+            self.sync_resident_stats();
+            return;
+        }
         for &coord in coords {
             if let Some(pos) = self.resident.iter().position(|(c, _)| *c == coord) {
                 self.resident.remove(pos);
             }
             self.resident.push_back((coord, frame_seq));
         }
-        let limit = self.max_tiles();
         while self.resident.len() > limit {
             self.resident.pop_front();
             self.stats.evictions = self.stats.evictions.saturating_add(1);
@@ -557,61 +562,49 @@ fn rect_has_exact_int_phys(r: Rect, scale: f32) -> bool {
     all_int_phys(&[r.x, r.y, r.width, r.height, r.right(), r.bottom()], scale)
 }
 
-/// 校验滚动元素内部全部参与 `f32` 屏幕坐标合成的几何边/圆角/边框/外轮廓/阴影均严格整数物理像素对齐，
-/// 防止非整数边宽或亚像素尺寸在不同 `f32` 指数段叠加平移时产生 1-ULP / 1-LSB 偏移。
+/// 校验滚动元素严格落入封闭、可数学证明 0-LSB 整数平移不变的纯 Tier-0 子集：
+/// - 仅允许 `Visual::Container | Visual::Text` 且 `paint_visuals.is_none()`（一次性关闭全部梯度、
+///   多层/椭圆/超椭圆模糊阴影 2× 降采样金字塔、非 `round` 超椭圆、虚/点线边框与外轮廓、占位符特效与 Tier-1 回退）；
+/// - 边框盒、内边距、四边实线边框宽度与均匀圆形圆角半径均为精确整数物理像素；
+/// - 无阴影、无外轮廓、无自裁剪溢出、无装饰线/光标/图标/图像（消除 `<image>` 裁剪顶点插值 `local_uv` 漂移）；
+/// - 文本仅允许 `<= 64 ppem`、无变体、无斜切的单色字形（光栅定位统一走 `f64` `(x + 0.5).floor()` 严格平移不变）。
 fn scrolled_element_has_integer_physical_geometry(
     element: &super::PaintElement,
     scale: f32,
 ) -> bool {
-    if !rect_has_exact_int_phys(element.rect, scale)
+    if !matches!(element.visual, Visual::Container | Visual::Text)
+        || element.paint_visuals.is_some()
+        || !rect_has_exact_int_phys(element.rect, scale)
+        || !all_int_phys(&element.padding, scale)
         || element.checkbox_native_indicator
+        || element.caret.is_some()
+        || element.icon.is_some()
+        || element.image.is_some()
         || !element.decorations.is_empty()
         || !element.propagated_decorations.is_empty()
-        || !all_int_phys(&element.padding, scale)
     {
         return false;
     }
     let style = element.resolved;
-    let visuals = element.paint_visuals.as_deref();
-    let bw = effective_border_widths(element.visual, style, visuals);
+    if style.shadow().is_some()
+        || style.outline_width() > 0.0
+        || style.effective_overflow_x().clips()
+        || style.effective_overflow_y().clips()
+        || (style.opacity - 1.0).abs() > 1e-6
+        || style.mix_blend_mode != BlendModeVal::Normal
+        || style.has_declared_filter
+        || style.has_declared_backdrop_filter
+        || style.has_declared_mask
+    {
+        return false;
+    }
+    let bw = effective_border_widths(element.visual, style, None);
     if !all_int_phys(&bw, scale) {
         return false;
     }
-    if let Some(vis) = visuals {
-        if vis.bg_layers.is_some() || vis.text_shadows.is_some() {
-            return false;
-        }
-        if let Some(styles) = vis.border_styles
-            && styles.iter().zip(bw).any(|(s, w)| {
-                w > 0.0
-                    && !matches!(
-                        s,
-                        BorderStyleVal::Solid | BorderStyleVal::None | BorderStyleVal::Hidden
-                    )
-            })
-        {
-            return false;
-        }
-        if let Some(layers) = vis.box_shadows.as_deref()
-            && layers.iter().any(|l| {
-                if l.color.0[3] == 0 {
-                    return false;
-                }
-                let vals = [
-                    l.offset_x.to_f32_px(),
-                    l.offset_y.to_f32_px(),
-                    l.spread_radius.to_f32_px(),
-                    l.blur_radius.to_f32_px(),
-                ];
-                vals.iter().any(|&v| v != 0.0) && !all_int_phys(&vals, scale)
-            })
-        {
-            return false;
-        }
-    }
     let corners = CornerRadii::resolve(
         style,
-        visuals,
+        None,
         KurboRect::new(
             f64::from(element.rect.x),
             f64::from(element.rect.y),
@@ -619,44 +612,19 @@ fn scrolled_element_has_integer_physical_geometry(
             f64::from(element.rect.bottom()),
         ),
     );
-    if [corners.tl, corners.tr, corners.br, corners.bl]
-        .iter()
-        .any(|&(rx, ry)| !all_int_phys(&[rx as f32, ry as f32], scale))
-    {
-        return false;
-    }
-    if style.outline_width() > 0.0
-        && !all_int_phys(&[style.outline_width(), style.outline_offset], scale)
-    {
-        return false;
-    }
-    if let Some(sh) = style.shadow()
-        && sh.color()[3] > 0
-    {
-        let vals = [sh.offset_x(), sh.offset_y(), sh.spread(), sh.blur()];
-        if vals.iter().any(|&v| v != 0.0) && !all_int_phys(&vals, scale) {
-            return false;
-        }
-    }
-    if element
-        .caret
-        .is_some_and(|c| !rect_has_exact_int_phys(c, scale))
-        || element
-            .icon
-            .as_ref()
-            .is_some_and(|i| !rect_has_exact_int_phys(i.rect(), scale))
-        || element.image.as_ref().is_some_and(|img| {
-            !rect_has_exact_int_phys(img.rect(), scale)
-                || !rect_has_exact_int_phys(img.content_rect(), scale)
-        })
+    if !corners.is_all_round()
+        || [corners.tl, corners.tr, corners.br, corners.bl]
+            .iter()
+            .any(|&(rx, ry)| rx != ry || !all_int_phys(&[rx as f32, ry as f32], scale))
     {
         return false;
     }
     element.text.iter().all(|run| {
         let phys_size = run.font_size() * scale;
-        phys_size.is_finite()
+        run.color_glyph_format() == ColorGlyphFormat::Monochrome
+            && phys_size.is_finite()
             && phys_size <= 64.0
-            && (run.normalized_coords().is_empty() || phys_size < 16.0)
+            && run.normalized_coords().is_empty()
             && run.skew_degrees() == 0.0
     })
 }

@@ -382,6 +382,27 @@ pub(super) fn external_source_is_linear(desc: ExternalTextureDesc) -> bool {
         )
 }
 
+/// 校验外部表面纹理格式是否为原生 `sdf_image` 管线支持的可采样颜色格式。
+pub(super) fn validate_external_surface_format(
+    format: TextureFormat,
+) -> Result<(), zenui_gpu::GpuError> {
+    if !matches!(
+        format,
+        TextureFormat::Rgba8Unorm
+            | TextureFormat::Bgra8Unorm
+            | TextureFormat::Bgra8UnormSrgb
+            | TextureFormat::Rgba16Float
+            | TextureFormat::Rgb10a2Unorm
+            | TextureFormat::R8Unorm
+            | TextureFormat::R16Float
+    ) {
+        return Err(zenui_gpu::GpuError::ExternalSurfaceInvalid {
+            message: format!("external surface format {format:?} is not a filterable color format"),
+        });
+    }
+    Ok(())
+}
+
 /// 校验外部表面输入色彩空间是否受原生 `sdf_image` 采样管线支持。
 ///
 /// 当前原生路径支持 `LegacySrgb8`、`LinearScRgb` 与 `LinearEdr`；`ColorSpace::PqBt2020` 需要
@@ -429,6 +450,9 @@ pub(super) fn encode_external_surface_lease_draw(
             message: String::from("external surface lease draw parameters must be finite"),
         });
     }
+    validate_external_surface_format(lease.desc().format).map_err(|e| RenderError::Render {
+        message: e.to_string(),
+    })?;
     validate_external_surface_color_space(lease.desc().color_space).map_err(|e| {
         RenderError::Render {
             message: e.to_string(),
