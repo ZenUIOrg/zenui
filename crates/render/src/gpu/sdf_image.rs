@@ -1,6 +1,6 @@
 //! 原生 `sdf_image` 2D 图像/外部纹理管线与双源混合 `sdf_lcd_text` 管线构建器（`#![forbid(unsafe_code)]`）。
 //!
-//! - [`ImageInstance`]：112 B 顶点实例数据 + `texture_id` 句柄，支持 `object-fit`、四角精确解析圆角裁剪、
+//! - [`ImageInstance`]：144 B 顶点实例数据 + `texture_id` 句柄，支持 `object-fit`、四角精确解析圆角裁剪、
 //!   `source_crop` 半纹素夹紧、全部 [`ExternalAlphaMode`] 与 [`ExternalOrientation`]；
 //! - [`create_image_pipeline`] 与 [`create_lcd_text_pipeline`] 均复用 `SdfMaskAtlas` 的 `@group(1)` 静态槽位布局
 //!   与共享 `(nearest, linear)` 采样器，零额外布局与采样器开销。
@@ -475,14 +475,9 @@ pub(super) fn encode_external_surface_lease_draw(
         });
     }
     let desc = lease.desc();
-    if desc.width != reg_desc.width
-        || desc.height != reg_desc.height
-        || desc.format != reg_desc.format
-    {
+    if desc != reg_desc {
         return Err(RenderError::Render {
-            message: String::from(
-                "external surface lease dimensions or format do not match registered texture",
-            ),
+            message: String::from("surface lease descriptor diverged from registered view"),
         });
     }
     if let ExternalSyncKind::SharedFence { value } = desc.sync

@@ -536,6 +536,17 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
                 </view>
             }
         }),
+        mount_snapshot(|| {
+            view! {
+                <view style="width: 320px; background: #000000">
+                    <view style="height: 160px; background: #000000" />
+                    <view style="width: 200px; height: 200px; overflow: hidden; border-radius: 59px; visibility: hidden">
+                        <view style="width: 200px; height: 200px; border-radius: 58px; background: #ffffff; visibility: visible" />
+                    </view>
+                    <view style="height: 200px; background: #000000" />
+                </view>
+            }
+        }),
     ];
     for snap_case in &tier0_reject_snaps {
         assert_eq!(
@@ -721,7 +732,7 @@ fn stage4b2_native_visual_plan_unifies_spin_and_hdr_slices_and_preserves_readbac
         }
         other => panic!("expected LinearInfiniteRotate animation, got {other:?}"),
     }
-    // 校验 `slices` 严格连续覆盖且不重叠。
+    // 校验 `slices` 严格连续覆盖且不重叠，并确认所有离载视觉下标均落在覆盖范围内。
     let mut expected_cursor = 0usize;
     for slice in &plan.slices {
         match slice {
@@ -735,11 +746,14 @@ fn stage4b2_native_visual_plan_unifies_spin_and_hdr_slices_and_preserves_readbac
             }
         }
     }
-    assert!(expected_cursor > 0);
-
-    // 实时呈现省略离载条目；离屏读回强制返回 `&[]`（完整保留 `Scene::display_list`）。
+    assert!(expected_cursor >= scene.elements().len());
     let live_omitted = plan.omitted_items_for_mode(false);
     let readback_omitted = plan.omitted_items_for_mode(true);
+    assert!(
+        live_omitted
+            .iter()
+            .all(|&idx| (idx as usize) < expected_cursor)
+    );
     assert!(!live_omitted.is_empty());
     assert!(readback_omitted.is_empty());
 
@@ -1419,24 +1433,18 @@ fn stage4b2_conditional_early_z_0_lsb_parity_convex_concave_and_gating() {
             </view>
         }
     });
-    let concave_scene = Scene::build(&concave_snap, Viewport::new(240.0, 180.0, 1.0).expect("vp"))
-        .expect("concave");
+    let vp240 = Viewport::new(240.0, 180.0, 1.0).expect("vp");
+    let concave_scene = Scene::build(&concave_snap, vp240).expect("concave");
     renderer.resize(RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 240, 180).expect("cfg2"));
-    renderer.set_early_z_policy(EarlyZPolicy::Disabled);
-    let c_off = render_fresh_full_frame(
+    let render240 = |r: &mut GpuRenderer, sc: &Scene, pol: EarlyZPolicy| {
+        r.set_early_z_policy(pol);
+        render_fresh_full_frame(r, sc, 240, 180, TextureFormat::Bgra8Unorm)
+    };
+    let c_off = render240(&mut renderer, &concave_scene, EarlyZPolicy::Disabled);
+    let c_on = render240(
         &mut renderer,
         &concave_scene,
-        240,
-        180,
-        TextureFormat::Bgra8Unorm,
-    );
-    renderer.set_early_z_policy(EarlyZPolicy::AlwaysWhenEligible);
-    let c_on = render_fresh_full_frame(
-        &mut renderer,
-        &concave_scene,
-        240,
-        180,
-        TextureFormat::Bgra8Unorm,
+        EarlyZPolicy::AlwaysWhenEligible,
     );
     assert_eq!(max_byte_diff(&c_off, &c_on), 0);
 
@@ -1449,20 +1457,9 @@ fn stage4b2_conditional_early_z_0_lsb_parity_convex_concave_and_gating() {
             </view>
         }
     });
-    let low_scene =
-        Scene::build(&low_overdraw, Viewport::new(240.0, 180.0, 1.0).expect("vp")).expect("low");
-    renderer.set_early_z_policy(EarlyZPolicy::Auto);
-    let _ = render_fresh_full_frame(
-        &mut renderer,
-        &low_scene,
-        240,
-        180,
-        TextureFormat::Bgra8Unorm,
-    );
-    assert!(
-        !renderer.last_early_z_stats().active,
-        "low-overdraw non-overlapping cards must keep Auto Early-Z disabled"
-    );
+    let low_scene = Scene::build(&low_overdraw, vp240).expect("low");
+    let _ = render240(&mut renderer, &low_scene, EarlyZPolicy::Auto);
+    assert!(!renderer.last_early_z_stats().active);
 
     let bf_overdraw = mount_snapshot(|| {
         view! {
@@ -1472,20 +1469,9 @@ fn stage4b2_conditional_early_z_0_lsb_parity_convex_concave_and_gating() {
             </view>
         }
     });
-    let bf_scene =
-        Scene::build(&bf_overdraw, Viewport::new(240.0, 180.0, 1.0).expect("vp")).expect("bf");
-    renderer.set_early_z_policy(EarlyZPolicy::AlwaysWhenEligible);
-    let _ = render_fresh_full_frame(
-        &mut renderer,
-        &bf_scene,
-        240,
-        180,
-        TextureFormat::Bgra8Unorm,
-    );
-    assert!(
-        !renderer.last_early_z_stats().active,
-        "backdrop-filter readback effect must disable Early-Z"
-    );
+    let bf_scene = Scene::build(&bf_overdraw, vp240).expect("bf");
+    let _ = render240(&mut renderer, &bf_scene, EarlyZPolicy::AlwaysWhenEligible);
+    assert!(!renderer.last_early_z_stats().active);
 
     drop(renderer);
     assert_eq!(dev.live_resource_counts(), baseline);

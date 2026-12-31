@@ -537,7 +537,7 @@ impl GpuRenderer {
             let sdf = self
                 .sdf_pipelines
                 .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
-            sdf.upload_viewport_for_size(target_size, [0, 0, 0, 0]);
+            sdf.upload_viewport_for_external_surface(target_size);
             (
                 sdf.viewport_bg(),
                 sdf.atlas_bgl(),

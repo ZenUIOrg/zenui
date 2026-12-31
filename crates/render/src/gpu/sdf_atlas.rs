@@ -83,7 +83,7 @@ impl SmallCoords {
 /// 与 `paint::fill_glyphs` 严格对齐的三态字形光栅化模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum GlyphSmoothingMode {
-    /// `Auto | SubpixelAntialiased`：垂直提示 + 解析抗锯齿 + 基线 `.round()`。
+    /// `Auto | SubpixelAntialiased`：垂直提示 + 解析抗锯齿 + 平移不变基线 `(y + 0.5).floor()`。
     HintedSmooth,
     /// `Antialiased`：关闭提示 + 解析抗锯齿 + 基线 `.floor()`。
     UnhintedSmooth,

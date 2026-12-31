@@ -765,6 +765,30 @@ impl SdfPipelines {
         }
     }
 
+    /// 为外部 `SurfaceLease` 合成上传视口 Uniform：`Bgra8UnormSrgb` 目标按线性输出标记，
+    /// 避免硬件 sRGB 渲染目标与 `sdf_image.wgsl` 叠加二次伽马编码。
+    pub(super) fn upload_viewport_for_external_surface(&mut self, target_tex_size: (u32, u32)) {
+        if self.format.is_srgb() {
+            let tw = target_tex_size.0.max(1);
+            let th = target_tex_size.1.max(1);
+            let vp_bytes = pack_viewport_uniform_full(
+                tw,
+                th,
+                [0, 0, 0, 0],
+                [0.0, 0.0],
+                0,
+                None,
+                TextureFormat::Rgba16Float,
+            );
+            self.device
+                .write_buffer(self.viewport_buffer, 0, &vp_bytes)
+                .expect("sdf ext viewport upload");
+            self.last_vp_key = (0, 0, [0; 4]);
+        } else {
+            self.upload_viewport_for_size(target_tex_size, [0, 0, 0, 0]);
+        }
+    }
+
     fn ensure_pipelines_for_runs(&mut self, runs: &[SdfDrawRun]) {
         for run in runs {
             match run {

@@ -1223,8 +1223,8 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                                             }
                                         } else {
                                             (
-                                                gx0.round(),
-                                                gy0.round(),
+                                                (gx0 + 0.5).floor(),
+                                                (gy0 + 0.5).floor(),
                                                 gw,
                                                 0.0,
                                                 0.0,
@@ -1313,7 +1313,7 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                     let pt = eff_path
                         * vello_common::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y));
                     let snapped_y = if params.hint {
-                        pt.y.round()
+                        (pt.y + 0.5).floor()
                     } else {
                         pt.y.floor()
                     };

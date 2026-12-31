@@ -556,6 +556,12 @@ impl ExternalSurfaceRegistry {
         };
 
         let vp_slot = self.reserve_vp_slot();
+        // `Bgra8UnormSrgb` 渲染目标由硬件写出时自动执行 linear -> sRGB 编码，着色器需输出线性 RGB。
+        let shader_target_fmt = if self.format.is_srgb() {
+            TextureFormat::Rgba16Float
+        } else {
+            self.format
+        };
         let vp_bytes = pack_viewport_uniform_full(
             dst_tex_w,
             dst_tex_h,
@@ -563,7 +569,7 @@ impl ExternalSurfaceRegistry {
             [0.0, 0.0],
             0,
             None,
-            self.format,
+            shader_target_fmt,
         );
         self.device
             .write_buffer(

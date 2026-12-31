@@ -602,22 +602,35 @@ fn scrolled_element_has_integer_physical_geometry(
     if !all_int_phys(&bw, scale) {
         return false;
     }
-    let corners = CornerRadii::resolve(
-        style,
-        None,
-        KurboRect::new(
-            f64::from(element.rect.x),
-            f64::from(element.rect.y),
-            f64::from(element.rect.right()),
-            f64::from(element.rect.bottom()),
-        ),
+    let local_rect = KurboRect::new(
+        f64::from(element.rect.x),
+        f64::from(element.rect.y),
+        f64::from(element.rect.right()),
+        f64::from(element.rect.bottom()),
     );
+    let corners = CornerRadii::resolve(style, None, local_rect);
     if !corners.is_all_round()
         || [corners.tl, corners.tr, corners.br, corners.bl]
             .iter()
             .any(|&(rx, ry)| rx != ry || !all_int_phys(&[rx as f32, ry as f32], scale))
     {
         return false;
+    }
+    if !corners.is_zero() {
+        let uniform_bw = bw[0] == bw[1] && bw[0] == bw[2] && bw[0] == bw[3];
+        let inner_w = (local_rect.width() - f64::from(bw[1]) - f64::from(bw[3])).max(0.0);
+        let inner_h = (local_rect.height() - f64::from(bw[0]) - f64::from(bw[2])).max(0.0);
+        let (_, inner_clamped) = corners.inset_clamped(
+            f64::from(bw[0]),
+            f64::from(bw[1]),
+            f64::from(bw[2]),
+            f64::from(bw[3]),
+            inner_w,
+            inner_h,
+        );
+        if !uniform_bw || inner_clamped {
+            return false;
+        }
     }
     element.text.iter().all(|run| {
         let phys_size = run.font_size() * scale;
@@ -681,14 +694,7 @@ fn clip_chain_matches_with_shift(
                     }
                 }
                 ClipShape::RoundedRect { rect, radii } => {
-                    if !rect_has_exact_int_phys(*rect, scale)
-                        || [radii.tl, radii.tr, radii.br, radii.bl]
-                            .iter()
-                            .any(|&(rx, ry)| {
-                                exact_int_px((rx as f32) * scale).is_none()
-                                    || exact_int_px((ry as f32) * scale).is_none()
-                            })
-                    {
+                    if !radii.is_zero() || !rect_has_exact_int_phys(*rect, scale) {
                         return false;
                     }
                 }
@@ -1420,6 +1426,13 @@ mod tests {
         ring.invalidate(None);
         assert_eq!(ring.stats().resident_tiles, 0);
         assert_eq!(ring.stats().invalidations, 1);
+
+        // 字节预算低于单块瓦片大小时 `max_tiles() == 0`，`touch_tiles` 严格维持 `resident_bytes <= max_bytes`。
+        let mut zero_cap = ScrollTileRing::new(512, 4, 64 * 64 * 4);
+        assert_eq!(zero_cap.max_tiles(), 0);
+        zero_cap.touch_tiles(&six[..1], 1);
+        assert_eq!(zero_cap.stats().resident_tiles, 0);
+        assert_eq!(zero_cap.stats().resident_bytes, 0);
     }
 
     #[test]

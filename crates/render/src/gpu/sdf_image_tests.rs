@@ -290,7 +290,10 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         for (orient, exp_tl, exp_tr) in orient_cases {
             let mut d = base_quad_desc;
             d.orientation = orient;
-            let l = SurfaceLease::new(quad_handle, 1, 1, device.adapter_luid(), d);
+            let orient_handle = device
+                .register_external_texture_view(d, quad_view)
+                .expect("register orient");
+            let l = SurfaceLease::new(orient_handle, 1, 1, device.adapter_luid(), d);
             let mut rec = device.create_command_recorder(Some("orient"));
             let (bg, ib) = encode_external_surface_lease_draw(
                 &device,
@@ -313,6 +316,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
             device.submit(cmd).expect("submit orient");
             device.destroy_bind_group(bg);
             device.destroy_buffer(ib);
+            device.unregister_external_texture(orient_handle);
             let out = device
                 .readback_texture(dst_tex, Extent3d::d2(64, 64), TextureFormat::Rgba8Unorm)
                 .expect("rb orient");
@@ -381,7 +385,10 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         let img_pipe = pipes.ensure_image_pipeline();
         let mut d = base_alpha_desc;
         d.alpha_mode = mode;
-        let l = SurfaceLease::new(alpha_handle, 1, 1, device.adapter_luid(), d);
+        let mode_handle = device
+            .register_external_texture_view(d, alpha_view)
+            .expect("register alpha mode");
+        let l = SurfaceLease::new(mode_handle, 1, 1, device.adapter_luid(), d);
         let mut rec = device.create_command_recorder(Some("alpha mode"));
         let (bg, ib) = encode_external_surface_lease_draw(
             &device,
@@ -404,6 +411,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         device.submit(cmd).expect("submit alpha");
         device.destroy_bind_group(bg);
         device.destroy_buffer(ib);
+        device.unregister_external_texture(mode_handle);
         device
             .readback_texture(dst_tex, Extent3d::d2(64, 64), TextureFormat::Rgba8Unorm)
             .expect("rb alpha")
@@ -609,4 +617,231 @@ fn gpu_dual_source_lcd_rgb_vs_bgr_swizzles_only_spatial_coverage_not_foreground_
         "BGR spatial coverage swizzle must mirror R/B subpixel fringes on black text"
     );
     assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
+}
+
+#[test]
+fn gpu_external_surface_srgb_target_zero_double_gamma_forged_desc_and_unsignaled_fence() {
+    let Ok(ctx) = crate::gpu::GpuContext::new() else {
+        return;
+    };
+    let dev = ctx.backend_device().clone();
+    let baseline = dev.live_resource_counts();
+
+    // 1. 未发信的高位围栏必须返回 `Ok(false)`，绝不误报就绪。
+    assert!(!dev.wait_fence(999_999, 0).expect("wait_fence unsignaled"));
+
+    // 2. `Bgra8UnormSrgb` 渲染目标由硬件写出时编码 sRGB：`Bgra8UnormSrgb` 与 `Rgba16Float` 外部表面均不得二次伽马编码。
+    let cfg = crate::gpu::RenderTargetConfig::new(TextureFormat::Bgra8UnormSrgb, 32, 32)
+        .expect("srgb target cfg");
+    let mut renderer = crate::gpu::GpuRenderer::new(&ctx, cfg);
+
+    let dst_tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("srgb dst"),
+            32,
+            32,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("dst tex");
+    let dst_view = dev
+        .create_texture_view(dst_tex, &TextureViewDescriptor::default())
+        .expect("dst view");
+
+    // 源 A：`Bgra8UnormSrgb` [188, 188, 188, 255] -> 读回目标仍应接近 188（而非二次编码的 223）。
+    let srgb_tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("srgb src"),
+            4,
+            4,
+            TextureFormat::Bgra8UnormSrgb,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        ))
+        .expect("srgb tex");
+    let srgb_pixels: Vec<u8> = [188_u8, 188, 188, 255].repeat(16);
+    dev.write_texture_region(
+        TextureCopyOrigin {
+            texture: srgb_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        &srgb_pixels,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 16,
+            rows_per_image: Some(4),
+        },
+        Extent3d::d2(4, 4),
+    )
+    .expect("upload srgb");
+    let srgb_view = dev
+        .create_texture_view(srgb_tex, &TextureViewDescriptor::default())
+        .expect("srgb view");
+    let srgb_desc = ExternalTextureDesc {
+        width: 4,
+        height: 4,
+        format: TextureFormat::Bgra8UnormSrgb,
+        color_space: ColorSpace::LegacySrgb8,
+        alpha_mode: ExternalAlphaMode::Opaque,
+        source_crop: None,
+        orientation: ExternalOrientation::TopLeft,
+        sync: ExternalSyncKind::SameQueue,
+    };
+    let srgb_lease = renderer
+        .register_external_surface_lease(srgb_view, srgb_desc, 1, 1)
+        .expect("register srgb");
+
+    let mut rec = dev.create_command_recorder(Some("srgb target enc"));
+    renderer
+        .encode_external_surface(
+            &mut rec,
+            dst_view,
+            (32, 32),
+            &crate::gpu::ExternalSurfaceDraw {
+                lease: srgb_lease,
+                dst_rect: crate::layout::geometry::Rect::new(0.0, 0.0, 32.0, 32.0),
+                clip_rect: crate::layout::geometry::Rect::new(0.0, 0.0, 32.0, 32.0),
+                corner_radii: [0.0; 4],
+                opacity: 1.0,
+                linear_filter: false,
+            },
+        )
+        .expect("encode srgb -> srgb");
+    dev.submit(dev.finish_recorder(rec)).expect("submit srgb");
+    renderer.clear_post_ephemeral_bgs();
+    let rb_a = dev
+        .readback_texture(dst_tex, Extent3d::d2(32, 32), TextureFormat::Bgra8UnormSrgb)
+        .expect("rb srgb a");
+    let pa = rb_a.pixel_4(16, 16).expect("pa");
+    assert!(
+        (i32::from(pa[0]) - 188).abs() <= 2
+            && (i32::from(pa[1]) - 188).abs() <= 2
+            && (i32::from(pa[2]) - 188).abs() <= 2,
+        "Bgra8UnormSrgb -> Bgra8UnormSrgb double-gamma detected: {pa:?}"
+    );
+
+    // 源 B：`Rgba16Float` 线性 0.25 -> `composite_external_surface_lease` 写出至 `Bgra8UnormSrgb` 应为 ~137（而非二次编码 194）。
+    let f16_quarter: u16 = 0x3400; // IEEE-754 binary16 for 0.25
+    let f16_one: u16 = 0x3C00; // IEEE-754 binary16 for 1.0
+    let mut fp16_bytes = Vec::with_capacity(4 * 4 * 8);
+    for _ in 0..16 {
+        fp16_bytes.extend_from_slice(&f16_quarter.to_le_bytes());
+        fp16_bytes.extend_from_slice(&f16_quarter.to_le_bytes());
+        fp16_bytes.extend_from_slice(&f16_quarter.to_le_bytes());
+        fp16_bytes.extend_from_slice(&f16_one.to_le_bytes());
+    }
+    let fp16_tex = dev
+        .create_texture(&TextureDescriptor::d2(
+            Some("fp16 src"),
+            4,
+            4,
+            TextureFormat::Rgba16Float,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        ))
+        .expect("fp16 tex");
+    dev.write_texture_region(
+        TextureCopyOrigin {
+            texture: fp16_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        &fp16_bytes,
+        TextureDataLayout {
+            offset: 0,
+            bytes_per_row: 32,
+            rows_per_image: Some(4),
+        },
+        Extent3d::d2(4, 4),
+    )
+    .expect("upload fp16");
+    let fp16_view = dev
+        .create_texture_view(fp16_tex, &TextureViewDescriptor::default())
+        .expect("fp16 view");
+    let fp16_desc = ExternalTextureDesc {
+        width: 4,
+        height: 4,
+        format: TextureFormat::Rgba16Float,
+        color_space: ColorSpace::LinearScRgb,
+        alpha_mode: ExternalAlphaMode::Opaque,
+        source_crop: None,
+        orientation: ExternalOrientation::TopLeft,
+        sync: ExternalSyncKind::SameQueue,
+    };
+    let fp16_lease = renderer
+        .register_external_surface_lease(fp16_view, fp16_desc, 1, 1)
+        .expect("register fp16");
+    renderer
+        .composite_external_surface_lease(
+            &fp16_lease,
+            [0.0, 0.0, 32.0, 32.0],
+            [0.0; 4],
+            1.0,
+            false,
+            dst_view,
+            None,
+        )
+        .expect("composite fp16 -> srgb");
+    let rb_b = dev
+        .readback_texture(dst_tex, Extent3d::d2(32, 32), TextureFormat::Bgra8UnormSrgb)
+        .expect("rb srgb b");
+    let pb = rb_b.pixel_4(16, 16).expect("pb");
+    assert!(
+        (i32::from(pb[0]) - 137).abs() <= 2
+            && (i32::from(pb[1]) - 137).abs() <= 2
+            && (i32::from(pb[2]) - 137).abs() <= 2,
+        "Rgba16Float(0.25) -> Bgra8UnormSrgb double-gamma detected: {pb:?}"
+    );
+
+    // 3. 篡改任意描述符字段（`alpha_mode` / `color_space` / `orientation` / `source_crop` / `sync`）须被 `composite_external_surface_lease` 严拒。
+    let forged_descs = [
+        ExternalTextureDesc {
+            alpha_mode: ExternalAlphaMode::Premultiplied,
+            ..srgb_desc
+        },
+        ExternalTextureDesc {
+            color_space: ColorSpace::LinearScRgb,
+            ..srgb_desc
+        },
+        ExternalTextureDesc {
+            orientation: ExternalOrientation::BottomLeft,
+            ..srgb_desc
+        },
+        ExternalTextureDesc {
+            source_crop: Some(zenui_gpu::RectU32::new(0, 0, 2, 2)),
+            ..srgb_desc
+        },
+        ExternalTextureDesc {
+            sync: ExternalSyncKind::SharedFence { value: 999_999 },
+            ..srgb_desc
+        },
+    ];
+    for fd in forged_descs {
+        let forged = SurfaceLease::new(srgb_lease.handle(), 1, 1, dev.adapter_luid(), fd);
+        let err = renderer
+            .composite_external_surface_lease(
+                &forged,
+                [0.0, 0.0, 32.0, 32.0],
+                [0.0; 4],
+                1.0,
+                false,
+                dst_view,
+                None,
+            )
+            .expect_err("forged descriptor must be rejected");
+        assert!(
+            err.to_string().contains("diverged"),
+            "unexpected forged error: {err}"
+        );
+    }
+
+    renderer.unregister_external_surface_lease(fp16_lease.handle());
+    renderer.unregister_external_surface_lease(srgb_lease.handle());
+    drop(renderer);
+    dev.destroy_texture_view(fp16_view);
+    dev.destroy_texture(fp16_tex);
+    dev.destroy_texture_view(srgb_view);
+    dev.destroy_texture(srgb_tex);
+    dev.destroy_texture_view(dst_view);
+    dev.destroy_texture(dst_tex);
+    assert_eq!(dev.live_resource_counts(), baseline);
 }
