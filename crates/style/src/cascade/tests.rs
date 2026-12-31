@@ -302,8 +302,8 @@ fn property_id_handles_standard_custom_and_unknown_names() {
 
 #[test]
 fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
-    use zenui_css::parser::parse_inline_style;
-    use zenui_css::value::{CssValue, Unit};
+    use zenui_css_parse::parser::parse_inline_style;
+    use zenui_css_parse::value::{CssValue, Unit};
 
     assert!(
         std::mem::size_of::<Decl>() <= 24,
@@ -343,7 +343,7 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
     );
     assert!(matches!(
         converted[3].value.to_css_value(),
-        CssValue::Color(zenui_css::value::CssColor::Oklch { .. })
+        CssValue::Color(zenui_css_parse::value::CssColor::Oklch { .. })
     ));
 
     // 同一符号表达式驻留到同一 ValuePoolId，且 -0.0 与 +0.0 相等。
@@ -363,7 +363,7 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
     assert_eq!(Decl::try_from_parsed(&again[0]).unwrap(), converted[0]);
 
     // 非有限浮点数在直存与值池两条路径都必须显式拒绝。
-    use zenui_css::value::{ColorMixStop, ColorSpace, CssColor, HueInterpolationMethod};
+    use zenui_css_parse::value::{ColorMixStop, ColorSpace, CssColor, HueInterpolationMethod};
     assert_eq!(
         Value::try_from_css(&CssValue::Number(f64::NAN)),
         Err(DeclInternError::NonFiniteNumber)
@@ -411,8 +411,8 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
     assert!(Decl::parse_inline("width: calc(1e999 * 1px)").is_ok());
     assert!(Decl::parse_inline("--big: 1e400").is_ok());
     assert!(matches!(
-        Value::try_from_css(&zenui_css::value::CssValue::Calc(
-            zenui_css::value::CalcExpr::Number(f64::INFINITY),
+        Value::try_from_css(&zenui_css_parse::value::CssValue::Calc(
+            zenui_css_parse::value::CalcExpr::Number(f64::INFINITY),
         )),
         Err(DeclInternError::NonFiniteNumber)
     ));
@@ -506,8 +506,8 @@ fn decl_and_value_are_compact_copy_eq_and_preserve_symbols() {
 
 #[test]
 fn capability_matrix_separates_current_s01_from_full_cascade() {
-    use zenui_css::parser::{parse_inline_style, parse_stylesheet};
-    use zenui_css::selector::SelectorProfile;
+    use zenui_css_parse::parser::{parse_inline_style, parse_stylesheet};
+    use zenui_css_parse::selector::SelectorProfile;
 
     // S01 当前支持的属性与值应通过 CURRENT 矩阵。
     let ok_decls = parse_inline_style(
@@ -761,19 +761,19 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     ));
 
     // `@supports` 静态求值与裁剪复用 CapabilityMatrix::CURRENT（含转义 class 选择器往返）。
-    let sup_ok = zenui_css::at_rule::parse_supports_condition(
+    let sup_ok = zenui_css_parse::at_rule::parse_supports_condition(
         "(display: grid) and (not (display: bogus))",
         SelectorProfile::Restricted,
     )
     .unwrap();
     assert!(CapabilityMatrix::CURRENT.evaluate_supports(&sup_ok));
-    let sup_escaped = zenui_css::at_rule::parse_supports_condition(
+    let sup_escaped = zenui_css_parse::at_rule::parse_supports_condition(
         r"selector(.sm\:flex)",
         SelectorProfile::Restricted,
     )
     .unwrap();
     assert!(CapabilityMatrix::CURRENT.evaluate_supports(&sup_escaped));
-    let sup_bad = zenui_css::at_rule::parse_supports_condition(
+    let sup_bad = zenui_css_parse::at_rule::parse_supports_condition(
         "(display: bogus)",
         SelectorProfile::Restricted,
     )
@@ -781,7 +781,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     assert!(!CapabilityMatrix::CURRENT.evaluate_supports(&sup_bad));
     assert!(
         CapabilityMatrix::CURRENT.evaluate_supports(
-            &zenui_css::at_rule::parse_supports_condition(
+            &zenui_css_parse::at_rule::parse_supports_condition(
                 "(will-change: transform)",
                 SelectorProfile::Restricted,
             )
@@ -790,7 +790,7 @@ fn capability_matrix_separates_current_s01_from_full_cascade() {
     );
     assert!(
         !CapabilityMatrix::CURRENT.evaluate_supports(
-            &zenui_css::at_rule::parse_supports_condition(
+            &zenui_css_parse::at_rule::parse_supports_condition(
                 "(perspective: 400px)",
                 SelectorProfile::Restricted,
             )

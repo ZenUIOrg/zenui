@@ -4,7 +4,7 @@
 //! 闭默认（fail-closed）值文法校验，确保不会有 S01 渲染器无法表达的简写分量、多值列表、
 //! 枚举外关键字或类型错误值绕过解析期门禁。
 
-use zenui_css::value::{CssValue, CssWideKeyword, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, CssWideKeyword, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 pub(super) use super::capability_calc::{
@@ -59,7 +59,7 @@ use super::corner_shape::check_s01_corner_shape;
 use super::property::StandardProperty;
 use super::scroll_types::check_scroll_property_value;
 
-pub(super) fn unsupported(
+pub(super) fn unsupported_impl(
     prop_name: &str,
     raw_value: &str,
     reason: &'static str,
@@ -73,7 +73,19 @@ pub(super) fn unsupported(
     )
 }
 
-fn check_keyword_allowlist(
+macro_rules! unsupported {
+    ($prop:expr, $raw:expr, $reason:expr, $suggestion:expr $(,)?) => {
+        crate::cascade::capability_values::unsupported_impl(
+            $prop,
+            $raw,
+            crate::cascade::capability::cap_reason!($reason),
+            crate::cascade::capability::cap_hint!($suggestion),
+        )
+    };
+}
+pub(super) use unsupported;
+
+fn check_keyword_allowlist_impl(
     prop_name: &str,
     value: &CssValue,
     raw_value: &str,
@@ -86,7 +98,20 @@ fn check_keyword_allowlist(
     {
         return Ok(());
     }
-    Err(unsupported(prop_name, raw_value, reason, suggestion))
+    Err(unsupported_impl(prop_name, raw_value, reason, suggestion))
+}
+
+macro_rules! check_keyword_allowlist {
+    ($prop:expr, $val:expr, $raw:expr, $allowed:expr, $reason:expr, $suggestion:expr $(,)?) => {
+        check_keyword_allowlist_impl(
+            $prop,
+            $val,
+            $raw,
+            $allowed,
+            crate::cascade::capability::cap_reason!($reason),
+            crate::cascade::capability::cap_hint!($suggestion),
+        )
+    };
 }
 
 fn check_length_list(
@@ -99,7 +124,7 @@ fn check_length_list(
     non_negative: bool,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "expected a valid CSS length value",
@@ -107,7 +132,7 @@ fn check_length_list(
         ));
     };
     if items.is_empty() || items.len() > max_items {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "unexpected number of length components",
@@ -122,7 +147,7 @@ fn check_length_list(
             (false, false) => is_length_value(item),
         } || (allow_auto && as_ident_lower(item).as_deref() == Some("auto"));
         if !ok {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 if non_negative {
@@ -154,7 +179,7 @@ pub(super) fn check_property_value(
         );
         match prop {
             StandardProperty::Display if resets_to_initial => {
-                return Err(unsupported(
+                return Err(unsupported!(
                     prop_name,
                     raw_value,
                     "CSS initial `display` is `inline`, which is unsupported in ZenUI; `initial`, `unset`, and `revert` cannot bypass the display gate",
@@ -175,7 +200,7 @@ pub(super) fn check_property_value(
     match prop {
         P::Display => check_s01_display(value, raw_value),
         P::Position => check_s01_position(value, raw_value),
-        P::Direction => check_keyword_allowlist(
+        P::Direction => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -183,7 +208,7 @@ pub(super) fn check_property_value(
             "`direction` only accepts `ltr` or `rtl`",
             "use `ltr` or `rtl`",
         ),
-        P::BoxSizing => check_keyword_allowlist(
+        P::BoxSizing => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -191,7 +216,7 @@ pub(super) fn check_property_value(
             "`box-sizing` only accepts `border-box` or `content-box`",
             "use `border-box` or `content-box`",
         ),
-        P::Visibility => check_keyword_allowlist(
+        P::Visibility => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -199,7 +224,7 @@ pub(super) fn check_property_value(
             "`visibility` only accepts `visible`, `hidden`, or `collapse`",
             "use `visible`, `hidden`, or `collapse`",
         ),
-        P::Float => check_keyword_allowlist(
+        P::Float => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -207,7 +232,7 @@ pub(super) fn check_property_value(
             "unsupported `float` value",
             "use `none`, `left`, `right`, `inline-start`, or `inline-end`",
         ),
-        P::Clear => check_keyword_allowlist(
+        P::Clear => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -226,7 +251,7 @@ pub(super) fn check_property_value(
             if is_integer_value(value) && top_level_numbers_are_integers(raw_value) {
                 Ok(())
             } else {
-                Err(unsupported(
+                Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`order` expects a CSS integer",
@@ -236,7 +261,7 @@ pub(super) fn check_property_value(
         }
         P::FontFamily => check_s02_font_family(value, raw_value),
         P::ColorScheme => check_s02_color_scheme(value, raw_value),
-        P::ScrollbarWidth => check_keyword_allowlist(
+        P::ScrollbarWidth => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -247,7 +272,7 @@ pub(super) fn check_property_value(
         P::ContainerType => check_s01_container_type(prop_name, value, raw_value),
         P::ContainerName => check_s01_container_name(value, raw_value),
         P::Container => check_s01_container_shorthand(value, raw_value),
-        P::Cursor => check_keyword_allowlist(
+        P::Cursor => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -304,7 +329,7 @@ pub(super) fn check_property_value(
         P::FontFeatureSettings => check_s08_font_feature_settings(value, raw_value),
         P::FontVariationSettings => check_s08_font_variation_settings(value, raw_value),
         P::WebkitFontSmoothing => check_s08_font_smoothing(value, raw_value),
-        P::WordBreak => check_keyword_allowlist(
+        P::WordBreak => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -312,7 +337,7 @@ pub(super) fn check_property_value(
             "unsupported `word-break` value in S01",
             "use `normal`, `break-all`, or `keep-all`",
         ),
-        P::OverflowWrap => check_keyword_allowlist(
+        P::OverflowWrap => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -327,7 +352,7 @@ pub(super) fn check_property_value(
         P::OverflowX | P::OverflowY | P::OverflowInline | P::OverflowBlock => {
             check_s01_overflow(prop_name, value, raw_value, 1)
         }
-        P::FlexDirection => check_keyword_allowlist(
+        P::FlexDirection => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -335,7 +360,7 @@ pub(super) fn check_property_value(
             "invalid `flex-direction` value",
             "use `row`, `row-reverse`, `column`, or `column-reverse`",
         ),
-        P::FlexWrap => check_keyword_allowlist(
+        P::FlexWrap => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -343,7 +368,7 @@ pub(super) fn check_property_value(
             "invalid `flex-wrap` value",
             "use `nowrap`, `wrap`, or `wrap-reverse`",
         ),
-        P::AlignContent => check_keyword_allowlist(
+        P::AlignContent => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -364,7 +389,7 @@ pub(super) fn check_property_value(
             "unsupported `align-content` value",
             "use `normal`, `stretch`, `center`, `start`, `end`, `flex-start`, `flex-end`, `space-between`, `space-around`, or `space-evenly`",
         ),
-        P::AlignItems => check_keyword_allowlist(
+        P::AlignItems => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -385,7 +410,7 @@ pub(super) fn check_property_value(
             "unsupported `align-items` value",
             "use `normal`, `stretch`, `center`, `start`, `end`, `self-start`, `self-end`, `flex-start`, `flex-end`, or `baseline`",
         ),
-        P::JustifyContent => check_keyword_allowlist(
+        P::JustifyContent => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -408,7 +433,7 @@ pub(super) fn check_property_value(
             "unsupported `justify-content` value",
             "use `flex-start`, `flex-end`, `center`, `space-between`, `space-around`, `space-evenly`, or `stretch`",
         ),
-        P::JustifyItems => check_keyword_allowlist(
+        P::JustifyItems => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -431,7 +456,7 @@ pub(super) fn check_property_value(
             "unsupported `justify-items` value",
             "use `normal`, `stretch`, `center`, `start`, `end`, `self-start`, `self-end`, `flex-start`, `flex-end`, `left`, `right`, or `baseline`",
         ),
-        P::AlignSelf => check_keyword_allowlist(
+        P::AlignSelf => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -453,7 +478,7 @@ pub(super) fn check_property_value(
             "unsupported `align-self` value",
             "use `auto`, `normal`, `start`, `end`, `self-start`, `self-end`, `flex-start`, `flex-end`, `center`, `stretch`, or `baseline`",
         ),
-        P::JustifySelf => check_keyword_allowlist(
+        P::JustifySelf => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -491,7 +516,7 @@ pub(super) fn check_property_value(
             check_s02_place_shorthand(prop_name, value, raw_value, P::AlignSelf, P::JustifySelf)
         }
         P::GridAutoFlow => check_s01_grid_auto_flow(value, raw_value),
-        P::ObjectFit => check_keyword_allowlist(
+        P::ObjectFit => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -517,7 +542,7 @@ pub(super) fn check_property_value(
             {
                 Ok(())
             } else {
-                Err(unsupported(
+                Err(unsupported!(
                     prop_name,
                     raw_value,
                     "expected a non-negative number",
@@ -532,7 +557,7 @@ pub(super) fn check_property_value(
             {
                 Ok(())
             } else {
-                Err(unsupported(
+                Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`z-index` expects an integer or `auto`",
@@ -585,7 +610,7 @@ pub(super) fn check_property_value(
             if as_ident_lower(value).as_deref() == Some("normal") || is_length_value(value) {
                 Ok(())
             } else {
-                Err(unsupported(
+                Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`letter-spacing` expects a CSS length or `normal`",
@@ -597,7 +622,7 @@ pub(super) fn check_property_value(
             if is_number_or_percentage(value) {
                 Ok(())
             } else {
-                Err(unsupported(
+                Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`opacity` expects a number or percentage",
@@ -609,7 +634,7 @@ pub(super) fn check_property_value(
             if is_color_value(value) {
                 Ok(())
             } else {
-                Err(unsupported(
+                Err(unsupported!(
                     prop_name,
                     raw_value,
                     "expected a single CSS color value",
@@ -621,7 +646,7 @@ pub(super) fn check_property_value(
             if is_color_value(value) {
                 Ok(())
             } else {
-                Err(unsupported(
+                Err(unsupported!(
                     prop_name,
                     raw_value,
                     "expected a single CSS color value",
@@ -699,7 +724,7 @@ pub(super) fn check_property_value(
         P::BackgroundOrigin => check_s03_background_box(prop_name, value, raw_value, false),
         P::BackgroundClip => check_s03_background_box(prop_name, value, raw_value, true),
         P::TransformOrigin => check_s03_transform_origin(value, raw_value),
-        P::TransformBox => check_keyword_allowlist(
+        P::TransformBox => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -717,7 +742,7 @@ pub(super) fn check_property_value(
         P::CaretColor | P::AccentColor => {
             check_s03_optional_color(prop_name, value, raw_value, "auto")
         }
-        P::ImageRendering => check_keyword_allowlist(
+        P::ImageRendering => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -732,7 +757,7 @@ pub(super) fn check_property_value(
             "unsupported `image-rendering` value",
             "use `auto`, `smooth`, `high-quality`, `crisp-edges`, or `pixelated`",
         ),
-        P::ForcedColorAdjust => check_keyword_allowlist(
+        P::ForcedColorAdjust => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -744,7 +769,7 @@ pub(super) fn check_property_value(
         P::FontStretch => check_s03_font_stretch(value, raw_value),
         P::FontVariantNumeric => check_s03_font_variant_numeric(value, raw_value),
         P::TextShadow => check_s03_text_shadow(value, raw_value),
-        P::TextDecorationStyle => check_keyword_allowlist(
+        P::TextDecorationStyle => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -755,7 +780,7 @@ pub(super) fn check_property_value(
         P::TextDecorationThickness => check_s03_text_decoration_thickness(value, raw_value),
         P::TextUnderlineOffset => check_s03_text_underline_offset(value, raw_value),
         P::WebkitLineClamp => check_s03_line_clamp(value, raw_value),
-        P::WebkitBoxOrient => check_keyword_allowlist(
+        P::WebkitBoxOrient => check_keyword_allowlist!(
             prop_name,
             value,
             raw_value,
@@ -788,7 +813,7 @@ pub(super) fn check_property_value(
             {
                 Ok(())
             } else {
-                Err(unsupported(
+                Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`stroke-width` expects a non-negative number, length, or percentage",
@@ -882,7 +907,7 @@ pub(super) fn check_property_value(
             check_s01_grid_tracks(prop_name, value, raw_value, false)
         }
         // 所有 S01 `Supported` 标准属性都必须在上方显式校验；此处闭默认拒绝，防止后续步骤遗漏值校验器。
-        _ => Err(unsupported(
+        _ => Err(unsupported!(
             prop_name,
             raw_value,
             "missing S01 value validator for property",
@@ -896,7 +921,7 @@ fn check_s01_flex_flow(value: &CssValue, raw_value: &str) -> Result<(), Capabili
         return Ok(());
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "flex-flow",
             raw_value,
             "invalid `flex-flow` value",
@@ -904,7 +929,7 @@ fn check_s01_flex_flow(value: &CssValue, raw_value: &str) -> Result<(), Capabili
         ));
     };
     if items.is_empty() || items.len() > 2 {
-        return Err(unsupported(
+        return Err(unsupported!(
             "flex-flow",
             raw_value,
             "invalid `flex-flow` value",
@@ -924,7 +949,7 @@ fn check_s01_flex_flow(value: &CssValue, raw_value: &str) -> Result<(), Capabili
                 seen_wrap = true;
             }
             _ => {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "flex-flow",
                     raw_value,
                     "invalid `flex-flow` keyword",
@@ -945,7 +970,7 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
             return Ok(());
         }
         if kw == "inline-flex" {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "display",
                 raw_value,
                 "`display: inline-flex` is outside ZenUI's block/flex/grid box model (inline layout is unsupported)",
@@ -953,7 +978,7 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
             ));
         }
         if kw == "inline-grid" {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "display",
                 raw_value,
                 "`display: inline-grid` is outside ZenUI's block/flex/grid box model (inline layout is unsupported)",
@@ -961,7 +986,7 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
             ));
         }
         if matches!(kw.as_str(), "inline" | "inline-block") {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "display",
                 raw_value,
                 "`display: inline*` is outside ZenUI's block/flex/grid box model",
@@ -981,23 +1006,24 @@ fn check_s01_display(value: &CssValue, raw_value: &str) -> Result<(), Capability
                 return Ok(());
             }
             [Some(a), Some(b)] if a == "inline" || b == "inline" => {
-                let inner = if a == "inline" { b } else { a };
-                let suggestion = match inner.as_str() {
-                    "flex" => "use `flex w-fit` (`display: flex; width: fit-content;`)",
-                    "grid" => "use `grid w-fit` (`display: grid; width: fit-content;`)",
-                    _ => "use `flex w-fit`, `block`, or `flow-root`",
-                };
-                return Err(unsupported(
+                return Err(unsupported!(
                     "display",
                     raw_value,
                     "`display: inline*` is outside ZenUI's block/flex/grid box model",
-                    suggestion,
+                    {
+                        let inner = if a == "inline" { b } else { a };
+                        match inner.as_str() {
+                            "flex" => "use `flex w-fit` (`display: flex; width: fit-content;`)",
+                            "grid" => "use `grid w-fit` (`display: grid; width: fit-content;`)",
+                            _ => "use `flex w-fit`, `block`, or `flow-root`",
+                        }
+                    },
                 ));
             }
             _ => {}
         }
     }
-    Err(unsupported(
+    Err(unsupported!(
         "display",
         raw_value,
         "ZenUI supports `display: block`, `flow`, `flow-root`, `flex`, `grid`, or `none` (inline/table display modes are unsupported)",
@@ -1011,7 +1037,7 @@ fn check_s01_position(value: &CssValue, raw_value: &str) -> Result<(), Capabilit
             return Ok(());
         }
         if kw == "sticky" {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "position",
                 raw_value,
                 "`position: sticky` is outside ZenUI's layout positioning model",
@@ -1019,7 +1045,7 @@ fn check_s01_position(value: &CssValue, raw_value: &str) -> Result<(), Capabilit
             ));
         }
     }
-    Err(unsupported(
+    Err(unsupported!(
         "position",
         raw_value,
         "unsupported `position` value",
@@ -1040,7 +1066,7 @@ fn check_s01_container_type(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         prop_name,
         raw_value,
         "unsupported `container-type` value",
@@ -1056,7 +1082,7 @@ pub(super) fn as_custom_ident_lower(v: &CssValue) -> Option<String> {
 
 fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "container-name",
             raw_value,
             "`container-name` expects `none` or one or more CSS identifiers",
@@ -1064,7 +1090,7 @@ fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), Cap
         ));
     };
     if items.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "container-name",
             raw_value,
             "`container-name` expects `none` or one or more CSS identifiers",
@@ -1076,7 +1102,7 @@ fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), Cap
             continue;
         }
         let Some(ident) = as_custom_ident_lower(item) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "container-name",
                 raw_value,
                 "`container-name` expects identifiers",
@@ -1084,7 +1110,7 @@ fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), Cap
             ));
         };
         if ident == "none" && items.len() > 1 {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "container-name",
                 raw_value,
                 "`none` cannot be combined with other `container-name` identifiers",
@@ -1092,7 +1118,7 @@ fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), Cap
             ));
         }
         if matches!(ident.as_str(), "and" | "or" | "not" | "default") {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "container-name",
                 raw_value,
                 "reserved query keyword cannot be used as a `container-name`",
@@ -1105,7 +1131,7 @@ fn check_s01_container_name(value: &CssValue, raw_value: &str) -> Result<(), Cap
 
 fn check_s01_container_shorthand(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "container",
             raw_value,
             "invalid `container` shorthand",
@@ -1116,7 +1142,7 @@ fn check_s01_container_shorthand(value: &CssValue, raw_value: &str) -> Result<()
         let names = &items[..slash];
         let types = &items[slash + 1..];
         if names.is_empty() || types.len() != 1 {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "container",
                 raw_value,
                 "`container` shorthand requires `<name> / <type>`",
@@ -1151,7 +1177,7 @@ fn check_s01_text_decoration(
             return Ok(());
         }
         if matches!(kw.as_str(), "blink" | "spelling-error" | "grammar-error") {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "`blink`, `spelling-error`, and `grammar-error` text decorations are outside ZenUI's paint model",
@@ -1160,7 +1186,7 @@ fn check_s01_text_decoration(
         }
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "unsupported `text-decoration` value",
@@ -1188,7 +1214,7 @@ fn check_s01_text_decoration(
                 return Ok(());
             }
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid `text-decoration-line` value",
@@ -1217,7 +1243,7 @@ fn check_s01_text_decoration(
         if let Some(kw) = as_ident_lower(it) {
             match kw.as_str() {
                 "blink" | "spelling-error" | "grammar-error" => {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         prop_name,
                         raw_value,
                         "`blink`, `spelling-error`, and `grammar-error` text decorations are outside ZenUI's paint model",
@@ -1226,7 +1252,7 @@ fn check_s01_text_decoration(
                 }
                 "none" => {
                     if saw_none || seen_lines.iter().any(|&b| b) {
-                        return Err(unsupported(
+                        return Err(unsupported!(
                             prop_name,
                             raw_value,
                             "`none` cannot combine with other line keywords in `text-decoration`",
@@ -1238,7 +1264,7 @@ fn check_s01_text_decoration(
                 }
                 "underline" | "overline" | "line-through" => {
                     if line_run == LineRun::Ended {
-                        return Err(unsupported(
+                        return Err(unsupported!(
                             prop_name,
                             raw_value,
                             "`text-decoration` line keywords must form a single contiguous run",
@@ -1252,7 +1278,7 @@ fn check_s01_text_decoration(
                         _ => unreachable!(),
                     };
                     if saw_none || seen_lines[idx] {
-                        return Err(unsupported(
+                        return Err(unsupported!(
                             prop_name,
                             raw_value,
                             "duplicate or conflicting line keyword in `text-decoration`",
@@ -1265,7 +1291,7 @@ fn check_s01_text_decoration(
                 }
                 "solid" | "double" | "dotted" | "dashed" | "wavy" => {
                     if saw_style {
-                        return Err(unsupported(
+                        return Err(unsupported!(
                             prop_name,
                             raw_value,
                             "duplicate style keyword in `text-decoration`",
@@ -1280,7 +1306,7 @@ fn check_s01_text_decoration(
                 }
                 "auto" | "from-font" => {
                     if saw_thickness {
-                        return Err(unsupported(
+                        return Err(unsupported!(
                             prop_name,
                             raw_value,
                             "duplicate thickness component in `text-decoration`",
@@ -1310,7 +1336,7 @@ fn check_s01_text_decoration(
             saw_thickness = true;
             continue;
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "unsupported `text-decoration` value",
@@ -1327,7 +1353,7 @@ fn check_s01_overflow(
     max_items: usize,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid `overflow` value",
@@ -1335,7 +1361,7 @@ fn check_s01_overflow(
         ));
     };
     if items.is_empty() || items.len() > max_items {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "unexpected number of `overflow` keywords",
@@ -1349,7 +1375,7 @@ fn check_s01_overflow(
         match as_ident_lower(item).as_deref() {
             Some("visible" | "hidden" | "clip" | "scroll" | "auto") => {}
             _ => {
-                return Err(unsupported(
+                return Err(unsupported!(
                     prop_name,
                     raw_value,
                     "unsupported `overflow` value",
@@ -1363,7 +1389,7 @@ fn check_s01_overflow(
 
 fn check_s01_grid_auto_flow(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "grid-auto-flow",
             raw_value,
             "invalid `grid-auto-flow` value",
@@ -1382,7 +1408,7 @@ fn check_s01_grid_auto_flow(value: &CssValue, raw_value: &str) -> Result<(), Cap
     if ok {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "grid-auto-flow",
             raw_value,
             "invalid `grid-auto-flow` value",
@@ -1393,7 +1419,7 @@ fn check_s01_grid_auto_flow(value: &CssValue, raw_value: &str) -> Result<(), Cap
 
 fn check_s01_object_position(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "object-position",
             raw_value,
             "invalid `object-position` value",
@@ -1401,7 +1427,7 @@ fn check_s01_object_position(value: &CssValue, raw_value: &str) -> Result<(), Ca
         ));
     };
     if items.is_empty() || items.len() > 2 {
-        return Err(unsupported(
+        return Err(unsupported!(
             "object-position",
             raw_value,
             "`object-position` supports 1 or 2 alignment keywords in S01",
@@ -1430,7 +1456,7 @@ fn check_s01_object_position(value: &CssValue, raw_value: &str) -> Result<(), Ca
         [a] if classify(a).is_some() => Ok(()),
         [a, b] => match (classify(a), classify(b)) {
             (Some(Axis::Horiz), Some(Axis::Horiz)) | (Some(Axis::Vert), Some(Axis::Vert)) => {
-                Err(unsupported(
+                Err(unsupported!(
                     "object-position",
                     raw_value,
                     "`object-position` cannot pair two keywords on the same axis",
@@ -1438,14 +1464,14 @@ fn check_s01_object_position(value: &CssValue, raw_value: &str) -> Result<(), Ca
                 ))
             }
             (Some(_), Some(_)) => Ok(()),
-            _ => Err(unsupported(
+            _ => Err(unsupported!(
                 "object-position",
                 raw_value,
                 "unsupported `object-position` component in S01",
                 "use `left`, `right`, `top`, `bottom`, or `center`",
             )),
         },
-        _ => Err(unsupported(
+        _ => Err(unsupported!(
             "object-position",
             raw_value,
             "unsupported `object-position` component in S01",

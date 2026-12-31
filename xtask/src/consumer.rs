@@ -165,9 +165,35 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
     };
     check_tree(&metadata, &mut violations);
 
+    let tree_output = Command::new(env!("CARGO"))
+        .args(["tree", "--manifest-path"])
+        .arg(&manifest)
+        .args([
+            "--edges",
+            "normal,no-proc-macro",
+            "--prefix",
+            "none",
+            "--format",
+            "{p} [{f}]",
+        ])
+        .output();
+    match tree_output {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            check_target_tree(&stdout, &mut violations);
+        }
+        Ok(output) => {
+            return Err(vec![format!(
+                "最小 consumer 的 cargo tree 失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )]);
+        }
+        Err(error) => return Err(vec![format!("无法运行 cargo tree：{error}")]),
+    }
+
     if violations.is_empty() {
         Ok(vec![
-            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-metal / zenui-vulkan / zenui-render / zenui-host / zenui-windows"
+            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-metal / zenui-vulkan / zenui-render / zenui-host / zenui-windows；目标侧不含 zenui-css-parse / zenui-css / zenui-tailwind 且 zenui-style 未开启 runtime-css / cssom-trace / blob-encode"
                 .to_owned(),
         ])
     } else {
@@ -229,6 +255,53 @@ fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
     }
 }
 
+/// 校验最小静态 consumer 的目标侧（不含 proc-macro 宿主侧）依赖树：
+/// 禁止 `zenui-css-parse` / `zenui-css` / `zenui-tailwind` 进入默认目标二进制，
+/// 且 `zenui-style` 不得开启 `runtime-css` / `cssom-trace` / `blob-encode`。
+fn check_target_tree(tree_stdout: &str, violations: &mut Vec<String>) {
+    let mut saw_style = false;
+    let mut reported = std::collections::BTreeSet::new();
+    for line in tree_stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(name) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if matches!(name, "zenui-css-parse" | "zenui-css" | "zenui-tailwind")
+            && reported.insert(format!("crate:{name}"))
+        {
+            violations.push(format!(
+                "最小 consumer 的目标侧依赖树包含 {name}；默认静态应用不得链接完整解析器或运行期 Tailwind 编译器"
+            ));
+        }
+        if name == "zenui-style" {
+            saw_style = true;
+            if let Some(open) = trimmed.rfind('[')
+                && let Some(close) = trimmed[open + 1..].find(']')
+            {
+                let features = &trimmed[open + 1..open + 1 + close];
+                for feat in features
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|f| !f.is_empty())
+                {
+                    if matches!(feat, "runtime-css" | "cssom-trace" | "blob-encode")
+                        && reported.insert(format!("style-feat:{feat}"))
+                    {
+                        violations.push(format!(
+                            "最小 consumer 的目标侧 zenui-style 不得开启 `{feat}` feature"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !saw_style {
+        violations.push("最小 consumer 的目标侧依赖树缺少 zenui-style".to_owned());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +352,46 @@ mod tests {
                 .any(|message| message.contains("zenui-vulkan")),
             "{violations:?}"
         );
+    }
+
+    #[test]
+    fn target_tree_accepts_minimal_static_graph() {
+        let sample = "\
+zenui-minimal-consumer v0.0.0 (E:\\code\\[work]\\consumer) []
+zenui v0.1.0 (E:\\code\\[work]\\crates\\zenui) [default]
+zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [default] (*)
+zenui-css-ir v0.1.0 (E:\\code\\[work]\\crates\\css-ir) []
+zenui-css-value-parse v0.1.0 (E:\\code\\[work]\\crates\\css-value-parse) []
+";
+        let mut violations = Vec::new();
+        check_target_tree(sample, &mut violations);
+        assert!(violations.is_empty(), "{violations:?}");
+    }
+
+    #[test]
+    fn target_tree_rejects_css_parse_tailwind_and_style_runtime_features() {
+        let sample = "\
+zenui-minimal-consumer v0.0.0 []
+zenui v0.1.0 [default,dynamic-class]
+zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [blob-encode, cssom-trace runtime-css] (*)
+zenui-css-parse v0.1.0 []
+zenui-css v0.1.0 []
+zenui-tailwind v0.1.0 []
+";
+        let mut violations = Vec::new();
+        check_target_tree(sample, &mut violations);
+        for needle in [
+            "zenui-css-parse",
+            "zenui-css",
+            "zenui-tailwind",
+            "`runtime-css`",
+            "`cssom-trace`",
+            "`blob-encode`",
+        ] {
+            assert!(
+                violations.iter().any(|m| m.contains(needle)),
+                "expected violation containing {needle}, got {violations:?}"
+            );
+        }
     }
 }

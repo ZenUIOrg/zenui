@@ -4,8 +4,8 @@
 //! `transition-duration: calc(1px)`、`opacity: calc(1px)`、`width: calc(10cqw)` 或
 //! `@media (width >= calc(var(--bp)))`）借 `CssValue::Calc(_)` 绕过 S01 准入检查。
 
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{CalcExpr, CssValue, ListSeparator, Unit};
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::{CalcExpr, CssValue, ListSeparator, Unit};
 
 pub(super) use super::capability_color::is_color_value;
 
@@ -429,7 +429,7 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
                     consts.push(Some(ConstCalcVal::Scalar(*n)));
                 }
                 CalcExpr::Const(c) => {
-                    if matches!(c, zenui_css::value::CalcConst::NaN) {
+                    if matches!(c, zenui_css_value_parse::value::CalcConst::NaN) {
                         return None;
                     }
                     types.push(T::Number);
@@ -719,7 +719,7 @@ pub(crate) fn calc_contains_percentage(expr: &CalcExpr) -> bool {
             }
             CalcExpr::MathFn { args, .. } => {
                 for arg in args {
-                    if let zenui_css::value::CalcMathArg::Expr(e) = arg {
+                    if let zenui_css_value_parse::value::CalcMathArg::Expr(e) = arg {
                         stack.push(e);
                     }
                 }
@@ -959,7 +959,7 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenui_css::value::CalcConst;
+    use zenui_css_value_parse::value::CalcConst;
 
     #[test]
     fn const_unit_relative_folds_case_insensitive_other_units_to_nan() {

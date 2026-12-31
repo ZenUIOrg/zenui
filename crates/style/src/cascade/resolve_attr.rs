@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use zenui_css::lexer::{CssToken, Span, SpannedToken, tokenize};
-use zenui_css::value::{parse_value, validate_declaration_value_str};
+use zenui_css_value_parse::lexer::{CssToken, Span, SpannedToken, tokenize};
+use zenui_css_value_parse::value::{parse_value, validate_declaration_value_str};
 
 use super::calc_eval::format_css_number;
 use super::facts::{Facts, ResolveError, StrictMissing};
@@ -171,7 +171,7 @@ pub(crate) struct AttrFallback<'a> {
 
 /// 剥离字符串末尾未转义的 CSS Syntax Level 3 空白字符，保留 `foo\ ` 与十六进制转义终止空格。
 pub(crate) fn trim_end_css_ws(s: &str) -> &str {
-    zenui_css::lexer::trim_end_css_ascii_ws(s)
+    zenui_css_value_parse::lexer::trim_end_css_ascii_ws(s)
 }
 
 pub(crate) fn parse_attr_header<'a>(
@@ -233,7 +233,7 @@ pub(crate) fn parse_attr_header<'a>(
         // 剥离逗号后的前导空白与闭合括号前的尾部空白（保留 `Delim('\\')` 后的换行边界），
         // 并独立记录首个非空白记号之后是否存在尾部空白记号供污点判定使用。
         let fb_raw_tokens = &inner[i + 1..];
-        let fb_trimmed = zenui_css::lexer::trim_ws_tokens(fb_raw_tokens);
+        let fb_trimmed = zenui_css_value_parse::lexer::trim_ws_tokens(fb_raw_tokens);
         let fb = if fb_trimmed.is_empty() {
             AttrFallback {
                 text: "",
@@ -241,7 +241,7 @@ pub(crate) fn parse_attr_header<'a>(
             }
         } else {
             AttrFallback {
-                text: zenui_css::lexer::slice_trimmed_tokens(src, fb_raw_tokens),
+                text: zenui_css_value_parse::lexer::slice_trimmed_tokens(src, fb_raw_tokens),
                 has_trailing_ws_after_token: fb_raw_tokens
                     .last()
                     .is_some_and(|t| matches!(t.token, CssToken::Whitespace)),
@@ -258,7 +258,7 @@ pub(crate) fn parse_attr_header<'a>(
 /// 仅跳过前导 `/*…*/` 注释，紧接首个记号须为有限 `<number-token>`（拒绝前导空白、
 /// 带单位维度或百分比），且立即停止消费并忽略其后所有文本（与 Chrome 158 单记号解析一致）。
 fn parse_attr_finite_number(attr_val: &str) -> Option<f64> {
-    zenui_css::lexer::consume_first_attr_number(attr_val)
+    zenui_css_value_parse::lexer::consume_first_attr_number(attr_val)
 }
 
 pub(crate) fn eval_attr_number_value(attr_val: &str) -> Option<String> {
@@ -310,15 +310,15 @@ pub(crate) enum AttrPrepareOutcome {
 /// 统一对 `attr(... type(<syntax>))` 的 HTML 原始属性值执行 NUL 扩展预检、
 /// CSS Syntax 3 EOF 恢复、恢复后字节预算检查与 `<declaration-value>` 校验。
 pub(crate) fn prepare_attr_type_syntax_input(attr_val: &str) -> AttrPrepareOutcome {
-    let trimmed = zenui_css::lexer::trim_css_ascii_ws(attr_val);
+    let trimmed = zenui_css_value_parse::lexer::trim_css_ascii_ws(attr_val);
     if sanitized_css_nul_len(trimmed) > MAX_VAR_EXPANDED_BYTES {
         return AttrPrepareOutcome::BudgetExceeded;
     }
-    let recovered = zenui_css::parser::recover_declaration_value_eof(trimmed);
+    let recovered = zenui_css_value_parse::parser::recover_declaration_value_eof(trimmed);
     if recovered.len() > MAX_VAR_EXPANDED_BYTES {
         return AttrPrepareOutcome::BudgetExceeded;
     }
-    let cleaned = zenui_css::lexer::trim_css_ascii_ws(&recovered);
+    let cleaned = zenui_css_value_parse::lexer::trim_css_ascii_ws(&recovered);
     match validate_declaration_value_str(cleaned, false, true) {
         Ok(()) => AttrPrepareOutcome::Valid(cleaned.to_owned()),
         Err(err) if err.message().contains("maximum depth") => AttrPrepareOutcome::BudgetExceeded,
@@ -338,14 +338,14 @@ pub(crate) fn finish_attr_type_syntax(
     full_cascade: bool,
 ) -> Option<String> {
     let clean = sanitize_css_nul(substituted);
-    let trimmed = zenui_css::lexer::trim_css_ascii_ws(&clean);
+    let trimmed = zenui_css_value_parse::lexer::trim_css_ascii_ws(&clean);
     validate_declaration_value_str(trimmed, false, false).ok()?;
     if is_single_css_wide_keyword(trimmed) {
         // CSS Values 5 `attr(... type(<syntax>))`（含 `type(*)`）在嵌套替换后拒绝 CSS-wide 关键字，
         // 触发回退或 guaranteed-invalid，避免属性值伪造级联回滚指令。
         return None;
     }
-    let normalized = zenui_css::lexer::normalize_eof_trailing_backslash_escape(trimmed);
+    let normalized = zenui_css_value_parse::lexer::normalize_eof_trailing_backslash_escape(trimmed);
     let Some(syntax) = syntax else {
         return Some(normalized.into_owned());
     };
@@ -1449,8 +1449,10 @@ pub(crate) fn expand_non_deferred_attr_for_font(
                     .is_some() =>
                     {
                         Some(
-                            zenui_css::lexer::normalize_eof_trailing_backslash_escape(&sub)
-                                .into_owned(),
+                            zenui_css_value_parse::lexer::normalize_eof_trailing_backslash_escape(
+                                &sub,
+                            )
+                            .into_owned(),
                         )
                     }
                     Ok(CustomInnerSub::Cycle(entry)) if entry != attr_name => {

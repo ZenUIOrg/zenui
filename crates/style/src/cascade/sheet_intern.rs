@@ -14,10 +14,13 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 
 use super::InlineDecl;
+#[cfg(feature = "runtime-css")]
 use super::capability::CapabilityMatrix;
+#[cfg(feature = "runtime-css")]
+use super::sheet::LoweredSheetBuilder;
 use super::sheet::{
-    CompiledSheet, LoweredSheetBuilder, MAX_INTERNED_CLASS_SHEETS, MAX_INTERNED_COMPILED_SHEETS,
-    SheetInternError, SheetParseError,
+    CompiledSheet, MAX_INTERNED_CLASS_SHEETS, MAX_INTERNED_COMPILED_SHEETS, SheetInternError,
+    SheetParseError,
 };
 
 /// 供 `view!` 宏展开静态已下沉 `class="..."` 使用的单条下沉规则静态描述。
@@ -161,7 +164,7 @@ impl Sheet {
 
     /// 携带静态 CSS 原文与懒编译槽的 `css!` 作用域表（`const fn`，支持展开期 `declares_hook` 断言）。
     ///
-    /// `css` 在宏展开期已经过 [`CapabilityMatrix::CURRENT`] 校验；运行时首次调用
+    /// `css` 在宏展开期已经过 [`super::CapabilityMatrix::CURRENT`] 校验；运行时首次调用
     /// [`Self::compiled_ref`] 或 [`Self::try_compiled_ref`] 时编译一次并缓存成功结果于 `compiled` 槽中
     /// （编译失败不污染 `OnceLock`，后续可重试）。
     pub const fn scope_css(
@@ -181,7 +184,7 @@ impl Sheet {
 
     /// 携带编译期 `ZCS1` 二进制载荷与懒水合槽的 `css!` 作用域表（`const fn`，支持展开期 `declares_hook` 断言）。
     ///
-    /// 宏展开期已由 [`CompiledSheet::parse_css`]（[`CapabilityMatrix::CURRENT`]）完成校验与编码；
+    /// 宏展开期已由 `CompiledSheet::parse_css`（[`super::CapabilityMatrix::CURRENT`]）完成校验与编码；
     /// 运行期首次访问时强制要求 `checked_current == true` 并按 `SelectorCheckMode::Strict` 经
     /// Phase 1 单源门禁核验后原子水合并缓存于 `compiled` 槽中。
     pub const fn scope_compiled_blob(
@@ -257,7 +260,7 @@ impl Sheet {
         Self::try_interned_class_tokens(tokens).unwrap_or(&Self::CLASS_POOL_OVERFLOW)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn interned_class_tokens_in_for_test(
         sheets: &mut HashMap<Vec<&'static str>, &'static Sheet>,
         tokens: &'static [&'static str],
@@ -269,7 +272,7 @@ impl Sheet {
 
     /// 按规范化（排序去重）token 集合查找或编译并驻留 Tailwind 下沉 class 样式表。
     ///
-    /// 与 [`Self::interned_lowered_class`] 共用独立确定性池，与调用方自定义编译表严格隔离，
+    /// 与 `Self::interned_lowered_class` 共用独立确定性池，与调用方自定义编译表严格隔离，
     /// 保证任意自定义 [`Self::try_intern_compiled_class`] 绝不会污染静态/动态 Tailwind 下沉结果。
     ///
     /// # Errors
@@ -289,7 +292,7 @@ impl Sheet {
     /// - 未命中时先释放表池锁再执行 `compile()`（避免与属性/值池嵌套加锁死锁）；
     /// - `compile()` 返回 `Err` 时对全局表池零写入；
     /// - `["flex", "p-4"]` 与 `["p-4", "flex"]` 命中同一 `&'static Sheet`（指针相等）；
-    /// - 与 [`Self::interned_lowered_class`] / [`Self::try_intern_lowered_class_with`] 使用独立表池，
+    /// - 与 `Self::interned_lowered_class` / [`Self::try_intern_lowered_class_with`] 使用独立表池，
     ///   不会与 Tailwind 4.3.5 下沉表冲突。
     ///
     /// # Errors
@@ -470,6 +473,7 @@ impl Sheet {
     /// [`LoweredSheetBuilder`] 与 [`CapabilityMatrix::CURRENT`] 管线，完整保留 Tailwind 下沉
     /// 选择器（`:is(.dark *)`、`group-hover:`、`[data-*]` 等）、`rule_order`、提升 `@property`
     /// 与最小主题默认值；运行期按规范化排序 token 集合仅构建一次。
+    #[cfg(feature = "runtime-css")]
     pub fn interned_lowered_class(
         tokens: &'static [&'static str],
         rules: &'static [StaticLoweredRule],
@@ -480,6 +484,7 @@ impl Sheet {
     }
 
     /// 驻留带前端提升 `@keyframes` 定义的已下沉 class 样式表。
+    #[cfg(feature = "runtime-css")]
     pub fn interned_lowered_class_with_keyframes(
         tokens: &'static [&'static str],
         rules: &'static [StaticLoweredRule],
@@ -553,7 +558,7 @@ impl Sheet {
 
     /// 供 `view!` / `recipe!` 宏展开编译期 `ZCS1` 二进制载荷使用的按规范化 token 与载荷字节内容去重驻留入口。
     ///
-    /// 使用独立于确定性 Tailwind 下沉池（[`Self::interned_lowered_class`] /
+    /// 使用独立于确定性 Tailwind 下沉池（`Self::interned_lowered_class` /
     /// [`Self::try_intern_lowered_class_with`]）的内容寻址驻留池：
     /// - 跨 crate 相同规范化 token 集合与相同 `ZCS1` 字节内容复用同一 `&'static Sheet`；
     /// - 不同载荷字节即使携带相同 token 集合也绝不互相覆盖，且绝不污染确定性 Tailwind 下沉池；
@@ -697,7 +702,7 @@ impl Sheet {
 
     /// 按借用获取本表承载的 `&'static CompiledSheet`（热路径零锁、零 `Arc` 克隆）。
     ///
-    /// 对于 `scope_css` 作用域表，首次访问时按 [`CapabilityMatrix::CURRENT`] 编译并缓存；
+    /// 对于 `scope_css` 作用域表，首次访问时按 [`super::CapabilityMatrix::CURRENT`] 编译并缓存；
     /// 若需区分编译错误，请调用 [`Self::try_compiled_ref`]。
     pub fn compiled_ref(&self) -> Option<&'static CompiledSheet> {
         self.try_compiled_ref().ok().flatten()
@@ -728,6 +733,7 @@ impl Sheet {
                 )?;
                 Ok(Some(slot.get_or_init(|| decoded)))
             }
+            #[cfg(feature = "runtime-css")]
             SheetSource::Scope {
                 css: Some(css),
                 compiled: Some(slot),
@@ -739,6 +745,10 @@ impl Sheet {
                 let parsed = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)?;
                 Ok(Some(slot.get_or_init(|| parsed)))
             }
+            #[cfg(not(feature = "runtime-css"))]
+            SheetSource::Scope { css: Some(_), .. } => Err(SheetParseError::UnsupportedInput(
+                "runtime `scope_css` parsing requires the `runtime-css` feature",
+            )),
             SheetSource::InvalidCompiledBlob => Err(SheetParseError::Parse(
                 "compiled style blob failed decode or capability verification".to_owned(),
             )),
@@ -973,7 +983,7 @@ pub(crate) struct ClassSheetPool {
     reserved: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 impl ClassSheetPool {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()

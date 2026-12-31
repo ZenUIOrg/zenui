@@ -612,13 +612,15 @@ fn s02_r3_ancestor_utility_rule_isolation_and_non_container_condition_gate() {
         CompiledSheet::parse_css(".a + view { width: 40px; }", CapabilityMatrix::CURRENT)
             .expect("plain_sib");
     assert!(!plain_sib.targets_descendants());
-    let empty_is = zenui_css::selector::SelectorList {
-        selectors: vec![zenui_css::selector::ComplexSelector {
-            head: zenui_css::selector::CompoundSelector {
+    let empty_is = zenui_css_value_parse::selector::SelectorList {
+        selectors: vec![zenui_css_value_parse::selector::ComplexSelector {
+            head: zenui_css_value_parse::selector::CompoundSelector {
                 element: None,
-                simples: vec![zenui_css::selector::SimpleSelector::PseudoClass(
-                    zenui_css::selector::PseudoClass::Is(Vec::new()),
-                )],
+                simples: vec![
+                    zenui_css_value_parse::selector::SimpleSelector::PseudoClass(
+                        zenui_css_value_parse::selector::PseudoClass::Is(Vec::new()),
+                    ),
+                ],
                 pseudo_element: None,
             },
             tail: Vec::new(),

@@ -6,7 +6,7 @@
 //! 在复用静态文法的基础上对含顶层 `var()` 的动态渐变使用精确位掩码 NFA 追踪跨 `var()`
 //! 前奏相位与色标状态，并在任意嵌套深度禁止 `image-set()` 嵌套自身。
 
-use zenui_css::value::{ColorSpace, CssValue, HueInterpolationMethod};
+use zenui_css_value_parse::value::{ColorSpace, CssValue, HueInterpolationMethod};
 
 use super::capability_calc::{
     CalcExpected, as_ident_lower, calc_contains_percentage, is_angle_value, is_color_value,

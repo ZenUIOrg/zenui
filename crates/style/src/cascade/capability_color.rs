@@ -1,6 +1,6 @@
 //! S01 能力矩阵的 CSS Color 4/5 静态、动态 `var()` 与相对颜色通道校验。
 
-use zenui_css::value::{
+use zenui_css_value_parse::value::{
     ColorChannelSlot, CssColor, CssValue, ListSeparator, check_color_legacy_comma_nfa,
     check_color_mix_nfa, check_color_space_nfa, check_relative_color_math_fn,
 };
@@ -502,7 +502,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
 }
 
 fn is_color_value_depth(v: &CssValue, depth: usize) -> bool {
-    if depth > zenui_css::value::MAX_VALUE_DEPTH {
+    if depth > zenui_css_value_parse::value::MAX_VALUE_DEPTH {
         return false;
     }
     let check_opt_alpha = |a: Option<&CssValue>| a.is_none_or(is_color_num_pct_channel);

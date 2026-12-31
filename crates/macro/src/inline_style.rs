@@ -25,6 +25,28 @@ thread_local! {
     static MACRO_DESIGN_SYSTEM: RefCell<DesignSystem> = RefCell::new(DesignSystem::zenui());
 }
 
+/// 将编译期已校验的 `InlineDecl` 切片编码为 `ZCI1` 载荷并展开为零解析 `OnceLock` 懒水合表达式。
+pub(crate) fn emit_inline_decls_blob(
+    parsed: &[InlineDecl],
+    root: &syn::Path,
+    span: Span,
+) -> TokenStream {
+    let blob = encode_inline_decls(parsed);
+    let blob_lit = syn::LitByteStr::new(&blob, span);
+    quote_spanned! {span=>
+        {
+            static __ZENUI_INLINE_STYLE: ::std::sync::OnceLock<
+                ::std::boxed::Box<[#root::style::cascade::InlineDecl]>,
+            > = ::std::sync::OnceLock::new();
+            const __ZENUI_INLINE_BLOB: &[u8] = #blob_lit;
+            #root::style::cascade::InlineDecl::from_compiled_blob_cached(
+                &__ZENUI_INLINE_STYLE,
+                __ZENUI_INLINE_BLOB,
+            )
+        }
+    }
+}
+
 /// 原始 `style="..."` 的展开结果（校验后的 `ZCI1` 载荷零解析水合构造表达式）。
 pub(crate) fn lower_raw_style(
     attribute: &rstml::node::KeyedAttribute,
@@ -40,20 +62,7 @@ pub(crate) fn lower_raw_style(
     };
     let parsed = InlineDecl::parse_css(&text, CapabilityMatrix::CURRENT)
         .map_err(|err| syn::Error::new_spanned(expr, format!("invalid inline `style`: {err}")))?;
-    let blob = encode_inline_decls(&parsed);
-    let blob_lit = syn::LitByteStr::new(&blob, expr.span());
-    Ok(quote_spanned! {expr.span()=>
-        {
-            static __ZENUI_INLINE_STYLE: ::std::sync::OnceLock<
-                ::std::boxed::Box<[#root::style::cascade::InlineDecl]>,
-            > = ::std::sync::OnceLock::new();
-            const __ZENUI_INLINE_BLOB: &[u8] = #blob_lit;
-            #root::style::cascade::InlineDecl::from_compiled_blob_cached(
-                &__ZENUI_INLINE_STYLE,
-                __ZENUI_INLINE_BLOB,
-            )
-        }
-    })
+    Ok(emit_inline_decls_blob(&parsed, root, expr.span()))
 }
 
 /// 开放 `data:<suffix>` 属性的展开结果，映射为 `"data-<suffix>"`。
@@ -150,7 +159,11 @@ pub(crate) fn lower_tailwind_class_sheet(
         }
     }
 
-    let blob = encode_compiled_sheet(&lowered.sheet);
+    let stripped = lowered
+        .sheet
+        .without_supports_conditions()
+        .map_err(|err| syn::Error::new(span, format!("invalid lowered class sheet: {err}")))?;
+    let blob = encode_compiled_sheet(&stripped);
     let blob_lit = syn::LitByteStr::new(&blob, span);
     let sheet_expr = quote! {
         {

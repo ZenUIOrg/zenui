@@ -1,17 +1,11 @@
-//! `@container style(...)` 样式查询 AST、迭代式基础 trait 与解析器。
-//!
-//! 对齐 CSS Containment Level 3 `<style-query>` 语法，支持自定义属性存在性
-//! （`style(--x)`）、值匹配（`style(--x: val)`）以及括号/布尔组合
-//! （`not`/`and`/`or`）；标准属性与 `<general-enclosed>` 归为
-//! [`StyleFeature::Unsupported`] 并在三值逻辑下求值为 `Unknown`。
-
-use std::fmt;
+//! `@container style(...)` 样式查询解析器。
 
 use crate::at_rule::{MAX_CONDITION_OPS, MAX_QUERY_DEPTH};
 use crate::at_rule_tokens::{
     find_top_level_colon, skip_ws, take_paren, trim_ws, validate_general_enclosed_tokens,
 };
 use crate::lexer::{CssToken, ParseError, SpannedToken};
+pub use zenui_css_ir::at_rule::{StyleCondition, StyleFeature};
 
 /// `@container style(...)` 内部解析错误分类：
 /// - `Hard`：超深/超预算或非法定界符/坏记号，任何层级均直接失败；
@@ -29,181 +23,6 @@ impl StyleParseErr {
         match self {
             Self::Hard(e) | Self::TrailingTokens(e) | Self::GeneralEnclosed(e) => e,
         }
-    }
-}
-
-/// `@container style(...)` 单条样式查询特征。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StyleFeature {
-    /// 自定义属性样式特征：`style(--name)`（`value: None`）或 `style(--name: value)`（`value: Some(...)`）。
-    CustomProp {
-        /// 自定义属性名（保留大小写，以 `--` 开头）。
-        name: String,
-        /// 期望匹配值；`None` 为存在性/非初始值布尔查询，`Some` 保留内部原始空白与记号分隔边界。
-        value: Option<String>,
-    },
-    /// 标准属性样式查询或 `<general-enclosed>`（本引擎不求值，三值逻辑固定为 `Unknown`）。
-    Unsupported,
-}
-
-/// `@container style(...)` 布尔条件表达式树（迭代式 `Drop`/`Clone`/`PartialEq`/`Debug`）。
-pub enum StyleCondition {
-    /// 单个样式特征。
-    Feature(StyleFeature),
-    /// `not <style-in-parens>`。
-    Not(Box<StyleCondition>),
-    /// 同层由 `and` 连接的合取条件。
-    And(Vec<StyleCondition>),
-    /// 同层由 `or` 连接的析取条件。
-    Or(Vec<StyleCondition>),
-}
-
-impl Drop for StyleCondition {
-    fn drop(&mut self) {
-        let mut stack = Vec::new();
-        match self {
-            Self::Feature(_) => return,
-            Self::Not(inner) => {
-                let dummy = Self::And(Vec::new());
-                stack.push(std::mem::replace(inner.as_mut(), dummy));
-            }
-            Self::And(items) | Self::Or(items) => stack.append(items),
-        }
-        while let Some(mut node) = stack.pop() {
-            match &mut node {
-                Self::Feature(_) => {}
-                Self::Not(inner) => {
-                    let dummy = Self::And(Vec::new());
-                    stack.push(std::mem::replace(inner.as_mut(), dummy));
-                }
-                Self::And(items) | Self::Or(items) => stack.append(items),
-            }
-        }
-    }
-}
-
-impl Clone for StyleCondition {
-    fn clone(&self) -> Self {
-        enum Frame<'a> {
-            Visit(&'a StyleCondition),
-            Not,
-            And(usize),
-            Or(usize),
-        }
-        let mut frames = vec![Frame::Visit(self)];
-        let mut values = Vec::new();
-        while let Some(frame) = frames.pop() {
-            match frame {
-                Frame::Visit(node) => match node {
-                    Self::Feature(f) => values.push(Self::Feature(f.clone())),
-                    Self::Not(inner) => {
-                        frames.push(Frame::Not);
-                        frames.push(Frame::Visit(inner));
-                    }
-                    Self::And(items) => {
-                        frames.push(Frame::And(items.len()));
-                        for item in items.iter().rev() {
-                            frames.push(Frame::Visit(item));
-                        }
-                    }
-                    Self::Or(items) => {
-                        frames.push(Frame::Or(items.len()));
-                        for item in items.iter().rev() {
-                            frames.push(Frame::Visit(item));
-                        }
-                    }
-                },
-                Frame::Not => {
-                    let inner = values.pop().unwrap_or_else(|| Self::And(Vec::new()));
-                    values.push(Self::Not(Box::new(inner)));
-                }
-                Frame::And(len) => {
-                    let start = values.len().saturating_sub(len);
-                    let items = values.split_off(start);
-                    values.push(Self::And(items));
-                }
-                Frame::Or(len) => {
-                    let start = values.len().saturating_sub(len);
-                    let items = values.split_off(start);
-                    values.push(Self::Or(items));
-                }
-            }
-        }
-        values.pop().unwrap_or_else(|| Self::And(Vec::new()))
-    }
-}
-
-impl PartialEq for StyleCondition {
-    fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
-        while let Some((a, b)) = stack.pop() {
-            match (a, b) {
-                (Self::Feature(fa), Self::Feature(fb)) => {
-                    if fa != fb {
-                        return false;
-                    }
-                }
-                (Self::Not(ia), Self::Not(ib)) => stack.push((ia, ib)),
-                (Self::And(va), Self::And(vb)) | (Self::Or(va), Self::Or(vb)) => {
-                    if va.len() != vb.len() {
-                        return false;
-                    }
-                    for (ia, ib) in va.iter().zip(vb.iter()).rev() {
-                        stack.push((ia, ib));
-                    }
-                }
-                _ => return false,
-            }
-        }
-        true
-    }
-}
-
-impl Eq for StyleCondition {}
-
-impl fmt::Debug for StyleCondition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        enum Op<'a> {
-            Node(&'a StyleCondition),
-            Text(&'static str),
-        }
-        let mut stack = vec![Op::Node(self)];
-        while let Some(op) = stack.pop() {
-            match op {
-                Op::Text(text) => f.write_str(text)?,
-                Op::Node(Self::Feature(feat)) => {
-                    f.write_str("Feature(")?;
-                    fmt::Debug::fmt(feat, f)?;
-                    f.write_str(")")?;
-                }
-                Op::Node(Self::Not(inner)) => {
-                    f.write_str("Not(")?;
-                    stack.push(Op::Text(")"));
-                    stack.push(Op::Node(inner));
-                }
-                Op::Node(Self::And(items)) => {
-                    f.write_str("And([")?;
-                    stack.push(Op::Text("])"));
-                    for (idx, item) in items.iter().enumerate().rev() {
-                        stack.push(Op::Node(item));
-                        if idx > 0 {
-                            stack.push(Op::Text(", "));
-                        }
-                    }
-                }
-                Op::Node(Self::Or(items)) => {
-                    f.write_str("Or([")?;
-                    stack.push(Op::Text("])"));
-                    for (idx, item) in items.iter().enumerate().rev() {
-                        stack.push(Op::Node(item));
-                        if idx > 0 {
-                            stack.push(Op::Text(", "));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -447,9 +266,9 @@ fn parse_style_feature(
     // CSS Conditional 5 `<style-feature>` 按声明文法解析：先剥离至多一个尾部 `!important`，
     // 再走统一 `<declaration-value>` 校验；语法非法项（如双 `!important`、`!foo`、顶层 `;` 或
     // 畸形 `var()`/`attr()`）退化为 `<general-enclosed>` (`Unsupported` / `Unknown`)，超深嵌套仍报硬错。
-    let val_tokens = crate::value_subst::strip_trailing_important_tokens(&trimmed[colon_idx + 1..]);
-    if let Err(err) = crate::value_subst::validate_declaration_value_tokens(val_tokens, 0, true) {
-        if crate::parser_decls::is_hard_resource_limit_error(&err) {
+    let val_tokens = crate::value::strip_trailing_important_tokens(&trimmed[colon_idx + 1..]);
+    if let Err(err) = crate::value::validate_declaration_value_tokens(val_tokens, 0, true) {
+        if zenui_css_value_parse::decls::is_hard_resource_limit_error(&err) {
             return Err(StyleParseErr::Hard(err));
         }
         return fallback_unsupported();
@@ -462,5 +281,5 @@ fn parse_style_feature(
 }
 
 fn preserve_style_value_raw(src: &str, tokens: &[SpannedToken]) -> String {
-    crate::parser_decls::slice_source(src, trim_ws(tokens))
+    zenui_css_value_parse::decls::slice_source(src, trim_ws(tokens))
 }

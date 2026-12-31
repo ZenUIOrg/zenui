@@ -12,7 +12,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use zenui_css::selector::{CompoundSelector, SelectorList, SelectorProfile, parse_selector_list};
+use zenui_css_parse::selector::{
+    CompoundSelector, SelectorList, SelectorProfile, parse_selector_list,
+};
 
 use super::relation::{CompoundPool, lookup_existing_compound, try_canonicalize_local_compound};
 use super::{

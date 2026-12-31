@@ -1,0 +1,16 @@
+[package]
+name = "zenui-css-value-parse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "CSS lexer, value/calc/color parser, property syntax parser, and inline declaration parser for ZenUI"
+
+[dependencies]
+zenui-css-ir.workspace = true
+
+[lints]
+workspace = true

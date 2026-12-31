@@ -88,7 +88,7 @@ fn rejected_vendor_properties_drop_wide_var_attr_supports_and_preserve_transitio
     assert!(parsed_inline.is_empty());
 
     let var_val = Value::try_from_css_with_raw(
-        &zenui_css::value::parse_value("var(--x)").expect("parse var"),
+        &zenui_css_value_parse::value::parse_value("var(--x)").expect("parse var"),
         Some("var(--x)"),
     )
     .expect("intern var");

@@ -510,12 +510,12 @@ const DEFAULT_FONT_SANS_ITEMS: &[FontFamilyItem] = &[
 ];
 
 fn parse_font_family_items_fallback(raw: &str) -> Vec<OwnedFontFamilyItem> {
-    let Ok(val) = zenui_css::value::parse_value(raw) else {
+    let Ok(val) = zenui_css_value_parse::value::parse_value(raw) else {
         return Vec::new();
     };
     let items = match &val {
-        zenui_css::value::CssValue::List {
-            separator: zenui_css::value::ListSeparator::Comma,
+        zenui_css_value_parse::value::CssValue::List {
+            separator: zenui_css_value_parse::value::ListSeparator::Comma,
             items,
         } => items.as_slice(),
         other => std::slice::from_ref(other),
@@ -526,7 +526,7 @@ fn parse_font_family_items_fallback(raw: &str) -> Vec<OwnedFontFamilyItem> {
         if name.is_empty() {
             continue;
         }
-        let is_quoted = matches!(item, zenui_css::value::CssValue::String(_));
+        let is_quoted = matches!(item, zenui_css_value_parse::value::CssValue::String(_));
         if !is_quoted && let Some(generic) = GenericFontFamily::from_css_keyword(&name) {
             out.push(OwnedFontFamilyItem::Generic(generic));
         } else {

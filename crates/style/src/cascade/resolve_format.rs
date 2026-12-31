@@ -5,27 +5,33 @@
 //! 确保未显式写入或经 `initial`/`inherit`/`unset` 落盘的属性也能通过
 //! `ResolveTrace::computed_value` 返回与浏览器一致的规范文本。
 
-use zenui_css::value::{CssValue, ListSeparator, Unit};
+use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
 
-use super::calc_eval::{
-    CalcContext, EvalQty, css_clamp_f64, eval_css_qty, format_css_number, format_css_px,
-    format_length_percentage,
-};
+use super::calc_eval::{CalcContext, EvalQty, css_clamp_f64, eval_css_qty, format_css_number};
+#[cfg(any(test, feature = "cssom-trace"))]
+use super::calc_eval::{format_css_px, format_length_percentage};
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::color_eval::EvaluatedColor;
+use super::computed::FontVariantNumericFlags;
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::computed::{
     AspectRatioVal, BoxShadowLayer, ComputedLineHeight, ComputedStyle, FontStyleVal,
-    FontVariantNumericFlags, LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags,
-    TextShadowLayer, ZIndexVal,
+    LineHeightExact, SpacingVal, TabSizeVal, TextDecorationLineFlags, TextShadowLayer, ZIndexVal,
 };
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::property::StandardProperty;
 use super::resolve_apply_eval::{eval_integer, format_lp_text, format_value_with_lengths};
-use super::shorthand::{canonical_physical_prop, serialize_css_value_raw};
+#[cfg(any(test, feature = "cssom-trace"))]
+use super::shorthand::canonical_physical_prop;
+use super::shorthand::serialize_css_value_raw;
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::types::{
     CascadeDirection, ForcedColorAdjust, GapVal, LengthPercentageOrAuto, SizeValue,
     TextDecorationThicknessVal,
 };
 
 /// 将 [`ComputedStyle`] 中某标准属性的当前值格式化为浏览器兼容的计算值字符串（优先返回无损稀疏覆盖）。
+#[cfg(any(test, feature = "cssom-trace"))]
 pub(crate) fn format_computed_property_default(
     prop: StandardProperty,
     style: &ComputedStyle,
@@ -41,6 +47,7 @@ pub(crate) fn format_computed_property_default(
 }
 
 /// 仅从 [`ComputedStyle`] 强类型字段（及可选的 `exact_color`）派生物理长手的规范 CSS 串。
+#[cfg(any(test, feature = "cssom-trace"))]
 pub(crate) fn format_computed_property_typed(
     prop: StandardProperty,
     style: &ComputedStyle,
@@ -796,6 +803,7 @@ pub(crate) fn format_computed_property_typed(
     }
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn fmt_lp_auto(v: LengthPercentageOrAuto) -> String {
     match v {
         LengthPercentageOrAuto::Auto => "auto".to_owned(),
@@ -803,6 +811,7 @@ fn fmt_lp_auto(v: LengthPercentageOrAuto) -> String {
     }
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn fmt_size(v: SizeValue) -> String {
     match v {
         SizeValue::Auto => "auto".to_owned(),
@@ -816,6 +825,7 @@ fn fmt_size(v: SizeValue) -> String {
     }
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn fmt_gap(v: GapVal) -> String {
     match v {
         GapVal::Normal => "normal".to_owned(),
@@ -823,6 +833,7 @@ fn fmt_gap(v: GapVal) -> String {
     }
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn fmt_spacing(v: SpacingVal) -> String {
     match v {
         SpacingVal::Normal => "normal".to_owned(),
@@ -832,6 +843,7 @@ fn fmt_spacing(v: SpacingVal) -> String {
     }
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn fmt_ms_as_s(ms: i32) -> String {
     format!("{}s", format_css_number(f64::from(ms) / 1000.0))
 }
@@ -867,6 +879,7 @@ pub(crate) fn fmt_font_variant_numeric(flags: FontVariantNumericFlags) -> String
     parts.join(" ")
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn fmt_text_decoration_line(flags: TextDecorationLineFlags) -> String {
     if flags == TextDecorationLineFlags::NONE {
         return "none".to_owned();
@@ -884,6 +897,7 @@ fn fmt_text_decoration_line(flags: TextDecorationLineFlags) -> String {
     parts.join(" ")
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn fmt_box_shadows(layers: &[BoxShadowLayer]) -> String {
     if layers.is_empty() {
         return "none".to_owned();
@@ -908,6 +922,7 @@ fn fmt_box_shadows(layers: &[BoxShadowLayer]) -> String {
         .join(", ")
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn format_corner_radius(
     x: super::types::LengthPercentage,
     y_opt: Option<super::types::LengthPercentage>,
@@ -919,6 +934,7 @@ fn format_corner_radius(
     }
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn fmt_text_shadows(layers: &[TextShadowLayer]) -> String {
     if layers.is_empty() {
         return "none".to_owned();
@@ -1265,7 +1281,7 @@ pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> Str
             }
             other => {
                 if let Some(s) = super::value::extract_ident_text(other) {
-                    let escaped = zenui_css::at_rule::escape_css_ident(&s);
+                    let escaped = zenui_css_value_parse::at_rule::escape_css_ident(&s);
                     if ident_part.is_none() {
                         ident_part = Some(escaped);
                     } else {

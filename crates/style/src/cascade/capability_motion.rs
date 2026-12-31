@@ -1,6 +1,6 @@
 //! S06 能力矩阵的动效（`transition*` 与 `animation*`）值与简写分量校验。
 
-use zenui_css::value::{CssColor, CssValue, ListSeparator, Unit};
+use zenui_css_value_parse::value::{CssColor, CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{is_finite_calc_number, is_finite_calc_time};
@@ -9,6 +9,19 @@ use super::capability_values::{
     function_first_arg_numbers_are_integers, is_time_unit, space_items, unsupported,
 };
 use super::property::StandardProperty;
+
+macro_rules! check_s06_animation_keyword_list {
+    ($prop:expr, $val:expr, $raw:expr, $allowed:expr, $reason:expr, $suggestion:expr $(,)?) => {
+        check_s06_animation_keyword_list_impl(
+            $prop,
+            $val,
+            $raw,
+            $allowed,
+            crate::cascade::capability::cap_reason!($reason),
+            crate::cascade::capability::cap_hint!($suggestion),
+        )
+    };
+}
 
 /// 单源派发 S06 全部 15 个动效属性（`transition*` / `animation*`）的值级与简写分量校验。
 pub(super) fn check_s06_motion_property(
@@ -33,7 +46,7 @@ pub(super) fn check_s06_motion_property(
         P::AnimationName => check_s06_animation_name(value, raw_value),
         P::AnimationDuration => check_s06_animation_duration(value, raw_value),
         P::AnimationIterationCount => check_s06_animation_iteration_count(value, raw_value),
-        P::AnimationDirection => check_s06_animation_keyword_list(
+        P::AnimationDirection => check_s06_animation_keyword_list!(
             prop_name,
             value,
             raw_value,
@@ -41,7 +54,7 @@ pub(super) fn check_s06_motion_property(
             "`animation-direction` only accepts `normal`, `reverse`, `alternate`, or `alternate-reverse`",
             "use `normal`, `reverse`, `alternate`, or `alternate-reverse`",
         ),
-        P::AnimationFillMode => check_s06_animation_keyword_list(
+        P::AnimationFillMode => check_s06_animation_keyword_list!(
             prop_name,
             value,
             raw_value,
@@ -49,7 +62,7 @@ pub(super) fn check_s06_motion_property(
             "`animation-fill-mode` only accepts `none`, `forwards`, `backwards`, or `both`",
             "use `none`, `forwards`, `backwards`, or `both`",
         ),
-        P::AnimationPlayState => check_s06_animation_keyword_list(
+        P::AnimationPlayState => check_s06_animation_keyword_list!(
             prop_name,
             value,
             raw_value,
@@ -91,7 +104,7 @@ fn check_single_transition_property_item(
     }
     if let Some(lower) = as_custom_ident_lower(item) {
         if lower == "none" && in_comma_list {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "transition-property",
                 raw_value,
                 "`none` cannot appear inside a comma-separated `transition-property` list",
@@ -99,7 +112,7 @@ fn check_single_transition_property_item(
             ));
         }
         if lower == "default" {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "transition-property",
                 raw_value,
                 "CSS `<custom-ident>` forbids `default` as a `transition-property` name",
@@ -108,7 +121,7 @@ fn check_single_transition_property_item(
         }
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "transition-property",
         raw_value,
         "invalid `transition-property` value",
@@ -128,7 +141,7 @@ pub(super) fn check_s06_transition_property(
             items,
         } => {
             if items.is_empty() {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "transition-property",
                     raw_value,
                     "invalid empty `transition-property` list",
@@ -149,7 +162,7 @@ pub(super) fn check_s06_transition_duration(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transition-duration",
             raw_value,
             "`transition-duration` expects non-negative CSS times (`ms` or `s`)",
@@ -159,7 +172,7 @@ pub(super) fn check_s06_transition_duration(
     if items.iter().all(|it| is_valid_time_item(it, false)) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "transition-duration",
             raw_value,
             "`transition-duration` expects non-negative CSS times (`ms` or `s`)",
@@ -174,7 +187,7 @@ pub(super) fn check_s06_transition_delay(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "delay expects CSS `<time>` values (`ms` or `s`)",
@@ -184,7 +197,7 @@ pub(super) fn check_s06_transition_delay(
     if items.iter().all(|it| is_valid_time_item(it, true)) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             prop_name,
             raw_value,
             "delay expects CSS `<time>` values (`ms` or `s`)",
@@ -198,7 +211,7 @@ pub(super) fn check_s06_transition_behavior(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transition-behavior",
             raw_value,
             "`transition-behavior` only accepts `normal` or `allow-discrete`",
@@ -215,7 +228,7 @@ pub(super) fn check_s06_transition_behavior(
     if ok {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "transition-behavior",
             raw_value,
             "`transition-behavior` only accepts `normal` or `allow-discrete`",
@@ -230,7 +243,7 @@ pub(super) fn check_s06_timing_function_list(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     if !function_first_arg_numbers_are_integers(raw_value, "steps") {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "`steps()` count must be a CSS `<integer>` token",
@@ -238,7 +251,7 @@ pub(super) fn check_s06_timing_function_list(
         ));
     }
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid timing function list",
@@ -251,7 +264,7 @@ pub(super) fn check_s06_timing_function_list(
     {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             prop_name,
             raw_value,
             "invalid timing function value",
@@ -265,7 +278,7 @@ pub(super) fn check_s06_transition_shorthand(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     if !function_first_arg_numbers_are_integers(raw_value, "steps") {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transition",
             raw_value,
             "`steps()` count in `transition` must be a CSS `<integer>` token",
@@ -278,7 +291,7 @@ pub(super) fn check_s06_transition_shorthand(
     } = value
     {
         if items.is_empty() {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "transition",
                 raw_value,
                 "invalid empty `transition` list",
@@ -299,7 +312,7 @@ fn check_single_transition_layer(
     in_multi_layer: bool,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transition",
             raw_value,
             "invalid `transition` shorthand",
@@ -307,7 +320,7 @@ fn check_single_transition_layer(
         ));
     };
     if items.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transition",
             raw_value,
             "invalid empty `transition` layer",
@@ -335,7 +348,7 @@ fn check_single_transition_layer(
                 matches!(item, CssValue::Dimension { value: v, .. } if *v < 0.0);
             if is_negative_literal {
                 if has_delay {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         "transition",
                         raw_value,
                         "a single `transition` layer cannot contain two negative `<time>` values",
@@ -348,7 +361,7 @@ fn check_single_transition_layer(
             } else if !has_delay {
                 has_delay = true;
             } else {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "transition",
                     raw_value,
                     "a single `transition` layer accepts at most two CSS `<time>` values",
@@ -362,7 +375,7 @@ fn check_single_transition_layer(
         }
         if let Some(lower) = as_custom_ident_lower(item) {
             if lower == "default" {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "transition",
                     raw_value,
                     "CSS `<custom-ident>` forbids `default` in `transition` shorthand",
@@ -378,7 +391,7 @@ fn check_single_transition_layer(
                 continue;
             }
             if lower == "none" && in_multi_layer {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "transition",
                     raw_value,
                     "`none` cannot appear inside a multi-layer `transition` list",
@@ -386,7 +399,7 @@ fn check_single_transition_layer(
                 ));
             }
             if saw_property {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "transition",
                     raw_value,
                     "multiple property names or conflicting keywords in a single `transition` layer",
@@ -398,7 +411,7 @@ fn check_single_transition_layer(
         }
         if classify_timing_function(item) == TimingStatus::Supported {
             if saw_timing {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "transition",
                     raw_value,
                     "multiple timing functions in a single `transition` layer",
@@ -408,7 +421,7 @@ fn check_single_transition_layer(
             saw_timing = true;
             continue;
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             "transition",
             raw_value,
             "invalid component in `transition` shorthand",
@@ -423,7 +436,7 @@ pub(super) fn check_s06_animation_name(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "animation-name",
             raw_value,
             "invalid `animation-name` list",
@@ -444,7 +457,7 @@ pub(super) fn check_s06_animation_name(
     if ok {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "animation-name",
             raw_value,
             "invalid `animation-name` value",
@@ -458,7 +471,7 @@ pub(super) fn check_s06_animation_duration(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "animation-duration",
             raw_value,
             "`animation-duration` expects `auto` or non-negative CSS times (`ms` or `s`)",
@@ -471,7 +484,7 @@ pub(super) fn check_s06_animation_duration(
     if ok {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "animation-duration",
             raw_value,
             "`animation-duration` expects `auto` or non-negative CSS times (`ms` or `s`)",
@@ -485,7 +498,7 @@ pub(super) fn check_s06_animation_iteration_count(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "animation-iteration-count",
             raw_value,
             "`animation-iteration-count` expects `infinite` or a non-negative number",
@@ -501,7 +514,7 @@ pub(super) fn check_s06_animation_iteration_count(
     if ok {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "animation-iteration-count",
             raw_value,
             "`animation-iteration-count` expects `infinite` or a non-negative number",
@@ -510,7 +523,7 @@ pub(super) fn check_s06_animation_iteration_count(
     }
 }
 
-pub(super) fn check_s06_animation_keyword_list(
+fn check_s06_animation_keyword_list_impl(
     prop_name: &str,
     value: &CssValue,
     raw_value: &str,
@@ -519,7 +532,9 @@ pub(super) fn check_s06_animation_keyword_list(
     suggestion: &'static str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(prop_name, raw_value, reason, suggestion));
+        return Err(super::capability_values::unsupported_impl(
+            prop_name, raw_value, reason, suggestion,
+        ));
     };
     let ok = items.iter().all(|it| {
         matches!(it, CssValue::Var { .. })
@@ -528,7 +543,9 @@ pub(super) fn check_s06_animation_keyword_list(
     if ok {
         Ok(())
     } else {
-        Err(unsupported(prop_name, raw_value, reason, suggestion))
+        Err(super::capability_values::unsupported_impl(
+            prop_name, raw_value, reason, suggestion,
+        ))
     }
 }
 
@@ -680,7 +697,7 @@ pub(super) fn check_s06_animation_shorthand(
         return Ok(());
     }
     if !function_first_arg_numbers_are_integers(raw_value, "steps") {
-        return Err(unsupported(
+        return Err(unsupported!(
             "animation",
             raw_value,
             "`steps()` count in `animation` must be a CSS `<integer>` token",
@@ -688,7 +705,7 @@ pub(super) fn check_s06_animation_shorthand(
         ));
     }
     let Some(items) = comma_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "animation",
             raw_value,
             "invalid `animation` shorthand value",
@@ -698,7 +715,7 @@ pub(super) fn check_s06_animation_shorthand(
     if items.iter().all(is_valid_animation_layer) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "animation",
             raw_value,
             "invalid `animation` shorthand value",

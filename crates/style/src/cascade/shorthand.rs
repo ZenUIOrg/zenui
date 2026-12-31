@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 
-use zenui_css::value::{CssValue, ListSeparator, Unit};
+use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityMatrix, CapabilityProfile};
 use super::capability_props::standard_property_status;

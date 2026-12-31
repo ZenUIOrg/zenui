@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
 use super::slab::ChunkedSlab;
 
-use zenui_css::selector::{
+use zenui_css_value_parse::selector::{
     AttrCaseSensitivity, AttrMatcher, AttrNamespace, ComplexSelector, CompoundSelector,
     ElementSelector, PseudoClass, SimpleSelector,
 };
@@ -988,7 +988,7 @@ impl CompoundPool {
         (id, Some(entry))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn try_intern_batch(
         &mut self,
         compounds: &[CompoundSelector],
@@ -1001,7 +1001,7 @@ impl CompoundPool {
             .collect())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -1071,7 +1071,7 @@ pub(crate) fn snapshot_active_compounds(
 }
 
 /// 只读探测：检查规范复合选择器是否已驻留在全局关系池中（不写入，供并行安全单测断言零泄漏）。
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 pub(crate) fn lookup_existing_compound(comp: &CompoundSelector) -> Option<CompoundId> {
     let canonical = try_canonicalize_local_compound(comp)?;
     let pool = relation_pool_lock()

@@ -4,7 +4,7 @@
 //!   最深 682 层及全部 `zenui-css` 合法语法；
 //! - 每个盒装节点与集合项均向 [`BlobReader::charge_bytes`] 精确记账，阻断零计费树 OOM 炸弹。
 
-use zenui_css::selector::{
+use zenui_css_value_parse::selector::{
     AnPlusB, AttrMatcher, AttributeSelector, Combinator, ComplexSelector, CompoundSelector,
     ElementSelector, PseudoClass, PseudoElement, RelativeSelector, SelectorList, SimpleSelector,
 };

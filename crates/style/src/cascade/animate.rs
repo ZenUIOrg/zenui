@@ -1116,6 +1116,6 @@ impl super::Animate {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 #[path = "animate_tests.rs"]
 mod tests;

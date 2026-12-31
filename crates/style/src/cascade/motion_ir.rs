@@ -777,14 +777,14 @@ pub fn lookup_keyframe_in_sheets<'a>(
     resolve_keyframes_in_layers(&layers, env, name)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod tests {
     use super::*;
     use crate::cascade::{
         CapabilityMatrix, CompiledSheet, ComputedStyle, Environment, Facts, Inherited, NodeFacts,
         ReducedMotionPref, Resolve, StyleLayers,
     };
-    use zenui_css::value::CssValue;
+    use zenui_css_value_parse::value::CssValue;
 
     #[test]
     fn easing_function_sampling_covers_bezier_steps_and_css_easing_2_linear() {

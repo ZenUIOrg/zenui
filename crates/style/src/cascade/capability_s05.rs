@@ -5,7 +5,7 @@
 //! - `mix-blend-mode` 放行 16 种标准 `<blend-mode>` 与 `plus-lighter`，显式拒绝 `plus-darker`；
 //! - `background-blend-mode` 放行逗号分隔的 16 种标准 `<blend-mode>`，拒绝 `plus-lighter` / `plus-darker`。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{
@@ -47,7 +47,7 @@ fn check_drop_shadow_arg(
         return Ok(());
     }
     let Some(tokens) = space_items(arg) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "`drop-shadow()` expects 2 or 3 lengths and an optional color",
@@ -55,7 +55,7 @@ fn check_drop_shadow_arg(
         ));
     };
     if tokens.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "`drop-shadow()` requires at least two offset lengths",
@@ -70,7 +70,7 @@ fn check_drop_shadow_arg(
 
     for tok in tokens {
         if as_ident_lower(tok).as_deref() == Some("inset") {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "`drop-shadow()` does not support the `inset` keyword",
@@ -83,7 +83,7 @@ fn check_drop_shadow_arg(
         }
         if is_length_value(tok) {
             if lengths_ended {
-                return Err(unsupported(
+                return Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`drop-shadow()` length components must be contiguous",
@@ -92,7 +92,7 @@ fn check_drop_shadow_arg(
             }
             lengths += 1;
             if lengths > 3 {
-                return Err(unsupported(
+                return Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`drop-shadow()` does not support a fourth spread-radius length",
@@ -100,7 +100,7 @@ fn check_drop_shadow_arg(
                 ));
             }
             if lengths == 3 && !is_non_negative_length_value(tok) {
-                return Err(unsupported(
+                return Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`drop-shadow()` blur radius cannot be negative",
@@ -111,7 +111,7 @@ fn check_drop_shadow_arg(
         }
         if is_color_value(tok) {
             if colors > 0 {
-                return Err(unsupported(
+                return Err(unsupported!(
                     prop_name,
                     raw_value,
                     "`drop-shadow()` accepts at most one color",
@@ -124,7 +124,7 @@ fn check_drop_shadow_arg(
             }
             continue;
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid token in `drop-shadow()`",
@@ -133,7 +133,7 @@ fn check_drop_shadow_arg(
     }
 
     if vars == 0 && !(2..=3).contains(&lengths) {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "`drop-shadow()` requires 2 or 3 lengths",
@@ -153,7 +153,7 @@ pub(super) fn check_filter_list_value(
         return Ok(());
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid filter value",
@@ -161,7 +161,7 @@ pub(super) fn check_filter_list_value(
         ));
     };
     if items.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid empty filter value",
@@ -173,7 +173,7 @@ pub(super) fn check_filter_list_value(
             continue;
         }
         let CssValue::Function { name, args } = item else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "filter property only accepts `none`, `var(...)`, or CSS filter functions",
@@ -182,7 +182,7 @@ pub(super) fn check_filter_list_value(
         };
         match name.to_ascii_lowercase().as_str() {
             "url" => {
-                return Err(unsupported(
+                return Err(unsupported!(
                     prop_name,
                     raw_value,
                     "SVG `url()` filter references are outside ZenUI's 2D desktop rendering model",
@@ -193,7 +193,7 @@ pub(super) fn check_filter_list_value(
                 if !is_empty_args(args)
                     && !(args.len() == 1 && is_non_negative_length_value(&args[0]))
                 {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         prop_name,
                         raw_value,
                         "`blur()` expects a single non-negative CSS length (percentages are not allowed)",
@@ -206,7 +206,7 @@ pub(super) fn check_filter_list_value(
                 if !is_empty_args(args)
                     && !(args.len() == 1 && is_non_negative_filter_factor(&args[0]))
                 {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         prop_name,
                         raw_value,
                         "color filter function expects a single non-negative number or percentage",
@@ -216,7 +216,7 @@ pub(super) fn check_filter_list_value(
             }
             "hue-rotate" => {
                 if !is_empty_args(args) && !(args.len() == 1 && is_filter_angle(&args[0])) {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         prop_name,
                         raw_value,
                         "`hue-rotate()` expects a single CSS angle or `0`",
@@ -226,7 +226,7 @@ pub(super) fn check_filter_list_value(
             }
             "drop-shadow" => {
                 if args.len() != 1 {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         prop_name,
                         raw_value,
                         "`drop-shadow()` expects a single shadow specification",
@@ -236,7 +236,7 @@ pub(super) fn check_filter_list_value(
                 check_drop_shadow_arg(prop_name, &args[0], raw_value)?;
             }
             _ => {
-                return Err(unsupported(
+                return Err(unsupported!(
                     prop_name,
                     raw_value,
                     "unsupported filter function",
@@ -263,7 +263,7 @@ pub(super) fn check_s05_mix_blend_mode(
             return Ok(());
         }
         if kw == "plus-darker" {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "mix-blend-mode",
                 raw_value,
                 "`mix-blend-mode: plus-darker` is not supported in ZenUI",
@@ -271,7 +271,7 @@ pub(super) fn check_s05_mix_blend_mode(
             ));
         }
     }
-    Err(unsupported(
+    Err(unsupported!(
         "mix-blend-mode",
         raw_value,
         "unsupported `mix-blend-mode` keyword",
@@ -290,7 +290,7 @@ pub(super) fn check_s05_background_blend_mode(
             items,
         } => items.as_slice(),
         CssValue::List { .. } | CssValue::Empty => {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "background-blend-mode",
                 raw_value,
                 "`background-blend-mode` expects a comma-separated list of standard CSS blend modes",
@@ -300,7 +300,7 @@ pub(super) fn check_s05_background_blend_mode(
         other => std::slice::from_ref(other),
     };
     if items.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "background-blend-mode",
             raw_value,
             "`background-blend-mode` cannot be empty",
@@ -316,7 +316,7 @@ pub(super) fn check_s05_background_blend_mode(
                 continue;
             }
             if matches!(kw.as_str(), "plus-lighter" | "plus-darker") {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "background-blend-mode",
                     raw_value,
                     "`plus-lighter` and `plus-darker` are not valid `background-blend-mode` keywords",
@@ -324,7 +324,7 @@ pub(super) fn check_s05_background_blend_mode(
                 ));
             }
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             "background-blend-mode",
             raw_value,
             "unsupported `background-blend-mode` keyword",

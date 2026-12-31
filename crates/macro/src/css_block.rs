@@ -50,9 +50,16 @@ pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledC
             CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).map_err(|err| {
                 syn::Error::new(span, format!("invalid combined `css!` blocks: {err}"))
             })?;
-        encode_compiled_sheet(&combined)
+        let stripped = combined.without_supports_conditions().map_err(|err| {
+            syn::Error::new(span, format!("invalid combined `css!` blocks: {err}"))
+        })?;
+        encode_compiled_sheet(&stripped)
     } else if let Some(sheet) = last_sheet {
-        encode_compiled_sheet(&sheet)
+        let span = blocks[0].span();
+        let stripped = sheet
+            .without_supports_conditions()
+            .map_err(|err| syn::Error::new(span, format!("invalid `css!` block: {err}")))?;
+        encode_compiled_sheet(&stripped)
     } else {
         Vec::new()
     };

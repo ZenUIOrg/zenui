@@ -6,7 +6,7 @@
 //! - 不含代换函数的静态字面量必须满足属性文法，否则在构表期被静默丢弃（不遮蔽低优先级合法声明），
 //!   同时使 `@supports (<prop>: <val>)` 求值为 `false`。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty};
 use super::capability_calc::{
@@ -89,7 +89,7 @@ pub(crate) fn is_valid_full_cascade_decl(
     }
     if contains_malformed_var_fn(value)
         || raw_value.is_some_and(|r| {
-            zenui_css::value::validate_declaration_value_str(r, false, true).is_err()
+            zenui_css_value_parse::value::validate_declaration_value_str(r, false, true).is_err()
         })
     {
         return false;

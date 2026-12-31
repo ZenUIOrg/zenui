@@ -12,8 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use zenui_css::parser::RuleCondition;
-use zenui_css::selector::{
+use zenui_css_value_parse::parser::RuleCondition;
+use zenui_css_value_parse::selector::{
     Combinator, ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SelectorList,
     SimpleSelector,
 };
@@ -290,6 +290,7 @@ impl StagedRelationCompounds {
     }
 
     /// 分析单条规则的关系依赖并将新增纯局部复合选择器暂存到本地表；超出 4,096 上限时原子回滚。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn stage_rule(
         &mut self,
         selector: &SelectorList,
@@ -666,7 +667,7 @@ enum WorkItem<'a> {
         local_may_hit_subject: bool,
     },
     HasRelSlice {
-        rels: &'a [zenui_css::selector::RelativeSelector],
+        rels: &'a [zenui_css_value_parse::selector::RelativeSelector],
         mode: AnalyzeMode,
     },
 }

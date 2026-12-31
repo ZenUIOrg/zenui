@@ -7,9 +7,13 @@
 use std::collections::BTreeMap;
 
 use super::computed::ComputedStyle;
-use super::property::{PropertyId, StandardProperty};
+#[cfg(any(test, feature = "cssom-trace"))]
+use super::property::PropertyId;
+use super::property::StandardProperty;
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::resolve_format::format_computed_property_default;
 use super::sheet::CascadeSpecificity;
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::shorthand::canonical_physical_prop;
 
 const BITSET_WORDS: usize = 6;
@@ -262,6 +266,7 @@ pub struct ResolveTrace {
     pub properties: BTreeMap<String, PropertyTrace>,
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 impl ResolveTrace {
     /// 读取指定 CSS 长手属性（物理长手、方向逻辑属性或 `--*` 自定义属性）的规范计算值字符串。
     ///
@@ -288,14 +293,18 @@ impl ResolveTrace {
                 if let Some(ref slots) = self.style.slots
                     && let Some(val) = slots.values.get(&cid)
                 {
-                    return zenui_css::lexer::trim_css_ascii_ws(val.as_valid().unwrap_or(""))
-                        .to_owned();
+                    return zenui_css_value_parse::lexer::trim_css_ascii_ws(
+                        val.as_valid().unwrap_or(""),
+                    )
+                    .to_owned();
                 }
                 if let Some(ref custom) = self.style.custom
                     && let Some(val) = custom.values.get(&cid)
                 {
-                    return zenui_css::lexer::trim_css_ascii_ws(val.as_valid().unwrap_or(""))
-                        .to_owned();
+                    return zenui_css_value_parse::lexer::trim_css_ascii_ws(
+                        val.as_valid().unwrap_or(""),
+                    )
+                    .to_owned();
                 }
                 String::new()
             }

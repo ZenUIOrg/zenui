@@ -1267,11 +1267,9 @@ impl ComplexSelector {
         eval_specificity(SpecFrame::Complex(self))
     }
 
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
+    /// 复用去重集合将所有 `.class` hook 追加至 `out`。
+    #[doc(hidden)]
+    pub fn collect_class_hooks_into(&self, out: &mut Vec<String>, seen: &mut HashSet<String>) {
         collect_hooks_iter(HookItem::Complex(self), out, seen);
     }
 }
@@ -1283,11 +1281,9 @@ impl CompoundSelector {
             .unwrap_or_else(|| eval_specificity(SpecFrame::Compound(self)))
     }
 
-    pub(crate) fn collect_class_hooks_into(
-        &self,
-        out: &mut Vec<String>,
-        seen: &mut HashSet<String>,
-    ) {
+    /// 复用去重集合将所有 `.class` hook 追加至 `out`。
+    #[doc(hidden)]
+    pub fn collect_class_hooks_into(&self, out: &mut Vec<String>, seen: &mut HashSet<String>) {
         collect_hooks_iter(HookItem::Compound(self), out, seen);
     }
 }

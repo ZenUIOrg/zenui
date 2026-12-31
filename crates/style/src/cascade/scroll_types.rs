@@ -1,6 +1,6 @@
 //! 滚动吸附、滚动条槽位与滚动行为的紧凑类型化计算值 IR（零堆分配、确定性 `Copy + Eq + Hash`）。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{
@@ -359,7 +359,7 @@ pub(crate) fn parse_scroll_behavior(value: &CssValue) -> Option<ScrollBehaviorVa
     }
 }
 
-fn scroll_unsupported(
+fn scroll_unsupported_impl(
     prop_name: &str,
     raw_value: &str,
     reason: &'static str,
@@ -369,6 +369,17 @@ fn scroll_unsupported(
         format!("{prop_name}: {raw_value}"),
         CapabilityStatus::Unsupported { reason, suggestion },
     )
+}
+
+macro_rules! scroll_unsupported {
+    ($prop:expr, $raw:expr, $reason:expr, $suggestion:expr $(,)?) => {
+        scroll_unsupported_impl(
+            $prop,
+            $raw,
+            crate::cascade::capability::cap_reason!($reason),
+            crate::cascade::capability::cap_hint!($suggestion),
+        )
+    };
 }
 
 fn is_var(v: &CssValue) -> bool {
@@ -385,7 +396,7 @@ fn check_scroll_lengths(
     non_negative: bool,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(scroll_unsupported(
+        return Err(scroll_unsupported!(
             prop_name,
             raw_value,
             "expected a valid CSS scroll length value",
@@ -393,7 +404,7 @@ fn check_scroll_lengths(
         ));
     };
     if items.is_empty() || items.len() > max_items {
-        return Err(scroll_unsupported(
+        return Err(scroll_unsupported!(
             prop_name,
             raw_value,
             "unexpected number of length components",
@@ -410,7 +421,7 @@ fn check_scroll_lengths(
             is_length_value(item)
         } || (allow_auto && as_ident_lower(item).as_deref() == Some("auto"));
         if !ok {
-            return Err(scroll_unsupported(
+            return Err(scroll_unsupported!(
                 prop_name,
                 raw_value,
                 if non_negative {
@@ -467,7 +478,7 @@ pub(super) fn check_scroll_property_value(
                     return Ok(());
                 }
             }
-            Err(scroll_unsupported(
+            Err(scroll_unsupported!(
                 prop_name,
                 raw_value,
                 "invalid `scroll-snap-type` value",
@@ -491,7 +502,7 @@ pub(super) fn check_scroll_property_value(
             {
                 return Ok(());
             }
-            Err(scroll_unsupported(
+            Err(scroll_unsupported!(
                 prop_name,
                 raw_value,
                 "invalid `scroll-snap-align` value",
@@ -502,7 +513,7 @@ pub(super) fn check_scroll_property_value(
             if parse_scroll_snap_stop(value).is_some() {
                 Ok(())
             } else {
-                Err(scroll_unsupported(
+                Err(scroll_unsupported!(
                     prop_name,
                     raw_value,
                     "invalid `scroll-snap-stop` value",
@@ -524,7 +535,7 @@ pub(super) fn check_scroll_property_value(
             {
                 return Ok(());
             }
-            Err(scroll_unsupported(
+            Err(scroll_unsupported!(
                 prop_name,
                 raw_value,
                 "invalid `scrollbar-gutter` value",
@@ -535,7 +546,7 @@ pub(super) fn check_scroll_property_value(
             if parse_scroll_behavior(value).is_some() {
                 Ok(())
             } else {
-                Err(scroll_unsupported(
+                Err(scroll_unsupported!(
                     prop_name,
                     raw_value,
                     "invalid `scroll-behavior` value",
@@ -553,7 +564,7 @@ pub(super) fn check_scroll_property_value(
             ) {
                 Ok(())
             } else {
-                Err(scroll_unsupported(
+                Err(scroll_unsupported!(
                     prop_name,
                     raw_value,
                     "invalid `overscroll-behavior` value",
@@ -574,7 +585,7 @@ pub(super) fn check_scroll_property_value(
             {
                 Ok(())
             } else {
-                Err(scroll_unsupported(
+                Err(scroll_unsupported!(
                     prop_name,
                     raw_value,
                     "invalid `overscroll-behavior` value",
@@ -623,14 +634,14 @@ pub(super) fn check_scroll_property_value(
             {
                 return Ok(());
             }
-            Err(scroll_unsupported(
+            Err(scroll_unsupported!(
                 prop_name,
                 raw_value,
                 "invalid `scrollbar-color` value",
                 "use `auto` or `<thumb-color> <track-color>`",
             ))
         }
-        _ => Err(scroll_unsupported(
+        _ => Err(scroll_unsupported!(
             prop_name,
             raw_value,
             "missing scroll property value validator",

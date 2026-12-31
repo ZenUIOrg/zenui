@@ -6,7 +6,7 @@
 //! - [`WillChangeFlags`] 以单字节紧凑位集记录 CSS Will Change 1 与 Filter Effects 2
 //!   定义的层叠上下文、固定定位包含块、Backdrop Root 与增量合成提示，避免渲染期重复解析文本。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{as_ident_lower, space_items};
@@ -334,7 +334,7 @@ pub(crate) fn parse_will_change_flags(value: &CssValue) -> WillChangeFlags {
     flags
 }
 
-fn unsupported(
+fn unsupported_impl(
     prop_name: &str,
     raw_value: &str,
     reason: &'static str,
@@ -346,13 +346,24 @@ fn unsupported(
     )
 }
 
+macro_rules! unsupported {
+    ($prop:expr, $raw:expr, $reason:expr, $suggestion:expr $(,)?) => {
+        unsupported_impl(
+            $prop,
+            $raw,
+            crate::cascade::capability::cap_reason!($reason),
+            crate::cascade::capability::cap_hint!($suggestion),
+        )
+    };
+}
+
 /// 在 `CapabilityMatrix::CURRENT` 下校验 `contain` 取值（兼容 Tailwind 4 的多槽位 `var()` 组合）。
 pub(crate) fn check_contain_value(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "contain",
             raw_value,
             "invalid `contain` value",
@@ -360,7 +371,7 @@ pub(crate) fn check_contain_value(
         ));
     };
     if items.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "contain",
             raw_value,
             "empty `contain` value",
@@ -372,7 +383,7 @@ pub(crate) fn check_contain_value(
         return if parse_contain_flags(value).is_some() {
             Ok(())
         } else {
-            Err(unsupported(
+            Err(unsupported!(
                 "contain",
                 raw_value,
                 "invalid or conflicting `contain` keyword combination",
@@ -381,7 +392,7 @@ pub(crate) fn check_contain_value(
         };
     }
     if items.len() > MAX_CONTAIN_VAR_ITEMS {
-        return Err(unsupported(
+        return Err(unsupported!(
             "contain",
             raw_value,
             "`contain` value exceeds maximum token count",
@@ -400,7 +411,7 @@ pub(crate) fn check_contain_value(
         }
         static_count += 1;
         let Some(lower) = as_ident_lower(item) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "contain",
                 raw_value,
                 "invalid non-keyword token in `contain`",
@@ -410,7 +421,7 @@ pub(crate) fn check_contain_value(
         match lower.as_str() {
             "none" | "strict" | "content" => {
                 if seen_standalone || static_count > 1 {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         "contain",
                         raw_value,
                         "`none`, `strict`, and `content` cannot be combined with other `contain` keywords",
@@ -421,7 +432,7 @@ pub(crate) fn check_contain_value(
             }
             "size" | "inline-size" => {
                 if seen_standalone || seen_size {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         "contain",
                         raw_value,
                         "conflicting or duplicate size keyword in `contain`",
@@ -432,7 +443,7 @@ pub(crate) fn check_contain_value(
             }
             "layout" => {
                 if seen_standalone || seen_layout {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         "contain",
                         raw_value,
                         "conflicting or duplicate `layout` keyword in `contain`",
@@ -443,7 +454,7 @@ pub(crate) fn check_contain_value(
             }
             "style" => {
                 if seen_standalone || seen_style {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         "contain",
                         raw_value,
                         "conflicting or duplicate `style` keyword in `contain`",
@@ -454,7 +465,7 @@ pub(crate) fn check_contain_value(
             }
             "paint" => {
                 if seen_standalone || seen_paint {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         "contain",
                         raw_value,
                         "conflicting or duplicate `paint` keyword in `contain`",
@@ -464,7 +475,7 @@ pub(crate) fn check_contain_value(
                 seen_paint = true;
             }
             _ => {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "contain",
                     raw_value,
                     "unsupported `contain` keyword",
@@ -492,7 +503,7 @@ pub(crate) fn check_will_change_value(
         other => std::slice::from_ref(other),
     };
     if items.is_empty() || items.len() > MAX_WILL_CHANGE_ITEMS {
-        return Err(unsupported(
+        return Err(unsupported!(
             "will-change",
             raw_value,
             "`will-change` must list between 1 and 64 animateable features",
@@ -504,7 +515,7 @@ pub(crate) fn check_will_change_value(
             continue;
         }
         let Some(ident) = extract_ident_text(item) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "will-change",
                 raw_value,
                 "invalid `will-change` feature token",
@@ -525,7 +536,7 @@ pub(crate) fn check_will_change_value(
                 | "revert"
                 | "revert-layer"
         ) {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "will-change",
                 raw_value,
                 "excluded keyword is not allowed as an animateable feature in `will-change`",
@@ -536,7 +547,7 @@ pub(crate) fn check_will_change_value(
             continue;
         }
         let Some(std_prop) = StandardProperty::from_css_name(&lower) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "will-change",
                 raw_value,
                 "unknown CSS property name in `will-change`",
@@ -558,7 +569,7 @@ pub(crate) fn check_will_change_value(
 /// `CssValue::Var` 已在上层门禁放行，进入此函数即说明为非法非全局关键字取值）。
 pub(crate) fn check_all_value(value: &CssValue, raw_value: &str) -> Result<(), CapabilityError> {
     let _ = value;
-    Err(unsupported(
+    Err(unsupported!(
         "all",
         raw_value,
         "`all` only accepts CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`, `revert-layer`)",

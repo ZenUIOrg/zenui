@@ -7,7 +7,7 @@
 //! 简写（`font`、`white-space`、`text-wrap`）直接复用真源展开器并逐项复核目标长手，
 //! 杜绝简写与长手之间的影子校验分叉。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{
@@ -32,7 +32,7 @@ pub(super) fn check_s08_text_align(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "text-align",
         raw_value,
         "unsupported `text-align` value",
@@ -73,7 +73,7 @@ pub(super) fn check_s08_text_wrap(
             return Ok(());
         }
     }
-    Err(unsupported(
+    Err(unsupported!(
         prop_name,
         raw_value,
         if is_mode_only {
@@ -99,7 +99,7 @@ pub(super) fn check_s08_text_wrap_style(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "text-wrap-style",
         raw_value,
         "`text-wrap-style` only accepts `auto`, `balance`, `pretty`, or `stable`",
@@ -119,7 +119,7 @@ pub(super) fn check_s08_text_overflow(
     }
     if let CssValue::String(s) = value {
         if s.len() > MAX_INTERNED_TEXT_OVERFLOW_BYTES {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "text-overflow",
                 raw_value,
                 "`text-overflow` custom string exceeds maximum byte length (1024 bytes)",
@@ -128,7 +128,7 @@ pub(super) fn check_s08_text_overflow(
         }
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "text-overflow",
         raw_value,
         "`text-overflow` only accepts `clip`, `ellipsis`, or a single quoted string",
@@ -145,7 +145,7 @@ pub(super) fn check_s08_white_space(
         return Ok(());
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "white-space",
             raw_value,
             "invalid `white-space` value",
@@ -153,7 +153,7 @@ pub(super) fn check_s08_white_space(
         ));
     };
     let Some(decls) = super::shorthand_expand::expand_white_space(items) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "white-space",
             raw_value,
             "unsupported `white-space` value",
@@ -180,7 +180,7 @@ pub(super) fn check_s08_white_space_collapse(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "white-space-collapse",
         raw_value,
         "unsupported `white-space-collapse` value",
@@ -195,7 +195,7 @@ pub(super) fn check_s08_tab_size(value: &CssValue, raw_value: &str) -> Result<()
     if valid_num || is_non_negative_length_value(value) {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "tab-size",
         raw_value,
         "`tab-size` expects a non-negative number or CSS length",
@@ -209,7 +209,7 @@ pub(super) fn check_s08_text_indent(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "text-indent",
             raw_value,
             "invalid `text-indent` value",
@@ -217,7 +217,7 @@ pub(super) fn check_s08_text_indent(
         ));
     };
     if items.is_empty() || items.len() > 3 {
-        return Err(unsupported(
+        return Err(unsupported!(
             "text-indent",
             raw_value,
             "unexpected number of components in `text-indent`",
@@ -234,7 +234,7 @@ pub(super) fn check_s08_text_indent(
             Some("each-line") if !seen_each_line => seen_each_line = true,
             _ if !seen_lp && is_length_percentage(item) => seen_lp = true,
             _ => {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "text-indent",
                     raw_value,
                     "invalid `text-indent` component",
@@ -246,7 +246,7 @@ pub(super) fn check_s08_text_indent(
     if seen_lp || items.iter().any(|it| matches!(it, CssValue::Var { .. })) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "text-indent",
             raw_value,
             "`text-indent` requires a `<length-percentage>` component",
@@ -263,7 +263,7 @@ pub(super) fn check_s08_word_spacing(
     if as_ident_lower(value).as_deref() == Some("normal") || is_length_percentage(value) {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "word-spacing",
         raw_value,
         "`word-spacing` expects `normal` or a CSS length/percentage",
@@ -284,7 +284,7 @@ pub(super) fn check_s08_text_transform(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "text-transform",
         raw_value,
         "unsupported `text-transform` value",
@@ -299,7 +299,7 @@ pub(super) fn check_s08_hyphens(value: &CssValue, raw_value: &str) -> Result<(),
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "hyphens",
         raw_value,
         "`hyphens` only accepts `none`, `manual`, or `auto`",
@@ -326,7 +326,7 @@ pub(super) fn check_s08_font_variant_caps(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "font-variant-caps",
         raw_value,
         "unsupported `font-variant-caps` value",
@@ -350,7 +350,7 @@ pub(super) fn check_s08_font_feature_settings(
         other => std::slice::from_ref(other),
     };
     if entries.is_empty() || entries.len() > MAX_INTERNED_FONT_SETTINGS_ENTRIES {
-        return Err(unsupported(
+        return Err(unsupported!(
             "font-feature-settings",
             raw_value,
             "`font-feature-settings` must contain 1 to 128 comma-separated feature entries",
@@ -358,7 +358,7 @@ pub(super) fn check_s08_font_feature_settings(
         ));
     }
     if !super::value::css_value_contains_var(value) && !top_level_numbers_are_integers(raw_value) {
-        return Err(unsupported(
+        return Err(unsupported!(
             "font-feature-settings",
             raw_value,
             "`font-feature-settings` numeric feature values must be non-negative integers",
@@ -370,7 +370,7 @@ pub(super) fn check_s08_font_feature_settings(
             continue;
         }
         let Some(parts) = space_items(entry) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "font-feature-settings",
                 raw_value,
                 "invalid `font-feature-settings` entry",
@@ -392,7 +392,7 @@ pub(super) fn check_s08_font_feature_settings(
             _ => false,
         };
         if !valid {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "font-feature-settings",
                 raw_value,
                 "invalid OpenType feature tag or value in `font-feature-settings`",
@@ -419,7 +419,7 @@ pub(super) fn check_s08_font_variation_settings(
         other => std::slice::from_ref(other),
     };
     if entries.is_empty() || entries.len() > MAX_INTERNED_FONT_SETTINGS_ENTRIES {
-        return Err(unsupported(
+        return Err(unsupported!(
             "font-variation-settings",
             raw_value,
             "`font-variation-settings` must contain 1 to 128 comma-separated axis entries",
@@ -431,7 +431,7 @@ pub(super) fn check_s08_font_variation_settings(
             continue;
         }
         let Some(parts) = space_items(entry) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "font-variation-settings",
                 raw_value,
                 "invalid `font-variation-settings` entry",
@@ -451,7 +451,7 @@ pub(super) fn check_s08_font_variation_settings(
             _ => false,
         };
         if !valid {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "font-variation-settings",
                 raw_value,
                 "invalid OpenType variation axis tag or number in `font-variation-settings`",
@@ -475,7 +475,7 @@ pub(super) fn check_s08_font_smoothing(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "-webkit-font-smoothing",
         raw_value,
         "`-webkit-font-smoothing` only accepts `auto`, `antialiased`, `subpixel-antialiased`, or `none`",
@@ -508,7 +508,7 @@ pub(super) fn check_s08_font_size(
     if super::capability_calc::is_non_negative_length_percentage(value) {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "font-size",
         raw_value,
         "invalid `font-size` value",
@@ -525,7 +525,7 @@ pub(super) fn check_s08_font_shorthand(
         return Ok(());
     }
     let Some(decls) = super::shorthand_bg_font::expand_font_shorthand(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "font",
             raw_value,
             "invalid `font` shorthand syntax",

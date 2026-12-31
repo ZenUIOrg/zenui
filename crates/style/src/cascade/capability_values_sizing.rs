@@ -1,6 +1,6 @@
 //! S01/S02 能力矩阵的尺寸、弹性、网格模板、对齐简写与字体/配色校验。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{
@@ -44,7 +44,7 @@ pub(super) fn check_s01_size(
             if allow_intrinsic {
                 return Ok(());
             }
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "intrinsic sizing keywords (`min-content`, `max-content`, `fit-content`, `stretch`) are not supported on `min-*`/`max-*` limits by the Taffy 0.15 layout model",
@@ -61,14 +61,14 @@ pub(super) fn check_s01_size(
         allow_content,
         !allow_content,
     ) {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "`calc-size()` intrinsic sizing calculation is outside ZenUI's desktop layout model",
             "use an explicit length, percentage, `calc(...)`, `min-content`, `max-content`, `fit-content`, `stretch`, or `auto`/`none`",
         ));
     }
-    Err(unsupported(
+    Err(unsupported!(
         prop_name,
         raw_value,
         "invalid CSS sizing value",
@@ -124,7 +124,7 @@ pub(super) fn check_s01_flex(value: &CssValue, raw_value: &str) -> Result<(), Ca
             return Ok(());
         }
     }
-    Err(unsupported(
+    Err(unsupported!(
         "flex",
         raw_value,
         "invalid `flex` shorthand value",
@@ -187,7 +187,7 @@ pub(super) fn check_s01_aspect_ratio(
             return Ok(());
         }
     }
-    Err(unsupported(
+    Err(unsupported!(
         "aspect-ratio",
         raw_value,
         "`aspect-ratio` expects `auto`, a positive ratio, or `auto <ratio>`",
@@ -203,7 +203,7 @@ pub(super) fn check_s02_place_shorthand(
     second_prop: StandardProperty,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid `place-*` shorthand value",
@@ -227,7 +227,7 @@ pub(super) fn check_s02_place_shorthand(
             }
             Ok(())
         }
-        _ => Err(unsupported(
+        _ => Err(unsupported!(
             prop_name,
             raw_value,
             "`place-*` expects 1 or 2 alignment keywords",
@@ -246,7 +246,7 @@ pub(super) fn check_s02_font_family(
             items,
         } => items.as_slice(),
         CssValue::Empty => {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "font-family",
                 raw_value,
                 "empty `font-family` list",
@@ -263,7 +263,7 @@ pub(super) fn check_s02_font_family(
     {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "font-family",
             raw_value,
             "invalid `font-family` syntax",
@@ -282,7 +282,7 @@ pub(super) fn check_s02_color_scheme(
     if super::decl_validate_fn::eval_color_scheme(value).is_some() {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "color-scheme",
             raw_value,
             "invalid `color-scheme` value",
@@ -301,7 +301,7 @@ pub(super) fn check_s02_grid_template_areas(
     if super::shorthand_grid_flex::parse_and_format_grid_template_areas(value).is_some() {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "grid-template-areas",
             raw_value,
             "invalid `grid-template-areas` value (rows must have equal column counts and named areas must be rectangular)",
@@ -318,7 +318,7 @@ pub(super) fn check_s02_grid_template_or_grid(
 ) -> Result<(), CapabilityError> {
     let prop_name = prop.css_name();
     if !function_first_arg_numbers_are_integers(raw_value, "repeat") {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "`repeat()` track count must be a CSS `<integer>` token",
@@ -329,7 +329,7 @@ pub(super) fn check_s02_grid_template_or_grid(
         return Ok(());
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid grid shorthand syntax",
@@ -342,7 +342,7 @@ pub(super) fn check_s02_grid_template_or_grid(
         super::shorthand_grid_flex::expand_grid_template(items)
     };
     let Some(decls) = expanded else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid grid shorthand syntax",
@@ -363,7 +363,7 @@ pub(super) fn check_s01_gap(
     max_items: usize,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid `gap` value",
@@ -371,7 +371,7 @@ pub(super) fn check_s01_gap(
         ));
     };
     if items.is_empty() || items.len() > max_items {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "unexpected number of `gap` values",
@@ -384,7 +384,7 @@ pub(super) fn check_s01_gap(
         {
             continue;
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid `gap` length component",
@@ -405,7 +405,7 @@ pub(super) fn check_s01_line_height(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "line-height",
         raw_value,
         "`line-height` expects `normal`, a non-negative number, length, or percentage",
@@ -425,7 +425,7 @@ pub(super) fn check_s01_font_weight(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "font-weight",
         raw_value,
         "`font-weight` expects `normal`, `bold`, `bolder`, `lighter`, or a weight in `1..=1000`",

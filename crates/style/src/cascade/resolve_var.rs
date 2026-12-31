@@ -3,12 +3,12 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use zenui_css::lexer::{
+use zenui_css_value_parse::lexer::{
     CssToken, SpannedToken, needs_token_comment_separator, token_ends_with_eof_backslash_escape,
     tokenize,
 };
-use zenui_css::parser::parse_inline_style;
-use zenui_css::value::{CssValue, CssWideKeyword, validate_declaration_value_str};
+use zenui_css_value_parse::parser::parse_inline_style;
+use zenui_css_value_parse::value::{CssValue, CssWideKeyword, validate_declaration_value_str};
 
 use super::CascadeKey;
 use super::calc_eval::format_css_px;
@@ -78,7 +78,7 @@ pub(crate) fn has_real_var_or_attr_token(s: &str) -> bool {
 }
 
 pub(crate) fn parse_single_wide_keyword(raw: &str) -> Option<CssWideKeyword> {
-    let trimmed = zenui_css::lexer::trim_css_ascii_ws(raw);
+    let trimmed = zenui_css_value_parse::lexer::trim_css_ascii_ws(raw);
     if !trimmed.contains("/*") && !trimmed.contains('\\') && trimmed.len() > "revert-layer".len() {
         return None;
     }
@@ -822,7 +822,7 @@ pub(crate) fn split_var_args<'a>(
     }
     // 跳过逗号后前导空白与闭合括号前尾部空白，同时保留 `Delim('\\')` 后的换行边界：
     // 仅含空白或注释的回退视作空串，非空回退起止于安全记号边界。
-    let fb_slice = zenui_css::lexer::slice_trimmed_tokens(src, &inner[i + 1..]);
+    let fb_slice = zenui_css_value_parse::lexer::slice_trimmed_tokens(src, &inner[i + 1..]);
     Some((name.clone(), Some(fb_slice)))
 }
 

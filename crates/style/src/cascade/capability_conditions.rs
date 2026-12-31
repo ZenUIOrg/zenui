@@ -2,13 +2,14 @@
 //!
 //! `@property` 语法解析与注册校验已统一沉入 [`super::property_syntax`]。
 
-use zenui_css::at_rule::{
+use zenui_css_value_parse::at_rule::{
     ContainerFeature, MediaCondition, MediaFeature, MediaType, SupportsCondition,
 };
-use zenui_css::parser::RuleCondition;
+use zenui_css_value_parse::parser::RuleCondition;
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::is_static_length_value;
+#[cfg(feature = "runtime-css")]
 pub(super) use super::property_syntax::check_property_rule;
 use super::property_syntax::truncate_diag_text;
 
@@ -20,8 +21,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                 return Err(CapabilityError::new(
                     "@media",
                     CapabilityStatus::Unsupported {
-                        reason: "empty `@media` query lists are outside ZenUI's S01 CURRENT profile",
-                        suggestion: "provide at least one supported media type or viewport/preference condition",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "empty `@media` query lists are outside ZenUI's S01 CURRENT profile"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "provide at least one supported media type or viewport/preference condition"
+                        ),
                     },
                 ));
             }
@@ -30,8 +35,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                     return Err(CapabilityError::new(
                         "@media",
                         CapabilityStatus::Unsupported {
-                            reason: "print and non-desktop `@media` types are outside ZenUI's desktop model",
-                            suggestion: "use `screen`, `all`, or supported viewport/preference feature queries",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "print and non-desktop `@media` types are outside ZenUI's desktop model"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use `screen`, `all`, or supported viewport/preference feature queries"
+                            ),
                         },
                     ));
                 }
@@ -43,8 +52,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                     return Err(CapabilityError::new(
                         "@media",
                         CapabilityStatus::Unsupported {
-                            reason: "`@media` `<general-enclosed>` expressions are not enabled in S01 CURRENT profile",
-                            suggestion: "use supported width/height, orientation, color-scheme, or pointer queries",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "`@media` `<general-enclosed>` expressions are not enabled in S01 CURRENT profile"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use supported width/height, orientation, color-scheme, or pointer queries"
+                            ),
                         },
                     ));
                 }
@@ -55,8 +68,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                                 return Err(CapabilityError::new(
                                     "@media",
                                     CapabilityStatus::Unsupported {
-                                        reason: "`@media` width/height conditions require a static CSS length (no `var()`)",
-                                        suggestion: "use a static length such as `48rem`, `640px`, or `calc(...)`",
+                                        reason: crate::cascade::capability::cap_reason!(
+                                            "`@media` width/height conditions require a static CSS length (no `var()`)"
+                                        ),
+                                        suggestion: crate::cascade::capability::cap_hint!(
+                                            "use a static length such as `48rem`, `640px`, or `calc(...)`"
+                                        ),
                                     },
                                 ));
                             }
@@ -69,8 +86,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 format!("@media (orientation: {v_diag})"),
                                 CapabilityStatus::Unsupported {
-                                    reason: "`orientation` only accepts `portrait` or `landscape`",
-                                    suggestion: "use `(orientation: portrait)` or `(orientation: landscape)`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`orientation` only accepts `portrait` or `landscape`"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use `(orientation: portrait)` or `(orientation: landscape)`"
+                                    ),
                                 },
                             ));
                         }
@@ -82,8 +103,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 format!("@media (prefers-color-scheme: {v_diag})"),
                                 CapabilityStatus::Unsupported {
-                                    reason: "`prefers-color-scheme` only accepts `light` or `dark`",
-                                    suggestion: "use `(prefers-color-scheme: light)` or `(prefers-color-scheme: dark)`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`prefers-color-scheme` only accepts `light` or `dark`"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use `(prefers-color-scheme: light)` or `(prefers-color-scheme: dark)`"
+                                    ),
                                 },
                             ));
                         }
@@ -95,8 +120,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 format!("@media (prefers-reduced-motion: {v_diag})"),
                                 CapabilityStatus::Unsupported {
-                                    reason: "`prefers-reduced-motion` only accepts `no-preference` or `reduce`",
-                                    suggestion: "use `(prefers-reduced-motion: reduce)` or `(prefers-reduced-motion: no-preference)`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`prefers-reduced-motion` only accepts `no-preference` or `reduce`"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use `(prefers-reduced-motion: reduce)` or `(prefers-reduced-motion: no-preference)`"
+                                    ),
                                 },
                             ));
                         }
@@ -109,8 +138,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 format!("@media (prefers-contrast: {v_diag})"),
                                 CapabilityStatus::Unsupported {
-                                    reason: "`prefers-contrast` only accepts `no-preference`, `more`, `less`, or `custom`",
-                                    suggestion: "use `(prefers-contrast: more)` or `(prefers-contrast: less)`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`prefers-contrast` only accepts `no-preference`, `more`, `less`, or `custom`"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use `(prefers-contrast: more)` or `(prefers-contrast: less)`"
+                                    ),
                                 },
                             ));
                         }
@@ -122,8 +155,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 format!("@media (forced-colors: {v_diag})"),
                                 CapabilityStatus::Unsupported {
-                                    reason: "`forced-colors` only accepts `none` or `active`",
-                                    suggestion: "use `(forced-colors: active)` or `(forced-colors: none)`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`forced-colors` only accepts `none` or `active`"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use `(forced-colors: active)` or `(forced-colors: none)`"
+                                    ),
                                 },
                             ));
                         }
@@ -136,8 +173,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 format!("@media (pointer: {v_diag})"),
                                 CapabilityStatus::Unsupported {
-                                    reason: "`pointer`/`any-pointer` only accept `none`, `coarse`, or `fine`",
-                                    suggestion: "use `none`, `coarse`, or `fine`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`pointer`/`any-pointer` only accept `none`, `coarse`, or `fine`"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use `none`, `coarse`, or `fine`"
+                                    ),
                                 },
                             ));
                         }
@@ -149,8 +190,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 format!("@media (hover: {v_diag})"),
                                 CapabilityStatus::Unsupported {
-                                    reason: "`hover`/`any-hover` only accept `none` or `hover`",
-                                    suggestion: "use `(hover: hover)` or `(hover: none)`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`hover`/`any-hover` only accept `none` or `hover`"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use `(hover: hover)` or `(hover: none)`"
+                                    ),
                                 },
                             ));
                         }
@@ -163,8 +208,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 "@media",
                                 CapabilityStatus::Unsupported {
-                                    reason: "extended `@media` numeric/ratio/resolution features are not enabled in S01 CURRENT profile",
-                                    suggestion: "use supported width/height, orientation, color-scheme, or pointer queries",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "extended `@media` numeric/ratio/resolution features are not enabled in S01 CURRENT profile"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use supported width/height, orientation, color-scheme, or pointer queries"
+                                    ),
                                 },
                             ));
                         }
@@ -173,8 +222,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 format!("@media ({name_diag})"),
                                 CapabilityStatus::Unsupported {
-                                    reason: "unsupported `@media` feature in ZenUI",
-                                    suggestion: "use supported width/height, color-scheme, reduced-motion, contrast, forced-colors, orientation, or pointer queries",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "unsupported `@media` feature in ZenUI"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use supported width/height, color-scheme, reduced-motion, contrast, forced-colors, orientation, or pointer queries"
+                                    ),
                                 },
                             ));
                         }
@@ -189,8 +242,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                 return Err(CapabilityError::new(
                     "@container",
                     CapabilityStatus::Unsupported {
-                        reason: "comma-separated `@container` query lists are not enabled in S01 CURRENT profile",
-                        suggestion: "use a single `@container` query or switch to `CapabilityMatrix::FULL_CASCADE`",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "comma-separated `@container` query lists are not enabled in S01 CURRENT profile"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "use a single `@container` query or switch to `CapabilityMatrix::FULL_CASCADE`"
+                        ),
                     },
                 ));
             }
@@ -215,8 +272,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                 return Err(CapabilityError::new(
                     format!("@container {name_diag}"),
                     CapabilityStatus::Unsupported {
-                        reason: "reserved keyword cannot be used as an `@container` query name",
-                        suggestion: "choose a valid container identifier such as `card` or `sidebar`",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "reserved keyword cannot be used as an `@container` query name"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "choose a valid container identifier such as `card` or `sidebar`"
+                        ),
                     },
                 ));
             }
@@ -224,8 +285,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                 return Err(CapabilityError::new(
                     "@container",
                     CapabilityStatus::Unsupported {
-                        reason: "name-only `@container` queries require a size condition in S01",
-                        suggestion: "add a size condition such as `@container sidebar (width >= 30rem)`",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "name-only `@container` queries require a size condition in S01"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "add a size condition such as `@container sidebar (width >= 30rem)`"
+                        ),
                     },
                 ));
             }
@@ -237,8 +302,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                             return Err(CapabilityError::new(
                                 "@container",
                                 CapabilityStatus::Unsupported {
-                                    reason: "`@container` size conditions require a static CSS length (no `var()`)",
-                                    suggestion: "use a static length such as `30rem`, `480px`, or `calc(...)`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`@container` size conditions require a static CSS length (no `var()`)"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use a static length such as `30rem`, `480px`, or `calc(...)`"
+                                    ),
                                 },
                             ));
                         }
@@ -248,8 +317,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                         return Err(CapabilityError::new(
                             format!("@container (orientation: {val_diag})"),
                             CapabilityStatus::Unsupported {
-                                reason: "`@container (orientation: ...)` is not enabled in S01 CURRENT profile",
-                                suggestion: "use inline-size or block-size range conditions",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "`@container (orientation: ...)` is not enabled in S01 CURRENT profile"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "use inline-size or block-size range conditions"
+                                ),
                             },
                         ));
                     }
@@ -257,8 +330,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                         return Err(CapabilityError::new(
                             "@container (aspect-ratio)",
                             CapabilityStatus::Unsupported {
-                                reason: "`@container (aspect-ratio ...)` is not enabled in S01 CURRENT profile",
-                                suggestion: "use inline-size or block-size range conditions",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "`@container (aspect-ratio ...)` is not enabled in S01 CURRENT profile"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "use inline-size or block-size range conditions"
+                                ),
                             },
                         ));
                     }
@@ -267,8 +344,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                         return Err(CapabilityError::new(
                             format!("@container ({name_diag})"),
                             CapabilityStatus::Unsupported {
-                                reason: "boolean `@container` size features require explicit range comparisons in ZenUI",
-                                suggestion: "use an explicit range such as `@container (width > 0px)` or `@container (min-width: 30rem)`",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "boolean `@container` size features require explicit range comparisons in ZenUI"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "use an explicit range such as `@container (width > 0px)` or `@container (min-width: 30rem)`"
+                                ),
                             },
                         ));
                     }
@@ -276,8 +357,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                         return Err(CapabilityError::new(
                             "@container style(…)",
                             CapabilityStatus::Unsupported {
-                                reason: "`@container style(...)` style queries are not enabled in S01 CURRENT profile",
-                                suggestion: "use inline-size or block-size range conditions",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "`@container style(...)` style queries are not enabled in S01 CURRENT profile"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "use inline-size or block-size range conditions"
+                                ),
                             },
                         ));
                     }
@@ -286,8 +371,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                         return Err(CapabilityError::new(
                             format!("@container {name_diag}(…)"),
                             CapabilityStatus::Unsupported {
-                                reason: "unsupported `@container` query function in ZenUI",
-                                suggestion: "use inline-size or block-size range conditions",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "unsupported `@container` query function in ZenUI"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "use inline-size or block-size range conditions"
+                                ),
                             },
                         ));
                     }
@@ -300,8 +389,12 @@ pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), Capabilit
                 return Err(CapabilityError::new(
                     "@supports",
                     CapabilityStatus::Unsupported {
-                        reason: "`@supports` `font-tech()`, `font-format()`, and `<general-enclosed>` are not enabled in S01 CURRENT profile",
-                        suggestion: "use supported `(property: value)` or `selector(...)` conditions",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "`@supports` `font-tech()`, `font-format()`, and `<general-enclosed>` are not enabled in S01 CURRENT profile"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "use supported `(property: value)` or `selector(...)` conditions"
+                        ),
                     },
                 ));
             }

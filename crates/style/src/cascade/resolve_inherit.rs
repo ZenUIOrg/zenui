@@ -10,6 +10,7 @@ use super::facts::{Environment, Facts};
 use super::property::StandardProperty;
 use super::resolve_apply::write_single_color_property;
 use super::resolve_current_color::CurrentColorTemplate;
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::resolve_format::format_computed_property_typed;
 use super::resolve_reset::{
     evaluated_color_from_parts, parent_evaluated_color, reset_property_to_initial,
@@ -64,6 +65,7 @@ pub(crate) fn reapply_current_color_expr(
         style.clear_system_color_prop(prop);
     }
     if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
+        #[cfg(any(test, feature = "cssom-trace"))]
         if let Some(css_text) = css_text_opt {
             let typed_text = format_computed_property_typed(prop, style, None);
             if css_text != typed_text {
@@ -73,6 +75,13 @@ pub(crate) fn reapply_current_color_expr(
             }
         } else if style.computed_text_overrides().is_some() {
             style.clear_text_override(prop);
+        }
+        #[cfg(not(any(test, feature = "cssom-trace")))]
+        {
+            let _ = css_text_opt;
+            if style.computed_text_overrides().is_some() {
+                style.clear_text_override(prop);
+            }
         }
     }
     true

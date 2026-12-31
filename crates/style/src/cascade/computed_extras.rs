@@ -382,6 +382,7 @@ impl ComputedStyle {
         self.cssom().and_then(|c| c.color_exact)
     }
 
+    #[cfg(any(test, feature = "cssom-trace"))]
     pub(crate) fn font_weight_exact(&self) -> Option<MathF64> {
         self.cssom().and_then(|c| c.font_weight_exact)
     }

@@ -1,4 +1,4 @@
-use zenui_css::selector::{SelectorProfile, parse_selector_list};
+use zenui_css_parse::selector::{SelectorProfile, parse_selector_list};
 
 use super::{
     CapabilityMatrix, CapabilityStatus, CascadeMediaType, ColorRgba, CompiledSheet, Environment,
@@ -626,8 +626,8 @@ fn namespace_selectors_element_and_attribute_matching_and_specificity() {
 
 #[test]
 fn current_rejects_deprecated_system_colors_tier_c_items_print_media_and_runtime_typed_bypasses() {
-    use zenui_css::at_rule::{MediaQuery, MediaQueryList, MediaType, SupportsCondition};
-    use zenui_css::parser::RuleCondition;
+    use zenui_css_parse::at_rule::{MediaQuery, MediaQueryList, MediaType, SupportsCondition};
+    use zenui_css_parse::parser::RuleCondition;
 
     const DEPRECATED_SYSTEM_COLORS: [&str; 23] = [
         "ActiveBorder",

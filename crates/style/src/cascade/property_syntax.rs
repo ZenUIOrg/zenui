@@ -5,16 +5,21 @@
 //! 2. `CapabilityMatrix::FULL_CASCADE` 构表期的 `@property` 注册过滤（非法注册静默忽略）；
 //! 3. `resolve_custom` 运行期对元素级已注册自定义属性值的全语法校验。
 
-use zenui_css::at_rule::PropertyRule;
-use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
-use zenui_css::property_syntax::{CssSyntaxDef, parse_syntax_string, parse_syntax_tokens};
-use zenui_css::value::{CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::at_rule::PropertyRule;
+use zenui_css_value_parse::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css_value_parse::property_syntax::{
+    CssSyntaxDef, parse_syntax_string, parse_syntax_tokens,
+};
+use zenui_css_value_parse::value::{
+    CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value,
+};
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_saturate_i32, eval_css_qty,
     eval_length_px, format_css_number, format_css_px, format_px_percent_text,
 };
-use super::capability::{CapabilityError, CapabilityStatus};
+use super::capability::{CapabilityError, CapabilityStatus, cap_hint, cap_reason};
 use super::capability_calc::{
     CalcExpected, calc_contains_percentage, check_calc_type, is_angle_unit, is_angle_value,
     is_color_value, is_finite_calc_expected, is_finite_number, is_frequency_unit,
@@ -24,17 +29,20 @@ use super::capability_calc::{
 use super::capability_images::{is_full_cascade_image_value, is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
 use super::color_eval::{ColorEvalCtx, eval_css_color};
+#[cfg(feature = "runtime-css")]
 use super::property::PropertyId;
 use super::resolve_current_color::{
     collapse_light_dark_ast, css_value_contains_current_color,
     format_color_preserving_current_color,
 };
 use super::resolve_custom::reparse_substituted_value;
-use super::sheet::{PropertySyntax, RegisteredProperty};
+use super::sheet::PropertySyntax;
+#[cfg(feature = "runtime-css")]
+use super::sheet::RegisteredProperty;
 use super::shorthand::serialize_css_value_raw;
 use super::value::{css_value_contains_attr, css_value_contains_var};
 
-pub(crate) use zenui_css::property_syntax::{
+pub(crate) use zenui_css_value_parse::property_syntax::{
     CssSyntaxDef as ParsedPropertySyntax, SyntaxDataType, SyntaxMultiplier,
 };
 
@@ -190,7 +198,7 @@ fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
             }
             CalcExpr::MathFn { args, .. } => {
                 for arg in args {
-                    if let zenui_css::value::CalcMathArg::Expr(e) = arg {
+                    if let zenui_css_value_parse::value::CalcMathArg::Expr(e) = arg {
                         stack.push(e);
                     }
                 }
@@ -419,7 +427,7 @@ pub(crate) fn is_valid_universal_initial_value(raw_init: &str) -> bool {
     let Ok(toks) = tokenize(raw_init) else {
         return false;
     };
-    if zenui_css::value::validate_declaration_value_tokens(&toks, 0, false).is_err() {
+    if zenui_css_value_parse::value::validate_declaration_value_tokens(&toks, 0, false).is_err() {
         return false;
     }
     let mut non_ws_count = 0usize;
@@ -819,6 +827,7 @@ pub(crate) fn matches_public_syntax_runtime(
     false
 }
 
+#[cfg(feature = "runtime-css")]
 fn is_valid_full_cascade_parsed_property(
     parsed_syntax: &ParsedPropertySyntax,
     initial_value: Option<&str>,
@@ -882,6 +891,7 @@ pub(super) fn is_valid_full_cascade_property_parts(
 }
 
 /// 校验 `FULL_CASCADE` 下的 `@property` 注册是否合法（非法时由构表层按规范静默忽略）。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn is_valid_full_cascade_property_rule(rule: &PropertyRule) -> bool {
     if !PropertyId::is_valid_custom_name(&rule.name) || rule.inherits.is_none() {
         return false;
@@ -895,6 +905,7 @@ pub(crate) fn is_valid_full_cascade_property_rule(rule: &PropertyRule) -> bool {
     is_valid_full_cascade_parsed_property(&parsed_syntax, rule.initial_value.as_deref())
 }
 
+#[cfg(feature = "runtime-css")]
 fn check_parsed_syntax_initial_value(
     target: &str,
     syntax_desc: &str,
@@ -910,8 +921,12 @@ fn check_parsed_syntax_initial_value(
                 return Err(CapabilityError::new(
                     format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
-                        reason: "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords",
-                        suggestion: "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`",
+                        reason: cap_reason!(
+                            "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords"
+                        ),
+                        suggestion: cap_hint!(
+                            "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`"
+                        ),
                     },
                 ));
             }
@@ -922,8 +937,12 @@ fn check_parsed_syntax_initial_value(
                 return Err(CapabilityError::new(
                     target,
                     CapabilityStatus::Unsupported {
-                        reason: "typed `@property` registrations (non-`*` syntax) require an `initial-value`",
-                        suggestion: "add a computationally independent `initial-value` matching `syntax`",
+                        reason: cap_reason!(
+                            "typed `@property` registrations (non-`*` syntax) require an `initial-value`"
+                        ),
+                        suggestion: cap_hint!(
+                            "add a computationally independent `initial-value` matching `syntax`"
+                        ),
                     },
                 ));
             };
@@ -932,8 +951,10 @@ fn check_parsed_syntax_initial_value(
                 CapabilityError::new(
                     format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
-                        reason: "malformed `@property initial-value`",
-                        suggestion: "provide a valid CSS value matching the declared `syntax`",
+                        reason: cap_reason!("malformed `@property initial-value`"),
+                        suggestion: cap_hint!(
+                            "provide a valid CSS value matching the declared `syntax`"
+                        ),
                     },
                 )
             })?;
@@ -942,8 +963,12 @@ fn check_parsed_syntax_initial_value(
                 return Err(CapabilityError::new(
                     format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
-                        reason: "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)",
-                        suggestion: "use an absolute length (e.g. `0px`), color, percentage, number, or keyword",
+                        reason: cap_reason!(
+                            "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)"
+                        ),
+                        suggestion: cap_hint!(
+                            "use an absolute length (e.g. `0px`), color, percentage, number, or keyword"
+                        ),
                     },
                 ));
             }
@@ -977,16 +1002,22 @@ fn check_parsed_syntax_initial_value(
                     return Err(CapabilityError::new(
                         format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                         CapabilityStatus::Unsupported {
-                            reason: "3D transforms are outside ZenUI's 2D paint transform model",
-                            suggestion: "use 2D `translate`, `scale`, or `rotate`",
+                            reason: cap_reason!(
+                                "3D transforms are outside ZenUI's 2D paint transform model"
+                            ),
+                            suggestion: cap_hint!("use 2D `translate`, `scale`, or `rotate`"),
                         },
                     ));
                 }
                 return Err(CapabilityError::new(
                     format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
-                        reason: "`@property initial-value` does not match the declared `syntax`",
-                        suggestion: "ensure `initial-value` conforms to one of the types listed in `syntax`",
+                        reason: cap_reason!(
+                            "`@property initial-value` does not match the declared `syntax`"
+                        ),
+                        suggestion: cap_hint!(
+                            "ensure `initial-value` conforms to one of the types listed in `syntax`"
+                        ),
                     },
                 ));
             }
@@ -996,6 +1027,7 @@ fn check_parsed_syntax_initial_value(
 }
 
 /// 在 `CURRENT` resolve 入口复核未经 `CURRENT` 审核样式表中的已编译 `@property` 注册。
+#[cfg(feature = "runtime-css")]
 pub(super) fn check_registered_property_for_current(
     prop: &RegisteredProperty,
 ) -> Result<(), CapabilityError> {
@@ -1022,8 +1054,12 @@ pub(super) fn check_registered_property_parts_for_current(
             return Err(CapabilityError::new(
                 format!("{target} (initial-value: {init_diag})"),
                 CapabilityStatus::Unsupported {
-                    reason: "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords",
-                    suggestion: "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`",
+                    reason: cap_reason!(
+                        "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords"
+                    ),
+                    suggestion: cap_hint!(
+                        "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`"
+                    ),
                 },
             ));
         }
@@ -1035,16 +1071,22 @@ pub(super) fn check_registered_property_parts_for_current(
             return Err(CapabilityError::new(
                 format!("{target} (syntax: {syn_diag})"),
                 CapabilityStatus::Unsupported {
-                    reason: "invalid CSS `@property` `syntax` definition",
-                    suggestion: "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components",
+                    reason: cap_reason!("invalid CSS `@property` `syntax` definition"),
+                    suggestion: cap_hint!(
+                        "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components"
+                    ),
                 },
             ));
         }
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: "typed `@property` registrations (non-`*` syntax) require an `initial-value`",
-                suggestion: "add a computationally independent `initial-value` matching `syntax`",
+                reason: cap_reason!(
+                    "typed `@property` registrations (non-`*` syntax) require an `initial-value`"
+                ),
+                suggestion: cap_hint!(
+                    "add a computationally independent `initial-value` matching `syntax`"
+                ),
             },
         ));
     };
@@ -1053,8 +1095,8 @@ pub(super) fn check_registered_property_parts_for_current(
         CapabilityError::new(
             format!("{target} (initial-value: {init_diag})"),
             CapabilityStatus::Unsupported {
-                reason: "malformed `@property initial-value`",
-                suggestion: "provide a valid CSS value matching the declared `syntax`",
+                reason: cap_reason!("malformed `@property initial-value`"),
+                suggestion: cap_hint!("provide a valid CSS value matching the declared `syntax`"),
             },
         )
     })?;
@@ -1063,8 +1105,12 @@ pub(super) fn check_registered_property_parts_for_current(
         return Err(CapabilityError::new(
             format!("{target} (initial-value: {init_diag})"),
             CapabilityStatus::Unsupported {
-                reason: "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)",
-                suggestion: "use an absolute length (e.g. `0px`), color, percentage, number, or keyword",
+                reason: cap_reason!(
+                    "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)"
+                ),
+                suggestion: cap_hint!(
+                    "use an absolute length (e.g. `0px`), color, percentage, number, or keyword"
+                ),
             },
         ));
     }
@@ -1082,8 +1128,10 @@ pub(super) fn check_registered_property_parts_for_current(
         return Err(CapabilityError::new(
             format!("{target} (syntax: {syn_diag})"),
             CapabilityStatus::Unsupported {
-                reason: "invalid CSS `@property` `syntax` definition",
-                suggestion: "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components",
+                reason: cap_reason!("invalid CSS `@property` `syntax` definition"),
+                suggestion: cap_hint!(
+                    "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components"
+                ),
             },
         ));
     };
@@ -1094,16 +1142,22 @@ pub(super) fn check_registered_property_parts_for_current(
             return Err(CapabilityError::new(
                 format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                 CapabilityStatus::Unsupported {
-                    reason: "3D transforms are outside ZenUI's 2D paint transform model",
-                    suggestion: "use 2D `translate`, `scale`, or `rotate`",
+                    reason: cap_reason!(
+                        "3D transforms are outside ZenUI's 2D paint transform model"
+                    ),
+                    suggestion: cap_hint!("use 2D `translate`, `scale`, or `rotate`"),
                 },
             ));
         }
         return Err(CapabilityError::new(
             format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
             CapabilityStatus::Unsupported {
-                reason: "`@property initial-value` does not match the declared `syntax`",
-                suggestion: "ensure `initial-value` conforms to one of the types listed in `syntax`",
+                reason: cap_reason!(
+                    "`@property initial-value` does not match the declared `syntax`"
+                ),
+                suggestion: cap_hint!(
+                    "ensure `initial-value` conforms to one of the types listed in `syntax`"
+                ),
             },
         ));
     }
@@ -1111,14 +1165,17 @@ pub(super) fn check_registered_property_parts_for_current(
 }
 
 /// 按 CSS Properties & Values API Level 1 与 S01 能力边界校验 `@property` 规则。
+#[cfg(feature = "runtime-css")]
 pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityError> {
     let target = format!("@property {}", truncate_diag_text(&rule.name, 128));
     if !PropertyId::is_valid_custom_name(&rule.name) {
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: "`@property` name must be a valid custom property starting with `--`",
-                suggestion: "use a custom property name such as `--my-token`",
+                reason: cap_reason!(
+                    "`@property` name must be a valid custom property starting with `--`"
+                ),
+                suggestion: cap_hint!("use a custom property name such as `--my-token`"),
             },
         ));
     }
@@ -1126,8 +1183,10 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: "`@property` name exceeds maximum byte length (1024 bytes)",
-                suggestion: "shorten the custom property name within ZenUI's size limits",
+                reason: cap_reason!("`@property` name exceeds maximum byte length (1024 bytes)"),
+                suggestion: cap_hint!(
+                    "shorten the custom property name within ZenUI's size limits"
+                ),
             },
         ));
     }
@@ -1139,8 +1198,12 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: "`@property` `initial-value` exceeds maximum byte length (65536 bytes)",
-                suggestion: "shorten the `@property` `initial-value` within ZenUI's size limits",
+                reason: cap_reason!(
+                    "`@property` `initial-value` exceeds maximum byte length (65536 bytes)"
+                ),
+                suggestion: cap_hint!(
+                    "shorten the `@property` `initial-value` within ZenUI's size limits"
+                ),
             },
         ));
     }
@@ -1148,8 +1211,8 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: "`@property` requires an `inherits: true | false` descriptor",
-                suggestion: "declare `inherits: false;` or `inherits: true;`",
+                reason: cap_reason!("`@property` requires an `inherits: true | false` descriptor"),
+                suggestion: cap_hint!("declare `inherits: false;` or `inherits: true;`"),
             },
         ));
     }
@@ -1157,8 +1220,10 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: "`@property` requires a `syntax` descriptor",
-                suggestion: "declare `syntax: \"*\";` or a typed syntax such as `syntax: \"<length>\";`",
+                reason: cap_reason!("`@property` requires a `syntax` descriptor"),
+                suggestion: cap_hint!(
+                    "declare `syntax: \"*\";` or a typed syntax such as `syntax: \"<length>\";`"
+                ),
             },
         ));
     };
@@ -1167,8 +1232,10 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             format!("{target} (syntax: {syn_diag:?})"),
             CapabilityStatus::Unsupported {
-                reason: "invalid CSS `@property` `syntax` string",
-                suggestion: "use `\"*\"`, a supported lowercase `<type>` (e.g. `<length>`, `<color>`, `<percentage>`), or `|`-separated valid components",
+                reason: cap_reason!("invalid CSS `@property` `syntax` string"),
+                suggestion: cap_hint!(
+                    "use `\"*\"`, a supported lowercase `<type>` (e.g. `<length>`, `<color>`, `<percentage>`), or `|`-separated valid components"
+                ),
             },
         ));
     };
@@ -1264,7 +1331,7 @@ fn format_validated_syntax_value(
                 };
                 let joiner = if *sep == '#' { ", " } else { " " };
                 if let PropertySyntax::Ident(expected) = inner.as_ref() {
-                    let escaped = zenui_css::at_rule::escape_css_ident(expected);
+                    let escaped = zenui_css_value_parse::at_rule::escape_css_ident(expected);
                     return Some(vec![escaped.as_str(); items.len()].join(joiner));
                 }
                 let mut formatted = Vec::with_capacity(items.len());
@@ -1390,13 +1457,13 @@ fn format_validated_leaf_syntax(
         }
         PropertySyntax::CustomIdent | PropertySyntax::Ident(_) => {
             Some(super::value::extract_ident_text(val).map_or_else(
-                || zenui_css::lexer::trim_css_ascii_ws(raw).to_owned(),
-                |s| zenui_css::at_rule::escape_css_ident(&s),
+                || zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned(),
+                |s| zenui_css_value_parse::at_rule::escape_css_ident(&s),
             ))
         }
         PropertySyntax::StringVal => Some(match val {
             CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
-            _ => zenui_css::lexer::trim_css_ascii_ws(raw).to_owned(),
+            _ => zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned(),
         }),
         PropertySyntax::Url | PropertySyntax::Image => Some(match val {
             CssValue::Function { name, args } if name.eq_ignore_ascii_case("url") => {
@@ -1406,10 +1473,10 @@ fn format_validated_leaf_syntax(
                         super::resolve_custom::escape_css_string_literal(u)
                     )
                 } else {
-                    zenui_css::lexer::trim_css_ascii_ws(raw).to_owned()
+                    zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned()
                 }
             }
-            _ => zenui_css::lexer::trim_css_ascii_ws(raw).to_owned(),
+            _ => zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned(),
         }),
         PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => None,
     }

@@ -9,7 +9,8 @@
 //! 自定义主题契约，动态 `style:*` 属性通过 [`Color`]、[`Length`] 与 [`Opacity`]
 //! 序列化为标准 CSS 声明注入级联管线。
 //!
-//! 本 crate 是 Tier 1 公共面，仅依赖零依赖的 `zenui-css`；不含布局与绘制。
+//! 本 crate 是 Tier 1 公共面，默认仅依赖 `zenui-css-ir` 与 `zenui-css-value-parse`
+//! （完整样式表解析器 `zenui-css-parse` 受默认关闭的 `runtime-css` 特性门控）；不含布局与绘制。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -402,7 +403,7 @@ impl Length {
     /// 序列化为标准 CSS 长度/百分比值（如 `16px`、`1.5em`、`50%`）。
     #[must_use]
     pub fn to_css_value(self) -> String {
-        let val = self.value as f32 / 64.0;
+        let val = f64::from(self.value) / 64.0;
         match self.unit {
             LengthUnit::Points => format!("{val}px"),
             LengthUnit::Em => format!("{val}em"),
@@ -429,7 +430,7 @@ impl Opacity {
     /// 序列化为标准 CSS `opacity` 数值（`0`..=`1`）。
     #[must_use]
     pub fn to_css_value(self) -> String {
-        format!("{}", f32::from(self.0) / 100.0)
+        format!("{}", f64::from(self.0) / 100.0)
     }
 }
 

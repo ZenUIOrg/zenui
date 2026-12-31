@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::{CssWideKeyword, validate_declaration_value_str};
 
 use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};

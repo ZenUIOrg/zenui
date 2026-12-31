@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use zenui_css::value::{
+use zenui_css_value_parse::value::{
     CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
     ListSeparator, Unit,
 };

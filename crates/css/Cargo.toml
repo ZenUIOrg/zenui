@@ -7,7 +7,12 @@ publish.workspace = true
 repository.workspace = true
 readme.workspace = true
 rust-version.workspace = true
-description = "CSS syntax vocabulary for ZenUI: tokens, selectors and at-rules"
+description = "CSS syntax vocabulary umbrella facade for ZenUI (re-exports css-ir, css-value-parse, css-parse)"
+
+[dependencies]
+zenui-css-ir.workspace = true
+zenui-css-parse.workspace = true
+zenui-css-value-parse.workspace = true
 
 [lints]
 workspace = true

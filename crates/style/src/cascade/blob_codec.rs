@@ -5,9 +5,11 @@
 
 use std::sync::Arc;
 
-use zenui_css::at_rule::{MediaType, RangeOp};
-use zenui_css::selector::{AttrCaseSensitivity, AttrNamespace, Combinator, TextDirection};
-use zenui_css::value::{
+use zenui_css_value_parse::at_rule::{MediaType, RangeOp};
+use zenui_css_value_parse::selector::{
+    AttrCaseSensitivity, AttrNamespace, Combinator, TextDirection,
+};
+use zenui_css_value_parse::value::{
     CalcConst, ColorSpace, CssWideKeyword, HueInterpolationMethod, ListSeparator, SystemColor, Unit,
 };
 
@@ -22,14 +24,18 @@ pub(crate) const MAGIC_SHEET: [u8; 4] = *b"ZCS1";
 pub(crate) const MAGIC_INLINE: [u8; 4] = *b"ZCI1";
 
 /// 载荷格式版本号（与 [`BLOB_ABI_HASH`] 绑定；结构布局变更时递增）。
-const BLOB_FORMAT_VERSION: u32 = 2;
+///
+/// v3 在 `ZCS1` / `ZCI1` 头部引入 `required_caps: u32`（[`super::caps::CapabilityFlags`]），
+/// 为渲染器可选能力位闭默认握手一次性锁定线协议。
+const BLOB_FORMAT_VERSION: u32 = 3;
 
-/// `CURRENT` 严格作者路径选择器逻辑嵌套上限（与 `zenui_css::selector::MAX_SELECTOR_DEPTH` 对齐）。
-pub(crate) const MAX_CURRENT_STRICT_SELECTOR_DEPTH: usize = zenui_css::selector::MAX_SELECTOR_DEPTH;
+/// `CURRENT` 严格作者路径选择器逻辑嵌套上限（与 `zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH` 对齐）。
+pub(crate) const MAX_CURRENT_STRICT_SELECTOR_DEPTH: usize =
+    zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH;
 
 /// `CURRENT` Tailwind 下沉路径选择器逻辑嵌套上限（为内部 `:is(...)` 包装预留 4 层余量）。
 pub(crate) const MAX_CURRENT_LOWERED_SELECTOR_DEPTH: usize =
-    zenui_css::selector::MAX_SELECTOR_DEPTH + 4;
+    zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH + 4;
 
 /// `FULL_CASCADE` 去糖 CSS Nesting 选择器逻辑嵌套上限（覆盖 `MAX_DESUGARED_SELECTOR_NODES = 2048` 理论最深 682 层）。
 pub(crate) const MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH: usize = 1_024;
@@ -38,20 +44,22 @@ pub(crate) const MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH: usize = 1_024;
 pub(crate) const MAX_SELECTOR_STACK_FRAMES: usize = 4_096;
 
 /// `PseudoElement::Chained` 链式伪元素最大串联深度（与 `zenui-css` 解析器 `MAX_SELECTOR_DEPTH - 1` 严格一致）。
-pub(crate) const MAX_PSEUDO_ELEMENT_CHAIN: usize = zenui_css::selector::MAX_SELECTOR_DEPTH - 1;
+pub(crate) const MAX_PSEUDO_ELEMENT_CHAIN: usize =
+    zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH - 1;
 
 /// 条件查询逻辑嵌套上限（覆盖 `@container` 嵌套 `style()` 双重 `MAX_QUERY_DEPTH`）。
-pub(crate) const MAX_CONDITION_NESTING_DEPTH: usize = zenui_css::at_rule::MAX_QUERY_DEPTH * 2 + 8;
+pub(crate) const MAX_CONDITION_NESTING_DEPTH: usize =
+    zenui_css_value_parse::at_rule::MAX_QUERY_DEPTH * 2 + 8;
 
-/// 单个 `CssValue` 语义容器嵌套上限（覆盖 `zenui_css::value::MAX_VALUE_DEPTH` 及合成包装帧余量）。
-pub(crate) const MAX_VALUE_NESTING_DEPTH: usize = zenui_css::value::MAX_VALUE_DEPTH + 4;
+/// 单个 `CssValue` 语义容器嵌套上限（覆盖 `zenui_css_value_parse::value::MAX_VALUE_DEPTH` 及合成包装帧余量）。
+pub(crate) const MAX_VALUE_NESTING_DEPTH: usize = zenui_css_value_parse::value::MAX_VALUE_DEPTH + 4;
 
-/// 单个连续 `calc()` 表达式允许的最大运算符总数（与 `zenui_css::value::MAX_CALC_OPS` 对齐）。
-pub(crate) const MAX_SINGLE_CALC_OPS: usize = zenui_css::value::MAX_CALC_OPS;
+/// 单个连续 `calc()` 表达式允许的最大运算符总数（与 `zenui_css_value_parse::value::MAX_CALC_OPS` 对齐）。
+pub(crate) const MAX_SINGLE_CALC_OPS: usize = zenui_css_value_parse::value::MAX_CALC_OPS;
 
 /// 单个连续 `calc()` 表达式允许的最大 AST 高度（覆盖最深括号 + 满预算链式算子）。
 pub(crate) const MAX_SINGLE_CALC_DEPTH: usize =
-    zenui_css::value::MAX_VALUE_DEPTH + zenui_css::value::MAX_CALC_OPS;
+    zenui_css_value_parse::value::MAX_VALUE_DEPTH + zenui_css_value_parse::value::MAX_CALC_OPS;
 
 /// `min()` / `max()` / `MathFn` 参数个数上限（与 `zenui-css` 解析器保持一致）。
 pub(crate) const MAX_MATH_FN_ARGS: usize = 64;
@@ -318,8 +326,9 @@ impl<'a> BlobReader<'a> {
         src_copies: usize,
         extra_live_bytes: usize,
     ) -> Result<(), SheetParseError> {
-        const TOKEN_BYTES: usize = std::mem::size_of::<zenui_css::lexer::SpannedToken>();
-        const AST_BYTES: usize = std::mem::size_of::<zenui_css::value::CssValue>();
+        const TOKEN_BYTES: usize =
+            std::mem::size_of::<zenui_css_value_parse::lexer::SpannedToken>();
+        const AST_BYTES: usize = std::mem::size_of::<zenui_css_value_parse::value::CssValue>();
         let tokens = max_possible_css_tokens(s);
         let per_tok = if parse_ast {
             TOKEN_BYTES

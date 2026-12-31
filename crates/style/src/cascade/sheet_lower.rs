@@ -6,22 +6,24 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use zenui_css::at_rule::{
-    ANON_LAYER_BUDGET_BYTES, MAX_KEYFRAME_DECLS_PER_RULE, MAX_LAYER_NAME_BYTES,
-    MAX_PARSED_RULES_PER_SHEET, parse_container_query_list, parse_media_query_list,
-    parse_media_query_list_full_cascade, parse_supports_condition,
+use zenui_css_parse::at_rule::{
+    parse_container_query_list, parse_media_query_list, parse_media_query_list_full_cascade,
+    parse_supports_condition,
 };
-use zenui_css::parser::{
+use zenui_css_parse::parser::{desugar_top_level_selector, parse_single_layer_name};
+use zenui_css_parse::selector::{parse_selector_list, parse_selector_list_unforgiving};
+use zenui_css_value_parse::at_rule::{
+    ANON_LAYER_BUDGET_BYTES, MAX_KEYFRAME_DECLS_PER_RULE, MAX_LAYER_NAME_BYTES,
+    MAX_PARSED_RULES_PER_SHEET,
+};
+use zenui_css_value_parse::parser::{
     LayerOrderDecl, MAX_BLOCK_DEPTH, ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition,
-    desugar_top_level_selector, is_hard_resource_limit_error,
-    parse_property_descriptors_full_cascade, parse_property_descriptors_strict,
-    parse_single_layer_name, parse_single_lowered_declaration,
+    is_hard_resource_limit_error, parse_property_descriptors_full_cascade,
+    parse_property_descriptors_strict, parse_single_lowered_declaration,
     parse_single_lowered_declaration_strict,
 };
-use zenui_css::selector::{
-    SelectorList, SelectorProfile, parse_selector_list, parse_selector_list_unforgiving,
-};
-use zenui_css::value::CssValue;
+use zenui_css_value_parse::selector::{SelectorList, SelectorProfile};
+use zenui_css_value_parse::value::CssValue;
 
 use super::super::CapabilityStatus;
 use super::super::capability::SelectorCheckMode;
@@ -513,7 +515,9 @@ fn prepare_decl_parts_checked_into(
 ) -> Result<bool, SheetParseError> {
     if ignore_unknown_standard_props {
         if PropertyId::is_valid_custom_name(property) {
-            if zenui_css::value::validate_declaration_value_str(raw_value, false, true).is_err() {
+            if zenui_css_value_parse::value::validate_declaration_value_str(raw_value, false, true)
+                .is_err()
+            {
                 return Ok(false);
             }
         } else {
@@ -626,7 +630,7 @@ fn run_lowered_rule(
 
     for (raw_name, raw_params) in at_rules {
         let trimmed_name = raw_name.trim_ascii().to_ascii_lowercase();
-        let trimmed_params = zenui_css::lexer::trim_css_ascii_ws(raw_params);
+        let trimmed_params = zenui_css_value_parse::lexer::trim_css_ascii_ws(raw_params);
         match trimmed_name.as_str() {
             "@media" => {
                 let mq = if is_current {
@@ -1254,6 +1258,8 @@ impl LoweredStaged {
                 &keyframe_conditions,
                 &self.layers.layer_order,
             );
+        let required_caps =
+            super::super::caps::required_caps_for_sheet_parts(&rules, &properties, &keyframes);
         Ok(CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 identity_id: super::next_sheet_identity_id(),
@@ -1265,6 +1271,7 @@ impl LoweredStaged {
                 hooks: self.hooks,
                 layer_order: self.layers.layer_order,
                 checked_current: self.config.matrix.profile() == CapabilityProfile::Current,
+                required_caps,
                 theme_defaults: Arc::from([]),
                 deps: meta.deps,
                 targets_descendants: meta.targets_descendants,

@@ -1,6 +1,6 @@
 //! S01 `CURRENT` 能力矩阵的迭代选择器结构校验（零调用栈递归，覆盖 `Strict`/`Lowered`/`StrictWithNesting`）。
 
-use zenui_css::selector::{
+use zenui_css_value_parse::selector::{
     AttrCaseSensitivity, AttrMatcher, AttrNamespace, Combinator, ComplexSelector, CompoundSelector,
     ElementSelector, MAX_COMBINATOR_CHAIN, PseudoClass, PseudoElement, SelectorList,
     SimpleSelector, TextDirection, ZENUI_ELEMENTS,
@@ -30,8 +30,12 @@ pub(super) fn check_selector_list_with_mode(
         return Err(CapabilityError::new(
             "(empty selector list)",
             CapabilityStatus::Unsupported {
-                reason: "empty or forgiving-pruned selector lists are outside ZenUI's restricted selector profile",
-                suggestion: "provide at least one valid ZenUI selector",
+                reason: crate::cascade::capability::cap_reason!(
+                    "empty or forgiving-pruned selector lists are outside ZenUI's restricted selector profile"
+                ),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "provide at least one valid ZenUI selector"
+                ),
             },
         ));
     }
@@ -53,8 +57,12 @@ pub(super) fn check_selector_list_with_mode(
             return Err(CapabilityError::new(
                 "(combinator chain)",
                 CapabilityStatus::Unsupported {
-                    reason: "combinator chain exceeds ZenUI's restricted selector profile bound",
-                    suggestion: "simplify selector combinator chains to at most 64 combinators",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "combinator chain exceeds ZenUI's restricted selector profile bound"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "simplify selector combinator chains to at most 64 combinators"
+                    ),
                 },
             ));
         }
@@ -111,8 +119,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         diag_tag,
                         CapabilityStatus::Unsupported {
-                            reason: "HTML or unknown element tags are outside ZenUI's widget vocabulary",
-                            suggestion: "use a ZenUI widget element name (e.g. `view`, `text`, `button`) or a class selector",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "HTML or unknown element tags are outside ZenUI's widget vocabulary"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use a ZenUI widget element name (e.g. `view`, `text`, `button`) or a class selector"
+                            ),
                         },
                     ));
                 }
@@ -124,8 +136,12 @@ fn check_compound_selector<'a>(
                 return Err(CapabilityError::new(
                     "namespace selector",
                     CapabilityStatus::Unsupported {
-                        reason: "XML namespace selectors are outside ZenUI's selector model",
-                        suggestion: "use plain ZenUI element or class selectors without namespace prefixes",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "XML namespace selectors are outside ZenUI's selector model"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "use plain ZenUI element or class selectors without namespace prefixes"
+                        ),
                     },
                 ));
             }
@@ -155,8 +171,12 @@ fn check_compound_selector<'a>(
             return Err(CapabilityError::new(
                 name,
                 CapabilityStatus::Unsupported {
-                    reason: "pseudo-elements are only allowed on the rightmost top-level subject compound (not inside `:is()`/`:where()`/`:not()`/`:has()` or non-subject compounds)",
-                    suggestion: "place `::before`, `::after`, `::placeholder`, or `::selection` on the final selector subject",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "pseudo-elements are only allowed on the rightmost top-level subject compound (not inside `:is()`/`:where()`/`:not()`/`:has()` or non-subject compounds)"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "place `::before`, `::after`, `::placeholder`, or `::selection` on the final selector subject"
+                    ),
                 },
             ));
         }
@@ -167,8 +187,12 @@ fn check_compound_selector<'a>(
             return Err(CapabilityError::new(
                 "&",
                 CapabilityStatus::Unsupported {
-                    reason: "unresolved nesting selector `&` is not allowed in top-level or lowered `CURRENT` selectors",
-                    suggestion: "resolve `&` to a concrete ZenUI selector or use nesting inside a CSS rule block",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "unresolved nesting selector `&` is not allowed in top-level or lowered `CURRENT` selectors"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "resolve `&` to a concrete ZenUI selector or use nesting inside a CSS rule block"
+                    ),
                 },
             ));
         }
@@ -182,8 +206,12 @@ fn check_compound_selector<'a>(
                 return Err(CapabilityError::new(
                     format!("[{attr_name}]"),
                     CapabilityStatus::Unsupported {
-                        reason: "XML namespace attribute selectors are outside ZenUI's selector model",
-                        suggestion: "use plain attribute selectors such as `[data-state=open]`",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "XML namespace attribute selectors are outside ZenUI's selector model"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "use plain attribute selectors such as `[data-state=open]`"
+                        ),
                     },
                 ));
             }
@@ -191,8 +219,12 @@ fn check_compound_selector<'a>(
                 return Err(CapabilityError::new(
                     format!("[{attr_name}|=...]"),
                     CapabilityStatus::Unsupported {
-                        reason: "attribute dash-match `|=` is outside ZenUI's restricted selector profile",
-                        suggestion: "use `=`, `^=`, `~=`, `$=`, or `*=` attribute matchers",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "attribute dash-match `|=` is outside ZenUI's restricted selector profile"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "use `=`, `^=`, `~=`, `$=`, or `*=` attribute matchers"
+                        ),
                     },
                 ));
             }
@@ -204,8 +236,12 @@ fn check_compound_selector<'a>(
                         return Err(CapabilityError::new(
                             ":not()",
                             CapabilityStatus::Unsupported {
-                                reason: "empty `:not()` selector list is outside ZenUI's restricted selector profile",
-                                suggestion: "provide at least one valid compound selector inside `:not(...)`",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "empty `:not()` selector list is outside ZenUI's restricted selector profile"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "provide at least one valid compound selector inside `:not(...)`"
+                                ),
                             },
                         ));
                     }
@@ -214,8 +250,12 @@ fn check_compound_selector<'a>(
                             return Err(CapabilityError::new(
                                 ":not(...)",
                                 CapabilityStatus::Unsupported {
-                                    reason: "`:not(...)` only accepts compound selectors in ZenUI's restricted selector profile",
-                                    suggestion: "negate a single compound selector without combinators inside `:not(...)`",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`:not(...)` only accepts compound selectors in ZenUI's restricted selector profile"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "negate a single compound selector without combinators inside `:not(...)`"
+                                    ),
                                 },
                             ));
                         }
@@ -237,8 +277,12 @@ fn check_compound_selector<'a>(
                         return Err(CapabilityError::new(
                             fn_name,
                             CapabilityStatus::Unsupported {
-                                reason: "empty or forgiving-pruned `:is()`/`:where()` is outside ZenUI's restricted selector profile",
-                                suggestion: "provide at least one valid ZenUI selector branch",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "empty or forgiving-pruned `:is()`/`:where()` is outside ZenUI's restricted selector profile"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "provide at least one valid ZenUI selector branch"
+                                ),
                             },
                         ));
                     }
@@ -254,7 +298,9 @@ fn check_compound_selector<'a>(
                                     } else {
                                         "`:is()`/`:where()` only accepts compound selectors in ZenUI's restricted selector profile"
                                     },
-                                    suggestion: "avoid combinators inside `:is()`/`:where()` or keep them outside `:has(...)`/`:not(...)`",
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "avoid combinators inside `:is()`/`:where()` or keep them outside `:has(...)`/`:not(...)`"
+                                    ),
                                 },
                             ));
                         }
@@ -270,8 +316,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         ":nth-child(... of ...)",
                         CapabilityStatus::Unsupported {
-                            reason: "`:nth-child(... of S)` selector filtering is outside ZenUI's restricted selector profile",
-                            suggestion: "use plain `:nth-child(An+B)` or class-based styling",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "`:nth-child(... of S)` selector filtering is outside ZenUI's restricted selector profile"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use plain `:nth-child(An+B)` or class-based styling"
+                            ),
                         },
                     ));
                 }
@@ -279,8 +329,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         ":dir(...)",
                         CapabilityStatus::Unsupported {
-                            reason: "`:dir(...)` only accepts `ltr` or `rtl` in ZenUI",
-                            suggestion: "use `:dir(ltr)` or `:dir(rtl)`",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "`:dir(...)` only accepts `ltr` or `rtl` in ZenUI"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use `:dir(ltr)` or `:dir(rtl)`"
+                            ),
                         },
                     ));
                 }
@@ -289,8 +343,12 @@ fn check_compound_selector<'a>(
                         return Err(CapabilityError::new(
                             ":has(:has(...))",
                             CapabilityStatus::Unsupported {
-                                reason: "nested `:has()` inside `:has()` is forbidden",
-                                suggestion: "remove nested `:has()` selectors",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "nested `:has()` inside `:has()` is forbidden"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "remove nested `:has()` selectors"
+                                ),
                             },
                         ));
                     }
@@ -298,8 +356,12 @@ fn check_compound_selector<'a>(
                         return Err(CapabilityError::new(
                             ":has()",
                             CapabilityStatus::Unsupported {
-                                reason: "empty `:has()` selector list is outside ZenUI's restricted selector profile",
-                                suggestion: "provide at least one bounded relative selector inside `:has(...)`",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "empty `:has()` selector list is outside ZenUI's restricted selector profile"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "provide at least one bounded relative selector inside `:has(...)`"
+                                ),
                             },
                         ));
                     }
@@ -310,8 +372,12 @@ fn check_compound_selector<'a>(
                             return Err(CapabilityError::new(
                                 ":has(...)",
                                 CapabilityStatus::Unsupported {
-                                    reason: "`:has()` in ZenUI's restricted selector profile only allows a single compound selector with optional `>` or `+` combinator",
-                                    suggestion: "use `:has(.a)`, `:has(> .a)`, or `:has(+ .a)` without `~` or chained combinators",
+                                    reason: crate::cascade::capability::cap_reason!(
+                                        "`:has()` in ZenUI's restricted selector profile only allows a single compound selector with optional `>` or `+` combinator"
+                                    ),
+                                    suggestion: crate::cascade::capability::cap_hint!(
+                                        "use `:has(.a)`, `:has(> .a)`, or `:has(+ .a)` without `~` or chained combinators"
+                                    ),
                                 },
                             ));
                         }
@@ -338,8 +404,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         css_name,
                         CapabilityStatus::Unsupported {
-                            reason: "browser navigation/autofill pseudo-classes do not apply to native desktop widgets",
-                            suggestion: "express widget state with `data-*` attributes or supported state pseudo-classes",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "browser navigation/autofill pseudo-classes do not apply to native desktop widgets"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "express widget state with `data-*` attributes or supported state pseudo-classes"
+                            ),
                         },
                     ));
                 }
@@ -347,8 +417,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         ":popover-open",
                         CapabilityStatus::Unsupported {
-                            reason: "HTML `:popover-open` is outside ZenUI's selector model",
-                            suggestion: "use `data-[state=open]` on overlay/popover roots",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "HTML `:popover-open` is outside ZenUI's selector model"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use `data-[state=open]` on overlay/popover roots"
+                            ),
                         },
                     ));
                 }
@@ -361,8 +435,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         css_name,
                         CapabilityStatus::Unsupported {
-                            reason: "HTML document/custom-element/top-layer pseudo-classes are outside ZenUI's selector model",
-                            suggestion: "express widget or dialog state with `data-*` attributes or supported state pseudo-classes",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "HTML document/custom-element/top-layer pseudo-classes are outside ZenUI's selector model"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "express widget or dialog state with `data-*` attributes or supported state pseudo-classes"
+                            ),
                         },
                     ));
                 }
@@ -381,7 +459,9 @@ fn check_compound_selector<'a>(
                         diag_name,
                         CapabilityStatus::Unsupported {
                             reason,
-                            suggestion: "use standard supported pseudo-classes or `data-*` attributes",
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use standard supported pseudo-classes or `data-*` attributes"
+                            ),
                         },
                     ));
                 }
@@ -389,8 +469,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         ":lang(...)",
                         CapabilityStatus::Unsupported {
-                            reason: "`:lang(...)` selector matching is outside ZenUI's restricted selector profile",
-                            suggestion: "use explicit `data-*` attributes or `[lang=...]`",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "`:lang(...)` selector matching is outside ZenUI's restricted selector profile"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use explicit `data-*` attributes or `[lang=...]`"
+                            ),
                         },
                     ));
                 }
@@ -408,8 +492,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         name,
                         CapabilityStatus::Unsupported {
-                            reason: "this pseudo-class has no committed semantic fact in ZenUI's S01 snapshot",
-                            suggestion: "use explicit `data-*` attributes or supported interactive/form pseudo-classes",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "this pseudo-class has no committed semantic fact in ZenUI's S01 snapshot"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "use explicit `data-*` attributes or supported interactive/form pseudo-classes"
+                            ),
                         },
                     ));
                 }
@@ -417,8 +505,12 @@ fn check_compound_selector<'a>(
                     return Err(CapabilityError::new(
                         ":host",
                         CapabilityStatus::Unsupported {
-                            reason: "Shadow DOM `:host` does not apply in ZenUI's native widget tree",
-                            suggestion: "target the component root with a `css!` class hook or `:scope`",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "Shadow DOM `:host` does not apply in ZenUI's native widget tree"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "target the component root with a `css!` class hook or `:scope`"
+                            ),
                         },
                     ));
                 }

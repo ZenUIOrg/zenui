@@ -1726,6 +1726,30 @@ version = "0.1.0"
 [[package]]
 name = "zenui-css"
 version = "0.1.0"
+dependencies = [
+ "zenui-css-ir",
+ "zenui-css-parse",
+ "zenui-css-value-parse",
+]
+
+[[package]]
+name = "zenui-css-ir"
+version = "0.1.0"
+
+[[package]]
+name = "zenui-css-parse"
+version = "0.1.0"
+dependencies = [
+ "zenui-css-ir",
+ "zenui-css-value-parse",
+]
+
+[[package]]
+name = "zenui-css-value-parse"
+version = "0.1.0"
+dependencies = [
+ "zenui-css-ir",
+]
 
 [[package]]
 name = "zenui-dx12"
@@ -1811,7 +1835,9 @@ dependencies = [
 name = "zenui-style"
 version = "0.1.0"
 dependencies = [
- "zenui-css",
+ "zenui-css-ir",
+ "zenui-css-parse",
+ "zenui-css-value-parse",
 ]
 
 [[package]]

@@ -21,7 +21,8 @@ pub(crate) fn ensure_spacers(
     parent: Option<NodeRef>,
 ) -> (usize, usize) {
     let tree = state.building_tree_key();
-    let initial_decls = style_mount::parse_css_inline_value("height", "0px").unwrap_or_default();
+    let initial_decls =
+        style_mount::parse_typed_length_inline("height", Length::px(0.0)).unwrap_or_default();
     let mut make = || {
         let slot = state.reserve_element(owner);
         let id = state.mint_element_node(slot, owner, parent);
@@ -115,7 +116,7 @@ pub(crate) fn set_spacer_height(state: &mut State, spacer: usize, rows: usize, r
         (changed, old)
     };
     if changed {
-        if let Ok(decls) = style_mount::parse_css_inline_value("height", &height.to_css_value())
+        if let Ok(decls) = style_mount::parse_typed_length_inline("height", height)
             && let Some(list) = state.dynamic_css_styles.get_mut(&spacer)
             && let Some(entry) = list.iter_mut().find(|s| s.property == "height")
         {

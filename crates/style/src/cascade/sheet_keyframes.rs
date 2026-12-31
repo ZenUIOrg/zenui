@@ -2,11 +2,11 @@
 
 use std::sync::Arc;
 
-use zenui_css::at_rule::{
+use zenui_css_value_parse::at_rule::{
     MAX_KEYFRAME_DECLS_PER_RULE, MAX_KEYFRAME_OFFSETS_PER_STOP, MAX_KEYFRAME_STOPS,
     MAX_PARSED_RULES_PER_SHEET,
 };
-use zenui_css::parser::{
+use zenui_css_value_parse::parser::{
     parse_single_lowered_declaration, parse_single_lowered_declaration_strict,
 };
 

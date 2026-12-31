@@ -1,6 +1,6 @@
 //! S03 能力矩阵的新增绘制原语、渐变背景、2D 变换原点/参考盒、伪元素内容与排版绘制属性校验。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{
@@ -28,7 +28,7 @@ pub(super) fn check_s03_border_corner_radius(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid corner border-radius value",
@@ -38,7 +38,7 @@ pub(super) fn check_s03_border_corner_radius(
     if (1..=2).contains(&items.len()) && items.iter().all(is_non_negative_length_percentage) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             prop_name,
             raw_value,
             "corner `border-*-radius` expects 1 or 2 non-negative lengths or percentages",
@@ -54,7 +54,7 @@ pub(super) fn check_s03_border_color_list(
     max_items: usize,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             if max_items == 1 {
@@ -72,7 +72,7 @@ pub(super) fn check_s03_border_color_list(
     if !items.is_empty() && items.len() <= max_items && items.iter().all(is_color_value) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             prop_name,
             raw_value,
             if max_items == 1 {
@@ -94,7 +94,7 @@ pub(super) fn check_s03_content(value: &CssValue, raw_value: &str) -> Result<(),
         if matches!(kw.as_str(), "none" | "normal") {
             return Ok(());
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             "content",
             raw_value,
             "quote keywords and non-string `content` values are outside ZenUI's generated pseudo-element model",
@@ -102,7 +102,7 @@ pub(super) fn check_s03_content(value: &CssValue, raw_value: &str) -> Result<(),
         ));
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "content",
             raw_value,
             "invalid `content` value",
@@ -110,7 +110,7 @@ pub(super) fn check_s03_content(value: &CssValue, raw_value: &str) -> Result<(),
         ));
     };
     if items.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "content",
             raw_value,
             "empty `content` value",
@@ -126,7 +126,7 @@ pub(super) fn check_s03_content(value: &CssValue, raw_value: &str) -> Result<(),
         [] => (items, None),
         &[pos] if pos > 0 && pos + 1 < items.len() => (&items[..pos], Some(&items[pos + 1..])),
         _ => {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "content",
                 raw_value,
                 "invalid `/` alt-text separator in `content`",
@@ -140,7 +140,7 @@ pub(super) fn check_s03_content(value: &CssValue, raw_value: &str) -> Result<(),
     {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "content",
             raw_value,
             "`url()`, `image-set()`, `counter()`, and quote keywords in `content` are outside ZenUI's desktop model",
@@ -156,7 +156,7 @@ pub(super) fn check_gradient_image_list(
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "empty image layer list",
@@ -170,7 +170,7 @@ pub(super) fn check_gradient_image_list(
         {
             continue;
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "`url()`, `image-set()`, and `cross-fade()` images are outside ZenUI's desktop asset model",
@@ -194,7 +194,7 @@ pub(super) fn check_layer_size_list(
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "empty layer size list",
@@ -208,7 +208,7 @@ pub(super) fn check_layer_size_list(
     };
     for layer in layers {
         let Some(items) = space_items(layer) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "invalid layer size entry",
@@ -226,7 +226,7 @@ pub(super) fn check_layer_size_list(
             _ => false,
         };
         if !ok {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "invalid layer size value",
@@ -250,7 +250,7 @@ pub(super) fn check_s03_background_position(
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "background-position",
             raw_value,
             "empty `background-position` list",
@@ -259,7 +259,7 @@ pub(super) fn check_s03_background_position(
     }
     for layer in layers {
         let Some(items) = space_items(layer) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "background-position",
                 raw_value,
                 "invalid `background-position` layer",
@@ -267,7 +267,7 @@ pub(super) fn check_s03_background_position(
             ));
         };
         if items.is_empty() || items.len() > 4 {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "background-position",
                 raw_value,
                 "`background-position` expects 1 to 4 position tokens per layer",
@@ -276,7 +276,7 @@ pub(super) fn check_s03_background_position(
         }
         let refs: Vec<&CssValue> = items.iter().collect();
         if !is_valid_position_with_vars(&refs, true, 4) {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "background-position",
                 raw_value,
                 "invalid `background-position` syntax",
@@ -300,7 +300,7 @@ pub(super) fn check_s03_background_position_axis(
     };
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "empty background-position axis list",
@@ -309,7 +309,7 @@ pub(super) fn check_s03_background_position_axis(
     }
     for layer in layers {
         let Some(items) = space_items(layer) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "invalid background-position axis value",
@@ -334,7 +334,7 @@ pub(super) fn check_s03_background_position_axis(
             _ => false,
         };
         if !ok {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "invalid background-position axis component",
@@ -352,7 +352,7 @@ pub(super) fn check_layer_repeat_list(
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "empty layer repeat list",
@@ -368,7 +368,7 @@ pub(super) fn check_layer_repeat_list(
     };
     for layer in layers {
         let Some(items) = space_items(layer) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "invalid layer repeat entry",
@@ -387,7 +387,7 @@ pub(super) fn check_layer_repeat_list(
             _ => false,
         };
         if !ok {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "invalid layer repeat value",
@@ -413,7 +413,7 @@ pub(super) fn check_s03_background_box(
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "empty background box list",
@@ -430,7 +430,7 @@ pub(super) fn check_s03_background_box(
             _ => false,
         };
         if !ok {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 if allow_text {
@@ -454,7 +454,7 @@ pub(super) fn check_s03_transform_origin(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transform-origin",
             raw_value,
             "invalid `transform-origin` syntax",
@@ -462,7 +462,7 @@ pub(super) fn check_s03_transform_origin(
         ));
     };
     if items.len() == 3 {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transform-origin",
             raw_value,
             "3D `transform-origin` Z offset is outside ZenUI's 2D paint transform model",
@@ -470,7 +470,7 @@ pub(super) fn check_s03_transform_origin(
         ));
     }
     if !(1..=2).contains(&items.len()) {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transform-origin",
             raw_value,
             "`transform-origin` expects 1 or 2 2D position values",
@@ -481,7 +481,7 @@ pub(super) fn check_s03_transform_origin(
     if is_valid_position_with_vars(&refs, false, 2) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "transform-origin",
             raw_value,
             "invalid 2D `transform-origin` coordinate pair",
@@ -499,7 +499,7 @@ pub(super) fn check_s03_optional_color(
     if as_ident_lower(value).as_deref() == Some(keyword) || is_color_value(value) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             prop_name,
             raw_value,
             "expected a CSS color or keyword value",
@@ -517,7 +517,7 @@ fn validate_single_text_shadow_layer(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(layer) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "text-shadow",
             raw_value,
             "invalid `text-shadow` syntax",
@@ -572,7 +572,7 @@ fn validate_single_text_shadow_layer(
         } else if is_color_value(item) {
             states = step_color(states);
         } else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "text-shadow",
                 raw_value,
                 "unsupported token in `text-shadow`",
@@ -580,7 +580,7 @@ fn validate_single_text_shadow_layer(
             ));
         }
         if states == 0 {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "text-shadow",
                 raw_value,
                 "`text-shadow` requires 2 or 3 contiguous lengths (non-negative blur) and at most one color",
@@ -597,7 +597,7 @@ fn validate_single_text_shadow_layer(
     if ok {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "text-shadow",
             raw_value,
             "`text-shadow` requires 2 or 3 contiguous lengths and at most one color",
@@ -615,7 +615,7 @@ pub(super) fn check_s03_text_shadow(
     }
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "text-shadow",
             raw_value,
             "invalid empty `text-shadow` list",
@@ -643,14 +643,14 @@ pub(super) fn check_s03_font_style(
     {
         if let CssValue::Dimension { value: v, unit } = ang {
             let deg = match unit {
-                zenui_css::value::Unit::Deg => *v,
-                zenui_css::value::Unit::Rad => *v * (180.0 / std::f64::consts::PI),
-                zenui_css::value::Unit::Turn => *v * 360.0,
-                zenui_css::value::Unit::Grad => *v * 0.9,
+                zenui_css_value_parse::value::Unit::Deg => *v,
+                zenui_css_value_parse::value::Unit::Rad => *v * (180.0 / std::f64::consts::PI),
+                zenui_css_value_parse::value::Unit::Turn => *v * 360.0,
+                zenui_css_value_parse::value::Unit::Grad => *v * 0.9,
                 _ => f64::NAN,
             };
             if !(-90.0..=90.0).contains(&deg) {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "font-style",
                     raw_value,
                     "`font-style: oblique <angle>` angle must be within `-90deg..=90deg`",
@@ -660,7 +660,7 @@ pub(super) fn check_s03_font_style(
         }
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "font-style",
         raw_value,
         "invalid `font-style` value",
@@ -697,7 +697,7 @@ pub(super) fn check_s03_font_stretch(
     if ok {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "font-stretch",
             raw_value,
             "invalid `font-stretch` value",
@@ -711,7 +711,7 @@ pub(super) fn check_s03_font_variant_numeric(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "font-variant-numeric",
             raw_value,
             "invalid `font-variant-numeric` value",
@@ -719,7 +719,7 @@ pub(super) fn check_s03_font_variant_numeric(
         ));
     };
     if items.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "font-variant-numeric",
             raw_value,
             "empty `font-variant-numeric` value",
@@ -758,7 +758,7 @@ pub(super) fn check_s03_font_variant_numeric(
             _ => false,
         };
         if !ok {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "font-variant-numeric",
                 raw_value,
                 "invalid or conflicting `font-variant-numeric` keyword",
@@ -778,7 +778,7 @@ pub(super) fn check_s03_text_decoration_thickness(
     {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "text-decoration-thickness",
             raw_value,
             "`text-decoration-thickness` expects `auto`, `from-font`, or a non-negative length/percentage",
@@ -794,7 +794,7 @@ pub(super) fn check_s03_text_underline_offset(
     if as_ident_lower(value).as_deref() == Some("auto") || is_length_percentage(value) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "text-underline-offset",
             raw_value,
             "`text-underline-offset` expects `auto` or a CSS length/percentage",
@@ -818,7 +818,7 @@ pub(super) fn check_s03_line_clamp(
     if positive_lit && top_level_numbers_are_integers(raw_value) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "-webkit-line-clamp",
             raw_value,
             "`-webkit-line-clamp` expects `none` or a positive integer",

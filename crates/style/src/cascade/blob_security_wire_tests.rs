@@ -30,6 +30,7 @@ fn pre_tokenization_oom_unit_other_poisoning_and_class_pool_reservation() {
     let mut w_bc = BlobWriter::new();
     w_bc.write_bytes(&MAGIC_INLINE);
     w_bc.write_u32(BLOB_ABI_HASH);
+    w_bc.write_u32(0);
     w_bc.write_varint(2);
     for s in [s_big_custom, big.as_str()] {
         w_bc.write_varint(s.len());
@@ -53,6 +54,7 @@ fn pre_tokenization_oom_unit_other_poisoning_and_class_pool_reservation() {
     let mut w_bcss = BlobWriter::new();
     w_bcss.write_bytes(&MAGIC_INLINE);
     w_bcss.write_u32(BLOB_ABI_HASH);
+    w_bcss.write_u32(0);
     w_bcss.write_varint(2);
     for s in [s_big_css, big.as_str()] {
         w_bcss.write_varint(s.len());
@@ -98,6 +100,7 @@ fn pre_tokenization_oom_unit_other_poisoning_and_class_pool_reservation() {
     let mut w_nc = BlobWriter::new();
     w_nc.write_bytes(&MAGIC_INLINE);
     w_nc.write_u32(BLOB_ABI_HASH);
+    w_nc.write_u32(0);
     w_nc.write_varint(3);
     for s in [s_noncanon, "--a", "/*c*/var(--a)"] {
         w_nc.write_varint(s.len());
@@ -544,6 +547,7 @@ fn exhaustiveness_wire_invariants_b1_through_b7() {
     w_b5.write_bytes(&MAGIC_SHEET);
     w_b5.write_u32(BLOB_ABI_HASH);
     w_b5.write_u8(0);
+    w_b5.write_u32(0);
     w_b5.write_varint(2);
     for s in [s_b5, bad_layer.as_str()] {
         w_b5.write_varint(s.len());
@@ -641,6 +645,7 @@ fn exhaustiveness_wire_invariants_b1_through_b7() {
     w_b7.write_bytes(&MAGIC_SHEET);
     w_b7.write_u32(BLOB_ABI_HASH);
     w_b7.write_u8(0);
+    w_b7.write_u32(0);
     w_b7.write_varint(3);
     for s in [s_b7, "leaf", big_cls.as_str()] {
         w_b7.write_varint(s.len());
@@ -839,6 +844,7 @@ fn supports_empty_selector_transient_budget_compact_reuse_and_validation_memoiza
     let mut w_bad_name = BlobWriter::new();
     w_bad_name.write_bytes(&MAGIC_INLINE);
     w_bad_name.write_u32(BLOB_ABI_HASH);
+    w_bad_name.write_u32(0);
     w_bad_name.write_varint(1);
     w_bad_name.write_varint(bad_long_name.len());
     w_bad_name.write_bytes(bad_long_name.as_bytes());
@@ -897,6 +903,7 @@ fn supports_empty_selector_transient_budget_compact_reuse_and_validation_memoiza
     let mut w_memo_custom = BlobWriter::new();
     w_memo_custom.write_bytes(&MAGIC_INLINE);
     w_memo_custom.write_u32(BLOB_ABI_HASH);
+    w_memo_custom.write_u32(0);
     w_memo_custom.write_varint(3);
     for s in ["--sec-memo-custom", "a", big_list_raw.as_str()] {
         w_memo_custom.write_varint(s.len());
@@ -931,6 +938,7 @@ fn supports_empty_selector_transient_budget_compact_reuse_and_validation_memoiza
     let mut w_memo_std = BlobWriter::new();
     w_memo_std.write_bytes(&MAGIC_INLINE);
     w_memo_std.write_u32(BLOB_ABI_HASH);
+    w_memo_std.write_u32(0);
     w_memo_std.write_varint(1);
     w_memo_std.write_varint(1);
     w_memo_std.write_bytes(b"a");
@@ -964,6 +972,7 @@ fn supports_empty_selector_transient_budget_compact_reuse_and_validation_memoiza
     w_rs.write_bytes(&MAGIC_SHEET);
     w_rs.write_u32(BLOB_ABI_HASH);
     w_rs.write_u8(0);
+    w_rs.write_u32(0);
     // String table: [s_rel_stage, "leaf", 1000 unique 50 KiB class names]
     w_rs.write_varint(1_002);
     for s in [s_rel_stage, "leaf"] {
@@ -1030,7 +1039,9 @@ fn bounded_validation_cache_style_query_transient_large_collections_and_singlefl
         "1px, 2px, 3px, a_b_c",
         "   \t\n\r   a   b   ",
     ] {
-        let actual = zenui_css::lexer::tokenize(sample).unwrap().len();
+        let actual = zenui_css_value_parse::lexer::tokenize(sample)
+            .unwrap()
+            .len();
         let bound = super::super::blob_codec::max_possible_css_tokens(sample);
         assert!(
             actual <= bound,
@@ -1048,6 +1059,7 @@ fn bounded_validation_cache_style_query_transient_large_collections_and_singlefl
             let mut w = BlobWriter::new();
             w.write_bytes(&MAGIC_INLINE);
             w.write_u32(BLOB_ABI_HASH);
+            w.write_u32(0);
             w.write_varint(1);
             w.write_varint(sentinel.len());
             w.write_bytes(sentinel.as_bytes());
@@ -1236,6 +1248,7 @@ fn bounded_validation_cache_style_query_transient_large_collections_and_singlefl
     let mut w_nc = BlobWriter::new();
     w_nc.write_bytes(&MAGIC_INLINE);
     w_nc.write_u32(BLOB_ABI_HASH);
+    w_nc.write_u32(0);
     w_nc.write_varint(3);
     for s in [s_near_cap, pad_60k.as_str(), tok_64k.as_str()] {
         w_nc.write_varint(s.len());

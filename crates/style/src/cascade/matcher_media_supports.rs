@@ -7,28 +7,39 @@
 //! - `FULL_CASCADE @supports` 与预级联过滤共用 [`is_valid_full_cascade_decl`]，并支持 CSS Conditional 5
 //!   `font-tech(...)` / `font-format(...)`。
 
-use zenui_css::at_rule::{
-    MediaCondition, MediaFeature, MediaQuery, MediaQueryList, MediaType, SupportsCondition,
-    escape_css_ident,
+use zenui_css_value_parse::at_rule::{
+    MediaCondition, MediaFeature, MediaQuery, MediaQueryList, MediaType,
 };
-use zenui_css::parser::{parse_inline_style_full_cascade, parse_inline_style_full_cascade_strict};
-use zenui_css::value::{CssValue, Unit, validate_declaration_value_str};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::at_rule::{SupportsCondition, escape_css_ident};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::parser::{
+    parse_inline_style_full_cascade, parse_inline_style_full_cascade_strict,
+};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::value::validate_declaration_value_str;
+use zenui_css_value_parse::value::{CssValue, Unit};
 
 use super::calc_eval::{CalcContext, css_saturate_i32, eval_css_qty, eval_length_px};
+#[cfg(feature = "runtime-css")]
 use super::capability::{CapabilityMatrix, CapabilityProfile};
+#[cfg(feature = "runtime-css")]
 use super::decl_validate::is_valid_full_cascade_decl;
 use super::facts::Environment;
 use super::matcher_conditions::{
     TriBool, compare_aspect_ratio, compare_range, eval_aspect_ratio_value,
 };
+#[cfg(feature = "runtime-css")]
 use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty};
 use super::types::{
     CascadeMediaType, ColorSchemePref, ContrastPref, ForcedColorsPref, HoverPref, PointerPref,
     ReducedMotionPref,
 };
+#[cfg(feature = "runtime-css")]
 use super::value::check_decl_deterministic_intern_limits;
 
 /// 在给定能力矩阵下求值 `@supports` 条件。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: CapabilityMatrix) -> bool {
     if matrix.profile() == CapabilityProfile::Current {
         return matrix.evaluate_supports(cond);
@@ -36,9 +47,9 @@ pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: Capabili
     cond.evaluate_with_fonts(
         &full_cascade_supports_decl,
         &|sel| {
-            zenui_css::selector::parse_complex_selector_unforgiving(
+            zenui_css_parse::selector::parse_complex_selector_unforgiving(
                 sel,
-                zenui_css::selector::SelectorProfile::FullCascade,
+                zenui_css_value_parse::selector::SelectorProfile::FullCascade,
             )
             .is_ok()
         },
@@ -51,12 +62,13 @@ pub(crate) fn eval_supports_condition(cond: &SupportsCondition, matrix: Capabili
 /// 自定义属性按 `<declaration-value>` 递归校验平衡分隔符及 `var()`/`attr()`；
 /// 标准属性仅对本引擎 `StandardProperty` 中已实现且能被接受的声明返回 `true`，
 /// 未实现属性（如 `view-transition-name`）与预级联丢弃行为严格一致地返回 `false`。
+#[cfg(feature = "runtime-css")]
 fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
     // `property` 已由 `at_rule_supports` 解码为标识符文本（如 `--\ ` → `"-- "`），绝不可再做 `.trim_ascii()`。
     if property.is_empty() || property.len() > MAX_INTERNED_NAME_BYTES {
         return false;
     }
-    let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(value);
+    let val_trimmed = zenui_css_value_parse::lexer::trim_css_ascii_ws(value);
     // CSS Custom Properties 1: 自定义属性允许空值（如 `@supports (--x: )` / `@supports (--x:)`），
     // 统一通过 `validate_declaration_value_str` 校验分隔符平衡、尾部 `!important` 与 `var()`/`attr()` 语法，
     // 并同步执行与 `parse_css` 一致的确定性字节与编码键预算检查。
@@ -84,7 +96,8 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
         )
         .is_ok();
     }
-    if val_trimmed.is_empty() || zenui_css::lexer::has_top_level_semicolon(val_trimmed) {
+    if val_trimmed.is_empty() || zenui_css_value_parse::lexer::has_top_level_semicolon(val_trimmed)
+    {
         return false;
     }
     let lower = property.to_ascii_lowercase();
@@ -109,6 +122,7 @@ fn full_cascade_supports_decl(property: &str, value: &str) -> bool {
 }
 
 /// CSS Conditional Rules 5 `font-tech(<font-tech>)` 静态支持表（对齐 Chrome 158 基线）。
+#[cfg(feature = "runtime-css")]
 fn full_cascade_supports_font_tech(tech: &str) -> bool {
     matches!(
         tech,
@@ -124,6 +138,7 @@ fn full_cascade_supports_font_tech(tech: &str) -> bool {
 }
 
 /// CSS Conditional Rules 5 `font-format(<font-format>)` 静态支持表（对齐 Chrome 158 基线）。
+#[cfg(feature = "runtime-css")]
 fn full_cascade_supports_font_format(fmt: &str) -> bool {
     matches!(
         fmt,

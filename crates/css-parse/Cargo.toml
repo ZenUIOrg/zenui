@@ -1,0 +1,17 @@
+[package]
+name = "zenui-css-parse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Full CSS stylesheet, selector, nesting, at-rule, and css! macro parser for ZenUI"
+
+[dependencies]
+zenui-css-ir.workspace = true
+zenui-css-value-parse.workspace = true
+
+[lints]
+workspace = true

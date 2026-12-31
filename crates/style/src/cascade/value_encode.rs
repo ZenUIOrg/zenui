@@ -5,7 +5,9 @@
 
 use std::fmt::Write as _;
 
-use zenui_css::value::{CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, ListSeparator};
+use zenui_css_value_parse::value::{
+    CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, ListSeparator,
+};
 
 use super::value::{DeclInternError, MAX_ENCODED_KEY_BYTES};
 

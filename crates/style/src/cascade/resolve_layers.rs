@@ -7,19 +7,27 @@
 //!   稀疏保存原始前缀 `kept` 于 `layer_inherit_seeds`，保证多层 `inherit` 链与 Chrome 158 `FillLayer`
 //!   语义完全一致，同时维持常态零额外堆分配与全相同列表的 `ComputedStyle` 结构 `Eq`。
 
+#[cfg(any(test, feature = "cssom-trace"))]
 use std::borrow::Cow;
+#[cfg(any(test, feature = "cssom-trace"))]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize};
+#[cfg(any(test, feature = "cssom-trace"))]
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
 
 use super::computed::ComputedStyle;
 use super::computed_bg::{BackgroundRepeatLayer, BackgroundSizeLayer};
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::facts::ResolveError;
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::property::StandardProperty;
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::resolve::{MAX_ELEMENT_CUSTOM_PROP_BYTES, PropertyTrace};
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::resolve_format::format_computed_property_typed;
 
+#[cfg(any(test, feature = "cssom-trace"))]
 const BG_LAYER_PROPS: [StandardProperty; 8] = [
     StandardProperty::BackgroundPositionX,
     StandardProperty::BackgroundPositionY,
@@ -31,6 +39,7 @@ const BG_LAYER_PROPS: [StandardProperty; 8] = [
     StandardProperty::BackgroundBlendMode,
 ];
 
+#[cfg(any(test, feature = "cssom-trace"))]
 const MASK_LAYER_PROPS: [StandardProperty; 7] = [
     StandardProperty::MaskRepeat,
     StandardProperty::MaskSize,
@@ -42,6 +51,7 @@ const MASK_LAYER_PROPS: [StandardProperty; 7] = [
 ];
 
 /// 按词法层级统计顶层逗号分隔图层数（忽略 `url("a,b")`、`image-set(...)`、`calc(...)` 内部逗号），至少返回 1。
+#[cfg(any(test, feature = "cssom-trace"))]
 fn count_top_level_layers(text: &str) -> usize {
     let Ok(tokens) = tokenize(text) else {
         return 1;
@@ -65,6 +75,7 @@ fn count_top_level_layers(text: &str) -> usize {
 }
 
 /// 按顶层逗号切分已格式化的列表属性，保留函数与括号内部逗号不被误拆。
+#[cfg(any(test, feature = "cssom-trace"))]
 fn split_top_level_comma_items(text: &str) -> Vec<&str> {
     let Ok(tokens) = tokenize(text) else {
         return vec![text.trim()];
@@ -92,6 +103,7 @@ fn split_top_level_comma_items(text: &str) -> Vec<&str> {
     out
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn normalize_layer_group(
     style: &mut ComputedStyle,
     props: &[StandardProperty],
@@ -243,6 +255,7 @@ pub(crate) fn normalize_typed_bg_layers(style: &mut ComputedStyle, layer_count: 
 }
 
 /// 按最终 `background-image` / `mask-image` 图层数规范化所有多图层背景与遮罩子属性。
+#[cfg(any(test, feature = "cssom-trace"))]
 pub(crate) fn apply_layer_list_normalization(
     style: &mut ComputedStyle,
     traces: &mut BTreeMap<String, PropertyTrace>,

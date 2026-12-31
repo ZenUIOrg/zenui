@@ -712,7 +712,7 @@ fn property_syntax_deep_trees_do_not_overflow_stack() {
     assert!(dbg_str.starts_with("Multiplier("));
     assert!(!matches_public_syntax_runtime(
         &mult,
-        &zenui_css::value::CssValue::Number(1.0),
+        &zenui_css_value_parse::value::CssValue::Number(1.0),
         "1",
         true,
     ));

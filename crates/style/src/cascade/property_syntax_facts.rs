@@ -5,8 +5,10 @@
 
 use std::borrow::Cow;
 
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::property_syntax::{SyntaxDataType, SyntaxMultiplier};
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::property_syntax::SyntaxDataType;
+use zenui_css_value_parse::property_syntax::SyntaxMultiplier;
 
 use super::super::sheet::PropertySyntax;
 
@@ -85,6 +87,7 @@ pub(crate) fn ascii_lower_stack<'b, const N: usize>(
 }
 
 impl<'a> SyntaxDataTypeRef<'a> {
+    #[cfg(feature = "runtime-css")]
     pub(super) fn from_owned(dt: &'a SyntaxDataType) -> Self {
         match dt {
             SyntaxDataType::Length => Self::Length,
@@ -415,7 +418,7 @@ pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
     tokens.iter().any(|t| match &t.token {
         CssToken::Function(name) => name.eq_ignore_ascii_case("light-dark"),
         CssToken::Ident(name) => {
-            zenui_css::value::SystemColor::from_css(name).is_some()
+            zenui_css_value_parse::value::SystemColor::from_css(name).is_some()
                 || name.eq_ignore_ascii_case("-webkit-link")
                 || name.eq_ignore_ascii_case("-webkit-activelink")
         }

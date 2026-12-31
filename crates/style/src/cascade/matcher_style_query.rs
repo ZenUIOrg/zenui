@@ -7,9 +7,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use zenui_css::at_rule::{StyleCondition, StyleFeature};
-use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
-use zenui_css::value::{CssWideKeyword, validate_declaration_value_str};
+use zenui_css_value_parse::at_rule::{StyleCondition, StyleFeature};
+use zenui_css_value_parse::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css_value_parse::value::{CssWideKeyword, validate_declaration_value_str};
 
 use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
@@ -608,7 +608,8 @@ fn substitute_container_vars_and_attrs(
 fn opt_trimmed_eq(a: Option<&str>, b: Option<&str>) -> bool {
     match (a, b) {
         (Some(lhs), Some(rhs)) => {
-            zenui_css::lexer::trim_css_ascii_ws(lhs) == zenui_css::lexer::trim_css_ascii_ws(rhs)
+            zenui_css_value_parse::lexer::trim_css_ascii_ws(lhs)
+                == zenui_css_value_parse::lexer::trim_css_ascii_ws(rhs)
         }
         (None, None) => true,
         _ => false,

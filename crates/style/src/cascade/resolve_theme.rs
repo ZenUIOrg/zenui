@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use zenui_css::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
@@ -541,7 +541,8 @@ impl CustomResolver<'_> {
             if !self.theme_cycle_broken.contains(&id)
                 && !has_real_var_or_attr_token(raw)
                 && parse_single_wide_keyword(raw).is_none()
-                && zenui_css::value::validate_declaration_value_str(raw, false, true).is_ok()
+                && zenui_css_value_parse::value::validate_declaration_value_str(raw, false, true)
+                    .is_ok()
             {
                 self.missing_theme_causes.remove(&id);
                 self.clear_deferred(id);

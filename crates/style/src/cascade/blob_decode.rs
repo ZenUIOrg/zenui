@@ -7,16 +7,16 @@
 //!   预检三池剩余容量并一次性提交，再调用 `finalize_compiled_rules` 与
 //!   `extract_sheet_viewport_media_deps` 单源重建全部派生摘要；任一错误均保证三池零污染。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use zenui_css::at_rule::{
+use zenui_css_value_parse::at_rule::{
     MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET, render_tokens_raw,
 };
-use zenui_css::lexer::{CssToken, SpannedToken, tokenize};
-use zenui_css::parser::{LayerOrderDecl, RuleCondition};
-use zenui_css::selector::{PseudoClass, SelectorList, SimpleSelector};
-use zenui_css::value::{
+use zenui_css_value_parse::lexer::{CssToken, SpannedToken, tokenize};
+use zenui_css_value_parse::parser::{LayerOrderDecl, RuleCondition};
+use zenui_css_value_parse::selector::{PseudoClass, SelectorList, SimpleSelector};
+use zenui_css_value_parse::value::{
     CssValue, ListSeparator, parse_value_tokens, validate_declaration_value_tokens,
 };
 
@@ -26,21 +26,14 @@ use super::blob_codec::{
     MAX_CURRENT_STRICT_SELECTOR_DEPTH, MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH, StringTable,
     u8_to_compact_unit, u8_to_sys_color, u8_to_wide_kw,
 };
-use super::capability::{
-    CapabilityMatrix, RuleTargetContext, SelectorCheckMode, layer_unsupported_error,
-};
-use super::capability_resolve::{
-    check_custom_decl_raw_for_current, check_standard_decl_header_for_current,
-    check_standard_decl_parts_for_current,
-};
+use super::capability::{RuleTargetContext, SelectorCheckMode};
+use super::caps::CapabilityFlags;
 use super::deps::{PreparedRuleRelationPlan, StagedRelationCompounds};
 use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, MAX_INTERNED_PROPERTIES,
     PropertyId, StandardProperty,
 };
-use super::property_syntax::{
-    check_registered_property_parts_for_current, is_valid_full_cascade_property_parts,
-};
+use super::property_syntax::is_valid_full_cascade_property_parts;
 use super::sheet::{
     CompiledPropertyRule, CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef,
     KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError, next_sheet_identity_id,
@@ -54,36 +47,42 @@ use super::value::{
     NamedColorId, PoolValueTag, StagedBlobPoolEntry, Value, ValuePoolId,
     parse_custom_css_wide_keyword_tokens,
 };
-use super::value_helpers::{is_integer_sensitive_property, try_serialize_css_value_raw_bounded};
 use super::viewport_deps::extract_sheet_viewport_media_deps;
 
 #[path = "blob_decode_ast.rs"]
 mod ast;
 #[path = "blob_decode_cond.rs"]
 mod cond;
+#[path = "blob_decode_current.rs"]
+mod current;
 #[path = "blob_decode_value.rs"]
 mod val;
 use ast::{SelectorDecodePolicy, read_selector_list};
 use cond::read_conditions;
+use current::{
+    CurrentValidationCache, compute_staged_inline_required_caps,
+    compute_staged_sheet_required_caps, validate_staged_decl_for_current,
+    validate_staged_sheet_for_current,
+};
 use val::read_css_value;
 
 #[derive(Clone, Copy)]
-enum StagedProp {
+pub(super) enum StagedProp {
     Standard(StandardProperty),
     Custom(usize),
 }
 
 #[derive(Clone, Copy)]
-enum StagedVal {
+pub(super) enum StagedVal {
     Inline(Value),
     Pool(PoolValueTag, usize),
 }
 
 #[derive(Clone, Copy)]
-struct StagedDecl {
-    prop: StagedProp,
-    val: StagedVal,
-    important: bool,
+pub(super) struct StagedDecl {
+    pub(super) prop: StagedProp,
+    pub(super) val: StagedVal,
+    pub(super) important: bool,
 }
 
 impl StagedDecl {
@@ -100,36 +99,36 @@ impl StagedDecl {
     }
 }
 
-struct StagedRule {
-    match_subject_directly: bool,
-    layer: Option<Arc<str>>,
-    label: Option<String>,
-    selector: SelectorList,
-    targets_descendants: bool,
-    descendant_filter: Option<Arc<DescendantSelectorFilter>>,
-    conditions: Arc<[Arc<RuleCondition>]>,
-    decls: Vec<StagedDecl>,
+pub(super) struct StagedRule {
+    pub(super) match_subject_directly: bool,
+    pub(super) layer: Option<Arc<str>>,
+    pub(super) label: Option<String>,
+    pub(super) selector: SelectorList,
+    pub(super) targets_descendants: bool,
+    pub(super) descendant_filter: Option<Arc<DescendantSelectorFilter>>,
+    pub(super) conditions: Arc<[Arc<RuleCondition>]>,
+    pub(super) decls: Vec<StagedDecl>,
 }
 
-struct StagedPropertyRule {
-    prop_idx: usize,
-    syntax: PropertySyntax,
-    inherits: bool,
-    initial_value: Option<String>,
-    conditions: Arc<[Arc<RuleCondition>]>,
-    layer: Option<Arc<str>>,
+pub(super) struct StagedPropertyRule {
+    pub(super) prop_idx: usize,
+    pub(super) syntax: PropertySyntax,
+    pub(super) inherits: bool,
+    pub(super) initial_value: Option<String>,
+    pub(super) conditions: Arc<[Arc<RuleCondition>]>,
+    pub(super) layer: Option<Arc<str>>,
 }
 
-struct StagedKeyframeStop {
-    offsets_bp: Vec<u32>,
-    decls: Vec<StagedDecl>,
+pub(super) struct StagedKeyframeStop {
+    pub(super) offsets_bp: Vec<u32>,
+    pub(super) decls: Vec<StagedDecl>,
 }
 
-struct StagedKeyframes {
-    name: String,
-    stops: Vec<StagedKeyframeStop>,
-    conditions: Arc<[Arc<RuleCondition>]>,
-    layer: Option<Arc<str>>,
+pub(super) struct StagedKeyframes {
+    pub(super) name: String,
+    pub(super) stops: Vec<StagedKeyframeStop>,
+    pub(super) conditions: Arc<[Arc<RuleCondition>]>,
+    pub(super) layer: Option<Arc<str>>,
 }
 
 pub(super) fn bad(msg: &'static str) -> SheetParseError {
@@ -222,9 +221,9 @@ fn validate_canonical_css_raw_matches_value(
 
 fn validate_layer_name(name: &str) -> Result<(), SheetParseError> {
     if name.is_empty()
-        || name.len() > zenui_css::at_rule::MAX_LAYER_NAME_BYTES.saturating_mul(4)
-        || zenui_css::at_rule::layer_name_budget_bytes(name)
-            > zenui_css::at_rule::MAX_LAYER_NAME_BYTES
+        || name.len() > zenui_css_value_parse::at_rule::MAX_LAYER_NAME_BYTES.saturating_mul(4)
+        || zenui_css_value_parse::at_rule::layer_name_budget_bytes(name)
+            > zenui_css_value_parse::at_rule::MAX_LAYER_NAME_BYTES
     {
         return Err(bad("invalid `@layer` name in compiled style blob"));
     }
@@ -290,11 +289,20 @@ fn is_canonical_scope_selector(list: &SelectorList) -> bool {
 
 /// 从 `ZCS1` 编译期二进制载荷零解析水合 [`CompiledSheet`]（两阶段事务提交，失败零池污染）。
 ///
-/// 通用往返入口允许解码 `FULL_CASCADE` 载荷（`checked_current = false`）与 Tailwind 下沉载荷；
-/// 宏展开的 `CURRENT` 专用入口（[`super::Sheet::scope_compiled_blob`]、
-/// [`super::Sheet::interned_compiled_blob`]）会强制要求 `checked_current == true`。
+/// 启用 `runtime-css` 特性时，通用往返入口允许解码 `FULL_CASCADE` 载荷（`checked_current = false`）与
+/// Tailwind 下沉载荷；默认静态构建（未启用 `runtime-css`）强制要求 `checked_current == true`，
+/// 非 `CURRENT` 载荷返回 [`SheetParseError::UnsupportedInput`]。宏展开的 `CURRENT` 专用入口
+/// （[`super::Sheet::scope_compiled_blob`]、[`super::Sheet::interned_compiled_blob`]）始终要求
+/// `checked_current == true`。
 pub fn decode_compiled_sheet(bytes: &[u8]) -> Result<CompiledSheet, SheetParseError> {
-    decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered, false)
+    #[cfg(feature = "runtime-css")]
+    {
+        decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered, false)
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered, true)
+    }
 }
 
 /// 按指定 [`SelectorCheckMode`] 与 `require_current` 策略从 `ZCS1` 载荷水合 [`CompiledSheet`]。
@@ -318,11 +326,23 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         return Err(bad("unknown sheet flag bits in compiled style blob"));
     }
     let checked_current = (sheet_flags & 1) != 0;
-    if require_current && !checked_current {
-        return Err(bad(
-            "compiled style sheet blob for CURRENT entry point is missing checked_current flag",
-        ));
+    if !checked_current {
+        #[cfg(not(feature = "runtime-css"))]
+        {
+            let _ = require_current;
+            return Err(SheetParseError::UnsupportedInput(
+                "decoding non-CURRENT compiled style sheet blobs requires the `runtime-css` feature",
+            ));
+        }
+        #[cfg(feature = "runtime-css")]
+        if require_current {
+            return Err(bad(
+                "compiled style sheet blob for CURRENT entry point is missing checked_current flag",
+            ));
+        }
     }
+    let header_caps = CapabilityFlags::from_bits(r.read_u32()?)
+        .ok_or_else(|| bad("unknown capability flag bits in compiled style sheet blob"))?;
 
     let mut strings = read_string_table(&mut r)?;
     let custom_names = read_custom_prop_table(&mut r, &mut strings)?;
@@ -337,13 +357,13 @@ pub(crate) fn decode_compiled_sheet_with_mode(
                 }
                 SelectorCheckMode::Lowered => MAX_CURRENT_LOWERED_SELECTOR_DEPTH,
             },
-            max_combinator_chain: zenui_css::selector::MAX_COMBINATOR_CHAIN,
+            max_combinator_chain: zenui_css_value_parse::selector::MAX_COMBINATOR_CHAIN,
             enforce_no_nested_has: true,
         }
     } else {
         SelectorDecodePolicy {
             max_nesting_depth: MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH,
-            max_combinator_chain: zenui_css::selector::MAX_COMBINATOR_CHAIN + 1,
+            max_combinator_chain: zenui_css_value_parse::selector::MAX_COMBINATOR_CHAIN + 1,
             enforce_no_nested_has: false,
         }
     };
@@ -495,6 +515,20 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         }
     }
 
+    // Phase 1 单源重算 `required_caps` 并核对头部：阻断伪造 `required_caps = 0` 绕过渲染器能力门禁。
+    let computed_caps = compute_staged_sheet_required_caps(
+        &mut r,
+        &staged_rules,
+        &staged_props,
+        &staged_kfs,
+        &pool_entries,
+    )?;
+    if header_caps != computed_caps {
+        return Err(bad(
+            "required capability flags mismatch in compiled style sheet blob",
+        ));
+    }
+
     // Phase 1 单源重建关系复合表与预备计划（仍在零全局锁阶段，在每次克隆前先记账，超限时立即中止零污染返回）。
     let mut staged_relations = StagedRelationCompounds::default();
     let mut prepared_plans = Vec::with_capacity(staged_rules.len());
@@ -594,6 +628,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
             hooks,
             layer_order,
             checked_current,
+            required_caps: header_caps,
             theme_defaults,
             deps: meta.deps,
             targets_descendants: meta.targets_descendants,
@@ -608,7 +643,14 @@ pub(crate) fn decode_compiled_sheet_with_mode(
 
 /// 从 `ZCI1` 编译期二进制载荷水合 [`InlineDecl`] 切片（两阶段事务提交，失败零池污染）。
 pub fn decode_inline_decls(bytes: &[u8]) -> Result<Vec<InlineDecl>, SheetParseError> {
-    decode_inline_decls_checked(bytes, false)
+    #[cfg(feature = "runtime-css")]
+    {
+        decode_inline_decls_checked(bytes, false)
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        decode_inline_decls_checked(bytes, true)
+    }
 }
 
 /// 按 `require_current` 策略从 `ZCI1` 载荷水合 [`InlineDecl`] 切片。
@@ -626,6 +668,8 @@ pub(crate) fn decode_inline_decls_checked(
     if r.read_u32()? != BLOB_ABI_HASH {
         return Err(bad("ABI hash mismatch in compiled inline style blob"));
     }
+    let header_caps = CapabilityFlags::from_bits(r.read_u32()?)
+        .ok_or_else(|| bad("unknown capability flag bits in compiled inline style blob"))?;
     let mut strings = read_string_table(&mut r)?;
     let custom_names = read_custom_prop_table(&mut r, &mut strings)?;
     let pool_entries = read_pool_table(&mut r, &mut strings)?;
@@ -639,10 +683,20 @@ pub(crate) fn decode_inline_decls_checked(
     let mut staged = Vec::with_capacity(decl_count);
     for _ in 0..decl_count {
         let checked_current = r.read_bool()?;
-        if require_current && !checked_current {
-            return Err(bad(
-                "compiled inline style blob for CURRENT entry point is missing checked_current flag",
-            ));
+        if !checked_current {
+            #[cfg(not(feature = "runtime-css"))]
+            {
+                let _ = require_current;
+                return Err(SheetParseError::UnsupportedInput(
+                    "decoding non-CURRENT compiled inline blobs requires the `runtime-css` feature",
+                ));
+            }
+            #[cfg(feature = "runtime-css")]
+            if require_current {
+                return Err(bad(
+                    "compiled inline style blob for CURRENT entry point is missing checked_current flag",
+                ));
+            }
         }
         let decl = read_staged_decl(&mut r, &pool_entries, &mut used_custom, &mut used_pool)?;
         staged.push((checked_current, decl));
@@ -674,6 +728,13 @@ pub(crate) fn decode_inline_decls_checked(
                 )?;
             }
         }
+    }
+
+    let computed_caps = compute_staged_inline_required_caps(&mut r, &staged, &pool_entries)?;
+    if header_caps != computed_caps {
+        return Err(bad(
+            "required capability flags mismatch in compiled inline style blob",
+        ));
     }
 
     let (custom_ids, pool_ids, _) =
@@ -1178,13 +1239,14 @@ fn read_staged_keyframes(
         ));
     }
     let stop_count = r.read_count_with_extra::<StagedKeyframeStop>(
-        zenui_css::at_rule::MAX_KEYFRAME_STOPS,
+        zenui_css_value_parse::at_rule::MAX_KEYFRAME_STOPS,
         std::mem::size_of::<KeyframeStopDef>(),
     )?;
     let mut stops = Vec::with_capacity(stop_count);
     let mut total_decls = 0usize;
     for _ in 0..stop_count {
-        let off_count = r.read_count::<u32>(zenui_css::at_rule::MAX_KEYFRAME_OFFSETS_PER_STOP)?;
+        let off_count =
+            r.read_count::<u32>(zenui_css_value_parse::at_rule::MAX_KEYFRAME_OFFSETS_PER_STOP)?;
         if off_count == 0 {
             return Err(bad("keyframe stop must contain at least one offset"));
         }
@@ -1228,268 +1290,18 @@ fn read_staged_keyframes(
     })
 }
 
-/// Phase 1 `CURRENT` 准入复核去重缓存（全程受 `BlobReader` 堆预算严格约束）：
-/// - 每条驻留池项最多校验/序列化一次，阻断重复引用单条大池项触发的 O(N×M) CPU/分配放大；
-/// - 仅被单条声明引用的池项采用用完即弃的定界临时序列化串，避免同时滞留多份大序列化串；
-/// - 共享 `@supports` 块的相同叶子条件最多词法化求值一次，每次扩容与词法峰值均向 `BlobReader` 记账。
-struct CurrentValidationCache<'a> {
-    custom_pool_checked: Vec<bool>,
-    serialized_pool_raw: HashMap<usize, String>,
-    std_pool_checked: HashSet<(usize, StandardProperty, RuleTargetContext)>,
-    supports_decl: HashMap<(&'a str, &'a str), bool>,
-    supports_sel: HashMap<&'a str, bool>,
-}
-
-impl<'a> CurrentValidationCache<'a> {
-    fn new(r: &mut BlobReader<'_>, pool_len: usize) -> Result<Self, SheetParseError> {
-        r.charge_bytes(pool_len.saturating_mul(std::mem::size_of::<bool>()))?;
-        Ok(Self {
-            custom_pool_checked: vec![false; pool_len],
-            serialized_pool_raw: HashMap::new(),
-            std_pool_checked: HashSet::new(),
-            supports_decl: HashMap::new(),
-            supports_sel: HashMap::new(),
-        })
-    }
-
-    fn check_supports_syntax_and_active(
-        &mut self,
-        r: &mut BlobReader<'_>,
-        conditions: &'a [Arc<RuleCondition>],
-    ) -> Result<bool, SheetParseError> {
-        let mut active = true;
-        for cond in conditions {
-            if let RuleCondition::Supports(sup) = cond.as_ref() {
-                CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
-                if !CapabilityMatrix::CURRENT.evaluate_supports_current_cached(
-                    r,
-                    sup,
-                    &mut self.supports_decl,
-                    &mut self.supports_sel,
-                )? {
-                    active = false;
-                }
-            }
-        }
-        Ok(active)
-    }
-}
-
-fn validate_staged_decl_for_current(
-    r: &mut BlobReader<'_>,
-    decl: StagedDecl,
-    custom_names: &[&str],
-    pool_entries: &[StagedBlobPoolEntry],
-    pool_ref_counts: &[u8],
-    target_ctx: RuleTargetContext,
-    cache: &mut CurrentValidationCache<'_>,
-) -> Result<(), SheetParseError> {
-    match decl.prop {
-        StagedProp::Custom(idx) => {
-            if let StagedVal::Pool(_, pidx) = decl.val {
-                if cache.custom_pool_checked[pidx] {
-                    return Ok(());
-                }
-                let entry = &pool_entries[pidx];
-                let raw = entry.raw_var_text();
-                if let Some(raw_s) = raw {
-                    r.check_css_tokenize_transient(raw_s, false, 1)?;
-                }
-                check_custom_decl_raw_for_current(custom_names[idx], raw)?;
-                if let Some(author) = entry.author_raw_text()
-                    && raw != Some(author)
-                {
-                    r.check_css_tokenize_transient(author, false, 1)?;
-                    check_custom_decl_raw_for_current(custom_names[idx], Some(author))?;
-                }
-                cache.custom_pool_checked[pidx] = true;
-            }
-        }
-        StagedProp::Standard(std_prop) => match decl.val {
-            StagedVal::Inline(v) => {
-                let css_val = v.to_css_value_cow();
-                check_standard_decl_parts_for_current(std_prop, &css_val, None, target_ctx)?;
-            }
-            StagedVal::Pool(_, pidx) => {
-                let key = (pidx, std_prop, target_ctx);
-                if cache.std_pool_checked.contains(&key) {
-                    return Ok(());
-                }
-                check_standard_decl_header_for_current(std_prop, target_ctx)?;
-                let entry = &pool_entries[pidx];
-                let needs_tok = is_integer_sensitive_property(std_prop);
-                if let Some(raw_s) = entry.raw_var_text() {
-                    if needs_tok {
-                        r.check_css_tokenize_transient(raw_s, false, 1)?;
-                    }
-                    check_standard_decl_parts_for_current(
-                        std_prop,
-                        entry.css_value(),
-                        Some(raw_s),
-                        target_ctx,
-                    )?;
-                } else if let Some(cached) = cache.serialized_pool_raw.get(&pidx) {
-                    if needs_tok {
-                        r.check_css_tokenize_transient(cached, false, 1)?;
-                    }
-                    check_standard_decl_parts_for_current(
-                        std_prop,
-                        entry.css_value(),
-                        Some(cached),
-                        target_ctx,
-                    )?;
-                } else {
-                    // 预留一半剩余预算覆盖潜在错误诊断串拷贝，阻断单值序列化峰值越过 64 MiB。
-                    let max_bytes = r.remaining_budget_bytes() / 2;
-                    let serialized =
-                        try_serialize_css_value_raw_bounded(entry.css_value(), max_bytes)
-                            .ok_or_else(|| {
-                                bad("compiled style blob exceeds decoded memory budget")
-                            })?;
-                    if needs_tok {
-                        r.check_css_tokenize_transient_with_extra(
-                            &serialized,
-                            false,
-                            1,
-                            serialized.capacity(),
-                        )?;
-                    }
-                    check_standard_decl_parts_for_current(
-                        std_prop,
-                        entry.css_value(),
-                        Some(&serialized),
-                        target_ctx,
-                    )?;
-                    if pool_ref_counts[pidx] > 1 {
-                        r.charge_hash_growth::<(usize, String)>(
-                            cache.serialized_pool_raw.len(),
-                            cache.serialized_pool_raw.capacity(),
-                        )?;
-                        r.charge_bytes(serialized.capacity())?;
-                        cache.serialized_pool_raw.insert(pidx, serialized);
-                    }
-                }
-                r.charge_hash_growth::<(usize, StandardProperty, RuleTargetContext)>(
-                    cache.std_pool_checked.len(),
-                    cache.std_pool_checked.capacity(),
-                )?;
-                cache.std_pool_checked.insert(key);
-            }
-        },
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_staged_sheet_for_current(
-    r: &mut BlobReader<'_>,
-    layer_order: &[LayerOrderDecl],
-    staged_kfs: &[StagedKeyframes],
-    staged_props: &[StagedPropertyRule],
-    staged_rules: &[StagedRule],
-    custom_names: &[&str],
-    pool_entries: &[StagedBlobPoolEntry],
-    pool_ref_counts: &[u8],
-    selector_mode: SelectorCheckMode,
-) -> Result<(), SheetParseError> {
-    if !layer_order.is_empty() {
-        return Err(layer_unsupported_error().into());
-    }
-    let mut cache = CurrentValidationCache::new(r, pool_entries.len())?;
-    for kf in staged_kfs {
-        if !cache.check_supports_syntax_and_active(r, &kf.conditions)? {
-            return Err(bad(
-                "unpruned inactive `@supports` keyframes in checked_current compiled style blob",
-            ));
-        }
-        if kf.layer.is_some() {
-            return Err(layer_unsupported_error().into());
-        }
-        for cond in kf.conditions.iter() {
-            CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
-        }
-        for stop in &kf.stops {
-            for &decl in &stop.decls {
-                if decl.important {
-                    return Err(bad("`!important` is not allowed in `@keyframes`"));
-                }
-                validate_staged_decl_for_current(
-                    r,
-                    decl,
-                    custom_names,
-                    pool_entries,
-                    pool_ref_counts,
-                    RuleTargetContext::INLINE,
-                    &mut cache,
-                )?;
-            }
-        }
-    }
-    for sp in staged_props {
-        if !cache.check_supports_syntax_and_active(r, &sp.conditions)? {
-            return Err(bad(
-                "unpruned inactive `@supports` property rule in checked_current compiled style blob",
-            ));
-        }
-        if sp.layer.is_some() {
-            return Err(layer_unsupported_error().into());
-        }
-        for cond in sp.conditions.iter() {
-            CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
-        }
-        if let Some(iv) = sp.initial_value.as_deref() {
-            r.check_css_tokenize_transient(iv, true, 3)?;
-        }
-        check_registered_property_parts_for_current(
-            custom_names[sp.prop_idx],
-            &sp.syntax,
-            sp.initial_value.as_deref(),
-        )?;
-    }
-    for sr in staged_rules {
-        if !cache.check_supports_syntax_and_active(r, &sr.conditions)? {
-            return Err(bad(
-                "unpruned inactive `@supports` style rule in checked_current compiled style blob",
-            ));
-        }
-        if sr.layer.is_some() {
-            return Err(layer_unsupported_error().into());
-        }
-        for cond in sr.conditions.iter() {
-            CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
-        }
-        if !sr.match_subject_directly {
-            CapabilityMatrix::CURRENT.check_selector_list_with_mode(&sr.selector, selector_mode)?;
-        }
-        let target_ctx =
-            RuleTargetContext::from_rule(&sr.conditions, &sr.selector, sr.match_subject_directly);
-        for &decl in &sr.decls {
-            validate_staged_decl_for_current(
-                r,
-                decl,
-                custom_names,
-                pool_entries,
-                pool_ref_counts,
-                target_ctx,
-                &mut cache,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 #[path = "blob_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 #[path = "blob_security_tests.rs"]
 mod security_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 #[path = "blob_security_extra_tests.rs"]
 mod security_extra_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 #[path = "blob_security_wire_tests.rs"]
 mod security_wire_tests;

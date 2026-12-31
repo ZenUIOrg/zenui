@@ -928,7 +928,7 @@ fn multi_layer_transition_rejects_none_atomically_and_preserves_single_layer_and
             Ok(false),
             "@supports must reject multi-layer transition `{invalid}`"
         );
-        let parsed = zenui_css::value::parse_value(invalid).expect("value parses");
+        let parsed = zenui_css_value_parse::value::parse_value(invalid).expect("value parses");
         assert!(
             super::shorthand::expand_concrete_shorthand(
                 super::property::StandardProperty::Transition,

@@ -269,8 +269,12 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Test (default-off complex-scripts & dynamic-class)
+      - name: Test (default-off complex-scripts, dynamic-class & runtime-css)
         run: |
+          cargo check -p zenui-style --no-default-features --locked
+          cargo test -p zenui-style --no-default-features --locked
+          cargo test -p zenui-style --all-features --locked
+          cargo test -p zenui-css-ir -p zenui-css-value-parse -p zenui-css-parse -p zenui-css --locked
           cargo test -p zenui-render --test renderer_probes --test scene --locked
           cargo test -p zenui-runtime --lib --locked
 
@@ -310,6 +314,9 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (zenui-style static default-off)
+        run: cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
 
       - name: Clippy (xtask shaders)
         run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
@@ -357,7 +364,10 @@ jobs:
         if: needs.changes.outputs.code_count != '0'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps --locked
+        run: |
+          cargo doc --workspace --no-deps --locked
+          cargo doc -p zenui-style --no-default-features --no-deps --locked
+          cargo doc -p zenui --no-deps --locked
 
       # 全仓文档检查：链接、索引可达性、ADR/验收元数据、证据引用、
       # 架构表与注释引用。docs-only PR 也要跑，避免旧文档绕过检查。
@@ -519,6 +529,9 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (zenui-style static default-off)
+        run: cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
 
       - name: Clippy (xtask shaders)
         run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings

@@ -1,12 +1,16 @@
-//! 从单源数据表 `data/lucide.tsv` 生成 `BuiltinIcon` 枚举、名称映射与原始路径表。
-//!
-//! 仅依赖标准库，零额外构建依赖；增删内建 Lucide 图标只需修改 `data/lucide.tsv` 一处。
+//! 从单源数据表 `data/lucide.tsv` 生成 `BuiltinIcon` 枚举，并在构建期将框架内置
+//! preflight / intrinsic / fallback `@keyframes` 样式表经 `CapabilityMatrix::CURRENT`
+//! 预编译为确定性 `ZCS1` 二进制载荷，使运行期 `zenui-render` 完全不依赖完整 CSS 解析器。
 
 use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+mod builtin_css_sources {
+    include!("src/scene/builtin_css_sources.rs");
+}
 
 struct IconRow<'a> {
     name: &'a str,
@@ -228,4 +232,36 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("lucide_builtins.rs"), code).expect("write lucide_builtins.rs");
+    compile_builtin_css_blobs(&out_dir);
+}
+
+fn compile_builtin_css_blobs(out_dir: &Path) {
+    println!("cargo:rerun-if-changed=src/scene/builtin_css_sources.rs");
+    let matrix = zenui_style::cascade::CapabilityMatrix::CURRENT;
+    for (file_name, css_src) in [
+        (
+            "preflight_base.zcs1",
+            builtin_css_sources::PREFLIGHT_BASE_CSS,
+        ),
+        (
+            "intrinsic_components.zcs1",
+            builtin_css_sources::INTRINSIC_COMPONENTS_CSS,
+        ),
+        (
+            "builtin_fallback_keyframes.zcs1",
+            builtin_css_sources::BUILTIN_FALLBACK_KEYFRAMES_CSS,
+        ),
+    ] {
+        let sheet = zenui_style::cascade::CompiledSheet::parse_css(css_src, matrix)
+            .unwrap_or_else(|err| {
+                panic!("built-in CSS `{file_name}` must compile under CURRENT: {err}")
+            })
+            .without_supports_conditions()
+            .unwrap_or_else(|err| {
+                panic!("built-in CSS `{file_name}` must strip @supports under CURRENT: {err}")
+            });
+        let blob = zenui_style::cascade::encode_compiled_sheet(&sheet);
+        fs::write(out_dir.join(file_name), blob)
+            .unwrap_or_else(|err| panic!("write `{file_name}`: {err}"));
+    }
 }

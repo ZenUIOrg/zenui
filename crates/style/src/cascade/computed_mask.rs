@@ -6,9 +6,11 @@
 
 use std::sync::Arc;
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
-use super::calc_eval::{CalcContext, format_length_percentage};
+use super::calc_eval::CalcContext;
+#[cfg(any(test, feature = "cssom-trace"))]
+use super::calc_eval::format_length_percentage;
 use super::color_eval::ColorEvalCtx;
 use super::computed::{ComputedStyle, Effects};
 use super::computed_bg::{
@@ -674,6 +676,7 @@ pub(crate) fn normalize_typed_mask_layers(style: &mut ComputedStyle, layer_count
     }
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn format_repeat_axis(axis: BackgroundRepeatAxis) -> &'static str {
     match axis {
         BackgroundRepeatAxis::Repeat => "repeat",
@@ -683,6 +686,7 @@ fn format_repeat_axis(axis: BackgroundRepeatAxis) -> &'static str {
     }
 }
 
+#[cfg(any(test, feature = "cssom-trace"))]
 fn format_size_layer(size: BackgroundSizeLayer) -> String {
     let fmt_dim = |d: LengthPercentageOrAuto| match d {
         LengthPercentageOrAuto::Auto => "auto".to_owned(),
@@ -700,6 +704,7 @@ fn format_size_layer(size: BackgroundSizeLayer) -> String {
 }
 
 /// 从强类型 [`MaskLayers`] 派生 8 个遮罩长手的规范 CSS 计算值字符串。
+#[cfg(any(test, feature = "cssom-trace"))]
 pub(crate) fn format_mask_layer_prop_typed(
     prop: StandardProperty,
     style: &ComputedStyle,

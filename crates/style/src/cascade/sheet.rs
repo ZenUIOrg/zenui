@@ -2,29 +2,41 @@
 //!
 //! 保持 [`Sheet`] 为 `Copy` 且无 `Drop` 胶水，使 `zenui-macro` 的 `const` 作用域表与
 //! 展开期 `declares_hook` 断言零改动通过；同时提供拥有所有权的 [`CompiledSheet`] 与
-//! [`SheetBuilder`] 承载统一解析器产出的已排序规则、`@property` 登记与层次化 `@layer`
-//! 顺序表，避免测试或临时解析污染全局驻留池。
+//! （在启用 `runtime-css` 特性时）`SheetBuilder` 承载统一解析器产出的已排序规则、`@property`
+//! 登记与层次化 `@layer` 顺序表，避免测试或临时解析污染全局驻留池。
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "runtime-css")]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zenui_css::at_rule::PropertyRule;
-use zenui_css::parser::{
+#[cfg(feature = "runtime-css")]
+use zenui_css_parse::parser::parse_stylesheet;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::at_rule::PropertyRule;
+use zenui_css_value_parse::parser::{
     LayerOrderDecl, RuleCondition, parse_inline_style, parse_inline_style_full_cascade,
-    parse_stylesheet,
 };
-use zenui_css::selector::{SelectorList, SelectorProfile, Specificity, parse_selector_list};
-use zenui_css::value::validate_declaration_value_str;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::selector::SelectorProfile;
+use zenui_css_value_parse::selector::{
+    ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SimpleSelector, Specificity,
+};
+use zenui_css_value_parse::value::validate_declaration_value_str;
 
 use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
+#[cfg(feature = "runtime-css")]
+use super::caps::required_caps_for_sheet_parts;
+use super::caps::{CapabilityFlags, required_caps_for_decl};
 use super::computed::Inherited;
 use super::decl_validate::is_valid_full_cascade_decl;
+#[cfg(feature = "runtime-css")]
+use super::deps::StagedRelationCompounds;
 use super::deps::{
-    MatchDepRecorder, RelationDeps, RuleRelationPlan, StagedRelationCompounds,
-    selector_list_static_subject_may_match,
+    MatchDepRecorder, RelationDeps, RuleRelationPlan, selector_list_static_subject_may_match,
 };
 use super::facts::{Environment, Facts, NodeFacts};
 use super::matcher::{conditions_active_with_deps, match_selector_list_with_plan};
@@ -32,20 +44,27 @@ use super::matcher_conditions::{conditions_active_without_container, document_co
 use super::property::{
     CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
 };
-use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
-use super::relation::{CompoundId, RelationCapacityError};
+#[cfg(feature = "runtime-css")]
+use super::property_syntax::is_valid_full_cascade_property_rule;
+use super::property_syntax::parse_public_property_syntax;
+#[cfg(feature = "runtime-css")]
+use super::relation::CompoundId;
+use super::relation::RelationCapacityError;
 use super::resolve::RawCandidate;
 use super::value::{Decl, DeclInternError};
 use super::{Importance, Origin};
 
-#[cfg(test)]
+use super::sheet_descendant::DescendantSelectorFilter;
+#[cfg(feature = "runtime-css")]
+use super::sheet_descendant::finalize_compiled_rules;
+#[cfg(all(test, feature = "runtime-css"))]
 pub(crate) use super::sheet_descendant::selector_list_targets_descendants;
-use super::sheet_descendant::{DescendantSelectorFilter, finalize_compiled_rules};
 pub use super::sheet_intern::{
     Sheet, SheetRef, StaticLoweredKeyframeStop, StaticLoweredKeyframes, StaticLoweredProperty,
     StaticLoweredRule, StyleLayers,
 };
 
+#[cfg(feature = "runtime-css")]
 #[path = "sheet_lower.rs"]
 mod sheet_lower;
 
@@ -357,7 +376,8 @@ impl LayerRankTable {
             children: Vec<usize>,
         }
         let mut nodes: Vec<TrieNode> = vec![TrieNode::default()];
-        let mut edges: HashMap<(usize, String), usize> = HashMap::new();
+        let mut edges: std::collections::HashMap<(usize, String), usize> =
+            std::collections::HashMap::new();
         for full in order {
             let mut cur = 0usize;
             for seg in split_unescaped_dots(full) {
@@ -413,6 +433,7 @@ impl LayerRankTable {
     }
 
     /// 计算某条声明在其原点内的层名次（普通：子层 < 父层 < 无层；重要：无层 < 反转层序）。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn rank_for(&self, layer: Option<&str>, importance: Importance) -> u32 {
         let normal = self.normal_rank_for(layer);
         match importance {
@@ -728,6 +749,7 @@ impl OriginLayerTable {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 fn qualify_builder_anon_layer(full: &str, batch_id: u32) -> String {
     if !full.contains("(anonymous#") {
         return full.to_owned();
@@ -817,6 +839,8 @@ pub(crate) struct CompiledSheetData {
     pub(crate) hooks: Vec<String>,
     pub(crate) layer_order: Vec<LayerOrderDecl>,
     pub(crate) checked_current: bool,
+    /// 本表全部规则与关键帧依赖的可选渲染引擎能力位掩码（`ZCS1` v3 头部单源字段）。
+    pub(crate) required_caps: CapabilityFlags,
     /// 前端附加的最低优先级主题默认值（如 Tailwind `@theme default` 调色板与间距变量）；
     /// 优先级低于作者规则、祖先继承与 `Environment.theme_vars`。
     pub(crate) theme_defaults: Arc<[(CustomPropId, Arc<str>)]>,
@@ -860,6 +884,7 @@ impl CompiledSheet {
                 hooks: Vec::new(),
                 layer_order: Vec::new(),
                 checked_current: true,
+                required_caps: CapabilityFlags::NONE,
                 theme_defaults: Arc::from([]),
                 deps: RelationDeps::default(),
                 targets_descendants: false,
@@ -1097,6 +1122,7 @@ impl CompiledSheet {
                 hooks: shared.hooks.clone(),
                 layer_order: shared.layer_order.clone(),
                 checked_current: shared.checked_current,
+                required_caps: shared.required_caps,
                 theme_defaults: Arc::clone(&shared.theme_defaults),
                 deps: shared.deps.clone(),
                 targets_descendants: shared.targets_descendants,
@@ -1141,10 +1167,91 @@ impl CompiledSheet {
     /// # Errors
     ///
     /// 语法非法、规则被能力矩阵拒绝或声明驻留失败时返回 [`SheetParseError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn parse_css(css: &str, matrix: CapabilityMatrix) -> Result<Self, SheetParseError> {
         let mut builder = SheetBuilder::new(matrix);
         builder.push_stylesheet(css)?;
         Ok(builder.build())
+    }
+
+    /// 返回本样式表依赖的可选渲染引擎能力位掩码。
+    #[must_use]
+    pub fn required_caps(&self) -> CapabilityFlags {
+        self.data.required_caps
+    }
+
+    /// 克隆本样式表并剥离全部已在 `CURRENT` 编译期静态验证成立的 `RuleCondition::Supports` 条件节点。
+    ///
+    /// 严格仅接受 `checked_current == true` 样式表（在宏展开期或 `build.rs` 写入 `ZCS1` 载荷之前调用），
+    /// 使纯静态运行期二进制（未启用 `runtime-css`）无需携带 `@supports` 复解析器即可安全水合。
+    ///
+    /// # Errors
+    ///
+    /// 若本表为 `FULL_CASCADE`（`checked_current == false`），返回 [`SheetParseError::UnsupportedInput`]，
+    /// 防止未剪枝的假 `@supports` 或 Tier-C 条件被误激活。
+    pub fn without_supports_conditions(&self) -> Result<Self, SheetParseError> {
+        let s = &self.data;
+        if !s.checked_current {
+            return Err(SheetParseError::UnsupportedInput(
+                "`without_supports_conditions` requires a `CapabilityMatrix::CURRENT` compiled sheet",
+            ));
+        }
+        let strip_slice = |conds: &Arc<[Arc<RuleCondition>]>| -> Arc<[Arc<RuleCondition>]> {
+            if !conds
+                .iter()
+                .any(|c| matches!(c.as_ref(), RuleCondition::Supports(_)))
+            {
+                return Arc::clone(conds);
+            }
+            conds
+                .iter()
+                .filter(|c| !matches!(c.as_ref(), RuleCondition::Supports(_)))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let rules: Vec<CompiledRule> = s
+            .rules
+            .iter()
+            .map(|r| {
+                let mut cloned = r.clone();
+                cloned.conditions = strip_slice(&r.conditions);
+                cloned
+            })
+            .collect();
+        let properties: Vec<CompiledPropertyRule> = s
+            .properties
+            .iter()
+            .map(|p| CompiledPropertyRule {
+                prop: p.prop.clone(),
+                conditions: strip_slice(&p.conditions),
+                layer: p.layer.clone(),
+            })
+            .collect();
+        let keyframe_conditions: Vec<Arc<[Arc<RuleCondition>]>> =
+            s.keyframe_conditions.iter().map(strip_slice).collect();
+        Ok(Self {
+            data: Arc::new(CompiledSheetData {
+                identity_id: next_sheet_identity_id(),
+                rules,
+                properties,
+                keyframes: s.keyframes.clone(),
+                keyframe_conditions,
+                keyframe_layers: s.keyframe_layers.clone(),
+                hooks: s.hooks.clone(),
+                layer_order: s.layer_order.clone(),
+                checked_current: s.checked_current,
+                required_caps: s.required_caps,
+                theme_defaults: Arc::clone(&s.theme_defaults),
+                deps: s.deps.clone(),
+                targets_descendants: s.targets_descendants,
+                descendant_has_container_queries: s.descendant_has_container_queries,
+                pseudo_element_mask: s.pseudo_element_mask,
+                descendant_pseudo_element_mask: s.descendant_pseudo_element_mask,
+                self_viewport_media: s.self_viewport_media.clone(),
+                descendant_viewport_media: s.descendant_viewport_media.clone(),
+            }),
+        })
     }
 
     /// 将本表驻留到有界全局表池并返回一个可放进 [`super::ComposeInput`] 的 `&'static Sheet`。
@@ -1198,10 +1305,13 @@ pub(crate) fn parse_single_property_decls(
             "invalid CSS property name `{property}`"
         )));
     }
-    let prop_tokens = zenui_css::lexer::tokenize(trimmed_prop)
+    let prop_tokens = zenui_css_value_parse::lexer::tokenize(trimmed_prop)
         .map_err(|e| SheetParseError::Parse(e.to_string()))?;
     if prop_tokens.len() != 1
-        || !matches!(prop_tokens[0].token, zenui_css::lexer::CssToken::Ident(_))
+        || !matches!(
+            prop_tokens[0].token,
+            zenui_css_value_parse::lexer::CssToken::Ident(_)
+        )
     {
         return Err(SheetParseError::Parse(format!(
             "invalid CSS property name `{property}`"
@@ -1213,26 +1323,27 @@ pub(crate) fn parse_single_property_decls(
         return Ok(Vec::new());
     }
 
-    let value_tokens =
-        zenui_css::lexer::tokenize(trimmed).map_err(|e| SheetParseError::Parse(e.to_string()))?;
+    let value_tokens = zenui_css_value_parse::lexer::tokenize(trimmed)
+        .map_err(|e| SheetParseError::Parse(e.to_string()))?;
     let mut delims: Vec<u8> = Vec::new();
     let mut has_significant = false;
     for spanned in &value_tokens {
         match &spanned.token {
-            zenui_css::lexer::CssToken::Whitespace => {}
-            zenui_css::lexer::CssToken::Function(_) | zenui_css::lexer::CssToken::LeftParen => {
+            zenui_css_value_parse::lexer::CssToken::Whitespace => {}
+            zenui_css_value_parse::lexer::CssToken::Function(_)
+            | zenui_css_value_parse::lexer::CssToken::LeftParen => {
                 has_significant = true;
                 delims.push(b')');
             }
-            zenui_css::lexer::CssToken::LeftBracket => {
+            zenui_css_value_parse::lexer::CssToken::LeftBracket => {
                 has_significant = true;
                 delims.push(b']');
             }
-            zenui_css::lexer::CssToken::LeftBrace => {
+            zenui_css_value_parse::lexer::CssToken::LeftBrace => {
                 has_significant = true;
                 delims.push(b'}');
             }
-            zenui_css::lexer::CssToken::RightParen => {
+            zenui_css_value_parse::lexer::CssToken::RightParen => {
                 has_significant = true;
                 if delims.pop() != Some(b')') {
                     return Err(SheetParseError::Parse(
@@ -1240,7 +1351,7 @@ pub(crate) fn parse_single_property_decls(
                     ));
                 }
             }
-            zenui_css::lexer::CssToken::RightBracket => {
+            zenui_css_value_parse::lexer::CssToken::RightBracket => {
                 has_significant = true;
                 if delims.pop() != Some(b']') {
                     return Err(SheetParseError::Parse(
@@ -1248,7 +1359,7 @@ pub(crate) fn parse_single_property_decls(
                     ));
                 }
             }
-            zenui_css::lexer::CssToken::RightBrace => {
+            zenui_css_value_parse::lexer::CssToken::RightBrace => {
                 has_significant = true;
                 if delims.pop() != Some(b'}') {
                     return Err(SheetParseError::Parse(
@@ -1256,7 +1367,7 @@ pub(crate) fn parse_single_property_decls(
                     ));
                 }
             }
-            zenui_css::lexer::CssToken::Semicolon if delims.is_empty() => {
+            zenui_css_value_parse::lexer::CssToken::Semicolon if delims.is_empty() => {
                 return Err(SheetParseError::Parse(
                     "single-property CSS value must not contain top-level `;`".to_owned(),
                 ));
@@ -1362,11 +1473,29 @@ pub(crate) fn parse_inline_as_scope_sheet(
     inline: &str,
     matrix: CapabilityMatrix,
 ) -> Result<CompiledSheet, SheetParseError> {
+    #[cfg(not(feature = "runtime-css"))]
+    if matrix.profile() == CapabilityProfile::FullCascade {
+        return Err(SheetParseError::UnsupportedInput(
+            "FullCascade inline style parsing requires the `runtime-css` feature",
+        ));
+    }
     let decls = parse_inline_decls(inline, matrix)?;
+    let mut required_caps = CapabilityFlags::NONE;
+    for &decl in &decls {
+        required_caps = required_caps.union(required_caps_for_decl(decl));
+    }
     let mut rules = Vec::new();
     if !decls.is_empty() {
-        let selector = parse_selector_list(":scope", SelectorProfile::Restricted)
-            .map_err(|e| SheetParseError::Parse(e.to_string()))?;
+        let selector = SelectorList {
+            selectors: vec![ComplexSelector {
+                head: CompoundSelector {
+                    element: None,
+                    simples: vec![SimpleSelector::PseudoClass(PseudoClass::Scope)],
+                    pseudo_element: None,
+                },
+                tail: Vec::new(),
+            }],
+        };
         rules.push(CompiledRule {
             selector,
             conditions: Arc::from([]),
@@ -1391,6 +1520,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
             hooks: Vec::new(),
             layer_order: Vec::new(),
             checked_current: matrix.profile() == CapabilityProfile::Current,
+            required_caps,
             theme_defaults: Arc::from([]),
             deps: RelationDeps::default(),
             targets_descendants: false,
@@ -1403,6 +1533,7 @@ pub(crate) fn parse_inline_as_scope_sheet(
     })
 }
 
+#[cfg(feature = "runtime-css")]
 #[derive(Debug, Default)]
 struct BuilderLayerSeen {
     unconditional: bool,
@@ -1410,6 +1541,7 @@ struct BuilderLayerSeen {
 }
 
 /// 面向 Tier-1 公共面与前端（如 `zenui-tailwind`）的样式表构造器，不暴露任何 `zenui-css` 类型。
+#[cfg(feature = "runtime-css")]
 #[derive(Debug)]
 pub struct SheetBuilder {
     matrix: CapabilityMatrix,
@@ -1433,6 +1565,7 @@ pub struct SheetBuilder {
     anon_batch_seq: u32,
 }
 
+#[cfg(feature = "runtime-css")]
 impl SheetBuilder {
     /// 按给定能力矩阵新建样式表构造器。
     pub fn new(matrix: CapabilityMatrix) -> Self {
@@ -1545,6 +1678,8 @@ impl SheetBuilder {
                 &self.keyframe_conditions,
                 &self.layer_order,
             );
+        let required_caps =
+            required_caps_for_sheet_parts(&rules, &self.properties, &self.keyframes);
         CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 identity_id: next_sheet_identity_id(),
@@ -1556,6 +1691,7 @@ impl SheetBuilder {
                 hooks: self.hooks,
                 layer_order: self.layer_order,
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
+                required_caps,
                 theme_defaults: Arc::from([]),
                 deps: meta.deps,
                 targets_descendants: meta.targets_descendants,
@@ -1574,11 +1710,13 @@ impl SheetBuilder {
 /// 与 [`LoweredSheetBuilder`] / [`SheetBuilder::push_lowered_rule`] 复用同一套选择器去糖、
 /// 外层 `@` 规则、`@layer` 层序去重、`@property` 校验与声明预算逻辑，但绝不写入或锁定全局
 /// `PROP_INTERNER` / `VALUE_POOL`，也不保留规则体或层表。
+#[cfg(feature = "runtime-css")]
 #[derive(Debug)]
 pub struct LoweredSheetChecker {
     inner: sheet_lower::LoweredDryRun,
 }
 
+#[cfg(feature = "runtime-css")]
 impl LoweredSheetChecker {
     /// 按给定 [`CapabilityMatrix`] 新建前端下沉干跑校验器。
     pub fn new(matrix: CapabilityMatrix) -> Self {
@@ -1633,7 +1771,7 @@ impl LoweredSheetChecker {
     }
 }
 
-/// 供 [`LoweredSheetBuilder::push_lowered_keyframes`] 传入的单条关键帧停点切片描述。
+/// 供 `LoweredSheetBuilder::push_lowered_keyframes`（需 `runtime-css` 特性）传入的单条关键帧停点切片描述。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoweredKeyframeStop<'a> {
     /// 停点偏移列表（万分之一百分点，`0..=1_000_000`）。
@@ -1647,11 +1785,13 @@ pub struct LoweredKeyframeStop<'a> {
 /// 在整批 [`Self::push_lowered_rule`] / [`Self::push_lowered_property`] 期间仅在本地暂存并执行
 /// 与 [`LoweredSheetChecker`] 完全同源的校验与去重；直到 [`Self::finish`] 才一次性按固定锁序
 /// 原子提交全局驻留池，确保多候选批处理任一步失败时零污染全局驻留池。
+#[cfg(feature = "runtime-css")]
 #[derive(Debug)]
 pub struct LoweredSheetBuilder {
     inner: sheet_lower::LoweredStaged,
 }
 
+#[cfg(feature = "runtime-css")]
 impl LoweredSheetBuilder {
     /// 按给定 [`CapabilityMatrix`] 新建整批事务性下沉样式表构造器。
     pub fn new(matrix: CapabilityMatrix) -> Self {
@@ -1703,6 +1843,7 @@ impl LoweredSheetBuilder {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 #[derive(Debug)]
 pub(super) struct PreparedPropertyRule {
     pub(super) name: String,
@@ -1711,6 +1852,7 @@ pub(super) struct PreparedPropertyRule {
     pub(super) initial_value: Option<String>,
 }
 
+#[cfg(feature = "runtime-css")]
 fn prepare_property_rule(
     rule: &PropertyRule,
     validate_full_cascade: bool,
@@ -1760,22 +1902,25 @@ fn prepare_property_rule(
 
 /// 经统一 CSS 词法器从声明文本提取全部顶层与嵌套 `var(--name ...)` 的解码后自定义属性名。
 pub(crate) fn collect_var_names_from_text(raw: &str, out: &mut std::collections::BTreeSet<String>) {
-    let Ok(tokens) = zenui_css::lexer::tokenize(raw) else {
+    let Ok(tokens) = zenui_css_value_parse::lexer::tokenize(raw) else {
         return;
     };
     let mut i = 0;
     while i < tokens.len() {
-        if let zenui_css::lexer::CssToken::Function(ref fname) = tokens[i].token
+        if let zenui_css_value_parse::lexer::CssToken::Function(ref fname) = tokens[i].token
             && fname.eq_ignore_ascii_case("var")
         {
             let mut j = i + 1;
             while j < tokens.len()
-                && matches!(tokens[j].token, zenui_css::lexer::CssToken::Whitespace)
+                && matches!(
+                    tokens[j].token,
+                    zenui_css_value_parse::lexer::CssToken::Whitespace
+                )
             {
                 j += 1;
             }
             if j < tokens.len()
-                && let zenui_css::lexer::CssToken::Ident(ref name) = tokens[j].token
+                && let zenui_css_value_parse::lexer::CssToken::Ident(ref name) = tokens[j].token
                 && PropertyId::is_valid_custom_name(name)
             {
                 out.insert(name.clone());

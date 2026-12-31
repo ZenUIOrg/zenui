@@ -2,9 +2,10 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "cssom-trace"))]
 use std::sync::Arc;
 
-use zenui_css::value::{CssColor, CssValue, CssWideKeyword};
+use zenui_css_value_parse::value::{CssColor, CssValue, CssWideKeyword};
 
 use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
@@ -20,6 +21,7 @@ use super::resolve_custom::{
     CustomResolver, reparse_substituted_value, substitute_resolved_vars_checked,
     substitute_resolved_vars_for_font_size,
 };
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::resolve_format::{format_computed_property_default, format_computed_property_typed};
 use super::resolve_reset::{copy_property_from_parent, reset_property_to_initial};
 use super::sheet::CascadeKey;
@@ -55,6 +57,11 @@ pub(super) fn eval_physical_slot(
     traces: &mut BTreeMap<String, PropertyTrace>,
     record_trace: bool,
 ) -> Result<SlotEvalOutcome, ResolveError> {
+    #[cfg(not(any(test, feature = "cssom-trace")))]
+    let record_trace = {
+        let _ = (record_trace, traces);
+        false
+    };
     let mut matched: Vec<String> = if record_trace {
         let mut m: Vec<String> = cands.iter().filter_map(|c| c.label.clone()).collect();
         m.sort();
@@ -300,6 +307,7 @@ pub(super) fn eval_physical_slot(
                 kw,
             )?;
         }
+        #[cfg(any(test, feature = "cssom-trace"))]
         if record_trace && !matched.is_empty() {
             let txt =
                 format_computed_property_default(prop, style, exact_colors.get(&prop).copied());
@@ -351,6 +359,7 @@ pub(super) fn eval_physical_slot(
                 exact_colors,
                 current_color_props,
             );
+            #[cfg(any(test, feature = "cssom-trace"))]
             if record_trace {
                 applied_text = Some(format_computed_property_default(
                     prop,
@@ -376,6 +385,7 @@ pub(super) fn eval_physical_slot(
                 exact_colors,
                 current_color_props,
             );
+            #[cfg(any(test, feature = "cssom-trace"))]
             if record_trace {
                 applied_text = Some(format_computed_property_default(
                     prop,
@@ -411,6 +421,7 @@ pub(super) fn eval_physical_slot(
                     current_color_props,
                 );
             }
+            #[cfg(any(test, feature = "cssom-trace"))]
             if record_trace {
                 applied_text = Some(format_computed_property_default(
                     prop,
@@ -420,7 +431,10 @@ pub(super) fn eval_physical_slot(
             }
         }
         Some(val) => {
+            #[cfg(any(test, feature = "cssom-trace"))]
             let need_text = !is_current || record_trace;
+            #[cfg(not(any(test, feature = "cssom-trace")))]
+            let need_text = false;
             if prop == StandardProperty::FontSize {
                 if let Some((px, txt)) = eval_font_size_opt_text(val, calc_ctx, need_text) {
                     style.text.font_size = px;
@@ -468,6 +482,7 @@ pub(super) fn eval_physical_slot(
                     style.clear_system_color_prop(prop);
                 }
                 if !matches!(prop, StandardProperty::Color | StandardProperty::LineHeight) {
+                    #[cfg(any(test, feature = "cssom-trace"))]
                     if !is_current {
                         let typed_text = format_computed_property_typed(prop, style, None);
                         if outcome.css_text != typed_text {
@@ -476,6 +491,10 @@ pub(super) fn eval_physical_slot(
                             style.clear_text_override(prop);
                         }
                     } else if style.computed_text_overrides().is_some() {
+                        style.clear_text_override(prop);
+                    }
+                    #[cfg(not(any(test, feature = "cssom-trace")))]
+                    if style.computed_text_overrides().is_some() {
                         style.clear_text_override(prop);
                     }
                 }
@@ -532,6 +551,7 @@ pub(super) fn eval_physical_slot(
                 current_color_props,
             );
         }
+        #[cfg(any(test, feature = "cssom-trace"))]
         if record_trace {
             applied_text = Some(format_computed_property_default(
                 prop,
@@ -541,6 +561,7 @@ pub(super) fn eval_physical_slot(
         }
     }
 
+    #[cfg(any(test, feature = "cssom-trace"))]
     if record_trace {
         let value = applied_text.unwrap_or_else(|| {
             format_computed_property_default(prop, style, exact_colors.get(&prop).copied())
@@ -556,6 +577,8 @@ pub(super) fn eval_physical_slot(
             },
         );
     }
+    #[cfg(not(any(test, feature = "cssom-trace")))]
+    let _ = (&applied_text, &winner_label, &mut matched, iacvt);
     Ok(SlotEvalOutcome::new(
         true,
         !cands[idx].from_default_sheet,

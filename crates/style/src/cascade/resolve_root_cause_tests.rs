@@ -116,7 +116,7 @@ fn post_var_iacvt_and_unified_grammar_validation() {
     );
     assert!(
         !super::matcher_conditions::eval_supports_condition(
-            &zenui_css::at_rule::SupportsCondition::Declaration {
+            &zenui_css_value_parse::at_rule::SupportsCondition::Declaration {
                 property: "color".to_owned(),
                 value: "red;".to_owned(),
             },

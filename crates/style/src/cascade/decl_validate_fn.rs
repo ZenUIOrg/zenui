@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{CalcExpr, CalcMathArg, CssValue, Unit};
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::calc_eval::{EvalQty, css_saturate_i32, eval_css_qty};
 use super::capability_calc::{
@@ -480,7 +480,7 @@ pub(crate) fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
             }
             _ => {
                 seen_scheme = true;
-                out.push(zenui_css::at_rule::escape_css_ident(&s));
+                out.push(zenui_css_value_parse::at_rule::escape_css_ident(&s));
             }
         }
     }
