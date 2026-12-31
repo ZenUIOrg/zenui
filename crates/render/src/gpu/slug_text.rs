@@ -169,15 +169,6 @@ pub(super) fn create_slug_bind_group_layout(device: &impl RenderDevice) -> BindS
 }
 
 /// 创建离线 AOT `slug_text` GPU 直接曲线渲染管线（与 Tier-0 SDF 共享 `@group(0)`）。
-pub(super) fn create_slug_text_pipeline(
-    device: &impl RenderDevice,
-    vp_bgl: BindSlotLayoutId,
-    slug_bgl: BindSlotLayoutId,
-    format: TextureFormat,
-) -> RenderPipelineId {
-    create_slug_text_pipeline_with_depth(device, vp_bgl, slug_bgl, format, None)
-}
-
 pub(super) fn create_slug_text_pipeline_with_depth(
     device: &impl RenderDevice,
     vp_bgl: BindSlotLayoutId,

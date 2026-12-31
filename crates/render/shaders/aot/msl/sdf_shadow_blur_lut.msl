@@ -44,6 +44,16 @@ constant float SE_GL4_X0_ = 0.33998105;
 constant float SE_GL4_X1_ = 0.8611363;
 constant float SE_GL4_W0_ = 0.65214515;
 constant float SE_GL4_W1_ = 0.34785485;
+constant float SPANDREL_GL10_X4_ = 0.9739065;
+constant float SPANDREL_GL10_W4_ = 0.06667134;
+constant float SPANDREL_GL10_X0_ = 0.14887434;
+constant float SPANDREL_GL10_W0_ = 0.2955242;
+constant float SPANDREL_GL10_X1_ = 0.4333954;
+constant float SPANDREL_GL10_W1_ = 0.26926672;
+constant float SPANDREL_GL10_X2_ = 0.67940956;
+constant float SPANDREL_GL10_W2_ = 0.21908636;
+constant float SPANDREL_GL10_X3_ = 0.86506337;
+constant float SPANDREL_GL10_W3_ = 0.14945135;
 
 metal::int2 naga_f2i32(metal::float2 value) {
     return static_cast<metal::int2>(metal::clamp(value, -2147483600.0, 2147483500.0));
@@ -389,8 +399,8 @@ float se_octant_area(
             float _e41 = area_1;
             area_1 = _e41 + ((0.5 * (b_3 - a_2)) * (ha + hb));
         } else {
-            float mid_2 = 0.5 * (a_2 + b_3);
-            float half_2 = 0.5 * (b_3 - a_2);
+            float mid = 0.5 * (a_2 + b_3);
+            float half_ = 0.5 * (b_3 - a_2);
             uint _e58 = u_vp.params.x;
             uint loop4_ = metal::min(4u, _e58);
             bool loop_init = true;
@@ -412,7 +422,7 @@ float se_octant_area(
                     float wk = (_e74 >= 2u) ? SE_GL4_W1_ : SE_GL4_W0_;
                     uint _e78 = gi;
                     float sgn = ((_e78 & 1u) != 0u) ? 1.0 : -1.0;
-                    float _e89 = se_t_of_u(mid_2 + ((sgn * half_2) * xk), r_3, p_3);
+                    float _e89 = se_t_of_u(mid + ((sgn * half_) * xk), r_3, p_3);
                     float h_1 = metal::clamp(_e89 - ct0_, 0.0, dt_1);
                     float _e93 = gl_sum;
                     gl_sum = _e93 + (wk * h_1);
@@ -420,7 +430,7 @@ float se_octant_area(
             }
             float _e99 = area_1;
             float _e100 = gl_sum;
-            area_1 = _e99 + (half_2 * _e100);
+            area_1 = _e99 + (half_ * _e100);
         }
     }
     float _e103 = area_1;
@@ -1464,7 +1474,7 @@ float clip_chain_intersect_area_gl8_(
     float _e186 = yhi_2;
     float _e187 = ylo_2;
     float panel_h = 0.5 * (_e186 - _e187);
-    float half_3 = 0.5 * panel_h;
+    float half_1 = 0.5 * panel_h;
     uint _e197 = u_vp.params.x;
     uint loop8_ = metal::min(8u, _e197);
     bool loop_init_8 = true;
@@ -1485,7 +1495,7 @@ float clip_chain_intersect_area_gl8_(
             uint _e208 = k;
             uint gi_1 = _e208 & 3u;
             float _e211 = ylo_2;
-            float mid_3 = _e211 + ((static_cast<float>(p_idx) + 0.5) * panel_h);
+            float mid_1 = _e211 + ((static_cast<float>(p_idx) + 0.5) * panel_h);
             float xk_1 = (gi_1 >= 2u) ? SE_GL4_X1_ : SE_GL4_X0_;
             float wk_1 = (gi_1 >= 2u) ? SE_GL4_W1_ : SE_GL4_W0_;
             float sgn_1 = ((gi_1 & 1u) != 0u) ? 1.0 : -1.0;
@@ -1499,9 +1509,9 @@ float clip_chain_intersect_area_gl8_(
             metal::float4 _e244 = q2_rx_1;
             metal::float4 _e245 = q2_ry_1;
             metal::float4 _e246 = q2_cp_1;
-            float _e247 = clip_chain_scanline_width(mid_3 + ((sgn_1 * half_3) * xk_1), _e237, _e238, transposed_1, _e239, _e240, _e241, _e242, has_q2_1, _e243, _e244, _e245, _e246, cc_start_1, cc_count_1, u_vp, clip_chain_nodes, _buffer_sizes);
+            float _e247 = clip_chain_scanline_width(mid_1 + ((sgn_1 * half_1) * xk_1), _e237, _e238, transposed_1, _e239, _e240, _e241, _e242, has_q2_1, _e243, _e244, _e245, _e246, cc_start_1, cc_count_1, u_vp, clip_chain_nodes, _buffer_sizes);
             float _e248 = total;
-            total = _e248 + ((half_3 * wk_1) * _e247);
+            total = _e248 + ((half_1 * wk_1) * _e247);
         }
     }
     float _e255 = total;
@@ -1856,62 +1866,29 @@ float spandrel_gl10_sample(
     return gy * _e31;
 }
 
-float spandrel_gl10_pair_sqrt(
-    float mid,
-    float half_,
-    float node,
-    float weight,
-    float su_1,
-    float su_s2_1,
-    float sv_1,
-    float rn_1
-) {
-    float dx_1 = half_ * node;
-    float sa = mid - dx_1;
-    float sb = mid + dx_1;
-    float _e14 = spandrel_gl10_sample(sa * sa, su_1, su_s2_1, sv_1, rn_1);
-    float a_5 = (2.0 * sa) * _e14;
-    float _e19 = spandrel_gl10_sample(sb * sb, su_1, su_s2_1, sv_1, rn_1);
-    float b_6 = (2.0 * sb) * _e19;
-    return weight * (a_5 + b_6);
-}
-
-float spandrel_gl10_pair_direct(
-    float mid_1,
-    float half_1,
-    float node_1,
-    float weight_1,
-    float su_2,
-    float su_s2_2,
-    float sv_2,
-    float rn_2
-) {
-    float dx_2 = half_1 * node_1;
-    float _e10 = spandrel_gl10_sample(mid_1 - dx_2, su_2, su_s2_2, sv_2, rn_2);
-    float _e12 = spandrel_gl10_sample(mid_1 + dx_2, su_2, su_s2_2, sv_2, rn_2);
-    return weight_1 * (_e10 + _e12);
-}
-
 float spandrel_phi_gl10_(
     float un,
     float vn,
-    float rn_3,
-    bool use_sqrt_sub
+    float rn_1,
+    bool use_sqrt_sub,
+    constant ViewportUniform& u_vp
 ) {
     bool local_50 = {};
     bool local_51 = {};
     bool local_52 = {};
     bool local_53 = {};
-    float acc = {};
-    float acc_1 = {};
-    if (!((rn_3 <= 0.0))) {
+    float acc = 0.0;
+    uint i_2 = 0u;
+    float node = {};
+    float weight = {};
+    if (!((rn_1 <= 0.0))) {
         local_50 = un <= -3.5;
     } else {
         local_50 = true;
     }
     bool _e12 = local_50;
     if (!(_e12)) {
-        local_51 = un >= (rn_3 + 3.5);
+        local_51 = un >= (rn_1 + 3.5);
     } else {
         local_51 = true;
     }
@@ -1923,7 +1900,7 @@ float spandrel_phi_gl10_(
     }
     bool _e27 = local_52;
     if (!(_e27)) {
-        local_53 = vn >= (rn_3 + 3.5);
+        local_53 = vn >= (rn_1 + 3.5);
     } else {
         local_53 = true;
     }
@@ -1932,60 +1909,88 @@ float spandrel_phi_gl10_(
         return 0.0;
     }
     bool swap_uv = un > vn;
-    float su_3 = swap_uv ? vn : un;
-    float sv_3 = swap_uv ? un : vn;
-    float t_lo = metal::max(0.0, sv_3 - 3.5);
-    float t_hi = metal::min(rn_3, sv_3 + 3.5);
+    float su_1 = swap_uv ? vn : un;
+    float sv_1 = swap_uv ? un : vn;
+    float t_lo = metal::max(0.0, sv_1 - 3.5);
+    float t_hi = metal::min(rn_1, sv_1 + 3.5);
     if (t_hi <= t_lo) {
         return 0.0;
     }
-    float su_s2_3 = su_3 * 0.70710677;
-    if (use_sqrt_sub) {
-        float s_lo = metal::sqrt(t_lo);
-        float s_hi = metal::sqrt(t_hi);
-        float mid_4 = 0.5 * (s_lo + s_hi);
-        float half_4 = 0.5 * (s_hi - s_lo);
-        float _e61 = spandrel_gl10_pair_sqrt(mid_4, half_4, 0.14887434, 0.2955242, su_3, su_s2_3, sv_3, rn_3);
-        acc = _e61;
-        float _e63 = acc;
-        float _e66 = spandrel_gl10_pair_sqrt(mid_4, half_4, 0.4333954, 0.26926672, su_3, su_s2_3, sv_3, rn_3);
-        acc = _e63 + _e66;
-        float _e68 = acc;
-        float _e71 = spandrel_gl10_pair_sqrt(mid_4, half_4, 0.67940956, 0.21908636, su_3, su_s2_3, sv_3, rn_3);
-        acc = _e68 + _e71;
-        float _e73 = acc;
-        float _e76 = spandrel_gl10_pair_sqrt(mid_4, half_4, 0.86506337, 0.14945135, su_3, su_s2_3, sv_3, rn_3);
-        acc = _e73 + _e76;
-        float _e78 = acc;
-        float _e81 = spandrel_gl10_pair_sqrt(mid_4, half_4, 0.9739065, 0.06667134, su_3, su_s2_3, sv_3, rn_3);
-        acc = _e78 + _e81;
-        float _e83 = acc;
-        return metal::clamp(half_4 * _e83, 0.0, 1.0);
+    float su_s2_1 = su_1 * 0.70710677;
+    uint _e55 = u_vp.params.x;
+    uint loop5_ = metal::min(5u, _e55);
+    float a0_ = use_sqrt_sub ? metal::sqrt(t_lo) : t_lo;
+    float a1_ = use_sqrt_sub ? metal::sqrt(t_hi) : t_hi;
+    float mid_2 = 0.5 * (a0_ + a1_);
+    float half_2 = 0.5 * (a1_ - a0_);
+    bool loop_init_11 = true;
+    while(true) {
+        if (!loop_init_11) {
+            uint _e125 = i_2;
+            i_2 = _e125 + 1u;
+        }
+        loop_init_11 = false;
+        uint _e71 = i_2;
+        if (_e71 < loop5_) {
+        } else {
+            break;
+        }
+        {
+            node = SPANDREL_GL10_X4_;
+            weight = SPANDREL_GL10_W4_;
+            uint _e77 = i_2;
+            if (_e77 == 0u) {
+                node = SPANDREL_GL10_X0_;
+                weight = SPANDREL_GL10_W0_;
+            } else {
+                uint _e82 = i_2;
+                if (_e82 == 1u) {
+                    node = SPANDREL_GL10_X1_;
+                    weight = SPANDREL_GL10_W1_;
+                } else {
+                    uint _e87 = i_2;
+                    if (_e87 == 2u) {
+                        node = SPANDREL_GL10_X2_;
+                        weight = SPANDREL_GL10_W2_;
+                    } else {
+                        uint _e92 = i_2;
+                        if (_e92 == 3u) {
+                            node = SPANDREL_GL10_X3_;
+                            weight = SPANDREL_GL10_W3_;
+                        }
+                    }
+                }
+            }
+            float _e97 = node;
+            float dx_1 = half_2 * _e97;
+            if (use_sqrt_sub) {
+                float sa = mid_2 - dx_1;
+                float sb = mid_2 + dx_1;
+                float _e104 = spandrel_gl10_sample(sa * sa, su_1, su_s2_1, sv_1, rn_1);
+                float va = (2.0 * sa) * _e104;
+                float _e109 = spandrel_gl10_sample(sb * sb, su_1, su_s2_1, sv_1, rn_1);
+                float vb = (2.0 * sb) * _e109;
+                float _e111 = acc;
+                float _e112 = weight;
+                acc = _e111 + (_e112 * (va + vb));
+            } else {
+                float _e117 = spandrel_gl10_sample(mid_2 - dx_1, su_1, su_s2_1, sv_1, rn_1);
+                float _e119 = spandrel_gl10_sample(mid_2 + dx_1, su_1, su_s2_1, sv_1, rn_1);
+                float _e120 = acc;
+                float _e121 = weight;
+                acc = _e120 + (_e121 * (_e117 + _e119));
+            }
+        }
     }
-    float mid_5 = 0.5 * (t_lo + t_hi);
-    float half_5 = 0.5 * (t_hi - t_lo);
-    float _e96 = spandrel_gl10_pair_direct(mid_5, half_5, 0.14887434, 0.2955242, su_3, su_s2_3, sv_3, rn_3);
-    acc_1 = _e96;
-    float _e98 = acc_1;
-    float _e101 = spandrel_gl10_pair_direct(mid_5, half_5, 0.4333954, 0.26926672, su_3, su_s2_3, sv_3, rn_3);
-    acc_1 = _e98 + _e101;
-    float _e103 = acc_1;
-    float _e106 = spandrel_gl10_pair_direct(mid_5, half_5, 0.67940956, 0.21908636, su_3, su_s2_3, sv_3, rn_3);
-    acc_1 = _e103 + _e106;
-    float _e108 = acc_1;
-    float _e111 = spandrel_gl10_pair_direct(mid_5, half_5, 0.86506337, 0.14945135, su_3, su_s2_3, sv_3, rn_3);
-    acc_1 = _e108 + _e111;
-    float _e113 = acc_1;
-    float _e116 = spandrel_gl10_pair_direct(mid_5, half_5, 0.9739065, 0.06667134, su_3, su_s2_3, sv_3, rn_3);
-    acc_1 = _e113 + _e116;
-    float _e118 = acc_1;
-    return metal::clamp(half_5 * _e118, 0.0, 1.0);
+    float _e128 = acc;
+    return metal::clamp(half_2 * _e128, 0.0, 1.0);
 }
 
 float spandrel_phi_eval(
     float un_1,
     float vn_1,
-    float rn_4,
+    float rn_2,
+    constant ViewportUniform& u_vp,
     metal::texture3d<float, metal::access::sample> t_spandrel_lut,
     metal::sampler s_spandrel_lut
 ) {
@@ -1993,14 +1998,14 @@ float spandrel_phi_eval(
     bool local_55 = {};
     bool local_56 = {};
     bool local_57 = {};
-    if (!((rn_4 <= 0.0))) {
+    if (!((rn_2 <= 0.0))) {
         local_54 = un_1 <= -3.5;
     } else {
         local_54 = true;
     }
     bool _e11 = local_54;
     if (!(_e11)) {
-        local_55 = un_1 >= (rn_4 + 3.5);
+        local_55 = un_1 >= (rn_2 + 3.5);
     } else {
         local_55 = true;
     }
@@ -2012,7 +2017,7 @@ float spandrel_phi_eval(
     }
     bool _e26 = local_56;
     if (!(_e26)) {
-        local_57 = vn_1 >= (rn_4 + 3.5);
+        local_57 = vn_1 >= (rn_2 + 3.5);
     } else {
         local_57 = true;
     }
@@ -2020,16 +2025,16 @@ float spandrel_phi_eval(
     if (_e34) {
         return 0.0;
     }
-    if (rn_4 <= 4.0) {
-        float inv_span = 1.0 / (rn_4 + 7.0);
+    if (rn_2 <= 4.0) {
+        float inv_span = 1.0 / (rn_2 + 7.0);
         float u_n = metal::clamp((un_1 + 3.5) * inv_span, 0.0, 1.0);
         float v_n = metal::clamp((vn_1 + 3.5) * inv_span, 0.0, 1.0);
-        float r_n = metal::clamp(rn_4 * 0.25, 0.0, 1.0);
+        float r_n = metal::clamp(rn_2 * 0.25, 0.0, 1.0);
         metal::float3 uvw = metal::float3(((u_n * 95.0) + 0.5) / 96.0, ((v_n * 95.0) + 0.5) / 96.0, ((r_n * 31.0) + 0.5) / 32.0);
         metal::float4 _e81 = t_spandrel_lut.sample(s_spandrel_lut, uvw, metal::level(0.0));
         return _e81.x;
     }
-    float _e84 = spandrel_phi_gl10_(un_1, vn_1, rn_4, false);
+    float _e84 = spandrel_phi_gl10_(un_1, vn_1, rn_2, false, u_vp);
     return _e84;
 }
 
@@ -2038,6 +2043,7 @@ float blurred_rounded_box_alpha(
     metal::float4 b_1,
     metal::float4 radii_2,
     float sigma_raw,
+    constant ViewportUniform& u_vp,
     metal::texture3d<float, metal::access::sample> t_spandrel_lut,
     metal::sampler s_spandrel_lut
 ) {
@@ -2060,22 +2066,22 @@ float blurred_rounded_box_alpha(
     alpha = _e30 * _e39;
     if (radii_2.x > 0.0001) {
         float _e45 = alpha;
-        float _e56 = spandrel_phi_eval((pos_10.x - b_1.x) * inv_sigma, (pos_10.y - b_1.y) * inv_sigma, radii_2.x * inv_sigma, t_spandrel_lut, s_spandrel_lut);
+        float _e56 = spandrel_phi_eval((pos_10.x - b_1.x) * inv_sigma, (pos_10.y - b_1.y) * inv_sigma, radii_2.x * inv_sigma, u_vp, t_spandrel_lut, s_spandrel_lut);
         alpha = _e45 - _e56;
     }
     if (radii_2.y > 0.0001) {
         float _e61 = alpha;
-        float _e72 = spandrel_phi_eval((b_1.z - pos_10.x) * inv_sigma, (pos_10.y - b_1.y) * inv_sigma, radii_2.y * inv_sigma, t_spandrel_lut, s_spandrel_lut);
+        float _e72 = spandrel_phi_eval((b_1.z - pos_10.x) * inv_sigma, (pos_10.y - b_1.y) * inv_sigma, radii_2.y * inv_sigma, u_vp, t_spandrel_lut, s_spandrel_lut);
         alpha = _e61 - _e72;
     }
     if (radii_2.z > 0.0001) {
         float _e77 = alpha;
-        float _e88 = spandrel_phi_eval((b_1.z - pos_10.x) * inv_sigma, (b_1.w - pos_10.y) * inv_sigma, radii_2.z * inv_sigma, t_spandrel_lut, s_spandrel_lut);
+        float _e88 = spandrel_phi_eval((b_1.z - pos_10.x) * inv_sigma, (b_1.w - pos_10.y) * inv_sigma, radii_2.z * inv_sigma, u_vp, t_spandrel_lut, s_spandrel_lut);
         alpha = _e77 - _e88;
     }
     if (radii_2.w > 0.0001) {
         float _e93 = alpha;
-        float _e104 = spandrel_phi_eval((pos_10.x - b_1.x) * inv_sigma, (b_1.w - pos_10.y) * inv_sigma, radii_2.w * inv_sigma, t_spandrel_lut, s_spandrel_lut);
+        float _e104 = spandrel_phi_eval((pos_10.x - b_1.x) * inv_sigma, (b_1.w - pos_10.y) * inv_sigma, radii_2.w * inv_sigma, u_vp, t_spandrel_lut, s_spandrel_lut);
         alpha = _e93 - _e104;
     }
     float _e106 = alpha;
@@ -2171,37 +2177,31 @@ fragment fs_shadow_blurOutput fs_shadow_blur(
 , constant _mslBufferSizes& _buffer_sizes [[buffer(30)]]
 ) {
     const ShadowVsOut in_1 = { position, varyings_1.shadow_bounds, varyings_1.clip_rect_6, varyings_1.cutout_bounds, varyings_1.cutout_radii, varyings_1.color, varyings_1.params, varyings_1.shadow_radii, varyings_1.clip_chain };
+    float clip_cov = 0.0;
     metal::float2 pos_11 = in_1.position.xy;
     uint cc_start_5 = in_1.clip_chain.x;
     uint cc_count_5 = in_1.clip_chain.y;
     bool is_inset_1 = in_1.params.z > 0.5;
-    if (is_inset_1) {
-        float _e17 = shape_coverage_with_clip_chain(pos_11, in_1.cutout_bounds, in_1.clip_rect, in_1.cutout_radii, in_1.cutout_radii, metal::float4(2.0), cc_start_5, cc_count_5, u_vp, clip_chain_nodes, _buffer_sizes);
-        if (_e17 <= 0.0) {
+    if (!(is_inset_1)) {
+        float _e15 = clip_chain_only_coverage(pos_11, in_1.clip_rect, cc_start_5, cc_count_5, u_vp, clip_chain_nodes, _buffer_sizes);
+        clip_cov = _e15;
+        float _e16 = clip_cov;
+        if (_e16 <= 0.0) {
             metal::discard_fragment();
         }
-        float _e24 = blurred_rounded_box_alpha(pos_11, in_1.shadow_bounds, in_1.shadow_radii, in_1.params.x, t_spandrel_lut, s_spandrel_lut);
-        float _e31 = active_clip_mask_coverage(pos_11, u_vp, t_clip_mask);
-        float alpha_1 = ((metal::clamp(1.0 - _e24, 0.0, 1.0) * _e17) * _e31) * in_1.color.w;
-        if (alpha_1 <= 0.0) {
-            metal::discard_fragment();
-        }
-        return fs_shadow_blurOutput { metal::float4(in_1.color.xyz * alpha_1, alpha_1) };
     }
-    float _e43 = clip_chain_only_coverage(pos_11, in_1.clip_rect, cc_start_5, cc_count_5, u_vp, clip_chain_nodes, _buffer_sizes);
-    if (_e43 <= 0.0) {
+    float _e25 = shape_coverage_with_clip_chain(pos_11, in_1.cutout_bounds, in_1.clip_rect, in_1.cutout_radii, in_1.cutout_radii, metal::float4(2.0), cc_start_5, cc_count_5, u_vp, clip_chain_nodes, _buffer_sizes);
+    float _e26 = clip_cov;
+    float region_cov = is_inset_1 ? _e25 : metal::max(_e26 - _e25, 0.0);
+    if (region_cov <= 0.0) {
         metal::discard_fragment();
     }
-    float _e52 = shape_coverage_with_clip_chain(pos_11, in_1.cutout_bounds, in_1.clip_rect, in_1.cutout_radii, in_1.cutout_radii, metal::float4(2.0), cc_start_5, cc_count_5, u_vp, clip_chain_nodes, _buffer_sizes);
-    float unmasked_clip_cov = metal::max(_e43 - _e52, 0.0);
-    if (unmasked_clip_cov <= 0.0) {
+    float _e37 = blurred_rounded_box_alpha(pos_11, in_1.shadow_bounds, in_1.shadow_radii, in_1.params.x, u_vp, t_spandrel_lut, s_spandrel_lut);
+    float shadow_cov = is_inset_1 ? metal::clamp(1.0 - _e37, 0.0, 1.0) : _e37;
+    float _e45 = active_clip_mask_coverage(pos_11, u_vp, t_clip_mask);
+    float alpha_1 = ((shadow_cov * region_cov) * _e45) * in_1.color.w;
+    if (alpha_1 <= 0.0) {
         metal::discard_fragment();
     }
-    float _e62 = blurred_rounded_box_alpha(pos_11, in_1.shadow_bounds, in_1.shadow_radii, in_1.params.x, t_spandrel_lut, s_spandrel_lut);
-    float _e64 = active_clip_mask_coverage(pos_11, u_vp, t_clip_mask);
-    float alpha_2 = ((_e62 * unmasked_clip_cov) * _e64) * in_1.color.w;
-    if (alpha_2 <= 0.0) {
-        metal::discard_fragment();
-    }
-    return fs_shadow_blurOutput { metal::float4(in_1.color.xyz * alpha_2, alpha_2) };
+    return fs_shadow_blurOutput { metal::float4(in_1.color.xyz * alpha_1, alpha_1) };
 }

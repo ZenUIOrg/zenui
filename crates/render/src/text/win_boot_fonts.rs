@@ -206,7 +206,7 @@ impl WindowsBootFonts {
         &self,
         fonts: &mut FontContext,
         registered_mask: &mut u16,
-        verified_absent_families: &[String],
+        is_verified_absent: &mut impl FnMut(&str) -> bool,
         style: super::TextStyle,
         display: &str,
         inline_boxes: &[parley::InlineBox],
@@ -230,10 +230,10 @@ impl WindowsBootFonts {
                             use_mono = true;
                             break;
                         }
-                        let verified_absent = verified_absent_families
-                            .iter()
-                            .any(|absent| absent.eq_ignore_ascii_case(name));
-                        if !verified_absent && !is_synthetic_non_windows_alias(name) {
+                        if is_synthetic_non_windows_alias(name) {
+                            continue;
+                        }
+                        if !is_verified_absent(name) {
                             break;
                         }
                     }

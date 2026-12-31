@@ -279,6 +279,24 @@ impl SceneCache {
         }
     }
 
+    /// 使用延迟缺席字体探测回调与动态按需系统字体提供器创建 Windows 文本布局缓存：
+    /// 默认仅加载 `Segoe UI` 启动子集且零注册表/字体目录扫描，直到首次整形非内置命名族
+    /// （如 `font-mono` 栈中的 `SFMono-Regular`/`Menlo`/`Monaco`）时才按需执行 `absent_probe`。
+    #[cfg(windows)]
+    #[must_use]
+    pub fn with_windows_font_support_lazy_absent(
+        absent_probe: fn() -> Arc<[String]>,
+        system_font_provider: Arc<dyn crate::text::SystemFontProvider>,
+    ) -> Self {
+        Self {
+            shaper: TextShaper::new_windows_lazy_absent(absent_probe, Some(system_font_provider)),
+            layout: None,
+            motion: Motion::new(),
+            emit_baseline: None,
+            a11y_generation: 0,
+        }
+    }
+
     /// 用应用提供的字体与分词语料创建文本布局缓存。
     ///
     /// 字体在构造期注册并校验；空字节、非字体容器、没有可用家族、未注册的主家族

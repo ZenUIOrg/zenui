@@ -33,14 +33,14 @@ use zenui_gpu::{
 mod builders;
 
 use self::builders::{
-    LAYER_BLIT_STRIDE, SHADOW_STRIDE, create_layer_blit_pipeline, create_quad_pipeline,
-    create_shadow_pipeline, pack_layer_blit, pack_quad, pack_shadow, upload_instance_buffer,
+    LAYER_BLIT_STRIDE, SHADOW_STRIDE, pack_layer_blit, pack_quad, pack_shadow,
+    upload_instance_buffer,
 };
-pub(super) use self::builders::{QUAD_STRIDE, create_clear_pipeline, pack_sprite};
 pub(super) use self::builders::{
-    SPRITE_ATTRS, SPRITE_STRIDE, create_layer_blit_pipeline_with_depth,
-    create_quad_pipeline_with_depth, create_shadow_pipeline_with_depth,
-    linearize_srgb_rgb_in_place, premul_clear_color_for_format, rgba_to_target_f32,
+    QUAD_STRIDE, SPRITE_ATTRS, SPRITE_STRIDE, SdfPipelineBuildCtx, SdfPipelineKind,
+    build_sdf_pipelines_batch, collect_missing_sdf_pipelines, create_clear_pipeline,
+    create_quad_pipeline_with_depth, linearize_srgb_rgb_in_place, pack_sprite,
+    premul_clear_color_for_format, rgba_to_target_f32,
 };
 
 use super::PlatformDevice;
@@ -54,12 +54,9 @@ use super::sdf_image::{
     IMAGE_STRIDE, ImageInstance, create_image_pipeline, create_lcd_text_pipeline,
     create_sprite_pipeline, pack_image,
 };
-use super::sdf_quad_affine::{
-    AFFINE_QUAD_STRIDE, AffineQuadInstance, create_affine_quad_pipeline, pack_affine_quad,
-};
+use super::sdf_quad_affine::{AFFINE_QUAD_STRIDE, AffineQuadInstance, pack_affine_quad};
 use super::slug_text::{
-    SLUG_STRIDE, SlugGlyphInstance, create_slug_bind_group_layout, create_slug_text_pipeline,
-    pack_slug_instance,
+    SLUG_STRIDE, SlugGlyphInstance, create_slug_bind_group_layout, pack_slug_instance,
 };
 use super::spandrel_lut::{SPANDREL_LUT_UV_DIM, SpandrelLutGpu};
 
@@ -728,6 +725,7 @@ impl SdfPipelines {
         self.spandrel_lut.as_ref().map(|lut| lut.bind_group())
     }
 
+    #[cfg(all(test, windows, not(feature = "shadow-blur-gl10")))]
     pub(super) const fn use_spandrel_lut(&self) -> bool {
         self.use_spandrel_lut
     }
@@ -800,93 +798,54 @@ impl SdfPipelines {
         }
     }
 
-    fn ensure_pipelines_for_runs(&mut self, runs: &[SdfDrawRun]) {
-        for run in runs {
-            match run {
-                SdfDrawRun::Quads { kind, range } if range.start < range.end => {
-                    let slot = match kind {
-                        QuadKind::Basic => &mut self.quad_pipeline,
-                        QuadKind::Dashed => &mut self.quad_dashed_pipeline,
-                    };
-                    if slot.is_none() {
-                        *slot = Some(create_quad_pipeline(
-                            &self.device,
-                            self.vp_bgl,
-                            self.format,
-                            *kind,
-                        ));
-                    }
+    fn ensure_pipelines_for_runs<'a>(&mut self, runs: impl IntoIterator<Item = &'a SdfDrawRun>) {
+        let (missing, need_spandrel_lut, _) =
+            collect_missing_sdf_pipelines(runs, |kind| match kind {
+                SdfPipelineKind::QuadBasic => self.quad_pipeline.is_some(),
+                SdfPipelineKind::QuadDashed => self.quad_dashed_pipeline.is_some(),
+                SdfPipelineKind::AffineQuad => self.affine_quad_pipeline.is_some(),
+                SdfPipelineKind::ShadowRing => self.shadow_ring_pipeline.is_some(),
+                SdfPipelineKind::ShadowBlur => self.shadow_blur_pipeline.is_some(),
+                SdfPipelineKind::ShadowSharpOffset => self.shadow_sharp_offset_pipeline.is_some(),
+                SdfPipelineKind::Sprite => self.sprite_pipeline.is_some(),
+                SdfPipelineKind::LcdText => {
+                    self.lcd_text_pipeline.is_some() || self.lcd_text_failed
                 }
-                SdfDrawRun::AffineQuads(range)
-                    if range.start < range.end && self.affine_quad_pipeline.is_none() =>
-                {
-                    self.affine_quad_pipeline = Some(create_affine_quad_pipeline(
-                        &self.device,
-                        self.vp_bgl,
-                        self.format,
-                    ));
-                }
-                SdfDrawRun::Shadows { kind, range } if range.start < range.end => {
-                    let spandrel_bgl = if *kind == ShadowKind::Blur {
-                        self.ensure_spandrel_lut()
-                    } else {
-                        None
-                    };
-                    let slot = match kind {
-                        ShadowKind::Ring => &mut self.shadow_ring_pipeline,
-                        ShadowKind::Blur => &mut self.shadow_blur_pipeline,
-                        ShadowKind::SharpOffset => &mut self.shadow_sharp_offset_pipeline,
-                    };
-                    if slot.is_none() {
-                        *slot = Some(create_shadow_pipeline(
-                            &self.device,
-                            self.vp_bgl,
-                            spandrel_bgl,
-                            self.format,
-                            *kind,
-                        ));
-                    }
-                }
-                SdfDrawRun::Sprites {
-                    page_kind, range, ..
-                } if range.start < range.end => {
-                    if *page_kind == AtlasPageKind::LcdRgba8 {
-                        let _ = self.probe_lcd_text_pipeline();
-                    } else if self.sprite_pipeline.is_none() {
-                        self.sprite_pipeline = Some(create_sprite_pipeline(
-                            &self.device,
-                            self.vp_bgl,
-                            self.atlas_bgl,
-                            self.format,
-                            &SPRITE_ATTRS,
-                            SPRITE_STRIDE,
-                        ));
-                    }
-                }
-                SdfDrawRun::Images { range, .. } if range.start < range.end => {
-                    let _ = self.ensure_image_pipeline();
-                }
-                SdfDrawRun::SlugTexts(range)
-                    if range.start < range.end && self.slug_pipeline.is_none() =>
-                {
-                    self.slug_pipeline = Some(create_slug_text_pipeline(
-                        &self.device,
-                        self.vp_bgl,
-                        self.slug_bgl,
-                        self.format,
-                    ));
-                }
-                SdfDrawRun::LayerBlits(range)
-                    if range.start < range.end && self.layer_blit_pipeline.is_none() =>
-                {
-                    self.layer_blit_pipeline = Some(create_layer_blit_pipeline(
-                        &self.device,
-                        self.vp_bgl,
-                        self.layer_bgl,
-                        self.format,
-                    ));
-                }
-                _ => {}
+                SdfPipelineKind::Image => self.image_pipeline.is_some(),
+                SdfPipelineKind::Slug => self.slug_pipeline.is_some(),
+                SdfPipelineKind::LayerBlit => self.layer_blit_pipeline.is_some(),
+            });
+        let spandrel_bgl = need_spandrel_lut
+            .then(|| self.ensure_spandrel_lut())
+            .flatten();
+        if missing.is_empty() {
+            return;
+        }
+        let ctx = SdfPipelineBuildCtx {
+            vp_bgl: self.vp_bgl,
+            atlas_bgl: self.atlas_bgl,
+            slug_bgl: self.slug_bgl,
+            layer_bgl: self.layer_bgl,
+            spandrel_bgl,
+            format: self.format,
+            depth_stencil: None,
+        };
+        for (kind, pipeline) in build_sdf_pipelines_batch(&self.device, &ctx, &missing) {
+            match kind {
+                SdfPipelineKind::QuadBasic => self.quad_pipeline = pipeline,
+                SdfPipelineKind::QuadDashed => self.quad_dashed_pipeline = pipeline,
+                SdfPipelineKind::AffineQuad => self.affine_quad_pipeline = pipeline,
+                SdfPipelineKind::ShadowRing => self.shadow_ring_pipeline = pipeline,
+                SdfPipelineKind::ShadowBlur => self.shadow_blur_pipeline = pipeline,
+                SdfPipelineKind::ShadowSharpOffset => self.shadow_sharp_offset_pipeline = pipeline,
+                SdfPipelineKind::Sprite => self.sprite_pipeline = pipeline,
+                SdfPipelineKind::LcdText => match pipeline {
+                    Some(p) => self.lcd_text_pipeline = Some(p),
+                    None => self.lcd_text_failed = true,
+                },
+                SdfPipelineKind::Image => self.image_pipeline = pipeline,
+                SdfPipelineKind::Slug => self.slug_pipeline = pipeline,
+                SdfPipelineKind::LayerBlit => self.layer_blit_pipeline = pipeline,
             }
         }
     }
@@ -904,8 +863,8 @@ impl SdfPipelines {
             self.vp_bgl,
             self.atlas_bgl,
             self.format,
-            &SPRITE_ATTRS,
-            SPRITE_STRIDE,
+            &builders::SPRITE_ATTRS,
+            builders::SPRITE_STRIDE,
         ) {
             Some(p) => {
                 self.lcd_text_pipeline = Some(p);
@@ -938,9 +897,14 @@ impl SdfPipelines {
         need_scissor_clear: bool,
         batches: &SdfBatchBuffers,
     ) {
-        self.ensure_pipelines_for_runs(&batches.pre_runs);
-        self.ensure_pipelines_for_runs(&batches.post_runs);
-        self.ensure_pipelines_for_runs(&batches.opacity_runs);
+        // 跨 Pre/Post/Opacity 三阶段合并去重缺失管线，使首帧仅触发一次并发 `std::thread::scope` 批量编译。
+        self.ensure_pipelines_for_runs(
+            batches
+                .pre_runs
+                .iter()
+                .chain(&batches.post_runs)
+                .chain(&batches.opacity_runs),
+        );
         if need_scissor_clear {
             self.ensure_clear_pipeline();
         }

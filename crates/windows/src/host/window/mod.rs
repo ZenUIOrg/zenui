@@ -11,8 +11,8 @@ use zenui_gpu::RenderDevice;
 use crate::host::clipboard::NativeClipboard;
 use crate::host::gpu::{
     CompositorOffloadHost, DCompWindowState, DeviceLossSignal, LossPhase, SurfaceInitError,
-    create_window_surfaces, install_loss_callback, request_dx12_device,
-    resolve_window_surface_config, schedule_motion_frame, sync_backdrop_surface, target_config,
+    create_window_surfaces, install_loss_callback, resolve_window_surface_config,
+    schedule_motion_frame, spawn_dx12_device_init, sync_backdrop_surface, target_config,
 };
 use crate::host::ime::{focused_caret_blinkable, focused_composition};
 use crate::host::input::host_key;
@@ -93,10 +93,10 @@ impl Host {
                 Direction::Ltr
             }
         });
-        // 资产在创建任何原生窗口之前注册并校验；坏资产是启动错误，不是绘制错误。
-        // 校验后的首份缓存直接移交给主窗口，消除启动阶段二次解析与系统字体扫描。
+        // 资产在创建任何原生窗口与 GPU 设备之前注册并校验；坏资产快速返回类型化启动错误，
+        // 不白白触发后台 DX12 初始化。
         let text_assets = config.text_assets;
-        let primary_scene_cache = match &text_assets {
+        let validated_asset_cache = match &text_assets {
             Some(assets) => Some(
                 SceneCache::with_text_assets_and_provider(
                     assets.clone(),
@@ -107,6 +107,9 @@ impl Host {
             None => None,
         };
         visibility::trace_startup("open:text_assets_validated");
+        // 在资产校验通过后立刻于独立 MTA 线程启动 DX12 适配器与管线库初始化，
+        // 使主线程的应用挂载、原生窗口创建、默认场景缓存、主题、光标与合成器时钟探测全程与其并发重叠。
+        let dx12_init = spawn_dx12_device_init();
         // primary 由宿主实现首次打开；已打开时只聚焦。
         runtime.show(primary).map_err(HostError::Open)?;
         // primary 的首次挂载属于它自己的 turn。
@@ -130,10 +133,22 @@ impl Host {
         let blink_timer = None;
         visibility::trace_startup("open:native_window");
 
-        let device = request_dx12_device()?;
+        // 将默认场景缓存（延迟注册表缺席扫描）、主题、光标与合成器时钟探测放在 DX12 汇合前，最大化并发重叠。
+        let primary_scene_cache = validated_asset_cache.unwrap_or_else(|| {
+            SceneCache::with_windows_font_support_lazy_absent(
+                visibility::verified_absent_mono_prefixes,
+                fonts::windows_system_font_provider(),
+            )
+        });
+        let theme_light = zenui_style::theme::Theme::light();
+        let theme_dark = zenui_style::theme::Theme::dark();
+        let cursors = CursorResources::load();
+        let clock_mode = CompositorClock::probe_mode();
+        visibility::trace_startup("open:theme_init");
+
+        let device = dx12_init.join()?;
         visibility::trace_startup("open:request_backend");
         let adapter_is_warp = device.adapter_info().fallback;
-        let clock_mode = CompositorClock::probe_mode();
         // 回调在配置与渲染器创建之前安装：staging 期间的丢失也必须进入信号，
         // 而不是在第一次取纹理时被当成 API misuse。
         let loss = Arc::new(DeviceLossSignal::new());
@@ -158,9 +173,6 @@ impl Host {
         let target = target_config(format, surface_config.width, surface_config.height)?;
         let renderer = GpuRenderer::from_backend_device(device.clone(), target);
         visibility::trace_startup("open:surfaces_configured");
-        let theme_light = zenui_style::theme::Theme::light();
-        let theme_dark = zenui_style::theme::Theme::dark();
-        visibility::trace_startup("open:theme_init");
 
         // worker 只向当前存在的一个 HWND 投递一条合并后的消息；runtime 访问留在
         // UI 线程，关闭标志阻止宿主析构后的迟到投递。
@@ -244,7 +256,7 @@ impl Host {
             direction,
             icons: Arc::new(config.icons),
             images: Arc::new(config.images),
-            cursors: CursorResources::load(),
+            cursors,
             preferences_provider: Box::new(NativeSystemPreferencesProvider),
             #[cfg(test)]
             settings_sample: None,
@@ -292,7 +304,7 @@ impl Host {
             ole_error: None,
             ole: None,
         };
-        let scene_cache = primary_scene_cache.unwrap_or_else(|| host.new_scene_cache());
+        let scene_cache = primary_scene_cache;
         let initial_dark = config.appearance == Appearance::Dark;
         crate::host::preferences::apply_window_dark_title_bar(hwnd, initial_dark);
         let mut primary_window = WindowHost::new(
@@ -1325,8 +1337,8 @@ impl Host {
         match self.text_assets.clone() {
             Some(assets) => SceneCache::with_text_assets_and_provider(assets, provider)
                 .expect("text assets were validated before the first window"),
-            None => SceneCache::with_windows_font_support(
-                visibility::verified_absent_mono_prefixes(),
+            None => SceneCache::with_windows_font_support_lazy_absent(
+                visibility::verified_absent_mono_prefixes,
                 provider,
             ),
         }

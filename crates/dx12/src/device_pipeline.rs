@@ -600,16 +600,22 @@ impl Dx12Device {
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipelineId, GpuError> {
-        let (vs_dxil, ps_dxil) = extract_graphics_dxil(desc.shader.source)?;
+        let (vs_dxil, vs_precomputed_sha, ps_dxil, ps_precomputed_sha) =
+            extract_graphics_dxil(desc.shader.source)?;
         // 硬门禁：创建 PSO 前严格校验 DXBC 容器结构与零售校验和，明令拒收 BYPASS / 篡改字节码。
-        validate_dxbc_container(vs_dxil).map_err(|e| GpuError::ShaderBundleInvalid {
-            message: format!("vertex DXIL rejected: {e}"),
-        })?;
-        if let Some(ps) = ps_dxil {
-            validate_dxbc_container(ps).map_err(|e| GpuError::ShaderBundleInvalid {
-                message: format!("fragment DXIL rejected: {e}"),
+        let vs_info =
+            validate_dxbc_container(vs_dxil).map_err(|e| GpuError::ShaderBundleInvalid {
+                message: format!("vertex DXIL rejected: {e}"),
             })?;
-        }
+        let ps_info = if let Some(ps) = ps_dxil {
+            Some(
+                validate_dxbc_container(ps).map_err(|e| GpuError::ShaderBundleInvalid {
+                    message: format!("fragment DXIL rejected: {e}"),
+                })?,
+            )
+        } else {
+            None
+        };
 
         if desc.bind_slot_layouts.len() > MAX_BIND_GROUPS {
             return Err(GpuError::InvalidDescriptor {
@@ -726,28 +732,31 @@ impl Dx12Device {
             });
         }
 
-        let mut st = self.inner.state.lock().expect("dx12 state lock");
-        let completed = self.completed_fence_value();
-        st.poll_retirements(completed);
+        let root_sig = {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            let completed = self.completed_fence_value();
+            st.poll_retirements(completed);
 
-        let layouts: Vec<Dx12BindSlotLayout> = desc
-            .bind_slot_layouts
-            .iter()
-            .map(|id| {
-                st.bind_slot_layouts.get(&id.raw()).cloned().ok_or_else(|| {
-                    GpuError::InvalidDescriptor {
-                        message: format!("unknown bind slot layout id {}", id.raw()),
-                    }
+            let layouts: Vec<Dx12BindSlotLayout> = desc
+                .bind_slot_layouts
+                .iter()
+                .map(|id| {
+                    st.bind_slot_layouts.get(&id.raw()).cloned().ok_or_else(|| {
+                        GpuError::InvalidDescriptor {
+                            message: format!("unknown bind slot layout id {}", id.raw()),
+                        }
+                    })
                 })
-            })
-            .collect::<Result<_, _>>()?;
-        let layout_refs: Vec<&Dx12BindSlotLayout> = layouts.iter().collect();
-        let root_sig = st.root_sig_cache.get_or_create(
-            &self.inner.device,
-            &layout_refs,
-            desc.root_constants_bytes,
-            true,
-        )?;
+                .collect::<Result<_, _>>()?;
+            let layout_refs: Vec<&Dx12BindSlotLayout> = layouts.iter().collect();
+            st.root_sig_cache.get_or_create(
+                &self.inner.device,
+                &layout_refs,
+                desc.root_constants_bytes,
+                true,
+            )?
+        };
+        // 主设备锁已在此释放：`CreateGraphicsPipelineState` 为自由线程安全 COM 调用，可多核并发编译。
 
         let (topo_type, ia_topo) = to_d3d12_topology(desc.topology);
         let mut blend_desc = D3D12_BLEND_DESC {
@@ -768,7 +777,7 @@ impl Dx12Device {
             .map(|d| to_dxgi_view_format(d.format))
             .unwrap_or(DXGI_FORMAT_UNKNOWN);
 
-        let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        let mut pso_desc_guard = GraphicsPsoDescGuard::new(D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.raw.clone())),
             VS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: vs_dxil.as_ptr().cast(),
@@ -808,31 +817,45 @@ impl Dx12Device {
             },
             Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
             ..Default::default()
-        };
-        pso_desc.RTVFormats = rtv_formats;
+        });
+        pso_desc_guard.desc.RTVFormats = rtv_formats;
 
-        let pso_cache_name = compute_graphics_pso_name(&root_sig.hash, vs_dxil, ps_dxil, desc);
+        let pso_cache_name = compute_graphics_pso_name(
+            &root_sig.hash,
+            vs_dxil,
+            vs_precomputed_sha,
+            &vs_info.digest,
+            ps_dxil,
+            ps_precomputed_sha,
+            ps_info.as_ref().map(|info| &info.digest),
+            desc,
+        );
 
         let trace = startup_trace_enabled();
         let t_pso = trace.then(std::time::Instant::now);
         let mut cache_hit = false;
-        let pso_res = if let Some(ref mut lib) = st.pso_library {
-            if let Some(hit) = lib.load_graphics_pso(&pso_cache_name, &pso_desc) {
-                cache_hit = true;
-                Ok(hit)
-            } else {
-                // SAFETY: `pso_desc` 内部字节码、输入布局与根签名均在调用期间有效。
-                let created = unsafe { self.inner.device.CreateGraphicsPipelineState(&pso_desc) };
-                if let Ok(ref p) = created {
-                    lib.store_pso(&pso_cache_name, p);
-                }
-                created
-            }
+        let pso_res = if let Some(hit) = self
+            .inner
+            .pso_runtime
+            .load_graphics_pso(&pso_cache_name, &pso_desc_guard.desc)
+        {
+            cache_hit = true;
+            Ok(hit)
         } else {
-            // SAFETY: `pso_desc` 内部字节码、输入布局与根签名均在调用期间有效。
-            unsafe { self.inner.device.CreateGraphicsPipelineState(&pso_desc) }
+            // SAFETY: `pso_desc_guard` 在本作用域内保证字节码、输入布局与根签名均有效且无锁编译安全。
+            let created = unsafe {
+                self.inner
+                    .device
+                    .CreateGraphicsPipelineState(&pso_desc_guard.desc)
+            };
+            if let Ok(ref p) = created {
+                self.inner
+                    .pso_runtime
+                    .store_pso_and_schedule(&pso_cache_name, p);
+            }
+            created
         };
-        drop(std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature));
+        drop(pso_desc_guard);
         if let Some(t) = t_pso {
             let label = desc.label.unwrap_or("<unnamed>");
             let status = if cache_hit { "hit" } else { "miss" };
@@ -841,6 +864,7 @@ impl Dx12Device {
 
         let pso = pso_res.map_err(|e| map_win32_error("CreateGraphicsPipelineState", e))?;
         let raw = self.alloc_raw_id();
+        let mut st = self.inner.state.lock().expect("dx12 state lock");
         st.render_pipelines.insert(
             raw,
             Dx12RenderPipeline {
@@ -878,35 +902,39 @@ impl Dx12Device {
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
-        let cs_dxil = extract_compute_dxil(desc.shader.source)?;
-        validate_dxbc_container(cs_dxil).map_err(|e| GpuError::ShaderBundleInvalid {
-            message: format!("compute DXIL rejected: {e}"),
-        })?;
+        let (cs_dxil, cs_precomputed_sha) = extract_compute_dxil(desc.shader.source)?;
+        let cs_info =
+            validate_dxbc_container(cs_dxil).map_err(|e| GpuError::ShaderBundleInvalid {
+                message: format!("compute DXIL rejected: {e}"),
+            })?;
 
-        let mut st = self.inner.state.lock().expect("dx12 state lock");
-        let completed = self.completed_fence_value();
-        st.poll_retirements(completed);
+        let root_sig = {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            let completed = self.completed_fence_value();
+            st.poll_retirements(completed);
 
-        let layouts: Vec<Dx12BindSlotLayout> = desc
-            .bind_slot_layouts
-            .iter()
-            .map(|id| {
-                st.bind_slot_layouts.get(&id.raw()).cloned().ok_or_else(|| {
-                    GpuError::InvalidDescriptor {
-                        message: format!("unknown bind slot layout id {}", id.raw()),
-                    }
+            let layouts: Vec<Dx12BindSlotLayout> = desc
+                .bind_slot_layouts
+                .iter()
+                .map(|id| {
+                    st.bind_slot_layouts.get(&id.raw()).cloned().ok_or_else(|| {
+                        GpuError::InvalidDescriptor {
+                            message: format!("unknown bind slot layout id {}", id.raw()),
+                        }
+                    })
                 })
-            })
-            .collect::<Result<_, _>>()?;
-        let layout_refs: Vec<&Dx12BindSlotLayout> = layouts.iter().collect();
-        let root_sig = st.root_sig_cache.get_or_create(
-            &self.inner.device,
-            &layout_refs,
-            desc.root_constants_bytes,
-            false,
-        )?;
+                .collect::<Result<_, _>>()?;
+            let layout_refs: Vec<&Dx12BindSlotLayout> = layouts.iter().collect();
+            st.root_sig_cache.get_or_create(
+                &self.inner.device,
+                &layout_refs,
+                desc.root_constants_bytes,
+                false,
+            )?
+        };
+        // 主设备锁已释放：允许计算 PSO 与图形 PSO 多核并发编译。
 
-        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        let pso_desc_guard = ComputePsoDescGuard::new(D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.raw.clone())),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: cs_dxil.as_ptr().cast(),
@@ -915,28 +943,34 @@ impl Dx12Device {
             NodeMask: 0,
             Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
             ..Default::default()
-        };
-        let cache_name = compute_compute_pso_name(&root_sig.hash, cs_dxil);
+        });
+        let cache_name =
+            compute_compute_pso_name(&root_sig.hash, cs_dxil, cs_precomputed_sha, &cs_info.digest);
         let trace = startup_trace_enabled();
         let t_pso = trace.then(std::time::Instant::now);
         let mut cache_hit = false;
-        let pso_res = if let Some(ref mut lib) = st.pso_library {
-            if let Some(hit) = lib.load_compute_pso(&cache_name, &pso_desc) {
-                cache_hit = true;
-                Ok(hit)
-            } else {
-                // SAFETY: `pso_desc` 内部字节码与根签名在调用期间有效。
-                let created = unsafe { self.inner.device.CreateComputePipelineState(&pso_desc) };
-                if let Ok(ref p) = created {
-                    lib.store_pso(&cache_name, p);
-                }
-                created
-            }
+        let pso_res = if let Some(hit) = self
+            .inner
+            .pso_runtime
+            .load_compute_pso(&cache_name, &pso_desc_guard.desc)
+        {
+            cache_hit = true;
+            Ok(hit)
         } else {
-            // SAFETY: `pso_desc` 内部字节码与根签名在调用期间有效。
-            unsafe { self.inner.device.CreateComputePipelineState(&pso_desc) }
+            // SAFETY: `pso_desc_guard` 在本作用域内保证字节码与根签名有效且无锁编译安全。
+            let created = unsafe {
+                self.inner
+                    .device
+                    .CreateComputePipelineState(&pso_desc_guard.desc)
+            };
+            if let Ok(ref p) = created {
+                self.inner
+                    .pso_runtime
+                    .store_pso_and_schedule(&cache_name, p);
+            }
+            created
         };
-        drop(std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature));
+        drop(pso_desc_guard);
         if let Some(t) = t_pso {
             let label = desc.label.unwrap_or("<unnamed>");
             let status = if cache_hit { "hit" } else { "miss" };
@@ -945,6 +979,7 @@ impl Dx12Device {
 
         let pso = pso_res.map_err(|e| map_win32_error("CreateComputePipelineState", e))?;
         let raw = self.alloc_raw_id();
+        let mut st = self.inner.state.lock().expect("dx12 state lock");
         st.compute_pipelines
             .insert(raw, Dx12ComputePipeline { pso, root_sig });
         Ok(ComputePipelineId::from_raw(raw).expect("non-zero id"))
@@ -969,11 +1004,57 @@ impl Dx12Device {
     }
 }
 
+/// 异常安全释放 `D3D12_GRAPHICS_PIPELINE_STATE_DESC::pRootSignature` 的 RAII 守卫，
+/// 保证在提前返回或 panic 路径上零 COM 引用泄漏。
+struct GraphicsPsoDescGuard {
+    desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+}
+
+impl GraphicsPsoDescGuard {
+    fn new(desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Self {
+        Self { desc }
+    }
+}
+
+impl Drop for GraphicsPsoDescGuard {
+    fn drop(&mut self) {
+        // SAFETY: `pRootSignature` 由本守卫构造时独占包装为 `ManuallyDrop`，此处精确释放一次。
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.desc.pRootSignature) };
+    }
+}
+
+/// 异常安全释放 `D3D12_COMPUTE_PIPELINE_STATE_DESC::pRootSignature` 的 RAII 守卫。
+struct ComputePsoDescGuard {
+    desc: D3D12_COMPUTE_PIPELINE_STATE_DESC,
+}
+
+impl ComputePsoDescGuard {
+    fn new(desc: D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Self {
+        Self { desc }
+    }
+}
+
+impl Drop for ComputePsoDescGuard {
+    fn drop(&mut self) {
+        // SAFETY: `pRootSignature` 由本守卫构造时独占包装为 `ManuallyDrop`，此处精确释放一次。
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.desc.pRootSignature) };
+    }
+}
+
+type GraphicsDxilParts<'a> = (
+    &'a [u8],
+    Option<[u8; 32]>,
+    Option<&'a [u8]>,
+    Option<[u8; 32]>,
+);
+
 fn extract_graphics_dxil(
     source: ShaderSourcePayload<'_>,
-) -> Result<(&[u8], Option<&[u8]>), GpuError> {
+) -> Result<GraphicsDxilParts<'_>, GpuError> {
     match source {
-        ShaderSourcePayload::DxilGraphics { vertex, fragment } => Ok((vertex, fragment)),
+        ShaderSourcePayload::DxilGraphics { vertex, fragment } => {
+            Ok((vertex, None, fragment, None))
+        }
         ShaderSourcePayload::Aot(aot) => {
             let vs = aot.dxil_vs.ok_or_else(|| GpuError::ShaderBundleInvalid {
                 message: format!(
@@ -981,7 +1062,7 @@ fn extract_graphics_dxil(
                     aot.name
                 ),
             })?;
-            Ok((vs, aot.dxil_ps))
+            Ok((vs, aot.dxil_vs_sha256, aot.dxil_ps, aot.dxil_ps_sha256))
         }
         _ => Err(GpuError::ShaderBundleInvalid {
             message: String::from(
@@ -991,33 +1072,53 @@ fn extract_graphics_dxil(
     }
 }
 
-fn extract_compute_dxil(source: ShaderSourcePayload<'_>) -> Result<&[u8], GpuError> {
+fn extract_compute_dxil(
+    source: ShaderSourcePayload<'_>,
+) -> Result<(&[u8], Option<[u8; 32]>), GpuError> {
     match source {
-        ShaderSourcePayload::Dxil(cs) => Ok(cs),
-        ShaderSourcePayload::Aot(aot) => aot.dxil_cs.ok_or_else(|| GpuError::ShaderBundleInvalid {
-            message: format!(
-                "AOT shader `{}` missing Windows DXIL compute bytecode",
-                aot.name
-            ),
-        }),
+        ShaderSourcePayload::Dxil(cs) => Ok((cs, None)),
+        ShaderSourcePayload::Aot(aot) => {
+            let cs = aot.dxil_cs.ok_or_else(|| GpuError::ShaderBundleInvalid {
+                message: format!(
+                    "AOT shader `{}` missing Windows DXIL compute bytecode",
+                    aot.name
+                ),
+            })?;
+            Ok((cs, aot.dxil_cs_sha256))
+        }
         _ => Err(GpuError::ShaderBundleInvalid {
             message: String::from("zenui-dx12 compute pipeline requires Dxil or Aot DXIL bytecode"),
         }),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_graphics_pso_name(
     root_sig_hash: &[u8; 32],
     vs_dxil: &[u8],
+    vs_precomputed_sha: Option<[u8; 32]>,
+    vs_dxbc_digest: &[u8; 16],
     ps_dxil: Option<&[u8]>,
+    ps_precomputed_sha: Option<[u8; 32]>,
+    ps_dxbc_digest: Option<&[u8; 16]>,
     desc: &RenderPipelineDescriptor<'_>,
 ) -> String {
-    let mut data = Vec::with_capacity(256);
+    let mut data = Vec::with_capacity(288);
     data.extend_from_slice(root_sig_hash);
-    data.extend_from_slice(&compute_sha256(vs_dxil));
+    // 离线 AOT 透传预计算 SHA-256，免去运行期对数十 KiB 字节码重算 SHA-256；
+    // 同时混入已由 `validate_dxbc_container` 验真的 DXBC 16 字节校验和与字节长度，防止伪造摘要撞名。
+    let vs_hash = vs_precomputed_sha.unwrap_or_else(|| compute_sha256(vs_dxil));
+    data.extend_from_slice(&vs_hash);
+    data.extend_from_slice(vs_dxbc_digest);
+    data.extend_from_slice(&(vs_dxil.len() as u64).to_le_bytes());
     if let Some(ps) = ps_dxil {
         data.push(1);
-        data.extend_from_slice(&compute_sha256(ps));
+        let ps_hash = ps_precomputed_sha.unwrap_or_else(|| compute_sha256(ps));
+        data.extend_from_slice(&ps_hash);
+        if let Some(digest) = ps_dxbc_digest {
+            data.extend_from_slice(digest);
+        }
+        data.extend_from_slice(&(ps.len() as u64).to_le_bytes());
     } else {
         data.push(0);
     }
@@ -1049,9 +1150,17 @@ fn compute_graphics_pso_name(
     format!("gfx_{}", format_sha256_hex(&compute_sha256(&data)))
 }
 
-fn compute_compute_pso_name(root_sig_hash: &[u8; 32], cs_dxil: &[u8]) -> String {
-    let mut data = Vec::with_capacity(64);
+fn compute_compute_pso_name(
+    root_sig_hash: &[u8; 32],
+    cs_dxil: &[u8],
+    cs_precomputed_sha: Option<[u8; 32]>,
+    cs_dxbc_digest: &[u8; 16],
+) -> String {
+    let mut data = Vec::with_capacity(96);
     data.extend_from_slice(root_sig_hash);
-    data.extend_from_slice(&compute_sha256(cs_dxil));
+    let cs_hash = cs_precomputed_sha.unwrap_or_else(|| compute_sha256(cs_dxil));
+    data.extend_from_slice(&cs_hash);
+    data.extend_from_slice(cs_dxbc_digest);
+    data.extend_from_slice(&(cs_dxil.len() as u64).to_le_bytes());
     format!("cmp_{}", format_sha256_hex(&compute_sha256(&data)))
 }

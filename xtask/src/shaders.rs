@@ -648,18 +648,24 @@ fn generate_aot_rust_module(
     out.push_str("    ) -> AotShaderPayload<'static> {\n");
     out.push_str("        let find = |stage: &str, entry: Option<&str>| {\n");
     out.push_str("            let entry_name = entry?;\n");
-    out.push_str("            self.dxil_entries\n");
+    out.push_str("            let item = self\n");
+    out.push_str("                .dxil_entries\n");
     out.push_str("                .iter()\n");
     out.push_str(
-        "                .find(|item| item.stage == stage && item.wgsl_entry == entry_name)\n",
+        "                .find(|item| item.stage == stage && item.wgsl_entry == entry_name)?;\n",
     );
-    out.push_str("                .and_then(|item| item.dxil)\n");
+    out.push_str("            Some((item.dxil?, item.dxil_sha256))\n");
     out.push_str("        };\n");
+    out.push_str("        let vs = find(\"vertex\", vs_entry);\n");
+    out.push_str("        let ps = find(\"fragment\", fs_entry);\n");
     out.push_str("        AotShaderPayload {\n");
     out.push_str("            name: self.name,\n");
-    out.push_str("            dxil_vs: find(\"vertex\", vs_entry),\n");
-    out.push_str("            dxil_ps: find(\"fragment\", fs_entry),\n");
+    out.push_str("            dxil_vs: vs.map(|(b, _)| b),\n");
+    out.push_str("            dxil_vs_sha256: vs.map(|(_, h)| h),\n");
+    out.push_str("            dxil_ps: ps.map(|(b, _)| b),\n");
+    out.push_str("            dxil_ps_sha256: ps.map(|(_, h)| h),\n");
     out.push_str("            dxil_cs: None,\n");
+    out.push_str("            dxil_cs_sha256: None,\n");
     out.push_str("            msl: self.msl,\n");
     out.push_str("            spirv: self.spirv,\n");
     out.push_str("            wgsl: self.wgsl,\n");
@@ -669,16 +675,22 @@ fn generate_aot_rust_module(
     out.push_str("    #[must_use]\n");
     out.push_str("    pub fn payload(&self) -> AotShaderPayload<'static> {\n");
     out.push_str("        let first = |stage: &str| {\n");
-    out.push_str("            self.dxil_entries\n");
-    out.push_str("                .iter()\n");
-    out.push_str("                .find(|item| item.stage == stage)\n");
-    out.push_str("                .and_then(|item| item.dxil)\n");
+    out.push_str(
+        "            let item = self.dxil_entries.iter().find(|item| item.stage == stage)?;\n",
+    );
+    out.push_str("            Some((item.dxil?, item.dxil_sha256))\n");
     out.push_str("        };\n");
+    out.push_str("        let vs = first(\"vertex\");\n");
+    out.push_str("        let ps = first(\"fragment\");\n");
+    out.push_str("        let cs = first(\"compute\");\n");
     out.push_str("        AotShaderPayload {\n");
     out.push_str("            name: self.name,\n");
-    out.push_str("            dxil_vs: first(\"vertex\"),\n");
-    out.push_str("            dxil_ps: first(\"fragment\"),\n");
-    out.push_str("            dxil_cs: first(\"compute\"),\n");
+    out.push_str("            dxil_vs: vs.map(|(b, _)| b),\n");
+    out.push_str("            dxil_vs_sha256: vs.map(|(_, h)| h),\n");
+    out.push_str("            dxil_ps: ps.map(|(b, _)| b),\n");
+    out.push_str("            dxil_ps_sha256: ps.map(|(_, h)| h),\n");
+    out.push_str("            dxil_cs: cs.map(|(b, _)| b),\n");
+    out.push_str("            dxil_cs_sha256: cs.map(|(_, h)| h),\n");
     out.push_str("            msl: self.msl,\n");
     out.push_str("            spirv: self.spirv,\n");
     out.push_str("            wgsl: self.wgsl,\n");

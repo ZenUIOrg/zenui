@@ -198,10 +198,16 @@ pub struct AotShaderPayload<'a> {
     pub name: &'a str,
     /// Windows DX12 顶点阶段 DXIL SM 6.0 字节码。
     pub dxil_vs: Option<&'a [u8]>,
+    /// Windows DX12 顶点阶段 DXIL 预计算 SHA-256（供 DX12 PSO 缓存键免运行期全量哈希）。
+    pub dxil_vs_sha256: Option<[u8; 32]>,
     /// Windows DX12 片元阶段 DXIL SM 6.0 字节码（纯深度管线为 `None`）。
     pub dxil_ps: Option<&'a [u8]>,
+    /// Windows DX12 片元阶段 DXIL 预计算 SHA-256。
+    pub dxil_ps_sha256: Option<[u8; 32]>,
     /// Windows DX12 计算阶段 DXIL SM 6.0 字节码。
     pub dxil_cs: Option<&'a [u8]>,
+    /// Windows DX12 计算阶段 DXIL 预计算 SHA-256。
+    pub dxil_cs_sha256: Option<[u8; 32]>,
     /// Apple Metal 离线 MSL 源码（`lang_version >= 1.2`）。
     pub msl: Option<&'a str>,
     /// Vulkan 离线 SPIR-V 字节流（小端 4 字节对齐）。

@@ -18,6 +18,7 @@ pub(super) use dcomp::{
 };
 pub(super) use loss::{
     DeviceLossSignal, LossPhase, MAX_RECOVERY_ATTEMPTS, install_loss_callback, request_dx12_device,
+    spawn_dx12_device_init,
 };
 pub use loss::{DeviceLostError, GpuAdapterInfo};
 pub(in crate::host) use offload::schedule_motion_frame;

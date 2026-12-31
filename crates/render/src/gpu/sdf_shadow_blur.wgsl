@@ -96,41 +96,20 @@ fn spandrel_gl10_sample(t: f32, su: f32, su_s2: f32, sv: f32, rn: f32) -> f32 {
     return gy * ix;
 }
 
-fn spandrel_gl10_pair_direct(
-    mid: f32,
-    half: f32,
-    node: f32,
-    weight: f32,
-    su: f32,
-    su_s2: f32,
-    sv: f32,
-    rn: f32,
-) -> f32 {
-    let dx = half * node;
-    let a = spandrel_gl10_sample(mid - dx, su, su_s2, sv, rn);
-    let b = spandrel_gl10_sample(mid + dx, su, su_s2, sv, rn);
-    return weight * (a + b);
-}
-
-fn spandrel_gl10_pair_sqrt(
-    mid: f32,
-    half: f32,
-    node: f32,
-    weight: f32,
-    su: f32,
-    su_s2: f32,
-    sv: f32,
-    rn: f32,
-) -> f32 {
-    let dx = half * node;
-    let sa = mid - dx;
-    let sb = mid + dx;
-    let a = 2.0 * sa * spandrel_gl10_sample(sa * sa, su, su_s2, sv, rn);
-    let b = 2.0 * sb * spandrel_gl10_sample(sb * sb, su, su_s2, sv, rn);
-    return weight * (a + b);
-}
+const SPANDREL_GL10_X0: f32 = 0.14887434;
+const SPANDREL_GL10_X1: f32 = 0.43339540;
+const SPANDREL_GL10_X2: f32 = 0.67940956;
+const SPANDREL_GL10_X3: f32 = 0.86506337;
+const SPANDREL_GL10_X4: f32 = 0.97390650;
+const SPANDREL_GL10_W0: f32 = 0.29552422;
+const SPANDREL_GL10_W1: f32 = 0.26926672;
+const SPANDREL_GL10_W2: f32 = 0.21908636;
+const SPANDREL_GL10_W3: f32 = 0.14945135;
+const SPANDREL_GL10_W4: f32 = 0.06667134;
 
 // 八分象限对称交换局部 10 点 Gauss-Legendre 求积（`r / σ > 4.0`；`use_sqrt_sub = true` 用于无 LUT 时 `r / σ <= 4.0` 回退）。
+// 循环上界经 `min(5u, u_vp.params.x)` 保持运行期受界，防止离线编译器将 5 对样本 40 份展开导致 DXIL 膨胀；
+// 常规 `r / σ <= 4.0` 路径直走 3D LUT 不进入本函数，零常规热路径开销。
 fn spandrel_phi_gl10(un: f32, vn: f32, rn: f32, use_sqrt_sub: bool) -> f32 {
     if rn <= 0.0 || un <= -3.5 || un >= rn + 3.5 || vn <= -3.5 || vn >= rn + 3.5 {
         return 0.0;
@@ -145,27 +124,41 @@ fn spandrel_phi_gl10(un: f32, vn: f32, rn: f32, use_sqrt_sub: bool) -> f32 {
     }
 
     let su_s2 = su * 0.70710678;
-
-    if use_sqrt_sub {
-        let s_lo = sqrt(t_lo);
-        let s_hi = sqrt(t_hi);
-        let mid = 0.5 * (s_lo + s_hi);
-        let half = 0.5 * (s_hi - s_lo);
-        var acc = spandrel_gl10_pair_sqrt(mid, half, 0.14887434, 0.29552422, su, su_s2, sv, rn);
-        acc = acc + spandrel_gl10_pair_sqrt(mid, half, 0.43339540, 0.26926672, su, su_s2, sv, rn);
-        acc = acc + spandrel_gl10_pair_sqrt(mid, half, 0.67940956, 0.21908636, su, su_s2, sv, rn);
-        acc = acc + spandrel_gl10_pair_sqrt(mid, half, 0.86506337, 0.14945135, su, su_s2, sv, rn);
-        acc = acc + spandrel_gl10_pair_sqrt(mid, half, 0.97390650, 0.06667134, su, su_s2, sv, rn);
-        return clamp(half * acc, 0.0, 1.0);
+    let loop5 = min(5u, u_vp.params.x);
+    let a0 = select(t_lo, sqrt(t_lo), use_sqrt_sub);
+    let a1 = select(t_hi, sqrt(t_hi), use_sqrt_sub);
+    let mid = 0.5 * (a0 + a1);
+    let half = 0.5 * (a1 - a0);
+    var acc = 0.0;
+    for (var i: u32 = 0u; i < loop5; i = i + 1u) {
+        var node = SPANDREL_GL10_X4;
+        var weight = SPANDREL_GL10_W4;
+        if i == 0u {
+            node = SPANDREL_GL10_X0;
+            weight = SPANDREL_GL10_W0;
+        } else if i == 1u {
+            node = SPANDREL_GL10_X1;
+            weight = SPANDREL_GL10_W1;
+        } else if i == 2u {
+            node = SPANDREL_GL10_X2;
+            weight = SPANDREL_GL10_W2;
+        } else if i == 3u {
+            node = SPANDREL_GL10_X3;
+            weight = SPANDREL_GL10_W3;
+        }
+        let dx = half * node;
+        if use_sqrt_sub {
+            let sa = mid - dx;
+            let sb = mid + dx;
+            let va = 2.0 * sa * spandrel_gl10_sample(sa * sa, su, su_s2, sv, rn);
+            let vb = 2.0 * sb * spandrel_gl10_sample(sb * sb, su, su_s2, sv, rn);
+            acc = acc + weight * (va + vb);
+        } else {
+            let va = spandrel_gl10_sample(mid - dx, su, su_s2, sv, rn);
+            let vb = spandrel_gl10_sample(mid + dx, su, su_s2, sv, rn);
+            acc = acc + weight * (va + vb);
+        }
     }
-
-    let mid = 0.5 * (t_lo + t_hi);
-    let half = 0.5 * (t_hi - t_lo);
-    var acc = spandrel_gl10_pair_direct(mid, half, 0.14887434, 0.29552422, su, su_s2, sv, rn);
-    acc = acc + spandrel_gl10_pair_direct(mid, half, 0.43339540, 0.26926672, su, su_s2, sv, rn);
-    acc = acc + spandrel_gl10_pair_direct(mid, half, 0.67940956, 0.21908636, su, su_s2, sv, rn);
-    acc = acc + spandrel_gl10_pair_direct(mid, half, 0.86506337, 0.14945135, su, su_s2, sv, rn);
-    acc = acc + spandrel_gl10_pair_direct(mid, half, 0.97390650, 0.06667134, su, su_s2, sv, rn);
     return clamp(half * acc, 0.0, 1.0);
 }
 
@@ -222,31 +215,14 @@ fn fs_shadow_blur(in: ShadowVsOut) -> @location(0) vec4<f32> {
     let cc_start = in.clip_chain.x;
     let cc_count = in.clip_chain.y;
     let is_inset = in.params.z > 0.5;
-    if is_inset {
-        let mask_cov = shape_coverage_with_clip_chain(
-            pos,
-            in.cutout_bounds,
-            in.clip_rect,
-            in.cutout_radii,
-            in.cutout_radii,
-            vec4<f32>(2.0),
-            cc_start,
-            cc_count,
-        );
-        if mask_cov <= 0.0 {
+    // 外阴影先做裁剪链早退；内/外阴影随后共用唯一一份 `shape_coverage_with_clip_chain` 与
+    // `blurred_rounded_box_alpha` 调用点，避免离线编译器将重型卷积体双份内联导致 DXIL 翻倍。
+    var clip_cov = 0.0;
+    if !is_inset {
+        clip_cov = clip_chain_only_coverage(pos, in.clip_rect, cc_start, cc_count);
+        if clip_cov <= 0.0 {
             discard;
         }
-        let hole_cov = blurred_rounded_box_alpha(pos, in.shadow_bounds, in.shadow_radii, in.params.x);
-        let alpha = clamp(1.0 - hole_cov, 0.0, 1.0) * mask_cov * active_clip_mask_coverage(pos) * in.color.a;
-        if alpha <= 0.0 {
-            discard;
-        }
-        return vec4<f32>(in.color.rgb * alpha, alpha);
-    }
-
-    let clip_cov = clip_chain_only_coverage(pos, in.clip_rect, cc_start, cc_count);
-    if clip_cov <= 0.0 {
-        discard;
     }
     let cutout_cov = shape_coverage_with_clip_chain(
         pos,
@@ -258,12 +234,13 @@ fn fs_shadow_blur(in: ShadowVsOut) -> @location(0) vec4<f32> {
         cc_start,
         cc_count,
     );
-    let unmasked_clip_cov = max(clip_cov - cutout_cov, 0.0);
-    if unmasked_clip_cov <= 0.0 {
+    let region_cov = select(max(clip_cov - cutout_cov, 0.0), cutout_cov, is_inset);
+    if region_cov <= 0.0 {
         discard;
     }
-    let cov = blurred_rounded_box_alpha(pos, in.shadow_bounds, in.shadow_radii, in.params.x);
-    let alpha = cov * unmasked_clip_cov * active_clip_mask_coverage(pos) * in.color.a;
+    let raw_cov = blurred_rounded_box_alpha(pos, in.shadow_bounds, in.shadow_radii, in.params.x);
+    let shadow_cov = select(raw_cov, clamp(1.0 - raw_cov, 0.0, 1.0), is_inset);
+    let alpha = shadow_cov * region_cov * active_clip_mask_coverage(pos) * in.color.a;
     if alpha <= 0.0 {
         discard;
     }
