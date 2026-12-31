@@ -323,6 +323,25 @@ pub(crate) fn plan_partial_encode(
 
     // 1. 将逻辑脏矩形向外取整到物理像素网格并合并重叠/相邻矩形。
     let physical_rects = snap_and_coalesce_physical_rects(damage.rects(), scale, phys_w, phys_h);
+    plan_partial_encode_for_phys_rects(frame, physical_rects, scale, phys_w, phys_h)
+}
+
+/// 面向已验证精确整数物理像素重绘矩形（如 `Tier-1S` 滚动新暴露边缘条带 + 滚动条轨道）的局部编码规划器。
+pub(crate) fn plan_partial_encode_for_phys_rects(
+    frame: &PaintFrame,
+    physical_rects: Vec<KurboRect>,
+    scale: f32,
+    phys_w: u16,
+    phys_h: u16,
+) -> Option<PartialEncodePlan> {
+    if !scale.is_finite() || scale <= 0.0 || phys_w == 0 || phys_h == 0 {
+        return None;
+    }
+    let pt = &frame.property_trees;
+    let dl = &frame.display_list;
+    if dl.effect_spans.is_empty() || pt.effects.get(EffectId::ROOT).subtree_has_blend {
+        return None;
+    }
     if physical_rects.is_empty() || physical_rects.len() > MAX_PARTIAL_DAMAGE_RECTS {
         return None;
     }

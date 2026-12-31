@@ -31,6 +31,7 @@ mod text_effects;
 pub(crate) use mask::encode_mask_layer_offscreen;
 pub(crate) use partial::{
     PartialEncodePlan, encode_partial, encode_span_range, plan_partial_encode,
+    plan_partial_encode_for_phys_rects,
 };
 pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};

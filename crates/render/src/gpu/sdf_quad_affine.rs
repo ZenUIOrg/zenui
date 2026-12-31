@@ -133,6 +133,15 @@ pub(super) fn create_affine_quad_pipeline(
     vp_bgl: BindSlotLayoutId,
     format: TextureFormat,
 ) -> RenderPipelineId {
+    create_affine_quad_pipeline_with_depth(device, vp_bgl, format, None)
+}
+
+pub(super) fn create_affine_quad_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    depth_stencil: Option<zenui_gpu::DepthStencilState>,
+) -> RenderPipelineId {
     let shader = &aot_shaders::SDF_QUAD_AFFINE;
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
@@ -158,7 +167,7 @@ pub(super) fn create_affine_quad_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("sdf quad affine pipeline")
 }

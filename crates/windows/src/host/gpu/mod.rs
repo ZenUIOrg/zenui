@@ -1224,6 +1224,8 @@ impl Host {
                 return Err(HostError::Readback(error.to_string()));
             }
         };
+        // 离屏读回显式不传递 DComp 离载省略列表（对齐 `NativeVisualPlan::omitted_items_for_mode(true) == &[]`），
+        // 保证离屏读回 100% 呈现完整 `Scene::display_list` 内容。
         let render_res = self.renderer.render_to_view(&scene, view);
         let rb_res = render_res.and_then(|()| {
             self.device

@@ -1,8 +1,8 @@
 //! 真实 D3D12 运行期 PSO 加载验证（Stage 3C-1 硬退出门禁）。
 //!
-//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 26 份离线 AOT 生产着色器的
-//! 30 组 VS+PS 管线（含 `sdf_quad_affine` 仿射圆角/超椭圆、`isolation_blend` 双片元入口、
-//! `output_pass` 双轨 HDR/PQ 输出、`optical_material` 四片元入口、
+//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 27 份离线 AOT 生产着色器的
+//! 31 组图形管线（含 `early_z_prepass` 纯顶点深度预通、`sdf_quad_affine` 仿射圆角/超椭圆、
+//! `isolation_blend` 双片元入口、`output_pass` 双轨 HDR/PQ 输出、`optical_material` 四片元入口、
 //! `sdf_lcd_text` 双源混合、`slug_text` 二次贝塞尔、`sparse_strips_*` `ByteAddressBuffer` RAW SRV
 //! 与 `nagaSamplerHeap[2048]` + `space8` 采样器索引缓冲）构造真实根签名与 `ID3D12PipelineState`，
 //! 并验证 `CreateGraphicsPipelineState` 全部返回 `S_OK`；同时验证篡改/BYPASS DXIL 被 D3D12 与
@@ -15,8 +15,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D_ROOT_SIGNATURE_VERSION_1_0, D3D_SHADER_MODEL_6_0, D3D12_APPEND_ALIGNED_ELEMENT,
     D3D12_BLEND_DESC, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_INV_SRC1_COLOR, D3D12_BLEND_ONE,
     D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO, D3D12_COLOR_WRITE_ENABLE_ALL,
-    D3D12_COLOR_WRITE_ENABLE_RED, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CULL_MODE_NONE,
-    D3D12_DEPTH_STENCIL_DESC, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+    D3D12_COLOR_WRITE_ENABLE_RED, D3D12_COMPARISON_FUNC_LESS,
+    D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF, D3D12_CULL_MODE_NONE, D3D12_DEPTH_STENCIL_DESC,
+    D3D12_DEPTH_WRITE_MASK_ALL, D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
     D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_SHADER_MODEL,
     D3D12_FEATURE_SHADER_MODEL, D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
@@ -30,8 +31,9 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12SerializeRootSignature, ID3D12Device, ID3D12PipelineState, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R32G32_UINT,
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_UINT,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
 use windows::core::s;
@@ -345,6 +347,11 @@ fn shader_pipeline_spec(
             DXGI_FORMAT_B8G8R8A8_UNORM,
             premul_over,
         ),
+        "early_z_prepass" => (
+            InputLayoutKind::Float4x(2),
+            DXGI_FORMAT_D16_UNORM,
+            replace_all,
+        ),
         "clip_mask" => (InputLayoutKind::GpuStrip, DXGI_FORMAT_R8_UNORM, replace_red),
         "sparse_strips_main" | "sparse_strips_image" => (
             InputLayoutKind::GpuStrip,
@@ -440,6 +447,56 @@ fn verify_shader_psos(
     let elements = input_elements(layout_kind);
     let mut created = 0usize;
 
+    if shader.name == "early_z_prepass" {
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs_bytes.as_ptr().cast(),
+                BytecodeLength: vs_bytes.len(),
+            },
+            PS: D3D12_SHADER_BYTECODE::default(),
+            BlendState: D3D12_BLEND_DESC::default(),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+                ..Default::default()
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                ..Default::default()
+            },
+            InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: elements.as_ptr(),
+                NumElements: elements.len() as u32,
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 0,
+            DSVFormat: DXGI_FORMAT_D16_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+            ..Default::default()
+        };
+        // SAFETY: `desc` 内全部字节码与输入布局指针在调用期间有效，`pRootSignature` 持有有效引用计数。
+        let res: windows::core::Result<ID3D12PipelineState> =
+            unsafe { device.CreateGraphicsPipelineState(&desc) };
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        let pso = res.unwrap_or_else(|err| {
+            panic!(
+                "D3D12 CreateGraphicsPipelineState failed for depth-only `early_z_prepass`: {err}"
+            )
+        });
+        drop(pso);
+        return 1;
+    }
+
     for fs in shader.dxil_entries.iter().filter(|e| e.stage == "fragment") {
         let ps_bytes = fs
             .dxil
@@ -463,7 +520,7 @@ fn verify_shader_psos(
 }
 
 #[test]
-fn d3d12_loads_all_26_aot_shaders_30_psos_and_rejects_bypass_signature() {
+fn d3d12_loads_all_27_aot_shaders_31_psos_and_rejects_bypass_signature() {
     let device = create_d3d12_warp_device();
     let root_sig = create_zenui_abi_root_signature(&device);
 
@@ -472,8 +529,8 @@ fn d3d12_loads_all_26_aot_shaders_30_psos_and_rejects_bypass_signature() {
         total_psos += verify_shader_psos(&device, &root_sig, shader);
     }
     assert_eq!(
-        total_psos, 30,
-        "expected all 30 VS+PS PSOs across 26 AOT shaders (isolation_blend has 2 FS, optical_material has 4 FS)"
+        total_psos, 31,
+        "expected all 31 graphics PSOs across 27 AOT shaders (isolation_blend has 2 FS, optical_material has 4 FS, early_z_prepass is depth-only VS)"
     );
 
     // 负向验证 1：即使本机开启 Windows 开发者模式，零售校验函数也必须严格拒收 BYPASS 哨兵。

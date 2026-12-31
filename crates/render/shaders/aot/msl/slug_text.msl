@@ -16,6 +16,7 @@ struct ViewportUniform {
     metal::float4 clear_color;
     metal::float4 origin_clip_offset;
     metal::float4 clip_mask_rect;
+    metal::float4 depth_params;
 };
 typedef metal::float4 type_5[1];
 typedef metal::uint4 type_10[1];
@@ -96,7 +97,8 @@ metal::float4 px_to_ndc(
     float ndc_x = (px.x * _e5) - 1.0;
     float _e13 = u_vp.scale_size.y;
     float ndc_y = 1.0 - (px.y * _e13);
-    return metal::float4(ndc_x, ndc_y, 0.0, 1.0);
+    float _e20 = u_vp.depth_params.x;
+    return metal::float4(ndc_x, ndc_y, _e20, 1.0);
 }
 
 float box_pixel_coverage(

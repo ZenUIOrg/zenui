@@ -1,0 +1,48 @@
+// language: metal2.3
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using metal::uint;
+
+struct EarlyZViewport {
+    metal::float4 scale_size;
+};
+struct EarlyZVsIn {
+    uint vi;
+    char _pad1[12];
+    metal::float4 rect;
+    metal::float4 depth_pad;
+};
+
+struct vs_early_zInput {
+    metal::float4 rect [[attribute(0)]];
+    metal::float4 depth_pad [[attribute(1)]];
+};
+struct vs_early_zOutput {
+    metal::float4 member [[position]];
+};
+vertex vs_early_zOutput vs_early_z(
+  vs_early_zInput varyings [[stage_in]]
+, uint vi [[vertex_id]]
+, constant EarlyZViewport& u_ez_vp [[buffer(0)]]
+) {
+    const EarlyZVsIn in = { vi, {}, varyings.rect, varyings.depth_pad };
+    bool local = {};
+    if (!((in.rect.z <= in.rect.x))) {
+        local = in.rect.w <= in.rect.y;
+    } else {
+        local = true;
+    }
+    bool _e15 = local;
+    if (_e15) {
+        return vs_early_zOutput { metal::float4(-2.0, -2.0, 1.0, 1.0) };
+    }
+    float u = static_cast<float>(in.vi & 1u);
+    float v = static_cast<float>((in.vi >> 1u) & 1u);
+    metal::float2 px = metal::float2(metal::mix(in.rect.x, in.rect.z, u), metal::mix(in.rect.y, in.rect.w, v));
+    float _e46 = u_ez_vp.scale_size.x;
+    float ndc_x = (px.x * _e46) - 1.0;
+    float _e54 = u_ez_vp.scale_size.y;
+    float ndc_y = 1.0 - (px.y * _e54);
+    return vs_early_zOutput { metal::float4(ndc_x, ndc_y, in.depth_pad.x, 1.0) };
+}

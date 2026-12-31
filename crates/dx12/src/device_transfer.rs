@@ -22,16 +22,62 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 use zenui_gpu::{
     BackendCapabilities, BufferId, BufferUsages, Extent3d, ExternalTextureDesc,
-    ExternalTextureHandle, GpuError, ReadbackPixels, TextureCopyOrigin, TextureDataLayout,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureId, TextureUsages, TextureViewId,
-    UploadRingSlice,
+    ExternalTextureHandle, GpuError, ReadbackPixels, RenderDevice, TextureCopyOrigin,
+    TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat, TextureId,
+    TextureUsages, TextureViewDescriptor, TextureViewId, UploadRingSlice,
 };
 
 use crate::conv::{map_win32_error, to_dxgi_view_format};
-use crate::device::{Dx12Buffer, Dx12Device, Dx12ExternalTexture, PendingUploadOp, RetiredEntry};
+use crate::device::{
+    Dx12Buffer, Dx12Device, Dx12ExternalTexture, Dx12Texture, PendingUploadOp, RetiredEntry,
+    TextureBacking,
+};
 use crate::heaps::MappedUploadChunk;
 
 impl Dx12Device {
+    /// 采纳外部或交换链已创建的 `ID3D12Resource` 为 [`TextureId`] 与 [`TextureViewId`]（不参与瞬态别名池）。
+    pub(crate) fn adopt_external_texture_resource(
+        &self,
+        resource: ID3D12Resource,
+        size: Extent3d,
+        format: TextureFormat,
+        usage: TextureUsages,
+        initial_state: D3D12_RESOURCE_STATES,
+        is_surface_frame: bool,
+    ) -> Result<(TextureId, TextureViewId), GpuError> {
+        let tex_raw = self.alloc_raw_id();
+        let tex_id = TextureId::from_raw(tex_raw).expect("non-zero id");
+        {
+            let mut st = self.inner.state.lock().expect("dx12 state lock");
+            st.textures.insert(
+                tex_raw,
+                Dx12Texture {
+                    backing: TextureBacking::External(resource),
+                    dimension: TextureDimension::D2,
+                    size,
+                    mip_level_count: 1,
+                    format,
+                    usage,
+                    state: initial_state,
+                    heap_class: None,
+                    needs_aliasing_first_use: false,
+                    is_surface_frame,
+                },
+            );
+        }
+        match self.create_texture_view_inner(
+            tex_id,
+            &TextureViewDescriptor::default(),
+            is_surface_frame,
+        ) {
+            Ok(view_id) => Ok((tex_id, view_id)),
+            Err(err) => {
+                self.destroy_texture(tex_id);
+                Err(err)
+            }
+        }
+    }
+
     /// 供 `Dx12Surface::present` 使用：若目标后备缓冲未处于指定状态，发射单次转换屏障并提交。
     pub(crate) fn ensure_texture_state_on_queue(
         &self,

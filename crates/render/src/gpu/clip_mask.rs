@@ -1,7 +1,7 @@
 //! 共享视口 Uniform ABI 与嵌套 `R8Unorm` 裁剪掩码栈/货架图集池（`#![forbid(unsafe_code)]`）。
 //!
 //! - 所有 Tier-0（`quad`/`shadow`/`sprite`/`lcd_text`/`image`/`layer_blit`）与 Tier-1
-//!   （内联 `SparseStrips`）管线共享同一 80 B [`VIEWPORT_UNIFORM_SIZE`] `@group(0)` 布局
+//!   （内联 `SparseStrips`）管线共享同一 96 B [`VIEWPORT_UNIFORM_SIZE`] `@group(0)` 布局
 //!   （动态偏移 UBO + `t_clip_mask` `R8Unorm` 非过滤纹理，经 `textureLoad` 采样，零采样器槽位占用）；
 //! - [`ClipMaskPool`] 维护按需分配的 `R8Unorm` 裁剪掩码货架图集（每槽四周带 1px 零值保护环），
 //!   将经 CPU 裁剪栈精确求交后的稀疏带单遍光栅化至各裁剪槽位，供 `clip-path`、`::selection`
@@ -22,8 +22,8 @@ use zenui_gpu::{
 use super::PlatformDevice;
 use super::aot_shaders;
 
-/// 共享 `ViewportUniform` 结构体字节大小（5 × `vec4` = 80 B）。
-pub(super) const VIEWPORT_UNIFORM_SIZE: u64 = 80;
+/// 共享 `ViewportUniform` 结构体字节大小（6 × `vec4` = 96 B，含条件 Early-Z 深度槽位）。
+pub(super) const VIEWPORT_UNIFORM_SIZE: u64 = 96;
 /// `sdf_common.wgsl` 运行时积分步数上限（防止 FXC 静态展开循环）。
 pub(super) const INTEGRAL_CAP_STEPS: u32 = 16;
 
@@ -55,7 +55,7 @@ pub(super) struct ViewportClipParams {
     pub(super) slot_offset: [f32; 2],
 }
 
-/// 打包共享 80 字节 `ViewportUniform`（`params.w` bit 0 编码 `Rgba16Float` 线性工作空间标志）。
+/// 打包共享 96 字节 `ViewportUniform`（默认 `depth_z = 0.0`；`params.w` bit 0 编码 `Rgba16Float` 线性工作空间标志）。
 pub(super) fn pack_viewport_uniform_full(
     tw: u32,
     th: u32,
@@ -64,6 +64,30 @@ pub(super) fn pack_viewport_uniform_full(
     lut_tex_width_bits: u32,
     clip: Option<ViewportClipParams>,
     format: TextureFormat,
+) -> [u8; VIEWPORT_UNIFORM_SIZE as usize] {
+    pack_viewport_uniform_with_depth(
+        tw,
+        th,
+        clear_rgba,
+        layer_origin,
+        lut_tex_width_bits,
+        clip,
+        format,
+        0.0,
+    )
+}
+
+/// 打包带显式深度 `depth_z` 的 96 字节 `ViewportUniform`（供条件 Early-Z Pass 2 动态深度秩槽位使用）。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_viewport_uniform_with_depth(
+    tw: u32,
+    th: u32,
+    clear_rgba: [u8; 4],
+    layer_origin: [f32; 2],
+    lut_tex_width_bits: u32,
+    clip: Option<ViewportClipParams>,
+    format: TextureFormat,
+    depth_z: f32,
 ) -> [u8; VIEWPORT_UNIFORM_SIZE as usize] {
     let tw = tw.max(1);
     let th = th.max(1);
@@ -96,10 +120,11 @@ pub(super) fn pack_viewport_uniform_full(
     for (i, v) in clip_rect.iter().enumerate() {
         out[64 + i * 4..64 + (i + 1) * 4].copy_from_slice(&v.to_le_bytes());
     }
+    out[80..84].copy_from_slice(&depth_z.to_le_bytes());
     out
 }
 
-/// 创建 Tier-0 与 Tier-1 共享的 `@group(0)` 布局（80 B 动态偏移 UBO + 非过滤 `R8Unorm` 裁剪掩码纹理 + 只读 `ClipChain` 存储缓冲）。
+/// 创建 Tier-0 与 Tier-1 共享的 `@group(0)` 布局（96 B 动态偏移 UBO + 非过滤 `R8Unorm` 裁剪掩码纹理 + 只读 `ClipChain` 存储缓冲）。
 pub(super) fn create_viewport_bgl(device: &impl RenderDevice) -> BindSlotLayoutId {
     device
         .create_bind_slot_layout(&StaticBindLayoutDescriptor {

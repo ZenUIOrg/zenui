@@ -32,14 +32,16 @@ use zenui_gpu::{
 #[path = "sdf_pipeline_builders.rs"]
 mod builders;
 
+pub(super) use self::builders::pack_sprite;
 use self::builders::{
     LAYER_BLIT_STRIDE, QUAD_STRIDE, SHADOW_STRIDE, create_clear_pipeline,
     create_layer_blit_pipeline, create_quad_pipeline, create_shadow_pipeline, pack_layer_blit,
     pack_quad, pack_shadow, upload_instance_buffer,
 };
 pub(super) use self::builders::{
-    SPRITE_ATTRS, SPRITE_STRIDE, linearize_srgb_rgb_in_place, pack_sprite,
-    premul_clear_color_for_format, rgba_to_target_f32,
+    SPRITE_ATTRS, SPRITE_STRIDE, create_layer_blit_pipeline_with_depth,
+    create_quad_pipeline_with_depth, create_shadow_pipeline_with_depth,
+    linearize_srgb_rgb_in_place, premul_clear_color_for_format, rgba_to_target_f32,
 };
 
 use super::PlatformDevice;
@@ -182,6 +184,7 @@ pub(super) enum SdfPassTarget {
 #[derive(Default)]
 pub(super) struct SdfBatchBuffers {
     quad_bytes: Vec<u8>,
+    pub(super) quad_instances: Vec<QuadInstance>,
     affine_quad_bytes: Vec<u8>,
     shadow_bytes: Vec<u8>,
     sprite_bytes: Vec<u8>,
@@ -204,6 +207,7 @@ pub(super) struct SdfBatchBuffers {
 impl SdfBatchBuffers {
     pub(super) fn clear(&mut self) {
         self.quad_bytes.clear();
+        self.quad_instances.clear();
         self.affine_quad_bytes.clear();
         self.shadow_bytes.clear();
         self.sprite_bytes.clear();
@@ -246,6 +250,7 @@ impl SdfBatchBuffers {
     pub(super) fn push_quad_to(&mut self, target: SdfPassTarget, inst: QuadInstance) {
         let idx = self.quad_count;
         self.quad_count += 1;
+        self.quad_instances.push(inst);
         pack_quad(&mut self.quad_bytes, inst);
         let kind = if inst.extra[0] > 2.5 {
             QuadKind::Dashed
@@ -401,6 +406,17 @@ impl SdfBatchBuffers {
 }
 
 /// 挂在 [`super::GpuRenderer`] 内的按需懒编译原生 GPU SDF 管线与持久化实例缓冲。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SdfInstanceBuffers {
+    pub(super) quad: Option<BufferId>,
+    pub(super) affine_quad: Option<BufferId>,
+    pub(super) shadow: Option<BufferId>,
+    pub(super) sprite: Option<BufferId>,
+    pub(super) image: Option<BufferId>,
+    pub(super) slug: Option<BufferId>,
+    pub(super) layer_blit: Option<BufferId>,
+}
+
 pub(super) struct SdfPipelines {
     device: PlatformDevice,
     format: TextureFormat,
@@ -691,6 +707,38 @@ impl SdfPipelines {
 
     pub(super) const fn layer_bgl(&self) -> BindSlotLayoutId {
         self.layer_bgl
+    }
+
+    pub(super) const fn spandrel_bgl(&self) -> Option<BindSlotLayoutId> {
+        self.spandrel_bgl
+    }
+
+    pub(super) fn spandrel_lut_bg(&self) -> Option<BindGroupId> {
+        self.spandrel_lut.as_ref().map(|lut| lut.bind_group())
+    }
+
+    pub(super) const fn use_spandrel_lut(&self) -> bool {
+        self.use_spandrel_lut
+    }
+
+    pub(super) const fn clip_chain_buffer(&self) -> BufferId {
+        self.clip_chain_buffer
+    }
+
+    pub(super) const fn dummy_clip_mask_view(&self) -> TextureViewId {
+        self._dummy_clip_mask.view()
+    }
+
+    pub(super) const fn instance_buffers(&self) -> SdfInstanceBuffers {
+        SdfInstanceBuffers {
+            quad: self.quad_buffer,
+            affine_quad: self.affine_quad_buffer,
+            shadow: self.shadow_buffer,
+            sprite: self.sprite_buffer,
+            image: self.image_buffer,
+            slug: self.slug_buffer,
+            layer_blit: self.layer_blit_buffer,
+        }
     }
 
     pub(super) fn ensure_image_pipeline(&mut self) -> RenderPipelineId {

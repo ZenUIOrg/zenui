@@ -2,9 +2,9 @@
 
 use zenui_gpu::{
     BindSlotLayoutId, BlendMode, BufferDescriptor, BufferId, BufferUsages, ClearColor,
-    ColorTargetState, ColorWrites, PrimitiveTopology, RenderDevice, RenderPipelineDescriptor,
-    RenderPipelineId, ShaderModuleDescriptor, ShaderSourcePayload, TextureFormat, VertexAttribute,
-    VertexBufferLayout, VertexFormat, VertexStepMode,
+    ColorTargetState, ColorWrites, DepthStencilState, PrimitiveTopology, RenderDevice,
+    RenderPipelineDescriptor, RenderPipelineId, ShaderModuleDescriptor, ShaderSourcePayload,
+    TextureFormat, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 
 use super::super::aot_shaders;
@@ -74,6 +74,16 @@ pub(super) fn create_quad_pipeline(
     format: TextureFormat,
     kind: QuadKind,
 ) -> RenderPipelineId {
+    create_quad_pipeline_with_depth(device, vp_bgl, format, kind, None)
+}
+
+pub(in crate::gpu) fn create_quad_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    kind: QuadKind,
+    depth_stencil: Option<DepthStencilState>,
+) -> RenderPipelineId {
     let (shader_label, pipe_label, shader) = match kind {
         QuadKind::Basic => (
             "zenui sdf quad shader",
@@ -110,7 +120,7 @@ pub(super) fn create_quad_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("sdf quad pipeline")
 }
@@ -121,6 +131,17 @@ pub(super) fn create_shadow_pipeline(
     spandrel_bgl: Option<BindSlotLayoutId>,
     format: TextureFormat,
     kind: ShadowKind,
+) -> RenderPipelineId {
+    create_shadow_pipeline_with_depth(device, vp_bgl, spandrel_bgl, format, kind, None)
+}
+
+pub(in crate::gpu) fn create_shadow_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    spandrel_bgl: Option<BindSlotLayoutId>,
+    format: TextureFormat,
+    kind: ShadowKind,
+    depth_stencil: Option<DepthStencilState>,
 ) -> RenderPipelineId {
     let (label, fs_entry, shader) = match kind {
         ShadowKind::Ring => (
@@ -176,7 +197,7 @@ pub(super) fn create_shadow_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("sdf shadow pipeline")
 }
@@ -217,6 +238,16 @@ pub(super) fn create_layer_blit_pipeline(
     layer_bgl: BindSlotLayoutId,
     format: TextureFormat,
 ) -> RenderPipelineId {
+    create_layer_blit_pipeline_with_depth(device, vp_bgl, layer_bgl, format, None)
+}
+
+pub(in crate::gpu) fn create_layer_blit_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    layer_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    depth_stencil: Option<DepthStencilState>,
+) -> RenderPipelineId {
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("zenui sdf layer blit pipeline"),
@@ -241,7 +272,7 @@ pub(super) fn create_layer_blit_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("sdf layer blit pipeline")
 }

@@ -712,32 +712,50 @@ fn generate_aot_rust_module(
             "    artifact_sha256: {},\n",
             format_byte_array(&art_sha, "    ")
         ));
-        out.push_str("    dxil_entries: &[\n");
+        let single_dxil = rec.dxil.len() == 1;
+        let field_indent = if single_dxil {
+            "        "
+        } else {
+            "            "
+        };
+        if single_dxil {
+            out.push_str("    dxil_entries: &[AotDxilEntry {\n");
+        } else {
+            out.push_str("    dxil_entries: &[\n");
+        }
         for d in &rec.dxil {
             let d_sha = parse_sha256_hex(&d.sha256)
                 .ok_or_else(|| format!("{}/{}: dxil sha256 非法", rec.name, d.wgsl_entry))?;
             let rel_path = format!("../../shaders/aot/{}", d.path);
-            out.push_str("        AotDxilEntry {\n");
-            out.push_str(&format!("            stage: {:?},\n", d.stage));
-            out.push_str(&format!("            wgsl_entry: {:?},\n", d.wgsl_entry));
-            out.push_str(&format!("            hlsl_entry: {:?},\n", d.hlsl_entry));
-            out.push_str(&format!("            msl_entry: {:?},\n", d.msl_entry));
-            let dxil_line = format!("            dxil: platform_dxil!({rel_path:?}),");
+            if !single_dxil {
+                out.push_str("        AotDxilEntry {\n");
+            }
+            out.push_str(&format!("{field_indent}stage: {:?},\n", d.stage));
+            out.push_str(&format!("{field_indent}wgsl_entry: {:?},\n", d.wgsl_entry));
+            out.push_str(&format!("{field_indent}hlsl_entry: {:?},\n", d.hlsl_entry));
+            out.push_str(&format!("{field_indent}msl_entry: {:?},\n", d.msl_entry));
+            let dxil_line = format!("{field_indent}dxil: platform_dxil!({rel_path:?}),");
             if dxil_line.len() > 100 {
                 out.push_str(&format!(
-                    "            dxil: platform_dxil!(\n                {rel_path:?}\n            ),\n"
+                    "{field_indent}dxil: platform_dxil!(\n{field_indent}    {rel_path:?}\n{field_indent}),\n"
                 ));
             } else {
                 out.push_str(&dxil_line);
                 out.push('\n');
             }
             out.push_str(&format!(
-                "            dxil_sha256: {},\n",
-                format_byte_array(&d_sha, "            ")
+                "{field_indent}dxil_sha256: {},\n",
+                format_byte_array(&d_sha, field_indent)
             ));
-            out.push_str("        },\n");
+            if single_dxil {
+                out.push_str("    }],\n");
+            } else {
+                out.push_str("        },\n");
+            }
         }
-        out.push_str("    ],\n");
+        if !single_dxil {
+            out.push_str("    ],\n");
+        }
         let msl_rel = format!("../../shaders/aot/{}", rec.msl.path);
         let spv_rel = format!("../../shaders/aot/{}", rec.spirv.path);
         out.push_str(&format!("    msl: platform_msl!({msl_rel:?}),\n"));

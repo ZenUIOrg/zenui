@@ -213,6 +213,16 @@ pub(super) fn create_image_pipeline(
     atlas_bgl: BindSlotLayoutId,
     format: TextureFormat,
 ) -> RenderPipelineId {
+    create_image_pipeline_with_depth(device, vp_bgl, atlas_bgl, format, None)
+}
+
+pub(super) fn create_image_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    atlas_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    depth_stencil: Option<zenui_gpu::DepthStencilState>,
+) -> RenderPipelineId {
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("zenui sdf image pipeline"),
@@ -237,7 +247,7 @@ pub(super) fn create_image_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("sdf image pipeline")
 }
@@ -250,6 +260,26 @@ pub(super) fn create_sprite_pipeline(
     format: TextureFormat,
     sprite_attrs: &[VertexAttribute],
     sprite_stride: u64,
+) -> RenderPipelineId {
+    create_sprite_pipeline_with_depth(
+        device,
+        vp_bgl,
+        atlas_bgl,
+        format,
+        sprite_attrs,
+        sprite_stride,
+        None,
+    )
+}
+
+pub(super) fn create_sprite_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    atlas_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    sprite_attrs: &[VertexAttribute],
+    sprite_stride: u64,
+    depth_stencil: Option<zenui_gpu::DepthStencilState>,
 ) -> RenderPipelineId {
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
@@ -275,7 +305,7 @@ pub(super) fn create_sprite_pipeline(
                 blend: BlendMode::PremultipliedSrcOver,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .expect("sdf sprite pipeline")
 }
@@ -288,6 +318,26 @@ pub(super) fn create_lcd_text_pipeline(
     format: TextureFormat,
     sprite_attrs: &[VertexAttribute],
     sprite_stride: u64,
+) -> Option<RenderPipelineId> {
+    create_lcd_text_pipeline_with_depth(
+        device,
+        vp_bgl,
+        atlas_bgl,
+        format,
+        sprite_attrs,
+        sprite_stride,
+        None,
+    )
+}
+
+pub(super) fn create_lcd_text_pipeline_with_depth(
+    device: &impl RenderDevice,
+    vp_bgl: BindSlotLayoutId,
+    atlas_bgl: BindSlotLayoutId,
+    format: TextureFormat,
+    sprite_attrs: &[VertexAttribute],
+    sprite_stride: u64,
+    depth_stencil: Option<zenui_gpu::DepthStencilState>,
 ) -> Option<RenderPipelineId> {
     if !device.capabilities().dual_source_blending {
         return None;
@@ -316,7 +366,7 @@ pub(super) fn create_lcd_text_pipeline(
                 blend: BlendMode::DualSourceLcd,
                 write_mask: ColorWrites::ALL,
             }],
-            depth_stencil: None,
+            depth_stencil,
         })
         .ok()
 }

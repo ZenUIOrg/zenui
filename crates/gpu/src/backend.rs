@@ -309,6 +309,16 @@ pub trait RenderDevice {
     /// 发射围栏并在 `timeout_ms` 毫秒上限内等待 GPU 完成（`true` 表示已到达，`false` 表示超时）。
     fn signal_and_wait_fence(&self, timeout_ms: u32) -> Result<bool, GpuError>;
 
+    /// 在 `timeout_ms` 毫秒上限内等待已提交的队列围栏达到 `target`（供跨队列 `SurfaceLease` 同步使用）。
+    fn wait_fence(&self, _target: u64, timeout_ms: u32) -> Result<bool, GpuError> {
+        self.signal_and_wait_fence(timeout_ms)
+    }
+
+    /// 返回当前设备绑定的硬件适配器 LUID（若后端暴露），供 `SurfaceLease` 同适配器校验使用。
+    fn adapter_luid(&self) -> Option<u64> {
+        None
+    }
+
     /// 查询当前句柄表存活资源计数（用于诊断与零泄漏断言）。
     fn live_resource_counts(&self) -> LiveResourceCounts;
 }
