@@ -1,7 +1,8 @@
 //! 磁盘 PSO 缓存二进制头部编解码、原子持久化与 Windows `ID3D12PipelineLibrary1` 生命周期封装。
 //!
-//! 缓存文件按 [`PsoCacheKey`] 全字段（适配器 LUID、PCI ID、驱动版本、着色器包总 SHA-256、
-//! 根签名哈希、PSO 描述哈希与格式版本号）与主体 SHA-256 双重校验；任何失配、截断或驱动返回
+//! 缓存文件按 [`PsoCacheKey`] 全字段（适配器 LUID、PCI ID、驱动版本、着色器包摘要——DX12 v2
+//! 头部固定置零并改以逐管线名称内的各阶段 DXIL SHA-256 + DXBC 摘要区分——根签名哈希、PSO 描述哈希
+//! 与格式版本号）与主体 SHA-256 双重校验；任何失配、截断或驱动返回
 //! `E_INVALIDARG`/`DXGI_ERROR_DRIVER_INTERNAL_ERROR` 都会自动清空并重建空库；软件回退（WARP）
 //! 依 [`zenui_gpu::PsoCachePolicy`] 默认绕过磁盘缓存。
 
@@ -462,8 +463,11 @@ pub(crate) fn persist_pso_snapshot(snapshot: &PsoFlushSnapshot) -> Result<(), ze
 /// 独立于 `Dx12DeviceState` 的 PSO 管线库运行时与去抖异步刷盘协调器。
 ///
 /// 锁序严格与主设备四层锁（`queue_submit_lock -> upload_ring -> pending_uploads -> state`）解耦：
-/// - `library` 与 `io_lock` 均为互不嵌套的叶锁（先锁 `library` 仅取 `Serialize` 快照并释放，
-///   再锁 `io_lock` 按单调 `flush_gen` 在锁外执行 SHA-256 与原子落盘）；
+/// - `io_lock -> library` 严格单向（无任何路径持 `library` 再取 `io_lock`）：`flush_if_dirty` 先持
+///   `io_lock` 串行化刷盘屏障，再短持 `library` 执行 `Serialize` 并立即释放 `library`，随后在
+///   `library` 锁外执行 SHA-256 与原子落盘（不阻塞主线程/工作线程的 PSO 加载与存储）；若落盘失败，
+///   在仍持 `io_lock` 时短持 `library` 恢复 `dirty`，确保并发 `flush_pso_cache_to_disk()` 必观察到
+///   已完成落盘或立即重试报错；
 /// - `worker -> coord.state` 严格单向，后台线程只持 `Weak<Self>` 绝不延长设备生命期或触发自连接死锁。
 #[cfg(windows)]
 pub(crate) struct PsoLibraryRuntime {
@@ -581,8 +585,10 @@ impl PsoLibraryRuntime {
         }
     }
 
-    /// 若库脏则短持 `library` 锁序列化快照，在锁外按单调 `flush_gen` 执行 SHA-256 与原子落盘。
+    /// 同步刷盘屏障：按严格锁序 `io_lock -> library` 先等待在途异步落盘完成，再短持 `library`
+    /// 序列化快照并在释放 `library` 后执行 SHA-256 与原子落盘；落盘失败时在持 `io_lock` 期间恢复脏标记。
     pub(crate) fn flush_if_dirty(&self) -> Result<bool, zenui_gpu::GpuError> {
+        let mut last_written = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = {
             let mut guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
             let Some(ref mut lib) = *guard else {
@@ -593,7 +599,6 @@ impl PsoLibraryRuntime {
         let Some(snapshot) = snapshot else {
             return Ok(false);
         };
-        let mut last_written = self.io_lock.lock().unwrap_or_else(|p| p.into_inner());
         if snapshot.generation <= *last_written {
             return Ok(false);
         }
@@ -603,7 +608,6 @@ impl PsoLibraryRuntime {
                 Ok(true)
             }
             Err(err) => {
-                drop(last_written);
                 let mut guard = self.library.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(ref mut lib) = *guard {
                     lib.restore_dirty_if_generation(snapshot.generation);

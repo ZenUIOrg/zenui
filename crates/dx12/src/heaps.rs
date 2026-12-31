@@ -198,7 +198,7 @@ impl DescriptorPool {
     }
 }
 
-/// 预填充 2048 槽全局非比较采样器堆（`nagaSamplerHeap[2048]`）与 `space8` 恒等索引结构化缓冲。
+/// 规范槽 `0..2` 预初始化、动态槽 `2..2048` 按需懒初始化的全局非比较采样器堆（`nagaSamplerHeap[2048]`）与 `space8` 恒等索引结构化缓冲。
 pub(crate) struct GlobalSamplerState {
     pub(crate) sampler_pool: DescriptorPool,
     /// 常驻 GPU 的 2048×`u32` 恒等索引表（`[0, 1, ..., 2047]`），供 `nagaGroup{G}SamplerIndexArray` 使用。

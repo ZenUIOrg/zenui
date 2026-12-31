@@ -1006,21 +1006,17 @@ impl Dx12Device {
 
 /// 异常安全释放 `D3D12_GRAPHICS_PIPELINE_STATE_DESC::pRootSignature` 的 RAII 守卫，
 /// 保证在提前返回或 panic 路径上零 COM 引用泄漏。
-struct GraphicsPsoDescGuard<'a> {
+struct GraphicsPsoDescGuard {
     desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    _borrow: std::marker::PhantomData<&'a ()>,
 }
 
-impl GraphicsPsoDescGuard<'_> {
+impl GraphicsPsoDescGuard {
     fn new(desc: D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Self {
-        Self {
-            desc,
-            _borrow: std::marker::PhantomData,
-        }
+        Self { desc }
     }
 }
 
-impl Drop for GraphicsPsoDescGuard<'_> {
+impl Drop for GraphicsPsoDescGuard {
     fn drop(&mut self) {
         // SAFETY: `pRootSignature` 由本守卫构造时独占包装为 `ManuallyDrop`，此处精确释放一次。
         unsafe { std::mem::ManuallyDrop::drop(&mut self.desc.pRootSignature) };
@@ -1028,21 +1024,17 @@ impl Drop for GraphicsPsoDescGuard<'_> {
 }
 
 /// 异常安全释放 `D3D12_COMPUTE_PIPELINE_STATE_DESC::pRootSignature` 的 RAII 守卫。
-struct ComputePsoDescGuard<'a> {
+struct ComputePsoDescGuard {
     desc: D3D12_COMPUTE_PIPELINE_STATE_DESC,
-    _borrow: std::marker::PhantomData<&'a ()>,
 }
 
-impl ComputePsoDescGuard<'_> {
+impl ComputePsoDescGuard {
     fn new(desc: D3D12_COMPUTE_PIPELINE_STATE_DESC) -> Self {
-        Self {
-            desc,
-            _borrow: std::marker::PhantomData,
-        }
+        Self { desc }
     }
 }
 
-impl Drop for ComputePsoDescGuard<'_> {
+impl Drop for ComputePsoDescGuard {
     fn drop(&mut self) {
         // SAFETY: `pRootSignature` 由本守卫构造时独占包装为 `ManuallyDrop`，此处精确释放一次。
         unsafe { std::mem::ManuallyDrop::drop(&mut self.desc.pRootSignature) };

@@ -420,7 +420,30 @@ fn dx12_forged_aot_sha256_cannot_collide_and_dynamic_samplers_init_lazily() {
         2,
         "distinct DXIL bytecodes with identical forged SHA-256 must map to distinct PSO library names"
     );
-    assert!(dev.flush_pso_cache_to_disk().expect("flush"));
+    // 同步刷盘屏障无论由后台 250ms 去抖线程还是本次显式调用落盘，返回后文件必已原子落盘且可完整解码。
+    let _ = dev.flush_pso_cache_to_disk().expect("flush");
+    let cache_file = dev.inner.pso_runtime.cache_path().expect("cache path");
+    assert!(
+        cache_file.is_file(),
+        "cache file must be durably present after synchronous flush: {}",
+        cache_file.display()
+    );
+    let hw = dev.hardware_ids();
+    let expected_key = PsoCacheKey {
+        adapter_luid: hw.adapter_luid,
+        vendor_id: hw.vendor_id,
+        device_id: hw.device_id,
+        subsys_id: hw.subsys_id,
+        revision: hw.revision,
+        driver_version: hw.driver_version,
+        shader_bundle_sha256: [0u8; 32],
+        root_sig_hash: [0u8; 32],
+        pso_desc_hash: [0u8; 32],
+        schema_version: PSO_CACHE_SCHEMA_VERSION,
+    };
+    let disk_bytes = std::fs::read(&cache_file).expect("read flushed v2 cache");
+    let (_, blob) = decode_pso_cache_file(&disk_bytes, &expected_key).expect("decode flushed v2");
+    assert!(!blob.is_empty());
 
     // 验证取消启动期 2..2048 预填充循环后，动态非规范采样器仍可按需懒初始化并干净回收。
     let dyn_sampler = dev
@@ -437,6 +460,91 @@ fn dx12_forged_aot_sha256_cannot_collide_and_dynamic_samplers_init_lazily() {
     dev.destroy_sampler(dyn_sampler);
     dev.destroy_render_pipeline(p2);
     dev.destroy_render_pipeline(p1);
+    dev.destroy_bind_slot_layout(layout);
+    assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
+    drop(dev);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dx12_concurrent_explicit_flushes_synchronize_on_io_barrier() {
+    let dir = unique_temp_dir("flush-barrier");
+    let dev = Dx12Backend::with_options(Dx12DeviceOptions {
+        shader_bundle_sha256: [0u8; 32],
+        pso_cache_policy: PsoCachePolicy {
+            bypass_on_fallback: false,
+            atomic_persist: true,
+            rebuild_on_mismatch: true,
+        },
+        pso_cache_path: None,
+        pso_cache_dir: Some(dir.clone()),
+    })
+    .create_headless_device(&DeviceRequest {
+        force_fallback_adapter: true,
+        ..Default::default()
+    })
+    .expect("warp dev");
+
+    let vs_clear = load_dxil("sdf_clear.vs_clear.dxil");
+    let ps_clear = load_dxil("sdf_clear.fs_clear.dxil");
+    let layout = dev
+        .create_bind_slot_layout(&StaticBindLayoutDescriptor {
+            label: Some("barrier layout"),
+            entries: &[StaticBindSlotEntry {
+                binding: 0,
+                visibility: ShaderStageFlags::VERTEX_FRAGMENT,
+                kind: BindingSlotKind::UniformBuffer {
+                    dynamic_offset: false,
+                    min_size: 96,
+                },
+            }],
+        })
+        .expect("layout");
+    let pso = dev
+        .create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("barrier_clear"),
+            bind_slot_layouts: &[layout],
+            root_constants_bytes: 0,
+            shader: ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSourcePayload::DxilGraphics {
+                    vertex: &vs_clear,
+                    fragment: Some(&ps_clear),
+                },
+                vertex_entry: Some("vs_clear"),
+                fragment_entry: Some("fs_clear"),
+                compute_entry: None,
+                sha256: None,
+            },
+            vertex_buffers: &[],
+            topology: PrimitiveTopology::TriangleList,
+            color_targets: &[ColorTargetState {
+                format: TextureFormat::Rgba8Unorm,
+                blend: BlendMode::Replace,
+                write_mask: ColorWrites::ALL,
+            }],
+            depth_stencil: None,
+        })
+        .expect("pso");
+
+    let cache_file = dev.inner.pso_runtime.cache_path().expect("cache path");
+    // 4 个线程并发调用 `flush_pso_cache_to_disk()`：每个返回 `Ok(_)` 的线程返回瞬间均须立即可见磁盘文件
+    // （`io_lock -> library` 屏障禁止出现“某线程提前返回 `Ok(false)` 而文件尚未重命名落盘”的窗口）。
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let dev_ref = &dev;
+            let path_ref = &cache_file;
+            s.spawn(move || {
+                let _ = dev_ref.flush_pso_cache_to_disk().expect("flush");
+                assert!(
+                    path_ref.is_file(),
+                    "every thread returning from flush_pso_cache_to_disk must observe durable file"
+                );
+            });
+        }
+    });
+
+    dev.destroy_render_pipeline(pso);
     dev.destroy_bind_slot_layout(layout);
     assert_eq!(dev.live_resource_counts(), LiveResourceCounts::ZERO);
     drop(dev);

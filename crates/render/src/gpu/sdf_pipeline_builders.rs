@@ -602,10 +602,32 @@ pub(in crate::gpu) fn build_sdf_pipelines_batch<D: RenderDevice + Sync>(
                 .iter()
                 .map(|&kind| scope.spawn(move || (kind, build_one_sdf_pipeline(device, ctx, kind))))
                 .collect();
+            let first_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (*first, build_one_sdf_pipeline(device, ctx, *first))
+            }));
             let mut results = Vec::with_capacity(missing.len());
-            results.push((*first, build_one_sdf_pipeline(device, ctx, *first)));
+            let mut first_panic = None;
+            match first_res {
+                Ok(entry) => results.push(entry),
+                Err(payload) => first_panic = Some(payload),
+            }
             for handle in handles {
-                results.push(handle.join().expect("parallel SDF PSO compile worker"));
+                match handle.join() {
+                    Ok(entry) => results.push(entry),
+                    Err(payload) => {
+                        if first_panic.is_none() {
+                            first_panic = Some(payload);
+                        }
+                    }
+                }
+            }
+            if let Some(payload) = first_panic {
+                for (_, pid) in results {
+                    if let Some(id) = pid {
+                        device.destroy_render_pipeline(id);
+                    }
+                }
+                std::panic::resume_unwind(payload);
             }
             results
         }),

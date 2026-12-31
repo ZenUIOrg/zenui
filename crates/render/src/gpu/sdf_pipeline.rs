@@ -798,7 +798,7 @@ impl SdfPipelines {
         }
     }
 
-    fn ensure_pipelines_for_runs(&mut self, runs: &[SdfDrawRun]) {
+    fn ensure_pipelines_for_runs<'a>(&mut self, runs: impl IntoIterator<Item = &'a SdfDrawRun>) {
         let (missing, need_spandrel_lut, _) =
             collect_missing_sdf_pipelines(runs, |kind| match kind {
                 SdfPipelineKind::QuadBasic => self.quad_pipeline.is_some(),
@@ -897,9 +897,14 @@ impl SdfPipelines {
         need_scissor_clear: bool,
         batches: &SdfBatchBuffers,
     ) {
-        self.ensure_pipelines_for_runs(&batches.pre_runs);
-        self.ensure_pipelines_for_runs(&batches.post_runs);
-        self.ensure_pipelines_for_runs(&batches.opacity_runs);
+        // 跨 Pre/Post/Opacity 三阶段合并去重缺失管线，使首帧仅触发一次并发 `std::thread::scope` 批量编译。
+        self.ensure_pipelines_for_runs(
+            batches
+                .pre_runs
+                .iter()
+                .chain(&batches.post_runs)
+                .chain(&batches.opacity_runs),
+        );
         if need_scissor_clear {
             self.ensure_clear_pipeline();
         }

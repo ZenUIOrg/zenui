@@ -14,7 +14,7 @@ default = ["system-fonts"]
 # 启用阿拉伯/印度/东南亚与 CJK 词典分词及 ICU 正规化表（约 3.65 MiB）；默认关闭，
 # 仅在需要内置多语种词典分词或复杂脚本整形时按需开启（外部仍可经 `DictionaryProvider` 注入语料）。
 complex-scripts = ["parley/complex-scripts"]
-# 在 Windows D3D12 平台上额外嵌入纯 GL10 高斯模糊阴影回退着色器（约 173 KiB DXIL）；
+# 在 Windows D3D12 平台上额外嵌入纯 GL10 高斯模糊阴影回退着色器（约 43 KiB DXIL）；
 # D3D12 Tier-2 与 WARP 均保证支持 `R16Float` 3D Spandrel LUT，默认关闭以节省二进制体积，
 # 仅在执行 LUT↔GL10 像素等价测试或显式验证回退管线时开启。
 shadow-blur-gl10 = []

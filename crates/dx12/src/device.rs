@@ -446,7 +446,7 @@ impl Drop for Dx12DeviceInner {
             *watcher = None;
         }
         // 先排空全部已提交 GPU 工作，确保所有 `ID3D12Resource` 安全先于 `ID3D12Heap` 与设备释放。
-        let _guard = self.queue_submit_lock.lock().ok();
+        let submit_guard = self.queue_submit_lock.lock().ok();
         let target_fence = {
             if let Ok(mut st) = self.state.lock() {
                 st.last_submitted_fence = st.last_submitted_fence.wrapping_add(1);
@@ -512,7 +512,8 @@ impl Drop for Dx12DeviceInner {
             // 最后清空 Placed-Heap 池：此时全部活跃/空闲 `ID3D12Resource` 均已释放，可安全释放 `ID3D12Heap`。
             st.transient_pool.clear_all();
         }
-        // 在主设备锁外汇合异步刷盘线程、同步刷盘并释放 `ID3D12PipelineLibrary1`（严格先于 `device` 析构）。
+        drop(submit_guard);
+        // 在全部主设备锁外汇合异步刷盘线程、同步刷盘并释放 `ID3D12PipelineLibrary1`（严格先于 `device` 析构）。
         self.pso_runtime.shutdown_and_flush();
     }
 }
