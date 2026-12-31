@@ -14,10 +14,13 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
 
 use super::InlineDecl;
+#[cfg(feature = "runtime-css")]
 use super::capability::CapabilityMatrix;
+#[cfg(feature = "runtime-css")]
+use super::sheet::LoweredSheetBuilder;
 use super::sheet::{
-    CompiledSheet, LoweredSheetBuilder, MAX_INTERNED_CLASS_SHEETS, MAX_INTERNED_COMPILED_SHEETS,
-    SheetInternError, SheetParseError,
+    CompiledSheet, MAX_INTERNED_CLASS_SHEETS, MAX_INTERNED_COMPILED_SHEETS, SheetInternError,
+    SheetParseError,
 };
 
 /// 供 `view!` 宏展开静态已下沉 `class="..."` 使用的单条下沉规则静态描述。
@@ -257,7 +260,7 @@ impl Sheet {
         Self::try_interned_class_tokens(tokens).unwrap_or(&Self::CLASS_POOL_OVERFLOW)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn interned_class_tokens_in_for_test(
         sheets: &mut HashMap<Vec<&'static str>, &'static Sheet>,
         tokens: &'static [&'static str],
@@ -470,6 +473,7 @@ impl Sheet {
     /// [`LoweredSheetBuilder`] 与 [`CapabilityMatrix::CURRENT`] 管线，完整保留 Tailwind 下沉
     /// 选择器（`:is(.dark *)`、`group-hover:`、`[data-*]` 等）、`rule_order`、提升 `@property`
     /// 与最小主题默认值；运行期按规范化排序 token 集合仅构建一次。
+    #[cfg(feature = "runtime-css")]
     pub fn interned_lowered_class(
         tokens: &'static [&'static str],
         rules: &'static [StaticLoweredRule],
@@ -480,6 +484,7 @@ impl Sheet {
     }
 
     /// 驻留带前端提升 `@keyframes` 定义的已下沉 class 样式表。
+    #[cfg(feature = "runtime-css")]
     pub fn interned_lowered_class_with_keyframes(
         tokens: &'static [&'static str],
         rules: &'static [StaticLoweredRule],
@@ -728,6 +733,7 @@ impl Sheet {
                 )?;
                 Ok(Some(slot.get_or_init(|| decoded)))
             }
+            #[cfg(feature = "runtime-css")]
             SheetSource::Scope {
                 css: Some(css),
                 compiled: Some(slot),
@@ -739,6 +745,10 @@ impl Sheet {
                 let parsed = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT)?;
                 Ok(Some(slot.get_or_init(|| parsed)))
             }
+            #[cfg(not(feature = "runtime-css"))]
+            SheetSource::Scope { css: Some(_), .. } => Err(SheetParseError::UnsupportedInput(
+                "runtime `scope_css` parsing requires the `runtime-css` feature",
+            )),
             SheetSource::InvalidCompiledBlob => Err(SheetParseError::Parse(
                 "compiled style blob failed decode or capability verification".to_owned(),
             )),
@@ -973,7 +983,7 @@ pub(crate) struct ClassSheetPool {
     reserved: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 impl ClassSheetPool {
     pub(crate) fn len(&self) -> usize {
         self.entries.len()

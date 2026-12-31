@@ -1,6 +1,6 @@
 //! 复合 CSS 简写属性（border/outline/flex/background/font/transition/animation 等）展开与记号序列化。
 
-use zenui_css::value::{CssValue, ListSeparator, Unit};
+use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{EvalQty, eval_css_qty};
 use super::capability_calc::{calc_contains_percentage, is_full_cascade_length_unit};
@@ -53,8 +53,8 @@ pub(super) fn is_color_val(v: &CssValue) -> bool {
         CssValue::Color(_) => true,
         CssValue::Ident(s) => {
             s.eq_ignore_ascii_case("currentcolor")
-                || zenui_css::value::lookup_named_color_index(s).is_some()
-                || zenui_css::value::SystemColor::from_css(s).is_some()
+                || zenui_css_value_parse::value::lookup_named_color_index(s).is_some()
+                || zenui_css_value_parse::value::SystemColor::from_css(s).is_some()
         }
         CssValue::Function { name, .. } => matches!(
             name.to_ascii_lowercase().as_str(),
@@ -197,9 +197,9 @@ pub(crate) fn expand_border_shorthand(
     }
     let w = width.unwrap_or_else(|| CssValue::Ident("medium".to_owned()));
     let s = style.unwrap_or_else(|| CssValue::Ident("none".to_owned()));
-    let c = color.unwrap_or(CssValue::Color(zenui_css::value::CssColor::CurrentColor(
-        None,
-    )));
+    let c = color.unwrap_or(CssValue::Color(
+        zenui_css_value_parse::value::CssColor::CurrentColor(None),
+    ));
 
     let targets = shorthand_targets(prop, dir);
     let mut out = Vec::with_capacity(targets.len());
@@ -249,9 +249,9 @@ pub(crate) fn expand_outline_shorthand(
         ),
         (
             P::OutlineColor,
-            color.unwrap_or(CssValue::Color(zenui_css::value::CssColor::CurrentColor(
-                None,
-            ))),
+            color.unwrap_or(CssValue::Color(
+                zenui_css_value_parse::value::CssColor::CurrentColor(None),
+            )),
         ),
     ])
 }
@@ -392,7 +392,7 @@ pub(crate) fn expand_text_decoration(
     let mut seen_color = false;
     let mut seen_thickness = false;
     let mut style = CssValue::Ident("solid".to_owned());
-    let mut color = CssValue::Color(zenui_css::value::CssColor::CurrentColor(None));
+    let mut color = CssValue::Color(zenui_css_value_parse::value::CssColor::CurrentColor(None));
     let mut thickness = CssValue::Ident("auto".to_owned());
 
     for item in items {

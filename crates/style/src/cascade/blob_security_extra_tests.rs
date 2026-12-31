@@ -35,6 +35,7 @@ fn exact_size_of_budget_rejects_staged_vector_oom_bombs() {
     w1.write_bytes(&MAGIC_SHEET);
     w1.write_u32(BLOB_ABI_HASH);
     w1.write_u8(0);
+    w1.write_u32(0);
     w1.write_varint(1);
     w1.write_varint(s_decls.len());
     w1.write_bytes(s_decls.as_bytes());
@@ -69,6 +70,7 @@ fn exact_size_of_budget_rejects_staged_vector_oom_bombs() {
     w2.write_bytes(&MAGIC_SHEET);
     w2.write_u32(BLOB_ABI_HASH);
     w2.write_u8(0);
+    w2.write_u32(0);
     w2.write_varint(0);
     w2.write_varint(0);
     w2.write_varint(0);
@@ -94,6 +96,7 @@ fn exact_size_of_budget_rejects_staged_vector_oom_bombs() {
     w3.write_bytes(&MAGIC_SHEET);
     w3.write_u32(BLOB_ABI_HASH);
     w3.write_u8(0);
+    w3.write_u32(0);
     w3.write_varint(0);
     w3.write_varint(0);
     w3.write_varint(0);
@@ -122,6 +125,7 @@ fn exact_size_of_budget_rejects_staged_vector_oom_bombs() {
     w4.write_bytes(&MAGIC_SHEET);
     w4.write_u32(BLOB_ABI_HASH);
     w4.write_u8(0);
+    w4.write_u32(0);
     w4.write_varint(2);
     w4.write_varint(1);
     w4.write_bytes(b"k");
@@ -532,6 +536,7 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
     let mut w_t10 = BlobWriter::new();
     w_t10.write_bytes(&MAGIC_INLINE);
     w_t10.write_u32(BLOB_ABI_HASH);
+    w_t10.write_u32(0);
     w_t10.write_varint(2);
     for s in [s_t10_raw, "flex"] {
         w_t10.write_varint(s.len());
@@ -575,6 +580,7 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
             let mut w = BlobWriter::new();
             w.write_bytes(&MAGIC_INLINE);
             w.write_u32(BLOB_ABI_HASH);
+            w.write_u32(0);
             w.write_varint(3);
             for s in [sentinel, raw, author_raw] {
                 w.write_varint(s.len());
@@ -698,6 +704,7 @@ fn canonical_pool_value_tags_custom_raw_and_duplicate_custom_props_rejected() {
     let mut w_dup = BlobWriter::new();
     w_dup.write_bytes(&MAGIC_INLINE);
     w_dup.write_u32(BLOB_ABI_HASH);
+    w_dup.write_u32(0);
     w_dup.write_varint(1);
     w_dup.write_varint(s_dup.len());
     w_dup.write_bytes(s_dup.as_bytes());
@@ -725,6 +732,7 @@ fn descendant_filter_budget_blocks_forged_fanout_and_preserves_valid_multi_site_
     w_anchor.write_bytes(&MAGIC_SHEET);
     w_anchor.write_u32(BLOB_ABI_HASH);
     w_anchor.write_u8(1); // checked_current = true
+    w_anchor.write_u32(0);
     w_anchor.write_varint(4);
     for s in [s_anchor, "a", "x", &big] {
         w_anchor.write_varint(s.len());
@@ -860,6 +868,7 @@ fn non_ascii_whitespace_custom_prop_roundtrips_and_comment_only_custom_rejected(
         let mut w = BlobWriter::new();
         w.write_bytes(&MAGIC_INLINE);
         w.write_u32(BLOB_ABI_HASH);
+        w.write_u32(0);
         w.write_varint(3);
         for s in [sentinel, bad_raw, "x"] {
             w.write_varint(s.len());
@@ -925,6 +934,7 @@ fn raw_ast_consistency_color_raw_unused_strings_and_full_pool_tag_coverage() {
     let mut w_auth = BlobWriter::new();
     w_auth.write_bytes(&MAGIC_INLINE);
     w_auth.write_u32(BLOB_ABI_HASH);
+    w_auth.write_u32(0);
     w_auth.write_varint(3);
     for s in [s_auth_diff, "1px", "2px"] {
         w_auth.write_varint(s.len());
@@ -972,6 +982,7 @@ fn raw_ast_consistency_color_raw_unused_strings_and_full_pool_tag_coverage() {
     let mut w_pad = BlobWriter::new();
     w_pad.write_bytes(&MAGIC_INLINE);
     w_pad.write_u32(BLOB_ABI_HASH);
+    w_pad.write_u32(0);
     w_pad.write_varint(2);
     for s in [s_pad_zci, "dead-padding"] {
         w_pad.write_varint(s.len());
@@ -994,6 +1005,7 @@ fn raw_ast_consistency_color_raw_unused_strings_and_full_pool_tag_coverage() {
     let mut w_t13_var = BlobWriter::new();
     w_t13_var.write_bytes(&MAGIC_INLINE);
     w_t13_var.write_u32(BLOB_ABI_HASH);
+    w_t13_var.write_u32(0);
     w_t13_var.write_varint(3);
     for s in [s_t13_var, "--x", "var(--x)"] {
         w_t13_var.write_varint(s.len());
@@ -1073,6 +1085,7 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
     w_pu.write_bytes(&MAGIC_SHEET);
     w_pu.write_u32(BLOB_ABI_HASH);
     w_pu.write_u8(1);
+    w_pu.write_u32(0);
     w_pu.write_varint(3);
     for s in [s_prop_oom, ctrl_64k.as_str(), "1px"] {
         w_pu.write_varint(s.len());
@@ -1111,6 +1124,7 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
     w_pq.write_bytes(&MAGIC_SHEET);
     w_pq.write_u32(BLOB_ABI_HASH);
     w_pq.write_u8(1);
+    w_pq.write_u32(0);
     w_pq.write_varint(2);
     for s in [s_prop_quad, floats_64k.as_str()] {
         w_pq.write_varint(s.len());
@@ -1161,14 +1175,18 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
     assert!(decoded_rel.relation_deps().has_structural_selectors);
 
     let mut small_pool = super::super::relation::CompoundPool::with_limits(64, 512);
-    let c1 = zenui_css::selector::CompoundSelector {
+    let c1 = zenui_css_value_parse::selector::CompoundSelector {
         element: None,
-        simples: vec![zenui_css::selector::SimpleSelector::Class("a".repeat(300))],
+        simples: vec![zenui_css_value_parse::selector::SimpleSelector::Class(
+            "a".repeat(300),
+        )],
         pseudo_element: None,
     };
-    let c2 = zenui_css::selector::CompoundSelector {
+    let c2 = zenui_css_value_parse::selector::CompoundSelector {
         element: None,
-        simples: vec![zenui_css::selector::SimpleSelector::Class("b".repeat(300))],
+        simples: vec![zenui_css_value_parse::selector::SimpleSelector::Class(
+            "b".repeat(300),
+        )],
         pseudo_element: None,
     };
     assert!(small_pool.try_intern_batch(&[c1, c2]).is_err());
@@ -1180,6 +1198,7 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
     w_desc.write_bytes(&MAGIC_SHEET);
     w_desc.write_u32(BLOB_ABI_HASH);
     w_desc.write_u8(0);
+    w_desc.write_u32(0);
     w_desc.write_varint(4);
     for s in ["--sec-desc-linear", "x", "p", "c"] {
         w_desc.write_varint(s.len());
@@ -1250,6 +1269,7 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
     let mut w_wide_val = BlobWriter::new();
     w_wide_val.write_bytes(&MAGIC_INLINE);
     w_wide_val.write_u32(BLOB_ABI_HASH);
+    w_wide_val.write_u32(0);
     w_wide_val.write_varint(1);
     w_wide_val.write_varint(1);
     w_wide_val.write_bytes(b"a");
@@ -1281,6 +1301,7 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
     w_wide_sel.write_bytes(&MAGIC_SHEET);
     w_wide_sel.write_u32(BLOB_ABI_HASH);
     w_wide_sel.write_u8(0);
+    w_wide_sel.write_u32(0);
     w_wide_sel.write_varint(3);
     for s in ["a", "c", "p"] {
         w_wide_sel.write_varint(s.len());
@@ -1340,6 +1361,7 @@ fn property_union_relation_pool_cap_media_multi_query_and_linear_descendant_prun
             w.write_bytes(&MAGIC_SHEET);
             w.write_u32(BLOB_ABI_HASH);
             w.write_u8(u8::from(checked_current));
+            w.write_u32(0);
             w.write_varint(2);
             for s in [sentinel_name, bad_init] {
                 w.write_varint(s.len());

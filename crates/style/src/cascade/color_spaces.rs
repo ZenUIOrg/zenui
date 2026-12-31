@@ -4,7 +4,7 @@
 //! `a98-rgb`、`prophoto-rgb`、`rec2020`、`xyz-d50`、`xyz-d65`、`lab`、`lch`、`oklab`、`oklch`、
 //! `hsl` 与 `hwb` 之间的全精度转换，并在转换与插值期间严格遵循 CSS Color 4 同类缺失分量传递。
 
-use zenui_css::value::{ColorSpace, HueInterpolationMethod};
+use zenui_css_value_parse::value::{ColorSpace, HueInterpolationMethod};
 
 use crate::theme::oklch::{
     channel_to_byte, decode_srgb_channel, encode_srgb_channel, linear_srgb_to_oklab,

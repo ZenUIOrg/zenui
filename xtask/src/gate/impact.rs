@@ -254,6 +254,9 @@ pub fn compute_impact(workspace: &Workspace, changed_files: Vec<String>) -> Impa
 
     let affected_packages = reverse_closure(workspace, &roots);
     let touches_global_pool_crates = affected_packages.contains("zenui-css")
+        || affected_packages.contains("zenui-css-ir")
+        || affected_packages.contains("zenui-css-value-parse")
+        || affected_packages.contains("zenui-css-parse")
         || affected_packages.contains("zenui-style")
         || affected_packages.contains("zenui-tailwind");
 

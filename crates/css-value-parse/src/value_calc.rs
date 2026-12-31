@@ -628,7 +628,7 @@ fn parse_math_function_with_ops(
 
 #[cfg(test)]
 mod tests {
-    use crate::parser::parse_inline_style;
+    use crate::decls::parse_inline_style;
 
     #[test]
     fn css_values_4_dimensional_algebra_matches_chrome_158() {

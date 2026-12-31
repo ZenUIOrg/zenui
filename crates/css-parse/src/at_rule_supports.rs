@@ -2,10 +2,10 @@
 
 use crate::at_rule::{MAX_QUERY_DEPTH, SupportsCondition};
 use crate::at_rule_tokens::{
-    find_top_level_colon, render_tokens, render_tokens_raw, skip_ws, take_paren, trim_ws,
+    find_top_level_colon, render_tokens, skip_ws, take_paren, trim_ws,
     validate_general_enclosed_tokens,
 };
-use crate::lexer::{CssToken, ParseError, SpannedToken, step_delim};
+use crate::lexer::{CssToken, ParseError, SpannedToken, render_tokens_raw, step_delim};
 use crate::selector::SelectorProfile;
 
 const MAX_SUPPORTS_OPS: usize = 64;
@@ -21,7 +21,7 @@ pub(crate) fn parse_supports_root(
 }
 
 fn is_budget_limit_error(err: &ParseError) -> bool {
-    crate::parser_decls::is_hard_resource_limit_error(err)
+    zenui_css_value_parse::decls::is_hard_resource_limit_error(err)
 }
 
 /// 按 CSS Conditional Rules Level 3 解析 `<supports-condition>`：

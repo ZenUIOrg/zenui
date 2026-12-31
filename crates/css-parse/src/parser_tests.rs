@@ -1,5 +1,6 @@
 use super::*;
 use crate::selector::Combinator;
+use crate::value::CssValue;
 use crate::value::{ColorSpace, CssColor};
 
 #[test]

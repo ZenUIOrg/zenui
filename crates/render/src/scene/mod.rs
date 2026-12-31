@@ -13,6 +13,8 @@
 //! 辅助功能树仍按快照的逻辑顺序发布，两者共享同一份几何。
 
 mod build;
+#[cfg(test)]
+mod builtin_css_sources;
 mod caret;
 mod cascade_bands;
 mod cascade_bridge;

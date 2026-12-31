@@ -1,6 +1,6 @@
 //! 属性选择器（WHATWG HTML 大小写规则 + KMP 线性子串匹配）、RFC 4647 `:lang()` 扩展语言范围匹配与纯局部复合选择器求值。
 
-use zenui_css::selector::{
+use zenui_css_value_parse::selector::{
     AttrCaseSensitivity, AttrMatcher, AttributeSelector, ComplexSelector, CompoundSelector,
     ElementSelector, PseudoClass, SimpleSelector,
 };

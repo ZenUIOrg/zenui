@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use zenui_css::value::{ColorSpace, CssValue, HueInterpolationMethod, ListSeparator};
+use zenui_css_value_parse::value::{ColorSpace, CssValue, HueInterpolationMethod, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, eval_angle_percentage_qty, eval_css_qty,

@@ -9,6 +9,9 @@ members = [
     "crates/macro",
     "crates/presentation",
     "crates/style",
+    "crates/css-ir",
+    "crates/css-value-parse",
+    "crates/css-parse",
     "crates/css",
     "crates/tailwind",
     "crates/view",
@@ -52,6 +55,9 @@ zenui = { path = "crates/zenui", default-features = false }
 zenui-behavior = { path = "crates/behavior" }
 zenui-core = { path = "crates/core" }
 zenui-css = { path = "crates/css" }
+zenui-css-ir = { path = "crates/css-ir" }
+zenui-css-parse = { path = "crates/css-parse" }
+zenui-css-value-parse = { path = "crates/css-value-parse" }
 zenui-demo = { path = "crates/demo" }
 zenui-dx12 = { path = "crates/dx12" }
 zenui-gpu = { path = "crates/gpu" }
@@ -201,6 +207,12 @@ inherits = "dev"
 opt-level = 2
 [profile.dev-ui.package.zenui-css]
 opt-level = 2
+[profile.dev-ui.package.zenui-css-ir]
+opt-level = 2
+[profile.dev-ui.package.zenui-css-value-parse]
+opt-level = 2
+[profile.dev-ui.package.zenui-css-parse]
+opt-level = 2
 [profile.dev-ui.package.zenui-style]
 opt-level = 2
 [profile.dev-ui.package.zenui-tailwind]
@@ -229,6 +241,12 @@ opt-level = "s"
 [profile.release.package.wgpu-core]
 opt-level = "s"
 [profile.release.package.zenui-css]
+opt-level = "s"
+[profile.release.package.zenui-css-ir]
+opt-level = "s"
+[profile.release.package.zenui-css-value-parse]
+opt-level = "s"
+[profile.release.package.zenui-css-parse]
 opt-level = "s"
 [profile.release.package.zenui-shadcn]
 opt-level = "s"

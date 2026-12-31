@@ -34,6 +34,12 @@ inherits = "dev"
 opt-level = 2
 [profile.dev-ui.package.zenui-css]
 opt-level = 2
+[profile.dev-ui.package.zenui-css-ir]
+opt-level = 2
+[profile.dev-ui.package.zenui-css-value-parse]
+opt-level = 2
+[profile.dev-ui.package.zenui-css-parse]
+opt-level = 2
 [profile.dev-ui.package.zenui-style]
 opt-level = 2
 [profile.dev-ui.package.zenui-tailwind]
@@ -58,6 +64,12 @@ opt-level = "s"
 [profile.release.package.wgpu-core]
 opt-level = "s"
 [profile.release.package.zenui-css]
+opt-level = "s"
+[profile.release.package.zenui-css-ir]
+opt-level = "s"
+[profile.release.package.zenui-css-value-parse]
+opt-level = "s"
+[profile.release.package.zenui-css-parse]
 opt-level = "s"
 [profile.release.package.zenui-shadcn]
 opt-level = "s"

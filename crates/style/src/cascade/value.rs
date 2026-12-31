@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
-use zenui_css::parser::{ParsedDeclaration, parse_inline_style};
-use zenui_css::value::{
+use zenui_css_value_parse::parser::{ParsedDeclaration, parse_inline_style};
+use zenui_css_value_parse::value::{
     CssColor, CssValue, CssWideKeyword, SystemColor, Unit, canonicalize_raw_tokens,
     lookup_named_color_index, named_color_by_index,
 };
@@ -668,7 +668,7 @@ fn is_color_only_property(prop: StandardProperty) -> bool {
 }
 
 impl Value {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn try_from_css_with_raw(
         css: &CssValue,
         raw_value: Option<&str>,
@@ -681,7 +681,7 @@ impl Value {
     /// # Errors
     ///
     /// 遇到非 `calc()` 数值上的 `NaN` / `±∞` 或复杂值驻留池满时返回 [`DeclInternError`]。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn try_from_css(css: &CssValue) -> Result<Self, DeclInternError> {
         PreparedValue::prepare_css(css)?.commit_single()
     }
@@ -930,7 +930,7 @@ impl Decl {
     pub(crate) fn commit_prepared_sheet_batch(
         prepared: Vec<PreparedDecl>,
         extra_custom_props: &[&str],
-        staged_compounds: &[zenui_css::selector::CompoundSelector],
+        staged_compounds: &[zenui_css_value_parse::selector::CompoundSelector],
     ) -> Result<CommittedSheetBatch, super::sheet::SheetParseError> {
         let needs_prop_lock = !extra_custom_props.is_empty()
             || prepared
@@ -1033,7 +1033,7 @@ impl Decl {
     pub(crate) fn commit_decoded_blob_tables(
         custom_names: &[&str],
         pool_entries: Vec<StagedBlobPoolEntry>,
-        compounds: &[zenui_css::selector::CompoundSelector],
+        compounds: &[zenui_css_value_parse::selector::CompoundSelector],
     ) -> Result<CommittedBlobTables, super::sheet::SheetParseError> {
         let mut prop_guard = (!custom_names.is_empty()).then(PropInternerBatchGuard::lock);
         if let Some(ref guard) = prop_guard {
@@ -1093,7 +1093,7 @@ impl Decl {
     /// # Errors
     ///
     /// 属性未收录、驻留容量超限，或遇到非 `calc()` 数值上的 `NaN` / `±∞` 时返回 [`DeclInternError`]。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn try_from_parsed(decl: &ParsedDeclaration) -> Result<Self, DeclInternError> {
         let prepared = Self::prepare_from_parsed(decl)?;
         let (mut decls, _) = Self::commit_prepared_batch(vec![prepared], &[])?;
@@ -1176,7 +1176,7 @@ fn value_pool_lock() -> &'static RwLock<ValuePool> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 fn value_pool_read() -> std::sync::RwLockReadGuard<'static, ValuePool> {
     value_pool_lock()
         .read()
@@ -1594,7 +1594,7 @@ impl PreparedValue {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     fn commit_single(self) -> Result<Value, DeclInternError> {
         match self {
             Self::Inline(v) => Ok(v),
@@ -1627,7 +1627,7 @@ fn intern_pool_entry_infallible(
     ValuePoolId(id)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 pub(crate) fn value_pool_contains_decl(property: &str, raw_value: &str) -> bool {
     let parsed = parse_inline_style(&format!("{property}: {raw_value}"))
         .expect("probe declaration must parse");
@@ -1641,7 +1641,7 @@ pub(crate) fn value_pool_contains_decl(property: &str, raw_value: &str) -> bool 
     value_pool_read().by_key.contains_key(&key)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 pub(crate) fn value_pool_contains_key_substring(needle: &str) -> bool {
     value_pool_read().by_key.keys().any(|k| k.contains(needle))
 }
@@ -1768,16 +1768,16 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
     }
     let clean = super::resolve_var::sanitize_css_nul(raw_value);
     let raw = clean.as_ref();
-    let tokens = zenui_css::lexer::tokenize_tolerant(raw);
-    let trimmed = zenui_css::lexer::trim_ws_tokens(&tokens);
-    zenui_css::lexer::normalize_token_slice(raw, trimmed)
+    let tokens = zenui_css_value_parse::lexer::tokenize_tolerant(raw);
+    let trimmed = zenui_css_value_parse::lexer::trim_ws_tokens(&tokens);
+    zenui_css_value_parse::lexer::normalize_token_slice(raw, trimmed)
 }
 
 /// 从已词法化的记号流判断自定义属性原文是否仅为单个 CSS 全局关键字记号（忽略首尾空白）。
 pub(super) fn parse_custom_css_wide_keyword_tokens(
-    tokens: &[zenui_css::lexer::SpannedToken],
+    tokens: &[zenui_css_value_parse::lexer::SpannedToken],
 ) -> Option<CascadeWideKeyword> {
-    use zenui_css::lexer::CssToken;
+    use zenui_css_value_parse::lexer::CssToken;
     let mut single: Option<&str> = None;
     for tok in tokens {
         match &tok.token {
@@ -1804,6 +1804,6 @@ pub(super) fn parse_custom_css_wide_keyword_tokens(
 
 /// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。
 pub(super) fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyword> {
-    let tokens = zenui_css::lexer::tokenize(raw).ok()?;
+    let tokens = zenui_css_value_parse::lexer::tokenize(raw).ok()?;
     parse_custom_css_wide_keyword_tokens(&tokens)
 }

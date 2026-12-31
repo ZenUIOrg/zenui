@@ -481,7 +481,7 @@ fn font_variation_table() -> std::sync::MutexGuard<'static, FontVariationTable> 
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod tests {
     use super::*;
     use crate::cascade::{

@@ -9,27 +9,72 @@
 use std::fmt;
 use std::sync::Arc;
 
-use zenui_css::at_rule::{
-    SupportsCondition, parse_container_query_list, parse_media_query_list,
-    parse_media_query_list_full_cascade, parse_supports_condition,
+#[cfg(feature = "runtime-css")]
+use zenui_css_parse::at_rule::{
+    parse_container_query_list, parse_media_query_list, parse_media_query_list_full_cascade,
+    parse_supports_condition,
 };
-use zenui_css::parser::{
-    ParsedDeclaration, ParsedRule, ParsedSheet, RuleCondition, parse_inline_style,
-    parse_inline_style_full_cascade_strict, parse_stylesheet,
-};
-use zenui_css::selector::{
-    CompoundSelector, PseudoClass, PseudoElement, SelectorList, SelectorProfile, SimpleSelector,
+#[cfg(feature = "runtime-css")]
+use zenui_css_parse::parser::parse_stylesheet;
+#[cfg(feature = "runtime-css")]
+use zenui_css_parse::selector::{
     parse_selector_list, parse_selector_list_restricted_with_nesting,
     parse_selector_list_unforgiving,
 };
-use zenui_css::value::CssValue;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::at_rule::SupportsCondition;
+use zenui_css_value_parse::parser::{ParsedDeclaration, RuleCondition};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::parser::{
+    ParsedRule, ParsedSheet, parse_inline_style, parse_inline_style_full_cascade_strict,
+};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::selector::SelectorProfile;
+use zenui_css_value_parse::selector::{
+    CompoundSelector, PseudoClass, PseudoElement, SelectorList, SimpleSelector,
+};
+use zenui_css_value_parse::value::CssValue;
 
-use super::capability_conditions::{check_property_rule, check_rule_condition};
+#[cfg(feature = "runtime-css")]
+use super::capability_conditions::check_property_rule;
+use super::capability_conditions::check_rule_condition;
 use super::capability_props::{
     check_full_cascade_property_and_value, full_cascade_property_status, standard_property_status,
 };
 use super::capability_values::check_property_value;
 use super::property::{PropertyId, StandardProperty};
+
+/// 在 `runtime-css` 或测试构建下保留完整能力门禁错误文案；在纯静态目标二进制中折叠为单一常量串，
+/// 以零语义妥协剔除数十 KiB `.rdata` 诊断文本体积。
+#[cfg(any(test, feature = "runtime-css"))]
+macro_rules! cap_reason {
+    ($msg:expr) => {
+        $msg
+    };
+}
+#[cfg(not(any(test, feature = "runtime-css")))]
+macro_rules! cap_reason {
+    ($msg:expr) => {
+        "unsupported in CURRENT"
+    };
+}
+
+/// 在 `runtime-css` 或测试构建下保留完整替代建议；在纯静态目标二进制中折叠为空串。
+#[cfg(any(test, feature = "runtime-css"))]
+macro_rules! cap_hint {
+    ($msg:expr) => {
+        $msg
+    };
+}
+#[cfg(not(any(test, feature = "runtime-css")))]
+macro_rules! cap_hint {
+    ($msg:expr) => {
+        ""
+    };
+}
+
+pub(crate) use cap_hint;
+pub(crate) use cap_reason;
 
 /// 单项能力在某档位下的准入状态。
 #[non_exhaustive]
@@ -205,8 +250,12 @@ impl CapabilityMatrix {
             | PseudoElement::Selection => CapabilityStatus::Supported,
             PseudoElement::Other(_) | PseudoElement::Slotted(_) | PseudoElement::Chained(_, _) => {
                 CapabilityStatus::Unsupported {
-                    reason: "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model",
-                    suggestion: "use an explicit child element or slot",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "only `::before`, `::after`, `::placeholder`, and `::selection` are in ZenUI's model"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "use an explicit child element or slot"
+                    ),
                 }
             }
         }
@@ -215,35 +264,51 @@ impl CapabilityMatrix {
     /// 按原始 CSS 属性名查询准入状态（始终校验单个合法 CSS 标识符且不驻留未知名称，
     /// 防止非法/未知属性名污染全局属性驻留表，并与 [`Self::check_declaration_css`] 保持一致）。
     pub fn property_name_status(self, property: &str) -> CapabilityStatus {
-        let Ok(tokens) = zenui_css::lexer::tokenize(property) else {
+        let Ok(tokens) = zenui_css_value_parse::lexer::tokenize(property) else {
             return CapabilityStatus::Unsupported {
-                reason: "invalid CSS property name",
-                suggestion: "provide a single valid CSS property identifier",
+                reason: crate::cascade::capability::cap_reason!("invalid CSS property name"),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "provide a single valid CSS property identifier"
+                ),
             };
         };
         let [tok] = tokens.as_slice() else {
             return CapabilityStatus::Unsupported {
-                reason: "CSS property name must be a single identifier",
-                suggestion: "provide a single valid CSS property identifier without whitespace or delimiters",
+                reason: crate::cascade::capability::cap_reason!(
+                    "CSS property name must be a single identifier"
+                ),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "provide a single valid CSS property identifier without whitespace or delimiters"
+                ),
             };
         };
-        let zenui_css::lexer::CssToken::Ident(decoded) = &tok.token else {
+        let zenui_css_value_parse::lexer::CssToken::Ident(decoded) = &tok.token else {
             return CapabilityStatus::Unsupported {
-                reason: "invalid CSS property name",
-                suggestion: "provide a single valid CSS property identifier",
+                reason: crate::cascade::capability::cap_reason!("invalid CSS property name"),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "provide a single valid CSS property identifier"
+                ),
             };
         };
         if decoded == "--" {
             return CapabilityStatus::Unsupported {
-                reason: "bare `--` is not a valid custom property name",
-                suggestion: "use a custom property name with at least one character after `--`",
+                reason: crate::cascade::capability::cap_reason!(
+                    "bare `--` is not a valid custom property name"
+                ),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "use a custom property name with at least one character after `--`"
+                ),
             };
         }
         if PropertyId::is_valid_custom_name(decoded) {
             if decoded.len() > super::property::MAX_INTERNED_NAME_BYTES {
                 return CapabilityStatus::Unsupported {
-                    reason: "custom property name exceeds maximum byte length (1024 bytes)",
-                    suggestion: "shorten the custom property name within ZenUI's size limits",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "custom property name exceeds maximum byte length (1024 bytes)"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "shorten the custom property name within ZenUI's size limits"
+                    ),
                 };
             }
             return CapabilityStatus::Supported;
@@ -259,8 +324,10 @@ impl CapabilityMatrix {
                 CapabilityProfile::FullCascade => full_cascade_property_status(std_prop),
             },
             None => CapabilityStatus::Unsupported {
-                reason: "unknown CSS property",
-                suggestion: "check the property spelling or use a `--custom` property",
+                reason: crate::cascade::capability::cap_reason!("unknown CSS property"),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "check the property spelling or use a `--custom` property"
+                ),
             },
         }
     }
@@ -275,6 +342,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 条件文本语法非法时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn evaluate_supports_css(self, condition: &str) -> Result<bool, CapabilityError> {
         let sel_profile = match self.profile {
             CapabilityProfile::Current => SelectorProfile::Restricted,
@@ -284,8 +352,8 @@ impl CapabilityMatrix {
             CapabilityError::new(
                 condition,
                 CapabilityStatus::Unsupported {
-                    reason: "invalid `@supports` condition",
-                    suggestion: "provide a valid CSS declaration or `@supports` query such as `(display: flex)`",
+                    reason: crate::cascade::capability::cap_reason!("invalid `@supports` condition"),
+                    suggestion: crate::cascade::capability::cap_hint!("provide a valid CSS declaration or `@supports` query such as `(display: flex)`"),
                 },
             )
         })?;
@@ -301,13 +369,16 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 属性名非法、声明解析失败、包含多条声明/非法 `!important` 或超出能力矩阵范围时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn check_declaration_css(self, property: &str, value: &str) -> Result<(), CapabilityError> {
-        let prop_tokens = zenui_css::lexer::tokenize(property).map_err(|_| {
+        let prop_tokens = zenui_css_value_parse::lexer::tokenize(property).map_err(|_| {
             CapabilityError::new(
                 property,
                 CapabilityStatus::Unsupported {
-                    reason: "invalid CSS property name",
-                    suggestion: "provide a single valid CSS property identifier",
+                    reason: crate::cascade::capability::cap_reason!("invalid CSS property name"),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "provide a single valid CSS property identifier"
+                    ),
                 },
             )
         })?;
@@ -315,17 +386,25 @@ impl CapabilityMatrix {
             return Err(CapabilityError::new(
                 property,
                 CapabilityStatus::Unsupported {
-                    reason: "CSS property name must be a single identifier",
-                    suggestion: "provide a single valid CSS property identifier without whitespace or delimiters",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "CSS property name must be a single identifier"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "provide a single valid CSS property identifier without whitespace or delimiters"
+                    ),
                 },
             ));
         };
-        let zenui_css::lexer::CssToken::Ident(decoded_prop) = &prop_tok.token else {
+        let zenui_css_value_parse::lexer::CssToken::Ident(decoded_prop) = &prop_tok.token else {
             return Err(CapabilityError::new(
                 property,
                 CapabilityStatus::Unsupported {
-                    reason: "CSS property name must be a single identifier",
-                    suggestion: "provide a single valid CSS property identifier",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "CSS property name must be a single identifier"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "provide a single valid CSS property identifier"
+                    ),
                 },
             ));
         };
@@ -333,17 +412,25 @@ impl CapabilityMatrix {
             return Err(CapabilityError::new(
                 property,
                 CapabilityStatus::Unsupported {
-                    reason: "bare `--` is not a valid custom property name",
-                    suggestion: "use a custom property name with at least one character after `--`",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "bare `--` is not a valid custom property name"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "use a custom property name with at least one character after `--`"
+                    ),
                 },
             ));
         }
-        if zenui_css::lexer::has_top_level_semicolon(value) {
+        if zenui_css_value_parse::lexer::has_top_level_semicolon(value) {
             return Err(CapabilityError::new(
                 format!("{property}: {value}"),
                 CapabilityStatus::Unsupported {
-                    reason: "declaration value cannot contain a top-level `;`",
-                    suggestion: "provide a single valid CSS value without embedded `;`",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "declaration value cannot contain a top-level `;`"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "provide a single valid CSS value without embedded `;`"
+                    ),
                 },
             ));
         }
@@ -360,8 +447,10 @@ impl CapabilityMatrix {
             CapabilityError::new(
                 text.clone(),
                 CapabilityStatus::Unsupported {
-                    reason: "malformed CSS declaration",
-                    suggestion: "check the CSS property and value syntax",
+                    reason: crate::cascade::capability::cap_reason!("malformed CSS declaration"),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "check the CSS property and value syntax"
+                    ),
                 },
             )
         })?;
@@ -369,13 +458,20 @@ impl CapabilityMatrix {
             || !parsed[0].property.eq_ignore_ascii_case(decoded_prop)
             || parsed[0].important
             || (!decoded_prop.starts_with("--")
-                && matches!(parsed[0].value, zenui_css::value::CssValue::Empty))
+                && matches!(
+                    parsed[0].value,
+                    zenui_css_value_parse::value::CssValue::Empty
+                ))
         {
             return Err(CapabilityError::new(
                 text,
                 CapabilityStatus::Unsupported {
-                    reason: "declaration must contain exactly one valid CSS property value",
-                    suggestion: "provide a single valid CSS value without embedded `;` or `!important`",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "declaration must contain exactly one valid CSS property value"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "provide a single valid CSS value without embedded `;` or `!important`"
+                    ),
                 },
             ));
         }
@@ -397,6 +493,7 @@ impl CapabilityMatrix {
     }
 
     /// 单源校验 `@keyframes` 停点内的单条声明（统一解析、下沉、`Resolve` 与二进制水合门禁）。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_keyframe_declaration(
         self,
         property: &str,
@@ -416,6 +513,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 声明解析失败或任一声明超出当前能力矩阵范围时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn check_inline_style_css(self, input: &str) -> Result<(), CapabilityError> {
         let decls = match self.profile {
             CapabilityProfile::FullCascade => parse_inline_style_full_cascade_strict(input),
@@ -425,8 +523,10 @@ impl CapabilityMatrix {
             CapabilityError::new(
                 input,
                 CapabilityStatus::Unsupported {
-                    reason: "malformed inline CSS style",
-                    suggestion: "check the inline CSS property and value syntax",
+                    reason: crate::cascade::capability::cap_reason!("malformed inline CSS style"),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "check the inline CSS property and value syntax"
+                    ),
                 },
             )
         })?;
@@ -444,6 +544,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 选择器语法非法或包含超出当前矩阵的结构/元素/伪元素/伪类时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn check_selector_css(
         self,
         selector: &str,
@@ -465,8 +566,12 @@ impl CapabilityMatrix {
             CapabilityError::new(
                 selector,
                 CapabilityStatus::Unsupported {
-                    reason: "unsupported or malformed CSS selector",
-                    suggestion: "use a valid ZenUI selector syntax",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "unsupported or malformed CSS selector"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "use a valid ZenUI selector syntax"
+                    ),
                 },
             )
         })?;
@@ -491,6 +596,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 选择器语法非法或包含超出当前矩阵的结构/元素/属性/伪类/伪元素时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn check_lowered_selector_css(self, selector: &str) -> Result<(), CapabilityError> {
         let list = match self.profile {
             CapabilityProfile::Current => {
@@ -504,8 +610,12 @@ impl CapabilityMatrix {
             CapabilityError::new(
                 selector,
                 CapabilityStatus::Unsupported {
-                    reason: "unsupported or malformed CSS selector",
-                    suggestion: "use a valid ZenUI selector syntax",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "unsupported or malformed CSS selector"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "use a valid ZenUI selector syntax"
+                    ),
                 },
             )
         })?;
@@ -518,13 +628,18 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn check_media_query_css(self, query: &str) -> Result<(), CapabilityError> {
         let err = || {
             CapabilityError::new(
                 query,
                 CapabilityStatus::Unsupported {
-                    reason: "unsupported or malformed `@media` query",
-                    suggestion: "use supported `@media` range or preference features",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "unsupported or malformed `@media` query"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "use supported `@media` range or preference features"
+                    ),
                 },
             )
         };
@@ -544,13 +659,18 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 查询语法非法或超出当前矩阵范围时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn check_container_query_css(self, query: &str) -> Result<(), CapabilityError> {
         let cq = parse_container_query_list(query, SelectorProfile::FullCascade).map_err(|_| {
             CapabilityError::new(
                 query,
                 CapabilityStatus::Unsupported {
-                    reason: "unsupported or malformed `@container` query",
-                    suggestion: "use a supported width/inline-size `@container` query",
+                    reason: crate::cascade::capability::cap_reason!(
+                        "unsupported or malformed `@container` query"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "use a supported width/inline-size `@container` query"
+                    ),
                 },
             )
         })?;
@@ -562,6 +682,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 样式表解析失败或任一活动规则违反当前矩阵时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn check_stylesheet_css(self, css: &str) -> Result<(), CapabilityError> {
         let profile = match self.profile {
             CapabilityProfile::Current => SelectorProfile::Restricted,
@@ -571,8 +692,10 @@ impl CapabilityMatrix {
             CapabilityError::new(
                 css,
                 CapabilityStatus::Unsupported {
-                    reason: "malformed CSS stylesheet",
-                    suggestion: "check the stylesheet syntax against ZenUI's CSS grammar",
+                    reason: crate::cascade::capability::cap_reason!("malformed CSS stylesheet"),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "check the stylesheet syntax against ZenUI's CSS grammar"
+                    ),
                 },
             )
         })?;
@@ -580,13 +703,14 @@ impl CapabilityMatrix {
     }
 
     /// 按当前能力矩阵在展开期静态求值 `@supports` 单条声明叶子。
+    #[cfg(feature = "runtime-css")]
     pub(super) fn evaluate_supports_current_decl(self, prop: &str, val: &str) -> bool {
         // 超出名称上限的属性名（以及超出值上限的自定义属性）在 `check_decl_deterministic_intern_limits`
         // 中必然失败，在转义拼接与词法分析前短路以防伪造载荷放大；标准属性仍保留空白折叠后的长列表解析。
         if prop.len() > super::property::MAX_INTERNED_NAME_BYTES {
             return false;
         }
-        let val_trimmed = zenui_css::lexer::trim_css_ascii_ws(val);
+        let val_trimmed = zenui_css_value_parse::lexer::trim_css_ascii_ws(val);
         if prop.starts_with("--")
             && val_trimmed.len() > super::value::MAX_INTERNED_VALUE_BYTES.saturating_add(64)
         {
@@ -594,7 +718,7 @@ impl CapabilityMatrix {
         }
         // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
         // 任何非尾部 `!important` 的顶层 `!`（如 `! bogus`、`!important bogus`）都会在 `parse_inline_style` 阶段失败。
-        let escaped_prop = zenui_css::at_rule::escape_css_ident(prop);
+        let escaped_prop = zenui_css_value_parse::at_rule::escape_css_ident(prop);
         // 自定义属性保留 `val_trimmed` 紧邻冒号形态，避免人为插入空格改变空值边界。
         let text = if prop.starts_with("--") {
             format!("{escaped_prop}:{val_trimmed}")
@@ -608,6 +732,7 @@ impl CapabilityMatrix {
     }
 
     /// 按当前能力矩阵在展开期静态求值 `@supports selector(...)` 叶子。
+    #[cfg(feature = "runtime-css")]
     pub(super) fn evaluate_supports_current_selector(self, sel: &str) -> bool {
         let Ok(list) = parse_selector_list(sel, SelectorProfile::Restricted) else {
             return false;
@@ -617,6 +742,7 @@ impl CapabilityMatrix {
     }
 
     /// 按当前能力矩阵在展开期静态求值 `@supports` 条件。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn evaluate_supports(self, cond: &SupportsCondition) -> bool {
         if self.profile == CapabilityProfile::FullCascade {
             return super::matcher_conditions::eval_supports_condition(cond, self);
@@ -629,6 +755,7 @@ impl CapabilityMatrix {
 
     /// 带叶子结果缓存与预算感知的显式迭代 `CURRENT` `@supports` 静态求值，
     /// 在每个未缓存叶子词法化与写缓存前向 `BlobReader` 核验瞬时峰值与哈希表扩容预算。
+    #[cfg(feature = "runtime-css")]
     pub(super) fn evaluate_supports_current_cached<'a>(
         self,
         r: &mut super::blob_codec::BlobReader<'_>,
@@ -743,21 +870,24 @@ impl CapabilityMatrix {
                         property,
                         CapabilityStatus::Unsupported {
                             reason,
-                            suggestion: "shorten the custom property name or value within ZenUI's size limits",
+                            suggestion: crate::cascade::capability::cap_hint!("shorten the custom property name or value within ZenUI's size limits"),
                         },
                     )
                 })?;
-            zenui_css::value::validate_declaration_value_str(raw_value, false, true).map_err(
-                |_| {
+            zenui_css_value_parse::value::validate_declaration_value_str(raw_value, false, true)
+                .map_err(|_| {
                     CapabilityError::new(
                         property,
                         CapabilityStatus::Unsupported {
-                            reason: "malformed `var()` or `attr()` inside custom property value",
-                            suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "malformed `var()` or `attr()` inside custom property value"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "ensure every nested `var()` and `attr()` has valid syntax"
+                            ),
                         },
                     )
-                },
-            )?;
+                })?;
             return Ok(());
         }
         let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -769,8 +899,10 @@ impl CapabilityMatrix {
             return Err(CapabilityError::new(
                 property,
                 CapabilityStatus::Unsupported {
-                    reason: "unknown CSS property",
-                    suggestion: "check the property spelling or use a `--custom` property",
+                    reason: crate::cascade::capability::cap_reason!("unknown CSS property"),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "check the property spelling or use a `--custom` property"
+                    ),
                 },
             ));
         };
@@ -790,7 +922,9 @@ impl CapabilityMatrix {
                 property,
                 CapabilityStatus::Unsupported {
                     reason,
-                    suggestion: "shorten the declaration value within ZenUI's size limits",
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "shorten the declaration value within ZenUI's size limits"
+                    ),
                 },
             )
         })
@@ -827,6 +961,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 包含未支持或延后实现的选择器结构/伪元素/伪类时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_selector_list(self, list: &SelectorList) -> Result<(), CapabilityError> {
         self.check_selector_list_with_mode(list, SelectorCheckMode::Strict)
     }
@@ -856,6 +991,7 @@ impl CapabilityMatrix {
     ///
     /// 在 [`CapabilityProfile::FullCascade`] 下始终返回 `true`。S01 展开期与下沉期
     /// 必须跳过返回 `false` 的规则，确保静态不成立的 `@supports` 分支不会被应用。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn rule_supports_active(self, rule: &ParsedRule) -> bool {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return true;
@@ -880,6 +1016,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 活动规则内任一条件、选择器或声明不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_rule_with_selector_mode(
         self,
         rule: &ParsedRule,
@@ -958,6 +1095,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 任一活动规则不满足当前能力矩阵时返回第一条 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_and_prune_sheet(
         self,
         sheet: &mut ParsedSheet,
@@ -967,6 +1105,7 @@ impl CapabilityMatrix {
 
     /// 按指定 [`SelectorCheckMode`] 静态裁剪并校验样式表能力门禁（不把单表关系复合容量上限折叠为 `CapabilityError`，
     /// 使样式表构造器在后续暂存阶段统一返回 [`super::sheet::SheetParseError::RelationCapacity`]）。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_and_prune_sheet_with_selector_mode(
         self,
         sheet: &mut ParsedSheet,
@@ -985,6 +1124,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 任一活动规则不满足当前能力矩阵或单表关系复合总数超限时返回第一条 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_sheet(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return super::capability_props::check_full_cascade_sheet_resource_limits(sheet, true);
@@ -993,6 +1133,7 @@ impl CapabilityMatrix {
         self.check_sheet_relation_capacity(sheet)
     }
 
+    #[cfg(feature = "runtime-css")]
     fn check_sheet_capabilities(
         self,
         sheet: &ParsedSheet,
@@ -1010,6 +1151,7 @@ impl CapabilityMatrix {
         Ok(())
     }
 
+    #[cfg(feature = "runtime-css")]
     fn check_sheet_relation_capacity(self, sheet: &ParsedSheet) -> Result<(), CapabilityError> {
         let mut staged_relations = super::deps::StagedRelationCompounds::default();
         for rule in &sheet.rules {
@@ -1030,8 +1172,8 @@ impl CapabilityMatrix {
                         CapabilityError::new(
                             "stylesheet",
                             CapabilityStatus::Unsupported {
-                                reason: "stylesheet exceeds maximum unique relation compound count (4096)",
-                                suggestion: "reduce the number of distinct relation selector compounds in the stylesheet",
+                                reason: crate::cascade::capability::cap_reason!("stylesheet exceeds maximum unique relation compound count (4096)"),
+                                suggestion: crate::cascade::capability::cap_hint!("reduce the number of distinct relation selector compounds in the stylesheet"),
                             },
                         )
                     })?;
@@ -1076,8 +1218,12 @@ pub(super) fn layer_unsupported_error() -> CapabilityError {
     CapabilityError::new(
         "@layer",
         CapabilityStatus::Unsupported {
-            reason: "`@layer` cascade layers require the full cascade profile",
-            suggestion: "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`",
+            reason: crate::cascade::capability::cap_reason!(
+                "`@layer` cascade layers require the full cascade profile"
+            ),
+            suggestion: crate::cascade::capability::cap_hint!(
+                "use `CapabilityMatrix::FULL_CASCADE` or omit `@layer` under `CapabilityMatrix::CURRENT`"
+            ),
         },
     )
 }
@@ -1086,8 +1232,12 @@ pub(super) fn dynamic_container_type_error(prop: StandardProperty) -> Capability
     CapabilityError::new(
         prop.css_name(),
         CapabilityStatus::Unsupported {
-            reason: "`container-type` cannot be declared conditionally because container queries require a static containment graph",
-            suggestion: "declare `container-type` unconditionally on the element; only `container-name` or descendant styles may vary under conditions",
+            reason: crate::cascade::capability::cap_reason!(
+                "`container-type` cannot be declared conditionally because container queries require a static containment graph"
+            ),
+            suggestion: crate::cascade::capability::cap_hint!(
+                "declare `container-type` unconditionally on the element; only `container-name` or descendant styles may vary under conditions"
+            ),
         },
     )
 }
@@ -1096,8 +1246,12 @@ pub(super) fn content_requires_generated_pseudo_error() -> CapabilityError {
     CapabilityError::new(
         "content",
         CapabilityStatus::Unsupported {
-            reason: "`content` is only supported on `::before` and `::after` generated pseudo-elements under `CapabilityMatrix::CURRENT`",
-            suggestion: "declare `content` inside a `::before` or `::after` rule (or use Tailwind `before:content-[...]` / `after:content-[...]`)",
+            reason: crate::cascade::capability::cap_reason!(
+                "`content` is only supported on `::before` and `::after` generated pseudo-elements under `CapabilityMatrix::CURRENT`"
+            ),
+            suggestion: crate::cascade::capability::cap_hint!(
+                "declare `content` inside a `::before` or `::after` rule (or use Tailwind `before:content-[...]` / `after:content-[...]`)"
+            ),
         },
     )
 }

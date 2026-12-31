@@ -407,6 +407,7 @@ fn lower_intrinsic(
     let mut part_ctx: Option<TokenStream> = None;
     let mut class_styles = None;
     let mut css_styles: Vec<(String, TokenStream)> = Vec::new();
+    let mut leading_static_style_blobs: Vec<TokenStream> = Vec::new();
     let mut raw_style: Option<TokenStream> = None;
     let mut class_seen = false;
     let mut style_names = Vec::new();
@@ -474,8 +475,20 @@ fn lower_intrinsic(
                     ));
                 }
                 style_names.push(key.clone());
-                let val = lower_general_css_style(prop_name, attribute, root)?;
-                css_styles.push((prop_name.to_owned(), val));
+                match lower_general_css_style(prop_name, attribute, root)? {
+                    LoweredCssStyle::StaticBlob(blob_expr) if css_styles.is_empty() => {
+                        if let Some(expr) = blob_expr {
+                            leading_static_style_blobs.push(expr);
+                        }
+                    }
+                    LoweredCssStyle::StaticBlob(_) => {
+                        let lit = literal_string(attribute).expect("static blob came from literal");
+                        css_styles.push((prop_name.to_owned(), quote! { #lit }));
+                    }
+                    LoweredCssStyle::DynamicExpr(val) => {
+                        css_styles.push((prop_name.to_owned(), val));
+                    }
+                }
                 continue;
             }
             if key.starts_with("on:") {
@@ -516,12 +529,14 @@ fn lower_intrinsic(
     } else {
         node
     };
-    let node = if let Some(inline_expr) = &raw_style {
+    let mut node = if let Some(inline_expr) = &raw_style {
         quote! { #root::view::PlanNode::with_inline_decls_result(#node, #inline_expr) }
     } else {
         node
     };
-    let mut node = node;
+    for blob_expr in &leading_static_style_blobs {
+        node = quote! { #root::view::PlanNode::with_inline_decls_result(#node, #blob_expr) };
+    }
     for (prop_name, val_expr) in &css_styles {
         node = quote! { #root::view::PlanNode::with_css_style(#node, #prop_name, #val_expr) };
     }
@@ -613,12 +628,19 @@ fn intrinsic_tokens(intrinsic: Intrinsic, root: &syn::Path) -> TokenStream {
     quote! { #root::style::vocabulary::Intrinsic::#variant }
 }
 
-/// 把通用 `style:--<custom>` 或任意受支持 CSS 属性 `style:<prop>` 降级为静态/响应式 CSS 值。
+enum LoweredCssStyle {
+    /// 编译期已校验并编码为 `ZCI1` 载荷的静态字面量（空/纯空白为 `None`）。
+    StaticBlob(Option<TokenStream>),
+    /// 运行期类型化或响应式表达式。
+    DynamicExpr(TokenStream),
+}
+
+/// 把通用 `style:--<custom>` 或任意受支持 CSS 属性 `style:<prop>` 降级为编译期 `ZCI1` 或响应式 CSS 值。
 fn lower_general_css_style(
     prop_name: &str,
     attribute: &rstml::node::KeyedAttribute,
     root: &syn::Path,
-) -> syn::Result<TokenStream> {
+) -> syn::Result<LoweredCssStyle> {
     let status = zenui_style::cascade::CapabilityMatrix::CURRENT.property_name_status(prop_name);
     if !matches!(status, zenui_style::cascade::CapabilityStatus::Supported) {
         return Err(syn::Error::new_spanned(
@@ -627,20 +649,23 @@ fn lower_general_css_style(
         ));
     }
     if let Some(literal) = literal_string(attribute) {
-        if !literal.trim().is_empty() {
-            zenui_style::cascade::InlineDecl::parse_single_property(
-                prop_name,
-                &literal,
-                zenui_style::cascade::CapabilityMatrix::CURRENT,
-            )
-            .map_err(|err| {
-                syn::Error::new_spanned(
-                    attribute,
-                    format!("invalid CSS value for `style:{prop_name}`: {err}"),
-                )
-            })?;
+        if literal.trim().is_empty() {
+            return Ok(LoweredCssStyle::StaticBlob(None));
         }
-        return Ok(quote! { #literal });
+        let parsed = zenui_style::cascade::InlineDecl::parse_single_property(
+            prop_name,
+            &literal,
+            zenui_style::cascade::CapabilityMatrix::CURRENT,
+        )
+        .map_err(|err| {
+            syn::Error::new_spanned(
+                attribute,
+                format!("invalid CSS value for `style:{prop_name}`: {err}"),
+            )
+        })?;
+        return Ok(LoweredCssStyle::StaticBlob(Some(
+            inline_style::emit_inline_decls_blob(&parsed, root, attribute.span()),
+        )));
     }
     let expr = unbraced(expression(attribute)?);
     if let Some(kind) = literal_kind(expr) {
@@ -652,7 +677,9 @@ fn lower_general_css_style(
         ));
     }
     let value = data_position(expr, root)?;
-    Ok(quote_spanned! {expr.span()=> #value })
+    Ok(LoweredCssStyle::DynamicExpr(
+        quote_spanned! {expr.span()=> #value },
+    ))
 }
 
 /// 识别字面量（含一元负号、括号与宏分组），返回面向用户的字面量种类。
@@ -870,10 +897,19 @@ fn lower_component(
                 ));
             }
             style_names.push(key_text.clone());
-            let val = lower_general_css_style(prop_name, attribute, root)?;
-            override_ops.push(quote_spanned! {attribute.span()=>
-                .css_style(#prop_name, #val)
-            });
+            match lower_general_css_style(prop_name, attribute, root)? {
+                LoweredCssStyle::StaticBlob(Some(inline_expr)) => {
+                    override_ops.push(quote_spanned! {attribute.span()=>
+                        .inline_decls_result(#inline_expr)
+                    });
+                }
+                LoweredCssStyle::StaticBlob(None) => {}
+                LoweredCssStyle::DynamicExpr(val) => {
+                    override_ops.push(quote_spanned! {attribute.span()=>
+                        .css_style(#prop_name, #val)
+                    });
+                }
+            }
             continue;
         }
         // 与 Rust prop 标识符语法完全正交的元素级属性（`aria:*`、`data:*`、`on:*`、

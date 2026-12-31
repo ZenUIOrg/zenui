@@ -2,8 +2,8 @@ use super::*;
 
 #[test]
 fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
-    use zenui_css::parser::{parse_inline_style, parse_stylesheet};
-    use zenui_css::selector::SelectorProfile;
+    use zenui_css_parse::parser::{parse_inline_style, parse_stylesheet};
+    use zenui_css_parse::selector::SelectorProfile;
 
     let check_decl = |css: &str| {
         let decl = &parse_inline_style(css).unwrap()[0];
@@ -173,9 +173,9 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
 
     // 事务性自定义属性驻留、剪枝后 hooks 同步、`container` 简写、
     // `transition-property` 列表、`box-shadow` 连续长度、无单位 0 拒绝与单选择器 `@supports`。
-    let nan_custom = zenui_css::parser::ParsedDeclaration {
+    let nan_custom = zenui_css_parse::parser::ParsedDeclaration {
         property: "--poison-nan-txn".to_owned(),
-        value: zenui_css::value::CssValue::Number(f64::NAN),
+        value: zenui_css_parse::value::CssValue::Number(f64::NAN),
         raw_value: "NaN".to_owned(),
         important: false,
     };
@@ -257,15 +257,17 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     assert!(check_decl("box-shadow: 2px 4px red").is_ok());
 
     // `@supports selector(...)` 仅接受单个复杂选择器（拒绝逗号列表）。
-    let multi_sel_sup = zenui_css::at_rule::parse_supports_condition(
+    let multi_sel_sup = zenui_css_parse::at_rule::parse_supports_condition(
         "selector(.a, .b)",
         SelectorProfile::Restricted,
     )
     .unwrap();
     assert!(!CapabilityMatrix::CURRENT.evaluate_supports(&multi_sel_sup));
-    let single_sel_sup =
-        zenui_css::at_rule::parse_supports_condition("selector(.a)", SelectorProfile::Restricted)
-            .unwrap();
+    let single_sel_sup = zenui_css_parse::at_rule::parse_supports_condition(
+        "selector(.a)",
+        SelectorProfile::Restricted,
+    )
+    .unwrap();
     assert!(CapabilityMatrix::CURRENT.evaluate_supports(&single_sel_sup));
 
     // 标准简写 `font`/`list-style`/`border-inline-start` 可驻留为 `Decl`，且
@@ -298,8 +300,9 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     // 注释分隔 `@supports` 边界、`(not: flex)`、`!important`、`text-wrap: auto`、
     // `text-decoration-line` / `outline-style` 精确分级与 `outline-color: auto`。
     let eval_sup = |raw: &str| {
-        let c = zenui_css::at_rule::parse_supports_condition(raw, SelectorProfile::Restricted)
-            .unwrap_or_else(|e| panic!("failed to parse @supports `{raw}`: {e}"));
+        let c =
+            zenui_css_parse::at_rule::parse_supports_condition(raw, SelectorProfile::Restricted)
+                .unwrap_or_else(|e| panic!("failed to parse @supports `{raw}`: {e}"));
         CapabilityMatrix::CURRENT.evaluate_supports(&c)
     };
     assert!(!eval_sup("(display: fl/*x*/ex)"));
@@ -380,10 +383,10 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
     // 以及多值/简写非法项优先返回 `Unsupported`。
     assert!(!eval_sup("selector(.\\\na)"));
     assert!(!eval_sup("(container-name: \\\na)"));
-    let synthetic_bare = zenui_css::parser::ParsedDeclaration {
+    let synthetic_bare = zenui_css_parse::parser::ParsedDeclaration {
         property: "--".to_owned(),
         raw_value: "1".to_owned(),
-        value: zenui_css::value::CssValue::Number(1.0),
+        value: zenui_css_parse::value::CssValue::Number(1.0),
         important: false,
     };
     assert!(matches!(
@@ -482,8 +485,8 @@ fn capability_matrix_enforces_calc_timing_container_and_nested_at_rules() {
 
 #[test]
 fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
-    use zenui_css::parser::parse_inline_style;
-    use zenui_css::value::{CalcExpr, CssValue, parse_value};
+    use zenui_css_parse::parser::parse_inline_style;
+    use zenui_css_parse::value::{CalcExpr, CssValue, parse_value};
 
     // 1. 保留自定义属性与 `var()` 回退值中的记号邻接/空白边界（避免 `1px+2px` 与 `1px + 2px` 在驻留池合流）。
     let calc_unspaced =
@@ -537,12 +540,12 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
         Some("1px + 2px")
     );
     assert_eq!(
-        zenui_css::lexer::tokenize(&custom_commented.value.raw_custom_text().unwrap())
+        zenui_css_parse::lexer::tokenize(&custom_commented.value.raw_custom_text().unwrap())
             .unwrap()
             .into_iter()
             .map(|t| t.token)
             .collect::<Vec<_>>(),
-        zenui_css::lexer::tokenize("1px+2px")
+        zenui_css_parse::lexer::tokenize("1px+2px")
             .unwrap()
             .into_iter()
             .map(|t| t.token)
@@ -556,12 +559,12 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
         .is_err()
     );
     assert_eq!(
-        zenui_css::lexer::tokenize(&custom_unspaced.value.raw_custom_text().unwrap())
+        zenui_css_parse::lexer::tokenize(&custom_unspaced.value.raw_custom_text().unwrap())
             .unwrap()
             .into_iter()
             .map(|t| t.token)
             .collect::<Vec<_>>(),
-        zenui_css::lexer::tokenize("1px+2px")
+        zenui_css_parse::lexer::tokenize("1px+2px")
             .unwrap()
             .into_iter()
             .map(|t| t.token)
@@ -664,10 +667,10 @@ fn preserves_whitespace_boundaries_and_closes_capability_gaps() {
 
 #[test]
 fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
-    use zenui_css::at_rule::parse_supports_condition;
-    use zenui_css::parser::parse_inline_style;
-    use zenui_css::selector::SelectorProfile;
-    use zenui_css::value::CssValue;
+    use zenui_css_parse::at_rule::parse_supports_condition;
+    use zenui_css_parse::parser::parse_inline_style;
+    use zenui_css_parse::selector::SelectorProfile;
+    use zenui_css_parse::value::CssValue;
 
     let check_decl = |css: &str| {
         let parsed = parse_inline_style(css).expect("declaration parses");
@@ -824,14 +827,14 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         CssValue::Percentage(f64::INFINITY),
         CssValue::Dimension {
             value: f64::INFINITY,
-            unit: zenui_css::value::Unit::Px,
+            unit: zenui_css_parse::value::Unit::Px,
         },
         CssValue::Ratio {
             numerator: f64::INFINITY,
             denominator: 1.0,
         },
         CssValue::List {
-            separator: zenui_css::value::ListSeparator::Space,
+            separator: zenui_css_parse::value::ListSeparator::Space,
             items: vec![CssValue::Number(f64::INFINITY)],
         },
     ] {
@@ -840,7 +843,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
             Err(DeclInternError::NonFiniteNumber)
         );
     }
-    let inf_custom = zenui_css::parser::ParsedDeclaration {
+    let inf_custom = zenui_css_parse::parser::ParsedDeclaration {
         property: "--poison-inf-txn".to_owned(),
         raw_value: "inf".to_owned(),
         value: CssValue::Number(f64::INFINITY),
@@ -1231,7 +1234,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     // `@supports` 中任意合法 `var()` 回退值与 `FULL_CASCADE` 下的 `calc(NaN)`。
     for sup_ok in ["(color: var(--x, @foo))", "(color: var(--x, {color:red;}))"] {
         let cond =
-            zenui_css::at_rule::parse_supports_condition(sup_ok, SelectorProfile::Restricted)
+            zenui_css_parse::at_rule::parse_supports_condition(sup_ok, SelectorProfile::Restricted)
                 .unwrap();
         assert!(CapabilityMatrix::CURRENT.evaluate_supports(&cond));
     }
@@ -1242,15 +1245,17 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
         "(opacity: calc(50% + 0.5))",
         "(opacity: calc(NaN))",
     ] {
-        let cond =
-            zenui_css::at_rule::parse_supports_condition(sup_false, SelectorProfile::Restricted)
-                .unwrap();
+        let cond = zenui_css_parse::at_rule::parse_supports_condition(
+            sup_false,
+            SelectorProfile::Restricted,
+        )
+        .unwrap();
         assert!(
             !CapabilityMatrix::CURRENT.evaluate_supports(&cond),
             "`{sup_false}` must evaluate false in CURRENT"
         );
     }
-    let nan_cond = zenui_css::at_rule::parse_supports_condition(
+    let nan_cond = zenui_css_parse::at_rule::parse_supports_condition(
         "(opacity: calc(NaN))",
         SelectorProfile::FullCascade,
     )
@@ -1305,7 +1310,7 @@ fn box_shadow_nfa_aspect_flex_integer_and_custom_raw_regressions() {
     assert_ne!(h2, h3);
     assert_eq!(
         r_up.value.to_css_value(),
-        zenui_css::value::parse_value("round(up, 10px, 2px)").unwrap()
+        zenui_css_parse::value::parse_value("round(up, 10px, 2px)").unwrap()
     );
 
     // `@property` 在 S01 CURRENT 下拒绝 3D 变换初值（Unsupported）并延后 2D `skew`/`matrix`（S03），

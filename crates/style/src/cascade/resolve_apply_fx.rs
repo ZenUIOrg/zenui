@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_f64, eval_angle_deg_f64, eval_css_qty, eval_length_px,
@@ -516,7 +516,7 @@ pub(crate) fn extract_font_family_name(item: &CssValue) -> String {
             if let Some(s) = super::value::extract_ident_text(other) {
                 s.into_owned()
             } else {
-                zenui_css::lexer::trim_css_ascii_ws(&serialize_css_value_raw(other))
+                zenui_css_value_parse::lexer::trim_css_ascii_ws(&serialize_css_value_raw(other))
                     .trim_matches('"')
                     .trim_matches('\'')
                     .to_owned()

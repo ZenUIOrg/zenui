@@ -22,8 +22,8 @@ use zenui_style::cascade::motion_ir::{
     MotionStyle, ResolvedAnimationLayer, TransitionBehaviorVal,
 };
 use zenui_style::cascade::{
-    CapabilityMatrix, CompiledSheet, ComputedStyle, DisplayVal, Environment, KeyframesDef,
-    StandardProperty, ViewportUseFlags, WrittenProperties,
+    ComputedStyle, DisplayVal, Environment, KeyframesDef, StandardProperty, ViewportUseFlags,
+    WrittenProperties,
 };
 
 use super::pseudo::PseudoSlot;
@@ -1215,34 +1215,43 @@ fn lookup_keyframe_with_builtins<'a>(
         .flatten()
 }
 
+const BUILTIN_FALLBACK_KEYFRAMES_ZCS1: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/builtin_fallback_keyframes.zcs1"));
+
 fn builtin_fallback_keyframes() -> &'static BTreeMap<String, KeyframesDef> {
     static FALLBACK: OnceLock<BTreeMap<String, KeyframesDef>> = OnceLock::new();
     FALLBACK.get_or_init(|| {
-        let sheet = CompiledSheet::parse_css(
-            "@keyframes spin { to { transform: rotate(360deg); } } \
-             @keyframes ping { 75%, 100% { transform: scale(2); opacity: 0; } } \
-             @keyframes pulse { 50% { opacity: 0.5; } } \
-             @keyframes bounce { \
-               0%, 100% { transform: translateY(-25%); animation-timing-function: cubic-bezier(0.8, 0, 1, 1); } \
-               50% { transform: none; animation-timing-function: cubic-bezier(0, 0, 0.2, 1); } \
-             } \
-             @keyframes enter { \
-               from { opacity: var(--tw-enter-opacity, 1); transform: translate(var(--tw-enter-translate-x, 0px), var(--tw-enter-translate-y, 0px)) scale(var(--tw-enter-scale, 1)) rotate(var(--tw-enter-rotate, 0deg)); } \
-             } \
-             @keyframes exit { \
-               to { opacity: var(--tw-exit-opacity, 1); transform: translate(var(--tw-exit-translate-x, 0px), var(--tw-exit-translate-y, 0px)) scale(var(--tw-exit-scale, 1)) rotate(var(--tw-exit-rotate, 0deg)); } \
-             } \
-             @keyframes accordion-down { from { height: 0px; } to { height: var(--accordion-panel-height, auto); } } \
-             @keyframes accordion-up { from { height: var(--accordion-panel-height, auto); } to { height: 0px; } } \
-             @keyframes caret-blink { 0%, 70%, 100% { opacity: 1; } 20%, 50% { opacity: 0; } } \
-             @keyframes tw-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }",
-            CapabilityMatrix::FULL_CASCADE,
-        )
-        .expect("builtin keyframes are valid CSS");
+        let sheet = zenui_style::cascade::decode_compiled_sheet(BUILTIN_FALLBACK_KEYFRAMES_ZCS1)
+            .expect("precompiled builtin fallback keyframes ZCS1 blob must hydrate cleanly");
         let mut map = BTreeMap::new();
         for kf in sheet.keyframes() {
             map.insert(kf.name.clone(), kf.clone());
         }
         map
     })
+}
+
+#[cfg(test)]
+mod builtin_keyframes_parity_tests {
+    use super::*;
+    use zenui_style::cascade::{CapabilityMatrix, CompiledSheet};
+
+    #[test]
+    fn precompiled_builtin_keyframes_match_live_current_parse_css() {
+        let live = CompiledSheet::parse_css(
+            super::super::builtin_css_sources::BUILTIN_FALLBACK_KEYFRAMES_CSS,
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("live CURRENT parse of builtin fallback keyframes");
+        let map = builtin_fallback_keyframes();
+        assert_eq!(map.len(), live.keyframes().len());
+        for kf in live.keyframes() {
+            assert_eq!(
+                map.get(&kf.name),
+                Some(kf),
+                "precompiled keyframe `{}` must match live parse",
+                kf.name
+            );
+        }
+    }
 }

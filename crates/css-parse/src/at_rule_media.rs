@@ -16,9 +16,9 @@ use crate::at_rule_tokens::{
 use crate::lexer::{
     CssToken, DelimKind, ParseError, SpannedToken, tokenize, tokenize_tolerant_checked,
 };
-use crate::parser_decls::is_hard_budget_error;
 use crate::selector::SelectorProfile;
 use crate::value::{CssValue, MAX_VALUE_DEPTH, parse_value_tokens};
+use zenui_css_value_parse::decls::is_hard_budget_error;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BoolCombinator {

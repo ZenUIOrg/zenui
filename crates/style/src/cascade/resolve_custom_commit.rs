@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use zenui_css::lexer::trim_css_ascii_ws;
-use zenui_css::value::CssValue;
+use zenui_css_value_parse::lexer::trim_css_ascii_ws;
+use zenui_css_value_parse::value::CssValue;
 
 use super::computed::{ComputedStyle, CustomPropValue, CustomProps, RegisteredProps};
 use super::property::CustomPropId;

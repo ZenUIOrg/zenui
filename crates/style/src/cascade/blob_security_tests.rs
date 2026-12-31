@@ -27,6 +27,7 @@ pub(super) fn build_zci1_with_pool_value(
     let mut w = BlobWriter::new();
     w.write_bytes(&MAGIC_INLINE);
     w.write_u32(BLOB_ABI_HASH);
+    w.write_u32(0);
     // String table: [0] = sentinel_prop, [1..] = extra_strings
     w.write_varint(1 + extra_strings.len());
     w.write_varint(sentinel_prop.len());
@@ -112,6 +113,7 @@ pub(super) fn build_zcs1_single_rule(
     w.write_bytes(&MAGIC_SHEET);
     w.write_u32(BLOB_ABI_HASH);
     w.write_u8(u8::from(checked_current));
+    w.write_u32(0);
     // String table: [0] = sentinel_prop, [1..] = extra_strings
     w.write_varint(1 + extra_strings.len());
     w.write_varint(sentinel_prop.len());
@@ -717,6 +719,7 @@ fn keyframes_whitespace_name_roundtrips_and_important_in_full_cascade_is_rejecte
     w.write_bytes(&MAGIC_SHEET);
     w.write_u32(BLOB_ABI_HASH);
     w.write_u8(0); // checked_current = false (FULL_CASCADE)
+    w.write_u32(0);
     w.write_varint(2);
     w.write_varint(sentinel.len());
     w.write_bytes(sentinel.as_bytes());
@@ -928,6 +931,7 @@ fn condition_and_property_and_value_parser_parity_invariants_enforced() {
         w.write_bytes(&MAGIC_SHEET);
         w.write_u32(BLOB_ABI_HASH);
         w.write_u8(0); // FULL_CASCADE
+        w.write_u32(0);
         w.write_varint(1 + extra.len());
         w.write_varint(sentinel.len());
         w.write_bytes(sentinel.as_bytes());
@@ -1026,6 +1030,7 @@ fn condition_and_property_and_value_parser_parity_invariants_enforced() {
     let mut w = BlobWriter::new();
     w.write_bytes(&MAGIC_INLINE);
     w.write_u32(BLOB_ABI_HASH);
+    w.write_u32(0);
     w.write_varint(1);
     w.write_varint(s_std_empty.len());
     w.write_bytes(s_std_empty.as_bytes());
@@ -1117,6 +1122,7 @@ fn condition_and_property_and_value_parser_parity_invariants_enforced() {
     w_td.write_bytes(&MAGIC_SHEET);
     w_td.write_u32(BLOB_ABI_HASH);
     w_td.write_u8(1);
+    w_td.write_u32(0);
     w_td.write_varint(2);
     w_td.write_varint(s_dup_td.len());
     w_td.write_bytes(s_dup_td.as_bytes());
@@ -1137,11 +1143,12 @@ fn condition_and_property_and_value_parser_parity_invariants_enforced() {
     assert!(CustomPropId::lookup_existing(s_dup_td).is_none());
 
     let s_bad_layer = "--sec-overlong-layer";
-    let long_layer = "a".repeat(zenui_css::at_rule::MAX_LAYER_NAME_BYTES + 1);
+    let long_layer = "a".repeat(zenui_css_value_parse::at_rule::MAX_LAYER_NAME_BYTES + 1);
     let mut w_lo = BlobWriter::new();
     w_lo.write_bytes(&MAGIC_SHEET);
     w_lo.write_u32(BLOB_ABI_HASH);
     w_lo.write_u8(0);
+    w_lo.write_u32(0);
     w_lo.write_varint(2);
     w_lo.write_varint(s_bad_layer.len());
     w_lo.write_bytes(s_bad_layer.as_bytes());
@@ -1194,6 +1201,7 @@ fn property_union_dedup_custom_prop_budget_media_diag_and_clamp() {
     w_med.write_bytes(&MAGIC_SHEET);
     w_med.write_u32(BLOB_ABI_HASH);
     w_med.write_u8(1);
+    w_med.write_u32(0);
     w_med.write_varint(2);
     for s in ["--sec-media-diag", huge_kw.as_str()] {
         w_med.write_varint(s.len());
@@ -1241,6 +1249,7 @@ fn property_union_dedup_custom_prop_budget_media_diag_and_clamp() {
     w_tf.write_bytes(&MAGIC_SHEET);
     w_tf.write_u32(BLOB_ABI_HASH);
     w_tf.write_u8(1);
+    w_tf.write_u32(0);
     w_tf.write_varint(2);
     for s in ["--sec-tf-union", tf_init.as_str()] {
         w_tf.write_varint(s.len());
@@ -1277,6 +1286,7 @@ fn property_union_dedup_custom_prop_budget_media_diag_and_clamp() {
     w_nh.write_bytes(&MAGIC_SHEET);
     w_nh.write_u32(BLOB_ABI_HASH);
     w_nh.write_u8(0);
+    w_nh.write_u32(0);
     w_nh.write_varint(2);
     for s in ["--sec-nh-union", num_hash_init.as_str()] {
         w_nh.write_varint(s.len());
@@ -1315,6 +1325,7 @@ fn property_union_dedup_custom_prop_budget_media_diag_and_clamp() {
     w_res.write_bytes(&MAGIC_SHEET);
     w_res.write_u32(BLOB_ABI_HASH);
     w_res.write_u8(1);
+    w_res.write_u32(0);
     w_res.write_varint(4);
     for s in ["--sec-res-union", "box", "ok", big_idents.as_str()] {
         w_res.write_varint(s.len());
@@ -1400,6 +1411,7 @@ fn property_union_dedup_custom_prop_budget_media_diag_and_clamp() {
     w_cp.write_bytes(&MAGIC_SHEET);
     w_cp.write_u32(BLOB_ABI_HASH);
     w_cp.write_u8(0);
+    w_cp.write_u32(0);
     w_cp.write_varint(n_names + 1);
     w_cp.write_varint(1);
     w_cp.write_bytes(b"0");
@@ -1435,6 +1447,7 @@ fn property_union_dedup_custom_prop_budget_media_diag_and_clamp() {
     let mut w_clamp = BlobWriter::new();
     w_clamp.write_bytes(&MAGIC_INLINE);
     w_clamp.write_u32(BLOB_ABI_HASH);
+    w_clamp.write_u32(0);
     w_clamp.write_varint(2);
     for s in ["clamp", "none"] {
         w_clamp.write_varint(s.len());

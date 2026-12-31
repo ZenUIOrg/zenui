@@ -7,25 +7,31 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zenui_css::at_rule::{
-    ContainerCondition, ContainerFeature, ContainerQuery, RangeOp, StyleCondition, StyleFeature,
+use zenui_css_value_parse::at_rule::{
+    ContainerCondition, ContainerFeature, ContainerQuery, RangeOp,
 };
-use zenui_css::parser::RuleCondition;
-use zenui_css::value::CssValue;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::at_rule::{StyleCondition, StyleFeature};
+use zenui_css_value_parse::parser::RuleCondition;
+use zenui_css_value_parse::value::CssValue;
 
 use super::calc_eval::computed_line_height_px;
 use super::capability::CapabilityProfile;
-use super::computed::{
-    ContainerFontMetrics, ContainerStyleSnapshot, ContainerTypeVal, Inherited,
-    ResolvedContainerEntry,
-};
+#[cfg(feature = "runtime-css")]
+use super::computed::ContainerStyleSnapshot;
+use super::computed::{ContainerFontMetrics, ContainerTypeVal, Inherited, ResolvedContainerEntry};
 use super::deps::MatchDepRecorder;
 use super::facts::{
     ContainerTypeFact, ElementTree, Environment, Facts, FactsInner, NodeId, PseudoStateFlags,
 };
 use super::matcher_media_supports::eval_media_query_list;
+#[cfg(feature = "runtime-css")]
 pub(crate) use super::matcher_media_supports::eval_supports_condition;
+#[cfg(feature = "runtime-css")]
 use super::matcher_style_query::{ContainerAttrs, StyleContainerContext, eval_style_condition};
+#[cfg(not(feature = "runtime-css"))]
+#[derive(Clone, Copy)]
+struct StyleContainerContext<'a>(std::marker::PhantomData<&'a ()>);
 use super::property::CustomPropId;
 use super::sheet::RegisteredProperty;
 use super::types::{FixedPx, MathF64};
@@ -80,7 +86,10 @@ fn non_container_condition_active(
 ) -> Option<bool> {
     match cond {
         RuleCondition::Media(list) => Some(eval_media_query_list(list, env)),
+        #[cfg(feature = "runtime-css")]
         RuleCondition::Supports(sup) => Some(eval_supports_condition(sup, env.capability)),
+        #[cfg(not(feature = "runtime-css"))]
+        RuleCondition::Supports(_) => Some(true),
         RuleCondition::StartingStyle => Some(
             facts
                 .subject()
@@ -142,7 +151,10 @@ pub(crate) fn document_conditions_active(
 ) -> bool {
     conditions.iter().all(|cond| match cond.as_ref() {
         RuleCondition::Media(list) => eval_media_query_list(list, env),
+        #[cfg(feature = "runtime-css")]
         RuleCondition::Supports(sup) => eval_supports_condition(sup, env.capability),
+        #[cfg(not(feature = "runtime-css"))]
+        RuleCondition::Supports(_) => true,
         RuleCondition::Container(_) | RuleCondition::StartingStyle => true,
     })
 }
@@ -164,6 +176,7 @@ fn container_root_metrics(inherited: &Inherited, env: &Environment) -> (f64, f64
     }
 }
 
+#[cfg(feature = "runtime-css")]
 fn container_style_snapshot_matches(
     snap: &ContainerStyleSnapshot,
     filter: ContainerFilter<'_>,
@@ -188,6 +201,7 @@ fn container_style_snapshot_matches(
     axis_ok && name_ok
 }
 
+#[cfg(feature = "runtime-css")]
 fn style_condition_has_unsupported(root: &StyleCondition) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -327,7 +341,10 @@ fn eval_container_query(
             name.as_str(),
             "width" | "inline-size" | "height" | "block-size" | "aspect-ratio" | "orientation"
         ),
+        #[cfg(feature = "runtime-css")]
         ContainerFeature::Style(sc) => style_condition_has_unsupported(sc),
+        #[cfg(not(feature = "runtime-css"))]
+        ContainerFeature::Style(_) => true,
         _ => false,
     }) {
         return false;
@@ -367,92 +384,99 @@ fn eval_container_query(
         .any(|f| matches!(f, ContainerFeature::Style(_)));
 
     let (size_container, style_ctx) = if !has_size && has_style {
-        let (root_fs, root_lh) = container_root_metrics(inherited, env);
-        let vw = env.viewport_width.to_f64_px();
-        let vh = env.viewport_height.to_f64_px();
-        let style_ctx = if let Some(target_name) = query.name.as_deref() {
-            let Some(snap) = inherited
-                .ancestor_style_containers
-                .iter()
-                .take(MAX_NAMED_CONTAINER_HOPS)
-                .find(|e| {
-                    e.names
-                        .as_deref()
-                        .is_some_and(|n| container_name_entry_matches(n, target_name))
-                })
-            else {
-                return false;
-            };
-            let outer_cq_w = snap.outer_cq_w.map_or(vw, FixedPx::to_f64_px);
-            let outer_cq_h = snap.outer_cq_h.map_or(vh, FixedPx::to_f64_px);
-            StyleContainerContext::from_snapshot(
-                snap,
-                root_fs,
-                root_lh,
-                outer_cq_w,
-                outer_cq_h,
-                (snap.outer_cq_w.is_none(), snap.outer_cq_h.is_none()),
-            )
-        } else {
-            if !inherited.from_parent {
-                return false;
-            }
-            let (outer_cq_w, outer_cq_h, outer_cq_fallback) =
-                if is_contiguous_in_tree(facts, inherited) {
-                    (
-                        inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
-                        inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
+        #[cfg(not(feature = "runtime-css"))]
+        {
+            return false;
+        }
+        #[cfg(feature = "runtime-css")]
+        {
+            let (root_fs, root_lh) = container_root_metrics(inherited, env);
+            let vw = env.viewport_width.to_f64_px();
+            let vh = env.viewport_height.to_f64_px();
+            let style_ctx = if let Some(target_name) = query.name.as_deref() {
+                let Some(snap) = inherited
+                    .ancestor_style_containers
+                    .iter()
+                    .take(MAX_NAMED_CONTAINER_HOPS)
+                    .find(|e| {
+                        e.names
+                            .as_deref()
+                            .is_some_and(|n| container_name_entry_matches(n, target_name))
+                    })
+                else {
+                    return false;
+                };
+                let outer_cq_w = snap.outer_cq_w.map_or(vw, FixedPx::to_f64_px);
+                let outer_cq_h = snap.outer_cq_h.map_or(vh, FixedPx::to_f64_px);
+                StyleContainerContext::from_snapshot(
+                    snap,
+                    root_fs,
+                    root_lh,
+                    outer_cq_w,
+                    outer_cq_h,
+                    (snap.outer_cq_w.is_none(), snap.outer_cq_h.is_none()),
+                )
+            } else {
+                if !inherited.from_parent {
+                    return false;
+                }
+                let (outer_cq_w, outer_cq_h, outer_cq_fallback) =
+                    if is_contiguous_in_tree(facts, inherited) {
                         (
-                            inherited.parent_outer_cq_w.is_none(),
-                            inherited.parent_outer_cq_h.is_none(),
-                        ),
-                    )
-                } else {
-                    match &facts.inner {
-                        FactsInner::InTree { tree, node } => {
-                            let start_parent = if facts.pseudo_element.is_some() {
-                                tree.parent(*node)
-                            } else {
-                                tree.parent(*node).and_then(|p| tree.parent(p))
-                            };
-                            let (tree_w, tree_h) = find_outer_cq_basis_opt(facts, start_parent);
-                            let eff_w = tree_w.or(inherited.parent_outer_cq_w);
-                            let eff_h = tree_h.or(inherited.parent_outer_cq_h);
-                            (
-                                eff_w.map_or(vw, FixedPx::to_f64_px),
-                                eff_h.map_or(vh, FixedPx::to_f64_px),
-                                (eff_w.is_none(), eff_h.is_none()),
-                            )
-                        }
-                        FactsInner::Standalone { .. } => (
                             inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
                             inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
                             (
                                 inherited.parent_outer_cq_w.is_none(),
                                 inherited.parent_outer_cq_h.is_none(),
                             ),
-                        ),
-                    }
-                };
-            let attrs = inherited
-                .parent_attrs
-                .as_deref()
-                .map(ContainerAttrs::Map)
-                .or_else(|| direct_parent_facts_attrs(facts));
-            let font_metrics =
-                direct_parent_font_metrics(direct_parent_facts_node(facts), inherited);
-            StyleContainerContext::from_direct_parent(
-                inherited,
-                attrs,
-                font_metrics,
-                root_fs,
-                root_lh,
-                outer_cq_w,
-                outer_cq_h,
-                outer_cq_fallback,
-            )
-        };
-        (None, Some(style_ctx))
+                        )
+                    } else {
+                        match &facts.inner {
+                            FactsInner::InTree { tree, node } => {
+                                let start_parent = if facts.pseudo_element.is_some() {
+                                    tree.parent(*node)
+                                } else {
+                                    tree.parent(*node).and_then(|p| tree.parent(p))
+                                };
+                                let (tree_w, tree_h) = find_outer_cq_basis_opt(facts, start_parent);
+                                let eff_w = tree_w.or(inherited.parent_outer_cq_w);
+                                let eff_h = tree_h.or(inherited.parent_outer_cq_h);
+                                (
+                                    eff_w.map_or(vw, FixedPx::to_f64_px),
+                                    eff_h.map_or(vh, FixedPx::to_f64_px),
+                                    (eff_w.is_none(), eff_h.is_none()),
+                                )
+                            }
+                            FactsInner::Standalone { .. } => (
+                                inherited.parent_outer_cq_w.map_or(vw, FixedPx::to_f64_px),
+                                inherited.parent_outer_cq_h.map_or(vh, FixedPx::to_f64_px),
+                                (
+                                    inherited.parent_outer_cq_w.is_none(),
+                                    inherited.parent_outer_cq_h.is_none(),
+                                ),
+                            ),
+                        }
+                    };
+                let attrs = inherited
+                    .parent_attrs
+                    .as_deref()
+                    .map(ContainerAttrs::Map)
+                    .or_else(|| direct_parent_facts_attrs(facts));
+                let font_metrics =
+                    direct_parent_font_metrics(direct_parent_facts_node(facts), inherited);
+                StyleContainerContext::from_direct_parent(
+                    inherited,
+                    attrs,
+                    font_metrics,
+                    root_fs,
+                    root_lh,
+                    outer_cq_w,
+                    outer_cq_h,
+                    outer_cq_fallback,
+                )
+            };
+            (None, Some(style_ctx))
+        }
     } else {
         let Some((container, matched_is_parent)) = find_nearest_container(
             facts,
@@ -464,6 +488,12 @@ fn eval_container_query(
         ) else {
             return false;
         };
+        #[cfg(not(feature = "runtime-css"))]
+        let style_ctx = {
+            let _ = (has_style, matched_is_parent);
+            None
+        };
+        #[cfg(feature = "runtime-css")]
         let style_ctx = if has_style {
             let filter = ContainerFilter {
                 target_name: query.name.as_deref(),
@@ -541,17 +571,18 @@ struct ResolvedContainer {
 
 fn container_name_entry_matches(entry: &str, target: &str) -> bool {
     if entry.contains('\\') {
-        if let Ok(toks) = zenui_css::lexer::tokenize(entry)
+        if let Ok(toks) = zenui_css_value_parse::lexer::tokenize(entry)
             && toks.iter().all(|t| {
                 matches!(
                     t.token,
-                    zenui_css::lexer::CssToken::Ident(_) | zenui_css::lexer::CssToken::Whitespace
+                    zenui_css_value_parse::lexer::CssToken::Ident(_)
+                        | zenui_css_value_parse::lexer::CssToken::Whitespace
                 )
             })
         {
             return toks
                 .iter()
-                .any(|t| matches!(&t.token, zenui_css::lexer::CssToken::Ident(n) if n == target));
+                .any(|t| matches!(&t.token, zenui_css_value_parse::lexer::CssToken::Ident(n) if n == target));
         }
         return entry == target;
     }
@@ -663,6 +694,7 @@ fn resolve_container_font_metrics(
     (fallback_fs, fallback_fs * 1.2)
 }
 
+#[cfg(feature = "runtime-css")]
 fn direct_parent_facts_node(facts: &Facts) -> Option<&super::facts::NodeFacts> {
     if facts.pseudo_element.is_some() {
         return facts.subject();
@@ -673,6 +705,7 @@ fn direct_parent_facts_node(facts: &Facts) -> Option<&super::facts::NodeFacts> {
     None
 }
 
+#[cfg(feature = "runtime-css")]
 fn direct_parent_facts_attrs(facts: &Facts) -> Option<ContainerAttrs<'_>> {
     direct_parent_facts_node(facts)
         .filter(|n| n.has_effective_attrs())
@@ -1047,14 +1080,20 @@ fn eval_container_feature(
     size_container: Option<ResolvedContainer>,
     style_ctx: Option<StyleContainerContext<'_>>,
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
-    inherited: &Inherited,
+    #[cfg_attr(not(feature = "runtime-css"), allow(unused_variables))] inherited: &Inherited,
     env: &Environment,
 ) -> TriBool {
     match feat {
+        #[cfg(feature = "runtime-css")]
         ContainerFeature::Style(style_cond) => match style_ctx {
             Some(ctx) => eval_style_condition(style_cond, &ctx, prop_defs, inherited, env),
             None => TriBool::Unknown,
         },
+        #[cfg(not(feature = "runtime-css"))]
+        ContainerFeature::Style(_) => {
+            let _ = (style_ctx, prop_defs);
+            TriBool::Unknown
+        }
         ContainerFeature::Other(_) => TriBool::Unknown,
         other => {
             let Some(container) = size_container else {
@@ -1253,7 +1292,7 @@ pub(super) fn eval_aspect_ratio_value(
             denominator,
         } => (censor_non_neg(*numerator)?, censor_non_neg(*denominator)?),
         CssValue::List {
-            separator: zenui_css::value::ListSeparator::Space,
+            separator: zenui_css_value_parse::value::ListSeparator::Space,
             items,
         } => match items.as_slice() {
             [a, CssValue::Delim('/'), b] => (eval_part(a)?, eval_part(b)?),

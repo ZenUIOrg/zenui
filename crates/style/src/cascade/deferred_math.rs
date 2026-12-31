@@ -1390,7 +1390,7 @@ impl MathLengthId {
         Some(Self(id))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn contains_node(node: &DeferredMathNode) -> bool {
         let table = math_length_read();
         (0..table.len).any(|idx| {

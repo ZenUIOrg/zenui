@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{CssValue, CssWideKeyword};
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::{CssValue, CssWideKeyword};
 
 use super::animate::{
     AnimCategoryFlags, AnimatableProp, anim_category, calc_context_for_style, copy_property_value,

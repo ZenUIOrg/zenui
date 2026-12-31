@@ -83,7 +83,7 @@ fn align_percent_hints(
     }
 }
 
-/// CSS Values 4 加法量纲归约的唯一百分比提示维度推导（与 `zenui_css::value_calc_type` 对齐）。
+/// CSS Values 4 加法量纲归约的唯一百分比提示维度推导（与 `zenui_css_value_parse::value_calc_type` 对齐）。
 fn synthesize_percent_hint(a: [i16; 6], b: [i16; 6]) -> Option<u8> {
     if a[5] == b[5] {
         return None;
@@ -739,7 +739,7 @@ pub(super) fn div_qty(a: EvalQty, b: EvalQty) -> Option<EvalQty> {
     }
 }
 
-/// 将 `Compound` 含双维度 `px + %` 的指数归约到 `percent_hint = HINT_PX`，对齐 `zenui_css::value_calc_type`。
+/// 将 `Compound` 含双维度 `px + %` 的指数归约到 `percent_hint = HINT_PX`，对齐 `zenui_css_value_parse::value_calc_type`。
 pub(super) fn normalize_deferred_dims(
     exps: [i16; 6],
     hint: Option<u8>,

@@ -5,16 +5,16 @@
 
 use std::collections::HashMap;
 
-use zenui_css::at_rule::{
+use zenui_css_value_parse::at_rule::{
     ContainerCondition, ContainerFeature, ContainerQuery, ContainerQueryList, MediaCondition,
     MediaFeature, MediaQuery, MediaQueryList, StyleCondition, StyleFeature, SupportsCondition,
 };
-use zenui_css::parser::{LayerOrderDecl, RuleCondition};
-use zenui_css::selector::{
+use zenui_css_value_parse::parser::{LayerOrderDecl, RuleCondition};
+use zenui_css_value_parse::selector::{
     AttrMatcher, AttributeSelector, ComplexSelector, CompoundSelector, ElementSelector,
     PseudoClass, PseudoElement, RelativeSelector, SelectorList, SimpleSelector,
 };
-use zenui_css::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
+use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
 
 use super::InlineDecl;
 use super::blob_codec::{
@@ -23,6 +23,7 @@ use super::blob_codec::{
     css_sys_color_to_u8, css_wide_kw_to_u8, hue_method_to_u8, list_sep_to_u8, media_type_to_u8,
     range_op_to_u8, sys_color_to_u8, text_dir_to_u8, unit_to_tag, wide_kw_to_u8,
 };
+use super::caps::{CapabilityFlags, required_caps_for_decl, required_caps_for_sheet_parts};
 use super::property::{CustomPropId, PropertyId};
 use super::sheet::{CompiledPropertyRule, CompiledRule, CompiledSheet, PropertySyntax};
 use super::value::{CompactColor, Decl, PoolEntrySnapshot, Value, ValuePoolId};
@@ -171,10 +172,12 @@ pub fn encode_compiled_sheet(sheet: &CompiledSheet) -> Vec<u8> {
     }
 
     // Final assembly: Header + StringTable + CustomProps + PoolValues + Body
+    let required_caps = required_caps_for_sheet_parts(&data.rules, &data.keyframes);
     let mut out = BlobWriter::new();
     out.write_bytes(&MAGIC_SHEET);
     out.write_u32(BLOB_ABI_HASH);
     out.write_u8(u8::from(data.checked_current));
+    out.write_u32(required_caps.bits());
 
     encode_string_table(&mut out, &tables.strings);
     out.write_bytes(custom_sec.as_slice());
@@ -188,7 +191,9 @@ pub fn encode_inline_decls(decls: &[InlineDecl]) -> Vec<u8> {
     let mut tables = EncodeTables::new();
     let mut body = BlobWriter::new();
     body.write_varint(decls.len());
+    let mut required_caps = CapabilityFlags::NONE;
     for &inline_decl in decls {
+        required_caps = required_caps.union(required_caps_for_decl(inline_decl.decl()));
         body.write_bool(inline_decl.is_checked_current());
         encode_decl(&mut body, &mut tables, inline_decl.decl());
     }
@@ -211,6 +216,7 @@ pub fn encode_inline_decls(decls: &[InlineDecl]) -> Vec<u8> {
     let mut out = BlobWriter::new();
     out.write_bytes(&MAGIC_INLINE);
     out.write_u32(BLOB_ABI_HASH);
+    out.write_u32(required_caps.bits());
     encode_string_table(&mut out, &tables.strings);
     out.write_bytes(custom_sec.as_slice());
     out.write_bytes(pool_sec.as_slice());
@@ -721,7 +727,12 @@ fn encode_supports_condition(
 fn encode_selector_list(out: &mut BlobWriter, tables: &mut EncodeTables, list: &SelectorList) {
     enum SelWork<'a> {
         Complex(&'a ComplexSelector),
-        ComplexTail(&'a [(zenui_css::selector::Combinator, CompoundSelector)]),
+        ComplexTail(
+            &'a [(
+                zenui_css_value_parse::selector::Combinator,
+                CompoundSelector,
+            )],
+        ),
         Compound(&'a CompoundSelector),
         CompoundTail(Option<&'a PseudoElement>),
         Simple(&'a SimpleSelector),
@@ -1023,7 +1034,7 @@ fn encode_css_value(out: &mut BlobWriter, tables: &mut EncodeTables, root: &CssV
                         }
                         CssColor::Named { name, raw, .. } => {
                             out.write_u8(1);
-                            let idx = zenui_css::value::lookup_named_color_index(name)
+                            let idx = zenui_css_value_parse::value::lookup_named_color_index(name)
                                 .expect("CssColor::Named must carry canonical named color");
                             out.write_u8(idx);
                             let raw_idx = raw.as_deref().map(|s| tables.intern_str(s));

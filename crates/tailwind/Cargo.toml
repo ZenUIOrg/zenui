@@ -11,10 +11,11 @@ description = "Pinned Tailwind CSS 4.3.5 reference data and frontend for the Zen
 
 [dependencies]
 zenui-css.workspace = true
-zenui-style.workspace = true
+zenui-style = { workspace = true, features = ["runtime-css"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+zenui-style = { workspace = true, features = ["cssom-trace", "runtime-css"] }
 
 [lints]
 workspace = true

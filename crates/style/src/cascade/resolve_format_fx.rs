@@ -5,7 +5,7 @@
 //! 将角度槽位中的无单位 `0` 规范为 `0deg`，同时严格保留 `<dashed-ident>`、`<string>`、
 //! `url()` 以及纯数值槽位（如 `scale(0)`、`matrix(...)`）的原样格式与大小写。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_percent, css_clamp_non_neg_unbounded, eval_angle_deg_f64,
@@ -77,7 +77,7 @@ fn format_single_animation_timeline(item: &CssValue, ctx: &CalcContext) -> Strin
     match item {
         CssValue::Ident(s) => {
             if s.starts_with("--") {
-                zenui_css::at_rule::escape_css_ident(s)
+                zenui_css_value_parse::at_rule::escape_css_ident(s)
             } else {
                 s.to_ascii_lowercase()
             }

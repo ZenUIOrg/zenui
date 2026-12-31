@@ -3,40 +3,8 @@
 use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken};
 use crate::selector::{
     AnPlusB, ComplexSelector, MAX_SELECTOR_DEPTH, PseudoClass, PseudoElement, SelectorProfile,
-    SimpleSelector, Specificity, TextDirection,
+    SimpleSelector, TextDirection,
 };
-
-impl SimpleSelector {
-    /// 简单选择器的特异性。
-    pub fn specificity(&self) -> Specificity {
-        match self {
-            Self::Nesting => Specificity::ZERO,
-            Self::Id(_) => Specificity::ID,
-            Self::Class(_) | Self::Attribute(_) => Specificity::CLASS,
-            Self::PseudoClass(pseudo) => pseudo.specificity(),
-        }
-    }
-}
-
-impl AnPlusB {
-    /// 判断 1-based 序号 `index` 是否命中 `An + B`（要求 `n >= 0`）。
-    pub const fn matches(self, index: usize) -> bool {
-        if index == 0 || index > i32::MAX as usize {
-            return false;
-        }
-        let idx = index as i64;
-        let a = self.a as i64;
-        let b = self.b as i64;
-        if a == 0 {
-            return idx == b;
-        }
-        let diff = idx - b;
-        if diff % a != 0 {
-            return false;
-        }
-        diff / a >= 0
-    }
-}
 
 pub(crate) fn parse_dir(
     tokens: &[SpannedToken],

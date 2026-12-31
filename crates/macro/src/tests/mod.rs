@@ -384,7 +384,12 @@ fn style_literals_validate_css_and_reject_non_string_literals() {
     let ok_css_height = expand(quote! { <view style:height="120px" /> })
         .expect("valid CSS literal on style:height lowers");
     assert!(
-        ok_css_height.to_string().contains("with_css_style"),
+        ok_css_height
+            .to_string()
+            .contains("with_inline_decls_result")
+            && ok_css_height
+                .to_string()
+                .contains("from_compiled_blob_cached"),
         "{ok_css_height}"
     );
 
@@ -399,8 +404,22 @@ fn style_literals_validate_css_and_reject_non_string_literals() {
     let ok_css_color = expand(quote! { <view style:color="red" /> })
         .expect("valid CSS literal on style:color lowers");
     assert!(
-        ok_css_color.to_string().contains("with_css_style"),
+        ok_css_color
+            .to_string()
+            .contains("with_inline_decls_result")
+            && ok_css_color
+                .to_string()
+                .contains("from_compiled_blob_cached"),
         "{ok_css_color}"
+    );
+
+    let ordered_after_dynamic =
+        expand(quote! { <view style:height={px(120.0)} style:color="red" /> })
+            .expect("static literal after dynamic style preserves source order");
+    assert!(
+        ordered_after_dynamic.to_string().contains("with_css_style")
+            && ordered_after_dynamic.to_string().contains("\"color\""),
+        "{ordered_after_dynamic}"
     );
 }
 

@@ -10,24 +10,30 @@
 //!    `cursor` 上的 `unset`/`revert`），在 resolve 落定后核验最终计算值是否落入 S01 排除集合。
 
 use std::collections::HashSet;
+#[cfg(feature = "runtime-css")]
 use std::sync::Arc;
 
-use zenui_css::parser::RuleCondition;
-use zenui_css::value::CssWideKeyword;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::parser::RuleCondition;
+use zenui_css_value_parse::value::CssWideKeyword;
 
 use super::capability::{
-    CapabilityError, CapabilityMatrix, CapabilityStatus, RuleTargetContext,
-    check_target_property_constraints, layer_unsupported_error,
+    CapabilityError, CapabilityStatus, RuleTargetContext, check_target_property_constraints,
 };
+#[cfg(feature = "runtime-css")]
+use super::capability::{CapabilityMatrix, layer_unsupported_error};
 use super::capability_props::standard_property_status;
 use super::capability_values::check_property_value;
 use super::computed::{ComputedStyle, CursorVal, DisplayVal, Inherited};
 use super::property::{PropertyId, StandardProperty};
+#[cfg(feature = "runtime-css")]
 use super::property_syntax::check_registered_property_for_current;
+#[cfg(feature = "runtime-css")]
 use super::sheet::{CompiledSheet, StyleLayers};
 use super::shorthand::serialize_css_value_raw;
 use super::value::Decl;
 
+#[cfg(feature = "runtime-css")]
 pub(super) fn check_supports_syntax_and_active(
     conditions: &[Arc<RuleCondition>],
 ) -> Result<bool, CapabilityError> {
@@ -60,6 +66,7 @@ fn target_ctx_bits(ctx: RuleTargetContext) -> u8 {
 }
 
 /// 在 `CURRENT` 下校验全部输入样式表（已标记 `checked_current` 的样式表走 O(1) 快路径）。
+#[cfg(feature = "runtime-css")]
 pub(super) fn check_layers_for_current(layers: &StyleLayers<'_>) -> Result<(), CapabilityError> {
     let mut memo = CurrentDeclMemo::default();
     for sheet in layers
@@ -74,6 +81,7 @@ pub(super) fn check_layers_for_current(layers: &StyleLayers<'_>) -> Result<(), C
 }
 
 /// 对未经 `CURRENT` 审核的 [`CompiledSheet`] 执行全表面 fail-closed 准入校验。
+#[cfg(feature = "runtime-css")]
 fn check_compiled_sheet_for_current_with_memo(
     sheet: &CompiledSheet,
     memo: &mut CurrentDeclMemo,
@@ -175,15 +183,21 @@ pub(super) fn check_custom_decl_raw_for_current(
     raw_opt: Option<&str>,
 ) -> Result<(), CapabilityError> {
     if let Some(raw) = raw_opt {
-        zenui_css::value::validate_declaration_value_str(raw, false, true).map_err(|_| {
-            CapabilityError::new(
-                prop_name,
-                CapabilityStatus::Unsupported {
-                    reason: "malformed `var()` or `attr()` inside custom property value",
-                    suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
-                },
-            )
-        })?;
+        zenui_css_value_parse::value::validate_declaration_value_str(raw, false, true).map_err(
+            |_| {
+                CapabilityError::new(
+                    prop_name,
+                    CapabilityStatus::Unsupported {
+                        reason: crate::cascade::capability::cap_reason!(
+                            "malformed `var()` or `attr()` inside custom property value"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "ensure every nested `var()` and `attr()` has valid syntax"
+                        ),
+                    },
+                )
+            },
+        )?;
     }
     Ok(())
 }
@@ -201,7 +215,7 @@ pub(super) fn check_standard_decl_header_for_current(
 
 pub(super) fn check_standard_decl_parts_for_current(
     std_prop: StandardProperty,
-    css_val: &zenui_css::value::CssValue,
+    css_val: &zenui_css_value_parse::value::CssValue,
     raw_opt: Option<&str>,
     target_ctx: RuleTargetContext,
 ) -> Result<(), CapabilityError> {
@@ -344,8 +358,12 @@ pub(super) fn check_resolved_s01_wide_outcome(
                 Err(CapabilityError::new(
                     format!("display: {kw_text}"),
                     CapabilityStatus::Unsupported {
-                        reason: "CSS-wide keyword resolved `display` to an inline or unsupported display mode (`inline`)",
-                        suggestion: "provide a lower-layer/base or parent `display: block | flow-root | flex | grid | none`, or declare it explicitly (use `flex w-fit` for shrink-to-content flex)",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "CSS-wide keyword resolved `display` to an inline or unsupported display mode (`inline`)"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "provide a lower-layer/base or parent `display: block | flow-root | flex | grid | none`, or declare it explicitly (use `flex w-fit` for shrink-to-content flex)"
+                        ),
                     },
                 ))
             }
@@ -365,8 +383,12 @@ pub(super) fn check_resolved_s01_wide_outcome(
                 Err(CapabilityError::new(
                     format!("cursor: {kw_text}"),
                     CapabilityStatus::Unsupported {
-                        reason: "CSS-wide keyword resolved `cursor` to a non-supported cursor keyword",
-                        suggestion: "declare a standard CSS cursor keyword such as `auto`, `default`, `text`, `pointer`, `grab`, `grabbing`, `ew-resize`, `ns-resize`, `col-resize`, `row-resize`, or `not-allowed`",
+                        reason: crate::cascade::capability::cap_reason!(
+                            "CSS-wide keyword resolved `cursor` to a non-supported cursor keyword"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "declare a standard CSS cursor keyword such as `auto`, `default`, `text`, `pointer`, `grab`, `grabbing`, `ew-resize`, `ns-resize`, `col-resize`, `row-resize`, or `not-allowed`"
+                        ),
                     },
                 ))
             }

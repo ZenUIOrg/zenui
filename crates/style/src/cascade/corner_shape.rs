@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use zenui_css::value::CssValue;
+use zenui_css_value_parse::value::CssValue;
 
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty};
 use super::capability::CapabilityError;
@@ -314,7 +314,7 @@ pub(super) fn check_s01_corner_shape(
     max_items: usize,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid `corner-shape` value",
@@ -327,7 +327,7 @@ pub(super) fn check_s01_corner_shape(
     {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             prop_name,
             raw_value,
             if max_items == 1 {
@@ -449,7 +449,7 @@ pub(crate) fn interpolate_corner_shape_prop(
     true
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod tests {
     use super::*;
     use crate::cascade::animate::{AnimatableProp, interpolate_property_into};

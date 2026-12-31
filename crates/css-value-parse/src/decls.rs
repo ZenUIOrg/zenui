@@ -1,27 +1,70 @@
-//! CSS 声明列表与 `@property` 描述符块解析器。
-//!
-//! 将声明切分、括号深度校验、`!important` 规则与 `@property` 描述符容错集中在单一模块，
-//! 同时保持 `SelectorProfile::Restricted` 严格报错与 `SelectorProfile::FullCascade`
-//! 贴合浏览器的单条声明/描述符丢弃语义。
+//! CSS 声明列表、内联 `style` 与 `@property` 描述符解析器。
 
-use crate::at_rule::PropertyRule;
-use crate::lexer::{CssToken, DelimKind, ParseError, Span, SpannedToken, tokenize};
-use crate::parser::{ParsedDeclaration, trim_ws};
-use crate::selector::SelectorProfile;
+use zenui_css_ir::at_rule::PropertyRule;
+use zenui_css_ir::parser::ParsedDeclaration;
+use zenui_css_ir::selector::SelectorProfile;
+
+use crate::lexer::{
+    CssToken, DelimKind, ParseError, Span, SpannedToken, tokenize, tokenize_tolerant,
+    trim_ws_tokens as trim_ws,
+};
 use crate::value::{
     CssValue, ListSeparator, MAX_VALUE_DEPTH, parse_value_tokens, tokens_contain_var_or_attr,
     validate_declaration_value_tokens,
 };
 
+/// 解析 inline `style="…"` 声明列表。
+///
+/// # Errors
+///
+/// 声明缺少 `:`、属性名非法、值语法错误或出现非法块结构时返回 [`ParseError`]。
+pub fn parse_inline_style(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
+    let tokens = tokenize(input)?;
+    parse_declaration_list(input, &tokens, DeclListMode::Style)
+}
+
+/// 按 `FullCascade` CSS Syntax 3 单声明容错语义解析 inline `style="…"` 声明列表：
+/// 畸形声明、孤立闭括号与非法块值仅丢弃当前声明而不中止其余合法声明，
+/// 硬资源/深度上限与未闭合块仍显式返回错误。
+///
+/// # Errors
+///
+/// 词法非法、未闭合括号/字符串或嵌套超限时返回 [`ParseError`]。
+pub fn parse_inline_style_full_cascade(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
+    let tokens = tokenize_tolerant(input);
+    parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascade)
+}
+
+/// 按 `FullCascade` 值文法（支持标准属性含合法 `var()`/`attr()` 延迟记号流）严格解析内联声明列表：
+/// 不静默丢弃词法错误、未闭合分隔符或畸形声明，供 `CapabilityMatrix::FULL_CASCADE` 单声明与内联校验使用。
+///
+/// # Errors
+///
+/// 词法非法、声明缺少 `:`、属性名非法、值语法错误或出现非法块结构时返回 [`ParseError`]。
+pub fn parse_inline_style_full_cascade_strict(
+    input: &str,
+) -> Result<Vec<ParsedDeclaration>, ParseError> {
+    let tokens = tokenize(input)?;
+    parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascadeStrict)
+}
+
 /// 声明列表解析模式（控制 `!important`、`FullCascade` 容错与 `@property initial-value` 的记号流准入）。
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DeclListMode {
+#[doc(hidden)]
+pub enum DeclListMode {
+    /// 严格内联/规则样式声明模式。
     Style,
+    /// `FullCascade` 容错样式声明模式。
     StyleFullCascade,
+    /// `FullCascade` 严格单声明校验模式。
     StyleFullCascadeStrict,
+    /// 严格 `@keyframes` 停点声明模式。
     Keyframes,
+    /// `FullCascade` 容错 `@keyframes` 停点声明模式。
     KeyframesFullCascade,
+    /// 严格 `@property` 描述符块模式。
     PropertyRule,
+    /// `FullCascade` 容错 `@property` 描述符块模式。
     PropertyRuleFullCascade,
 }
 
@@ -39,7 +82,8 @@ impl DeclListMode {
 }
 
 /// 识别必须在所有模式下向上传播的结构性/容量上限解析错误（避免 `FullCascade` 吞掉 DoS 上限或非法嵌套）。
-pub(crate) fn is_hard_parse_limit_error(err: &ParseError) -> bool {
+#[doc(hidden)]
+pub fn is_hard_parse_limit_error(err: &ParseError) -> bool {
     let msg = err.message();
     msg.contains("exceeds maximum")
         || msg.contains("maximum node budget")
@@ -51,7 +95,8 @@ pub(crate) fn is_hard_parse_limit_error(err: &ParseError) -> bool {
 /// 当外层 `take_prelude_and_block` 已完成 `{ … }` / `;` 边界切分后，prelude 内部出现未闭合
 /// 括号（如 `@supports (foo [bar) { … }`）在 `FullCascade` 下属于单条规则可恢复的语法错误，
 /// 仅 `exceeds maximum` 与 `maximum node budget` 类资源硬上限必须继续向上传播。
-pub(crate) fn is_hard_budget_error(err: &ParseError) -> bool {
+#[doc(hidden)]
+pub fn is_hard_budget_error(err: &ParseError) -> bool {
     let msg = err.message();
     msg.contains("exceeds maximum") || msg.contains("maximum node budget")
 }
@@ -152,7 +197,8 @@ fn finalize_property_rule(rule: PropertyRule, offset: usize) -> Result<PropertyR
     Ok(rule)
 }
 
-pub(crate) fn parse_property_block(
+#[doc(hidden)]
+pub fn parse_property_block(
     src: &str,
     name: &str,
     block: &[SpannedToken],
@@ -191,7 +237,8 @@ pub(crate) fn parse_property_block(
 
 /// 判断词法切片是否以可承载任意 `<declaration-value>`（含顶层 `{ ... }`）的声明头部开头：
 /// 自定义属性 `--ident :` 或 `@property` 规则内的 `initial-value :`。
-pub(crate) fn is_raw_decl_start(tokens: &[SpannedToken], mode: DeclListMode) -> bool {
+#[doc(hidden)]
+pub fn is_raw_decl_start(tokens: &[SpannedToken], mode: DeclListMode) -> bool {
     let mut iter = tokens
         .iter()
         .filter(|t| !matches!(t.token, CssToken::Whitespace));
@@ -223,7 +270,8 @@ fn is_at_rule_start(tokens: &[SpannedToken]) -> bool {
         .is_some_and(|t| matches!(t.token, CssToken::AtKeyword(_)))
 }
 
-pub(crate) fn parse_declaration_list(
+#[doc(hidden)]
+pub fn parse_declaration_list(
     src: &str,
     tokens: &[SpannedToken],
     mode: DeclListMode,
@@ -541,13 +589,13 @@ fn parse_single_declaration(
     let mut value = match parse_value_tokens(value_tokens) {
         Ok(v) => v,
         Err(_) if allow_raw_value => {
-            CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
+            CssValue::RawTokens(crate::token_fmt::render_tokens_raw(value_tokens))
         }
         Err(_) if has_full_cascade_subst => {
             // CSS Variables 1 / Values 5：含合法 `var()`/`attr()` 的标准属性在解析期保留原始记号流，
             // 推迟至替换完成后再执行完整属性语法校验。
             validate_declaration_value_tokens(value_tokens, 0, true)?;
-            CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens))
+            CssValue::RawTokens(crate::token_fmt::render_tokens_raw(value_tokens))
         }
         Err(err) => return Err(err),
     };
@@ -562,7 +610,7 @@ fn parse_single_declaration(
     {
         if has_full_cascade_subst {
             validate_declaration_value_tokens(value_tokens, 0, true)?;
-            value = CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens));
+            value = CssValue::RawTokens(crate::token_fmt::render_tokens_raw(value_tokens));
         } else {
             return Err(ParseError::new(
                 format!("empty comma-separated item in `{property}` value"),
@@ -587,7 +635,7 @@ fn assemble_eof_recovered_value(
         let orig_len = value_tokens.len().saturating_sub(suffix.len());
         let orig_tokens = &value_tokens[..orig_len];
         if has_eof_unclosed_trailing_leaf(src, orig_tokens) {
-            crate::at_rule::render_tokens_raw(value_tokens)
+            crate::token_fmt::render_tokens_raw(value_tokens)
         } else {
             let trimmed = trim_ws(orig_tokens);
             let mut s = crate::lexer::normalize_token_slice(src, trimmed);
@@ -603,7 +651,7 @@ fn assemble_eof_recovered_value(
             s
         }
     } else if has_eof_unclosed_trailing_leaf(src, value_tokens) {
-        crate::at_rule::render_tokens_raw(value_tokens)
+        crate::token_fmt::render_tokens_raw(value_tokens)
     } else {
         slice_source(src, value_tokens)
     }
@@ -614,7 +662,7 @@ fn assemble_eof_recovered_value(
 ///
 /// 若输入包含顶层 `;` / `!`、未配对闭合定界符、`bad-string`/`bad-url` 或嵌套深度超出
 /// `MAX_VALUE_DEPTH`，则保留原样（仅做 NUL 替换），交由下游解析器按规范拒绝为无效值。
-pub(crate) fn recover_declaration_value_eof(raw: &str) -> String {
+pub fn recover_declaration_value_eof(raw: &str) -> String {
     let sanitized: std::borrow::Cow<'_, str> = if raw.contains('\0') {
         std::borrow::Cow::Owned(raw.replace('\0', "\u{FFFD}"))
     } else {
@@ -714,11 +762,14 @@ fn has_eof_unclosed_trailing_leaf(src: &str, tokens: &[SpannedToken]) -> bool {
     }
 }
 
-pub(crate) fn slice_source(src: &str, tokens: &[SpannedToken]) -> String {
+/// 从原始源码切片规范化提取起止记号覆盖的文本。
+#[doc(hidden)]
+pub fn slice_source(src: &str, tokens: &[SpannedToken]) -> String {
     crate::lexer::normalize_token_slice(src, trim_ws(tokens))
 }
 
-pub(crate) fn slice_source_ref<'a>(src: &'a str, tokens: &[SpannedToken]) -> &'a str {
+#[doc(hidden)]
+pub fn slice_source_ref<'a>(src: &'a str, tokens: &[SpannedToken]) -> &'a str {
     let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
         return "";
     };
@@ -843,7 +894,7 @@ fn parse_single_ident(raw: &str) -> Result<Option<String>, ParseError> {
 /// 与把属性名和值拼回完整 CSS 规则文本再重解析不同，本入口将属性名与属性值隔离词法化：
 /// 注释隐藏的 `}` / `{` 或顶层 `;` 只能使当前声明返回 `Ok(None)`，不可能逃逸注入全局规则、
 /// `@property` 或中断同批其他候选；硬上限错误仍返回 `Err`。
-pub(crate) fn parse_single_lowered_declaration(
+pub fn parse_single_lowered_declaration(
     property: &str,
     value: &str,
     force_important: bool,
@@ -907,10 +958,12 @@ pub(crate) fn parse_single_lowered_declaration(
     let mut parsed_value = match parse_value_tokens(value_tokens) {
         Ok(v) => v,
         Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
-        Err(_) if is_custom => CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens)),
+        Err(_) if is_custom => {
+            CssValue::RawTokens(crate::token_fmt::render_tokens_raw(value_tokens))
+        }
         Err(_) if has_full_cascade_subst => {
             match validate_declaration_value_tokens(value_tokens, 0, true) {
-                Ok(()) => CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens)),
+                Ok(()) => CssValue::RawTokens(crate::token_fmt::render_tokens_raw(value_tokens)),
                 Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
                 Err(_) => return Ok(None),
             }
@@ -930,7 +983,7 @@ pub(crate) fn parse_single_lowered_declaration(
             match validate_declaration_value_tokens(value_tokens, 0, true) {
                 Ok(()) => {
                     parsed_value =
-                        CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens));
+                        CssValue::RawTokens(crate::token_fmt::render_tokens_raw(value_tokens));
                 }
                 Err(err) if is_hard_resource_limit_error(&err) => return Err(err),
                 Err(_) => return Ok(None),
@@ -948,7 +1001,7 @@ pub(crate) fn parse_single_lowered_declaration(
 }
 
 /// 按 `FullCascade` 描述符容错语义解析结构化下沉的 `@property` 注册，避免字符串拼接重解析导致的块逃逸。
-pub(crate) fn parse_property_descriptors_full_cascade(
+pub fn parse_property_descriptors_full_cascade(
     name: &str,
     descriptors: &[(String, String)],
 ) -> Result<Option<PropertyRule>, ParseError> {
@@ -1004,7 +1057,7 @@ pub(crate) fn parse_property_descriptors_full_cascade(
 }
 
 /// 在严格单声明边界内按 `Restricted` 语义解析一条结构化下沉声明，任何畸形输入均返回显式 `Err`。
-pub(crate) fn parse_single_lowered_declaration_strict(
+pub fn parse_single_lowered_declaration_strict(
     property: &str,
     value: &str,
     force_important: bool,
@@ -1084,7 +1137,9 @@ pub(crate) fn parse_single_lowered_declaration_strict(
     }
     let parsed_value = match parse_value_tokens(value_tokens) {
         Ok(v) => v,
-        Err(_) if is_custom => CssValue::RawTokens(crate::at_rule::render_tokens_raw(value_tokens)),
+        Err(_) if is_custom => {
+            CssValue::RawTokens(crate::token_fmt::render_tokens_raw(value_tokens))
+        }
         Err(err) => return Err(err),
     };
     if !is_custom
@@ -1110,7 +1165,7 @@ pub(crate) fn parse_single_lowered_declaration_strict(
 }
 
 /// 按 `Restricted` 严格语义解析结构化下沉的 `@property` 注册，任何无效名/描述符/缺失项均返回 `Err`。
-pub(crate) fn parse_property_descriptors_strict(
+pub fn parse_property_descriptors_strict(
     name: &str,
     descriptors: &[(String, String)],
 ) -> Result<PropertyRule, ParseError> {
@@ -1191,117 +1246,4 @@ pub(crate) fn parse_property_descriptors_strict(
         }
     }
     finalize_property_rule(rule, 0)
-}
-
-/// `Restricted` 样式规则体拆分出的有序项：常规声明块或嵌套 `@starting-style { … }` 块。
-pub(crate) enum RestrictedStyleItem<'a> {
-    Decls {
-        offset: usize,
-        decls: Vec<ParsedDeclaration>,
-    },
-    StartingStyle {
-        at_offset: usize,
-        block: &'a [SpannedToken],
-    },
-}
-
-/// 将 `Restricted` 样式规则体按源码出现顺序拆分为交错的常规声明列表与嵌套 `@starting-style` 子块。
-///
-/// 其余任何嵌套块仍按 `Restricted` 语义严格返回 `ParseError`，并保持与 CSS Nesting 1 一致的级联次序。
-pub(crate) fn split_restricted_style_block<'a>(
-    src: &'a str,
-    block: &'a [SpannedToken],
-) -> Result<Vec<RestrictedStyleItem<'a>>, ParseError> {
-    let mut items = Vec::new();
-    let mut own_tokens: Vec<SpannedToken> = Vec::new();
-    let flush = |own: &mut Vec<SpannedToken>,
-                 out: &mut Vec<RestrictedStyleItem<'a>>|
-     -> Result<(), ParseError> {
-        if own.is_empty() {
-            return Ok(());
-        }
-        let offset = own[0].span.offset;
-        let decls = parse_declaration_list(src, own, DeclListMode::Style)?;
-        own.clear();
-        if !decls.is_empty() {
-            out.push(RestrictedStyleItem::Decls { offset, decls });
-        }
-        Ok(())
-    };
-    let mut pos = 0;
-    while pos < block.len() {
-        crate::parser::skip_ws_and_semis(block, &mut pos);
-        if pos >= block.len() {
-            break;
-        }
-        if let CssToken::AtKeyword(name) = &block[pos].token
-            && name.eq_ignore_ascii_case("starting-style")
-        {
-            let at_offset = block[pos].span.offset;
-            pos += 1;
-            let (pt, _prelude, at_block) = crate::parser::take_prelude_and_block(
-                src,
-                block,
-                &mut pos,
-                at_offset,
-                false,
-                crate::parser::PreludeMode::AtRule,
-            )?;
-            let Some(at_block) = at_block else {
-                return Err(ParseError::new(
-                    "`@starting-style` must have a `{ … }` block",
-                    at_offset,
-                ));
-            };
-            if !trim_ws(pt).is_empty() {
-                return Err(ParseError::new(
-                    "`@starting-style` does not take a prelude",
-                    at_offset,
-                ));
-            }
-            flush(&mut own_tokens, &mut items)?;
-            items.push(RestrictedStyleItem::StartingStyle {
-                at_offset,
-                block: at_block,
-            });
-            continue;
-        }
-        let item_start = pos;
-        let is_custom = is_raw_decl_start(&block[item_start..], DeclListMode::Style);
-        let mut delim_stack: Vec<DelimKind> = Vec::new();
-        while pos < block.len() {
-            if matches!(block[pos].token, CssToken::Semicolon) && delim_stack.is_empty() {
-                pos += 1;
-                break;
-            }
-            if matches!(block[pos].token, CssToken::LeftBrace)
-                && delim_stack.is_empty()
-                && !is_custom
-            {
-                return Err(ParseError::new(
-                    "nested rules are not allowed inside a declaration block",
-                    block[pos].span.offset,
-                ));
-            }
-            match &block[pos].token {
-                CssToken::LeftParen | CssToken::Function(_) => delim_stack.push(DelimKind::Paren),
-                CssToken::RightParen if delim_stack.last() == Some(&DelimKind::Paren) => {
-                    delim_stack.pop();
-                }
-                CssToken::LeftBracket => delim_stack.push(DelimKind::Bracket),
-                CssToken::RightBracket if delim_stack.last() == Some(&DelimKind::Bracket) => {
-                    delim_stack.pop();
-                }
-                CssToken::LeftBrace => delim_stack.push(DelimKind::Brace),
-                CssToken::RightBrace if delim_stack.last() == Some(&DelimKind::Brace) => {
-                    delim_stack.pop();
-                }
-                _ => {}
-            }
-            pos += 1;
-        }
-        own_tokens.extend_from_slice(&block[item_start..pos]);
-    }
-    flush(&mut own_tokens, &mut items)?;
-    Ok(items)
 }

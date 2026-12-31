@@ -44,6 +44,7 @@ mod capability_s09;
 mod capability_selectors;
 mod capability_values;
 mod capability_values_sizing;
+mod caps;
 mod clip_path_ir;
 mod color_eval;
 mod color_spaces;
@@ -67,6 +68,7 @@ mod matcher;
 mod matcher_attr;
 mod matcher_conditions;
 mod matcher_media_supports;
+#[cfg(feature = "runtime-css")]
 mod matcher_style_query;
 mod matcher_tree;
 mod math_canonical;
@@ -105,6 +107,7 @@ mod shorthand_expand;
 mod shorthand_grid_flex;
 mod slab;
 mod text_types;
+mod typed_inline;
 pub mod types;
 pub mod value;
 mod value_encode;
@@ -117,6 +120,7 @@ pub use blob_decode::{decode_compiled_sheet, decode_inline_decls};
 #[cfg(any(feature = "blob-encode", test))]
 pub use blob_encode::{encode_compiled_sheet, encode_inline_decls};
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
+pub use caps::CapabilityFlags;
 pub use clip_path_ir::parse_svg_path_data;
 pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundImageLayer,
@@ -160,11 +164,13 @@ pub use resolve::{PropertyTrace, ResolveOutput, ResolveTrace, WrittenProperties}
 pub use resolve_current_color::CompiledCurrentColorExpr;
 pub use sheet::{
     CascadeKey, CascadeSpecificity, CompiledSheet, KeyframeStopDef, KeyframesDef,
-    LoweredKeyframeStop, LoweredSheetBuilder, LoweredSheetChecker, MAX_INTERNED_CLASS_SHEETS,
-    MAX_INTERNED_COMPILED_SHEETS, PropertySyntax, RegisteredProperty, Sheet, SheetBuilder,
-    SheetInternError, SheetParseError, SheetRef, StaticLoweredKeyframeStop, StaticLoweredKeyframes,
-    StaticLoweredProperty, StaticLoweredRule, StyleLayers,
+    LoweredKeyframeStop, MAX_INTERNED_CLASS_SHEETS, MAX_INTERNED_COMPILED_SHEETS, PropertySyntax,
+    RegisteredProperty, Sheet, SheetInternError, SheetParseError, SheetRef,
+    StaticLoweredKeyframeStop, StaticLoweredKeyframes, StaticLoweredProperty, StaticLoweredRule,
+    StyleLayers,
 };
+#[cfg(feature = "runtime-css")]
+pub use sheet::{LoweredSheetBuilder, LoweredSheetChecker, SheetBuilder};
 pub use text_types::{
     FontFeatureSettingsId, FontVariationSettingsId, MAX_INTERNED_FONT_SETTINGS,
     MAX_INTERNED_FONT_SETTINGS_ENTRIES, MAX_INTERNED_TEXT_OVERFLOW_BYTES,
@@ -384,7 +390,12 @@ impl Parse {
         matrix: CapabilityMatrix,
     ) -> Result<CompiledSheet, SheetParseError> {
         match input {
+            #[cfg(feature = "runtime-css")]
             ParseInput::ScopeText(css) => CompiledSheet::parse_css(css, matrix),
+            #[cfg(not(feature = "runtime-css"))]
+            ParseInput::ScopeText(_) => Err(SheetParseError::UnsupportedInput(
+                "parsing CSS stylesheets requires the `runtime-css` feature",
+            )),
             ParseInput::StyleText(inline) => sheet::parse_inline_as_scope_sheet(inline, matrix),
             ParseInput::ClassTokens(_) => Err(SheetParseError::UnsupportedInput(
                 "class tokens must be lowered by zenui-tailwind before entering zenui-style",
@@ -476,6 +487,45 @@ impl InlineDecl {
             .into_iter()
             .map(|decl| Self::from_checked_decl(decl, checked))
             .collect())
+    }
+
+    /// 直接由强类型 [`crate::Length`] 构造并校验单属性内联声明（跳过字符串格式化与 CSS 词法解析）。
+    ///
+    /// # Errors
+    ///
+    /// 属性名非法、属性值被能力矩阵拒绝或驻留池容量耗尽时返回 [`SheetParseError`]。
+    pub fn from_typed_length(
+        property: &str,
+        value: crate::Length,
+        matrix: CapabilityMatrix,
+    ) -> Result<Vec<Self>, SheetParseError> {
+        typed_inline::from_typed_length_inner(property, value, matrix)
+    }
+
+    /// 直接由强类型 [`crate::Color`] 构造并校验单属性内联声明（跳过字符串格式化与 CSS 词法解析）。
+    ///
+    /// # Errors
+    ///
+    /// 属性名非法、属性值被能力矩阵拒绝或驻留池容量耗尽时返回 [`SheetParseError`]。
+    pub fn from_typed_color(
+        property: &str,
+        value: crate::Color,
+        matrix: CapabilityMatrix,
+    ) -> Result<Vec<Self>, SheetParseError> {
+        typed_inline::from_typed_color_inner(property, value, matrix)
+    }
+
+    /// 直接由强类型 [`crate::Opacity`] 构造并校验单属性内联声明（跳过字符串格式化与 CSS 词法解析）。
+    ///
+    /// # Errors
+    ///
+    /// 属性名非法、属性值被能力矩阵拒绝或驻留池容量耗尽时返回 [`SheetParseError`]。
+    pub fn from_typed_opacity(
+        property: &str,
+        value: crate::Opacity,
+        matrix: CapabilityMatrix,
+    ) -> Result<Vec<Self>, SheetParseError> {
+        typed_inline::from_typed_opacity_inner(property, value, matrix)
     }
 
     /// 供 `view!` 宏静态 `style="…"` 字面量使用的零 panic 懒缓存解析入口：首次成功时驻留于
@@ -1627,6 +1677,7 @@ impl Resolve {
     /// # Errors
     ///
     /// 同 [`Self::run`]。
+    #[cfg(any(test, feature = "cssom-trace"))]
     pub fn resolve_layers_with_trace(
         layers: &StyleLayers<'_>,
         facts: &Facts,
@@ -1645,81 +1696,83 @@ impl Resolve {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod capability_lowered_selector_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod capability_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod containment_capability_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod phase1_pr3_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod phase1_pr4_oracle_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod phase1_pr4_tests;
 #[cfg(test)]
+mod phase2_gate_tests;
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_attr_color_vendor_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_attr_cssom_cq_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_calc_size_media_fonts_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_dos_parity_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_edge_extra_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_edge_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_escape_hwb_columns_lang_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_hardening_parity_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_ident_attr_revert_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_invariants_extra_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_layer_cq_attr_cap_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_math_anim_pseudo_parity_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_math_canon_and_trig_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_overflow_shorthand_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_parity_deep_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_parity_extra_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_props_media_syscolor_ns_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_pseudo_paint_text_size_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_query_comment_parity_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_root_cause_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_syntax_recovery_font_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_values_and_invariants_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_var_attr_syntax_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod resolve_vendor_scheme_canon_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod s02_vocabulary_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod s03_paint_ir_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod s04_capability_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod s05_capability_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod s09_capability_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod scroll_capability_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod sheet_descendant_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod tests;

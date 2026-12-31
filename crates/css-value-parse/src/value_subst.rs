@@ -344,7 +344,8 @@ pub fn validate_declaration_value_tokens(
 }
 
 /// 按 CSS Syntax 3 剥离记号切片尾部至多一个 `!important`（允许 `!` 与 `important` 之间存在空白或注释）。
-pub(crate) fn strip_trailing_important_tokens(tokens: &[SpannedToken]) -> &[SpannedToken] {
+#[doc(hidden)]
+pub fn strip_trailing_important_tokens(tokens: &[SpannedToken]) -> &[SpannedToken] {
     let mut value_tokens = trim_ws(tokens);
     if value_tokens.len() >= 2 {
         let len = value_tokens.len();
@@ -398,7 +399,7 @@ pub(crate) fn parse_attr_depth(
     let (header, fallback) = validate_attr_inner_tokens(inner, offset, depth, true)?;
     let header_val = match parse_space_list_depth(header, depth) {
         Ok(v) => v,
-        Err(_) => CssValue::RawTokens(crate::at_rule::render_tokens_raw(header)),
+        Err(_) => CssValue::RawTokens(crate::token_fmt::render_tokens_raw(header)),
     };
     let mut args = vec![header_val];
     if let Some(fb_tokens) = fallback {
@@ -407,7 +408,7 @@ pub(crate) fn parse_attr_depth(
         } else {
             let fb_val = match parse_value_tokens_depth(fb_tokens, depth) {
                 Ok(v) => v,
-                Err(_) => CssValue::RawTokens(crate::at_rule::render_tokens_raw(fb_tokens)),
+                Err(_) => CssValue::RawTokens(crate::token_fmt::render_tokens_raw(fb_tokens)),
             };
             args.push(fb_val);
         }
@@ -476,7 +477,7 @@ pub(crate) fn parse_var_depth(
     // 先校验无顶层 `;`/`!`、分组平衡且内部嵌套 `var()`/`attr()` 同样合法，再优先结构化解析，无法归类为常规值 AST 时保留为 `RawTokens`。
     // 调用方进入 `var(` 时已将 `depth` 加一，此处不再重复递增以与 `validate_declaration_value_tokens` 深度口径一致。
     validate_declaration_value_tokens(fb_tokens, depth, true)?;
-    let fallback_raw = crate::at_rule::render_tokens_raw(fb_tokens);
+    let fallback_raw = crate::token_fmt::render_tokens_raw(fb_tokens);
     let fallback = match parse_value_tokens_depth(fb_tokens, depth) {
         Ok(v) => v,
         Err(_) => CssValue::RawTokens(fallback_raw.clone()),

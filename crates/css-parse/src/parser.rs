@@ -1,14 +1,19 @@
-//! 统一 CSS 样式表与 inline `style` 文本解析器。
-//!
-//! `style="…"` 文本、样式表文本以及 `css!` 块（经 [`crate::lexer::tokens_to_css`] 还原）
-//! 统一解析为同一套 [`ParsedDeclaration`] / [`ParsedRule`] / [`ParsedSheet`]。
+//! 统一 CSS 样式表与 `css!` 块解析器。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub use crate::parser_nesting::desugar_top_level_selector;
+pub use zenui_css_ir::parser::*;
+pub use zenui_css_value_parse::decls::{
+    is_hard_resource_limit_error, parse_inline_style, parse_inline_style_full_cascade,
+    parse_inline_style_full_cascade_strict, parse_property_descriptors_full_cascade,
+    parse_property_descriptors_strict, parse_single_lowered_declaration,
+    parse_single_lowered_declaration_strict, recover_declaration_value_eof,
+};
+
 use crate::at_rule::{
-    ContainerQueryList, KeyframesRule, MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET,
-    MediaQueryList, PropertyRule, SupportsCondition, layer_name_budget_bytes,
+    MAX_LAYER_NAME_BYTES, MAX_PARSED_RULES_PER_SHEET, layer_name_budget_bytes,
     parse_container_query_list, parse_keyframes_block, parse_media_query_list,
     parse_supports_condition,
 };
@@ -17,130 +22,19 @@ use crate::lexer::{
     CssToken, DelimKind, MacroToken, ParseError, SpannedToken, step_delim, tokenize,
     tokenize_tolerant, tokens_to_css,
 };
-pub use crate::parser_decls::is_hard_resource_limit_error;
-use crate::parser_decls::{
-    DeclListMode, is_hard_budget_error, is_hard_parse_limit_error, is_raw_decl_start,
-    parse_declaration_list, parse_property_block,
-    parse_property_descriptors_full_cascade as parse_property_descs_impl,
-    parse_property_descriptors_strict as parse_property_descs_strict_impl,
-    parse_single_lowered_declaration as parse_single_lowered_decl_impl,
-    parse_single_lowered_declaration_strict as parse_single_lowered_decl_strict_impl,
-    slice_source_ref,
-};
-pub use crate::parser_nesting::desugar_top_level_selector;
 use crate::parser_nesting::{
     MAX_STYLESHEET_DESUGARED_SELECTOR_NODES, count_selector_list_nodes,
     desugar_nested_selector_list, desugar_top_level_nesting, live_selector_list,
     spend_sheet_nesting_budget,
 };
+use crate::parser_restricted::{RestrictedStyleItem, split_restricted_style_block};
 use crate::selector::{
     SelectorList, SelectorProfile, parse_nested_selector_list_tokens, parse_selector_list_tokens,
 };
-use crate::value::CssValue;
-
-/// 样式表嵌套块（`@media`/`@container`/`@supports`/`@layer`/嵌套规则）允许的最大深度。
-pub const MAX_BLOCK_DEPTH: usize = 32;
-
-/// 附着在样式规则上的外层条件（`@media`、`@container`、`@supports`、`@starting-style`）。
-#[derive(Clone, Debug, PartialEq)]
-pub enum RuleCondition {
-    /// `@media …`
-    Media(MediaQueryList),
-    /// `@container …`
-    Container(ContainerQueryList),
-    /// `@supports …`
-    Supports(SupportsCondition),
-    /// `@starting-style`
-    StartingStyle,
-}
-
-/// 一条已解析的 CSS 声明。
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParsedDeclaration {
-    /// 属性名（自定义属性保留原大小写；标准属性保持规范小写）。
-    pub property: String,
-    /// 去掉 `!important` 后的原始值文本（供诊断、语料与自定义属性回读）。
-    pub raw_value: String,
-    /// 符号保留的结构化值。
-    pub value: CssValue,
-    /// 是否携带 `!important`。
-    pub important: bool,
-}
-
-/// 样式表中的一条顶层或展开后的规则。
-#[derive(Clone, Debug, PartialEq)]
-pub enum ParsedRule {
-    /// 样式规则：选择器 + 声明列表 + 生效所需外层条件（以及 `FullCascade` 的可选 `@layer` 名）。
-    Style {
-        /// 选择器列表。
-        selector: SelectorList,
-        /// 声明列表，按源码顺序。
-        declarations: Vec<ParsedDeclaration>,
-        /// 包围本规则的条件链（由外到内，块内规则与嵌套子块共享单节点 `Arc` 零深拷贝放大）。
-        conditions: Arc<[Arc<RuleCondition>]>,
-        /// 若规则位于 `@layer` 块中（仅 `FullCascade`），记录限定层名（块内规则共享 `Arc<str>`）；
-        /// 匿名 `@layer { … }` 分配互不冲突的合成段 `(anonymous#N)`，与外层父层及无层规则区分。
-        layer: Option<Arc<str>>,
-    },
-    /// `@keyframes` 关键帧定义（保留包围它的条件链与可选 `@layer` 层名，供展开期 `@supports` 静态裁剪与跨层解析）。
-    Keyframes {
-        /// 关键帧规则体。
-        rule: KeyframesRule,
-        /// 包围本定义的条件链（由外到内）。
-        conditions: Arc<[Arc<RuleCondition>]>,
-        /// 若定义位于 `@layer` 块中（仅 `FullCascade`），记录限定层名。
-        layer: Option<Arc<str>>,
-    },
-    /// `@property` 自定义属性登记（保留包围它的条件链与可选 `@layer` 层名）。
-    Property {
-        /// 自定义属性规则体。
-        rule: PropertyRule,
-        /// 包围本登记的条件链（由外到内）。
-        conditions: Arc<[Arc<RuleCondition>]>,
-        /// 若登记位于 `@layer` 块中（仅 `FullCascade`），记录限定层名。
-        layer: Option<Arc<str>>,
-    },
-}
-
-/// `FullCascade` 下单次 `@layer` 声明（语句或块）与其包围的文档级条件链。
-///
-/// 按 CSS Cascade 5，位于 `@media` / `@supports` 内的 `@layer` 仅在对应文档级条件
-/// 激活时建立或参与层序；元素级 `@container` 与 `@starting-style` 不门控层序。
-#[derive(Clone, Debug, PartialEq)]
-pub struct LayerOrderDecl {
-    /// 限定层名（具名段经 CSS 标识符转义，匿名块为 `(anonymous#N)`）。
-    pub name: String,
-    /// 包围本层声明的文档级条件链（仅保留 `Media` 与 `Supports`，由外到内，共享 `Arc` 切片）。
-    pub conditions: Arc<[Arc<RuleCondition>]>,
-}
-
-/// 解析完成的一张样式表。
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ParsedSheet {
-    /// 全部规则，按源码顺序。
-    pub rules: Vec<ParsedRule>,
-    /// 样式规则选择器声明的 class hook（按首次出现去重）。
-    pub hooks: Vec<String>,
-    /// `FullCascade` 下 `@layer a, b, c;`、`@layer name { … }` 或匿名 `@layer { … }` 声明的限定层名
-    /// （按首次声明顺序；具名段经 CSS 标识符转义，匿名块分配不可碰撞的合成段 `(anonymous#N)`，
-    /// 消费方按未转义 `.` 切分即可重建层级优先级）。
-    pub layer_order: Vec<String>,
-    /// 带文档级条件（`@media` / `@supports`）的 `@layer` 声明顺序；用于求值阶段跳过未激活条件块中的 `@layer`。
-    pub layer_decls: Vec<LayerOrderDecl>,
-}
-
-impl ParsedSheet {
-    /// 按当前保留的样式规则（按首次出现顺序）重新收集 class hook 列表。
-    pub fn rebuild_hooks(&mut self) {
-        self.hooks.clear();
-        let mut seen = HashSet::new();
-        for rule in &self.rules {
-            if let ParsedRule::Style { selector, .. } = rule {
-                selector.collect_class_hooks_into(&mut self.hooks, &mut seen);
-            }
-        }
-    }
-}
+use zenui_css_value_parse::decls::{
+    DeclListMode, is_hard_budget_error, is_hard_parse_limit_error, is_raw_decl_start,
+    parse_declaration_list, parse_property_block, slice_source_ref,
+};
 
 #[derive(Default)]
 struct LayerDeclSeen {
@@ -290,45 +184,6 @@ impl ConditionScope {
     }
 }
 
-/// 解析 inline `style="…"` 声明列表。
-///
-/// # Errors
-///
-/// 声明缺少 `:`、属性名非法、值语法错误或出现非法块结构时返回 [`ParseError`]。
-pub fn parse_inline_style(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
-    let tokens = tokenize(input)?;
-    parse_declaration_list(input, &tokens, DeclListMode::Style)
-}
-
-/// 按 `FullCascade` CSS Syntax 3 单声明容错语义解析 inline `style="…"` 声明列表：
-/// 畸形声明、孤立闭括号与非法块值仅丢弃当前声明而不中止其余合法声明，
-/// 硬资源/深度上限与未闭合块仍显式返回错误。
-///
-/// # Errors
-///
-/// 词法非法、未闭合括号/字符串或嵌套超限时返回 [`ParseError`]。
-pub fn parse_inline_style_full_cascade(input: &str) -> Result<Vec<ParsedDeclaration>, ParseError> {
-    let tokens = tokenize_tolerant(input);
-    parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascade)
-}
-
-/// 按 `FullCascade` 值文法（支持标准属性含合法 `var()`/`attr()` 延迟记号流）严格解析内联声明列表：
-/// 不静默丢弃词法错误、未闭合分隔符或畸形声明，供 `CapabilityMatrix::FULL_CASCADE` 单声明与内联校验使用。
-///
-/// # Errors
-///
-/// 词法非法、声明缺少 `:`、属性名非法、值语法错误或出现非法块结构时返回 [`ParseError`]。
-pub fn parse_inline_style_full_cascade_strict(
-    input: &str,
-) -> Result<Vec<ParsedDeclaration>, ParseError> {
-    let tokens = tokenize(input)?;
-    parse_declaration_list(input, &tokens, DeclListMode::StyleFullCascadeStrict)
-}
-
-/// 解析 CSS 样式表文本。
-///
-/// `profile` 为 [`SelectorProfile::Restricted`] 时仅接受 ZenUI 生产子集的六种
-/// at-rule 与受限选择器；[`SelectorProfile::FullCascade`] 额外展开 `@layer` 块
 /// 与嵌套样式规则（供 Tailwind 4.3.5 语料解析）。
 ///
 /// # Errors
@@ -810,7 +665,7 @@ fn parse_restricted_style_block(
             block.first().map_or(rule_start, |t| t.span.offset),
         ));
     }
-    let items = crate::parser_decls::split_restricted_style_block(src, block)?;
+    let items = split_restricted_style_block(src, block)?;
     if items.is_empty() {
         out.push_rule(
             ParsedRule::Style {
@@ -825,7 +680,7 @@ fn parse_restricted_style_block(
     }
     for item in items {
         match item {
-            crate::parser_decls::RestrictedStyleItem::Decls { offset, decls } => {
+            RestrictedStyleItem::Decls { offset, decls } => {
                 out.push_rule(
                     ParsedRule::Style {
                         selector: selector.clone(),
@@ -836,7 +691,7 @@ fn parse_restricted_style_block(
                     offset,
                 )?;
             }
-            crate::parser_decls::RestrictedStyleItem::StartingStyle {
+            RestrictedStyleItem::StartingStyle {
                 at_offset,
                 block: at_block,
             } => {
@@ -1405,50 +1260,6 @@ pub fn parse_single_layer_name(params: &str) -> Result<Option<String>, ParseErro
         ));
     }
     Ok(names.into_iter().next())
-}
-
-/// 在严格单声明边界内按 `FullCascade` 语义解析一条结构化下沉声明。
-///
-/// 与字符串拼接重解析不同，属性名与属性值被隔离词法化；畸形声明或注释隐藏的括号/分号返回 `Ok(None)`，
-/// 不会注入额外规则或中断同批其余候选；仅硬上限错误返回 `Err`。
-pub fn parse_single_lowered_declaration(
-    property: &str,
-    value: &str,
-    force_important: bool,
-) -> Result<Option<ParsedDeclaration>, ParseError> {
-    parse_single_lowered_decl_impl(property, value, force_important)
-}
-
-/// 在严格单声明边界内按 `Restricted` 语义解析一条结构化下沉声明，任何畸形输入均返回显式 `Err`。
-pub fn parse_single_lowered_declaration_strict(
-    property: &str,
-    value: &str,
-    force_important: bool,
-) -> Result<ParsedDeclaration, ParseError> {
-    parse_single_lowered_decl_strict_impl(property, value, force_important)
-}
-
-/// 按 `FullCascade` 描述符容错语义解析结构化下沉的 `@property` 规则。
-pub fn parse_property_descriptors_full_cascade(
-    name: &str,
-    descriptors: &[(String, String)],
-) -> Result<Option<PropertyRule>, ParseError> {
-    parse_property_descs_impl(name, descriptors)
-}
-
-/// 按 `Restricted` 严格语义解析结构化下沉的 `@property` 规则，任何畸形或缺失项均返回显式 `Err`。
-pub fn parse_property_descriptors_strict(
-    name: &str,
-    descriptors: &[(String, String)],
-) -> Result<PropertyRule, ParseError> {
-    parse_property_descs_strict_impl(name, descriptors)
-}
-
-/// 按 CSS Syntax Level 3 EOF 恢复规则补齐孤立声明值中的未闭合字符串、未引号 `url(`、
-/// 注释与定界符（`(` / `[` / `{`），并将 NUL 与尾部悬空反斜杠转义归一为 `U+FFFD`。
-#[must_use]
-pub fn recover_declaration_value_eof(raw: &str) -> String {
-    crate::parser_decls::recover_declaration_value_eof(raw)
 }
 
 #[cfg(test)]

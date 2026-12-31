@@ -15,9 +15,9 @@ use std::cell::Cell;
 use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
 
-use zenui_css::at_rule::{MediaFeature, MediaQueryList};
-use zenui_css::parser::{LayerOrderDecl, RuleCondition};
-use zenui_css::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
+use zenui_css_value_parse::at_rule::{MediaFeature, MediaQueryList};
+use zenui_css_value_parse::parser::{LayerOrderDecl, RuleCondition};
+use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
 
 use super::facts::Environment;
 use super::matcher_media_supports::{
@@ -823,7 +823,7 @@ fn css_value_viewport_axes(root: &CssValue) -> ViewportUseFlags {
     flags
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 mod tests {
     use super::*;
     use crate::cascade::animate_keyframes::CompiledKeyframeTimeline;

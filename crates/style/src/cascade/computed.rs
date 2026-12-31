@@ -667,6 +667,7 @@ impl ComputedStyle {
         }
     }
 
+    #[cfg(any(test, feature = "cssom-trace"))]
     pub(crate) fn set_layer_inherit_seed(&mut self, prop: StandardProperty, seed: Arc<str>) {
         Arc::make_mut(
             self.cssom_mut()

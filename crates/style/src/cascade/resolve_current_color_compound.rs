@@ -8,7 +8,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-use zenui_css::value::CssValue;
+use zenui_css_value_parse::value::CssValue;
 
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::color_spaces::ExactColor;
@@ -451,7 +451,7 @@ impl CompiledCompoundTemplate {
             .get_or_init(|| self.kind.format_template_css().into_boxed_str())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "runtime-css"))]
     pub(crate) fn is_template_text_materialized(&self) -> bool {
         self.template_css.0.get().is_some()
     }

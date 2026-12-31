@@ -257,6 +257,7 @@ fn malformed_and_truncated_blobs_fail_cleanly_without_pool_pollution() {
     let mut poison = super::super::blob_codec::BlobWriter::new();
     poison.write_bytes(&super::super::blob_codec::MAGIC_INLINE);
     poison.write_u32(super::super::blob_codec::BLOB_ABI_HASH);
+    poison.write_u32(0);
     // String table: [sentinel_prop, sentinel_val]
     poison.write_varint(2);
     poison.write_varint(sentinel_prop.len());
@@ -396,6 +397,7 @@ fn forged_checked_current_and_structural_corruption_fail_in_phase1_without_pool_
     let mut manual = super::super::blob_codec::BlobWriter::new();
     manual.write_bytes(&super::super::blob_codec::MAGIC_INLINE);
     manual.write_u32(super::super::blob_codec::BLOB_ABI_HASH);
+    manual.write_u32(0);
     let zci_sentinel_prop = "--blob-zci-forged-sentinel-913";
     let zci_sentinel_val = "zci-forged-val-sentinel-913";
     // String table: [zci_sentinel_prop, zci_sentinel_val, "luminance"]
@@ -585,7 +587,7 @@ fn cross_process_determinism_and_mixed_descendant_filter_roundtrip() {
 
 #[test]
 fn boundary_deep_nesting_and_large_collections_roundtrip() {
-    // 1. 32 层嵌套 `:is(...)`（命中 zenui_css::selector::MAX_SELECTOR_DEPTH）必须往返成功。
+    // 1. 32 层嵌套 `:is(...)`（命中 zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH）必须往返成功。
     let mut deep_sel = ".leaf".to_owned();
     for _ in 0..32 {
         deep_sel = format!(":is({deep_sel})");
@@ -718,6 +720,7 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
     amp_sheet.write_bytes(&MAGIC_SHEET);
     amp_sheet.write_u32(BLOB_ABI_HASH);
     amp_sheet.write_u8(0); // checked_current = false
+    amp_sheet.write_u32(0);
     let big_str = "a".repeat(100_000);
     amp_sheet.write_varint(1); // strings
     amp_sheet.write_varint(big_str.len());
@@ -744,6 +747,7 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
     let mut amp_inline = BlobWriter::new();
     amp_inline.write_bytes(&MAGIC_INLINE);
     amp_inline.write_u32(BLOB_ABI_HASH);
+    amp_inline.write_u32(0);
     let big_val = "z".repeat(65_000);
     amp_inline.write_varint(1);
     amp_inline.write_varint(big_val.len());
@@ -769,6 +773,7 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
     let mut unused_blob = BlobWriter::new();
     unused_blob.write_bytes(&MAGIC_INLINE);
     unused_blob.write_u32(BLOB_ABI_HASH);
+    unused_blob.write_u32(0);
     unused_blob.write_varint(2);
     for s in [unused_prop, unused_val] {
         unused_blob.write_varint(s.len());
@@ -793,6 +798,7 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
     msd_blob.write_bytes(&MAGIC_SHEET);
     msd_blob.write_u32(BLOB_ABI_HASH);
     msd_blob.write_u8(1); // checked_current = true
+    msd_blob.write_u32(0);
     msd_blob.write_varint(1); // strings: ["a"]
     msd_blob.write_varint(1);
     msd_blob.write_bytes(b"a");
@@ -850,6 +856,7 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
     let mut bad_author = BlobWriter::new();
     bad_author.write_bytes(&MAGIC_INLINE);
     bad_author.write_u32(BLOB_ABI_HASH);
+    bad_author.write_u32(0);
     let author_prop = "--blob-bad-author-raw-sentinel-913";
     for_strings(&mut bad_author, &[author_prop, "1px", "var(--broken"]);
     bad_author.write_varint(1); // custom_props
@@ -1031,6 +1038,7 @@ fn forged_amplification_unused_entries_match_subject_and_tier_a_variants_rejecte
         forged_prop.write_bytes(&MAGIC_SHEET);
         forged_prop.write_u32(BLOB_ABI_HASH);
         forged_prop.write_u8(1); // checked_current = true
+        forged_prop.write_u32(0);
         for_strings(&mut forged_prop, &[prop_name, "initial"]);
         forged_prop.write_varint(1); // custom_props
         forged_prop.write_varint(0);

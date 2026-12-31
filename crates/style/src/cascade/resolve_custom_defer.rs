@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::CssWideKeyword;
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::CssWideKeyword;
 
 use super::calc_eval::CalcContext;
 use super::color_eval::ColorEvalCtx;
@@ -1051,7 +1051,9 @@ impl<'a> CustomResolver<'a> {
     ) -> Option<String> {
         let mut cur = initial_raw.to_owned();
         loop {
-            if zenui_css::value::validate_declaration_value_str(&cur, false, true).is_err() {
+            if zenui_css_value_parse::value::validate_declaration_value_str(&cur, false, true)
+                .is_err()
+            {
                 return None;
             }
             if parse_single_wide_keyword(&cur) == Some(CssWideKeyword::RevertLayer) {

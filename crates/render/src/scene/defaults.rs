@@ -1,88 +1,23 @@
 //! ADR-0075 框架内置默认样式表：`Origin::Base` preflight 与 `Origin::Components` 控件固有基底。
 //!
-//! 两张表在首次级联求值时通过 [`OnceLock`] 以 [`CapabilityMatrix::CURRENT`] 编译一次并长期驻留，
-//! 帧路径零字符串解析；所有规则处于 `Base` / `Components` 底部，可被任意作者 `css!`、工具类或内联声明按标准级联覆盖。
+//! 两张表在构建期由 `crates/render/build.rs` 经 [`CapabilityMatrix::CURRENT`] 预编译为确定性
+//! `ZCS1` 二进制载荷，首次级联求值时通过 [`OnceLock`] 零解析水合并长期驻留，帧路径零字符串解析；
+//! 所有规则处于 `Base` / `Components` 底部，可被任意作者 `css!`、工具类或内联声明按标准级联覆盖。
 
 use std::sync::OnceLock;
 
-use zenui_style::cascade::{CapabilityMatrix, CompiledSheet};
+use zenui_style::cascade::{CompiledSheet, decode_compiled_sheet};
 
-/// `Origin::Base`：UA 默认与 Tailwind preflight 子集（ADR-0075）。
-///
-/// - 全局 `box-sizing: border-box; margin: 0; padding: 0; border-width: 0; border-style: solid`
-/// - `:root` 默认 `16px` 根字号（可由 `--font-size-root` 覆盖）、`1.5` 行高、`tab-size: 4` 与 `white-space-collapse: collapse`
-/// - 块级容器默认 `display: block`；`image` 默认 `display: block; max-width: 100%`
-/// - `button` 与 `text-input` 继承排版属性、默认圆角 `0`
-const PREFLIGHT_BASE_CSS: &str = "\
-*, ::before, ::after {\
-  box-sizing: border-box;\
-  margin: 0;\
-  padding: 0;\
-  border-width: 0;\
-  border-style: solid;\
-}\
-:root {\
-  font-size: var(--font-size-root, 16px);\
-  line-height: 1.5;\
-  tab-size: 4;\
-  white-space-collapse: collapse;\
-}\
-view, form, text, overlay, button, text-input, checkbox, icon {\
-  display: block;\
-}\
-image {\
-  display: block;\
-  max-width: 100%;\
-}\
-button, text-input {\
-  font-family: inherit;\
-  font-size: inherit;\
-  font-weight: inherit;\
-  line-height: inherit;\
-  letter-spacing: inherit;\
-  border-radius: 0;\
-}";
-
-/// `Origin::Components`：内建控件的最小无样式几何基底（ADR-0075），与 `layout/mod.rs` 单源对齐，
-/// 不注入隐式背景、边框或内边距，全部视觉皮肤由作者/配方层 CSS 与 Tailwind 声明。
-const INTRINSIC_COMPONENTS_CSS: &str = "\
-button {\
-  display: flex;\
-  flex-direction: row;\
-  align-items: center;\
-  justify-content: center;\
-  flex-shrink: 0;\
-}\
-text-input {\
-  min-width: 80px;\
-  min-height: 24px;\
-  flex-grow: 1;\
-  flex-basis: auto;\
-  white-space-collapse: preserve;\
-}\
-checkbox {\
-  display: flex;\
-  align-items: center;\
-  justify-content: center;\
-  width: 16px;\
-  height: 16px;\
-  flex-shrink: 0;\
-}\
-icon {\
-  width: 16px;\
-  height: 16px;\
-  flex-shrink: 0;\
-}\
-image {\
-  flex-shrink: 0;\
-}";
+const PREFLIGHT_BASE_ZCS1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/preflight_base.zcs1"));
+const INTRINSIC_COMPONENTS_ZCS1: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/intrinsic_components.zcs1"));
 
 /// 返回内置 `Origin::Base` preflight 已编译样式表。
 pub(super) fn preflight_base_sheet() -> &'static CompiledSheet {
     static SHEET: OnceLock<CompiledSheet> = OnceLock::new();
     SHEET.get_or_init(|| {
-        CompiledSheet::parse_css(PREFLIGHT_BASE_CSS, CapabilityMatrix::CURRENT)
-            .expect("built-in preflight base sheet must compile under CapabilityMatrix::CURRENT")
+        decode_compiled_sheet(PREFLIGHT_BASE_ZCS1)
+            .expect("precompiled preflight base ZCS1 blob must hydrate cleanly")
     })
 }
 
@@ -90,8 +25,61 @@ pub(super) fn preflight_base_sheet() -> &'static CompiledSheet {
 pub(super) fn intrinsic_components_sheet() -> &'static CompiledSheet {
     static SHEET: OnceLock<CompiledSheet> = OnceLock::new();
     SHEET.get_or_init(|| {
-        CompiledSheet::parse_css(INTRINSIC_COMPONENTS_CSS, CapabilityMatrix::CURRENT).expect(
-            "built-in intrinsic components sheet must compile under CapabilityMatrix::CURRENT",
-        )
+        decode_compiled_sheet(INTRINSIC_COMPONENTS_ZCS1)
+            .expect("precompiled intrinsic components ZCS1 blob must hydrate cleanly")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenui_style::cascade::{
+        CapabilityMatrix, Environment, Facts, Inherited, NodeFacts, Resolve, StyleLayers,
+    };
+
+    #[test]
+    fn precompiled_default_sheets_match_live_current_parse_css() {
+        let live_base = CompiledSheet::parse_css(
+            super::super::builtin_css_sources::PREFLIGHT_BASE_CSS,
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("live preflight parse");
+        let live_comp = CompiledSheet::parse_css(
+            super::super::builtin_css_sources::INTRINSIC_COMPONENTS_CSS,
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("live intrinsic parse");
+
+        let pre_base = preflight_base_sheet();
+        let pre_comp = intrinsic_components_sheet();
+        assert_eq!(pre_base.rule_count(), live_base.rule_count());
+        assert_eq!(pre_base.hooks(), live_base.hooks());
+        assert_eq!(pre_base.required_caps(), live_base.required_caps());
+        assert_eq!(pre_comp.rule_count(), live_comp.rule_count());
+        assert_eq!(pre_comp.hooks(), live_comp.hooks());
+        assert_eq!(pre_comp.required_caps(), live_comp.required_caps());
+
+        let env = Environment::new();
+        for tag in ["view", "button", "text-input", "checkbox", "icon", "image"] {
+            let facts = Facts::standalone(NodeFacts::new(tag));
+            let inherited = Inherited::root(&env);
+            let pre_layers = StyleLayers {
+                base: &[pre_base],
+                components: &[pre_comp],
+                utilities: &[],
+                inline: &[],
+            };
+            let live_layers = StyleLayers {
+                base: &[&live_base],
+                components: &[&live_comp],
+                utilities: &[],
+                inline: &[],
+            };
+            let pre_style = Resolve::resolve_layers(&pre_layers, &facts, &inherited, None, &env)
+                .expect("precompiled resolve");
+            let live_style = Resolve::resolve_layers(&live_layers, &facts, &inherited, None, &env)
+                .expect("live resolve");
+            assert_eq!(pre_style, live_style, "tag={tag} computed style parity");
+        }
+    }
 }

@@ -8,17 +8,26 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use zenui_css::parser::{ParsedRule, parse_stylesheet};
-use zenui_css::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
-use zenui_css::value::{CssValue, CssWideKeyword};
+#[cfg(feature = "runtime-css")]
+use zenui_css_parse::parser::parse_stylesheet;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::parser::ParsedRule;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
+use zenui_css_value_parse::value::CssValue;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::value::CssWideKeyword;
 
+#[cfg(feature = "runtime-css")]
 use super::Importance;
 use super::capability::{CapabilityError, CapabilityMatrix};
 use super::deps::TreeRelationFacts;
 use super::facts_index::TreeIndex;
 use super::property::{CustomPropId, PropertyId};
 use super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
-use super::sheet::{LayerRankTable, SheetParseError};
+#[cfg(feature = "runtime-css")]
+use super::sheet::LayerRankTable;
+use super::sheet::SheetParseError;
 use super::types::{
     CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorRgba, ColorSchemePref,
     ContrastPref, FixedFactor, FixedPx, ForcedColorsPref, HoverPref, PointerPref,
@@ -930,6 +939,7 @@ impl PartialEq for ThemeVars {
 
 impl Eq for ThemeVars {}
 
+#[cfg(feature = "runtime-css")]
 struct ThemeDeclCand {
     important: bool,
     cascade_rank: u32,
@@ -939,6 +949,7 @@ struct ThemeDeclCand {
     raw_value: String,
 }
 
+#[cfg(feature = "runtime-css")]
 fn unwind_theme_winner(
     active: &mut Vec<ThemeDeclCand>,
     max_ll: &mut Option<u32>,
@@ -966,6 +977,7 @@ fn unwind_theme_winner(
     None
 }
 
+#[cfg(feature = "runtime-css")]
 fn selector_targets_theme_root(selector: &SelectorList) -> bool {
     selector.selectors.iter().any(|complex| {
         complex.tail.is_empty()
@@ -994,7 +1006,7 @@ impl ThemeVars {
         let PropertyId::Custom(id) = PropertyId::try_from_css_name(name)? else {
             return Err(DeclInternError::UnknownProperty(name.to_owned()));
         };
-        let val = zenui_css::parser::recover_declaration_value_eof(&value.into());
+        let val = zenui_css_value_parse::parser::recover_declaration_value_eof(&value.into());
         self.vars.insert(id, val);
         self.revert_fallbacks.remove(&id);
         self.missing_required.remove(name);
@@ -1033,6 +1045,7 @@ impl ThemeVars {
     /// # Errors
     ///
     /// CSS 语法错误或驻留表容量耗尽时返回可读错误消息。
+    #[cfg(feature = "runtime-css")]
     pub fn parse_theme_css(css: &str) -> Result<Self, String> {
         let parsed =
             parse_stylesheet(css, SelectorProfile::FullCascade).map_err(|e| e.to_string())?;
@@ -1056,7 +1069,7 @@ impl ThemeVars {
             {
                 for (decl_idx, decl) in declarations.into_iter().enumerate() {
                     if PropertyId::is_valid_custom_name(&decl.property)
-                        && zenui_css::value::validate_declaration_value_str(
+                        && zenui_css_value_parse::value::validate_declaration_value_str(
                             &decl.raw_value,
                             false,
                             true,
@@ -1139,8 +1152,10 @@ impl ThemeVars {
                         || raw.contains('\0')
                         || has_real_var_or_attr_token(raw)
                         || parse_single_wide_keyword(raw).is_some()
-                        || zenui_css::value::validate_declaration_value_str(raw, false, true)
-                            .is_err()
+                        || zenui_css_value_parse::value::validate_declaration_value_str(
+                            raw, false, true,
+                        )
+                        .is_err()
                     {
                         is_pure = false;
                         break;

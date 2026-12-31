@@ -239,7 +239,7 @@ fn prop_interner_write() -> RwLockWriteGuard<'static, PropInterner> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-css"))]
 pub(crate) fn is_custom_interned(name: &str) -> bool {
     prop_interner_read().by_name.contains_key(name)
 }

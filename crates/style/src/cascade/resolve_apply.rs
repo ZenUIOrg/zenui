@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_non_neg_unbounded, eval_css_qty, format_css_number,
@@ -916,13 +916,17 @@ pub(crate) fn apply_standard_longhand(
         P::CaretColor => {
             if matches!(value, CssValue::Ident(s) if s.eq_ignore_ascii_case("auto")) {
                 style.paint.caret_color = None;
+                #[cfg(any(test, feature = "cssom-trace"))]
+                let css_text = if need_text {
+                    super::resolve_format::format_computed_property_typed(P::Color, style, None)
+                } else {
+                    String::new()
+                };
+                #[cfg(not(any(test, feature = "cssom-trace")))]
+                let css_text = String::new();
                 AppliedOutcome {
                     color: None,
-                    css_text: if need_text {
-                        super::resolve_format::format_computed_property_typed(P::Color, style, None)
-                    } else {
-                        String::new()
-                    },
+                    css_text,
                 }
             } else if let Some(c) = eval_css_color(value, color_ctx) {
                 current_color_template = compile_current_color_template(value, color_ctx);

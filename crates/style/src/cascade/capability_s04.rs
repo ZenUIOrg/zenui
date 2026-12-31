@@ -4,7 +4,7 @@
 //! `clip-path` 的 `url()` / `fill-box` / `stroke-box` / `view-box`）与 CSS Shapes 2 `shape()`
 //! 在 [`super::capability::CapabilityMatrix::CURRENT`] 下显式报错，不在 resolve 或渲染期静默折叠。
 
-use zenui_css::value::CssValue;
+use zenui_css_value_parse::value::CssValue;
 
 use super::capability::CapabilityError;
 use super::capability_calc::{
@@ -21,7 +21,7 @@ pub(super) fn check_s04_isolation(
     if matches!(as_ident_lower(value).as_deref(), Some("auto" | "isolate")) {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "isolation",
         raw_value,
         "`isolation` only accepts `auto` or `isolate`",
@@ -50,14 +50,14 @@ pub(super) fn check_s04_pointer_events(
                 | "bounding-box"
         )
     ) {
-        return Err(unsupported(
+        return Err(unsupported!(
             "pointer-events",
             raw_value,
             "SVG-specific `pointer-events` keywords are outside ZenUI's 2D desktop hit-testing model",
             "use `pointer-events: auto` or `pointer-events: none`",
         ));
     }
-    Err(unsupported(
+    Err(unsupported!(
         "pointer-events",
         raw_value,
         "`pointer-events` only accepts `auto` or `none`",
@@ -76,7 +76,7 @@ pub(super) fn check_s04_user_select(
     ) {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         prop_name,
         raw_value,
         "`user-select` only accepts `auto`, `none`, `text`, or `all`",
@@ -162,13 +162,13 @@ fn is_supported_basic_shape_fn(
 ) -> Result<bool, CapabilityError> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
-        "url" => Err(unsupported(
+        "url" => Err(unsupported!(
             "clip-path",
             raw_value,
             "SVG `url()` clip-path references are outside ZenUI's 2D desktop rendering model",
             "use a CSS `<basic-shape>` (`inset()`, `xywh()`, `rect()`, `circle()`, `ellipse()`, `polygon()`, `path()`) or a desktop `<geometry-box>`",
         )),
-        "shape" => Err(unsupported(
+        "shape" => Err(unsupported!(
             "clip-path",
             raw_value,
             "CSS Shapes 2 `shape()` is outside ZenUI's `clip-path` vocabulary",
@@ -349,7 +349,7 @@ pub(super) fn check_s04_clip_path(
         if is_supported_basic_shape_fn(name, args, raw_value)? {
             return Ok(());
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             "clip-path",
             raw_value,
             "invalid or unsupported `<basic-shape>` in `clip-path`",
@@ -357,7 +357,7 @@ pub(super) fn check_s04_clip_path(
         ));
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "clip-path",
             raw_value,
             "invalid `clip-path` value",
@@ -365,7 +365,7 @@ pub(super) fn check_s04_clip_path(
         ));
     };
     if items.is_empty() || items.len() > 2 {
-        return Err(unsupported(
+        return Err(unsupported!(
             "clip-path",
             raw_value,
             "`clip-path` accepts `none` or at most one `<basic-shape>` and one `<geometry-box>`",
@@ -381,7 +381,7 @@ pub(super) fn check_s04_clip_path(
             continue;
         }
         if is_svg_geometry_box(item) {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "clip-path",
                 raw_value,
                 "SVG `<geometry-box>` keywords (`fill-box`, `stroke-box`, `view-box`) are outside ZenUI's 2D desktop box model",
@@ -390,7 +390,7 @@ pub(super) fn check_s04_clip_path(
         }
         if is_desktop_geometry_box(item) {
             if saw_box {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "clip-path",
                     raw_value,
                     "duplicate `<geometry-box>` in `clip-path`",
@@ -400,7 +400,7 @@ pub(super) fn check_s04_clip_path(
             saw_box = true;
         } else if let CssValue::Function { name, args } = item {
             if saw_shape {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "clip-path",
                     raw_value,
                     "duplicate `<basic-shape>` in `clip-path`",
@@ -408,7 +408,7 @@ pub(super) fn check_s04_clip_path(
                 ));
             }
             if !is_supported_basic_shape_fn(name, args, raw_value)? {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "clip-path",
                     raw_value,
                     "invalid or unsupported `<basic-shape>` in `clip-path`",
@@ -417,7 +417,7 @@ pub(super) fn check_s04_clip_path(
             }
             saw_shape = true;
         } else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "clip-path",
                 raw_value,
                 "invalid `clip-path` component",
@@ -428,7 +428,7 @@ pub(super) fn check_s04_clip_path(
     if saw_shape || saw_box || saw_var {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "clip-path",
             raw_value,
             "invalid `clip-path` value",

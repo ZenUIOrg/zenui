@@ -7,7 +7,7 @@
 //! - `mask-position` 严格对齐 CSS Masking 1 与 `FULL_CASCADE` 的 1/2/4 记号 `<position>` 规则；
 //! - `mask-origin` / `mask-clip` / `mask-composite` / `mask-mode` / `mask` 简写全量校验。
 
-use zenui_css::value::{CssValue, ListSeparator};
+use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{
@@ -70,7 +70,7 @@ pub(super) fn check_s09_mask_position(
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(
+        return Err(unsupported!(
             "mask-position",
             raw_value,
             "empty `mask-position` list",
@@ -79,7 +79,7 @@ pub(super) fn check_s09_mask_position(
     }
     for layer in layers {
         let Some(items) = space_items(layer) else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "mask-position",
                 raw_value,
                 "invalid `mask-position` layer",
@@ -87,7 +87,7 @@ pub(super) fn check_s09_mask_position(
             ));
         };
         if items.is_empty() || items.len() > 4 {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "mask-position",
                 raw_value,
                 "`mask-position` expects 1, 2, or 4 position tokens per layer",
@@ -96,7 +96,7 @@ pub(super) fn check_s09_mask_position(
         }
         let refs: Vec<&CssValue> = items.iter().collect();
         if !is_valid_position_with_vars(&refs, false, 4) {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "mask-position",
                 raw_value,
                 "invalid `mask-position` syntax",
@@ -107,7 +107,20 @@ pub(super) fn check_s09_mask_position(
     Ok(())
 }
 
-fn check_mask_keyword_list(
+macro_rules! check_mask_keyword_list {
+    ($prop:expr, $val:expr, $raw:expr, $allowed:expr, $reason:expr, $suggestion:expr $(,)?) => {
+        check_mask_keyword_list_impl(
+            $prop,
+            $val,
+            $raw,
+            $allowed,
+            crate::cascade::capability::cap_reason!($reason),
+            crate::cascade::capability::cap_hint!($suggestion),
+        )
+    };
+}
+
+fn check_mask_keyword_list_impl(
     prop_name: &'static str,
     value: &CssValue,
     raw_value: &str,
@@ -117,7 +130,9 @@ fn check_mask_keyword_list(
 ) -> Result<(), CapabilityError> {
     let layers = comma_layers(value);
     if layers.is_empty() {
-        return Err(unsupported(prop_name, raw_value, reason, suggestion));
+        return Err(super::capability_values::unsupported_impl(
+            prop_name, raw_value, reason, suggestion,
+        ));
     }
     for layer in layers {
         if matches!(layer, CssValue::Var { .. }) {
@@ -129,7 +144,9 @@ fn check_mask_keyword_list(
         {
             continue;
         }
-        return Err(unsupported(prop_name, raw_value, reason, suggestion));
+        return Err(super::capability_values::unsupported_impl(
+            prop_name, raw_value, reason, suggestion,
+        ));
     }
     Ok(())
 }
@@ -139,7 +156,7 @@ pub(super) fn check_s09_mask_origin(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    check_mask_keyword_list(
+    check_mask_keyword_list!(
         "mask-origin",
         value,
         raw_value,
@@ -161,7 +178,7 @@ pub(super) fn check_s09_mask_clip(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    check_mask_keyword_list(
+    check_mask_keyword_list!(
         "mask-clip",
         value,
         raw_value,
@@ -184,7 +201,7 @@ pub(super) fn check_s09_mask_composite(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    check_mask_keyword_list(
+    check_mask_keyword_list!(
         "mask-composite",
         value,
         raw_value,
@@ -199,7 +216,7 @@ pub(super) fn check_s09_mask_mode(
     value: &CssValue,
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
-    check_mask_keyword_list(
+    check_mask_keyword_list!(
         "mask-mode",
         value,
         raw_value,
@@ -448,7 +465,7 @@ pub(super) fn check_s09_mask_shorthand(
     if !layers.is_empty() && layers.iter().all(is_valid_mask_shorthand_layer) {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "mask",
         raw_value,
         "unsupported `mask` shorthand value (note: `url()`, `image-set()`, and `cross-fade()` are unsupported)",

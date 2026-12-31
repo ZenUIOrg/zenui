@@ -4,9 +4,9 @@
 //! 连续 `List` 嵌套形态与单个 `calc()` 段的深度/运算符预算（`MAX_SINGLE_CALC_DEPTH` / `MAX_SINGLE_CALC_OPS`），
 //! 并在每次帧压栈与字符串/集合分配前向 [`BlobReader::charge_bytes`] 记账。
 
-use zenui_css::at_rule::render_tokens_raw;
-use zenui_css::lexer::tokenize;
-use zenui_css::value::{
+use zenui_css_value_parse::at_rule::render_tokens_raw;
+use zenui_css_value_parse::lexer::tokenize;
+use zenui_css_value_parse::value::{
     CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
     ListSeparator, SystemColor, Unit, lookup_named_color, named_color_by_index, parse_hex_color,
     parse_value_tokens, validate_declaration_value_tokens,

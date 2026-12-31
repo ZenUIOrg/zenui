@@ -4,22 +4,33 @@
 //! [`StandardProperty::is_rejected_in_full_cascade`] 与 [`super::decl_validate::is_valid_full_cascade_decl`]，
 //! 与 `@supports` 和预级联过滤保持同一事实源。
 
-use zenui_css::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
-use zenui_css::parser::{ParsedRule, ParsedSheet};
-use zenui_css::value::CssValue;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::parser::{ParsedRule, ParsedSheet};
+use zenui_css_value_parse::value::CssValue;
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::decl_validate::is_valid_full_cascade_decl;
+#[cfg(feature = "runtime-css")]
 use super::deps::StagedRelationCompounds;
-use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty};
-use super::value::{MAX_INTERNED_VALUE_BYTES, check_decl_deterministic_intern_limits};
+#[cfg(feature = "runtime-css")]
+use super::property::MAX_INTERNED_NAME_BYTES;
+use super::property::{PropertyId, StandardProperty};
+#[cfg(feature = "runtime-css")]
+use super::value::MAX_INTERNED_VALUE_BYTES;
+use super::value::check_decl_deterministic_intern_limits;
 
 /// 标准属性在 `FULL_CASCADE` 档位下的静态准入状态。
 pub(crate) const fn full_cascade_property_status(prop: StandardProperty) -> CapabilityStatus {
     if prop.is_rejected_in_full_cascade() {
         return CapabilityStatus::Unsupported {
-            reason: "legacy vendor-prefixed property is not supported in full cascade",
-            suggestion: "use the standard unprefixed CSS property instead",
+            reason: crate::cascade::capability::cap_reason!(
+                "legacy vendor-prefixed property is not supported in full cascade"
+            ),
+            suggestion: crate::cascade::capability::cap_hint!(
+                "use the standard unprefixed CSS property instead"
+            ),
         };
     }
     CapabilityStatus::Supported
@@ -38,19 +49,26 @@ pub(crate) fn check_full_cascade_property_and_value(
                     property,
                     CapabilityStatus::Unsupported {
                         reason,
-                        suggestion: "shorten the custom property name or value within ZenUI's size limits",
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "shorten the custom property name or value within ZenUI's size limits"
+                        ),
                     },
                 )
             })?;
-        zenui_css::value::validate_declaration_value_str(raw_value, false, true).map_err(|_| {
-            CapabilityError::new(
-                property,
-                CapabilityStatus::Unsupported {
-                    reason: "malformed `var()` or `attr()` inside custom property value",
-                    suggestion: "ensure every nested `var()` and `attr()` has valid syntax",
-                },
-            )
-        })?;
+        zenui_css_value_parse::value::validate_declaration_value_str(raw_value, false, true)
+            .map_err(|_| {
+                CapabilityError::new(
+                    property,
+                    CapabilityStatus::Unsupported {
+                        reason: crate::cascade::capability::cap_reason!(
+                            "malformed `var()` or `attr()` inside custom property value"
+                        ),
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "ensure every nested `var()` and `attr()` has valid syntax"
+                        ),
+                    },
+                )
+            })?;
         return Ok(());
     }
     let lower = if property.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -62,8 +80,10 @@ pub(crate) fn check_full_cascade_property_and_value(
         return Err(CapabilityError::new(
             property,
             CapabilityStatus::Unsupported {
-                reason: "unknown CSS property",
-                suggestion: "check the property spelling or use a `--custom` property",
+                reason: crate::cascade::capability::cap_reason!("unknown CSS property"),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "check the property spelling or use a `--custom` property"
+                ),
             },
         ));
     };
@@ -77,8 +97,12 @@ pub(crate) fn check_full_cascade_property_and_value(
         return Err(CapabilityError::new(
             format!("{prop_diag}: {val_diag}"),
             CapabilityStatus::Unsupported {
-                reason: "invalid CSS value for property in full cascade",
-                suggestion: "check the CSS value grammar for this property",
+                reason: crate::cascade::capability::cap_reason!(
+                    "invalid CSS value for property in full cascade"
+                ),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "check the CSS value grammar for this property"
+                ),
             },
         ));
     }
@@ -88,20 +112,25 @@ pub(crate) fn check_full_cascade_property_and_value(
                 property,
                 CapabilityStatus::Unsupported {
                     reason,
-                    suggestion: "shorten the declaration value within ZenUI's size limits",
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "shorten the declaration value within ZenUI's size limits"
+                    ),
                 },
             )
         },
     )
 }
 
+#[cfg(feature = "runtime-css")]
 fn check_full_cascade_surviving_decl(
     property: &str,
     value: &CssValue,
     raw_value: &str,
 ) -> Result<bool, CapabilityError> {
     if PropertyId::is_valid_custom_name(property) {
-        if zenui_css::value::validate_declaration_value_str(raw_value, false, true).is_err() {
+        if zenui_css_value_parse::value::validate_declaration_value_str(raw_value, false, true)
+            .is_err()
+        {
             return Ok(false);
         }
         check_decl_deterministic_intern_limits(property, None, value, raw_value).map_err(
@@ -110,7 +139,9 @@ fn check_full_cascade_surviving_decl(
                     property,
                     CapabilityStatus::Unsupported {
                         reason,
-                        suggestion: "shorten the custom property name or value within ZenUI's size limits",
+                        suggestion: crate::cascade::capability::cap_hint!(
+                            "shorten the custom property name or value within ZenUI's size limits"
+                        ),
                     },
                 )
             },
@@ -134,7 +165,9 @@ fn check_full_cascade_surviving_decl(
                 property,
                 CapabilityStatus::Unsupported {
                     reason,
-                    suggestion: "shorten the declaration value within ZenUI's size limits",
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "shorten the declaration value within ZenUI's size limits"
+                    ),
                 },
             )
         },
@@ -144,6 +177,7 @@ fn check_full_cascade_surviving_decl(
 
 /// 在 `FULL_CASCADE` 档位下零副作用校验整张样式表的确定性资源预算（属性名/值/编码键长度、
 /// `@property` 上限及关键帧声明总数），同时保持未知属性与无效静态字面量的规范容错语义。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn check_full_cascade_sheet_resource_limits(
     sheet: &ParsedSheet,
     check_relation_capacity: bool,
@@ -176,8 +210,12 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                         return Err(CapabilityError::new(
                             "stylesheet",
                             CapabilityStatus::Unsupported {
-                                reason: "stylesheet exceeds maximum rule count",
-                                suggestion: "split the stylesheet into smaller sheets within the rule budget",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "stylesheet exceeds maximum rule count"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "split the stylesheet into smaller sheets within the rule budget"
+                                ),
                             },
                         ));
                     }
@@ -188,8 +226,8 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                                 CapabilityError::new(
                                     "stylesheet",
                                     CapabilityStatus::Unsupported {
-                                        reason: "stylesheet exceeds maximum unique relation compound count (4096)",
-                                        suggestion: "reduce the number of distinct relation selector compounds in the stylesheet",
+                                        reason: crate::cascade::capability::cap_reason!("stylesheet exceeds maximum unique relation compound count (4096)"),
+                                        suggestion: crate::cascade::capability::cap_hint!("reduce the number of distinct relation selector compounds in the stylesheet"),
                                     },
                                 )
                             })?;
@@ -201,8 +239,12 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                     return Err(CapabilityError::new(
                         rule.name.as_str(),
                         CapabilityStatus::Unsupported {
-                            reason: "custom property name exceeds maximum byte length (1024 bytes)",
-                            suggestion: "shorten the `@property` name within ZenUI's size limits",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "custom property name exceeds maximum byte length (1024 bytes)"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "shorten the `@property` name within ZenUI's size limits"
+                            ),
                         },
                     ));
                 }
@@ -214,8 +256,12 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                     return Err(CapabilityError::new(
                         rule.name.as_str(),
                         CapabilityStatus::Unsupported {
-                            reason: "`@property` `initial-value` exceeds maximum byte length (65536 bytes)",
-                            suggestion: "shorten the `initial-value` within ZenUI's size limits",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "`@property` `initial-value` exceeds maximum byte length (65536 bytes)"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "shorten the `initial-value` within ZenUI's size limits"
+                            ),
                         },
                     ));
                 }
@@ -225,8 +271,12 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                         return Err(CapabilityError::new(
                             "@property",
                             CapabilityStatus::Unsupported {
-                                reason: "stylesheet exceeds maximum `@property` count",
-                                suggestion: "reduce the number of `@property` rules within the sheet budget",
+                                reason: crate::cascade::capability::cap_reason!(
+                                    "stylesheet exceeds maximum `@property` count"
+                                ),
+                                suggestion: crate::cascade::capability::cap_hint!(
+                                    "reduce the number of `@property` rules within the sheet budget"
+                                ),
                             },
                         ));
                     }
@@ -242,8 +292,12 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                                 return Err(CapabilityError::new(
                                     "@keyframes",
                                     CapabilityStatus::Unsupported {
-                                        reason: "`@keyframes` exceeds maximum total declaration count",
-                                        suggestion: "reduce the number of declarations in this `@keyframes` rule",
+                                        reason: crate::cascade::capability::cap_reason!(
+                                            "`@keyframes` exceeds maximum total declaration count"
+                                        ),
+                                        suggestion: crate::cascade::capability::cap_hint!(
+                                            "reduce the number of declarations in this `@keyframes` rule"
+                                        ),
                                     },
                                 ));
                             }
@@ -255,8 +309,12 @@ pub(crate) fn check_full_cascade_sheet_resource_limits(
                     return Err(CapabilityError::new(
                         "@keyframes",
                         CapabilityStatus::Unsupported {
-                            reason: "stylesheet exceeds maximum `@keyframes` count",
-                            suggestion: "reduce the number of `@keyframes` rules within the sheet budget",
+                            reason: crate::cascade::capability::cap_reason!(
+                                "stylesheet exceeds maximum `@keyframes` count"
+                            ),
+                            suggestion: crate::cascade::capability::cap_hint!(
+                                "reduce the number of `@keyframes` rules within the sheet budget"
+                            ),
                         },
                     ));
                 }
@@ -546,8 +604,8 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
 
         P::Perspective | P::PerspectiveOrigin | P::TransformStyle | P::BackfaceVisibility => {
             CapabilityStatus::Unsupported {
-                reason: "3D transforms and perspective are outside ZenUI's 2D desktop rendering model",
-                suggestion: "use 2D transforms (`translate`, `scale`, `rotate`, `skew`, `matrix`) instead",
+                reason: crate::cascade::capability::cap_reason!("3D transforms and perspective are outside ZenUI's 2D desktop rendering model"),
+                suggestion: crate::cascade::capability::cap_hint!("use 2D transforms (`translate`, `scale`, `rotate`, `skew`, `matrix`) instead"),
             }
         }
 
@@ -592,27 +650,27 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
 
         // 遗留非标准浏览器前缀属性（与 `is_rejected_in_full_cascade()` 同源，保持 `CURRENT ⊆ FULL_CASCADE`）
         P::WebkitHyphens => CapabilityStatus::Unsupported {
-            reason: "legacy `-webkit-hyphens` prefix is unsupported; ZenUI implements standard `hyphens`",
-            suggestion: "use standard `hyphens` (`none`, `manual`, `auto`) instead",
+            reason: crate::cascade::capability::cap_reason!("legacy `-webkit-hyphens` prefix is unsupported; ZenUI implements standard `hyphens`"),
+            suggestion: crate::cascade::capability::cap_hint!("use standard `hyphens` (`none`, `manual`, `auto`) instead"),
         },
         P::MozOsxFontSmoothing => CapabilityStatus::Unsupported {
-            reason: "legacy `-moz-osx-font-smoothing` prefix is unsupported; ZenUI implements `-webkit-font-smoothing`",
-            suggestion: "use `-webkit-font-smoothing` (`auto`, `antialiased`, `subpixel-antialiased`, `none`) instead",
+            reason: crate::cascade::capability::cap_reason!("legacy `-moz-osx-font-smoothing` prefix is unsupported; ZenUI implements `-webkit-font-smoothing`"),
+            suggestion: crate::cascade::capability::cap_hint!("use `-webkit-font-smoothing` (`auto`, `antialiased`, `subpixel-antialiased`, `none`) instead"),
         },
         P::WebkitBackdropFilter => CapabilityStatus::Unsupported {
-            reason: "legacy `-webkit-backdrop-filter` prefix is unsupported; ZenUI implements standard `backdrop-filter`",
-            suggestion: "use standard `backdrop-filter` instead",
+            reason: crate::cascade::capability::cap_reason!("legacy `-webkit-backdrop-filter` prefix is unsupported; ZenUI implements standard `backdrop-filter`"),
+            suggestion: crate::cascade::capability::cap_hint!("use standard `backdrop-filter` instead"),
         },
         P::MaskType => CapabilityStatus::Unsupported {
-            reason: "SVG `<mask>` element `mask-type` is outside ZenUI's 2D CSS mask model",
-            suggestion: "use `mask-mode: alpha` or `mask-mode: luminance` instead",
+            reason: crate::cascade::capability::cap_reason!("SVG `<mask>` element `mask-type` is outside ZenUI's 2D CSS mask model"),
+            suggestion: crate::cascade::capability::cap_hint!("use `mask-mode: alpha` or `mask-mode: luminance` instead"),
         },
 
         // 永久不支持项：超出桌面盒/弹性/网格渲染模型
         P::TableLayout | P::CaptionSide | P::BorderCollapse | P::BorderSpacing => {
             CapabilityStatus::Unsupported {
-                reason: "CSS table formatting contexts are not supported",
-                suggestion: "use `display: grid` for tabular layouts",
+                reason: crate::cascade::capability::cap_reason!("CSS table formatting contexts are not supported"),
+                suggestion: crate::cascade::capability::cap_hint!("use `display: grid` for tabular layouts"),
             }
         }
         P::Columns
@@ -625,18 +683,18 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::BreakAfter
         | P::BoxDecorationBreak
         | P::WebkitBoxDecorationBreak => CapabilityStatus::Unsupported {
-            reason: "CSS multi-column fragmentation is not supported",
-            suggestion: "use `display: grid` with explicit columns",
+            reason: crate::cascade::capability::cap_reason!("CSS multi-column fragmentation is not supported"),
+            suggestion: crate::cascade::capability::cap_hint!("use `display: grid` with explicit columns"),
         },
         P::ListStyle | P::ListStylePosition | P::ListStyleType | P::ListStyleImage => {
             CapabilityStatus::Unsupported {
-                reason: "HTML list marker formatting is not supported",
-                suggestion: "render list markers explicitly inside a flex row",
+                reason: crate::cascade::capability::cap_reason!("HTML list marker formatting is not supported"),
+                suggestion: crate::cascade::capability::cap_hint!("render list markers explicitly inside a flex row"),
             }
         }
         P::BackgroundAttachment => CapabilityStatus::Unsupported {
-            reason: "fixed/local background attachment scrolling is not supported",
-            suggestion: "position a dedicated background layer explicitly",
+            reason: crate::cascade::capability::cap_reason!("fixed/local background attachment scrolling is not supported"),
+            suggestion: crate::cascade::capability::cap_hint!("position a dedicated background layer explicitly"),
         },
         P::Appearance
         | P::Resize
@@ -644,19 +702,19 @@ pub(crate) const fn standard_property_status(prop: StandardProperty) -> Capabili
         | P::VerticalAlign
         | P::Zoom
         | P::FieldSizing => CapabilityStatus::Unsupported {
-            reason: "browser-specific form/inline formatting controls do not apply in ZenUI",
-            suggestion: "use flex/grid alignment (`align-items`, `justify-content`) and explicit sizing",
+            reason: crate::cascade::capability::cap_reason!("browser-specific form/inline formatting controls do not apply in ZenUI"),
+            suggestion: crate::cascade::capability::cap_hint!("use flex/grid alignment (`align-items`, `justify-content`) and explicit sizing"),
         },
         P::AnimationTimeline
         | P::AnimationRange
         | P::AnimationRangeStart
         | P::AnimationRangeEnd => CapabilityStatus::Unsupported {
-            reason: "scroll-driven animation timelines are outside ZenUI's desktop animation model",
-            suggestion: "drive scroll-linked updates from explicit scroll callbacks or standard S06 animations",
+            reason: crate::cascade::capability::cap_reason!("scroll-driven animation timelines are outside ZenUI's desktop animation model"),
+            suggestion: crate::cascade::capability::cap_hint!("drive scroll-linked updates from explicit scroll callbacks or standard S06 animations"),
         },
         P::InterpolateSize => CapabilityStatus::Unsupported {
-            reason: "`interpolate-size` intrinsic keyword sizing transitions are outside ZenUI's desktop model",
-            suggestion: "animate explicit numeric dimensions or transforms instead",
+            reason: crate::cascade::capability::cap_reason!("`interpolate-size` intrinsic keyword sizing transitions are outside ZenUI's desktop model"),
+            suggestion: crate::cascade::capability::cap_hint!("animate explicit numeric dimensions or transforms instead"),
         },
     }
 }

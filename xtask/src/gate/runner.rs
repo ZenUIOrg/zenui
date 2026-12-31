@@ -357,7 +357,12 @@ pub fn execute_test_lanes(
                 b.kind == "lib"
                     && matches!(
                         b.package.as_str(),
-                        "zenui-css" | "zenui-style" | "zenui-tailwind"
+                        "zenui-css"
+                            | "zenui-css-ir"
+                            | "zenui-css-value-parse"
+                            | "zenui-css-parse"
+                            | "zenui-style"
+                            | "zenui-tailwind"
                     )
             })
             .cloned()

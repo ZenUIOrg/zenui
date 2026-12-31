@@ -1,6 +1,6 @@
 //! S01 能力矩阵的绘制（边框、背景、阴影、2D 变换与网格）校验。
 
-use zenui_css::value::{CssValue, ListSeparator, Unit};
+use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{CalcExpected, check_calc_type, is_valid_calc_integer};
@@ -26,7 +26,7 @@ pub(super) fn check_s01_border_color(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "border-color",
         raw_value,
         "expected 1 to 4 CSS color values for `border-color`",
@@ -71,7 +71,7 @@ pub(super) fn check_s01_border_radius(
             return Ok(());
         }
     }
-    Err(unsupported(
+    Err(unsupported!(
         "border-radius",
         raw_value,
         "`border-radius` expects 1 to 4 non-negative lengths/percentages (with optional `/ 1..4` vertical radii)",
@@ -102,7 +102,7 @@ pub(super) fn check_s01_stroke_style_only(
             || (is_outline && kw == "auto")
     };
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "unsupported border/outline style value",
@@ -122,7 +122,7 @@ pub(super) fn check_s01_stroke_style_only(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         prop_name,
         raw_value,
         "unsupported border/outline style value",
@@ -140,7 +140,7 @@ pub(super) fn check_s01_stroke_shorthand(
     raw_value: &str,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid border/outline shorthand",
@@ -148,7 +148,7 @@ pub(super) fn check_s01_stroke_shorthand(
         ));
     };
     if items.is_empty() || items.len() > 3 {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "border/outline shorthand accepts 1 to 3 components (`<width> <style> <color>`)",
@@ -179,7 +179,7 @@ pub(super) fn check_s01_stroke_shorthand(
                 || (is_outline && kw == "auto");
             if is_valid_style {
                 if saw_style {
-                    return Err(unsupported(
+                    return Err(unsupported!(
                         prop_name,
                         raw_value,
                         "duplicate style token in shorthand",
@@ -198,7 +198,7 @@ pub(super) fn check_s01_stroke_shorthand(
             saw_color = true;
             continue;
         }
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "unsupported component in border/outline shorthand",
@@ -215,7 +215,7 @@ pub(super) fn check_s01_border_width_list(
     max_items: usize,
 ) -> Result<(), CapabilityError> {
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid border/outline width",
@@ -223,7 +223,7 @@ pub(super) fn check_s01_border_width_list(
         ));
     };
     if items.is_empty() || items.len() > max_items {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "unexpected number of border width components",
@@ -232,7 +232,7 @@ pub(super) fn check_s01_border_width_list(
     }
     for item in items {
         if !is_border_width_token(item) {
-            return Err(unsupported(
+            return Err(unsupported!(
                 prop_name,
                 raw_value,
                 "invalid border/outline width token",
@@ -252,7 +252,7 @@ pub(super) fn check_s01_background(
     }
     // 检查是否包含 `background-attachment`（永久不支持）。
     if contains_ident_recursive(value, &["fixed", "local", "scroll"]) {
-        return Err(unsupported(
+        return Err(unsupported!(
             "background",
             raw_value,
             "fixed/local/scroll `background-attachment` is not supported in ZenUI",
@@ -262,7 +262,7 @@ pub(super) fn check_s01_background(
     if is_supported_s03_background(value) {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         "background",
         raw_value,
         "unsupported `background` shorthand value (note: `url()`, `image-set()`, and `background-attachment` are unsupported)",
@@ -660,7 +660,7 @@ fn validate_single_box_shadow_layer(
     raw_value: &str,
 ) -> Result<bool, CapabilityError> {
     let Some(items) = space_items(layer) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "box-shadow",
             raw_value,
             "invalid `box-shadow` syntax",
@@ -738,7 +738,7 @@ fn validate_single_box_shadow_layer(
         } else if is_color_value(item) {
             states = step_color(states);
         } else {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "box-shadow",
                 raw_value,
                 "unsupported token in `box-shadow`",
@@ -746,7 +746,7 @@ fn validate_single_box_shadow_layer(
             ));
         }
         if states == 0 {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "box-shadow",
                 raw_value,
                 "`box-shadow` requires 2 to 4 contiguous lengths (non-negative blur), at most one `inset`, and at most one color",
@@ -763,7 +763,7 @@ fn validate_single_box_shadow_layer(
     if satisfiable {
         Ok(false)
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "box-shadow",
             raw_value,
             "`box-shadow` requires 2 to 4 contiguous lengths and at most one color",
@@ -785,7 +785,7 @@ pub(super) fn check_s01_box_shadow(
     } = value
     {
         if items.is_empty() {
-            return Err(unsupported(
+            return Err(unsupported!(
                 "box-shadow",
                 raw_value,
                 "invalid empty `box-shadow` list",
@@ -819,7 +819,7 @@ pub(super) fn check_s01_transform(
         return Ok(());
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "transform",
             raw_value,
             "invalid `transform` syntax",
@@ -832,7 +832,7 @@ pub(super) fn check_s01_transform(
             CssValue::Function { name, args } => {
                 let lower = name.to_ascii_lowercase();
                 let err_3d = || {
-                    Err(unsupported(
+                    Err(unsupported!(
                         "transform",
                         raw_value,
                         "3D transforms are outside ZenUI's 2D paint transform model",
@@ -846,7 +846,7 @@ pub(super) fn check_s01_transform(
                         }
                         if !(1..=2).contains(&args.len()) || !args.iter().all(is_length_percentage)
                         {
-                            return Err(unsupported(
+                            return Err(unsupported!(
                                 "transform",
                                 raw_value,
                                 "`translate()` expects 1 or 2 CSS lengths/percentages",
@@ -856,7 +856,7 @@ pub(super) fn check_s01_transform(
                     }
                     "translatex" | "translatey" => {
                         if args.len() != 1 || !is_length_percentage(&args[0]) {
-                            return Err(unsupported(
+                            return Err(unsupported!(
                                 "transform",
                                 raw_value,
                                 "`translateX()`/`translateY()` expects a single CSS length/percentage",
@@ -869,7 +869,7 @@ pub(super) fn check_s01_transform(
                             return err_3d();
                         }
                         if !(1..=2).contains(&args.len()) || !args.iter().all(is_scale_arg) {
-                            return Err(unsupported(
+                            return Err(unsupported!(
                                 "transform",
                                 raw_value,
                                 "`scale()` expects 1 or 2 numbers/percentages",
@@ -879,7 +879,7 @@ pub(super) fn check_s01_transform(
                     }
                     "scalex" | "scaley" => {
                         if args.len() != 1 || !is_scale_arg(&args[0]) {
-                            return Err(unsupported(
+                            return Err(unsupported!(
                                 "transform",
                                 raw_value,
                                 "`scaleX()`/`scaleY()` expects a single number/percentage",
@@ -892,7 +892,7 @@ pub(super) fn check_s01_transform(
                             return err_3d();
                         }
                         if args.len() != 1 || !is_transform_angle(&args[0]) {
-                            return Err(unsupported(
+                            return Err(unsupported!(
                                 "transform",
                                 raw_value,
                                 "`rotate()`/`rotateZ()` expects a single 2D angle",
@@ -904,7 +904,7 @@ pub(super) fn check_s01_transform(
                     | "scalez" | "translate3d" | "translatez" => return err_3d(),
                     "skew" => {
                         if !(1..=2).contains(&args.len()) || !args.iter().all(is_transform_angle) {
-                            return Err(unsupported(
+                            return Err(unsupported!(
                                 "transform",
                                 raw_value,
                                 "`skew()` expects 1 or 2 CSS angles",
@@ -914,7 +914,7 @@ pub(super) fn check_s01_transform(
                     }
                     "skewx" | "skewy" => {
                         if args.len() != 1 || !is_transform_angle(&args[0]) {
-                            return Err(unsupported(
+                            return Err(unsupported!(
                                 "transform",
                                 raw_value,
                                 "`skewX()`/`skewY()` expects a single CSS angle",
@@ -924,7 +924,7 @@ pub(super) fn check_s01_transform(
                     }
                     "matrix" => {
                         if args.len() != 6 || !args.iter().all(is_finite_number) {
-                            return Err(unsupported(
+                            return Err(unsupported!(
                                 "transform",
                                 raw_value,
                                 "`matrix()` expects 6 finite numbers",
@@ -933,7 +933,7 @@ pub(super) fn check_s01_transform(
                         }
                     }
                     _ => {
-                        return Err(unsupported(
+                        return Err(unsupported!(
                             "transform",
                             raw_value,
                             "unknown or unsupported `transform` function",
@@ -943,7 +943,7 @@ pub(super) fn check_s01_transform(
                 }
             }
             _ => {
-                return Err(unsupported(
+                return Err(unsupported!(
                     "transform",
                     raw_value,
                     "invalid `transform` token",
@@ -963,7 +963,7 @@ pub(super) fn check_s01_translate(
         return Ok(());
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "translate",
             raw_value,
             "invalid `translate` value",
@@ -971,7 +971,7 @@ pub(super) fn check_s01_translate(
         ));
     };
     if items.len() >= 3 {
-        return Err(unsupported(
+        return Err(unsupported!(
             "translate",
             raw_value,
             "3D `translate` (Z axis) is outside ZenUI's 2D paint transform model",
@@ -981,7 +981,7 @@ pub(super) fn check_s01_translate(
     if items.iter().all(is_length_percentage) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "translate",
             raw_value,
             "`translate` components must be CSS lengths or percentages",
@@ -995,7 +995,7 @@ pub(super) fn check_s01_scale(value: &CssValue, raw_value: &str) -> Result<(), C
         return Ok(());
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             "scale",
             raw_value,
             "invalid `scale` value",
@@ -1003,7 +1003,7 @@ pub(super) fn check_s01_scale(value: &CssValue, raw_value: &str) -> Result<(), C
         ));
     };
     if items.len() >= 3 {
-        return Err(unsupported(
+        return Err(unsupported!(
             "scale",
             raw_value,
             "3D `scale` (Z axis) is outside ZenUI's 2D paint transform model",
@@ -1013,7 +1013,7 @@ pub(super) fn check_s01_scale(value: &CssValue, raw_value: &str) -> Result<(), C
     if items.iter().all(is_number_or_percentage) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "scale",
             raw_value,
             "`scale` components must be numbers or percentages",
@@ -1029,7 +1029,7 @@ pub(super) fn check_s01_rotate(value: &CssValue, raw_value: &str) -> Result<(), 
     if let Some(items) = space_items(value)
         && items.len() >= 2
     {
-        return Err(unsupported(
+        return Err(unsupported!(
             "rotate",
             raw_value,
             "3D axis `rotate` is outside ZenUI's 2D paint transform model",
@@ -1039,7 +1039,7 @@ pub(super) fn check_s01_rotate(value: &CssValue, raw_value: &str) -> Result<(), 
     if is_angle_value(value) {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             "rotate",
             raw_value,
             "`rotate` expects `none` or a 2D angle (`deg`, `rad`, `turn`, `grad`)",
@@ -1079,7 +1079,7 @@ pub(super) fn check_s01_grid_placement(
     max_slashes: usize,
 ) -> Result<(), CapabilityError> {
     if !top_level_numbers_are_integers(raw_value) {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "grid line numbers and spans must be CSS `<integer>` tokens",
@@ -1098,7 +1098,7 @@ pub(super) fn check_s01_grid_placement(
         return Ok(());
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid grid placement value",
@@ -1149,7 +1149,7 @@ pub(super) fn check_s01_grid_placement(
     {
         return Ok(());
     }
-    Err(unsupported(
+    Err(unsupported!(
         prop_name,
         raw_value,
         "invalid grid placement value",
@@ -1284,7 +1284,7 @@ pub(super) fn check_s01_grid_tracks(
         return Ok(());
     }
     if is_template && !function_first_arg_numbers_are_integers(raw_value, "repeat") {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "`repeat()` track count must be a CSS `<integer>` token",
@@ -1292,7 +1292,7 @@ pub(super) fn check_s01_grid_tracks(
         ));
     }
     let Some(items) = space_items(value) else {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "invalid grid track sizing list",
@@ -1301,7 +1301,7 @@ pub(super) fn check_s01_grid_tracks(
     };
     let auto_repeat_count = items.iter().filter(|it| is_auto_repeat_fn(it)).count();
     if auto_repeat_count > 1 {
-        return Err(unsupported(
+        return Err(unsupported!(
             prop_name,
             raw_value,
             "grid track list may contain at most one `repeat(auto-fill|auto-fit, ...)`",
@@ -1331,7 +1331,7 @@ pub(super) fn check_s01_grid_tracks(
     if all_valid && track_count > 0 {
         Ok(())
     } else {
-        Err(unsupported(
+        Err(unsupported!(
             prop_name,
             raw_value,
             "invalid grid track sizing token",

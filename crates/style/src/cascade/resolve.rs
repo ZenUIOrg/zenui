@@ -24,14 +24,19 @@ use super::facts::{Environment, Facts, ResolveError};
 use super::matcher_conditions::resolve_container_unit_basis_opt;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::resolve_custom::{CustomResolver, resolve_direction};
+#[cfg(any(test, feature = "cssom-trace"))]
 use super::resolve_format::format_computed_property_default;
 use super::resolve_inherit::reapply_current_color_expr;
-use super::resolve_layers::{apply_layer_list_normalization, normalize_typed_bg_layers};
+#[cfg(any(test, feature = "cssom-trace"))]
+use super::resolve_layers::apply_layer_list_normalization;
+use super::resolve_layers::normalize_typed_bg_layers;
+#[cfg(any(test, feature = "cssom-trace"))]
+use super::resolve_reset::apply_animation_duration_resolution;
 use super::resolve_reset::{
-    apply_animation_duration_resolution, apply_border_style_width_zeroing,
-    apply_default_current_color_slots, apply_forced_colors, apply_overflow_normalization,
-    canonicalize_sparse_blocks, compute_used_color_scheme, effective_system_colors,
-    evaluated_color_from_parts, initial_style_from_inherited, parent_evaluated_color,
+    apply_border_style_width_zeroing, apply_default_current_color_slots, apply_forced_colors,
+    apply_overflow_normalization, canonicalize_sparse_blocks, compute_used_color_scheme,
+    effective_system_colors, evaluated_color_from_parts, initial_style_from_inherited,
+    parent_evaluated_color,
 };
 use super::resolve_slot::{PendingShorthandCache, eval_physical_slot};
 use super::resolve_var::winning_candidate_var_raw;
@@ -293,6 +298,7 @@ pub(crate) fn resolve_layers_with_defaults_inner(
 }
 
 /// 带完整追踪信息的求值入口（供诊断工具与语料核对测试使用）。
+#[cfg(any(test, feature = "cssom-trace"))]
 pub(crate) fn resolve_layers_with_trace_inner(
     layers: &StyleLayers<'_>,
     facts: &Facts,
@@ -428,10 +434,38 @@ fn resolve_layers_core_with_scratch(
     mut dep_recorder: Option<&mut MatchDepRecorder>,
     scratch: &mut CascadeScratch,
 ) -> Result<CoreResolveResult, ResolveError> {
+    #[cfg(not(any(test, feature = "cssom-trace")))]
+    let record_trace = {
+        let _ = record_trace;
+        false
+    };
     // `CURRENT` 档位下在构层与规则匹配前对全部未审核样式表执行 fail-closed 准入检查。
     let is_current = env.capability.profile() == super::capability::CapabilityProfile::Current;
     if is_current {
+        #[cfg(feature = "runtime-css")]
         super::capability_resolve::check_layers_for_current(layers)?;
+        #[cfg(not(feature = "runtime-css"))]
+        for sheet in layers
+            .base
+            .iter()
+            .chain(layers.components)
+            .chain(layers.utilities)
+        {
+            if !sheet.data.checked_current {
+                return Err(super::capability::CapabilityError::new(
+                    "stylesheet",
+                    super::capability::CapabilityStatus::Unsupported {
+                        reason: super::capability::cap_reason!(
+                            "unchecked stylesheet cannot enter CURRENT resolve without the `runtime-css` feature"
+                        ),
+                        suggestion: super::capability::cap_hint!(
+                            "compile the stylesheet under `CapabilityMatrix::CURRENT` or enable `runtime-css`"
+                        ),
+                    },
+                )
+                .into());
+            }
+        }
     }
 
     // 阶段 1a：跨全部原点预收集活动 `@property` 注册，确保 `@container style(--typed: ...)` 在规则匹配期
@@ -828,6 +862,7 @@ fn resolve_layers_core_with_scratch(
                 StandardProperty::FontSize,
                 SlotEvalOutcome::new(true, non_default, false),
             );
+            #[cfg(any(test, feature = "cssom-trace"))]
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -957,6 +992,7 @@ fn resolve_layers_core_with_scratch(
                 StandardProperty::LineHeight,
                 SlotEvalOutcome::new(true, non_default, false),
             );
+            #[cfg(any(test, feature = "cssom-trace"))]
             if record_trace {
                 let mut matched: Vec<String> =
                     cands.iter().filter_map(|c| c.label.clone()).collect();
@@ -1181,6 +1217,7 @@ fn resolve_layers_core_with_scratch(
     // 阶段 7：Used-value / 跨属性计算值修正（`border-style: none|hidden` 边框宽度归零、`overflow` 配对规范化、`animation-duration: auto` 时间线收敛、`content` 伪元素规范化 + `forced-colors` 强制系统色）。
     apply_border_style_width_zeroing(&mut style, &mut prop_traces, record_trace);
     apply_overflow_normalization(&mut style, &mut prop_traces, record_trace);
+    #[cfg(any(test, feature = "cssom-trace"))]
     if !is_current {
         apply_animation_duration_resolution(&mut style, &mut prop_traces, record_trace);
     }
@@ -1200,9 +1237,29 @@ fn resolve_layers_core_with_scratch(
         &mut prop_traces,
         record_trace,
     );
+    #[cfg(any(test, feature = "cssom-trace"))]
     if !is_current {
         apply_layer_list_normalization(&mut style, &mut prop_traces, record_trace)?;
     } else {
+        if style.paint.bg_layers.is_some() {
+            let bg_count = style
+                .paint
+                .bg_layers
+                .as_deref()
+                .and_then(|b| b.images.as_deref())
+                .map_or(1, |imgs| imgs.len().max(1));
+            normalize_typed_bg_layers(&mut style, bg_count);
+        }
+        if style.mask_layers().is_some() {
+            let mask_count = style
+                .mask_layers()
+                .and_then(|m| m.images.as_deref())
+                .map_or(1, |imgs| imgs.len().max(1));
+            super::computed_mask::normalize_typed_mask_layers(&mut style, mask_count);
+        }
+    }
+    #[cfg(not(any(test, feature = "cssom-trace")))]
+    {
         if style.paint.bg_layers.is_some() {
             let bg_count = style
                 .paint

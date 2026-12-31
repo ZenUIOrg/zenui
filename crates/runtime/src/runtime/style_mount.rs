@@ -106,6 +106,30 @@ thread_local! {
     static INLINE_DECL_CACHE: RefCell<InlineDeclCache> = RefCell::new(InlineDeclCache::default());
 }
 
+pub(crate) fn parse_typed_length_inline(
+    property: &'static str,
+    value: zenui_style::Length,
+) -> Result<Vec<InlineDecl>, StyleMountError> {
+    InlineDecl::from_typed_length(property, value, CapabilityMatrix::CURRENT)
+        .map_err(sheet_parse_error_to_style_error)
+}
+
+fn parse_typed_color_inline(
+    property: &'static str,
+    value: zenui_style::Color,
+) -> Result<Vec<InlineDecl>, StyleMountError> {
+    InlineDecl::from_typed_color(property, value, CapabilityMatrix::CURRENT)
+        .map_err(sheet_parse_error_to_style_error)
+}
+
+fn parse_typed_opacity_inline(
+    property: &'static str,
+    value: zenui_style::Opacity,
+) -> Result<Vec<InlineDecl>, StyleMountError> {
+    InlineDecl::from_typed_opacity(property, value, CapabilityMatrix::CURRENT)
+        .map_err(sheet_parse_error_to_style_error)
+}
+
 /// 将单条 CSS `property: value` 文本解析为级联 [`InlineDecl`]（空值表示移除/不发射）。
 ///
 /// 通过 [`InlineDecl::parse_single_property`] 拒绝顶层 `;` 声明偷渡，确保单个属性通道
@@ -241,12 +265,12 @@ pub(crate) fn split_and_fold_inline_styles(
                 });
             }
             CssStyleValue::Length(Read::Static(v)) => {
-                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                let decls = parse_typed_length_inline(item.property, *v)?;
                 push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Length(Read::Once(once)) => {
                 let v = once.clone().into_inner();
-                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                let decls = parse_typed_length_inline(item.property, v)?;
                 push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Length(Read::Dynamic(_)) => {
@@ -257,12 +281,12 @@ pub(crate) fn split_and_fold_inline_styles(
                 });
             }
             CssStyleValue::Color(Read::Static(v)) => {
-                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                let decls = parse_typed_color_inline(item.property, *v)?;
                 push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Color(Read::Once(once)) => {
                 let v = once.clone().into_inner();
-                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                let decls = parse_typed_color_inline(item.property, v)?;
                 push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Color(Read::Dynamic(_)) => {
@@ -273,12 +297,12 @@ pub(crate) fn split_and_fold_inline_styles(
                 });
             }
             CssStyleValue::Opacity(Read::Static(v)) => {
-                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                let decls = parse_typed_opacity_inline(item.property, *v)?;
                 push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Opacity(Read::Once(once)) => {
                 let v = once.clone().into_inner();
-                let decls = parse_css_inline_value(item.property, &v.to_css_value())?;
+                let decls = parse_typed_opacity_inline(item.property, v)?;
                 push_static_decls(decls, deferred_props, leading_static, seeds);
             }
             CssStyleValue::Opacity(Read::Dynamic(_)) => {
@@ -611,7 +635,7 @@ struct CssStyleRefreshTarget {
 
 fn refresh_css_style_typed<T: crate::node::BindingValue + PartialEq + 'static>(
     target: CssStyleRefreshTarget,
-    to_css: impl FnOnce(&T) -> String,
+    to_decls: impl FnOnce(&'static str, &T) -> Result<Vec<InlineDecl>, StyleMountError>,
     any_changed: &mut bool,
     any_fault: &mut bool,
 ) {
@@ -647,8 +671,7 @@ fn refresh_css_style_typed<T: crate::node::BindingValue + PartialEq + 'static>(
                     }
                     return;
                 }
-                let css_text = to_css(&next_val);
-                match parse_css_inline_value(property, &css_text) {
+                match to_decls(property, &next_val) {
                     Ok(decls) => {
                         if let Some(slot) =
                             state.nodes.binding_table_mut(tree).slot_mut::<T>(binding)
@@ -764,25 +787,25 @@ pub(crate) fn refresh_element_dynamic_css_styles(
         match kind {
             CssStyleKind::Text => refresh_css_style_typed::<String>(
                 target,
-                Clone::clone,
+                |prop, s| parse_css_inline_value(prop, s),
                 &mut any_changed,
                 &mut any_fault,
             ),
             CssStyleKind::Length => refresh_css_style_typed::<zenui_style::Length>(
                 target,
-                |v| v.to_css_value(),
+                |prop, v| parse_typed_length_inline(prop, *v),
                 &mut any_changed,
                 &mut any_fault,
             ),
             CssStyleKind::Color => refresh_css_style_typed::<zenui_style::Color>(
                 target,
-                |v| v.to_css_value(),
+                |prop, v| parse_typed_color_inline(prop, *v),
                 &mut any_changed,
                 &mut any_fault,
             ),
             CssStyleKind::Opacity => refresh_css_style_typed::<zenui_style::Opacity>(
                 target,
-                |v| v.to_css_value(),
+                |prop, v| parse_typed_opacity_inline(prop, *v),
                 &mut any_changed,
                 &mut any_fault,
             ),

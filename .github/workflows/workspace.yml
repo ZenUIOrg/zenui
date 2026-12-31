@@ -269,8 +269,12 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Test (default-off complex-scripts & dynamic-class)
+      - name: Test (default-off complex-scripts, dynamic-class & runtime-css)
         run: |
+          cargo check -p zenui-style --no-default-features --locked
+          cargo test -p zenui-style --no-default-features --locked
+          cargo test -p zenui-style --all-features --locked
+          cargo test -p zenui-css-ir -p zenui-css-value-parse -p zenui-css-parse -p zenui-css --locked
           cargo test -p zenui-render --test renderer_probes --test scene --locked
           cargo test -p zenui-runtime --lib --locked
 
@@ -310,6 +314,9 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (zenui-style static default-off)
+        run: cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
 
       - name: Clippy (xtask shaders)
         run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
@@ -519,6 +526,9 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (zenui-style static default-off)
+        run: cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
 
       - name: Clippy (xtask shaders)
         run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings

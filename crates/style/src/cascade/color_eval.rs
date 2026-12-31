@@ -3,7 +3,7 @@
 //! 颜色空间转换矩阵、缺失分量（`none`）继承与格式化均委托给 [`super::color_spaces`]；
 //! 本模块负责把 `zenui_css` 颜色 AST / 函数求值为全精度 [`EvaluatedColor`]。
 
-use zenui_css::value::{
+use zenui_css_value_parse::value::{
     ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator, Unit,
 };
 
@@ -37,7 +37,7 @@ fn eval_css_color_depth(
     ctx: &ColorEvalCtx,
     depth: usize,
 ) -> Option<EvaluatedColor> {
-    if depth > zenui_css::value::MAX_VALUE_DEPTH {
+    if depth > zenui_css_value_parse::value::MAX_VALUE_DEPTH {
         return None;
     }
     match value {
@@ -46,12 +46,12 @@ fn eval_css_color_depth(
             if name.eq_ignore_ascii_case("currentcolor") {
                 return Some(ctx.current_color);
             }
-            if let Some(sys) = zenui_css::value::SystemColor::from_css(name) {
+            if let Some(sys) = zenui_css_value_parse::value::SystemColor::from_css(name) {
                 let cs = CascadeSystemColor::from_css(sys);
                 return Some(EvaluatedColor::System(cs, ctx.system_colors.get(cs)));
             }
-            let idx = zenui_css::value::lookup_named_color_index(name)?;
-            let (_, rgba) = zenui_css::value::named_color_by_index(idx)?;
+            let idx = zenui_css_value_parse::value::lookup_named_color_index(name)?;
+            let (_, rgba) = zenui_css_value_parse::value::named_color_by_index(idx)?;
             Some(EvaluatedColor::from_rgba8(ColorRgba(rgba)))
         }
         CssValue::Function { name, args } => eval_color_function_depth(name, args, ctx, depth),

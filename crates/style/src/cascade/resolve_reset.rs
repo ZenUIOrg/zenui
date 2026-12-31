@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::parser::parse_inline_style;
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::parser::parse_inline_style;
 
 use super::calc_eval::{CalcContext, computed_line_height_px};
 use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
@@ -1189,6 +1189,7 @@ pub(crate) fn apply_overflow_normalization(
 /// 仅当 `animation-timeline` 为单一关键字 `auto` 时，`auto` 折叠为 `0s`；
 /// 其余时间线（`scroll()`、`view()`、`none`、`--*` 或多图层如 `auto, auto`）均保留 `auto`，
 /// 而显式声明的 `0s` 永不反转为 `auto`。
+#[cfg(any(test, feature = "cssom-trace"))]
 pub(crate) fn apply_animation_duration_resolution(
     style: &mut ComputedStyle,
     traces: &mut BTreeMap<String, PropertyTrace>,

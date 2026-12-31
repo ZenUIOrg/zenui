@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use zenui_css::selector::{
+use zenui_css_value_parse::selector::{
     AnPlusB, Combinator, ComplexSelector, CompoundSelector, PseudoClass, RelativeSelector,
     SimpleSelector,
 };

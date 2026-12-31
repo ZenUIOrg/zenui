@@ -7,14 +7,14 @@
 
 use std::sync::Arc;
 
-use zenui_css::at_rule::{
+use zenui_css_value_parse::at_rule::{
     ContainerCondition, ContainerFeature, ContainerQuery, ContainerQueryList, MAX_CONDITION_OPS,
     MediaCondition, MediaFeature, MediaQuery, MediaQueryList, RangeOp, StyleCondition,
     StyleFeature, SupportsCondition,
 };
-use zenui_css::lexer::{tokenize, trim_css_ascii_ws};
-use zenui_css::parser::{MAX_BLOCK_DEPTH, RuleCondition};
-use zenui_css::value::validate_declaration_value_tokens;
+use zenui_css_value_parse::lexer::{tokenize, trim_css_ascii_ws};
+use zenui_css_value_parse::parser::{MAX_BLOCK_DEPTH, RuleCondition};
+use zenui_css_value_parse::value::validate_declaration_value_tokens;
 
 use super::super::blob_codec::{
     BlobReader, MAX_CONDITION_NESTING_DEPTH, StringTable, check_bounded_depth, u8_to_media_type,
@@ -119,7 +119,8 @@ fn read_media_query_list(
     r: &mut BlobReader<'_>,
     strings: &mut StringTable<'_>,
 ) -> Result<MediaQueryList, SheetParseError> {
-    let count = r.read_count::<MediaQuery>(zenui_css::at_rule::MAX_MEDIA_QUERIES_PER_LIST)?;
+    let count =
+        r.read_count::<MediaQuery>(zenui_css_value_parse::at_rule::MAX_MEDIA_QUERIES_PER_LIST)?;
     let mut queries = Vec::with_capacity(count);
     for _ in 0..count {
         let negated = r.read_bool()?;
@@ -381,8 +382,9 @@ fn read_container_query_list(
     r: &mut BlobReader<'_>,
     strings: &mut StringTable<'_>,
 ) -> Result<ContainerQueryList, SheetParseError> {
-    let count =
-        r.read_count::<ContainerQuery>(zenui_css::at_rule::MAX_CONTAINER_QUERIES_PER_LIST)?;
+    let count = r.read_count::<ContainerQuery>(
+        zenui_css_value_parse::at_rule::MAX_CONTAINER_QUERIES_PER_LIST,
+    )?;
     if count == 0 {
         return Err(bad("empty ContainerQueryList in compiled style blob"));
     }

@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use zenui_css::lexer::{CssToken, tokenize};
-use zenui_css::value::{
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::{
     CalcConst, CalcExpr, CalcMathArg, CssColor, CssValue, CssWideKeyword, ListSeparator,
 };
 
@@ -289,7 +289,10 @@ enum FmtItem<'a> {
     },
 }
 
-fn push_color_mix_stop<'a>(stack: &mut Vec<FmtItem<'a>>, stop: &'a zenui_css::value::ColorMixStop) {
+fn push_color_mix_stop<'a>(
+    stack: &mut Vec<FmtItem<'a>>,
+    stop: &'a zenui_css_value_parse::value::ColorMixStop,
+) {
     if let Some(p) = &stop.percentage {
         stack.push(FmtItem::Val(p));
         stack.push(FmtItem::Lit(" "));
@@ -713,12 +716,12 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut BoundedFmtBuf) -> bool {
                         out.push_str(color_space_css_name(*space));
                         if let Some(m) = hue_method {
                             out.push_str(match m {
-                                zenui_css::value::HueInterpolationMethod::Shorter => " shorter hue",
-                                zenui_css::value::HueInterpolationMethod::Longer => " longer hue",
-                                zenui_css::value::HueInterpolationMethod::Increasing => {
+                                zenui_css_value_parse::value::HueInterpolationMethod::Shorter => " shorter hue",
+                                zenui_css_value_parse::value::HueInterpolationMethod::Longer => " longer hue",
+                                zenui_css_value_parse::value::HueInterpolationMethod::Increasing => {
                                     " increasing hue"
                                 }
-                                zenui_css::value::HueInterpolationMethod::Decreasing => {
+                                zenui_css_value_parse::value::HueInterpolationMethod::Decreasing => {
                                     " decreasing hue"
                                 }
                             });

@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use zenui_css::selector::{SelectorProfile, parse_selector_list};
+use zenui_css_parse::selector::{SelectorProfile, parse_selector_list};
 
 use super::relation::{lookup_existing_compound, try_canonicalize_local_compound};
 use super::{
