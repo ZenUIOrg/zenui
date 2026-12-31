@@ -23,7 +23,7 @@ pub struct ImpactReport {
     pub affected_packages: BTreeSet<String>,
     /// 是否触及公共 API 或文档注释，用于触发 `cargo doc` 门禁。
     pub touches_docs_or_public_api: bool,
-    /// 是否触及含全局驻留池/缓存的无头核心 crate（`zenui-css`/`zenui-style`/`zenui-tailwind`）。
+    /// 是否触及含全局驻留池/缓存的无头核心 crate（`zenui-css*`/`zenui-style`/`zenui-tailwind`）。
     pub touches_global_pool_crates: bool,
     /// 是否触及离线着色器源码或着色器管线。
     pub touches_shaders: bool,
@@ -39,6 +39,9 @@ impl ImpactReport {
         let touches_global_pool_crates = changed_files.is_empty()
             || changed_files.iter().any(|p| {
                 p.starts_with("crates/css/")
+                    || p.starts_with("crates/css-ir/")
+                    || p.starts_with("crates/css-value-parse/")
+                    || p.starts_with("crates/css-parse/")
                     || p.starts_with("crates/style/")
                     || p.starts_with("crates/tailwind/")
             });

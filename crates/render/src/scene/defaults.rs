@@ -1,6 +1,6 @@
 //! ADR-0075 框架内置默认样式表：`Origin::Base` preflight 与 `Origin::Components` 控件固有基底。
 //!
-//! 两张表在构建期由 `crates/render/build.rs` 经 [`CapabilityMatrix::CURRENT`] 预编译为确定性
+//! 两张表在构建期由 `crates/render/build.rs` 经 [`zenui_style::cascade::CapabilityMatrix::CURRENT`] 预编译为确定性
 //! `ZCS1` 二进制载荷，首次级联求值时通过 [`OnceLock`] 零解析水合并长期驻留，帧路径零字符串解析；
 //! 所有规则处于 `Base` / `Components` 底部，可被任意作者 `css!`、工具类或内联声明按标准级联覆盖。
 

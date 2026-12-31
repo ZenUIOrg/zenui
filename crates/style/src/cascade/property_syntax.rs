@@ -19,7 +19,7 @@ use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_saturate_i32, eval_css_qty,
     eval_length_px, format_css_number, format_css_px, format_px_percent_text,
 };
-use super::capability::{CapabilityError, CapabilityStatus};
+use super::capability::{CapabilityError, CapabilityStatus, cap_hint, cap_reason};
 use super::capability_calc::{
     CalcExpected, calc_contains_percentage, check_calc_type, is_angle_unit, is_angle_value,
     is_color_value, is_finite_calc_expected, is_finite_number, is_frequency_unit,
@@ -921,10 +921,10 @@ fn check_parsed_syntax_initial_value(
                 return Err(CapabilityError::new(
                     format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
-                        reason: crate::cascade::capability::cap_reason!(
+                        reason: cap_reason!(
                             "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords"
                         ),
-                        suggestion: crate::cascade::capability::cap_hint!(
+                        suggestion: cap_hint!(
                             "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`"
                         ),
                     },
@@ -937,10 +937,10 @@ fn check_parsed_syntax_initial_value(
                 return Err(CapabilityError::new(
                     target,
                     CapabilityStatus::Unsupported {
-                        reason: crate::cascade::capability::cap_reason!(
+                        reason: cap_reason!(
                             "typed `@property` registrations (non-`*` syntax) require an `initial-value`"
                         ),
-                        suggestion: crate::cascade::capability::cap_hint!(
+                        suggestion: cap_hint!(
                             "add a computationally independent `initial-value` matching `syntax`"
                         ),
                     },
@@ -951,10 +951,8 @@ fn check_parsed_syntax_initial_value(
                 CapabilityError::new(
                     format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
-                        reason: crate::cascade::capability::cap_reason!(
-                            "malformed `@property initial-value`"
-                        ),
-                        suggestion: crate::cascade::capability::cap_hint!(
+                        reason: cap_reason!("malformed `@property initial-value`"),
+                        suggestion: cap_hint!(
                             "provide a valid CSS value matching the declared `syntax`"
                         ),
                     },
@@ -965,10 +963,10 @@ fn check_parsed_syntax_initial_value(
                 return Err(CapabilityError::new(
                     format!("{target} (initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
-                        reason: crate::cascade::capability::cap_reason!(
+                        reason: cap_reason!(
                             "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)"
                         ),
-                        suggestion: crate::cascade::capability::cap_hint!(
+                        suggestion: cap_hint!(
                             "use an absolute length (e.g. `0px`), color, percentage, number, or keyword"
                         ),
                     },
@@ -1004,22 +1002,20 @@ fn check_parsed_syntax_initial_value(
                     return Err(CapabilityError::new(
                         format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                         CapabilityStatus::Unsupported {
-                            reason: crate::cascade::capability::cap_reason!(
+                            reason: cap_reason!(
                                 "3D transforms are outside ZenUI's 2D paint transform model"
                             ),
-                            suggestion: crate::cascade::capability::cap_hint!(
-                                "use 2D `translate`, `scale`, or `rotate`"
-                            ),
+                            suggestion: cap_hint!("use 2D `translate`, `scale`, or `rotate`"),
                         },
                     ));
                 }
                 return Err(CapabilityError::new(
                     format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                     CapabilityStatus::Unsupported {
-                        reason: crate::cascade::capability::cap_reason!(
+                        reason: cap_reason!(
                             "`@property initial-value` does not match the declared `syntax`"
                         ),
-                        suggestion: crate::cascade::capability::cap_hint!(
+                        suggestion: cap_hint!(
                             "ensure `initial-value` conforms to one of the types listed in `syntax`"
                         ),
                     },
@@ -1058,10 +1054,10 @@ pub(super) fn check_registered_property_parts_for_current(
             return Err(CapabilityError::new(
                 format!("{target} (initial-value: {init_diag})"),
                 CapabilityStatus::Unsupported {
-                    reason: crate::cascade::capability::cap_reason!(
+                    reason: cap_reason!(
                         "`@property initial-value` must be a valid balanced declaration value without `var()` or CSS-wide keywords"
                     ),
-                    suggestion: crate::cascade::capability::cap_hint!(
+                    suggestion: cap_hint!(
                         "provide a static balanced initial value or omit `initial-value` for `syntax: \"*\"`"
                     ),
                 },
@@ -1075,10 +1071,8 @@ pub(super) fn check_registered_property_parts_for_current(
             return Err(CapabilityError::new(
                 format!("{target} (syntax: {syn_diag})"),
                 CapabilityStatus::Unsupported {
-                    reason: crate::cascade::capability::cap_reason!(
-                        "invalid CSS `@property` `syntax` definition"
-                    ),
-                    suggestion: crate::cascade::capability::cap_hint!(
+                    reason: cap_reason!("invalid CSS `@property` `syntax` definition"),
+                    suggestion: cap_hint!(
                         "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components"
                     ),
                 },
@@ -1087,10 +1081,10 @@ pub(super) fn check_registered_property_parts_for_current(
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
+                reason: cap_reason!(
                     "typed `@property` registrations (non-`*` syntax) require an `initial-value`"
                 ),
-                suggestion: crate::cascade::capability::cap_hint!(
+                suggestion: cap_hint!(
                     "add a computationally independent `initial-value` matching `syntax`"
                 ),
             },
@@ -1101,12 +1095,8 @@ pub(super) fn check_registered_property_parts_for_current(
         CapabilityError::new(
             format!("{target} (initial-value: {init_diag})"),
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
-                    "malformed `@property initial-value`"
-                ),
-                suggestion: crate::cascade::capability::cap_hint!(
-                    "provide a valid CSS value matching the declared `syntax`"
-                ),
+                reason: cap_reason!("malformed `@property initial-value`"),
+                suggestion: cap_hint!("provide a valid CSS value matching the declared `syntax`"),
             },
         )
     })?;
@@ -1115,10 +1105,10 @@ pub(super) fn check_registered_property_parts_for_current(
         return Err(CapabilityError::new(
             format!("{target} (initial-value: {init_diag})"),
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
+                reason: cap_reason!(
                     "`@property initial-value` must be computationally independent (no `var()`, CSS-wide keywords, or font/container-relative units)"
                 ),
-                suggestion: crate::cascade::capability::cap_hint!(
+                suggestion: cap_hint!(
                     "use an absolute length (e.g. `0px`), color, percentage, number, or keyword"
                 ),
             },
@@ -1138,10 +1128,8 @@ pub(super) fn check_registered_property_parts_for_current(
         return Err(CapabilityError::new(
             format!("{target} (syntax: {syn_diag})"),
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
-                    "invalid CSS `@property` `syntax` definition"
-                ),
-                suggestion: crate::cascade::capability::cap_hint!(
+                reason: cap_reason!("invalid CSS `@property` `syntax` definition"),
+                suggestion: cap_hint!(
                     "use `\"*\"`, a supported lowercase `<type>`, or `|`-separated valid components"
                 ),
             },
@@ -1154,22 +1142,20 @@ pub(super) fn check_registered_property_parts_for_current(
             return Err(CapabilityError::new(
                 format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                 CapabilityStatus::Unsupported {
-                    reason: crate::cascade::capability::cap_reason!(
+                    reason: cap_reason!(
                         "3D transforms are outside ZenUI's 2D paint transform model"
                     ),
-                    suggestion: crate::cascade::capability::cap_hint!(
-                        "use 2D `translate`, `scale`, or `rotate`"
-                    ),
+                    suggestion: cap_hint!("use 2D `translate`, `scale`, or `rotate`"),
                 },
             ));
         }
         return Err(CapabilityError::new(
             format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
+                reason: cap_reason!(
                     "`@property initial-value` does not match the declared `syntax`"
                 ),
-                suggestion: crate::cascade::capability::cap_hint!(
+                suggestion: cap_hint!(
                     "ensure `initial-value` conforms to one of the types listed in `syntax`"
                 ),
             },
@@ -1186,12 +1172,10 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
+                reason: cap_reason!(
                     "`@property` name must be a valid custom property starting with `--`"
                 ),
-                suggestion: crate::cascade::capability::cap_hint!(
-                    "use a custom property name such as `--my-token`"
-                ),
+                suggestion: cap_hint!("use a custom property name such as `--my-token`"),
             },
         ));
     }
@@ -1199,10 +1183,8 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
-                    "`@property` name exceeds maximum byte length (1024 bytes)"
-                ),
-                suggestion: crate::cascade::capability::cap_hint!(
+                reason: cap_reason!("`@property` name exceeds maximum byte length (1024 bytes)"),
+                suggestion: cap_hint!(
                     "shorten the custom property name within ZenUI's size limits"
                 ),
             },
@@ -1216,10 +1198,10 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
+                reason: cap_reason!(
                     "`@property` `initial-value` exceeds maximum byte length (65536 bytes)"
                 ),
-                suggestion: crate::cascade::capability::cap_hint!(
+                suggestion: cap_hint!(
                     "shorten the `@property` `initial-value` within ZenUI's size limits"
                 ),
             },
@@ -1229,12 +1211,8 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
-                    "`@property` requires an `inherits: true | false` descriptor"
-                ),
-                suggestion: crate::cascade::capability::cap_hint!(
-                    "declare `inherits: false;` or `inherits: true;`"
-                ),
+                reason: cap_reason!("`@property` requires an `inherits: true | false` descriptor"),
+                suggestion: cap_hint!("declare `inherits: false;` or `inherits: true;`"),
             },
         ));
     }
@@ -1242,10 +1220,8 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             target,
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
-                    "`@property` requires a `syntax` descriptor"
-                ),
-                suggestion: crate::cascade::capability::cap_hint!(
+                reason: cap_reason!("`@property` requires a `syntax` descriptor"),
+                suggestion: cap_hint!(
                     "declare `syntax: \"*\";` or a typed syntax such as `syntax: \"<length>\";`"
                 ),
             },
@@ -1256,10 +1232,8 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
         return Err(CapabilityError::new(
             format!("{target} (syntax: {syn_diag:?})"),
             CapabilityStatus::Unsupported {
-                reason: crate::cascade::capability::cap_reason!(
-                    "invalid CSS `@property` `syntax` string"
-                ),
-                suggestion: crate::cascade::capability::cap_hint!(
+                reason: cap_reason!("invalid CSS `@property` `syntax` string"),
+                suggestion: cap_hint!(
                     "use `\"*\"`, a supported lowercase `<type>` (e.g. `<length>`, `<color>`, `<percentage>`), or `|`-separated valid components"
                 ),
             },

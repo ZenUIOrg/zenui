@@ -364,7 +364,10 @@ jobs:
         if: needs.changes.outputs.code_count != '0'
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --no-deps --locked
+        run: |
+          cargo doc --workspace --no-deps --locked
+          cargo doc -p zenui-style --no-default-features --no-deps --locked
+          cargo doc -p zenui --no-deps --locked
 
       # 全仓文档检查：链接、索引可达性、ADR/验收元数据、证据引用、
       # 架构表与注释引用。docs-only PR 也要跑，避免旧文档绕过检查。

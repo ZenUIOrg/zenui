@@ -164,7 +164,7 @@ impl Sheet {
 
     /// 携带静态 CSS 原文与懒编译槽的 `css!` 作用域表（`const fn`，支持展开期 `declares_hook` 断言）。
     ///
-    /// `css` 在宏展开期已经过 [`CapabilityMatrix::CURRENT`] 校验；运行时首次调用
+    /// `css` 在宏展开期已经过 [`super::CapabilityMatrix::CURRENT`] 校验；运行时首次调用
     /// [`Self::compiled_ref`] 或 [`Self::try_compiled_ref`] 时编译一次并缓存成功结果于 `compiled` 槽中
     /// （编译失败不污染 `OnceLock`，后续可重试）。
     pub const fn scope_css(
@@ -184,7 +184,7 @@ impl Sheet {
 
     /// 携带编译期 `ZCS1` 二进制载荷与懒水合槽的 `css!` 作用域表（`const fn`，支持展开期 `declares_hook` 断言）。
     ///
-    /// 宏展开期已由 [`CompiledSheet::parse_css`]（[`CapabilityMatrix::CURRENT`]）完成校验与编码；
+    /// 宏展开期已由 `CompiledSheet::parse_css`（[`super::CapabilityMatrix::CURRENT`]）完成校验与编码；
     /// 运行期首次访问时强制要求 `checked_current == true` 并按 `SelectorCheckMode::Strict` 经
     /// Phase 1 单源门禁核验后原子水合并缓存于 `compiled` 槽中。
     pub const fn scope_compiled_blob(
@@ -272,7 +272,7 @@ impl Sheet {
 
     /// 按规范化（排序去重）token 集合查找或编译并驻留 Tailwind 下沉 class 样式表。
     ///
-    /// 与 [`Self::interned_lowered_class`] 共用独立确定性池，与调用方自定义编译表严格隔离，
+    /// 与 `Self::interned_lowered_class` 共用独立确定性池，与调用方自定义编译表严格隔离，
     /// 保证任意自定义 [`Self::try_intern_compiled_class`] 绝不会污染静态/动态 Tailwind 下沉结果。
     ///
     /// # Errors
@@ -292,7 +292,7 @@ impl Sheet {
     /// - 未命中时先释放表池锁再执行 `compile()`（避免与属性/值池嵌套加锁死锁）；
     /// - `compile()` 返回 `Err` 时对全局表池零写入；
     /// - `["flex", "p-4"]` 与 `["p-4", "flex"]` 命中同一 `&'static Sheet`（指针相等）；
-    /// - 与 [`Self::interned_lowered_class`] / [`Self::try_intern_lowered_class_with`] 使用独立表池，
+    /// - 与 `Self::interned_lowered_class` / [`Self::try_intern_lowered_class_with`] 使用独立表池，
     ///   不会与 Tailwind 4.3.5 下沉表冲突。
     ///
     /// # Errors
@@ -558,7 +558,7 @@ impl Sheet {
 
     /// 供 `view!` / `recipe!` 宏展开编译期 `ZCS1` 二进制载荷使用的按规范化 token 与载荷字节内容去重驻留入口。
     ///
-    /// 使用独立于确定性 Tailwind 下沉池（[`Self::interned_lowered_class`] /
+    /// 使用独立于确定性 Tailwind 下沉池（`Self::interned_lowered_class` /
     /// [`Self::try_intern_lowered_class_with`]）的内容寻址驻留池：
     /// - 跨 crate 相同规范化 token 集合与相同 `ZCS1` 字节内容复用同一 `&'static Sheet`；
     /// - 不同载荷字节即使携带相同 token 集合也绝不互相覆盖，且绝不污染确定性 Tailwind 下沉池；
@@ -702,7 +702,7 @@ impl Sheet {
 
     /// 按借用获取本表承载的 `&'static CompiledSheet`（热路径零锁、零 `Arc` 克隆）。
     ///
-    /// 对于 `scope_css` 作用域表，首次访问时按 [`CapabilityMatrix::CURRENT`] 编译并缓存；
+    /// 对于 `scope_css` 作用域表，首次访问时按 [`super::CapabilityMatrix::CURRENT`] 编译并缓存；
     /// 若需区分编译错误，请调用 [`Self::try_compiled_ref`]。
     pub fn compiled_ref(&self) -> Option<&'static CompiledSheet> {
         self.try_compiled_ref().ok().flatten()

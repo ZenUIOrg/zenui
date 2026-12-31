@@ -2,8 +2,8 @@
 //!
 //! 保持 [`Sheet`] 为 `Copy` 且无 `Drop` 胶水，使 `zenui-macro` 的 `const` 作用域表与
 //! 展开期 `declares_hook` 断言零改动通过；同时提供拥有所有权的 [`CompiledSheet`] 与
-//! [`SheetBuilder`] 承载统一解析器产出的已排序规则、`@property` 登记与层次化 `@layer`
-//! 顺序表，避免测试或临时解析污染全局驻留池。
+//! （在启用 `runtime-css` 特性时）`SheetBuilder` 承载统一解析器产出的已排序规则、`@property`
+//! 登记与层次化 `@layer` 顺序表，避免测试或临时解析污染全局驻留池。
 
 use std::borrow::Cow;
 #[cfg(feature = "runtime-css")]
@@ -1180,12 +1180,22 @@ impl CompiledSheet {
         self.data.required_caps
     }
 
-    /// 克隆本样式表并剥离全部已静态验证成立的 `RuleCondition::Supports` 条件节点。
+    /// 克隆本样式表并剥离全部已在 `CURRENT` 编译期静态验证成立的 `RuleCondition::Supports` 条件节点。
     ///
-    /// 仅用于 `checked_current == true` 样式表在宏展开期或 `build.rs` 写入 `ZCS1` 载荷之前，
+    /// 严格仅接受 `checked_current == true` 样式表（在宏展开期或 `build.rs` 写入 `ZCS1` 载荷之前调用），
     /// 使纯静态运行期二进制（未启用 `runtime-css`）无需携带 `@supports` 复解析器即可安全水合。
-    #[must_use]
-    pub fn without_supports_conditions(&self) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// 若本表为 `FULL_CASCADE`（`checked_current == false`），返回 [`SheetParseError::UnsupportedInput`]，
+    /// 防止未剪枝的假 `@supports` 或 Tier-C 条件被误激活。
+    pub fn without_supports_conditions(&self) -> Result<Self, SheetParseError> {
+        let s = &self.data;
+        if !s.checked_current {
+            return Err(SheetParseError::UnsupportedInput(
+                "`without_supports_conditions` requires a `CapabilityMatrix::CURRENT` compiled sheet",
+            ));
+        }
         let strip_slice = |conds: &Arc<[Arc<RuleCondition>]>| -> Arc<[Arc<RuleCondition>]> {
             if !conds
                 .iter()
@@ -1200,7 +1210,6 @@ impl CompiledSheet {
                 .collect::<Vec<_>>()
                 .into()
         };
-        let s = &self.data;
         let rules: Vec<CompiledRule> = s
             .rules
             .iter()
@@ -1221,15 +1230,7 @@ impl CompiledSheet {
             .collect();
         let keyframe_conditions: Vec<Arc<[Arc<RuleCondition>]>> =
             s.keyframe_conditions.iter().map(strip_slice).collect();
-        let layer_order: Vec<LayerOrderDecl> = s
-            .layer_order
-            .iter()
-            .map(|lo| LayerOrderDecl {
-                name: lo.name.clone(),
-                conditions: strip_slice(&lo.conditions),
-            })
-            .collect();
-        Self {
+        Ok(Self {
             data: Arc::new(CompiledSheetData {
                 identity_id: next_sheet_identity_id(),
                 rules,
@@ -1238,7 +1239,7 @@ impl CompiledSheet {
                 keyframe_conditions,
                 keyframe_layers: s.keyframe_layers.clone(),
                 hooks: s.hooks.clone(),
-                layer_order,
+                layer_order: s.layer_order.clone(),
                 checked_current: s.checked_current,
                 required_caps: s.required_caps,
                 theme_defaults: Arc::clone(&s.theme_defaults),
@@ -1250,7 +1251,7 @@ impl CompiledSheet {
                 self_viewport_media: s.self_viewport_media.clone(),
                 descendant_viewport_media: s.descendant_viewport_media.clone(),
             }),
-        }
+        })
     }
 
     /// 将本表驻留到有界全局表池并返回一个可放进 [`super::ComposeInput`] 的 `&'static Sheet`。
@@ -1677,7 +1678,8 @@ impl SheetBuilder {
                 &self.keyframe_conditions,
                 &self.layer_order,
             );
-        let required_caps = required_caps_for_sheet_parts(&rules, &self.keyframes);
+        let required_caps =
+            required_caps_for_sheet_parts(&rules, &self.properties, &self.keyframes);
         CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 identity_id: next_sheet_identity_id(),
@@ -1769,7 +1771,7 @@ impl LoweredSheetChecker {
     }
 }
 
-/// 供 [`LoweredSheetBuilder::push_lowered_keyframes`] 传入的单条关键帧停点切片描述。
+/// 供 `LoweredSheetBuilder::push_lowered_keyframes`（需 `runtime-css` 特性）传入的单条关键帧停点切片描述。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoweredKeyframeStop<'a> {
     /// 停点偏移列表（万分之一百分点，`0..=1_000_000`）。

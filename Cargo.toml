@@ -198,7 +198,7 @@ opt-level = 1
 [profile.dev.package.zenui-render]
 opt-level = 1
 
-# 交互运行 profile：继承 dev，对 8 个本地热路径 crate 开启 opt-level = 2，
+# 交互运行 profile：继承 dev，对 11 个本地热路径 crate 开启 opt-level = 2，
 # 让可见交互应用保持丝滑帧率，而不拖慢日常 `cargo test` / `cargo check` 增量编译。
 [profile.dev-ui]
 inherits = "dev"

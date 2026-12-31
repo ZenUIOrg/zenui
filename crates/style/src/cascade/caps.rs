@@ -73,10 +73,28 @@ impl CapabilityFlags {
     }
 }
 
-/// 迭代检查 `CssValue` 中是否出现渐变函数调用（零调用栈递归）。
-fn css_value_contains_gradient(root: &CssValue) -> bool {
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
+enum SliceFrame<'a> {
+    Val(&'a CssValue),
+    Slice(&'a [CssValue]),
+}
+
+/// 迭代检查 `CssValue` 中是否出现渐变函数调用（`O(depth)` 切片游标栈，零调用栈递归）。
+pub(crate) fn css_value_contains_gradient(root: &CssValue) -> bool {
+    let mut stack = vec![SliceFrame::Val(root)];
+    while let Some(frame) = stack.pop() {
+        let cur = match frame {
+            SliceFrame::Val(v) => v,
+            SliceFrame::Slice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(SliceFrame::Slice(rest));
+                    }
+                    first
+                } else {
+                    continue;
+                }
+            }
+        };
         match cur {
             CssValue::Function { name, args } => {
                 if name.eq_ignore_ascii_case("linear-gradient")
@@ -88,29 +106,42 @@ fn css_value_contains_gradient(root: &CssValue) -> bool {
                 {
                     return true;
                 }
-                for arg in args {
-                    stack.push(arg);
+                if !args.is_empty() {
+                    stack.push(SliceFrame::Slice(args));
                 }
             }
-            CssValue::List { items, .. } => {
-                for item in items {
-                    stack.push(item);
-                }
+            CssValue::List { items, .. } if !items.is_empty() => {
+                stack.push(SliceFrame::Slice(items));
             }
             CssValue::Var {
                 fallback: Some(fb), ..
-            } => stack.push(fb),
-            CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => stack.push(inner),
+            } => stack.push(SliceFrame::Val(fb)),
+            CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
+                stack.push(SliceFrame::Val(inner));
+            }
             _ => {}
         }
     }
     false
 }
 
-/// 迭代检查 `CssValue` 中是否出现 `dashed` / `dotted` / `double` 边框/轮廓样式关键字。
-fn css_value_contains_dashed_border_style(root: &CssValue) -> bool {
-    let mut stack = vec![root];
-    while let Some(cur) = stack.pop() {
+/// 迭代检查 `CssValue` 中是否出现 `dashed` / `dotted` / `double` 边框/轮廓样式关键字（`O(depth)` 切片游标栈）。
+pub(crate) fn css_value_contains_dashed_border_style(root: &CssValue) -> bool {
+    let mut stack = vec![SliceFrame::Val(root)];
+    while let Some(frame) = stack.pop() {
+        let cur = match frame {
+            SliceFrame::Val(v) => v,
+            SliceFrame::Slice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(SliceFrame::Slice(rest));
+                    }
+                    first
+                } else {
+                    continue;
+                }
+            }
+        };
         match cur {
             CssValue::Ident(s)
                 if s.eq_ignore_ascii_case("dashed")
@@ -119,14 +150,50 @@ fn css_value_contains_dashed_border_style(root: &CssValue) -> bool {
             {
                 return true;
             }
-            CssValue::List { items, .. } => {
-                for item in items {
-                    stack.push(item);
-                }
+            CssValue::List { items, .. } if !items.is_empty() => {
+                stack.push(SliceFrame::Slice(items));
             }
             CssValue::Var {
                 fallback: Some(fb), ..
-            } => stack.push(fb),
+            } => stack.push(SliceFrame::Val(fb)),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 迭代检查 `display` 值（含单值、`block grid`/`grid block` 双关键字与 `var()` 回退）是否启用 CSS Grid（`O(depth)` 切片游标栈）。
+pub(crate) fn css_value_contains_grid_display(root: &CssValue) -> bool {
+    let mut stack = vec![SliceFrame::Val(root)];
+    while let Some(frame) = stack.pop() {
+        let cur = match frame {
+            SliceFrame::Val(v) => v,
+            SliceFrame::Slice(slice) => {
+                if let Some((first, rest)) = slice.split_first() {
+                    if !rest.is_empty() {
+                        stack.push(SliceFrame::Slice(rest));
+                    }
+                    first
+                } else {
+                    continue;
+                }
+            }
+        };
+        match cur {
+            CssValue::Ident(s)
+                if s.eq_ignore_ascii_case("grid") || s.eq_ignore_ascii_case("inline-grid") =>
+            {
+                return true;
+            }
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } if !items.is_empty() => {
+                stack.push(SliceFrame::Slice(items));
+            }
+            CssValue::Var {
+                fallback: Some(fb), ..
+            } => stack.push(SliceFrame::Val(fb)),
             _ => {}
         }
     }
@@ -147,25 +214,31 @@ fn is_single_none_or_normal(val: &CssValue, normal_is_noop: bool) -> bool {
     }
 }
 
-/// 按标准属性与结构化值计算单条声明所需的可选引擎能力掩码（编码端与解码端唯一事实源）。
-pub(crate) fn required_caps_for_standard_parts(
+/// 能力判定所需的四类 AST 谓词种类。
+#[derive(Clone, Copy)]
+pub(crate) enum CapPredicate {
+    Attr,
+    Gradient,
+    DashedBorderStyle,
+    GridDisplay,
+}
+
+/// 按标准属性与谓词查询闭包计算单条声明所需的可选引擎能力掩码（编码端与解码端缓存路径共享的唯一事实源）。
+pub(crate) fn required_caps_for_standard_with(
     prop: StandardProperty,
     value: &CssValue,
+    mut query: impl FnMut(CapPredicate) -> bool,
 ) -> CapabilityFlags {
     use StandardProperty as P;
     let mut bits = 0u32;
 
-    if css_value_contains_attr(value) {
+    if query(CapPredicate::Attr) {
         bits |= CapabilityFlags::CSS_ATTR.0;
     }
 
     match prop {
         P::Display => {
-            if matches!(
-                value,
-                CssValue::Ident(s)
-                    if s.eq_ignore_ascii_case("grid") || s.eq_ignore_ascii_case("inline-grid")
-            ) {
+            if query(CapPredicate::GridDisplay) {
                 bits |= CapabilityFlags::CSS_GRID.0;
             }
         }
@@ -187,7 +260,7 @@ pub(crate) fn required_caps_for_standard_parts(
             bits |= CapabilityFlags::CSS_GRID.0;
         }
         P::Background | P::BackgroundImage => {
-            if css_value_contains_gradient(value) {
+            if query(CapPredicate::Gradient) {
                 bits |= CapabilityFlags::GRADIENTS.0;
             }
         }
@@ -196,6 +269,12 @@ pub(crate) fn required_caps_for_standard_parts(
         | P::BorderRightStyle
         | P::BorderBottomStyle
         | P::BorderLeftStyle
+        | P::BorderInlineStyle
+        | P::BorderBlockStyle
+        | P::BorderInlineStartStyle
+        | P::BorderInlineEndStyle
+        | P::BorderBlockStartStyle
+        | P::BorderBlockEndStyle
         | P::Border
         | P::BorderTop
         | P::BorderRight
@@ -209,7 +288,7 @@ pub(crate) fn required_caps_for_standard_parts(
         | P::BorderInlineEnd
         | P::OutlineStyle
         | P::Outline => {
-            if css_value_contains_dashed_border_style(value) {
+            if query(CapPredicate::DashedBorderStyle) {
                 bits |= CapabilityFlags::DASHED_BORDERS.0;
             }
         }
@@ -259,17 +338,51 @@ pub(crate) fn required_caps_for_standard_parts(
         | P::MaskOrigin
         | P::MaskClip
         | P::MaskComposite
-        | P::MaskMode => {
+        | P::MaskMode
+        | P::MaskType => {
             if !is_single_none_or_normal(value, false) {
                 bits |= CapabilityFlags::EFFECTS.0;
             }
-            if matches!(prop, P::Mask | P::MaskImage) && css_value_contains_gradient(value) {
+            if matches!(prop, P::Mask | P::MaskImage) && query(CapPredicate::Gradient) {
                 bits |= CapabilityFlags::GRADIENTS.0;
             }
         }
         _ => {}
     }
 
+    CapabilityFlags(bits)
+}
+
+/// 按标准属性与结构化值计算单条声明所需的可选引擎能力掩码。
+pub(crate) fn required_caps_for_standard_parts(
+    prop: StandardProperty,
+    value: &CssValue,
+) -> CapabilityFlags {
+    required_caps_for_standard_with(prop, value, |pred| match pred {
+        CapPredicate::Attr => css_value_contains_attr(value),
+        CapPredicate::Gradient => css_value_contains_gradient(value),
+        CapPredicate::DashedBorderStyle => css_value_contains_dashed_border_style(value),
+        CapPredicate::GridDisplay => css_value_contains_grid_display(value),
+    })
+}
+
+/// 计算 `@property` 的 `initial-value` 声明携带的可选引擎能力掩码（如 `<image>` 渐变初始值）。
+pub(crate) fn required_caps_for_property_initial_value(
+    initial_value: Option<&str>,
+) -> CapabilityFlags {
+    let Some(raw) = initial_value else {
+        return CapabilityFlags::NONE;
+    };
+    let Ok(val) = zenui_css_value_parse::value::parse_value(raw) else {
+        return CapabilityFlags::NONE;
+    };
+    let mut bits = 0u32;
+    if css_value_contains_attr(&val) {
+        bits |= CapabilityFlags::CSS_ATTR.0;
+    }
+    if css_value_contains_gradient(&val) {
+        bits |= CapabilityFlags::GRADIENTS.0;
+    }
     CapabilityFlags(bits)
 }
 
@@ -299,10 +412,11 @@ pub(crate) fn required_caps_for_decl(decl: Decl) -> CapabilityFlags {
     }
 }
 
-/// 计算整张已编译样式表（规则 + `@keyframes`）所需的可选引擎能力掩码。
+/// 计算整张已编译样式表（规则、`@property` 初始值与 `@keyframes`）所需的可选引擎能力掩码。
 #[cfg(any(feature = "runtime-css", feature = "blob-encode", test))]
 pub(crate) fn required_caps_for_sheet_parts(
     rules: &[CompiledRule],
+    properties: &[super::sheet::CompiledPropertyRule],
     keyframes: &[KeyframesDef],
 ) -> CapabilityFlags {
     let mut caps = if keyframes.is_empty() {
@@ -316,6 +430,11 @@ pub(crate) fn required_caps_for_sheet_parts(
                 caps = caps.union(required_caps_for_decl(decl));
             }
         }
+    }
+    for prop in properties {
+        caps = caps.union(required_caps_for_property_initial_value(
+            prop.prop.initial_value.as_deref(),
+        ));
     }
     for rule in rules {
         for &decl in rule.decls.iter() {

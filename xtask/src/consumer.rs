@@ -282,7 +282,10 @@ fn check_target_tree(tree_stdout: &str, violations: &mut Vec<String>) {
                 && let Some(close) = trimmed[open + 1..].find(']')
             {
                 let features = &trimmed[open + 1..open + 1 + close];
-                for feat in features.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+                for feat in features
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|f| !f.is_empty())
+                {
                     if matches!(feat, "runtime-css" | "cssom-trace" | "blob-encode")
                         && reported.insert(format!("style-feat:{feat}"))
                     {
@@ -354,11 +357,11 @@ mod tests {
     #[test]
     fn target_tree_accepts_minimal_static_graph() {
         let sample = "\
-zenui-minimal-consumer v0.0.0 []
-zenui v0.1.0 [default]
-zenui-style v0.1.0 [default]
-zenui-css-ir v0.1.0 []
-zenui-css-value-parse v0.1.0 []
+zenui-minimal-consumer v0.0.0 (E:\\code\\[work]\\consumer) []
+zenui v0.1.0 (E:\\code\\[work]\\crates\\zenui) [default]
+zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [default] (*)
+zenui-css-ir v0.1.0 (E:\\code\\[work]\\crates\\css-ir) []
+zenui-css-value-parse v0.1.0 (E:\\code\\[work]\\crates\\css-value-parse) []
 ";
         let mut violations = Vec::new();
         check_target_tree(sample, &mut violations);
@@ -370,7 +373,7 @@ zenui-css-value-parse v0.1.0 []
         let sample = "\
 zenui-minimal-consumer v0.0.0 []
 zenui v0.1.0 [default,dynamic-class]
-zenui-style v0.1.0 [blob-encode,cssom-trace,runtime-css]
+zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [blob-encode, cssom-trace runtime-css] (*)
 zenui-css-parse v0.1.0 []
 zenui-css v0.1.0 []
 zenui-tailwind v0.1.0 []

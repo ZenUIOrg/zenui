@@ -15,26 +15,28 @@ use super::sheet::SheetParseError;
 use super::value::{CompactColor, CompactUnit, Decl, DeclInternError, F32Bits, Value};
 use crate::{Color, Length, LengthUnit, Opacity};
 
-fn length_to_inline_value_and_css(value: Length) -> (Value, CssValue) {
-    let scalar = f64::from(value.fixed() as f32 / 64.0);
-    let bits = F32Bits::from_f64_exact(scalar)
-        .expect("f32::from_bits(fixed / 64.0) is always lossless in F32Bits");
+fn length_to_css(value: Length) -> (Option<Value>, CssValue) {
+    let scalar = f64::from(value.fixed()) / 64.0;
+    let exact_bits = F32Bits::from_f64_exact(scalar);
     match value.unit() {
         LengthUnit::Points => (
-            Value::Dimension(bits, CompactUnit::Px),
+            exact_bits.map(|bits| Value::Dimension(bits, CompactUnit::Px)),
             CssValue::Dimension {
                 value: scalar,
                 unit: Unit::Px,
             },
         ),
         LengthUnit::Em => (
-            Value::Dimension(bits, CompactUnit::Em),
+            exact_bits.map(|bits| Value::Dimension(bits, CompactUnit::Em)),
             CssValue::Dimension {
                 value: scalar,
                 unit: Unit::Em,
             },
         ),
-        LengthUnit::Percent => (Value::Percentage(bits), CssValue::Percentage(scalar)),
+        LengthUnit::Percent => (
+            exact_bits.map(Value::Percentage),
+            CssValue::Percentage(scalar),
+        ),
     }
 }
 
@@ -104,13 +106,17 @@ pub(crate) fn from_typed_length_inner(
     let Some(std_prop) = lookup_exact_standard_property(property)? else {
         return InlineDecl::parse_single_property(property, &value.to_css_value(), matrix);
     };
-    let (inline_val, css_val) = length_to_inline_value_and_css(value);
-    finalize_standard_inline(std_prop, inline_val, &css_val, None, matrix)
+    let (inline_val, css_val) = length_to_css(value);
+    if let Some(inline_val) = inline_val {
+        finalize_standard_inline(std_prop, inline_val, &css_val, None, matrix)
+    } else {
+        finalize_pooled_standard_inline(std_prop, css_val, None, matrix)
+    }
 }
 
 /// 直接由强类型 [`Color`] 构造并校验单属性内联声明（零格式化/零解析快路径）。
 ///
-/// - [`Color::Literal`] 直接编码为内联 [`CompactColor::Rgba`]（零字符串分配、零全局池锁）；
+/// - [`Color::Literal`] 直接编码为内联 [`CompactColor::Srgba`]（零字符串分配、零全局池锁）；
 /// - [`Color::Token`] / [`Color::TokenAlpha`] 直接构造 `CssValue::Var` / `CssColor::ColorMix` AST
 ///   并经单源能力校验与两阶段池提交，跳过 CSS 词法器与值解析器；
 /// - 自定义属性（`--*`）回落至 [`InlineDecl::parse_single_property`] 以保留自定义属性原文。
@@ -136,7 +142,7 @@ pub(crate) fn from_typed_color_inner(
                 fallback_raw: None,
             };
             let raw = format!("var({var_name})");
-            finalize_pooled_standard_inline(std_prop, css_val, raw, matrix)
+            finalize_pooled_standard_inline(std_prop, css_val, Some(raw), matrix)
         }
         Color::TokenAlpha(token, pct) => {
             let var_name = crate::theme::color_token_css_var(token);
@@ -162,7 +168,7 @@ pub(crate) fn from_typed_color_inner(
                 }),
             });
             let raw = format!("color-mix(in srgb, var({var_name}) {pct_u8}%, transparent)");
-            finalize_pooled_standard_inline(std_prop, css_val, raw, matrix)
+            finalize_pooled_standard_inline(std_prop, css_val, Some(raw), matrix)
         }
     }
 }
@@ -170,25 +176,26 @@ pub(crate) fn from_typed_color_inner(
 fn finalize_pooled_standard_inline(
     std_prop: StandardProperty,
     css_val: CssValue,
-    raw: String,
+    raw: Option<String>,
     matrix: CapabilityMatrix,
 ) -> Result<Vec<InlineDecl>, SheetParseError> {
+    let raw_ref = raw.as_deref();
     let is_full = matrix.profile() == CapabilityProfile::FullCascade;
     if is_full {
-        if !is_valid_full_cascade_decl(std_prop, &css_val, Some(&raw)) {
+        if !is_valid_full_cascade_decl(std_prop, &css_val, raw_ref) {
             return Ok(Vec::new());
         }
     } else {
         check_standard_decl_parts_for_current(
             std_prop,
             &css_val,
-            Some(&raw),
+            raw_ref,
             RuleTargetContext::INLINE,
         )?;
     }
     let parsed = zenui_css_value_parse::parser::ParsedDeclaration {
         property: std_prop.css_name().to_owned(),
-        raw_value: raw,
+        raw_value: raw.unwrap_or_default(),
         value: css_val,
         important: false,
     };
@@ -214,16 +221,17 @@ pub(crate) fn from_typed_opacity_inner(
     let Some(std_prop) = lookup_exact_standard_property(property)? else {
         return InlineDecl::parse_single_property(property, &value.to_css_value(), matrix);
     };
-    let scalar = f64::from(f32::from(value.value()) / 100.0);
-    let bits = F32Bits::from_f64_exact(scalar)
-        .expect("f32::from(opacity / 100.0) is always lossless in F32Bits");
-    let inline_val = Value::Number(bits);
+    let scalar = f64::from(value.value()) / 100.0;
     let css_val = CssValue::Number(scalar);
-    // `z-index` / `order` / `grid-column` 等整数敏感属性需检查原始记号是否为整数（`0` / `1` 是整数，`0.5` 不是）。
-    let raw_hint = match value.value() {
-        0 => Some("0"),
-        100 => Some("1"),
-        _ => None,
-    };
-    finalize_standard_inline(std_prop, inline_val, &css_val, raw_hint, matrix)
+    if let Some(bits) = F32Bits::from_f64_exact(scalar) {
+        // `z-index` / `order` / `grid-column` 等整数敏感属性需检查原始记号是否为整数（`0` / `1` 是整数，`0.5` 不是）。
+        let raw_hint = match value.value() {
+            0 => Some("0"),
+            100 => Some("1"),
+            _ => None,
+        };
+        finalize_standard_inline(std_prop, Value::Number(bits), &css_val, raw_hint, matrix)
+    } else {
+        finalize_pooled_standard_inline(std_prop, css_val, None, matrix)
+    }
 }

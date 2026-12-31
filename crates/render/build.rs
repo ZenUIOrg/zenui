@@ -256,7 +256,10 @@ fn compile_builtin_css_blobs(out_dir: &Path) {
             .unwrap_or_else(|err| {
                 panic!("built-in CSS `{file_name}` must compile under CURRENT: {err}")
             })
-            .without_supports_conditions();
+            .without_supports_conditions()
+            .unwrap_or_else(|err| {
+                panic!("built-in CSS `{file_name}` must strip @supports under CURRENT: {err}")
+            });
         let blob = zenui_style::cascade::encode_compiled_sheet(&sheet);
         fs::write(out_dir.join(file_name), blob)
             .unwrap_or_else(|err| panic!("write `{file_name}`: {err}"));

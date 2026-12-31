@@ -150,17 +150,19 @@ impl fmt::Display for CapabilityError {
                     "`{}` is not yet supported in this step (planned for {step}): {reason}",
                     self.target
                 )?;
-                if let Some(hint) = suggestion {
+                if let Some(hint) = suggestion
+                    && !hint.is_empty()
+                {
                     write!(f, " (hint: {hint})")?;
                 }
                 Ok(())
             }
             CapabilityStatus::Unsupported { reason, suggestion } => {
-                write!(
-                    f,
-                    "`{}` is not supported by ZenUI: {reason} (hint: {suggestion})",
-                    self.target
-                )
+                write!(f, "`{}` is not supported by ZenUI: {reason}", self.target)?;
+                if !suggestion.is_empty() {
+                    write!(f, " (hint: {suggestion})")?;
+                }
+                Ok(())
             }
         }
     }
@@ -262,7 +264,7 @@ impl CapabilityMatrix {
     }
 
     /// 按原始 CSS 属性名查询准入状态（始终校验单个合法 CSS 标识符且不驻留未知名称，
-    /// 防止非法/未知属性名污染全局属性驻留表，并与 [`Self::check_declaration_css`] 保持一致）。
+    /// 防止非法/未知属性名污染全局属性驻留表，并与 `Self::check_declaration_css` 保持一致）。
     pub fn property_name_status(self, property: &str) -> CapabilityStatus {
         let Ok(tokens) = zenui_css_value_parse::lexer::tokenize(property) else {
             return CapabilityStatus::Unsupported {

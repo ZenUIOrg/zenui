@@ -60,8 +60,9 @@ mod val;
 use ast::{SelectorDecodePolicy, read_selector_list};
 use cond::read_conditions;
 use current::{
-    CurrentValidationCache, compute_staged_decl_required_caps, compute_staged_sheet_required_caps,
-    validate_staged_decl_for_current, validate_staged_sheet_for_current,
+    CurrentValidationCache, compute_staged_inline_required_caps,
+    compute_staged_sheet_required_caps, validate_staged_decl_for_current,
+    validate_staged_sheet_for_current,
 };
 use val::read_css_value;
 
@@ -288,9 +289,11 @@ fn is_canonical_scope_selector(list: &SelectorList) -> bool {
 
 /// 从 `ZCS1` 编译期二进制载荷零解析水合 [`CompiledSheet`]（两阶段事务提交，失败零池污染）。
 ///
-/// 通用往返入口允许解码 `FULL_CASCADE` 载荷（`checked_current = false`）与 Tailwind 下沉载荷；
-/// 宏展开的 `CURRENT` 专用入口（[`super::Sheet::scope_compiled_blob`]、
-/// [`super::Sheet::interned_compiled_blob`]）会强制要求 `checked_current == true`。
+/// 启用 `runtime-css` 特性时，通用往返入口允许解码 `FULL_CASCADE` 载荷（`checked_current = false`）与
+/// Tailwind 下沉载荷；默认静态构建（未启用 `runtime-css`）强制要求 `checked_current == true`，
+/// 非 `CURRENT` 载荷返回 [`SheetParseError::UnsupportedInput`]。宏展开的 `CURRENT` 专用入口
+/// （[`super::Sheet::scope_compiled_blob`]、[`super::Sheet::interned_compiled_blob`]）始终要求
+/// `checked_current == true`。
 pub fn decode_compiled_sheet(bytes: &[u8]) -> Result<CompiledSheet, SheetParseError> {
     #[cfg(feature = "runtime-css")]
     {
@@ -513,8 +516,13 @@ pub(crate) fn decode_compiled_sheet_with_mode(
     }
 
     // Phase 1 单源重算 `required_caps` 并核对头部：阻断伪造 `required_caps = 0` 绕过渲染器能力门禁。
-    let computed_caps =
-        compute_staged_sheet_required_caps(&staged_rules, &staged_kfs, &pool_entries);
+    let computed_caps = compute_staged_sheet_required_caps(
+        &mut r,
+        &staged_rules,
+        &staged_props,
+        &staged_kfs,
+        &pool_entries,
+    )?;
     if header_caps != computed_caps {
         return Err(bad(
             "required capability flags mismatch in compiled style sheet blob",
@@ -722,10 +730,7 @@ pub(crate) fn decode_inline_decls_checked(
         }
     }
 
-    let mut computed_caps = CapabilityFlags::NONE;
-    for &(_, decl) in &staged {
-        computed_caps = computed_caps.union(compute_staged_decl_required_caps(decl, &pool_entries));
-    }
+    let computed_caps = compute_staged_inline_required_caps(&mut r, &staged, &pool_entries)?;
     if header_caps != computed_caps {
         return Err(bad(
             "required capability flags mismatch in compiled inline style blob",

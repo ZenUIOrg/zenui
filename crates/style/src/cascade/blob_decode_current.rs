@@ -19,14 +19,17 @@ use super::super::capability_resolve::{
     check_standard_decl_parts_for_current,
 };
 use super::super::caps::{
-    CapabilityFlags, required_caps_for_custom_value, required_caps_for_standard_parts,
+    CapPredicate, CapabilityFlags, css_value_contains_dashed_border_style,
+    css_value_contains_gradient, css_value_contains_grid_display,
+    required_caps_for_property_initial_value, required_caps_for_standard_parts,
+    required_caps_for_standard_with,
 };
 use super::super::property::StandardProperty;
 use super::super::property_syntax::check_registered_property_parts_for_current;
 use super::super::sheet::SheetParseError;
 use super::super::value::StagedBlobPoolEntry;
 use super::super::value_helpers::{
-    is_integer_sensitive_property, try_serialize_css_value_raw_bounded,
+    css_value_contains_attr, is_integer_sensitive_property, try_serialize_css_value_raw_bounded,
 };
 use super::{
     StagedDecl, StagedKeyframes, StagedProp, StagedPropertyRule, StagedRule, StagedVal, bad,
@@ -98,34 +101,108 @@ impl<'a> CurrentValidationCache<'a> {
     }
 }
 
-pub(super) fn compute_staged_decl_required_caps(
-    decl: StagedDecl,
-    pool_entries: &[StagedBlobPoolEntry],
-) -> CapabilityFlags {
-    match decl.prop {
-        StagedProp::Custom(_) => match decl.val {
-            StagedVal::Inline(_) => CapabilityFlags::NONE,
-            StagedVal::Pool(_, pidx) => {
-                required_caps_for_custom_value(pool_entries[pidx].css_value())
-            }
-        },
-        StagedProp::Standard(std_prop) => match decl.val {
-            StagedVal::Inline(v) => {
-                let css_val = v.to_css_value_cow();
-                required_caps_for_standard_parts(std_prop, &css_val)
-            }
-            StagedVal::Pool(_, pidx) => {
-                required_caps_for_standard_parts(std_prop, pool_entries[pidx].css_value())
-            }
-        },
+/// 按驻留池下标去重的 Phase-1 能力谓词缓存（每条池项 1 字节，4 项谓词各占 2 位，
+/// 全程向 `BlobReader` 记账，确保 `required_caps` 重算严格保持 `O(N + M)`，阻断共享大池项放大 DoS）。
+pub(super) struct PoolCapsCache {
+    bits: Vec<u8>,
+}
+
+impl PoolCapsCache {
+    const ATTR_KNOWN: u8 = 1 << 0;
+    const ATTR_VAL: u8 = 1 << 1;
+    const GRAD_KNOWN: u8 = 1 << 2;
+    const GRAD_VAL: u8 = 1 << 3;
+    const DASH_KNOWN: u8 = 1 << 4;
+    const DASH_VAL: u8 = 1 << 5;
+    const GRID_KNOWN: u8 = 1 << 6;
+    const GRID_VAL: u8 = 1 << 7;
+
+    pub(super) fn new(r: &mut BlobReader<'_>, pool_len: usize) -> Result<Self, SheetParseError> {
+        r.charge_bytes(pool_len)?;
+        Ok(Self {
+            bits: vec![0u8; pool_len],
+        })
+    }
+
+    fn eval_cached(
+        &mut self,
+        pidx: usize,
+        known_mask: u8,
+        val_mask: u8,
+        compute: impl FnOnce() -> bool,
+    ) -> bool {
+        let entry = &mut self.bits[pidx];
+        if (*entry & known_mask) != 0 {
+            return (*entry & val_mask) != 0;
+        }
+        let val = compute();
+        *entry |= known_mask | if val { val_mask } else { 0 };
+        val
+    }
+
+    pub(super) fn decl_caps(
+        &mut self,
+        decl: StagedDecl,
+        pool_entries: &[StagedBlobPoolEntry],
+    ) -> CapabilityFlags {
+        match decl.prop {
+            StagedProp::Custom(_) => match decl.val {
+                StagedVal::Inline(_) => CapabilityFlags::NONE,
+                StagedVal::Pool(_, pidx) => {
+                    let css_val = pool_entries[pidx].css_value();
+                    if self.eval_cached(pidx, Self::ATTR_KNOWN, Self::ATTR_VAL, || {
+                        css_value_contains_attr(css_val)
+                    }) {
+                        CapabilityFlags::CSS_ATTR
+                    } else {
+                        CapabilityFlags::NONE
+                    }
+                }
+            },
+            StagedProp::Standard(std_prop) => match decl.val {
+                StagedVal::Inline(v) => {
+                    let css_val = v.to_css_value_cow();
+                    required_caps_for_standard_parts(std_prop, &css_val)
+                }
+                StagedVal::Pool(_, pidx) => {
+                    let css_val = pool_entries[pidx].css_value();
+                    // 仅按需惰性扫描对应谓词并缓存，单池项每谓词全表至多遍历一次。
+                    required_caps_for_standard_with(std_prop, css_val, |pred| match pred {
+                        CapPredicate::Attr => {
+                            self.eval_cached(pidx, Self::ATTR_KNOWN, Self::ATTR_VAL, || {
+                                css_value_contains_attr(css_val)
+                            })
+                        }
+                        CapPredicate::Gradient => {
+                            self.eval_cached(pidx, Self::GRAD_KNOWN, Self::GRAD_VAL, || {
+                                css_value_contains_gradient(css_val)
+                            })
+                        }
+                        CapPredicate::DashedBorderStyle => {
+                            self.eval_cached(pidx, Self::DASH_KNOWN, Self::DASH_VAL, || {
+                                css_value_contains_dashed_border_style(css_val)
+                            })
+                        }
+                        CapPredicate::GridDisplay => {
+                            self.eval_cached(pidx, Self::GRID_KNOWN, Self::GRID_VAL, || {
+                                css_value_contains_grid_display(css_val)
+                            })
+                        }
+                    })
+                }
+            },
+        }
     }
 }
 
 pub(super) fn compute_staged_sheet_required_caps(
+    r: &mut BlobReader<'_>,
     staged_rules: &[StagedRule],
+    staged_props: &[StagedPropertyRule],
     staged_kfs: &[StagedKeyframes],
     pool_entries: &[StagedBlobPoolEntry],
-) -> CapabilityFlags {
+) -> Result<CapabilityFlags, SheetParseError> {
+    let mut cache = PoolCapsCache::new(r, pool_entries.len())?;
     let mut caps = if staged_kfs.is_empty() {
         CapabilityFlags::NONE
     } else {
@@ -134,16 +211,34 @@ pub(super) fn compute_staged_sheet_required_caps(
     for kf in staged_kfs {
         for stop in &kf.stops {
             for &decl in &stop.decls {
-                caps = caps.union(compute_staged_decl_required_caps(decl, pool_entries));
+                caps = caps.union(cache.decl_caps(decl, pool_entries));
             }
         }
     }
+    for sp in staged_props {
+        caps = caps.union(required_caps_for_property_initial_value(
+            sp.initial_value.as_deref(),
+        ));
+    }
     for sr in staged_rules {
         for &decl in &sr.decls {
-            caps = caps.union(compute_staged_decl_required_caps(decl, pool_entries));
+            caps = caps.union(cache.decl_caps(decl, pool_entries));
         }
     }
-    caps
+    Ok(caps)
+}
+
+pub(super) fn compute_staged_inline_required_caps(
+    r: &mut BlobReader<'_>,
+    staged: &[(bool, StagedDecl)],
+    pool_entries: &[StagedBlobPoolEntry],
+) -> Result<CapabilityFlags, SheetParseError> {
+    let mut cache = PoolCapsCache::new(r, pool_entries.len())?;
+    let mut caps = CapabilityFlags::NONE;
+    for &(_, decl) in staged {
+        caps = caps.union(cache.decl_caps(decl, pool_entries));
+    }
+    Ok(caps)
 }
 
 pub(super) fn validate_staged_decl_for_current(

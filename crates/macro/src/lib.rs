@@ -476,12 +476,11 @@ fn lower_intrinsic(
                 }
                 style_names.push(key.clone());
                 match lower_general_css_style(prop_name, attribute, root)? {
-                    LoweredCssStyle::StaticBlob(blob_expr) if css_styles.is_empty() => {
-                        if let Some(expr) = blob_expr {
-                            leading_static_style_blobs.push(expr);
-                        }
+                    LoweredCssStyle::StaticBlob(None) => {}
+                    LoweredCssStyle::StaticBlob(Some(expr)) if css_styles.is_empty() => {
+                        leading_static_style_blobs.push(expr);
                     }
-                    LoweredCssStyle::StaticBlob(_) => {
+                    LoweredCssStyle::StaticBlob(Some(_)) => {
                         let lit = literal_string(attribute).expect("static blob came from literal");
                         css_styles.push((prop_name.to_owned(), quote! { #lit }));
                     }

@@ -1258,7 +1258,8 @@ impl LoweredStaged {
                 &keyframe_conditions,
                 &self.layers.layer_order,
             );
-        let required_caps = super::super::caps::required_caps_for_sheet_parts(&rules, &keyframes);
+        let required_caps =
+            super::super::caps::required_caps_for_sheet_parts(&rules, &properties, &keyframes);
         Ok(CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 identity_id: super::next_sheet_identity_id(),

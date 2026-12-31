@@ -159,7 +159,11 @@ pub(crate) fn lower_tailwind_class_sheet(
         }
     }
 
-    let blob = encode_compiled_sheet(&lowered.sheet.without_supports_conditions());
+    let stripped = lowered
+        .sheet
+        .without_supports_conditions()
+        .map_err(|err| syn::Error::new(span, format!("invalid lowered class sheet: {err}")))?;
+    let blob = encode_compiled_sheet(&stripped);
     let blob_lit = syn::LitByteStr::new(&blob, span);
     let sheet_expr = quote! {
         {
