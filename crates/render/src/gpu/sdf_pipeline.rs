@@ -713,8 +713,15 @@ impl SdfPipelines {
         self.layer_bgl
     }
 
-    pub(super) const fn spandrel_bgl(&self) -> Option<BindSlotLayoutId> {
-        self.spandrel_bgl
+    pub(super) fn ensure_spandrel_lut(&mut self) -> Option<BindSlotLayoutId> {
+        let bgl = self.use_spandrel_lut.then(|| {
+            *self
+                .spandrel_bgl
+                .get_or_insert_with(|| SpandrelLutGpu::create_bind_group_layout(&self.device))
+        })?;
+        self.spandrel_lut
+            .get_or_insert_with(|| SpandrelLutGpu::new(&self.device, bgl));
+        Some(bgl)
     }
 
     pub(super) fn spandrel_lut_bg(&self) -> Option<BindGroupId> {
@@ -820,13 +827,8 @@ impl SdfPipelines {
                     ));
                 }
                 SdfDrawRun::Shadows { kind, range } if range.start < range.end => {
-                    let spandrel_bgl = if *kind == ShadowKind::Blur && self.use_spandrel_lut {
-                        let bgl = *self.spandrel_bgl.get_or_insert_with(|| {
-                            SpandrelLutGpu::create_bind_group_layout(&self.device)
-                        });
-                        self.spandrel_lut
-                            .get_or_insert_with(|| SpandrelLutGpu::new(&self.device, bgl));
-                        Some(bgl)
+                    let spandrel_bgl = if *kind == ShadowKind::Blur {
+                        self.ensure_spandrel_lut()
                     } else {
                         None
                     };

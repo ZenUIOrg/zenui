@@ -1402,10 +1402,32 @@ fn stage4b2_conditional_early_z_0_lsb_parity_convex_concave_and_gating() {
     let cfg = RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 320, 240).expect("cfg");
     let mut renderer = GpuRenderer::new(&ctx, cfg);
 
+    // 冷启动首帧直接命中 Early-Z + 模糊阴影（未先跑 Disabled 预热），验证 Spandrel LUT
+    // 布局与 3D 纹理在 Early-Z Pass 2 管线编译前即已就绪，零 panic 且 0-LSB 对等。
+    let mut cold_ez_renderer = GpuRenderer::new(&ctx, cfg);
+    cold_ez_renderer.set_early_z_policy(EarlyZPolicy::Auto);
+    let pixels_cold_ez = render_fresh_full_frame(
+        &mut cold_ez_renderer,
+        &scene,
+        320,
+        240,
+        TextureFormat::Bgra8Unorm,
+    );
+    assert!(
+        cold_ez_renderer.last_early_z_stats().active,
+        "fresh cold renderer must activate Early-Z on frame 1 with blur shadow"
+    );
+    drop(cold_ez_renderer);
+
     renderer.set_early_z_policy(EarlyZPolicy::Disabled);
     let pixels_off =
         render_fresh_full_frame(&mut renderer, &scene, 320, 240, TextureFormat::Bgra8Unorm);
     assert!(!renderer.last_early_z_stats().active);
+    assert_eq!(
+        max_byte_diff(&pixels_off, &pixels_cold_ez),
+        0,
+        "cold first-frame Early-Z with blur shadow must match Disabled bit-for-bit (0-LSB)"
+    );
 
     renderer.set_early_z_policy(EarlyZPolicy::Auto);
     let pixels_auto =

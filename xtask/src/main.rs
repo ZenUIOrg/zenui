@@ -13,7 +13,8 @@
 //!   SHA-256 清单与 `crates/render/src/gpu/aot_shaders.rs`。
 //!
 //! 所有命令均以构建本 xtask 的 workspace manifest 为准，从任意工作目录运行都面向同一仓库；
-//! 除 `build-shaders` 外其余命令均为只读校验，不修改仓库文件，也不进入最终应用运行期依赖图。
+//! 除 `build-shaders`（落盘离线着色器制品）与 `binary-size`（构建目标二进制并解析体积）外，
+//! 其余命令均为只读校验，不修改仓库文件，也不进入最终应用运行期依赖图。
 
 #![forbid(unsafe_code)]
 

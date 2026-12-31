@@ -82,7 +82,7 @@ fn note_store() -> RowStore<Note> {
 fn released_store_readers_leave_storage_accounting() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <ReaderChurn /> }).expect("mount");
-    // 运行时自己的 Todo Store 读取器常驻；其余条目跟随挂载。
+    // 惰性初始化的 Todo Store 未触及时不占读取器条目；以空基线为参照，挂载项各增 1。
     let baseline = app.storage_report();
     let baseline_memory = app.memory_report();
     assert_eq!(

@@ -319,7 +319,7 @@ fn a_window_whose_first_refresh_panics_releases_its_bindings() {
     );
     assert_eq!(
         memory.live_store_readers, fresh_memory.live_store_readers,
-        "only the runtime's own reader is live: {memory:?}"
+        "released store leaves live_store_readers back at fresh baseline: {memory:?}"
     );
     assert_eq!(
         memory.store_reader_bytes, fresh_memory.store_reader_bytes,

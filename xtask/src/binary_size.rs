@@ -2,7 +2,7 @@
 //!
 //! 面向默认模板（`templates/minimal-app`）或指定清单，在单个或多个 Cargo profile
 //! （`release` / `release-dist` / `release-size` / `release-abort`）下执行真实构建，
-//! 解析产出可执行文件的总字节数与 PE 节区（`.text` / `.rdata` / `.data` / `.pdata` / `.reloc`）
+//! 解析产出可执行文件的总字节数与 PE 节区（`.text` / `.rdata` / `.data` / `.pdata` 等）
 //! 占用，以人类可读表格或 `--json` 输出，作为跨阶段优化的可量化基线证据。
 
 use std::fs;
@@ -173,15 +173,13 @@ fn build_and_measure(
     let started = Instant::now();
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(workspace_root);
-    cmd.args([
-        "build",
-        "--locked",
-        "--manifest-path",
-        &manifest_path.to_string_lossy(),
-        "--profile",
-        profile,
-        "--message-format=json-render-diagnostics",
-    ]);
+    cmd.args(["build", "--locked", "--manifest-path"])
+        .arg(manifest_path)
+        .args([
+            "--profile",
+            profile,
+            "--message-format=json-render-diagnostics",
+        ]);
     if let Some(pkg) = &opts.package {
         cmd.args(["-p", pkg]);
     }
@@ -266,39 +264,51 @@ fn find_built_binary(stdout: &str, expected_bin: Option<&str>) -> Option<PathBuf
     found
 }
 
-/// 纯安全 Rust 解析 PE32 / PE32+ 头与节表（非 PE 格式返回 `None`）。
+/// 纯安全 Rust 解析 PE32 / PE32+ 头与节表（非 PE 或截断/溢出格式返回 `None`）。
 pub fn parse_pe_sections(bytes: &[u8]) -> Option<(Option<u16>, Vec<SectionSize>)> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return None;
     }
-    let pe_offset = u32::from_le_bytes(bytes.get(0x3C..0x40)?.try_into().ok()?) as usize;
-    if bytes.get(pe_offset..pe_offset + 4)? != b"PE\0\0" {
+    let pe_offset =
+        usize::try_from(u32::from_le_bytes(bytes.get(0x3C..0x40)?.try_into().ok()?)).ok()?;
+    let pe_sig_end = pe_offset.checked_add(4)?;
+    if bytes.get(pe_offset..pe_sig_end)? != b"PE\0\0" {
         return None;
     }
-    let coff = pe_offset + 4;
-    let num_sections = u16::from_le_bytes(bytes.get(coff + 2..coff + 4)?.try_into().ok()?) as usize;
-    let opt_size = u16::from_le_bytes(bytes.get(coff + 16..coff + 18)?.try_into().ok()?) as usize;
-    let opt_start = coff + 20;
-    let subsystem = if opt_size >= 70 {
-        let sub_slice = bytes.get(opt_start + 68..opt_start + 70)?;
-        Some(u16::from_le_bytes(sub_slice.try_into().ok()?))
+    let coff = pe_sig_end;
+    let opt_start = coff.checked_add(20)?;
+    let coff_hdr = bytes.get(coff..opt_start)?;
+    let num_sections = u16::from_le_bytes(coff_hdr[2..4].try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(coff_hdr[16..18].try_into().ok()?) as usize;
+    let section_table = opt_start.checked_add(opt_size)?;
+    let opt_hdr = bytes.get(opt_start..section_table)?;
+    let subsystem = if opt_hdr.len() >= 70 {
+        let magic = u16::from_le_bytes(opt_hdr[0..2].try_into().ok()?);
+        if magic == 0x10B || magic == 0x20B {
+            Some(u16::from_le_bytes(opt_hdr[68..70].try_into().ok()?))
+        } else {
+            return None;
+        }
     } else {
         None
     };
 
-    let section_table = opt_start.checked_add(opt_size)?;
+    let table_bytes = num_sections.checked_mul(40)?;
+    let table_end = section_table.checked_add(table_bytes)?;
+    if table_end > bytes.len() {
+        return None;
+    }
+
     let mut sections = Vec::with_capacity(num_sections);
     for idx in 0..num_sections {
         let start = section_table.checked_add(idx.checked_mul(40)?)?;
-        let raw_name = bytes.get(start..start + 8)?;
+        let end = start.checked_add(40)?;
+        let hdr = bytes.get(start..end)?;
+        let raw_name = &hdr[0..8];
         let name_end = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
         let name = String::from_utf8_lossy(&raw_name[..name_end]).into_owned();
-        let virtual_bytes = u64::from(u32::from_le_bytes(
-            bytes.get(start + 8..start + 12)?.try_into().ok()?,
-        ));
-        let raw_bytes = u64::from(u32::from_le_bytes(
-            bytes.get(start + 16..start + 20)?.try_into().ok()?,
-        ));
+        let virtual_bytes = u64::from(u32::from_le_bytes(hdr[8..12].try_into().ok()?));
+        let raw_bytes = u64::from(u32::from_le_bytes(hdr[16..20].try_into().ok()?));
         sections.push(SectionSize {
             name,
             raw_bytes,
@@ -337,11 +347,15 @@ fn print_table(manifest_path: &Path, reports: &[BinarySizeReport]) {
             r.build_ms as f64 / 1000.0,
         );
     }
-    if let Some(first) = reports.first() {
-        println!("binary: {}", first.binary_path);
-        if let Some(sub) = first.subsystem {
-            println!("pe_subsystem: {sub}");
-        }
+    for r in reports {
+        println!(
+            "binary ({}): {}{}",
+            r.profile,
+            r.binary_path,
+            r.subsystem
+                .map(|sub| format!(" (pe_subsystem={sub})"))
+                .unwrap_or_default()
+        );
     }
 }
 
@@ -377,6 +391,8 @@ mod tests {
         // NumberOfSections = 2, SizeOfOptionalHeader = 0x70
         buf[0x86..0x88].copy_from_slice(&2u16.to_le_bytes());
         buf[0x94..0x96].copy_from_slice(&0x70u16.to_le_bytes());
+        // Optional header PE32+ magic (0x20B) at opt_start(0x98)
+        buf[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes());
         // Subsystem = 2 (Windows GUI) at opt_start(0x98) + 68 = 0xDC
         buf[0xDC..0xDE].copy_from_slice(&2u16.to_le_bytes());
         // Section 0 at 0x98 + 0x70 = 0x108: ".text"
@@ -403,9 +419,40 @@ mod tests {
     fn rejects_non_pe_bytes_without_panicking() {
         assert!(parse_pe_sections(b"").is_none());
         assert!(parse_pe_sections(b"\x7fELF\x02\x01\x01\0").is_none());
+
         let mut truncated = vec![0u8; 0x80];
         truncated[0..2].copy_from_slice(b"MZ");
         truncated[0x3C..0x40].copy_from_slice(&0x1000u32.to_le_bytes());
         assert!(parse_pe_sections(&truncated).is_none());
+
+        // e_lfanew = u32::MAX 不得触发溢出 panic。
+        let mut max_lfanew = vec![0u8; 0x40];
+        max_lfanew[0..2].copy_from_slice(b"MZ");
+        max_lfanew[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_pe_sections(&max_lfanew).is_none());
+
+        // 截断为 20 字节的节表项（不足完整 40 字节 IMAGE_SECTION_HEADER）必须拒绝。
+        let mut short_sec = vec![0u8; 0x108 + 20];
+        short_sec[0..2].copy_from_slice(b"MZ");
+        short_sec[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        short_sec[0x80..0x84].copy_from_slice(b"PE\0\0");
+        short_sec[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        short_sec[0x94..0x96].copy_from_slice(&0x70u16.to_le_bytes());
+        short_sec[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes());
+        assert!(parse_pe_sections(&short_sec).is_none());
+
+        // 声称 u16::MAX 个节但在表边界之外，必须直接返回 None 且不做大分配。
+        short_sec[0x86..0x88].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(parse_pe_sections(&short_sec).is_none());
+
+        // 非法 OptionalHeader magic 必须拒绝。
+        let mut bad_magic = vec![0u8; 0x108];
+        bad_magic[0..2].copy_from_slice(b"MZ");
+        bad_magic[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bad_magic[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bad_magic[0x86..0x88].copy_from_slice(&0u16.to_le_bytes());
+        bad_magic[0x94..0x96].copy_from_slice(&0x70u16.to_le_bytes());
+        bad_magic[0x98..0x9A].copy_from_slice(&0x9999u16.to_le_bytes());
+        assert!(parse_pe_sections(&bad_magic).is_none());
     }
 }
