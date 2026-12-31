@@ -130,8 +130,17 @@ impl CapabilityError {
     pub const fn suggestion(&self) -> Option<&'static str> {
         match self.status {
             CapabilityStatus::Supported => None,
-            CapabilityStatus::Deferred { suggestion, .. } => suggestion,
-            CapabilityStatus::Unsupported { suggestion, .. } => Some(suggestion),
+            CapabilityStatus::Deferred { suggestion, .. } => match suggestion {
+                Some(s) if !s.is_empty() => Some(s),
+                _ => None,
+            },
+            CapabilityStatus::Unsupported { suggestion, .. } => {
+                if suggestion.is_empty() {
+                    None
+                } else {
+                    Some(suggestion)
+                }
+            }
         }
     }
 }

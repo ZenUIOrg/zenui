@@ -10,101 +10,120 @@ use crate::{Color, Length, LengthUnit, Opacity};
 
 #[test]
 fn typed_inline_decl_constructors_match_parse_single_property_across_all_types() {
+    for matrix in [CapabilityMatrix::CURRENT, CapabilityMatrix::FULL_CASCADE] {
+        for prop in [
+            "width",
+            "height",
+            "padding-top",
+            "margin-left",
+            "font-size",
+            "--custom-len",
+        ] {
+            for len in [
+                Length::px(0.0),
+                Length::px(16.0),
+                Length::px(12.5),
+                Length::px(200.3),
+                Length::px(1024.1),
+                Length::from_fixed(i32::MAX, LengthUnit::Points),
+                Length::from_fixed(i32::MIN + 1, LengthUnit::Points),
+                Length::em(1.5),
+                Length::em(1024.1),
+                Length::percent(50.0),
+                Length::percent(33.3),
+                Length::px(-8.0),
+            ] {
+                let typed = InlineDecl::from_typed_length(prop, len, matrix);
+                let parsed = InlineDecl::parse_single_property(prop, &len.to_css_value(), matrix);
+                assert_eq!(
+                    typed.is_ok(),
+                    parsed.is_ok(),
+                    "ok/err mismatch for length matrix={matrix:?} prop={prop} val={len:?}: typed={typed:?} parsed={parsed:?}"
+                );
+                if let (Ok(t), Ok(p)) = (typed, parsed) {
+                    assert_eq!(
+                        t, p,
+                        "decl mismatch for length matrix={matrix:?} prop={prop} val={len:?}"
+                    );
+                }
+            }
+        }
+
+        for prop in [
+            "color",
+            "background-color",
+            "border-top-color",
+            "width",
+            "--custom-col",
+        ] {
+            for col in [
+                Color::Literal([0x12, 0x34, 0x56, 0xff]),
+                Color::Literal([0x12, 0x34, 0x56, 0x80]),
+                Color::Token(ColorToken::Primary),
+                Color::TokenAlpha(ColorToken::Destructive, 40),
+            ] {
+                let typed = InlineDecl::from_typed_color(prop, col, matrix);
+                let parsed = InlineDecl::parse_single_property(prop, &col.to_css_value(), matrix);
+                assert_eq!(
+                    typed.is_ok(),
+                    parsed.is_ok(),
+                    "ok/err mismatch for color matrix={matrix:?} prop={prop} val={col:?}: typed={typed:?} parsed={parsed:?}"
+                );
+                if let (Ok(t), Ok(p)) = (typed, parsed) {
+                    assert_eq!(
+                        t, p,
+                        "decl mismatch for color matrix={matrix:?} prop={prop} val={col:?}"
+                    );
+                }
+            }
+        }
+
+        for prop in [
+            "opacity",
+            "line-height",
+            "animation",
+            "animation-iteration-count",
+            "z-index",
+            "order",
+            "width",
+            "--custom-op",
+        ] {
+            for raw_pct in 0u8..=100 {
+                let op = Opacity::percent(raw_pct);
+                let typed = InlineDecl::from_typed_opacity(prop, op, matrix);
+                let parsed = InlineDecl::parse_single_property(prop, &op.to_css_value(), matrix);
+                assert_eq!(
+                    typed.is_ok(),
+                    parsed.is_ok(),
+                    "ok/err mismatch for opacity matrix={matrix:?} prop={prop} pct={raw_pct}: typed={typed:?} parsed={parsed:?}"
+                );
+                if let (Ok(t), Ok(p)) = (typed, parsed) {
+                    assert_eq!(
+                        t, p,
+                        "decl mismatch for opacity matrix={matrix:?} prop={prop} pct={raw_pct}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 校验非二进小数在计算样式层（line-height / animation-iteration-count / animation）与文本解析 100% 比特等价。
     let cur = CapabilityMatrix::CURRENT;
-    for prop in [
-        "width",
-        "height",
-        "padding-top",
-        "margin-left",
-        "font-size",
-        "--custom-len",
-    ] {
-        for len in [
-            Length::px(0.0),
-            Length::px(16.0),
-            Length::px(12.5),
-            Length::px(200.3),
-            Length::px(1024.1),
-            Length::from_fixed(i32::MAX, LengthUnit::Points),
-            Length::from_fixed(i32::MIN + 1, LengthUnit::Points),
-            Length::em(1.5),
-            Length::em(1024.1),
-            Length::percent(50.0),
-            Length::percent(33.3),
-            Length::px(-8.0),
-        ] {
-            let typed = InlineDecl::from_typed_length(prop, len, cur);
-            let parsed = InlineDecl::parse_single_property(prop, &len.to_css_value(), cur);
-            assert_eq!(
-                typed.is_ok(),
-                parsed.is_ok(),
-                "ok/err mismatch for length prop={prop} val={len:?}: typed={typed:?} parsed={parsed:?}"
-            );
-            if let (Ok(t), Ok(p)) = (typed, parsed) {
-                assert_eq!(t, p, "decl mismatch for length prop={prop} val={len:?}");
-            }
-        }
-    }
-
-    for prop in [
-        "color",
-        "background-color",
-        "border-top-color",
-        "width",
-        "--custom-col",
-    ] {
-        for col in [
-            Color::Literal([0x12, 0x34, 0x56, 0xff]),
-            Color::Literal([0x12, 0x34, 0x56, 0x80]),
-            Color::Token(ColorToken::Primary),
-            Color::TokenAlpha(ColorToken::Destructive, 40),
-        ] {
-            let typed = InlineDecl::from_typed_color(prop, col, cur);
-            let parsed = InlineDecl::parse_single_property(prop, &col.to_css_value(), cur);
-            assert_eq!(
-                typed.is_ok(),
-                parsed.is_ok(),
-                "ok/err mismatch for color prop={prop} val={col:?}: typed={typed:?} parsed={parsed:?}"
-            );
-            if let (Ok(t), Ok(p)) = (typed, parsed) {
-                assert_eq!(t, p, "decl mismatch for color prop={prop} val={col:?}");
-            }
-        }
-    }
-
-    for prop in [
-        "opacity",
-        "line-height",
-        "animation-iteration-count",
-        "z-index",
-        "width",
-        "--custom-op",
-    ] {
-        for raw_pct in 0u8..=100 {
-            let op = Opacity::percent(raw_pct);
-            let typed = InlineDecl::from_typed_opacity(prop, op, cur);
-            let parsed = InlineDecl::parse_single_property(prop, &op.to_css_value(), cur);
-            assert_eq!(
-                typed.is_ok(),
-                parsed.is_ok(),
-                "ok/err mismatch for opacity prop={prop} pct={raw_pct}: typed={typed:?} parsed={parsed:?}"
-            );
-            if let (Ok(t), Ok(p)) = (typed, parsed) {
-                assert_eq!(t, p, "decl mismatch for opacity prop={prop} pct={raw_pct}");
-            }
-        }
-    }
-
-    // 校验非二进小数在计算样式层（line-height / animation-iteration-count）与文本解析 100% 比特等价。
     let env = Environment::new();
     let facts = Facts::standalone(NodeFacts::new("view"));
     let inherited = Inherited::root(&env);
-    for pct in [10u8, 20, 33, 67, 99] {
+    for pct in [10u8, 20, 33, 50, 67, 99] {
         let op = Opacity::percent(pct);
-        for prop in ["opacity", "line-height", "animation-iteration-count"] {
+        for prop in [
+            "opacity",
+            "line-height",
+            "animation-iteration-count",
+            "animation",
+        ] {
             let typed = InlineDecl::from_typed_opacity(prop, op, cur).expect("typed");
             let parsed =
                 InlineDecl::parse_single_property(prop, &op.to_css_value(), cur).expect("parsed");
+            assert_eq!(typed, parsed, "decl parity prop={prop} pct={pct}");
             let s_typed = Resolve::resolve_layers(
                 &StyleLayers {
                     inline: &typed,
@@ -451,4 +470,5 @@ fn capability_error_display_omits_empty_hint_suffix() {
         !text.contains("(hint:"),
         "empty suggestion must not emit empty hint suffix: {text}"
     );
+    assert_eq!(err.suggestion(), None);
 }

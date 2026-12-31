@@ -200,17 +200,22 @@ pub(crate) fn css_value_contains_grid_display(root: &CssValue) -> bool {
     false
 }
 
-fn is_single_none_or_normal(val: &CssValue, normal_is_noop: bool) -> bool {
-    match val {
-        CssValue::Ident(s) => {
-            s.eq_ignore_ascii_case("none") || (normal_is_noop && s.eq_ignore_ascii_case("normal"))
+fn is_single_none_or_normal(mut val: &CssValue, normal_is_noop: bool) -> bool {
+    loop {
+        match val {
+            CssValue::Ident(s) => {
+                return s.eq_ignore_ascii_case("none")
+                    || (normal_is_noop && s.eq_ignore_ascii_case("normal"));
+            }
+            CssValue::Wide(_) => return true,
+            CssValue::List {
+                separator: ListSeparator::Space,
+                items,
+            } if items.len() == 1 => {
+                val = &items[0];
+            }
+            _ => return false,
         }
-        CssValue::Wide(_) => true,
-        CssValue::List {
-            separator: ListSeparator::Space,
-            items,
-        } if items.len() == 1 => is_single_none_or_normal(&items[0], normal_is_noop),
-        _ => false,
     }
 }
 

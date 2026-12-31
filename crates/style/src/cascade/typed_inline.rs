@@ -223,6 +223,16 @@ pub(crate) fn from_typed_opacity_inner(
     };
     let scalar = f64::from(value.value()) / 100.0;
     let css_val = CssValue::Number(scalar);
+    if super::value_helpers::is_integer_sensitive_property(std_prop)
+        && !matches!(value.value(), 0 | 100)
+    {
+        return finalize_pooled_standard_inline(
+            std_prop,
+            css_val,
+            Some(value.to_css_value()),
+            matrix,
+        );
+    }
     if let Some(bits) = F32Bits::from_f64_exact(scalar) {
         // `z-index` / `order` / `grid-column` 等整数敏感属性需检查原始记号是否为整数（`0` / `1` 是整数，`0.5` 不是）。
         let raw_hint = match value.value() {

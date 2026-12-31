@@ -421,6 +421,14 @@ fn style_literals_validate_css_and_reject_non_string_literals() {
             && ordered_after_dynamic.to_string().contains("\"color\""),
         "{ordered_after_dynamic}"
     );
+
+    let blank_after_dynamic =
+        expand(quote! { <view style:height={px(120.0)} style:padding="   " /> })
+            .expect("whitespace-only static literal after dynamic style is omitted");
+    assert!(
+        !blank_after_dynamic.to_string().contains("\"padding\""),
+        "{blank_after_dynamic}"
+    );
 }
 
 #[test]
