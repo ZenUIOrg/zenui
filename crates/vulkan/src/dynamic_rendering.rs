@@ -47,6 +47,10 @@ impl VulkanStageMask {
     pub const TRANSFER: Self = Self(1 << 12);
     /// `VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT`。
     pub const BOTTOM_OF_PIPE: Self = Self(1 << 13);
+    /// `VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | COMPUTE_SHADER_BIT`。
+    pub const ALL_SHADERS: Self = Self((1 << 15) | (1 << 11));
+    /// `VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | ALL_GRAPHICS_BIT | COMPUTE_SHADER_BIT`。
+    pub const VERTEX_INPUT_AND_SHADERS: Self = Self((1 << 2) | (1 << 15) | (1 << 11));
     /// `VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT`。
     pub const ALL_COMMANDS: Self = Self(1 << 16);
 }
@@ -70,7 +74,11 @@ impl VulkanAccessMask {
     pub const TRANSFER_READ: Self = Self(1 << 11);
     /// 传输目标写。
     pub const TRANSFER_WRITE: Self = Self(1 << 12);
-    /// 顶点/索引/常量读。
+    /// 索引缓冲读（合法绑定于 `VERTEX_INPUT` 阶段）。
+    pub const INDEX_READ: Self = Self(1 << 2);
+    /// 顶点属性与常量缓冲读（合法绑定于 `VERTEX_INPUT | ALL_GRAPHICS | COMPUTE_SHADER` 阶段）。
+    pub const VERTEX_AND_UNIFORM_READ: Self = Self((1 << 1) | (1 << 3));
+    /// 顶点/索引/常量读组合掩码。
     pub const VERTEX_INDEX_UNIFORM_READ: Self = Self((1 << 1) | (1 << 2) | (1 << 3));
 }
 
@@ -126,7 +134,7 @@ pub const fn map_resource_state(
             VulkanImageLayout::DepthAttachmentOptimal,
         ),
         ResourceState::ShaderResource => (
-            VulkanStageMask::ALL_GRAPHICS,
+            VulkanStageMask::ALL_SHADERS,
             VulkanAccessMask::SHADER_READ,
             VulkanImageLayout::ShaderReadOnlyOptimal,
         ),
@@ -150,9 +158,14 @@ pub const fn map_resource_state(
             VulkanAccessMask::NONE,
             VulkanImageLayout::PresentSrc,
         ),
-        ResourceState::VertexOrConstantBuffer | ResourceState::IndexBuffer => (
+        ResourceState::IndexBuffer => (
             VulkanStageMask::VERTEX_INPUT,
-            VulkanAccessMask::VERTEX_INDEX_UNIFORM_READ,
+            VulkanAccessMask::INDEX_READ,
+            VulkanImageLayout::General,
+        ),
+        ResourceState::VertexOrConstantBuffer => (
+            VulkanStageMask::VERTEX_INPUT_AND_SHADERS,
+            VulkanAccessMask::VERTEX_AND_UNIFORM_READ,
             VulkanImageLayout::General,
         ),
     }

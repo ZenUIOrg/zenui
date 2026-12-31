@@ -23,10 +23,11 @@ use zenui_gpu::{
 
 pub use super::wgpu_conv::adapter_info_from_wgpu;
 use super::wgpu_conv::{
-    capabilities_from_wgpu, from_wgpu_format, gcd_u64, to_wgpu_address, to_wgpu_binding_type,
-    to_wgpu_buffer_usages, to_wgpu_color_targets, to_wgpu_depth_stencil, to_wgpu_dimension,
-    to_wgpu_filter, to_wgpu_format, to_wgpu_mipmap_filter, to_wgpu_stages, to_wgpu_texture_usages,
-    to_wgpu_topology, to_wgpu_vertex_attributes, to_wgpu_view_dimension,
+    capabilities_from_wgpu, extract_wgpu_wgsl_source, from_wgpu_format, gcd_u64, to_wgpu_address,
+    to_wgpu_binding_type, to_wgpu_buffer_usages, to_wgpu_color_targets, to_wgpu_depth_stencil,
+    to_wgpu_dimension, to_wgpu_filter, to_wgpu_format, to_wgpu_mipmap_filter, to_wgpu_stages,
+    to_wgpu_texture_usages, to_wgpu_topology, to_wgpu_vertex_attributes, to_wgpu_view_dimension,
+    wgpu_readback_buffer_slice,
 };
 use super::wgpu_recorder::{PassBuffer, WgpuCommandBuffer, WgpuCommandRecorder};
 
@@ -863,7 +864,7 @@ impl RenderDevice for WgpuDevice {
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipelineId, GpuError> {
-        let wgsl = wgpu_conv::extract_wgpu_wgsl_source(desc.shader.source)?;
+        let wgsl = extract_wgpu_wgsl_source(desc.shader.source)?;
         let max_vb = self.inner.device.limits().max_vertex_buffers as usize;
         if desc.vertex_buffers.len() > max_vb {
             return Err(GpuError::InvalidDescriptor {
@@ -953,7 +954,7 @@ impl RenderDevice for WgpuDevice {
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
-        let wgsl = wgpu_conv::extract_wgpu_wgsl_source(desc.shader.source)?;
+        let wgsl = extract_wgpu_wgsl_source(desc.shader.source)?;
         let owned_bgls = self.resolve_bind_group_layouts(desc.bind_slot_layouts)?;
         let bgls: Vec<Option<&wgpu::BindGroupLayout>> = owned_bgls.iter().map(Some).collect();
         let pipeline = self.with_error_scope(|| {
@@ -1256,24 +1257,14 @@ impl RenderDevice for WgpuDevice {
         offset: u64,
         size: u64,
     ) -> Result<Vec<u8>, GpuError> {
-        let t = self.inner.tables.lock().expect("wgpu tables lock");
-        let e = t
-            .buffers
-            .get(&buffer.raw())
+        let src = self
+            .raw_buffer(buffer)
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown buffer id {}", buffer.raw()),
             })?;
-        let (src, buf_size, usage) = (e.raw.clone(), e.size, e.usage);
-        drop(t);
-        wgpu_conv::wgpu_readback_buffer_slice(
-            &self.inner.device,
-            &self.inner.queue,
-            &src,
-            buf_size,
-            usage,
-            offset,
-            size,
-        )
+        self.with_error_scope(|| {
+            wgpu_readback_buffer_slice(&self.inner.device, &self.inner.queue, &src, offset, size)
+        })?
     }
 
     fn signal_and_wait_fence(&self, timeout_ms: u32) -> Result<bool, GpuError> {

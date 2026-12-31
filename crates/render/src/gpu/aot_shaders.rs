@@ -78,7 +78,7 @@ const fn sha(hex: &[u8; 64]) -> [u8; 32] {
 
 /// 离线 AOT 着色器包整包 SHA-256 摘要（用于磁盘 PSO 缓存联合键）。
 pub const BUNDLE_SHA256: [u8; 32] =
-    sha(b"63b999b08d67580039165582ac01b6880ed72d27e80b96d20dbd5c4db3b2bc1d");
+    sha(b"c9664bea710ab81fad3e16653e783da02b8f99071235bd515b175f79576549c9");
 
 /// 单个阶段 DXIL 入口的离线字节码与完整性元数据。
 #[derive(Clone, Copy, Debug)]
@@ -166,15 +166,15 @@ impl AotShaderEntry {
 /// 离线 AOT 着色器 `canvas_cull`。
 pub const CANVAS_CULL: AotShaderEntry = AotShaderEntry {
     name: "canvas_cull",
-    wgsl_sha256: sha(b"f5f8a57cec4f9da5981be168d78be7c8502c0a1ac814142fe2c2c910c3056778"),
-    artifact_sha256: sha(b"f73d77eb7aa8f838641f17432be9213158190325a4cd2c7941df7afb5970369d"),
+    wgsl_sha256: sha(b"b193fe7a11e802a0baf2ba28b4e3587e6aff39bf4fdc65c54af6429d6a29d62d"),
+    artifact_sha256: sha(b"f10e13427f7e4f27212951cf8f698709d14904c9c77db5a7bb40d03c362bbf6a"),
     dxil_entries: &[AotDxilEntry {
         stage: "compute",
         wgsl_entry: "cs_cull",
         hlsl_entry: "cs_cull",
         msl_entry: "cs_cull",
         dxil: platform_dxil!("../../shaders/aot/dxil/canvas_cull.cs_cull.dxil"),
-        dxil_sha256: sha(b"da6efee7f6f68921439020438a885844f91e504e9fe0b5d3818a65da9074c859"),
+        dxil_sha256: sha(b"29db94fe0a3fde34fb682a1438298e2d31092ff1335d2af2f8581b514037a075"),
     }],
     msl: platform_msl!("../../shaders/aot/msl/canvas_cull.msl"),
     spirv: platform_spirv!("../../shaders/aot/spv/canvas_cull.spv"),

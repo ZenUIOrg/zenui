@@ -8,8 +8,11 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenui_gpu::{GpuError, PsoCacheKey, PsoCachePolicy, compute_sha256};
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// `zenui-metal` 磁盘 `MTLBinaryArchive` 封装文件魔数。
 pub const METAL_ARCHIVE_MAGIC: [u8; 4] = *b"ZMBA";
@@ -146,7 +149,8 @@ pub fn persist_archive_atomic(
         })?;
     }
     let encoded = encode_archive_file(key, payload);
-    let tmp = path.with_extension(format!("zmba.tmp.{}", std::process::id()));
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("zmba.tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, &encoded).map_err(|e| GpuError::Validation {
         message: format!("write Metal archive temp {}: {e}", tmp.display()),
     })?;

@@ -68,8 +68,8 @@ fn build_100k_canvas_scene() -> InfiniteCanvasScene {
         });
     }
 
-    // 2) 其余 98,000 个节点铺满 100,000 × 100,000 超大无限世界，覆盖远距平移、微小图元剔除、负坐标象限、超大画板与 NaN 哨兵。
-    for i in 2_000..99_998u64 {
+    // 2) 其余 98,000 个节点铺满 100,000 × 100,000 超大无限世界，覆盖远距平移、微小图元剔除、负坐标象限、超大画板与 NaN/Inf/负圆角哨兵。
+    for i in 2_000..99_996u64 {
         let grid_x = ((i - 2_000) % 320) as f32;
         let grid_y = ((i - 2_000) / 320) as f32;
         let wx = (grid_x - 160.0) * 320.0 + (next_u32() % 80) as f32;
@@ -97,9 +97,9 @@ fn build_100k_canvas_scene() -> InfiniteCanvasScene {
             enabled: !i.is_multiple_of(31),
         });
     }
-    // 超大跨块画板节点（验证 oversized_nodes 与暴力 Oracle 0 偏差）+ NaN 几何哨兵节点
+    // 超大跨块画板节点（验证 oversized_nodes 与暴力 Oracle 0 偏差）+ NaN/Inf/负圆角哨兵节点
     nodes.push(InfiniteCanvasNode {
-        id: 99_999,
+        id: 99_997,
         x: -32_000.0,
         y: -24_000.0,
         width: 10_000.0,
@@ -107,6 +107,28 @@ fn build_100k_canvas_scene() -> InfiniteCanvasScene {
         corner_radius: 0.0,
         color: [40, 50, 70, 255],
         z_rank: 0,
+        enabled: true,
+    });
+    nodes.push(InfiniteCanvasNode {
+        id: 99_998,
+        x: f32::INFINITY,
+        y: 0.0,
+        width: 100.0,
+        height: 100.0,
+        corner_radius: 0.0,
+        color: [0, 255, 0, 255],
+        z_rank: 9998,
+        enabled: true,
+    });
+    nodes.push(InfiniteCanvasNode {
+        id: 99_999,
+        x: 40.0,
+        y: 40.0,
+        width: 30.0,
+        height: 30.0,
+        corner_radius: -12.0,
+        color: [120, 80, 200, 255],
+        z_rank: 5,
         enabled: true,
     });
     nodes.push(InfiniteCanvasNode {
@@ -699,6 +721,44 @@ fn stage5_infinite_canvas_zero_leak_and_error_guards() {
         )
         .expect("empty render ok");
     assert_eq!(stats.workgroups_dispatched, 0);
+
+    // SpatialChunkGrid f32 反投影 1-ULP 跨块边界精确回归（两个已知 1-ULP 反例均须与暴力 Oracle 0 偏差）
+    for (chunk_size, node_x, origin_x, zoom) in [
+        (256.0_f32, 256.0_f32, 10.0_f32, 0.33_f32),
+        (512.0_f32, 512.0_f32, 0.1_f32, 2.21_f32),
+    ] {
+        let edge_scene = InfiniteCanvasScene::from_nodes(
+            vec![InfiniteCanvasNode {
+                id: 77,
+                x: node_x,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+                corner_radius: 0.0,
+                color: [255, 255, 255, 255],
+                z_rank: 0,
+                enabled: true,
+            }],
+            chunk_size,
+        );
+        let edge_cam = InfiniteCanvasCamera {
+            origin_x,
+            origin_y: 0.0,
+            zoom,
+            dpr: 1.0,
+            viewport_phys_width: 2_000,
+            viewport_phys_height: 400,
+            min_size_phys_px: 1.0,
+        };
+        let px_x = (node_x - origin_x) * zoom;
+        let oracle = edge_scene.hit_test_oracle(&edge_cam, px_x, 5.0);
+        let grid = edge_scene.hit_test_screen(&edge_cam, px_x, 5.0);
+        assert_eq!(oracle, Some(77));
+        assert_eq!(
+            grid, oracle,
+            "1-ULP chunk boundary mismatch for chunk={chunk_size}, x={node_x}, origin={origin_x}, zoom={zoom}"
+        );
+    }
 
     // 越界剪裁矩形与格式不匹配均返回显式错误
     assert!(matches!(

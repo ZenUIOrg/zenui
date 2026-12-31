@@ -134,6 +134,23 @@ fn dynamic_rendering_and_synchronization2_enforce_aliasing_first_use() {
     assert_eq!(bar.old_layout, VulkanImageLayout::ColorAttachmentOptimal);
     assert_eq!(bar.new_layout, VulkanImageLayout::ShaderReadOnlyOptimal);
 
+    // 验证 IndexBuffer 与 VertexOrConstantBuffer 阶段/访问掩码满足 synchronization2 VUID（不将 UNIFORM_READ 放于纯 VERTEX_INPUT）
+    let idx_bar = plan_state_barrier(ResourceState::UnorderedAccess, ResourceState::IndexBuffer);
+    assert_eq!(idx_bar.dst_stage, crate::VulkanStageMask::VERTEX_INPUT);
+    assert_eq!(idx_bar.dst_access, crate::VulkanAccessMask::INDEX_READ);
+    let ubo_bar = plan_state_barrier(
+        ResourceState::UnorderedAccess,
+        ResourceState::VertexOrConstantBuffer,
+    );
+    assert_eq!(
+        ubo_bar.dst_stage,
+        crate::VulkanStageMask::VERTEX_INPUT_AND_SHADERS
+    );
+    assert_eq!(
+        ubo_bar.dst_access,
+        crate::VulkanAccessMask::VERTEX_AND_UNIFORM_READ
+    );
+
     let alias = plan_aliasing_first_use(TransientFirstUseOp::Discard, ResourceState::RenderTarget)
         .expect("aliasing transition");
     assert_eq!(alias.old_layout, VulkanImageLayout::Undefined);

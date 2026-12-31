@@ -391,53 +391,39 @@ pub(super) fn wgpu_readback_buffer_slice(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     src: &wgpu::Buffer,
-    buf_size: u64,
-    usage: BufferUsages,
     offset: u64,
     size: u64,
 ) -> Result<Vec<u8>, GpuError> {
-    if !usage.contains(BufferUsages::COPY_SRC)
+    let buf_size = src.size();
+    if !src.usage().contains(wgpu::BufferUsages::COPY_SRC)
+        || !offset.is_multiple_of(4)
+        || !size.is_multiple_of(4)
         || offset.checked_add(size).is_none_or(|e| e > buf_size)
     {
         return Err(GpuError::InvalidDescriptor {
             message: format!("invalid readback_buffer slice {offset}..+{size} for {buf_size}"),
         });
     }
-    if size == 0 {
+    let byte_len = usize::try_from(size).map_err(|_| GpuError::InvalidDescriptor {
+        message: format!("readback_buffer size {size} exceeds usize"),
+    })?;
+    if byte_len == 0 {
         return Ok(Vec::new());
-    }
-    let copy_off = offset & !3;
-    let head = (offset - copy_off) as usize;
-    let copy_len = (offset + size - copy_off)
-        .checked_next_multiple_of(4)
-        .ok_or_else(|| GpuError::ReadbackFailed {
-            message: String::from("readback_buffer alignment overflow"),
-        })?;
-    if copy_off
-        .checked_add(copy_len)
-        .is_none_or(|e| e > src.size())
-    {
-        return Err(GpuError::InvalidDescriptor {
-            message: format!(
-                "wgpu readback_buffer requires 4-byte aligned copy window within {}",
-                src.size()
-            ),
-        });
     }
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("zenui wgpu buffer readback"),
-        size: copy_len,
+        size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("zenui wgpu buffer readback"),
     });
-    enc.copy_buffer_to_buffer(src, copy_off, &staging, 0, copy_len);
+    enc.copy_buffer_to_buffer(src, offset, &staging, 0, size);
     queue.submit([enc.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
     staging
-        .slice(..copy_len)
+        .slice(..size)
         .map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
@@ -455,12 +441,12 @@ pub(super) fn wgpu_readback_buffer_slice(
         })?;
     let mapped =
         staging
-            .slice(..copy_len)
+            .slice(..size)
             .get_mapped_range()
             .map_err(|e| GpuError::ReadbackFailed {
                 message: e.to_string(),
             })?;
-    let bytes = mapped[head..head + (size as usize)].to_vec();
+    let bytes = mapped[..byte_len].to_vec();
     drop(mapped);
     staging.unmap();
     Ok(bytes)

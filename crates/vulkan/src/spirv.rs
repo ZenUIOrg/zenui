@@ -8,8 +8,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zenui_gpu::{AotBindingManifest, GpuError, PsoCacheKey, PsoCachePolicy, compute_sha256};
+
+static NEXT_VK_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// SPIR-V 二进制流小端魔数。
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -262,7 +265,8 @@ pub fn persist_vk_cache_atomic(
         })?;
     }
     let encoded = encode_vk_cache_file(pipeline_cache_uuid, key, payload);
-    let tmp = path.with_extension(format!("zvpc.tmp.{}", std::process::id()));
+    let seq = NEXT_VK_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("zvpc.tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, &encoded).map_err(|e| GpuError::Validation {
         message: format!("write Vulkan cache temp {}: {e}", tmp.display()),
     })?;

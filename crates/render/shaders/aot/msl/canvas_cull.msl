@@ -160,14 +160,14 @@ struct cs_cullInput {
     bool visible = local_8;
     if (!(visible)) {
         out_vis[idx] = 0u;
-        out_quads[idx] = GpuCanvasQuad {metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::uint4(0u)};
+        out_quads[idx] = GpuCanvasQuad {metal::float4(0.0, 0.0, -10.0, -10.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::float4(0.0), metal::uint4(0u)};
         return;
     }
     float r_phys = metal::clamp(n.corner_radius * scale, 0.0, 0.5 * metal::min(w_phys, h_phys));
     uint p_pack = (r_phys > 0.000001) ? 536879104u : 0u;
-    uint _e151 = u_cull.counts_flags.y;
-    metal::float4 _e154 = canvas_unpack_color(n.rgba_packed, _e151 != 0u);
+    uint _e154 = u_cull.counts_flags.y;
+    metal::float4 _e157 = canvas_unpack_color(n.rgba_packed, _e154 != 0u);
     out_vis[idx] = 1u;
-    out_quads[idx] = GpuCanvasQuad {metal::float4(x0_, y0_, x1_, y1_), metal::float4(0.0, 0.0, vp_w, vp_h), metal::float4(r_phys), metal::float4(0.0), _e154, metal::float4(0.0), metal::float4(0.0), metal::float4(r_phys), metal::uint4(0u, 0u, p_pack, p_pack)};
+    out_quads[idx] = GpuCanvasQuad {metal::float4(x0_, y0_, x1_, y1_), metal::float4(0.0, 0.0, vp_w, vp_h), metal::float4(r_phys), metal::float4(0.0), _e157, metal::float4(0.0), metal::float4(0.0), metal::float4(r_phys), metal::uint4(0u, 0u, p_pack, p_pack)};
     return;
 }

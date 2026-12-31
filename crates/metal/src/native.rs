@@ -1,55 +1,53 @@
 //! Apple Metal 3/4 原生设备、管线、`MTLBinaryArchive` 与 `CAMetalLayer` 表面实现（`#[cfg(target_os = "macos")]`）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dispatch2::DispatchData;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_core_foundation::CGSize;
-use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearSRGB, kCGColorSpaceSRGB};
-use objc2_foundation::NSString;
+use objc2_foundation::{NSArray, NSString};
 use objc2_metal::{
-    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLBlitCommandEncoder, MTLBuffer,
-    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
-    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor,
-    MTLDepthStencilState, MTLDevice, MTLDrawable, MTLEvent, MTLLanguageVersion, MTLLibrary,
-    MTLOrigin, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions,
-    MTLSamplerDescriptor, MTLSamplerState, MTLSharedEvent, MTLSize, MTLStorageMode, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLVertexDescriptor,
+    MTLBinaryArchive, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLComputePipelineDescriptor, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLEvent, MTLOrigin, MTLPipelineOption, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLResourceOptions, MTLSamplerDescriptor, MTLSamplerState, MTLSharedEvent, MTLSize,
+    MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLVertexDescriptor,
 };
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use zenui_gpu::{
-    AcquireOutcome, BackendCapabilities, BindGroupDescriptor, BindGroupId, BindSlotEntry,
-    BindSlotLayoutId, BindSlotResource, BufferDescriptor, BufferId, BufferUsages, ColorSpace,
+    BackendCapabilities, BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId,
+    BindSlotResource, BindingSlotKind, BufferDescriptor, BufferId, BufferUsages,
     ColorSpaceSupportFlags, ComputePipelineDescriptor, ComputePipelineId, DeviceEpoch,
     DeviceRequest, Extent3d, ExternalTextureDesc, ExternalTextureHandle, GpuAdapterInfo, GpuError,
-    LiveResourceCounts, PresentParams, PrimitiveTopology, PsoCachePolicy, ReadbackPixels,
-    RenderBackend, RenderDevice, RenderPipelineDescriptor, RenderPipelineId, RenderSurface,
-    SamplerDescriptor, SamplerId, ShaderSourcePayload, StaticBindLayoutDescriptor,
-    StaticBindSlotEntry, SurfaceConfig, TextureCopyOrigin, TextureDataLayout, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureId, TextureUsages, TextureViewDescriptor,
-    TextureViewId, TransientPoolStats, TransientResourceRole, UploadRingSlice,
+    LiveResourceCounts, PrimitiveTopology, PsoCacheKey, PsoCachePolicy, ReadbackPixels,
+    RenderBackend, RenderDevice, RenderPipelineDescriptor, RenderPipelineId, SamplerDescriptor,
+    SamplerId, StaticBindLayoutDescriptor, StaticBindSlotEntry, TextureCopyOrigin,
+    TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat, TextureId,
+    TextureUsages, TextureViewDescriptor, TextureViewId, TransientPoolStats, TransientResourceRole,
+    UploadRingSlice,
 };
 
 use crate::abi::{
-    DUMMY_SIZES_BUFFER_MIN_BYTES, MetalSlotPlan, build_metal_slot_plan, map_vertex_buffer_slot,
-    validate_metallib_container, validate_msl_source,
+    DUMMY_SIZES_BUFFER_MIN_BYTES, MAX_MSL_RESOURCE_BUFFER_SLOTS, MAX_MSL_VERTEX_BUFFER_SLOTS,
+    MetalSlotPlan, build_metal_slot_plan, map_vertex_buffer_slot,
 };
-use crate::color::{CG_COLOR_SPACE_EXTENDED_LINEAR_SRGB, resolve_metal_layer_color_config};
+use crate::archive::METAL_ARCHIVE_SCHEMA_VERSION;
 use crate::native_conv::{
     to_mtl_address_mode, to_mtl_blend_factor, to_mtl_blend_op, to_mtl_color_write, to_mtl_compare,
     to_mtl_filter, to_mtl_mip_filter, to_mtl_pixel_format, to_mtl_step_function,
-    to_mtl_texture_usage, to_mtl_vertex_format,
+    to_mtl_texture_usage, to_mtl_vertex_format, validate_metal_texture_readback,
+    validate_metal_texture_write,
 };
 use crate::native_recorder::{
     MetalCommandBuffer, MetalCommandRecorder, copy_bytes_to_shared_buffer,
 };
-use crate::present_state::MetalSurfacePresentTracker;
+use crate::native_surface::{
+    compile_metal_library, load_or_create_binary_archive, persist_binary_archive,
+};
 
 static NEXT_METAL_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -129,6 +127,8 @@ pub(crate) struct MetalRenderPipeline {
     pub(crate) depth_stencil: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
     pub(crate) topology: PrimitiveTopology,
     pub(crate) slot_plan: MetalSlotPlan,
+    pub(crate) root_constants_slot: Option<u32>,
+    pub(crate) root_constants_bytes: u32,
 }
 
 #[derive(Clone)]
@@ -136,6 +136,8 @@ pub(crate) struct MetalComputePipeline {
     pub(crate) pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     pub(crate) slot_plan: MetalSlotPlan,
     pub(crate) workgroup_size: [u32; 3],
+    pub(crate) root_constants_slot: Option<u32>,
+    pub(crate) root_constants_bytes: u32,
 }
 
 struct MetalBufferEntry {
@@ -150,6 +152,7 @@ struct MetalTextureEntry {
     format: TextureFormat,
     dimension: TextureDimension,
     usage: TextureUsages,
+    mip_level_count: u32,
     is_surface_frame: bool,
 }
 
@@ -170,6 +173,7 @@ struct MetalDeviceState {
     compute_pipelines: HashMap<u64, MetalComputePipeline>,
     external_textures: HashMap<u64, (ExternalTextureHandle, ExternalTextureDesc)>,
     upload_ring_buffers: Vec<BufferId>,
+    retired_buffers: Vec<(u64, Retained<ProtocolObject<dyn MTLBuffer>>)>,
     transient_stats: TransientPoolStats,
     last_signaled_fence: u64,
 }
@@ -180,12 +184,25 @@ struct MetalDeviceInner {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     shared_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
     dummy_sizes_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
-    _binary_archive: Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
+    binary_archive: Option<Retained<ProtocolObject<dyn MTLBinaryArchive>>>,
+    archive_path: Option<PathBuf>,
+    archive_key: PsoCacheKey,
+    archive_dirty: AtomicBool,
     adapter_info: GpuAdapterInfo,
     capabilities: BackendCapabilities,
     registry_id: u64,
     next_id: AtomicU64,
     state: Mutex<MetalDeviceState>,
+}
+
+impl Drop for MetalDeviceInner {
+    fn drop(&mut self) {
+        if self.archive_dirty.load(Ordering::Acquire)
+            && let (Some(arch), Some(path)) = (&self.binary_archive, &self.archive_path)
+        {
+            persist_binary_archive(arch, path, &self.archive_key);
+        }
+    }
 }
 
 /// 线程安全共享的原生 Apple Metal 设备句柄。
@@ -209,29 +226,15 @@ impl MetalDevice {
                 message: String::from("MTLDevice::newCommandQueue returned nil"),
             })?;
         let shared_event = device.newSharedEvent();
+        let dummy_len = DUMMY_SIZES_BUFFER_MIN_BYTES.max(256) as usize;
         let dummy_sizes_buffer = device
-            .newBufferWithLength_options(
-                DUMMY_SIZES_BUFFER_MIN_BYTES as usize,
-                MTLResourceOptions::StorageModeShared,
-            )
+            .newBufferWithLength_options(dummy_len, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| GpuError::OutOfMemory {
                 message: String::from("failed to allocate Metal dummy _mslBufferSizes buffer"),
             })?;
-        // 零填充设备期 `_mslBufferSizes` 哑缓冲。
-        copy_bytes_to_shared_buffer(
-            &dummy_sizes_buffer,
-            0,
-            &[0u8; DUMMY_SIZES_BUFFER_MIN_BYTES as usize],
-        )?;
-
-        let binary_archive = if options.archive_path.is_some()
-            && crate::archive::should_use_disk_archive(options.archive_policy, false)
-        {
-            let desc = MTLBinaryArchiveDescriptor::new();
-            device.newBinaryArchiveWithDescriptor_error(&desc).ok()
-        } else {
-            None
-        };
+        // 零填充设备期 `_mslBufferSizes` 哑缓冲（256 B 覆盖全部 `0..20` 资源缓冲槽位）。
+        let zero_dummy = vec![0u8; dummy_len];
+        copy_bytes_to_shared_buffer(&dummy_sizes_buffer, 0, &zero_dummy)?;
 
         let registry_id = device.registryID();
         let name = device.name().to_string();
@@ -248,6 +251,25 @@ impl MetalDevice {
             driver_info: String::from("Metal 3/4"),
             fallback: false,
         };
+        let archive_key = PsoCacheKey {
+            adapter_luid: registry_id,
+            vendor_id: 0x106B,
+            device_id: (registry_id & 0xFFFF_FFFF) as u32,
+            subsys_id: 0,
+            revision: 0,
+            driver_version: 0,
+            shader_bundle_sha256: options.shader_bundle_sha256,
+            root_sig_hash: [0u8; 32],
+            pso_desc_hash: [0u8; 32],
+            schema_version: METAL_ARCHIVE_SCHEMA_VERSION,
+        };
+        let (binary_archive, archive_path) = load_or_create_binary_archive(
+            &device,
+            options.archive_path.as_ref(),
+            options.archive_policy,
+            adapter_info.fallback,
+            &archive_key,
+        );
         let capabilities = BackendCapabilities {
             max_texture_dimension_2d: 16_384,
             max_texture_dimension_3d: 2_048,
@@ -271,7 +293,10 @@ impl MetalDevice {
                 queue,
                 shared_event,
                 dummy_sizes_buffer,
-                _binary_archive: binary_archive,
+                binary_archive,
+                archive_path,
+                archive_key,
+                archive_dirty: AtomicBool::new(false),
                 adapter_info,
                 capabilities,
                 registry_id,
@@ -287,6 +312,7 @@ impl MetalDevice {
                     compute_pipelines: HashMap::new(),
                     external_textures: HashMap::new(),
                     upload_ring_buffers: Vec::new(),
+                    retired_buffers: Vec::new(),
                     transient_stats: TransientPoolStats::default(),
                     last_signaled_fence: 0,
                 }),
@@ -296,6 +322,57 @@ impl MetalDevice {
 
     fn alloc_raw_id(&self) -> u64 {
         self.inner.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn raw_device(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.inner.device
+    }
+
+    pub(crate) fn raw_queue(&self) -> &ProtocolObject<dyn MTLCommandQueue> {
+        &self.inner.queue
+    }
+
+    pub(crate) fn register_surface_frame_texture(
+        &self,
+        raw: Retained<ProtocolObject<dyn MTLTexture>>,
+        size: Extent3d,
+        format: TextureFormat,
+    ) -> (TextureId, TextureViewId) {
+        let tex_raw = self.alloc_raw_id();
+        let view_raw = self.alloc_raw_id();
+        let texture_id = TextureId::from_raw(tex_raw).expect("non-zero id");
+        let view_id = TextureViewId::from_raw(view_raw).expect("non-zero id");
+        let mut st = self.inner.state.lock().expect("metal state lock");
+        st.textures.insert(
+            tex_raw,
+            MetalTextureEntry {
+                raw: raw.clone(),
+                size,
+                format,
+                dimension: TextureDimension::D2,
+                usage: TextureUsages::RENDER_ATTACHMENT,
+                mip_level_count: 1,
+                is_surface_frame: true,
+            },
+        );
+        st.texture_views.insert(
+            view_raw,
+            MetalTextureViewEntry {
+                texture_id,
+                raw,
+                is_surface_frame: true,
+            },
+        );
+        (texture_id, view_id)
+    }
+
+    pub(crate) fn reclaim_retired_buffers(&self) {
+        let Some(ref ev) = self.inner.shared_event else {
+            return;
+        };
+        let done = ev.signaledValue();
+        let mut st = self.inner.state.lock().expect("metal state lock");
+        st.retired_buffers.retain(|(fv, _)| *fv > done);
     }
 
     pub(crate) fn dummy_sizes_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
@@ -351,52 +428,6 @@ impl MetalDevice {
         let st = self.inner.state.lock().expect("metal state lock");
         st.compute_pipelines.get(&id.raw()).cloned()
     }
-
-    fn compile_library(
-        &self,
-        source: ShaderSourcePayload<'_>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, GpuError> {
-        match source {
-            ShaderSourcePayload::Msl(src) => self.compile_msl_str(src),
-            ShaderSourcePayload::Metallib(bytes) => {
-                validate_metallib_container(bytes)?;
-                let data = DispatchData::from_bytes(bytes);
-                self.inner
-                    .device
-                    .newLibraryWithData_error(&data)
-                    .map_err(|e| GpuError::ShaderBundleInvalid {
-                        message: format!("Metal newLibraryWithData failed: {e}"),
-                    })
-            }
-            ShaderSourcePayload::Aot(aot) => {
-                let Some(msl) = aot.msl else {
-                    return Err(GpuError::ShaderBundleInvalid {
-                        message: format!("AOT shader `{}` missing MSL payload", aot.name),
-                    });
-                };
-                self.compile_msl_str(msl)
-            }
-            _ => Err(GpuError::ShaderBundleInvalid {
-                message: String::from("Metal backend requires MSL, Metallib, or Aot payload"),
-            }),
-        }
-    }
-
-    fn compile_msl_str(
-        &self,
-        src: &str,
-    ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, GpuError> {
-        validate_msl_source(src)?;
-        let opts = MTLCompileOptions::new();
-        opts.setLanguageVersion(MTLLanguageVersion::Version2_3);
-        let ns = NSString::from_str(src);
-        self.inner
-            .device
-            .newLibraryWithSource_options_error(&ns, Some(&opts))
-            .map_err(|e| GpuError::ShaderBundleInvalid {
-                message: format!("Metal MSL compilation failed: {e}"),
-            })
-    }
 }
 
 impl RenderDevice for MetalDevice {
@@ -443,15 +474,39 @@ impl RenderDevice for MetalDevice {
 
     fn destroy_buffer(&self, id: BufferId) {
         let mut st = self.inner.state.lock().expect("metal state lock");
-        st.buffers.remove(&id.raw());
+        let fv = st.last_signaled_fence;
+        if let Some(entry) = st.buffers.remove(&id.raw())
+            && fv > 0
+        {
+            st.retired_buffers.push((fv, entry.raw));
+        }
+        drop(st);
+        self.reclaim_retired_buffers();
     }
 
     fn write_buffer(&self, buffer: BufferId, offset: u64, data: &[u8]) -> Result<(), GpuError> {
-        let raw = self
-            .get_buffer(buffer)
-            .ok_or_else(|| GpuError::InvalidDescriptor {
-                message: format!("unknown Metal buffer {}", buffer.raw()),
-            })?;
+        let (raw, last_fence) = {
+            let st = self.inner.state.lock().expect("metal state lock");
+            let e = st
+                .buffers
+                .get(&buffer.raw())
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    message: format!("unknown Metal buffer {}", buffer.raw()),
+                })?;
+            if !e.usage.contains(BufferUsages::COPY_DST)
+                && !e.usage.contains(BufferUsages::MAP_WRITE)
+            {
+                return Err(GpuError::InvalidDescriptor {
+                    message: String::from("Metal write_buffer target lacks COPY_DST/MAP_WRITE"),
+                });
+            }
+            (e.raw.clone(), st.last_signaled_fence)
+        };
+        if last_fence > 0 && !self.wait_fence(last_fence, 10_000)? {
+            return Err(GpuError::FenceFailed {
+                message: String::from("Metal write_buffer fence wait timed out"),
+            });
+        }
         copy_bytes_to_shared_buffer(&raw, offset, data)
     }
 
@@ -465,10 +520,12 @@ impl RenderDevice for MetalDevice {
                 | BufferUsages::VERTEX
                 | BufferUsages::INDEX
                 | BufferUsages::STORAGE
-                | BufferUsages::COPY_SRC,
+                | BufferUsages::COPY_SRC
+                | BufferUsages::COPY_DST,
         })?;
         if !data.is_empty() {
-            self.write_buffer(id, 0, data)?;
+            let raw = self.get_buffer(id).expect("fresh staging buffer");
+            copy_bytes_to_shared_buffer(&raw, 0, data)?;
         }
         let mut st = self.inner.state.lock().expect("metal state lock");
         st.upload_ring_buffers.push(id);
@@ -511,7 +568,12 @@ impl RenderDevice for MetalDevice {
         }
         td.setPixelFormat(to_mtl_pixel_format(desc.format));
         td.setUsage(to_mtl_texture_usage(desc.usage));
-        td.setStorageMode(MTLStorageMode::Shared);
+        td.setStorageMode(if desc.format.is_depth() {
+            MTLStorageMode::Private
+        } else {
+            MTLStorageMode::Shared
+        });
+        let mip_level_count = desc.mip_level_count.max(1);
         let raw = self
             .inner
             .device
@@ -529,6 +591,7 @@ impl RenderDevice for MetalDevice {
                 format: desc.format,
                 dimension: desc.dimension,
                 usage: desc.usage,
+                mip_level_count,
                 is_surface_frame: false,
             },
         );
@@ -547,24 +610,34 @@ impl RenderDevice for MetalDevice {
         layout: TextureDataLayout,
         extent: Extent3d,
     ) -> Result<(), GpuError> {
-        let tex = self
-            .get_texture(dst.texture)
-            .ok_or_else(|| GpuError::InvalidDescriptor {
-                message: format!("unknown Metal texture {}", dst.texture.raw()),
-            })?;
-        if extent.width == 0 || extent.height == 0 || data.is_empty() {
-            return Ok(());
-        }
-        let bpr = layout.bytes_per_row as usize;
-        let bpi = layout
-            .rows_per_image
-            .map_or(0, |r| (r as usize).saturating_mul(bpr));
-        let start = layout.offset as usize;
-        if start >= data.len() {
-            return Err(GpuError::InvalidDescriptor {
-                message: String::from("write_texture_region offset out of bounds"),
-            });
-        }
+        let (tex, size, format, dimension, usage, mip_level_count) = {
+            let st = self.inner.state.lock().expect("metal state lock");
+            let e =
+                st.textures
+                    .get(&dst.texture.raw())
+                    .ok_or_else(|| GpuError::InvalidDescriptor {
+                        message: format!("unknown Metal texture {}", dst.texture.raw()),
+                    })?;
+            (
+                e.raw.clone(),
+                e.size,
+                e.format,
+                e.dimension,
+                e.usage,
+                e.mip_level_count,
+            )
+        };
+        let (bpr, bpi, start) = validate_metal_texture_write(
+            size,
+            format,
+            dimension,
+            usage,
+            mip_level_count,
+            dst,
+            data.len(),
+            layout,
+            extent,
+        )?;
         let region = objc2_metal::MTLRegion {
             origin: MTLOrigin {
                 x: dst.origin.x as usize,
@@ -574,12 +647,14 @@ impl RenderDevice for MetalDevice {
             size: MTLSize {
                 width: extent.width as usize,
                 height: extent.height as usize,
-                depth: extent.depth_or_array_layers.max(1) as usize,
+                depth: extent.depth_or_array_layers as usize,
             },
         };
         let ptr = NonNull::new(data[start..].as_ptr() as *mut std::ffi::c_void)
             .expect("slice ptr non-null");
-        // SAFETY: `tex` 为共享纹理且 `data[start..]` 有效。
+        // SAFETY: `validate_metal_texture_write` 已验证 `tex` 非深度且具备 `COPY_DST`、
+        // `mip_level < mip_level_count`、`origin + extent` 落在 mip 维度内，且 `data[start..]`
+        // 至少包含 `(depth-1)*bpi + (height-1)*bpr + width*bpp` 有效可读字节。
         unsafe {
             tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
                 region,
@@ -686,24 +761,117 @@ impl RenderDevice for MetalDevice {
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown Metal bind slot layout {}", desc.layout.raw()),
             })?;
+        if desc.entries.len() != layout.entries.len() {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "Metal bind group entry count {} != layout count {}",
+                    desc.entries.len(),
+                    layout.entries.len()
+                ),
+            });
+        }
+        let mut seen = BTreeSet::new();
         let mut entries = Vec::with_capacity(desc.entries.len());
         for &BindSlotEntry { binding, resource } in desc.entries {
-            let is_dynamic_uniform = layout.entries.iter().any(|e| {
-                e.binding == binding
-                    && matches!(
-                        e.kind,
-                        zenui_gpu::BindingSlotKind::UniformBuffer {
-                            dynamic_offset: true,
-                            ..
+            if !seen.insert(binding) {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!("duplicate Metal bind group binding {binding}"),
+                });
+            }
+            let slot_spec = layout
+                .entries
+                .iter()
+                .find(|e| e.binding == binding)
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    message: format!("binding {binding} absent from Metal layout"),
+                })?;
+            let is_dynamic_uniform = match (slot_spec.kind, resource) {
+                (
+                    BindingSlotKind::UniformBuffer {
+                        dynamic_offset,
+                        min_size,
+                    },
+                    BindSlotResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    },
+                ) => {
+                    let b = st.buffers.get(&buffer.raw()).ok_or_else(|| {
+                        GpuError::InvalidDescriptor {
+                            message: format!("unknown Metal uniform buffer {}", buffer.raw()),
                         }
-                    )
-            });
+                    })?;
+                    let span = size.unwrap_or_else(|| b.size.saturating_sub(offset));
+                    if !b.usage.contains(BufferUsages::UNIFORM)
+                        || span < min_size
+                        || offset.checked_add(span).is_none_or(|e| e > b.size)
+                    {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: String::from("invalid Metal uniform buffer binding"),
+                        });
+                    }
+                    dynamic_offset
+                }
+                (
+                    BindingSlotKind::ReadOnlyStorageBuffer { min_size }
+                    | BindingSlotKind::StorageBuffer { min_size },
+                    BindSlotResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    },
+                ) => {
+                    let b = st.buffers.get(&buffer.raw()).ok_or_else(|| {
+                        GpuError::InvalidDescriptor {
+                            message: format!("unknown Metal storage buffer {}", buffer.raw()),
+                        }
+                    })?;
+                    let span = size.unwrap_or_else(|| b.size.saturating_sub(offset));
+                    if !b.usage.contains(BufferUsages::STORAGE)
+                        || span < min_size
+                        || offset.checked_add(span).is_none_or(|e| e > b.size)
+                    {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: String::from("invalid Metal storage buffer binding"),
+                        });
+                    }
+                    false
+                }
+                (
+                    BindingSlotKind::Texture2d { .. } | BindingSlotKind::Texture3d { .. },
+                    BindSlotResource::TextureView(view_id),
+                ) => {
+                    if !st.texture_views.contains_key(&view_id.raw()) {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!("unknown Metal texture view {}", view_id.raw()),
+                        });
+                    }
+                    false
+                }
+                (BindingSlotKind::Sampler, BindSlotResource::Sampler(samp_id)) => {
+                    if !st.samplers.contains_key(&samp_id.raw()) {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!("unknown Metal sampler {}", samp_id.raw()),
+                        });
+                    }
+                    false
+                }
+                _ => {
+                    return Err(GpuError::InvalidDescriptor {
+                        message: format!(
+                            "Metal bind group resource kind mismatch at binding {binding}"
+                        ),
+                    });
+                }
+            };
             entries.push(MetalBindGroupEntry {
                 binding,
                 is_dynamic_uniform,
                 resource,
             });
         }
+        entries.sort_by_key(|e| e.binding);
         let id = self.alloc_raw_id();
         st.bind_groups.insert(id, MetalBindGroup { entries });
         Ok(BindGroupId::from_raw(id).expect("non-zero id"))
@@ -718,7 +886,31 @@ impl RenderDevice for MetalDevice {
         &self,
         desc: &RenderPipelineDescriptor<'_>,
     ) -> Result<RenderPipelineId, GpuError> {
-        let library = self.compile_library(desc.shader.source)?;
+        if desc.color_targets.len() > 8 {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "Metal render pipeline color_targets count {} > 8",
+                    desc.color_targets.len()
+                ),
+            });
+        }
+        if desc.vertex_buffers.len() > MAX_MSL_VERTEX_BUFFER_SLOTS as usize {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "Metal render pipeline vertex_buffers count {} > {MAX_MSL_VERTEX_BUFFER_SLOTS}",
+                    desc.vertex_buffers.len()
+                ),
+            });
+        }
+        if desc.root_constants_bytes > 128 {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "Metal root_constants_bytes {} > 128",
+                    desc.root_constants_bytes
+                ),
+            });
+        }
+        let library = compile_metal_library(&self.inner.device, desc.shader.source)?;
         let vs_name = desc.shader.vertex_entry.unwrap_or("vs_main");
         let vs_fn = library
             .newFunctionWithName(&NSString::from_str(vs_name))
@@ -755,7 +947,15 @@ impl RenderDevice for MetalDevice {
                 }
                 layout_desc.setStepFunction(to_mtl_step_function(vb.step_mode));
                 for attr in vb.attributes {
-                    // SAFETY: 属性位置索引有效。
+                    if attr.shader_location >= 31 {
+                        return Err(GpuError::InvalidDescriptor {
+                            message: format!(
+                                "Metal vertex attribute location {} >= 31",
+                                attr.shader_location
+                            ),
+                        });
+                    }
+                    // SAFETY: `attr.shader_location < 31` 已校验在 Metal 顶点属性数组边界内。
                     let ad = unsafe {
                         vd.attributes()
                             .objectAtIndexedSubscript(attr.shader_location as usize)
@@ -772,7 +972,7 @@ impl RenderDevice for MetalDevice {
         }
 
         for (i, ct) in desc.color_targets.iter().enumerate() {
-            // SAFETY: 颜色附件下标有效。
+            // SAFETY: `desc.color_targets.len() <= 8` 已校验，索引在颜色附件数组界内。
             let ca = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(i) };
             ca.setPixelFormat(to_mtl_pixel_format(ct.format));
             ca.setWriteMask(to_mtl_color_write(ct.write_mask));
@@ -811,7 +1011,28 @@ impl RenderDevice for MetalDevice {
             }
             build_metal_slot_plan(&groups)?
         };
+        let root_constants_slot = if desc.root_constants_bytes > 0 {
+            let next_slot = slot_plan.buffer_slots.len() as u32;
+            if next_slot >= MAX_MSL_RESOURCE_BUFFER_SLOTS {
+                return Err(GpuError::InvalidDescriptor {
+                    message: String::from("Metal buffer slots exhausted for root constants"),
+                });
+            }
+            Some(next_slot)
+        } else {
+            None
+        };
 
+        if let Some(ref arch) = self.inner.binary_archive {
+            let arr = NSArray::from_retained_slice(std::slice::from_ref(arch));
+            rpd.setBinaryArchives(Some(&arr));
+            if arch
+                .addRenderPipelineFunctionsWithDescriptor_error(&rpd)
+                .is_ok()
+            {
+                self.inner.archive_dirty.store(true, Ordering::Release);
+            }
+        }
         let pso = self
             .inner
             .device
@@ -828,6 +1049,8 @@ impl RenderDevice for MetalDevice {
                 depth_stencil,
                 topology: desc.topology,
                 slot_plan,
+                root_constants_slot,
+                root_constants_bytes: desc.root_constants_bytes,
             },
         );
         Ok(RenderPipelineId::from_raw(id).expect("non-zero id"))
@@ -842,7 +1065,15 @@ impl RenderDevice for MetalDevice {
         &self,
         desc: &ComputePipelineDescriptor<'_>,
     ) -> Result<ComputePipelineId, GpuError> {
-        let library = self.compile_library(desc.shader.source)?;
+        if desc.root_constants_bytes > 128 {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "Metal compute root_constants_bytes {} > 128",
+                    desc.root_constants_bytes
+                ),
+            });
+        }
+        let library = compile_metal_library(&self.inner.device, desc.shader.source)?;
         let cs_name = desc.shader.compute_entry.unwrap_or("cs_main");
         let cs_fn = library
             .newFunctionWithName(&NSString::from_str(cs_name))
@@ -863,13 +1094,44 @@ impl RenderDevice for MetalDevice {
             }
             build_metal_slot_plan(&groups)?
         };
+        let root_constants_slot = if desc.root_constants_bytes > 0 {
+            let next_slot = slot_plan.buffer_slots.len() as u32;
+            if next_slot >= MAX_MSL_RESOURCE_BUFFER_SLOTS {
+                return Err(GpuError::InvalidDescriptor {
+                    message: String::from(
+                        "Metal compute buffer slots exhausted for root constants",
+                    ),
+                });
+            }
+            Some(next_slot)
+        } else {
+            None
+        };
+        let cpd = MTLComputePipelineDescriptor::new();
+        cpd.setComputeFunction(Some(&cs_fn));
+        if let Some(ref arch) = self.inner.binary_archive {
+            let arr = NSArray::from_retained_slice(std::slice::from_ref(arch));
+            cpd.setBinaryArchives(Some(&arr));
+            if arch
+                .addComputePipelineFunctionsWithDescriptor_error(&cpd)
+                .is_ok()
+            {
+                self.inner.archive_dirty.store(true, Ordering::Release);
+            }
+        }
         let pso = self
             .inner
             .device
-            .newComputePipelineStateWithFunction_error(&cs_fn)
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &cpd,
+                MTLPipelineOption::None,
+                None,
+            )
             .map_err(|e| GpuError::Validation {
                 message: format!("Metal compute PSO creation failed: {e}"),
             })?;
+        let max_tg = (pso.maxTotalThreadsPerThreadgroup() as u32).max(1);
+        let wg_x = 64u32.min(max_tg);
         let id = self.alloc_raw_id();
         let mut st = self.inner.state.lock().expect("metal state lock");
         st.compute_pipelines.insert(
@@ -877,7 +1139,9 @@ impl RenderDevice for MetalDevice {
             MetalComputePipeline {
                 pso,
                 slot_plan,
-                workgroup_size: [64, 1, 1],
+                workgroup_size: [wg_x, 1, 1],
+                root_constants_slot,
+                root_constants_bytes: desc.root_constants_bytes,
             },
         );
         Ok(ComputePipelineId::from_raw(id).expect("non-zero id"))
@@ -894,7 +1158,13 @@ impl RenderDevice for MetalDevice {
         desc: &TextureDescriptor<'_>,
     ) -> Result<(TextureId, TextureViewId), GpuError> {
         let tex = self.create_texture(desc)?;
-        let view = self.create_texture_view(tex, &TextureViewDescriptor::default())?;
+        let view = match self.create_texture_view(tex, &TextureViewDescriptor::default()) {
+            Ok(v) => v,
+            Err(err) => {
+                self.destroy_texture(tex);
+                return Err(err);
+            }
+        };
         let mut st = self.inner.state.lock().expect("metal state lock");
         st.transient_stats.active_textures = st.transient_stats.active_textures.saturating_add(1);
         Ok((tex, view))
@@ -968,6 +1238,7 @@ impl RenderDevice for MetalDevice {
             cb.encodeSignalEvent_value(ev_base, fence_val);
         }
         cb.commit();
+        self.reclaim_retired_buffers();
         Ok(())
     }
 
@@ -977,14 +1248,19 @@ impl RenderDevice for MetalDevice {
         extent: Extent3d,
         format: TextureFormat,
     ) -> Result<ReadbackPixels, GpuError> {
-        let tex = self
-            .get_texture(texture)
-            .ok_or_else(|| GpuError::InvalidDescriptor {
-                message: format!("unknown Metal texture {}", texture.raw()),
-            })?;
-        let bpp = format.bytes_per_pixel();
-        let bytes_per_row = extent.width.saturating_mul(bpp).next_multiple_of(256);
-        let total = (bytes_per_row as usize).saturating_mul(extent.height as usize);
+        let (tex, tex_size, tex_format, tex_dim, tex_usage) = {
+            let st = self.inner.state.lock().expect("metal state lock");
+            let e = st
+                .textures
+                .get(&texture.raw())
+                .ok_or_else(|| GpuError::InvalidDescriptor {
+                    message: format!("unknown Metal texture {}", texture.raw()),
+                })?;
+            (e.raw.clone(), e.size, e.format, e.dimension, e.usage)
+        };
+        let (bytes_per_row, total) = validate_metal_texture_readback(
+            tex_size, tex_format, tex_dim, tex_usage, extent, format,
+        )?;
         let rb = self
             .inner
             .device
@@ -1004,7 +1280,7 @@ impl RenderDevice for MetalDevice {
             .ok_or_else(|| GpuError::ReadbackFailed {
                 message: String::from("Metal readback blitCommandEncoder nil"),
             })?;
-        // SAFETY: 源纹理与目标共享缓冲尺寸已按 `bytes_per_row * height` 分配。
+        // SAFETY: `validate_metal_texture_readback` 已校验源纹理与目标共享缓冲格式、范围和字节长度。
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                 &tex,
@@ -1025,10 +1301,15 @@ impl RenderDevice for MetalDevice {
         blit.endEncoding();
         cb.commit();
         cb.waitUntilCompleted();
+        if cb.status() == MTLCommandBufferStatus::Error {
+            return Err(GpuError::ReadbackFailed {
+                message: String::from("Metal readback_texture command buffer failed"),
+            });
+        }
         let mut bytes = vec![0u8; total];
         if total > 0 {
             let src: NonNull<u8> = rb.contents().cast();
-            // SAFETY: `waitUntilCompleted` 已完成，读回共享缓冲字节安全。
+            // SAFETY: `waitUntilCompleted` 已完成且状态无错误，读回共享缓冲字节安全。
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), bytes.as_mut_ptr(), total);
             }
@@ -1059,24 +1340,33 @@ impl RenderDevice for MetalDevice {
             (e.raw.clone(), e.size, e.usage)
         };
         if !usage.contains(BufferUsages::COPY_SRC)
+            || !offset.is_multiple_of(4)
+            || !size.is_multiple_of(4)
             || offset.checked_add(size).is_none_or(|e| e > buf_size)
         {
             return Err(GpuError::InvalidDescriptor {
                 message: format!("invalid Metal readback_buffer slice {offset}..+{size}"),
             });
         }
-        if size == 0 {
+        let byte_len = usize::try_from(size).map_err(|_| GpuError::InvalidDescriptor {
+            message: format!("Metal readback_buffer size {size} exceeds usize"),
+        })?;
+        if byte_len == 0 {
             return Ok(Vec::new());
         }
-        let _ = self.signal_and_wait_fence(10_000)?;
-        let mut out = vec![0u8; size as usize];
+        if !self.signal_and_wait_fence(10_000)? {
+            return Err(GpuError::ReadbackFailed {
+                message: String::from("Metal readback_buffer fence wait timed out"),
+            });
+        }
+        let mut out = vec![0u8; byte_len];
         let src: NonNull<u8> = buf.contents().cast();
         // SAFETY: 设备围栏已完成且 `offset..offset+size <= buf_size`，从共享缓冲拷贝安全。
         unsafe {
             std::ptr::copy_nonoverlapping(
                 src.as_ptr().add(offset as usize),
                 out.as_mut_ptr(),
-                size as usize,
+                byte_len,
             );
         }
         Ok(out)
@@ -1099,10 +1389,20 @@ impl RenderDevice for MetalDevice {
             let ev_base: &ProtocolObject<dyn MTLEvent> =
                 objc2::runtime::ProtocolObject::from_ref(&**ev);
             cb.encodeSignalEvent_value(ev_base, target);
+            cb.commit();
+            let done = self.wait_fence(target, timeout_ms)?;
+            if done {
+                self.reclaim_retired_buffers();
+            }
+            return Ok(done);
         }
         cb.commit();
         cb.waitUntilCompleted();
-        let _ = timeout_ms;
+        if cb.status() == MTLCommandBufferStatus::Error {
+            return Err(GpuError::FenceFailed {
+                message: String::from("Metal fence commandBuffer completed with error"),
+            });
+        }
         Ok(true)
     }
 
@@ -1163,141 +1463,5 @@ impl RenderDevice for MetalDevice {
             compute_pipelines: st.compute_pipelines.len(),
             external_textures: st.external_textures.len(),
         }
-    }
-}
-
-/// 单帧获取到的 CoreAnimation `CAMetalDrawable` 句柄。
-pub struct MetalFrameHandle {
-    drawable: Retained<ProtocolObject<dyn CAMetalDrawable>>,
-    texture_id: TextureId,
-    view_id: TextureViewId,
-}
-
-/// 绑定至 `CAMetalLayer` 的原生 macOS 呈现表面。
-pub struct MetalSurface {
-    device: MetalDevice,
-    layer: Retained<CAMetalLayer>,
-    config: SurfaceConfig,
-    tracker: MetalSurfacePresentTracker,
-}
-
-impl MetalSurface {
-    /// 接管已创建的 `CAMetalLayer` 并按 [`SurfaceConfig`] 配置色彩空间与 EDR 属性。
-    pub fn from_layer(
-        device: &MetalDevice,
-        layer: Retained<CAMetalLayer>,
-        config: SurfaceConfig,
-    ) -> Result<Self, GpuError> {
-        let mut surface = Self {
-            device: device.clone(),
-            layer,
-            config,
-            tracker: MetalSurfacePresentTracker::new(config.width, config.height, 3),
-        };
-        surface.configure(device, config)?;
-        Ok(surface)
-    }
-}
-
-impl RenderSurface<MetalDevice> for MetalSurface {
-    type Frame = MetalFrameHandle;
-
-    fn config(&self) -> &SurfaceConfig {
-        &self.config
-    }
-
-    fn configure(&mut self, device: &MetalDevice, config: SurfaceConfig) -> Result<(), GpuError> {
-        self.device = device.clone();
-        let resolved = resolve_metal_layer_color_config(&config);
-        self.layer.setDevice(Some(&device.inner.device));
-        self.layer
-            .setPixelFormat(to_mtl_pixel_format(resolved.format));
-        self.layer.setDrawableSize(CGSize {
-            width: f64::from(config.width.max(1)),
-            height: f64::from(config.height.max(1)),
-        });
-        self.layer
-            .setWantsExtendedDynamicRangeContent(resolved.wants_edr);
-        // SAFETY: CoreGraphics 全局色彩空间名常量为静态只读符号，创建后立即交由 `CAMetalLayer` 持有。
-        let cg_name = unsafe {
-            if resolved.cg_color_space_name == CG_COLOR_SPACE_EXTENDED_LINEAR_SRGB {
-                kCGColorSpaceExtendedLinearSRGB
-            } else {
-                kCGColorSpaceSRGB
-            }
-        };
-        if let Some(cs) = CGColorSpace::with_name(Some(cg_name)) {
-            self.layer.setColorspace(Some(&cs));
-        }
-        self.config = config;
-        self.tracker
-            .reset_on_reconfigure(config.width, config.height);
-        Ok(())
-    }
-
-    fn acquire_next_frame(&mut self) -> AcquireOutcome<Self::Frame> {
-        let Some(drawable) = self.layer.nextDrawable() else {
-            return AcquireOutcome::Timeout;
-        };
-        let tex = drawable.texture();
-        let tex_raw = self.device.alloc_raw_id();
-        let view_raw = self.device.alloc_raw_id();
-        let texture_id = TextureId::from_raw(tex_raw).expect("non-zero id");
-        let view_id = TextureViewId::from_raw(view_raw).expect("non-zero id");
-        let resolved = resolve_metal_layer_color_config(&self.config);
-        {
-            let mut st = self.device.inner.state.lock().expect("metal state lock");
-            st.textures.insert(
-                tex_raw,
-                MetalTextureEntry {
-                    raw: tex.clone(),
-                    size: Extent3d::d2(self.config.width.max(1), self.config.height.max(1)),
-                    format: resolved.format,
-                    dimension: TextureDimension::D2,
-                    usage: TextureUsages::RENDER_ATTACHMENT,
-                    is_surface_frame: true,
-                },
-            );
-            st.texture_views.insert(
-                view_raw,
-                MetalTextureViewEntry {
-                    texture_id,
-                    raw: tex,
-                    is_surface_frame: true,
-                },
-            );
-        }
-        AcquireOutcome::Ok(MetalFrameHandle {
-            drawable,
-            texture_id,
-            view_id,
-        })
-    }
-
-    fn frame_handles(&self, frame: &Self::Frame) -> (TextureId, TextureViewId) {
-        (frame.texture_id, frame.view_id)
-    }
-
-    fn present(&mut self, frame: Self::Frame, _params: PresentParams<'_>) -> Result<(), GpuError> {
-        let cb = self
-            .device
-            .inner
-            .queue
-            .commandBuffer()
-            .ok_or_else(|| GpuError::Validation {
-                message: String::from("Metal present commandBuffer nil"),
-            })?;
-        let base_drawable: &ProtocolObject<dyn MTLDrawable> =
-            ProtocolObject::from_ref(&*frame.drawable);
-        cb.presentDrawable(base_drawable);
-        cb.commit();
-        self.device.destroy_texture_view(frame.view_id);
-        self.device.destroy_texture(frame.texture_id);
-        self.tracker.commit_presented(true);
-        Ok(())
-    }
-
-    fn supports_color_space(&self, color_space: ColorSpace) -> bool {
-        matches!(color_space, ColorSpace::LegacySrgb8 | ColorSpace::LinearEdr)
     }
 }

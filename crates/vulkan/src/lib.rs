@@ -19,9 +19,13 @@ mod native;
 #[cfg(target_os = "linux")]
 mod native_conv;
 #[cfg(target_os = "linux")]
+mod native_init;
+#[cfg(target_os = "linux")]
 mod native_pipeline;
 #[cfg(target_os = "linux")]
 mod native_recorder;
+#[cfg(target_os = "linux")]
+mod native_recorder_pass;
 
 #[cfg(test)]
 mod tests;

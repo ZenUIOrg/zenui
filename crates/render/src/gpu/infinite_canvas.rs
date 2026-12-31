@@ -409,11 +409,20 @@ impl InfiniteCanvasScene {
         let mut vis_flags = Vec::with_capacity(n_len);
         let mut visible_indices = Vec::new();
         let mut full_quad_bytes = vec![0u8; n_len * stride];
+        let culled_quad_bytes = pack_canvas_quad_bytes(
+            [0.0, 0.0, -10.0, -10.0],
+            [0.0, 0.0, 0.0, 0.0],
+            0.0,
+            [0.0; 4],
+            0u32,
+        );
         let mut compact_quad_bytes = Vec::new();
 
         for (idx, n) in self.nodes.iter().enumerate() {
+            let off = idx * stride;
             if !n.enabled || !n.has_finite_geometry() || n.color[3] == 0 {
                 vis_flags.push(0u32);
+                full_quad_bytes[off..off + stride].copy_from_slice(&culled_quad_bytes);
                 continue;
             }
             let x0 = (n.x - camera.origin_x) * scale;
@@ -429,6 +438,7 @@ impl InfiniteCanvasScene {
 
             if !visible {
                 vis_flags.push(0u32);
+                full_quad_bytes[off..off + stride].copy_from_slice(&culled_quad_bytes);
                 continue;
             }
             vis_flags.push(1u32);
@@ -448,7 +458,6 @@ impl InfiniteCanvasScene {
                 bg,
                 p_pack,
             );
-            let off = idx * stride;
             full_quad_bytes[off..off + stride].copy_from_slice(&quad_bytes);
             compact_quad_bytes.extend_from_slice(&quad_bytes);
         }
@@ -476,24 +485,51 @@ impl InfiniteCanvasScene {
             return None;
         }
         let (wx, wy) = camera.screen_to_world(px_x, px_y);
-        let cell_hit = self
-            .grid
-            .candidates_at_world(wx, wy)
-            .iter()
-            .rev()
-            .copied()
-            .find(|&idx| node_hit_at_phys(&self.nodes[idx], camera, scale, px_x, px_y));
-        let over_hit = self
+        // `screen_to_world` 的 `f32` 除法与正向 `(x - origin) * scale` 在块边界可能存在 1–2 ULP 舍入差；
+        // 以保守回环容差扫描覆盖该误差区间的 1..=4 个相邻块，保证与暴力 Oracle 严格 0 偏差。
+        let eps_x = (wx.abs().max(camera.origin_x.abs()) + (px_x / scale).abs()).max(1.0)
+            * 8.0
+            * f32::EPSILON;
+        let eps_y = (wy.abs().max(camera.origin_y.abs()) + (px_y / scale).abs()).max(1.0)
+            * 8.0
+            * f32::EPSILON;
+        let mut best_idx = self
             .grid
             .oversized_nodes()
             .iter()
             .rev()
             .copied()
             .find(|&idx| node_hit_at_phys(&self.nodes[idx], camera, scale, px_x, px_y));
-        let best_idx = match (cell_hit, over_hit) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
+        let chunk_size = self.grid.chunk_size;
+        let fx0 = ((wx - eps_x) / chunk_size).floor();
+        let fx1 = ((wx + eps_x) / chunk_size).floor();
+        let fy0 = ((wy - eps_y) / chunk_size).floor();
+        let fy1 = ((wy + eps_y) / chunk_size).floor();
+        if fx0.is_finite()
+            && fx1.is_finite()
+            && fy0.is_finite()
+            && fy1.is_finite()
+            && fx0 >= (i32::MIN as f32)
+            && fx1 <= (i32::MAX as f32)
+            && fy0 >= (i32::MIN as f32)
+            && fy1 <= (i32::MAX as f32)
+        {
+            let cx0 = fx0 as i32;
+            let cx1 = (fx1 as i32).min(cx0.saturating_add(1));
+            let cy0 = fy0 as i32;
+            let cy1 = (fy1 as i32).min(cy0.saturating_add(1));
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    if let Some(bucket) = self.grid.chunks.get(&(cx, cy))
+                        && let Some(hit) = bucket.iter().rev().copied().find(|&idx| {
+                            node_hit_at_phys(&self.nodes[idx], camera, scale, px_x, px_y)
+                        })
+                    {
+                        best_idx = Some(best_idx.map_or(hit, |prev| prev.max(hit)));
+                    }
+                }
+            }
+        }
         best_idx.map(|idx| self.nodes[idx].id)
     }
 

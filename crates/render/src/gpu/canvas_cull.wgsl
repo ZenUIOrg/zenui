@@ -105,8 +105,9 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if !visible {
         out_vis[idx] = 0u;
+        // 反向负边界使 `sdf_quad::vs_quad` 折叠为退化三角形，实现零像素片元着色开销。
         out_quads[idx] = GpuCanvasQuad(
-            vec4<f32>(0.0),
+            vec4<f32>(0.0, 0.0, -10.0, -10.0),
             vec4<f32>(0.0),
             vec4<f32>(0.0),
             vec4<f32>(0.0),

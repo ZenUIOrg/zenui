@@ -20,6 +20,8 @@ mod native;
 mod native_conv;
 #[cfg(target_os = "macos")]
 mod native_recorder;
+#[cfg(target_os = "macos")]
+mod native_surface;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +44,8 @@ pub use color::{
 pub use present_state::{MetalPresentPlan, MetalSurfacePresentTracker};
 
 #[cfg(target_os = "macos")]
-pub use native::{MetalBackend, MetalDevice, MetalDeviceOptions, MetalFrameHandle, MetalSurface};
+pub use native::{MetalBackend, MetalDevice, MetalDeviceOptions};
 #[cfg(target_os = "macos")]
 pub use native_recorder::{MetalCommandBuffer, MetalCommandRecorder};
+#[cfg(target_os = "macos")]
+pub use native_surface::{MetalFrameHandle, MetalSurface};

@@ -13,7 +13,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
     MTLComputeCommandEncoder, MTLOrigin, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLScissorRect, MTLSize, MTLTexture, MTLViewport,
+    MTLScissorRect, MTLSize, MTLViewport,
 };
 use zenui_gpu::{
     AliasingBarrier, BindGroupId, BindSlotResource, BufferId, ClearColor, CommandRecorder,
@@ -58,7 +58,21 @@ pub struct MetalCommandBuffer {
     pub(crate) cmd_buf: Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>, GpuError>,
 }
 
+impl Drop for MetalCommandRecorder {
+    fn drop(&mut self) {
+        self.end_active_pass_silent();
+    }
+}
+
 impl MetalCommandRecorder {
+    fn end_active_pass_silent(&mut self) {
+        match std::mem::replace(&mut self.active_pass, ActiveMetalPass::None) {
+            ActiveMetalPass::None => {}
+            ActiveMetalPass::Render { encoder, .. } => encoder.endEncoding(),
+            ActiveMetalPass::Compute { encoder, .. } => encoder.endEncoding(),
+        }
+    }
+
     pub(crate) fn new(
         device: MetalDevice,
         cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
@@ -84,6 +98,7 @@ impl MetalCommandRecorder {
 
     pub(crate) fn finish(mut self) -> MetalCommandBuffer {
         if !matches!(self.active_pass, ActiveMetalPass::None) {
+            self.end_active_pass_silent();
             self.latch_invalid("finish_recorder called while a Metal pass is still active");
         }
         if let Some(err) = self.error.take() {
@@ -133,6 +148,22 @@ impl MetalCommandRecorder {
                 );
             }
         }
+        if let Some(rc_slot) = pipe.root_constants_slot
+            && self.root_constants_len > 0
+        {
+            let rc_len = self
+                .root_constants_len
+                .max(pipe.root_constants_bytes as usize);
+            let rc_len = rc_len.min(self.root_constants.len());
+            let ptr = NonNull::new(self.root_constants.as_ptr() as *mut std::ffi::c_void)
+                .expect("root constants ptr non-null");
+            // SAFETY: `self.root_constants[..rc_len]` 有效，槽位经槽位规划确认 `< 20`。
+            unsafe {
+                encoder.setVertexBytes_length_atIndex(ptr, rc_len, rc_slot as usize);
+                encoder.setFragmentBytes_length_atIndex(ptr, rc_len, rc_slot as usize);
+            }
+        }
+        let mut missing_err: Option<String> = None;
         for (group_idx, bg_opt) in self.bound_groups.iter().enumerate() {
             let Some(bg) = bg_opt else {
                 continue;
@@ -150,61 +181,95 @@ impl MetalCommandRecorder {
                         } else {
                             0
                         };
-                        if let (Some(slot), Some(mtl_buf)) = (
-                            pipe.slot_plan
-                                .buffer_slots
-                                .iter()
-                                .find_map(|&(k, s)| (k == key).then_some(s)),
-                            self.device.get_buffer(*buffer),
-                        ) {
-                            let total_off = offset.saturating_add(extra) as usize;
-                            // SAFETY: 缓冲在命令编码期间有效，槽位已由 `build_metal_slot_plan` 验证 `< 20`。
-                            unsafe {
-                                encoder.setVertexBuffer_offset_atIndex(
-                                    Some(&mtl_buf),
-                                    total_off,
-                                    slot as usize,
-                                );
-                                encoder.setFragmentBuffer_offset_atIndex(
-                                    Some(&mtl_buf),
-                                    total_off,
-                                    slot as usize,
-                                );
-                            }
+                        let Some(slot) = pipe
+                            .slot_plan
+                            .buffer_slots
+                            .iter()
+                            .find_map(|&(k, s)| (k == key).then_some(s))
+                        else {
+                            continue;
+                        };
+                        let Some(mtl_buf) = self.device.get_buffer(*buffer) else {
+                            missing_err =
+                                Some(format!("destroyed buffer {} bound in draw", buffer.raw()));
+                            break;
+                        };
+                        let Some(total_off_u64) = offset.checked_add(extra) else {
+                            missing_err =
+                                Some(String::from("Metal buffer dynamic offset overflow"));
+                            break;
+                        };
+                        if total_off_u64 as usize >= mtl_buf.length() {
+                            missing_err = Some(format!(
+                                "Metal buffer offset {total_off_u64} >= length {}",
+                                mtl_buf.length()
+                            ));
+                            break;
+                        }
+                        // SAFETY: 缓冲在命令编码期间有效，偏移 `< mtl_buf.length()` 且槽位 `< 20`。
+                        unsafe {
+                            encoder.setVertexBuffer_offset_atIndex(
+                                Some(&mtl_buf),
+                                total_off_u64 as usize,
+                                slot as usize,
+                            );
+                            encoder.setFragmentBuffer_offset_atIndex(
+                                Some(&mtl_buf),
+                                total_off_u64 as usize,
+                                slot as usize,
+                            );
                         }
                     }
                     BindSlotResource::TextureView(view_id) => {
-                        if let (Some(slot), Some(tex)) = (
-                            pipe.slot_plan
-                                .texture_slots
-                                .iter()
-                                .find_map(|&(k, s)| (k == key).then_some(s)),
-                            self.device.get_texture_for_view(*view_id),
-                        ) {
-                            // SAFETY: 纹理句柄存活，槽位无冲突。
-                            unsafe {
-                                encoder.setVertexTexture_atIndex(Some(&tex), slot as usize);
-                                encoder.setFragmentTexture_atIndex(Some(&tex), slot as usize);
-                            }
+                        let Some(slot) = pipe
+                            .slot_plan
+                            .texture_slots
+                            .iter()
+                            .find_map(|&(k, s)| (k == key).then_some(s))
+                        else {
+                            continue;
+                        };
+                        let Some(tex) = self.device.get_texture_for_view(*view_id) else {
+                            missing_err = Some(format!(
+                                "destroyed texture view {} bound in draw",
+                                view_id.raw()
+                            ));
+                            break;
+                        };
+                        // SAFETY: 纹理句柄存活，槽位无冲突。
+                        unsafe {
+                            encoder.setVertexTexture_atIndex(Some(&tex), slot as usize);
+                            encoder.setFragmentTexture_atIndex(Some(&tex), slot as usize);
                         }
                     }
                     BindSlotResource::Sampler(samp_id) => {
-                        if let (Some(slot), Some(samp)) = (
-                            pipe.slot_plan
-                                .sampler_slots
-                                .iter()
-                                .find_map(|&(k, s)| (k == key).then_some(s)),
-                            self.device.get_sampler(*samp_id),
-                        ) {
-                            // SAFETY: 采样器句柄存活，槽位无冲突。
-                            unsafe {
-                                encoder.setVertexSamplerState_atIndex(Some(&samp), slot as usize);
-                                encoder.setFragmentSamplerState_atIndex(Some(&samp), slot as usize);
-                            }
+                        let Some(slot) = pipe
+                            .slot_plan
+                            .sampler_slots
+                            .iter()
+                            .find_map(|&(k, s)| (k == key).then_some(s))
+                        else {
+                            continue;
+                        };
+                        let Some(samp) = self.device.get_sampler(*samp_id) else {
+                            missing_err =
+                                Some(format!("destroyed sampler {} bound in draw", samp_id.raw()));
+                            break;
+                        };
+                        // SAFETY: 采样器句柄存活，槽位无冲突。
+                        unsafe {
+                            encoder.setVertexSamplerState_atIndex(Some(&samp), slot as usize);
+                            encoder.setFragmentSamplerState_atIndex(Some(&samp), slot as usize);
                         }
                     }
                 }
             }
+            if missing_err.is_some() {
+                break;
+            }
+        }
+        if let Some(msg) = missing_err {
+            self.latch_invalid(msg);
         }
     }
 
@@ -218,7 +283,7 @@ impl MetalCommandRecorder {
         };
         if pipe.slot_plan.needs_dummy_sizes_buffer {
             let dummy = self.device.dummy_sizes_buffer();
-            // SAFETY: 绑定设备期 64B `_mslBufferSizes` 哑缓冲至计算阶段 `buffer(30)`。
+            // SAFETY: 绑定设备期 `_mslBufferSizes` 哑缓冲至计算阶段 `buffer(30)`。
             unsafe {
                 encoder.setBuffer_offset_atIndex(
                     Some(dummy),
@@ -227,6 +292,21 @@ impl MetalCommandRecorder {
                 );
             }
         }
+        if let Some(rc_slot) = pipe.root_constants_slot
+            && self.root_constants_len > 0
+        {
+            let rc_len = self
+                .root_constants_len
+                .max(pipe.root_constants_bytes as usize)
+                .min(self.root_constants.len());
+            let ptr = NonNull::new(self.root_constants.as_ptr() as *mut std::ffi::c_void)
+                .expect("root constants ptr non-null");
+            // SAFETY: `self.root_constants[..rc_len]` 有效，槽位 `< 20`。
+            unsafe {
+                encoder.setBytes_length_atIndex(ptr, rc_len, rc_slot as usize);
+            }
+        }
+        let mut missing_err: Option<String> = None;
         for (group_idx, bg_opt) in self.bound_groups.iter().enumerate() {
             let Some(bg) = bg_opt else {
                 continue;
@@ -244,54 +324,91 @@ impl MetalCommandRecorder {
                         } else {
                             0
                         };
-                        if let (Some(slot), Some(mtl_buf)) = (
-                            pipe.slot_plan
-                                .buffer_slots
-                                .iter()
-                                .find_map(|&(k, s)| (k == key).then_some(s)),
-                            self.device.get_buffer(*buffer),
-                        ) {
-                            let total_off = offset.saturating_add(extra) as usize;
-                            // SAFETY: 缓冲在计算派发期间有效，槽位 `< 20`。
-                            unsafe {
-                                encoder.setBuffer_offset_atIndex(
-                                    Some(&mtl_buf),
-                                    total_off,
-                                    slot as usize,
-                                );
-                            }
+                        let Some(slot) = pipe
+                            .slot_plan
+                            .buffer_slots
+                            .iter()
+                            .find_map(|&(k, s)| (k == key).then_some(s))
+                        else {
+                            continue;
+                        };
+                        let Some(mtl_buf) = self.device.get_buffer(*buffer) else {
+                            missing_err = Some(format!(
+                                "destroyed buffer {} bound in dispatch",
+                                buffer.raw()
+                            ));
+                            break;
+                        };
+                        let Some(total_off_u64) = offset.checked_add(extra) else {
+                            missing_err = Some(String::from("Metal compute offset overflow"));
+                            break;
+                        };
+                        if total_off_u64 as usize >= mtl_buf.length() {
+                            missing_err = Some(format!(
+                                "Metal compute buffer offset {total_off_u64} >= length {}",
+                                mtl_buf.length()
+                            ));
+                            break;
+                        }
+                        // SAFETY: 缓冲存活且偏移在界内，槽位 `< 20`。
+                        unsafe {
+                            encoder.setBuffer_offset_atIndex(
+                                Some(&mtl_buf),
+                                total_off_u64 as usize,
+                                slot as usize,
+                            );
                         }
                     }
                     BindSlotResource::TextureView(view_id) => {
-                        if let (Some(slot), Some(tex)) = (
-                            pipe.slot_plan
-                                .texture_slots
-                                .iter()
-                                .find_map(|&(k, s)| (k == key).then_some(s)),
-                            self.device.get_texture_for_view(*view_id),
-                        ) {
-                            // SAFETY: 纹理存活。
-                            unsafe {
-                                encoder.setTexture_atIndex(Some(&tex), slot as usize);
-                            }
+                        let Some(slot) = pipe
+                            .slot_plan
+                            .texture_slots
+                            .iter()
+                            .find_map(|&(k, s)| (k == key).then_some(s))
+                        else {
+                            continue;
+                        };
+                        let Some(tex) = self.device.get_texture_for_view(*view_id) else {
+                            missing_err = Some(format!(
+                                "destroyed texture view {} bound in dispatch",
+                                view_id.raw()
+                            ));
+                            break;
+                        };
+                        // SAFETY: 纹理存活。
+                        unsafe {
+                            encoder.setTexture_atIndex(Some(&tex), slot as usize);
                         }
                     }
                     BindSlotResource::Sampler(samp_id) => {
-                        if let (Some(slot), Some(samp)) = (
-                            pipe.slot_plan
-                                .sampler_slots
-                                .iter()
-                                .find_map(|&(k, s)| (k == key).then_some(s)),
-                            self.device.get_sampler(*samp_id),
-                        ) {
-                            // SAFETY: 采样器存活。
-                            unsafe {
-                                encoder.setSamplerState_atIndex(Some(&samp), slot as usize);
-                            }
+                        let Some(slot) = pipe
+                            .slot_plan
+                            .sampler_slots
+                            .iter()
+                            .find_map(|&(k, s)| (k == key).then_some(s))
+                        else {
+                            continue;
+                        };
+                        let Some(samp) = self.device.get_sampler(*samp_id) else {
+                            missing_err = Some(format!(
+                                "destroyed sampler {} bound in dispatch",
+                                samp_id.raw()
+                            ));
+                            break;
+                        };
+                        // SAFETY: 采样器存活。
+                        unsafe {
+                            encoder.setSamplerState_atIndex(Some(&samp), slot as usize);
                         }
                     }
                 }
             }
+            if missing_err.is_some() {
+                break;
+            }
+        }
+        if let Some(msg) = missing_err {
+            self.latch_invalid(msg);
         }
     }
 }
@@ -308,6 +425,13 @@ impl CommandRecorder for MetalCommandRecorder {
         let Some(ref cb) = self.cmd_buf else {
             return;
         };
+        if desc.color_attachments.len() > 8 {
+            self.latch_invalid(format!(
+                "Metal render pass color attachment count {} > 8",
+                desc.color_attachments.len()
+            ));
+            return;
+        }
         let rp = MTLRenderPassDescriptor::new();
         for (i, att) in desc.color_attachments.iter().enumerate() {
             let Some(tex) = self.device.get_texture_for_view(att.view) else {
@@ -473,6 +597,13 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid(format!("unknown vertex buffer {}", buffer.raw()));
             return;
         };
+        if offset as usize > buf.length() {
+            self.latch_invalid(format!(
+                "vertex buffer offset {offset} > length {}",
+                buf.length()
+            ));
+            return;
+        }
         if let ActiveMetalPass::Render { ref encoder, .. } = self.active_pass {
             // SAFETY: 顶点缓冲存活，`mtl_slot` 已由 `map_vertex_buffer_slot` 限制在 `20..30`。
             unsafe {
@@ -542,6 +673,9 @@ impl CommandRecorder for MetalCommandRecorder {
             return;
         }
         self.bind_render_resources();
+        if self.error.is_some() {
+            return;
+        }
         if let ActiveMetalPass::Render {
             ref encoder,
             pipeline: Some(ref pipe),
@@ -569,6 +703,9 @@ impl CommandRecorder for MetalCommandRecorder {
             return;
         }
         self.bind_render_resources();
+        if self.error.is_some() {
+            return;
+        }
         if let ActiveMetalPass::Render {
             ref encoder,
             pipeline: Some(ref pipe),
@@ -605,6 +742,9 @@ impl CommandRecorder for MetalCommandRecorder {
             return;
         }
         self.bind_compute_resources();
+        if self.error.is_some() {
+            return;
+        }
         if let ActiveMetalPass::Compute {
             ref encoder,
             pipeline: Some(ref pipe),
@@ -653,6 +793,16 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid("copy_buffer_to_buffer unknown buffer or command buffer");
             return;
         };
+        if src_offset
+            .checked_add(size)
+            .is_none_or(|e| e as usize > s_buf.length())
+            || dst_offset
+                .checked_add(size)
+                .is_none_or(|e| e as usize > d_buf.length())
+        {
+            self.latch_invalid("copy_buffer_to_buffer range exceeds buffer length");
+            return;
+        }
         let Some(blit) = cb.blitCommandEncoder() else {
             self.latch_invalid("blitCommandEncoder returned nil");
             return;

@@ -42,6 +42,13 @@ impl Dx12Device {
                     message: String::from("readback buffer lacks COPY_SRC usage"),
                 });
             }
+            if !offset.is_multiple_of(4) || !size.is_multiple_of(4) {
+                return Err(GpuError::InvalidDescriptor {
+                    message: format!(
+                        "readback_buffer offset ({offset}) and size ({size}) must be 4-byte aligned"
+                    ),
+                });
+            }
             if offset
                 .checked_add(size)
                 .is_none_or(|e| e > buf.logical_size)
@@ -55,7 +62,10 @@ impl Dx12Device {
             }
             (buf.resource.clone(), buf.state, buf.is_fixed_state)
         };
-        if size == 0 {
+        let byte_len = usize::try_from(size).map_err(|_| GpuError::InvalidDescriptor {
+            message: format!("readback_buffer size {size} exceeds usize"),
+        })?;
+        if byte_len == 0 {
             return Ok(Vec::new());
         }
 
@@ -137,10 +147,20 @@ impl Dx12Device {
             let mut st = self.inner.state.lock().expect("dx12 state lock");
             st.last_submitted_fence = st.last_submitted_fence.wrapping_add(1);
             let fv = st.last_submitted_fence;
-            self.inner
-                .queue
-                .Signal(&self.inner.fence, fv)
-                .map_err(|e| map_win32_error("CommandQueue::Signal(readback_buffer)", e))?;
+            if let Err(e) = self.inner.queue.Signal(&self.inner.fence, fv) {
+                st.cmd_allocator_pool.push((fv, alloc));
+                st.retired.push_back(RetiredEntry {
+                    retire_after_fence: fv,
+                    resources: vec![rb_res, src_res],
+                    pipelines: Vec::new(),
+                    mapped_chunks: Vec::new(),
+                    cbv_srv_range: None,
+                    rtv_slot: None,
+                    dsv_slot: None,
+                    sampler_slot: None,
+                });
+                return Err(map_win32_error("CommandQueue::Signal(readback_buffer)", e));
+            }
             st.cmd_allocator_pool.push((fv, alloc));
             fv
         };
@@ -179,13 +199,13 @@ impl Dx12Device {
             }
         }
 
-        let mut bytes = vec![0u8; size as usize];
+        let mut bytes = vec![0u8; byte_len];
         // SAFETY: 围栏已完成，映射只读 READBACK 缓冲拷贝字节后立即解映射。
         unsafe {
             let mut p = ptr::null_mut();
             let range = D3D12_RANGE {
                 Begin: 0,
-                End: size as usize,
+                End: byte_len,
             };
             rb_res
                 .Map(0, Some(&range), Some(&mut p))

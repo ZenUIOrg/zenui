@@ -307,6 +307,8 @@ pub trait RenderDevice {
     ) -> Result<ReadbackPixels, GpuError>;
 
     /// 将缓冲区区间同步拷回 CPU 内存（承接计算着色器输出验证与回读）。
+    ///
+    /// 目标缓冲区必须具备 [`BufferUsages::COPY_SRC`]，且 `offset` 与 `size` 须 4 字节对齐且不越界。
     fn readback_buffer(
         &self,
         buffer: BufferId,

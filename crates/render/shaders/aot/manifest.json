@@ -4,13 +4,13 @@
   "hlsl_shader_model": "6.0",
   "msl_version": "2.3",
   "spirv_version": "1.3",
-  "bundle_sha256": "63b999b08d67580039165582ac01b6880ed72d27e80b96d20dbd5c4db3b2bc1d",
+  "bundle_sha256": "c9664bea710ab81fad3e16653e783da02b8f99071235bd515b175f79576549c9",
   "shaders": [
     {
       "name": "canvas_cull",
-      "wgsl_sha256": "f5f8a57cec4f9da5981be168d78be7c8502c0a1ac814142fe2c2c910c3056778",
-      "hlsl_sha256": "cefc86067f0a545a06a8191c589e3b12b41da091e8312c47aafae3ed0df8e129",
-      "artifact_sha256": "f73d77eb7aa8f838641f17432be9213158190325a4cd2c7941df7afb5970369d",
+      "wgsl_sha256": "b193fe7a11e802a0baf2ba28b4e3587e6aff39bf4fdc65c54af6429d6a29d62d",
+      "hlsl_sha256": "31c0cd868988ce0e6c75e5db168456805b1cb975c5334bb928d6c4929d7de680",
+      "artifact_sha256": "f10e13427f7e4f27212951cf8f698709d14904c9c77db5a7bb40d03c362bbf6a",
       "dxil": [
         {
           "stage": "compute",
@@ -18,19 +18,19 @@
           "hlsl_entry": "cs_cull",
           "msl_entry": "cs_cull",
           "path": "dxil/canvas_cull.cs_cull.dxil",
-          "sha256": "da6efee7f6f68921439020438a885844f91e504e9fe0b5d3818a65da9074c859",
-          "byte_len": 3252
+          "sha256": "29db94fe0a3fde34fb682a1438298e2d31092ff1335d2af2f8581b514037a075",
+          "byte_len": 3260
         }
       ],
       "msl": {
         "path": "msl/canvas_cull.msl",
-        "sha256": "fc39d401298712a5b5e4c7167346e0aa4d26db25b0c8f5018ba70cfebcb936f2",
-        "byte_len": 4913
+        "sha256": "3554fd12b64d4e5a2296259663dd0f7861036a392a21c20261d895775acee075",
+        "byte_len": 4932
       },
       "spirv": {
         "path": "spv/canvas_cull.spv",
-        "sha256": "04e427605b2575f0f669292149de82887a3237cc17a0390dc972527fa8f812f1",
-        "byte_len": 5732
+        "sha256": "b11db0922e3f538a905838f532d75f61b58d2517623c9ccf47b47da783d3c8ed",
+        "byte_len": 5776
       },
       "bindings": {
         "hlsl": {
