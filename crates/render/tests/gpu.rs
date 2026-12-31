@@ -10378,3 +10378,5 @@ mod stage4b1_hdr_and_optical_materials;
 mod stage4b1_optical_materials;
 #[path = "gpu_suites/stage4b2_scroll_visual_plan_surface_early_z.rs"]
 mod stage4b2_scroll_visual_plan_surface_early_z;
+#[path = "gpu_suites/stage4b2_tier1s_phase_guard.rs"]
+mod stage4b2_tier1s_phase_guard;

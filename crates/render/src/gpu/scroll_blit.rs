@@ -102,6 +102,18 @@ pub(super) fn try_plan_tier1s_scroll_blit(
     plan.active_filter_spans.is_empty().then_some((op, plan))
 }
 
+/// 提取局部编码计划的非空物理裁剪矩形列表 `[x, y, w, h]`。
+pub(super) fn plan_clear_rects(plan: &PartialEncodePlan) -> Vec<[u32; 4]> {
+    plan.clear_rects
+        .iter()
+        .filter_map(|r| {
+            let w = u32::from(r.x1.saturating_sub(r.x0));
+            let h = u32::from(r.y1.saturating_sub(r.y0));
+            (w > 0 && h > 0).then_some([u32::from(r.x0), u32::from(r.y0), w, h])
+        })
+        .collect()
+}
+
 /// 经 `scratch` 执行两次非自别名 `copy_texture_region` 将存活像素从 `op.src_copy` 搬移至 `op.dst_copy`。
 pub(super) fn record_tier1s_scroll_copy<R: CommandRecorder>(
     recorder: &mut R,

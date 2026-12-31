@@ -659,10 +659,11 @@ impl GpuRenderer {
         target_tex_size: (u32, u32),
         opacity_class: TargetOpacityClass,
         clear_rects: Option<&[[u32; 4]]>,
+        tier1s_blit: Option<&crate::scene::ScrollBlitOp>,
         recorder: &mut R,
         glyph_fallbacks: &mut u64,
         tile_budget: &mut usize,
-    ) -> Result<u64, RenderError> {
+    ) -> Result<(u64, bool, bool), RenderError> {
         let empty_backdrops = HashMap::new();
         let gpu_fmt = self.config.gpu_format();
         let is_partial_main = clear_rects.is_some() && resolved_filters.is_empty();
@@ -686,6 +687,14 @@ impl GpuRenderer {
             &mut self.sdf_batches,
         );
 
+        // `Tier-1S` 仅在整帧全部展示项严格停留在纯 Tier-0 SDF（零 `VelloOnly`/零字形回退）时
+        // 方可执行搬移与局部裁剪重绘；否则零拷贝立即中止，由调用方无损回退至增量/全帧渲染。
+        if tier1s_blit.is_some()
+            && !hybrid.is_some_and(|p| p.full_frame_pure_sdf && !p.any_vello_work)
+        {
+            return Ok((0, false, false));
+        }
+
         let use_sdf_path = hybrid.is_some_and(|p| {
             !p.any_vello_work || self.sdf_batches.has_pre() || self.sdf_batches.has_post()
         });
@@ -695,7 +704,7 @@ impl GpuRenderer {
             if let Some(ez) = self.early_z.as_mut() {
                 ez.note_idle_frame();
             }
-            return self.render_native_vector_full(
+            let ops = self.render_native_vector_full(
                 frame,
                 scale,
                 palette,
@@ -712,7 +721,8 @@ impl GpuRenderer {
                 recorder,
                 glyph_fallbacks,
                 tile_budget,
-            );
+            )?;
+            return Ok((ops, false, false));
         };
 
         self.last_sdf_stats = (
@@ -733,7 +743,7 @@ impl GpuRenderer {
             if let Some(ez) = self.early_z.as_mut() {
                 ez.note_idle_frame();
             }
-            return self.execute_native_hybrid_frame(
+            let ops = self.execute_native_hybrid_frame(
                 frame,
                 scale,
                 palette,
@@ -751,7 +761,8 @@ impl GpuRenderer {
                 recorder,
                 glyph_fallbacks,
                 tile_budget,
-            );
+            )?;
+            return Ok((ops, false, false));
         }
         *glyph_fallbacks += plan.pure_sdf_glyph_fallbacks;
 
@@ -812,7 +823,7 @@ impl GpuRenderer {
                     layer_bg,
                 );
                 self.last_early_z_stats = ez_plan.stats;
-                return Ok(plan.pure_sdf_ops_count);
+                return Ok((plan.pure_sdf_ops_count, plan.full_frame_pure_sdf, false));
             }
         }
 
@@ -832,6 +843,16 @@ impl GpuRenderer {
                     &self.sdf_atlas,
                     &image_bgs,
                     slug_bg,
+                );
+            }
+            if let Some(op) = tier1s_blit {
+                scroll_blit::record_tier1s_scroll_copy(
+                    recorder,
+                    &self.backend,
+                    &mut self.scroll_blit_scratch,
+                    target_texture.expect("persistent texture ready"),
+                    gpu_fmt,
+                    op,
                 );
             }
             if let Some(rects) = clear_rects {
@@ -878,7 +899,11 @@ impl GpuRenderer {
             }
         }
 
-        Ok(plan.pure_sdf_ops_count)
+        Ok((
+            plan.pure_sdf_ops_count,
+            plan.full_frame_pure_sdf,
+            tier1s_blit.is_some(),
+        ))
     }
 
     /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`。
@@ -1067,7 +1092,7 @@ impl GpuRenderer {
             HashMap::new()
         };
 
-        let ops_encoded = self.execute_hybrid_target(
+        let (ops_encoded, _, _) = self.execute_hybrid_target(
             frame,
             scene.viewport().scale(),
             palette,
@@ -1079,6 +1104,7 @@ impl GpuRenderer {
             target_view_id,
             target_tex_size,
             TargetOpacityClass::OpaqueScanout,
+            None,
             None,
             recorder,
             &mut glyph_fallbacks,
@@ -1173,9 +1199,10 @@ impl GpuRenderer {
             return Ok(stats);
         }
 
-        // `Tier-1S` 0-LSB 整数物理像素滚动解耦：满足全套门禁时直接经非自别名暂存纹理搬移存活像素，
-        // 仅重绘新暴露边缘条带与覆盖式滚动条轨道，并向 `FLIP_SEQUENTIAL` 汇报完整 `full_clip_phys`。
+        // `Tier-1S` 0-LSB 整数物理像素滚动解耦：须前帧持久目标与当前帧均严格停留在纯 Tier-0 SDF，
+        // 满足全套门禁后经非自别名暂存纹理搬移存活像素，仅重绘新暴露边缘条带与滚动条轨道。
         let tier1s_plan = if can_try_partial
+            && persistent.last_frame_was_pure_sdf()
             && !had_uncommitted_dirty
             && !filter_graph::frame_has_active_backdrops(frame)
             && !filter_graph::frame_has_active_filters(frame)
@@ -1188,18 +1215,6 @@ impl GpuRenderer {
                 self.config.height,
                 scale,
                 gpu_fmt,
-            )
-        } else {
-            None
-        };
-
-        let partial_plan = if tier1s_plan.is_none() && can_try_partial {
-            crate::paint::plan_partial_encode(
-                frame,
-                &effective_damage,
-                scale,
-                self.config.width,
-                self.config.height,
             )
         } else {
             None
@@ -1238,25 +1253,9 @@ impl GpuRenderer {
 
         if let Some((op, plan)) = tier1s_plan {
             let p_tex = persistent.texture_id().expect("persistent texture ready");
-            scroll_blit::record_tier1s_scroll_copy(
-                recorder,
-                &self.backend,
-                &mut self.scroll_blit_scratch,
-                p_tex,
-                gpu_fmt,
-                &op,
-            );
-            let clear_rects: Vec<[u32; 4]> = plan
-                .clear_rects
-                .iter()
-                .filter_map(|r| {
-                    let w = u32::from(r.x1.saturating_sub(r.x0));
-                    let h = u32::from(r.y1.saturating_sub(r.y0));
-                    (w > 0 && h > 0).then_some([u32::from(r.x0), u32::from(r.y0), w, h])
-                })
-                .collect();
+            let clear_rects = scroll_blit::plan_clear_rects(&plan);
             let empty_filters = HashMap::new();
-            let ops_encoded = self.execute_hybrid_target(
+            let (ops_encoded, full_pure, blitted) = self.execute_hybrid_target(
                 frame,
                 scale,
                 palette,
@@ -1269,19 +1268,35 @@ impl GpuRenderer {
                 persistent_tex_size,
                 TargetOpacityClass::OpaqueScanout,
                 Some(&clear_rects),
+                Some(&op),
                 recorder,
                 &mut glyph_fallbacks,
                 &mut tile_budget,
             )?;
-            self.scroll_frame_seq = self.scroll_frame_seq.saturating_add(1);
-            self.scroll_tile_ring
-                .record_blit(&op, self.scroll_frame_seq);
-            persistent.set_last_encoded_rects(vec![op.present_damage_phys()]);
-            stats.set_glyph_fallbacks(glyph_fallbacks);
-            stats.set_ops_encoded(ops_encoded, true);
-            stats.set_scroll_blitted(true);
-            return Ok(stats);
+            if blitted {
+                self.scroll_frame_seq = self.scroll_frame_seq.saturating_add(1);
+                self.scroll_tile_ring
+                    .record_blit(&op, self.scroll_frame_seq);
+                persistent.set_last_encoded_rects(vec![op.present_damage_phys()]);
+                persistent.set_last_frame_pure_sdf(full_pure);
+                stats.set_glyph_fallbacks(glyph_fallbacks);
+                stats.set_ops_encoded(ops_encoded, true);
+                stats.set_scroll_blitted(true);
+                return Ok(stats);
+            }
         }
+
+        let partial_plan = if can_try_partial {
+            crate::paint::plan_partial_encode(
+                frame,
+                &effective_damage,
+                scale,
+                self.config.width,
+                self.config.height,
+            )
+        } else {
+            None
+        };
 
         if let Some(plan) = partial_plan {
             let resolved_filters = if !plan.active_filter_spans.is_empty() {
@@ -1312,20 +1327,12 @@ impl GpuRenderer {
                 HashMap::new()
             };
 
-            let clear_rects: Vec<[u32; 4]> = plan
-                .clear_rects
-                .iter()
-                .filter_map(|r| {
-                    let w = u32::from(r.x1.saturating_sub(r.x0));
-                    let h = u32::from(r.y1.saturating_sub(r.y0));
-                    (w > 0 && h > 0).then_some([u32::from(r.x0), u32::from(r.y0), w, h])
-                })
-                .collect();
+            let clear_rects = scroll_blit::plan_clear_rects(&plan);
             let encoded_phys_rects: Vec<RectU32> = clear_rects
                 .iter()
                 .map(|r| RectU32::new(r[0], r[1], r[2], r[3]))
                 .collect();
-            let ops_encoded = self.execute_hybrid_target(
+            let (ops_encoded, full_pure, _) = self.execute_hybrid_target(
                 frame,
                 scale,
                 palette,
@@ -1338,11 +1345,15 @@ impl GpuRenderer {
                 persistent_tex_size,
                 TargetOpacityClass::OpaqueScanout,
                 Some(&clear_rects),
+                None,
                 recorder,
                 &mut glyph_fallbacks,
                 &mut tile_budget,
             )?;
             persistent.set_last_encoded_rects(encoded_phys_rects);
+            persistent.set_last_frame_pure_sdf(
+                resolved_filters.is_empty() && persistent.last_frame_was_pure_sdf() && full_pure,
+            );
             stats.set_glyph_fallbacks(glyph_fallbacks);
             stats.set_ops_encoded(ops_encoded, true);
             return Ok(stats);
@@ -1384,6 +1395,7 @@ impl GpuRenderer {
                 &mut tile_budget,
             )?;
             persistent.set_last_encoded_rects(full_phys_rect);
+            persistent.set_last_frame_pure_sdf(false);
             stats.set_glyph_fallbacks(encoded.glyph_fallbacks);
             stats.set_ops_encoded(encoded.ops_encoded, false);
             return Ok(stats);
@@ -1417,7 +1429,7 @@ impl GpuRenderer {
             HashMap::new()
         };
 
-        let ops_encoded = self.execute_hybrid_target(
+        let (ops_encoded, full_pure, _) = self.execute_hybrid_target(
             frame,
             scale,
             palette,
@@ -1430,11 +1442,13 @@ impl GpuRenderer {
             persistent_tex_size,
             TargetOpacityClass::OpaqueScanout,
             None,
+            None,
             recorder,
             &mut glyph_fallbacks,
             &mut tile_budget,
         )?;
         persistent.set_last_encoded_rects(full_phys_rect);
+        persistent.set_last_frame_pure_sdf(resolved_filters.is_empty() && full_pure);
         stats.set_glyph_fallbacks(glyph_fallbacks);
         stats.set_ops_encoded(ops_encoded, false);
         Ok(stats)

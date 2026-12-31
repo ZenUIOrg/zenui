@@ -136,6 +136,7 @@ struct CachedPlanMeta {
     lcd_is_bgr: Option<bool>,
     opacity_tex_size: (u32, u32),
     has_filters: bool,
+    full_frame_pure_sdf: bool,
 }
 
 /// 跨帧复用的混合规划暂存缓冲，彻底消除逐帧逐元素堆分配，并在局部增量动画帧上以 O(K)
@@ -188,6 +189,7 @@ pub(super) struct SdfPlannerScratch {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HybridPlan {
     pub(super) any_vello_work: bool,
+    pub(super) full_frame_pure_sdf: bool,
     pub(super) pure_sdf_ops_count: u64,
     pub(super) pure_sdf_glyph_fallbacks: u64,
     pub(super) opacity_tex_size: Option<(u32, u32)>,
@@ -501,6 +503,8 @@ pub(super) fn plan_hybrid_frame(
         }
     }
 
+    let full_frame_pure_sdf =
+        !any_vello_work && incremental::all_ops_pure_sdf(&scratch.ops, &scratch.phases);
     let shadow_skip_rects: Vec<[u32; 4]> = if allow_shadow_ring_skip
         && !any_vello_work
         && resolved_filters.is_empty()
@@ -812,10 +816,12 @@ pub(super) fn plan_hybrid_frame(
             lcd_is_bgr,
             opacity_tex_size: opacity_tex_size.unwrap_or((0, 0)),
             has_filters: false,
+            full_frame_pure_sdf,
         });
 
     Some(HybridPlan {
         any_vello_work,
+        full_frame_pure_sdf,
         pure_sdf_ops_count,
         pure_sdf_glyph_fallbacks,
         opacity_tex_size: final_opacity_size,

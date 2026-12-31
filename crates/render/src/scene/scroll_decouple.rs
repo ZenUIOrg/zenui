@@ -687,18 +687,28 @@ fn clip_chain_matches_with_shift(
             return false;
         }
         if shifted {
-            match &pn.shape {
-                ClipShape::Rect(r) => {
-                    if !rect_has_exact_int_phys(*r, scale) {
-                        return false;
-                    }
-                }
-                ClipShape::RoundedRect { rect, radii } => {
-                    if !radii.is_zero() || !rect_has_exact_int_phys(*rect, scale) {
-                        return false;
-                    }
-                }
-                ClipShape::ClipPath(_) => return false,
+            let shifted_rect = match &pn.shape {
+                ClipShape::Rect(r) => *r,
+                ClipShape::RoundedRect { rect, radii } if radii.is_zero() => *rect,
+                _ => return false,
+            };
+            if !rect_has_exact_int_phys(shifted_rect, scale)
+                || !phys_translation_matches_exact_scroll(
+                    [shifted_rect.x + pm[4], shifted_rect.y + pm[5]],
+                    [shifted_rect.x + cm[4], shifted_rect.y + cm[5]],
+                    dx_phys,
+                    dy_phys,
+                    scale,
+                )
+                || !phys_translation_matches_exact_scroll(
+                    [shifted_rect.right() + pm[4], shifted_rect.bottom() + pm[5]],
+                    [shifted_rect.right() + cm[4], shifted_rect.bottom() + cm[5]],
+                    dx_phys,
+                    dy_phys,
+                    scale,
+                )
+            {
+                return false;
             }
         }
         // 在平移裁剪链中，仅允许完全包覆当前裁剪祖先（`enclosing_clip_phys`）的静止轴对齐矩形继续保持静止。
@@ -1272,13 +1282,33 @@ pub(crate) fn plan_tier1s_scroll_decouple(
                         return Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation);
                     }
                     last_prev_stationary_idx = Some(prev_idx);
-                } else if !ok_scrolled_inside {
+                } else if ok_scrolled_inside {
+                    if let DisplayPayload::Element { element, .. } = &cur_item.payload {
+                        if element_has_screen_space_dithered_gradient(element) {
+                            return Err(ScrollDecoupleRejection::HasScreenSpaceDitheredGradient);
+                        }
+                        if !scrolled_element_has_integer_physical_geometry(element, scale) {
+                            return Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation);
+                        }
+                    }
+                } else {
                     return Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation);
                 }
             }
         } else if let Some(r) = cur_phys {
             if !rect_u32_contained_in(r, full_clip_phys) {
                 return Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation);
+            }
+            if !effect_is_identity_chain(cur_pt, cur_item.effect_id) {
+                return Err(ScrollDecoupleRejection::HasCrossBoundaryEffectOrBlend);
+            }
+            if let DisplayPayload::Element { element, .. } = &cur_item.payload {
+                if element_has_screen_space_dithered_gradient(element) {
+                    return Err(ScrollDecoupleRejection::HasScreenSpaceDitheredGradient);
+                }
+                if !scrolled_element_has_integer_physical_geometry(element, scale) {
+                    return Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation);
+                }
             }
             if rect_u32_intersects(r, raw_dst) {
                 let r_x1 = r.x.saturating_add(r.width);

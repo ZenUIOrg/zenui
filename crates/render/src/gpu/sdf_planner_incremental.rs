@@ -29,6 +29,15 @@ use super::{
     try_lower_item_to_sdf, union_rect4,
 };
 
+pub(super) fn all_ops_pure_sdf(ops: &[PlannedOpKind], phases: &[OpPhase]) -> bool {
+    ops.iter().zip(phases).all(|(op, &ph)| {
+        matches!(
+            op,
+            PlannedOpKind::PureSdf { .. } | PlannedOpKind::PureSdfOpacityGroup { .. }
+        ) && ph != OpPhase::Vello
+    })
+}
+
 pub(super) fn element_has_visible_backdrop(
     element: &PaintElement,
     pt: &PropertyTrees,
@@ -1091,8 +1100,11 @@ pub(super) fn try_plan_partial_incremental(
         );
     }
 
+    let full_frame_pure_sdf =
+        !any_vello_work && scratch.cached_meta.is_some_and(|m| m.full_frame_pure_sdf);
     Some(HybridPlan {
         any_vello_work,
+        full_frame_pure_sdf,
         pure_sdf_ops_count,
         pure_sdf_glyph_fallbacks,
         opacity_tex_size: batches.has_opacity().then_some(tex_opt).flatten(),

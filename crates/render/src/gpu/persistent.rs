@@ -91,6 +91,7 @@ pub struct PersistentTarget {
     uncommitted_dirty: Damage,
     last_encoded_rects: Vec<RectU32>,
     last_committed_scene_id: Option<u64>,
+    last_frame_pure_sdf: bool,
 }
 
 impl PersistentTarget {
@@ -113,6 +114,7 @@ impl PersistentTarget {
             uncommitted_dirty: Damage::none(),
             last_encoded_rects: Vec::new(),
             last_committed_scene_id: None,
+            last_frame_pure_sdf: false,
         }
     }
 
@@ -175,6 +177,15 @@ impl PersistentTarget {
         self.last_encoded_rects = rects;
     }
 
+    /// 上一次写入持久纹理的帧（及全部未重写区域）是否严格停留在纯 Tier-0 SDF 路径。
+    pub(crate) const fn last_frame_was_pure_sdf(&self) -> bool {
+        self.last_frame_pure_sdf
+    }
+
+    pub(crate) fn set_last_frame_pure_sdf(&mut self, pure_sdf: bool) {
+        self.last_frame_pure_sdf = pure_sdf;
+    }
+
     /// 底层已分配持久纹理的物理像素尺寸 `(alloc_width, alloc_height)`。
     pub(crate) const fn alloc_size(&self) -> (u32, u32) {
         (self.alloc_width as u32, self.alloc_height as u32)
@@ -186,6 +197,7 @@ impl PersistentTarget {
         self.uncommitted_dirty = Damage::none();
         self.last_encoded_rects.clear();
         self.last_committed_scene_id = None;
+        self.last_frame_pure_sdf = false;
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 
