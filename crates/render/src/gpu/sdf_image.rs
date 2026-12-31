@@ -371,10 +371,6 @@ pub(super) fn create_lcd_text_pipeline_with_depth(
         .ok()
 }
 
-/// 校验外部 [`SurfaceLease`]（设备纪元、适配器 LUID、尺寸与 `source_crop`）并经原生 `sdf_image` 管线合成至目标。
-///
-/// 外部租约绝不进入瞬态别名堆；本函数在完成录制后自动销毁临时单次绑定组与实例缓冲，
-/// 并在 `CommandBuffer` 消费完之后保证 `LiveResourceCounts` 零泄漏。
 /// 判断外部纹理采样得到的 RGB 值是否已在线性光强空间（硬件 sRGB 格式采样自动解码、浮点格式或线性色域）。
 #[inline]
 pub(super) fn external_source_is_linear(desc: ExternalTextureDesc) -> bool {
@@ -386,6 +382,28 @@ pub(super) fn external_source_is_linear(desc: ExternalTextureDesc) -> bool {
         )
 }
 
+/// 校验外部表面输入色彩空间是否受原生 `sdf_image` 采样管线支持。
+///
+/// 当前原生路径支持 `LegacySrgb8`、`LinearScRgb` 与 `LinearEdr`；`ColorSpace::PqBt2020` 需要
+/// 独立的 ST 2084 PQ EOTF 与 BT.2020 → BT.709 矩阵转换，未支持前显式拒收而非误按 sRGB 解码。
+pub(super) fn validate_external_surface_color_space(
+    color_space: ColorSpace,
+) -> Result<(), zenui_gpu::GpuError> {
+    if matches!(color_space, ColorSpace::PqBt2020) {
+        return Err(zenui_gpu::GpuError::ExternalSurfaceInvalid {
+            message: String::from(
+                "ColorSpace::PqBt2020 external surface input decoding is not supported; use LegacySrgb8, LinearScRgb, or LinearEdr",
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 校验外部 [`SurfaceLease`]（设备纪元、同适配器 LUID、色彩空间、非自别名、共享围栏与 `source_crop`）
+/// 并经原生 `sdf_image` 管线合成至目标。
+///
+/// 外部租约绝不进入瞬态别名堆；本函数在完成录制后由调用方销毁临时单次绑定组与实例缓冲，
+/// 并在 `CommandBuffer` 消费完之后保证 `LiveResourceCounts` 零泄漏。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_external_surface_lease_draw(
     device: &PlatformDevice,
@@ -411,8 +429,13 @@ pub(super) fn encode_external_surface_lease_draw(
             message: String::from("external surface lease draw parameters must be finite"),
         });
     }
+    validate_external_surface_color_space(lease.desc().color_space).map_err(|e| {
+        RenderError::Render {
+            message: e.to_string(),
+        }
+    })?;
     lease
-        .validate_for_consume(device.epoch(), None)
+        .validate_for_consume(device.epoch(), device.adapter_luid())
         .map_err(|e| RenderError::Render {
             message: e.to_string(),
         })?;
@@ -422,6 +445,11 @@ pub(super) fn encode_external_surface_lease_draw(
             .map_err(|e| RenderError::Render {
                 message: e.to_string(),
             })?;
+    if ext_view == target_view {
+        return Err(RenderError::Render {
+            message: String::from("external surface cannot alias its own render target view"),
+        });
+    }
     let desc = lease.desc();
     if desc.width != reg_desc.width
         || desc.height != reg_desc.height
@@ -432,6 +460,20 @@ pub(super) fn encode_external_surface_lease_draw(
                 "external surface lease dimensions or format do not match registered texture",
             ),
         });
+    }
+    if let ExternalSyncKind::SharedFence { value } = desc.sync
+        && value > 0
+    {
+        let ready = device
+            .wait_fence(value, super::external_surface::EXTERNAL_FENCE_TIMEOUT_MS)
+            .map_err(|e| RenderError::Render {
+                message: e.to_string(),
+            })?;
+        if !ready {
+            return Err(RenderError::Render {
+                message: format!("external surface shared fence {value} timed out"),
+            });
+        }
     }
     let w = (dst_rect[2] - dst_rect[0]).max(0.0);
     let h = (dst_rect[3] - dst_rect[1]).max(0.0);
@@ -1010,7 +1052,10 @@ impl ImageTextureCache {
                 continue;
             };
             if entry.epoch != self.epoch
-                || entry.lease.validate_for_consume(dev_epoch, None).is_err()
+                || entry
+                    .lease
+                    .validate_for_consume(dev_epoch, backend.adapter_luid())
+                    .is_err()
             {
                 continue;
             }
@@ -1057,7 +1102,12 @@ impl ImageTextureCache {
     ) -> Option<BindGroupId> {
         let dev_epoch = backend.epoch();
         let entry = self.images.get_mut(&texture_id)?;
-        if entry.epoch != self.epoch || entry.lease.validate_for_consume(dev_epoch, None).is_err() {
+        if entry.epoch != self.epoch
+            || entry
+                .lease
+                .validate_for_consume(dev_epoch, backend.adapter_luid())
+                .is_err()
+        {
             return None;
         }
         let bg = *entry.bind_group.get_or_insert_with(|| {
@@ -1238,7 +1288,13 @@ impl ImageTextureCache {
                 });
             }
         };
-        let lease = SurfaceLease::new(ext_handle, backend.epoch().get(), cur_seq, None, ext_desc);
+        let lease = SurfaceLease::new(
+            ext_handle,
+            backend.epoch().get(),
+            cur_seq,
+            backend.adapter_luid(),
+            ext_desc,
+        );
         self.images.insert(
             handle.id(),
             CachedImageTexture {

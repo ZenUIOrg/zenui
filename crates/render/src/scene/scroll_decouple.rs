@@ -11,12 +11,14 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use vello_common::kurbo::Rect as KurboRect;
 use zenui_gpu::RectU32;
 use zenui_presentation::NodeId;
-use zenui_style::cascade::{BackgroundBoxVal, BlendModeVal};
+use zenui_style::cascade::{BackgroundBoxVal, BlendModeVal, BorderStyleVal};
 
 use crate::gpu::{RenderPalette, resolve_color};
 use crate::layout::geometry::{Rect, Viewport};
+use crate::paint::{CornerRadii, effective_border_widths};
 use crate::scene::{
     ClipId, ClipShape, DisplayItemKey, DisplayList, DisplayPayload, EffectId, ElementPart,
     PaintKey, PropertyTrees, ScrollAxis, ScrollContainer, Visual, effective_paint_bounds,
@@ -440,7 +442,15 @@ fn effect_chain_matches(
         if pm != cm {
             return false;
         }
-        if !clip_chain_matches_with_shift(prev_pt, pn.clip_id, cur_pt, cn.clip_id, 0, 0, scale) {
+        if !clip_chain_matches_with_shift(
+            prev_pt,
+            pn.clip_id,
+            cur_pt,
+            cn.clip_id,
+            (0, 0),
+            scale,
+            None,
+        ) {
             return false;
         }
         match (pn.parent, cn.parent) {
@@ -539,14 +549,126 @@ fn element_is_opaque_solid_rect_container(element: &super::PaintElement) -> bool
     rgba[3] == 255
 }
 
+fn all_int_phys(vals: &[f32], scale: f32) -> bool {
+    vals.iter().all(|&v| exact_int_px(v * scale).is_some())
+}
+
+fn rect_has_exact_int_phys(r: Rect, scale: f32) -> bool {
+    all_int_phys(&[r.x, r.y, r.width, r.height, r.right(), r.bottom()], scale)
+}
+
+/// 校验滚动元素内部全部参与 `f32` 屏幕坐标合成的几何边/圆角/边框/外轮廓/阴影均严格整数物理像素对齐，
+/// 防止非整数边宽或亚像素尺寸在不同 `f32` 指数段叠加平移时产生 1-ULP / 1-LSB 偏移。
+fn scrolled_element_has_integer_physical_geometry(
+    element: &super::PaintElement,
+    scale: f32,
+) -> bool {
+    if !rect_has_exact_int_phys(element.rect, scale)
+        || element.checkbox_native_indicator
+        || !element.decorations.is_empty()
+        || !element.propagated_decorations.is_empty()
+        || !all_int_phys(&element.padding, scale)
+    {
+        return false;
+    }
+    let style = element.resolved;
+    let visuals = element.paint_visuals.as_deref();
+    let bw = effective_border_widths(element.visual, style, visuals);
+    if !all_int_phys(&bw, scale) {
+        return false;
+    }
+    if let Some(vis) = visuals {
+        if vis.bg_layers.is_some() || vis.text_shadows.is_some() {
+            return false;
+        }
+        if let Some(styles) = vis.border_styles
+            && styles.iter().zip(bw).any(|(s, w)| {
+                w > 0.0
+                    && !matches!(
+                        s,
+                        BorderStyleVal::Solid | BorderStyleVal::None | BorderStyleVal::Hidden
+                    )
+            })
+        {
+            return false;
+        }
+        if let Some(layers) = vis.box_shadows.as_deref()
+            && layers.iter().any(|l| {
+                if l.color.0[3] == 0 {
+                    return false;
+                }
+                let vals = [
+                    l.offset_x.to_f32_px(),
+                    l.offset_y.to_f32_px(),
+                    l.spread_radius.to_f32_px(),
+                    l.blur_radius.to_f32_px(),
+                ];
+                vals.iter().any(|&v| v != 0.0) && !all_int_phys(&vals, scale)
+            })
+        {
+            return false;
+        }
+    }
+    let corners = CornerRadii::resolve(
+        style,
+        visuals,
+        KurboRect::new(
+            f64::from(element.rect.x),
+            f64::from(element.rect.y),
+            f64::from(element.rect.right()),
+            f64::from(element.rect.bottom()),
+        ),
+    );
+    if [corners.tl, corners.tr, corners.br, corners.bl]
+        .iter()
+        .any(|&(rx, ry)| !all_int_phys(&[rx as f32, ry as f32], scale))
+    {
+        return false;
+    }
+    if style.outline_width() > 0.0
+        && !all_int_phys(&[style.outline_width(), style.outline_offset], scale)
+    {
+        return false;
+    }
+    if let Some(sh) = style.shadow()
+        && sh.color()[3] > 0
+    {
+        let vals = [sh.offset_x(), sh.offset_y(), sh.spread(), sh.blur()];
+        if vals.iter().any(|&v| v != 0.0) && !all_int_phys(&vals, scale) {
+            return false;
+        }
+    }
+    if element
+        .caret
+        .is_some_and(|c| !rect_has_exact_int_phys(c, scale))
+        || element
+            .icon
+            .as_ref()
+            .is_some_and(|i| !rect_has_exact_int_phys(i.rect(), scale))
+        || element.image.as_ref().is_some_and(|img| {
+            !rect_has_exact_int_phys(img.rect(), scale)
+                || !rect_has_exact_int_phys(img.content_rect(), scale)
+        })
+    {
+        return false;
+    }
+    element.text.iter().all(|run| {
+        let phys_size = run.font_size() * scale;
+        phys_size.is_finite()
+            && phys_size <= 64.0
+            && (run.normalized_coords().is_empty() || phys_size < 16.0)
+            && run.skew_degrees() == 0.0
+    })
+}
+
 fn clip_chain_matches_with_shift(
     prev_pt: &PropertyTrees,
     prev_clip: ClipId,
     cur_pt: &PropertyTrees,
     cur_clip: ClipId,
-    dx_phys: i32,
-    dy_phys: i32,
+    (dx_phys, dy_phys): (i32, i32),
     scale: f32,
+    enclosing_clip_phys: Option<RectU32>,
 ) -> bool {
     let mut pid = prev_clip;
     let mut cid = cur_clip;
@@ -583,7 +705,29 @@ fn clip_chain_matches_with_shift(
         if !same && !shifted {
             return false;
         }
-        // 在平移裁剪链中，仅允许完全包覆当前裁剪祖先的静止轴对齐矩形继续保持静止。
+        if shifted {
+            match &pn.shape {
+                ClipShape::Rect(r) => {
+                    if !rect_has_exact_int_phys(*r, scale) {
+                        return false;
+                    }
+                }
+                ClipShape::RoundedRect { rect, radii } => {
+                    if !rect_has_exact_int_phys(*rect, scale)
+                        || [radii.tl, radii.tr, radii.br, radii.bl]
+                            .iter()
+                            .any(|&(rx, ry)| {
+                                exact_int_px((rx as f32) * scale).is_none()
+                                    || exact_int_px((ry as f32) * scale).is_none()
+                            })
+                    {
+                        return false;
+                    }
+                }
+                ClipShape::ClipPath(_) => return false,
+            }
+        }
+        // 在平移裁剪链中，仅允许完全包覆当前裁剪祖先（`enclosing_clip_phys`）的静止轴对齐矩形继续保持静止。
         if same && (dx_phys != 0 || dy_phys != 0) {
             if pm[0] != 1.0 || pm[3] != 1.0 || pm[1] != 0.0 || pm[2] != 0.0 {
                 return false;
@@ -592,6 +736,19 @@ fn clip_chain_matches_with_shift(
                 ClipShape::Rect(_) => {}
                 ClipShape::RoundedRect { radii, .. } if radii.is_zero() => {}
                 _ => return false,
+            }
+            if let Some(full) = enclosing_clip_phys {
+                let fx0 = full.x as f32;
+                let fy0 = full.y as f32;
+                let fx1 = full.x.saturating_add(full.width) as f32;
+                let fy1 = full.y.saturating_add(full.height) as f32;
+                let ax0 = pn.world_aabb.x * scale;
+                let ay0 = pn.world_aabb.y * scale;
+                let ax1 = pn.world_aabb.right() * scale;
+                let ay1 = pn.world_aabb.bottom() * scale;
+                if !(ax0 <= fx0 && ay0 <= fy0 && ax1 >= fx1 && ay1 >= fy1) {
+                    return false;
+                }
             }
         }
         match (pn.parent, cn.parent) {
@@ -622,7 +779,7 @@ pub(crate) fn plan_tier1s_scroll_decouple(
     viewport: Viewport,
     viewport_phys: (u32, u32),
     palette: RenderPalette,
-    target_is_fp16: bool,
+    _target_is_fp16: bool,
 ) -> Result<ScrollBlitOp, ScrollDecoupleRejection> {
     let scale = viewport.scale();
     if !(scale.is_finite() && scale > 0.0) || viewport_phys.0 == 0 || viewport_phys.1 == 0 {
@@ -630,6 +787,11 @@ pub(crate) fn plan_tier1s_scroll_decouple(
     }
     if prev_containers.len() != cur_containers.len() {
         return Err(ScrollDecoupleRejection::BaselineOrRevisionMismatch);
+    }
+    // 非整数 DPI（如 1.1×、1.25×）下即便单次滚动位移恰凑整，子元素内部尺寸乘 `scale`
+    // 仍会带入非二进分数并在跨越 `f32` 指数段时产生 1-LSB 漂移，故仅放行正整数 DPI。
+    if exact_int_px(scale).is_none_or(|s| s < 1) {
+        return Err(ScrollDecoupleRejection::NonIntegerPhysicalDelta);
     }
 
     // 1. 识别唯一发生滚动偏移变化的容器（窗口根或单个元素滚动容器）。
@@ -1033,9 +1195,9 @@ pub(crate) fn plan_tier1s_scroll_decouple(
                         prev_item.clip_id,
                         cur_pt,
                         cur_item.clip_id,
-                        0,
-                        0,
+                        (0, 0),
                         scale,
+                        None,
                     )
                     || !effect_chain_matches(
                         prev_pt,
@@ -1074,17 +1236,21 @@ pub(crate) fn plan_tier1s_scroll_decouple(
                     prev_item.clip_id,
                     cur_pt,
                     cur_item.clip_id,
-                    dx_phys,
-                    dy_phys,
+                    (dx_phys, dy_phys),
                     scale,
+                    Some(full_clip_phys),
                 ) {
                     return Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation);
                 }
-                if !target_is_fp16
-                    && let DisplayPayload::Element { element, .. } = &cur_item.payload
-                    && element_has_screen_space_dithered_gradient(element)
-                {
-                    return Err(ScrollDecoupleRejection::HasScreenSpaceDitheredGradient);
+                if let DisplayPayload::Element { element, .. } = &cur_item.payload {
+                    // 屏幕空间渐变（含 8-bit IGN 抖动与 FP16 `dot(pos, grad) - s0` 绝对坐标求值）
+                    // 在整数平移后无法保证逐比特 0-LSB，统一拒绝并回退增量/全帧渲染。
+                    if element_has_screen_space_dithered_gradient(element) {
+                        return Err(ScrollDecoupleRejection::HasScreenSpaceDitheredGradient);
+                    }
+                    if !scrolled_element_has_integer_physical_geometry(element, scale) {
+                        return Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation);
+                    }
                 }
                 if let Some(last) = last_prev_scrolled_idx
                     && prev_idx <= last
@@ -1099,9 +1265,9 @@ pub(crate) fn plan_tier1s_scroll_decouple(
                         prev_item.clip_id,
                         cur_pt,
                         cur_item.clip_id,
-                        0,
-                        0,
+                        (0, 0),
                         scale,
+                        None,
                     )
                     && effect_chain_matches(
                         prev_pt,
@@ -1121,9 +1287,9 @@ pub(crate) fn plan_tier1s_scroll_decouple(
                         prev_item.clip_id,
                         cur_pt,
                         cur_item.clip_id,
-                        dx_phys,
-                        dy_phys,
+                        (dx_phys, dy_phys),
                         scale,
+                        Some(full_clip_phys),
                     );
                 if ok_stationary {
                     if let Some(last) = last_prev_stationary_idx

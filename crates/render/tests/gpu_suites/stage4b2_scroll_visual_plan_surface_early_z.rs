@@ -499,7 +499,7 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
         Err(ScrollDecoupleRejection::HasCrossBoundaryEffectOrBlend)
     );
 
-    // 5. 8-bit 目标含屏幕空间 IGN 抖动渐变 -> `HasScreenSpaceDitheredGradient`；FP16 线性目标允许。
+    // 5. 屏幕空间线性渐变在 8-bit（IGN 抖动）与 FP16（绝对屏幕坐标 `dot(pos, grad) - s0`）均严拒以保 0-LSB。
     let grad_snap = mount_snapshot(|| {
         view! {
             <view style="width: 320px; display: flex; flex-direction: column; background: #ffffff">
@@ -508,27 +508,20 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
             </view>
         }
     });
-    assert_eq!(
-        plan_scroll(
-            &grad_snap,
-            vp1,
-            (320, 200),
-            SceneEnv::default().with_scroll_offset(20),
-            false
-        ),
-        Err(ScrollDecoupleRejection::HasScreenSpaceDitheredGradient)
-    );
-    let fp16_op = plan_scroll(
-        &grad_snap,
-        vp1,
-        (320, 200),
-        SceneEnv::default().with_scroll_offset(20),
-        true,
-    )
-    .expect("FP16 linear target has no 8-bit IGN gradient dither and allows Tier-1S");
-    assert_eq!(fp16_op.dy_phys, -20);
+    for fp16 in [false, true] {
+        assert_eq!(
+            plan_scroll(
+                &grad_snap,
+                vp1,
+                (320, 200),
+                SceneEnv::default().with_scroll_offset(20),
+                fp16
+            ),
+            Err(ScrollDecoupleRejection::HasScreenSpaceDitheredGradient)
+        );
+    }
 
-    // 6. 小数 CSS `transform` 引起非整数物理平移 -> 严拒以守住 0-LSB（避免 f32 指数段跨越误差）。
+    // 6. 小数 `transform`、小数 `border-top`（1.1px）与非整数 DPI（1.1× 即使滚动凑整）均严拒以保 0-LSB。
     let frac_tx_snap = mount_snapshot(|| {
         view! {
             <view style="width: 320px; height: 240px; background: #0f172a; padding-top: 8px">
@@ -549,6 +542,35 @@ fn stage4b2_tier1s_rejects_fractional_dpi_fixed_translucent_rounded_backdrop_and
             false
         ),
         Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation)
+    );
+    let frac_bw_snap = mount_snapshot(|| {
+        view! {
+            <view style="width: 320px; background: #ffffff">
+                <view style="height: 150px; background: #ffffff" />
+                <view style="height: 60px; background: #ffffff; border-top: 1.1px solid #000000" />
+                <view style="height: 200px; background: #ffffff" />
+            </view>
+        }
+    });
+    assert_eq!(
+        plan_scroll(
+            &frac_bw_snap,
+            Viewport::new(320.0, 240.0, 1.0).expect("vp"),
+            (320, 240),
+            SceneEnv::default().with_scroll_offset(145),
+            false
+        ),
+        Err(ScrollDecoupleRejection::HasFixedStickyOrNonScrollMutation)
+    );
+    assert_eq!(
+        plan_scroll(
+            &tall,
+            Viewport::new(300.0, 200.0, 1.1).expect("vp"),
+            (330, 220),
+            SceneEnv::default().with_scroll_offset(140),
+            false
+        ),
+        Err(ScrollDecoupleRejection::NonIntegerPhysicalDelta)
     );
 
     // 7. 缩放容器拒收；纯整数平移容器使用世界空间 `padding_box`。
@@ -1011,64 +1033,74 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
     .unwrap();
     let wrong_epoch_lease =
         SurfaceLease::new(wrong_epoch_handle, 1, 1, dev.adapter_luid(), desc_straight);
-    assert!(
-        renderer
-            .encode_external_surface(
-                &mut rec_err,
+    let check_encode_err =
+        |r: &mut GpuRenderer, rec_e: &mut _, bad_lease: SurfaceLease, msg: &str| {
+            let res = r.encode_external_surface(
+                rec_e,
                 dst_view,
                 (128, 128),
                 &ExternalSurfaceDraw {
-                    lease: wrong_epoch_lease,
+                    lease: bad_lease,
                     ..draw
                 },
+            );
+            assert!(res.is_err(), "{msg}");
+        };
+    let check_comp_err = |r: &mut GpuRenderer, bad_lease: &SurfaceLease, dst, msg: &str| {
+        assert!(
+            r.composite_external_surface_lease(
+                bad_lease,
+                [0.0, 0.0, 64.0, 64.0],
+                [0.0; 4],
+                1.0,
+                false,
+                dst,
+                None,
             )
             .is_err(),
-        "mismatched device epoch must be rejected"
+            "{msg}"
+        );
+    };
+    check_encode_err(
+        &mut renderer,
+        &mut rec_err,
+        wrong_epoch_lease,
+        "wrong epoch",
     );
+    check_comp_err(&mut renderer, &draw.lease, ext_view, "comp self-alias");
     if let Some(luid) = dev.adapter_luid() {
-        let wrong_luid_lease = SurfaceLease::new(
+        let wrong_luid = SurfaceLease::new(
             draw.lease.handle(),
             1,
             1,
             Some(luid ^ 0x1234),
             desc_straight,
         );
-        assert!(
-            renderer
-                .encode_external_surface(
-                    &mut rec_err,
-                    dst_view,
-                    (128, 128),
-                    &ExternalSurfaceDraw {
-                        lease: wrong_luid_lease,
-                        ..draw
-                    },
-                )
-                .is_err(),
-            "mismatched adapter_luid must be rejected"
-        );
-        let missing_luid_lease = SurfaceLease::new(draw.lease.handle(), 1, 1, None, desc_straight);
-        assert!(
-            renderer
-                .encode_external_surface(
-                    &mut rec_err,
-                    dst_view,
-                    (128, 128),
-                    &ExternalSurfaceDraw {
-                        lease: missing_luid_lease,
-                        ..draw
-                    },
-                )
-                .is_err(),
-            "missing adapter_luid must be rejected on adapters reporting LUID"
-        );
+        check_encode_err(&mut renderer, &mut rec_err, wrong_luid, "mismatched LUID");
+        check_comp_err(&mut renderer, &wrong_luid, dst_view, "comp mismatched LUID");
+        let missing_luid = SurfaceLease::new(draw.lease.handle(), 1, 1, None, desc_straight);
+        check_encode_err(&mut renderer, &mut rec_err, missing_luid, "missing LUID");
+        check_comp_err(&mut renderer, &missing_luid, dst_view, "comp missing LUID");
     }
-    renderer.unregister_external_surface_lease(draw.lease.handle());
+    // `ColorSpace::PqBt2020` 外部输入未实现 PQ EOTF 前必须显式拒收而非按 sRGB 误解码。
+    let pq_desc = ExternalTextureDesc {
+        color_space: ColorSpace::PqBt2020,
+        format: TextureFormat::Rgb10a2Unorm,
+        ..desc_straight
+    };
     assert!(
         renderer
-            .encode_external_surface(&mut rec_err, dst_view, (128, 128), &draw)
-            .is_err(),
-        "unregistered handle must be rejected"
+            .register_external_surface_lease(ext_view, pq_desc, 1, 1)
+            .is_err()
+    );
+    let pq_lease = SurfaceLease::new(draw.lease.handle(), 1, 1, dev.adapter_luid(), pq_desc);
+    check_comp_err(&mut renderer, &pq_lease, dst_view, "comp PqBt2020 rejected");
+    renderer.unregister_external_surface_lease(draw.lease.handle());
+    check_encode_err(
+        &mut renderer,
+        &mut rec_err,
+        draw.lease,
+        "unregistered handle",
     );
     // 底层视图被销毁后继续编码必须干净返回 `Err`（不 panic、不绑定过期视图）。
     let stale_tex = dev
@@ -1097,19 +1129,11 @@ fn stage4b2_surface_lease_zero_copy_alpha_orientation_crop_rounded_fp16_and_vali
         .register_external_surface_lease(stale_view, stale_desc, 1, 1)
         .expect("stale lease");
     dev.destroy_texture_view(stale_view);
-    assert!(
-        renderer
-            .encode_external_surface(
-                &mut rec_err,
-                dst_view,
-                (128, 128),
-                &ExternalSurfaceDraw {
-                    lease: stale_lease,
-                    ..draw
-                },
-            )
-            .is_err(),
-        "destroyed backing texture view must fail cleanly without panicking"
+    check_encode_err(
+        &mut renderer,
+        &mut rec_err,
+        stale_lease,
+        "destroyed backing view",
     );
     renderer.unregister_external_surface_lease(stale_lease.handle());
     dev.destroy_texture(stale_tex);

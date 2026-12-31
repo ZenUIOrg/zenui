@@ -30,11 +30,11 @@ use super::clip_mask::{
 use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
     IMAGE_STRIDE, ImageInstance, create_image_pipeline, external_source_is_linear,
-    external_uv_and_clamp, pack_image,
+    external_uv_and_clamp, pack_image, validate_external_surface_color_space,
 };
 
 /// 跨队列共享围栏等待超时上限（毫秒）。
-const EXTERNAL_FENCE_TIMEOUT_MS: u32 = 2_000;
+pub(super) const EXTERNAL_FENCE_TIMEOUT_MS: u32 = 2_000;
 
 /// 单次零拷贝外部表面绘制描述（供 `<canvas>` / 3D / 硬件视频叶节点提交）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -194,6 +194,7 @@ impl ExternalSurfaceRegistry {
         owner_generation: u64,
         committed_serial: u64,
     ) -> Result<SurfaceLease, GpuError> {
+        validate_external_surface_color_space(desc.color_space)?;
         if !matches!(
             desc.format,
             TextureFormat::Rgba8Unorm
@@ -338,8 +339,13 @@ impl ExternalSurfaceRegistry {
         samplers: &SharedAtlasSamplers,
         draw: &ExternalSurfaceDraw,
     ) -> Result<(), RenderError> {
-        // 1. 强校验租约有效位、非瞬态别名不变量、设备纪元、同适配器 LUID、`source_crop` 与目标视图格式。
+        // 1. 强校验租约有效位、非瞬态别名不变量、设备纪元、同适配器 LUID、色彩空间、`source_crop` 与目标视图格式。
         debug_assert!(!draw.lease.is_transient_aliasable());
+        validate_external_surface_color_space(draw.lease.desc().color_space).map_err(|e| {
+            RenderError::Render {
+                message: e.to_string(),
+            }
+        })?;
         draw.lease
             .validate_for_consume(self.device.epoch(), self.device.adapter_luid())
             .map_err(|e| RenderError::Render {

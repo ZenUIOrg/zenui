@@ -118,7 +118,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
     let ext_handle = device
         .register_external_texture_view(desc, src_view)
         .expect("register ext");
-    let mut lease = SurfaceLease::new(ext_handle, 1, 1, None, desc);
+    let mut lease = SurfaceLease::new(ext_handle, 1, 1, device.adapter_luid(), desc);
     assert!(!lease.is_transient_aliasable());
 
     let dst_tex = device
@@ -290,7 +290,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         for (orient, exp_tl, exp_tr) in orient_cases {
             let mut d = base_quad_desc;
             d.orientation = orient;
-            let l = SurfaceLease::new(quad_handle, 1, 1, None, d);
+            let l = SurfaceLease::new(quad_handle, 1, 1, device.adapter_luid(), d);
             let mut rec = device.create_command_recorder(Some("orient"));
             let (bg, ib) = encode_external_surface_lease_draw(
                 &device,
@@ -381,7 +381,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         let img_pipe = pipes.ensure_image_pipeline();
         let mut d = base_alpha_desc;
         d.alpha_mode = mode;
-        let l = SurfaceLease::new(alpha_handle, 1, 1, None, d);
+        let l = SurfaceLease::new(alpha_handle, 1, 1, device.adapter_luid(), d);
         let mut rec = device.create_command_recorder(Some("alpha mode"));
         let (bg, ib) = encode_external_surface_lease_draw(
             &device,
