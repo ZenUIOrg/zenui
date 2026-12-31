@@ -6,19 +6,21 @@ use std::ffi::CString;
 use ash::vk;
 use zenui_gpu::{
     BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource,
-    BindingSlotKind, BufferDescriptor, BufferUsages, CommandRecorder, ComputePipelineDescriptor,
-    ComputePipelineId, Extent3d, GpuError, Origin3d, PsoCacheKey, ReadbackPixels, RenderDevice,
-    RenderPipelineDescriptor, RenderPipelineId, ShaderSourcePayload, TextureCopyOrigin,
-    TextureDataLayout, TextureDimension, TextureFormat, TextureId, TextureUsages,
+    BindingSlotKind, BufferDescriptor, BufferId, BufferUsages, CommandRecorder,
+    ComputePipelineDescriptor, ComputePipelineId, Extent3d, GpuError, Origin3d, PsoCacheKey,
+    ReadbackPixels, RenderDevice, RenderPipelineDescriptor, RenderPipelineId, ShaderSourcePayload,
+    TextureCopyOrigin, TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureId, TextureUsages,
 };
 
 use crate::native::{
     VkBindGroupEntry, VkPipelineCachePersist, VkPipelineEntry, VulkanDevice, VulkanDeviceOptions,
 };
 use crate::native_conv::{
-    to_vk_blend_factor, to_vk_blend_op, to_vk_color_write, to_vk_compare, to_vk_descriptor_type,
-    to_vk_format, to_vk_image_aspect, to_vk_topology, to_vk_vertex_format, to_vk_vertex_input_rate,
-    validate_vulkan_texture_readback, validate_vulkan_texture_write,
+    VkTexMeta, to_vk_blend_factor, to_vk_blend_op, to_vk_buffer_usage, to_vk_color_write,
+    to_vk_compare, to_vk_descriptor_type, to_vk_format, to_vk_image_aspect, to_vk_image_usage,
+    to_vk_topology, to_vk_vertex_format, to_vk_vertex_input_rate, validate_vulkan_texture_readback,
+    validate_vulkan_texture_write,
 };
 use crate::spirv::{
     VULKAN_CACHE_SCHEMA_VERSION, decode_spirv_words, decode_vk_cache_file,
@@ -67,6 +69,161 @@ pub(crate) fn load_initial_vk_pipeline_cache(
 }
 
 impl VulkanDevice {
+    pub(crate) fn create_buffer_impl(
+        &self,
+        desc: &BufferDescriptor<'_>,
+    ) -> Result<BufferId, GpuError> {
+        if desc.size == 0 {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("Vulkan buffer size must be > 0"),
+            });
+        }
+        let usage = to_vk_buffer_usage(desc.usage)
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST;
+        let info = vk::BufferCreateInfo::default()
+            .size(desc.size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: 逻辑设备有效。
+        let buffer = unsafe { self.raw_device().create_buffer(&info, None) }.map_err(|e| {
+            GpuError::OutOfMemory {
+                message: format!("vkCreateBuffer failed: {e}"),
+            }
+        })?;
+        // SAFETY: 查询刚创建缓冲的内存需求。
+        let req = unsafe { self.raw_device().get_buffer_memory_requirements(buffer) };
+        let mem_idx = match self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) {
+            Ok(idx) => idx,
+            Err(err) => {
+                // SAFETY: 内存类型查找失败销毁缓冲避免泄漏。
+                unsafe { self.raw_device().destroy_buffer(buffer, None) };
+                return Err(err);
+            }
+        };
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_idx);
+        // SAFETY: 内存类型下标满足 `req.memory_type_bits` 且设备有效。
+        let memory =
+            unsafe { self.raw_device().allocate_memory(&alloc_info, None) }.map_err(|e| {
+                // SAFETY: 分配失败销毁缓冲避免泄漏。
+                unsafe { self.raw_device().destroy_buffer(buffer, None) };
+                GpuError::OutOfMemory {
+                    message: format!("vkAllocateMemory(buffer) failed: {e}"),
+                }
+            })?;
+        // SAFETY: `memory` 满足对齐与尺寸需求。
+        if let Err(e) = unsafe { self.raw_device().bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: 绑定失败释放缓冲与显存。
+            unsafe {
+                self.raw_device().destroy_buffer(buffer, None);
+                self.raw_device().free_memory(memory, None);
+            }
+            return Err(GpuError::Validation {
+                message: format!("vkBindBufferMemory failed: {e}"),
+            });
+        }
+        Ok(self.insert_buffer(buffer, memory, desc.size, desc.usage))
+    }
+
+    pub(crate) fn create_texture_impl(
+        &self,
+        desc: &TextureDescriptor<'_>,
+    ) -> Result<TextureId, GpuError> {
+        if desc.size.width == 0
+            || desc.size.height == 0
+            || desc.size.depth_or_array_layers == 0
+            || desc.mip_level_count == 0
+            || (desc.dimension == TextureDimension::D2 && desc.size.depth_or_array_layers != 1)
+        {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from(
+                    "Vulkan texture dimensions/mip must be > 0 and D2 depth_or_array_layers must be 1",
+                ),
+            });
+        }
+        let image_type = match desc.dimension {
+            TextureDimension::D2 => vk::ImageType::TYPE_2D,
+            TextureDimension::D3 => vk::ImageType::TYPE_3D,
+        };
+        let info = vk::ImageCreateInfo::default()
+            .image_type(image_type)
+            .format(to_vk_format(desc.format))
+            .extent(vk::Extent3D {
+                width: desc.size.width,
+                height: desc.size.height,
+                depth: desc.size.depth_or_array_layers,
+            })
+            .mip_levels(desc.mip_level_count)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                to_vk_image_usage(desc.usage, desc.format)
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: 逻辑设备有效。
+        let image = unsafe { self.raw_device().create_image(&info, None) }.map_err(|e| {
+            GpuError::OutOfMemory {
+                message: format!("vkCreateImage failed: {e}"),
+            }
+        })?;
+        // SAFETY: 查询图像内存需求。
+        let req = unsafe { self.raw_device().get_image_memory_requirements(image) };
+        let mem_idx = match self
+            .find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .or_else(|_| {
+                self.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
+            }) {
+            Ok(idx) => idx,
+            Err(err) => {
+                // SAFETY: 查找内存类型失败销毁图像避免泄漏。
+                unsafe { self.raw_device().destroy_image(image, None) };
+                return Err(err);
+            }
+        };
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_idx);
+        // SAFETY: 内存类型满足图像需求。
+        let memory = unsafe { self.raw_device().allocate_memory(&alloc, None) }.map_err(|e| {
+            // SAFETY: 分配失败销毁图像。
+            unsafe { self.raw_device().destroy_image(image, None) };
+            GpuError::OutOfMemory {
+                message: format!("vkAllocateMemory(image) failed: {e}"),
+            }
+        })?;
+        // SAFETY: 绑定图像与对应显存。
+        if let Err(e) = unsafe { self.raw_device().bind_image_memory(image, memory, 0) } {
+            // SAFETY: 绑定失败释放图像与显存。
+            unsafe {
+                self.raw_device().destroy_image(image, None);
+                self.raw_device().free_memory(memory, None);
+            }
+            return Err(GpuError::Validation {
+                message: format!("vkBindImageMemory failed: {e}"),
+            });
+        }
+        Ok(self.insert_image(
+            image,
+            memory,
+            VkTexMeta {
+                size: desc.size,
+                format: desc.format,
+                dimension: desc.dimension,
+                usage: desc.usage,
+                mip_levels: desc.mip_level_count,
+            },
+        ))
+    }
+
     pub(crate) fn create_shader_module_from_payload(
         &self,
         source: ShaderSourcePayload<'_>,
@@ -543,6 +700,7 @@ impl VulkanDevice {
             pipeline: pipelines[0],
             layout: pipe_layout,
             root_constants_bytes: desc.root_constants_bytes,
+            set_layout_count: desc.bind_slot_layouts.len(),
         }))
     }
 
@@ -605,6 +763,7 @@ impl VulkanDevice {
             pipeline: pipelines[0],
             layout: pipe_layout,
             root_constants_bytes: desc.root_constants_bytes,
+            set_layout_count: desc.bind_slot_layouts.len(),
         }))
     }
 
@@ -725,7 +884,7 @@ impl VulkanDevice {
         }
         let mut final_layouts = HashMap::with_capacity(1);
         final_layouts.insert(dst.texture.raw(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let fence_res = self.submit_cb_returning_fence(cb, final_layouts);
+        let fence_res = self.submit_cb_returning_fence(cb, final_layouts, false);
         let wait_res = fence_res.and_then(|fence| self.wait_fence(fence, 10_000));
         // `destroy_buffer` 经围栏退役队列延迟释放，即使超时也不会销毁在途暂存缓冲。
         self.destroy_buffer(staging);

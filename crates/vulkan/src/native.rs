@@ -24,8 +24,8 @@ use zenui_gpu::{
 };
 
 use crate::native_conv::{
-    VkTexMeta, to_vk_address_mode, to_vk_buffer_usage, to_vk_descriptor_type, to_vk_filter,
-    to_vk_format, to_vk_image_aspect, to_vk_image_usage, to_vk_mipmap_mode, to_vk_shader_stages,
+    VkTexMeta, to_vk_address_mode, to_vk_descriptor_type, to_vk_filter, to_vk_format,
+    to_vk_image_aspect, to_vk_mipmap_mode, to_vk_shader_stages,
 };
 use crate::native_init::init_vulkan_device_handles;
 use crate::native_recorder::{VulkanCommandBuffer, VulkanCommandRecorder};
@@ -129,6 +129,7 @@ pub(crate) struct VkPipelineEntry {
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) root_constants_bytes: u32,
+    pub(crate) set_layout_count: usize,
 }
 
 enum VkRetiredResource {
@@ -154,6 +155,9 @@ struct VulkanDeviceState {
     upload_ring_buffers: Vec<BufferId>,
     in_flight_cmd_bufs: Vec<(u64, vk::CommandBuffer)>,
     retired: VecDeque<(u64, VkRetiredResource)>,
+    pending_unsubmitted_retired: Vec<VkRetiredResource>,
+    active_unsubmitted: usize,
+    in_progress_submits: usize,
     transient_stats: TransientPoolStats,
     last_signaled_fence: u64,
 }
@@ -235,6 +239,9 @@ impl Drop for VulkanDeviceInner {
                     self.device.free_command_buffers(self.command_pool, &[cb]);
                 }
                 for (_, res) in st.retired.drain(..) {
+                    destroy_retired_resource(&self.device, self.descriptor_pool, res);
+                }
+                for res in st.pending_unsubmitted_retired.drain(..) {
                     destroy_retired_resource(&self.device, self.descriptor_pool, res);
                 }
                 for (_, p) in st.render_pipelines.drain() {
@@ -327,6 +334,9 @@ impl VulkanDevice {
                     upload_ring_buffers: Vec::new(),
                     in_flight_cmd_bufs: Vec::new(),
                     retired: VecDeque::new(),
+                    pending_unsubmitted_retired: Vec::new(),
+                    active_unsubmitted: 0,
+                    in_progress_submits: 0,
                     transient_stats: TransientPoolStats::default(),
                     last_signaled_fence: 0,
                 }),
@@ -350,7 +360,7 @@ impl VulkanDevice {
         self.inner.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn find_memory_type(
+    pub(crate) fn find_memory_type(
         &self,
         type_bits: u32,
         required: vk::MemoryPropertyFlags,
@@ -424,20 +434,55 @@ impl VulkanDevice {
         Ok(sets[0])
     }
 
-    fn retire_or_destroy(&self, res: VkRetiredResource) {
-        let fence = {
+    pub(crate) fn release_unsubmitted_recorder(&self) {
+        let to_destroy = {
             let mut st = self.inner.state.lock().expect("vulkan state lock");
-            let f = st.last_signaled_fence;
-            if f > 0 {
-                st.retired.push_back((f, res));
-                f
+            st.active_unsubmitted = st.active_unsubmitted.saturating_sub(1);
+            if st.active_unsubmitted == 0 && st.in_progress_submits == 0 {
+                let f = st.last_signaled_fence;
+                if f > 0 {
+                    let drained: Vec<_> = st.pending_unsubmitted_retired.drain(..).collect();
+                    for res in drained {
+                        st.retired.push_back((f, res));
+                    }
+                    Vec::new()
+                } else {
+                    std::mem::take(&mut st.pending_unsubmitted_retired)
+                }
             } else {
-                0
+                Vec::new()
             }
         };
-        if fence == 0 {
+        if !to_destroy.is_empty() {
             let _pool = self.inner.pool_lock.lock().expect("vulkan pool lock");
-            // SAFETY: 尚未提交任何 GPU 工作，资源可安全立即销毁。
+            for res in to_destroy {
+                // SAFETY: 无活跃未提交录制器且尚未提交任何 GPU 命令，资源可安全立即销毁。
+                unsafe {
+                    destroy_retired_resource(&self.inner.device, self.inner.descriptor_pool, res);
+                }
+            }
+        } else {
+            self.reclaim_completed();
+        }
+    }
+
+    fn retire_or_destroy(&self, res: VkRetiredResource) {
+        let immediate = {
+            let mut st = self.inner.state.lock().expect("vulkan state lock");
+            if st.active_unsubmitted > 0 || st.in_progress_submits > 0 {
+                st.pending_unsubmitted_retired.push(res);
+                None
+            } else if st.last_signaled_fence > 0 {
+                let f = st.last_signaled_fence;
+                st.retired.push_back((f, res));
+                None
+            } else {
+                Some(res)
+            }
+        };
+        if let Some(res) = immediate {
+            let _pool = self.inner.pool_lock.lock().expect("vulkan pool lock");
+            // SAFETY: 无未提交录制器、无在途提交且尚未提交任何 GPU 工作，资源可安全立即销毁。
             unsafe {
                 destroy_retired_resource(&self.inner.device, self.inner.descriptor_pool, res);
             }
@@ -497,6 +542,7 @@ impl VulkanDevice {
         &self,
         cb: vk::CommandBuffer,
         final_layouts: HashMap<u64, vk::ImageLayout>,
+        from_recorder: bool,
     ) -> Result<u64, GpuError> {
         let queue_guard = self
             .inner
@@ -504,12 +550,20 @@ impl VulkanDevice {
             .lock()
             .expect("vulkan queue lock");
         let next_val = {
-            let st = self.inner.state.lock().expect("vulkan state lock");
-            st.last_signaled_fence
-                .checked_add(1)
-                .ok_or_else(|| GpuError::FenceFailed {
+            let mut st = self.inner.state.lock().expect("vulkan state lock");
+            let Some(val) = st.last_signaled_fence.checked_add(1) else {
+                drop(st);
+                drop(queue_guard);
+                self.free_unused_command_buffer(cb);
+                if from_recorder {
+                    self.release_unsubmitted_recorder();
+                }
+                return Err(GpuError::FenceFailed {
                     message: String::from("Vulkan timeline semaphore value overflow"),
-                })?
+                });
+            };
+            st.in_progress_submits += 1;
+            val
         };
         let cb_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
         let sig_infos = [vk::SemaphoreSubmitInfo::default()
@@ -526,8 +580,38 @@ impl VulkanDevice {
                 .queue_submit2(self.inner.queue, &[submit], vk::Fence::null())
         };
         if let Err(e) = res {
+            let to_destroy = {
+                let mut st = self.inner.state.lock().expect("vulkan state lock");
+                st.in_progress_submits = st.in_progress_submits.saturating_sub(1);
+                if from_recorder {
+                    st.active_unsubmitted = st.active_unsubmitted.saturating_sub(1);
+                }
+                if st.active_unsubmitted == 0 && st.in_progress_submits == 0 {
+                    let f = st.last_signaled_fence;
+                    if f > 0 {
+                        let drained: Vec<_> = st.pending_unsubmitted_retired.drain(..).collect();
+                        for r in drained {
+                            st.retired.push_back((f, r));
+                        }
+                        Vec::new()
+                    } else {
+                        std::mem::take(&mut st.pending_unsubmitted_retired)
+                    }
+                } else {
+                    Vec::new()
+                }
+            };
             drop(queue_guard);
             self.free_unused_command_buffer(cb);
+            if !to_destroy.is_empty() {
+                let _pool = self.inner.pool_lock.lock().expect("vulkan pool lock");
+                for r in to_destroy {
+                    // SAFETY: 提交失败且无其他未提交/在途提交及历史围栏，资源可安全销毁。
+                    unsafe {
+                        destroy_retired_resource(&self.inner.device, self.inner.descriptor_pool, r);
+                    }
+                }
+            }
             return Err(GpuError::DeviceLost {
                 message: format!("vkQueueSubmit2 failed: {e}"),
             });
@@ -535,10 +619,20 @@ impl VulkanDevice {
         {
             let mut st = self.inner.state.lock().expect("vulkan state lock");
             st.last_signaled_fence = next_val;
+            st.in_progress_submits = st.in_progress_submits.saturating_sub(1);
+            if from_recorder {
+                st.active_unsubmitted = st.active_unsubmitted.saturating_sub(1);
+            }
             st.in_flight_cmd_bufs.push((next_val, cb));
             for (tex_raw, lay) in final_layouts {
                 if let Some(img) = st.images.get_mut(&tex_raw) {
                     img.layout = lay;
+                }
+            }
+            if st.active_unsubmitted == 0 && st.in_progress_submits == 0 {
+                let drained: Vec<_> = st.pending_unsubmitted_retired.drain(..).collect();
+                for r in drained {
+                    st.retired.push_back((next_val, r));
                 }
             }
         }
@@ -552,7 +646,7 @@ impl VulkanDevice {
         data: &[u8],
         sync_gpu: bool,
     ) -> Result<(), GpuError> {
-        let (memory, buf_size) = {
+        let (memory, buf_size, buf_usage) = {
             let st = self.inner.state.lock().expect("vulkan state lock");
             let e = st
                 .buffers
@@ -560,8 +654,16 @@ impl VulkanDevice {
                 .ok_or_else(|| GpuError::InvalidDescriptor {
                     message: format!("unknown Vulkan buffer {}", buffer.raw()),
                 })?;
-            (e.memory, e.size)
+            (e.memory, e.size, e.usage)
         };
+        if sync_gpu
+            && !buf_usage.contains(BufferUsages::COPY_DST)
+            && !buf_usage.contains(BufferUsages::MAP_WRITE)
+        {
+            return Err(GpuError::InvalidDescriptor {
+                message: String::from("Vulkan write_buffer target lacks COPY_DST/MAP_WRITE"),
+            });
+        }
         let end =
             offset
                 .checked_add(data.len() as u64)
@@ -665,21 +767,31 @@ impl VulkanDevice {
     pub(crate) fn get_render_pipeline(
         &self,
         id: RenderPipelineId,
-    ) -> Option<(vk::Pipeline, vk::PipelineLayout, u32)> {
+    ) -> Option<(vk::Pipeline, vk::PipelineLayout, u32, usize)> {
         let st = self.inner.state.lock().expect("vulkan state lock");
-        st.render_pipelines
-            .get(&id.raw())
-            .map(|p| (p.pipeline, p.layout, p.root_constants_bytes))
+        st.render_pipelines.get(&id.raw()).map(|p| {
+            (
+                p.pipeline,
+                p.layout,
+                p.root_constants_bytes,
+                p.set_layout_count,
+            )
+        })
     }
 
     pub(crate) fn get_compute_pipeline(
         &self,
         id: ComputePipelineId,
-    ) -> Option<(vk::Pipeline, vk::PipelineLayout, u32)> {
+    ) -> Option<(vk::Pipeline, vk::PipelineLayout, u32, usize)> {
         let st = self.inner.state.lock().expect("vulkan state lock");
-        st.compute_pipelines
-            .get(&id.raw())
-            .map(|p| (p.pipeline, p.layout, p.root_constants_bytes))
+        st.compute_pipelines.get(&id.raw()).map(|p| {
+            (
+                p.pipeline,
+                p.layout,
+                p.root_constants_bytes,
+                p.set_layout_count,
+            )
+        })
     }
 
     pub(crate) fn pipeline_cache(&self) -> vk::PipelineCache {
@@ -723,6 +835,47 @@ impl VulkanDevice {
         Ok(out)
     }
 
+    pub(crate) fn insert_buffer(
+        &self,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        size: u64,
+        usage: BufferUsages,
+    ) -> BufferId {
+        let id = self.alloc_raw_id();
+        let mut st = self.inner.state.lock().expect("vulkan state lock");
+        st.buffers.insert(
+            id,
+            VkBufferEntry {
+                buffer,
+                memory,
+                size,
+                usage,
+            },
+        );
+        BufferId::from_raw(id).expect("non-zero id")
+    }
+
+    pub(crate) fn insert_image(
+        &self,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        meta: VkTexMeta,
+    ) -> TextureId {
+        let id = self.alloc_raw_id();
+        let mut st = self.inner.state.lock().expect("vulkan state lock");
+        st.images.insert(
+            id,
+            VkImageEntry {
+                image,
+                memory,
+                meta,
+                layout: vk::ImageLayout::UNDEFINED,
+            },
+        );
+        TextureId::from_raw(id).expect("non-zero id")
+    }
+
     pub(crate) fn insert_bind_group(&self, entry: VkBindGroupEntry) -> BindGroupId {
         let id = self.alloc_raw_id();
         let mut st = self.inner.state.lock().expect("vulkan state lock");
@@ -762,72 +915,7 @@ impl RenderDevice for VulkanDevice {
     }
 
     fn create_buffer(&self, desc: &BufferDescriptor<'_>) -> Result<BufferId, GpuError> {
-        if desc.size == 0 {
-            return Err(GpuError::InvalidDescriptor {
-                message: String::from("Vulkan buffer size must be > 0"),
-            });
-        }
-        let usage = to_vk_buffer_usage(desc.usage)
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::TRANSFER_DST;
-        let info = vk::BufferCreateInfo::default()
-            .size(desc.size)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: 逻辑设备有效。
-        let buffer = unsafe { self.inner.device.create_buffer(&info, None) }.map_err(|e| {
-            GpuError::OutOfMemory {
-                message: format!("vkCreateBuffer failed: {e}"),
-            }
-        })?;
-        // SAFETY: 查询刚创建缓冲的内存需求。
-        let req = unsafe { self.inner.device.get_buffer_memory_requirements(buffer) };
-        let mem_idx = match self.find_memory_type(
-            req.memory_type_bits,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ) {
-            Ok(idx) => idx,
-            Err(err) => {
-                // SAFETY: 内存类型查找失败销毁缓冲避免泄漏。
-                unsafe { self.inner.device.destroy_buffer(buffer, None) };
-                return Err(err);
-            }
-        };
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_idx);
-        // SAFETY: 内存类型下标满足 `req.memory_type_bits` 且设备有效。
-        let memory =
-            unsafe { self.inner.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
-                // SAFETY: 分配失败销毁缓冲避免泄漏。
-                unsafe { self.inner.device.destroy_buffer(buffer, None) };
-                GpuError::OutOfMemory {
-                    message: format!("vkAllocateMemory(buffer) failed: {e}"),
-                }
-            })?;
-        // SAFETY: `memory` 满足对齐与尺寸需求。
-        if let Err(e) = unsafe { self.inner.device.bind_buffer_memory(buffer, memory, 0) } {
-            // SAFETY: 绑定失败释放缓冲与显存。
-            unsafe {
-                self.inner.device.destroy_buffer(buffer, None);
-                self.inner.device.free_memory(memory, None);
-            }
-            return Err(GpuError::Validation {
-                message: format!("vkBindBufferMemory failed: {e}"),
-            });
-        }
-        let id = self.alloc_raw_id();
-        let mut st = self.inner.state.lock().expect("vulkan state lock");
-        st.buffers.insert(
-            id,
-            VkBufferEntry {
-                buffer,
-                memory,
-                size: desc.size,
-                usage: desc.usage,
-            },
-        );
-        Ok(BufferId::from_raw(id).expect("non-zero id"))
+        self.create_buffer_impl(desc)
     }
 
     fn destroy_buffer(&self, id: BufferId) {
@@ -881,98 +969,7 @@ impl RenderDevice for VulkanDevice {
     }
 
     fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Result<TextureId, GpuError> {
-        if desc.size.width == 0
-            || desc.size.height == 0
-            || desc.size.depth_or_array_layers == 0
-            || desc.mip_level_count == 0
-        {
-            return Err(GpuError::InvalidDescriptor {
-                message: String::from("Vulkan texture dimensions and mip_level_count must be > 0"),
-            });
-        }
-        let image_type = match desc.dimension {
-            TextureDimension::D2 => vk::ImageType::TYPE_2D,
-            TextureDimension::D3 => vk::ImageType::TYPE_3D,
-        };
-        let info = vk::ImageCreateInfo::default()
-            .image_type(image_type)
-            .format(to_vk_format(desc.format))
-            .extent(vk::Extent3D {
-                width: desc.size.width,
-                height: desc.size.height,
-                depth: desc.size.depth_or_array_layers,
-            })
-            .mip_levels(desc.mip_level_count)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(
-                to_vk_image_usage(desc.usage, desc.format)
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        // SAFETY: 逻辑设备有效。
-        let image = unsafe { self.inner.device.create_image(&info, None) }.map_err(|e| {
-            GpuError::OutOfMemory {
-                message: format!("vkCreateImage failed: {e}"),
-            }
-        })?;
-        // SAFETY: 查询图像内存需求。
-        let req = unsafe { self.inner.device.get_image_memory_requirements(image) };
-        let mem_idx = match self
-            .find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .or_else(|_| {
-                self.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
-            }) {
-            Ok(idx) => idx,
-            Err(err) => {
-                // SAFETY: 查找内存类型失败销毁图像避免泄漏。
-                unsafe { self.inner.device.destroy_image(image, None) };
-                return Err(err);
-            }
-        };
-        let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_idx);
-        // SAFETY: 内存类型满足图像需求。
-        let memory = unsafe { self.inner.device.allocate_memory(&alloc, None) }.map_err(|e| {
-            // SAFETY: 分配失败销毁图像。
-            unsafe { self.inner.device.destroy_image(image, None) };
-            GpuError::OutOfMemory {
-                message: format!("vkAllocateMemory(image) failed: {e}"),
-            }
-        })?;
-        // SAFETY: 绑定图像与对应显存。
-        if let Err(e) = unsafe { self.inner.device.bind_image_memory(image, memory, 0) } {
-            // SAFETY: 绑定失败释放图像与显存。
-            unsafe {
-                self.inner.device.destroy_image(image, None);
-                self.inner.device.free_memory(memory, None);
-            }
-            return Err(GpuError::Validation {
-                message: format!("vkBindImageMemory failed: {e}"),
-            });
-        }
-        let id = self.alloc_raw_id();
-        let mut st = self.inner.state.lock().expect("vulkan state lock");
-        st.images.insert(
-            id,
-            VkImageEntry {
-                image,
-                memory,
-                meta: VkTexMeta {
-                    size: desc.size,
-                    format: desc.format,
-                    dimension: desc.dimension,
-                    usage: desc.usage,
-                    mip_levels: desc.mip_level_count,
-                },
-                layout: vk::ImageLayout::UNDEFINED,
-            },
-        );
-        Ok(TextureId::from_raw(id).expect("non-zero id"))
+        self.create_texture_impl(desc)
     }
 
     fn create_texture_view(
@@ -980,7 +977,7 @@ impl RenderDevice for VulkanDevice {
         texture: TextureId,
         desc: &TextureViewDescriptor<'_>,
     ) -> Result<TextureViewId, GpuError> {
-        let (image, format, default_dim) = {
+        let (image, img_format, default_dim) = {
             let st = self.inner.state.lock().expect("vulkan state lock");
             let img = st
                 .images
@@ -988,12 +985,16 @@ impl RenderDevice for VulkanDevice {
                 .ok_or_else(|| GpuError::InvalidDescriptor {
                     message: format!("unknown Vulkan texture {}", texture.raw()),
                 })?;
-            (
-                img.image,
-                desc.format.unwrap_or(img.meta.format),
-                img.meta.dimension,
-            )
+            (img.image, img.meta.format, img.meta.dimension)
         };
+        let format = desc.format.unwrap_or(img_format);
+        if format != img_format {
+            return Err(GpuError::InvalidDescriptor {
+                message: format!(
+                    "Vulkan texture view format {format:?} mismatches image format {img_format:?}"
+                ),
+            });
+        }
         let view_dim = desc.dimension.unwrap_or(default_dim);
         if view_dim != default_dim {
             return Err(GpuError::InvalidDescriptor {
@@ -1264,6 +1265,10 @@ impl RenderDevice for VulkanDevice {
 
     fn create_command_recorder(&self, _label: Option<&str>) -> Self::Recorder {
         self.reclaim_completed();
+        {
+            let mut st = self.inner.state.lock().expect("vulkan state lock");
+            st.active_unsubmitted += 1;
+        }
         VulkanCommandRecorder::new(self.clone(), self.allocate_command_buffer())
     }
 
@@ -1272,8 +1277,8 @@ impl RenderDevice for VulkanDevice {
     }
 
     fn submit(&self, mut command_buffer: Self::CommandBuffer) -> Result<(), GpuError> {
-        let (cb, final_layouts) = command_buffer.take_submission()?;
-        let _ = self.submit_cb_returning_fence(cb, final_layouts)?;
+        let (cb, final_layouts, from_recorder) = command_buffer.take_submission()?;
+        let _ = self.submit_cb_returning_fence(cb, final_layouts, from_recorder)?;
         Ok(())
     }
 
@@ -1353,7 +1358,7 @@ impl RenderDevice for VulkanDevice {
                 message: format!("vkEndCommandBuffer(fence) failed: {e}"),
             });
         }
-        let target = self.submit_cb_returning_fence(cb, HashMap::new())?;
+        let target = self.submit_cb_returning_fence(cb, HashMap::new(), false)?;
         self.wait_fence(target, timeout_ms)
     }
 

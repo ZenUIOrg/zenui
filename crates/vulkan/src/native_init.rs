@@ -71,7 +71,6 @@ pub(crate) fn init_vulkan_device_handles(
         // SAFETY: `feats2` 链上各子结构均已正确初始化并存活。
         unsafe { instance.get_physical_device_features2(pd, &mut feats2) };
         let base_features = feats2.features;
-        drop(feats2);
         if vk12.timeline_semaphore == 0 || vk13.dynamic_rendering == 0 || vk13.synchronization2 == 0
         {
             continue;

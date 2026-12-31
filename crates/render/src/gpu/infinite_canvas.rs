@@ -315,7 +315,7 @@ pub struct CanvasCpuOracleResult {
     pub vis_flags: Vec<u32>,
     /// 所有通过视锥与尺寸门槛剔除的节点下标（严格按 Z-order 升序）。
     pub visible_indices: Vec<usize>,
-    /// 全量节点（每节点 144 B，被剔除槽全零）打包后的 `QuadInstance` 字节流。
+    /// 全量节点（每节点 144 B，被剔除槽写入反向退化边界 `(0, 0, -10, -10)`）打包后的 `QuadInstance` 字节流。
     pub full_quad_bytes: Vec<u8>,
     /// 仅含可见节点的紧缩 `QuadInstance` 字节流（每可见节点 144 B）。
     pub compact_quad_bytes: Vec<u8>,
@@ -481,31 +481,32 @@ impl InfiniteCanvasScene {
         let scale = camera.validate().ok()?;
         let vp_w = camera.viewport_phys_width as f32;
         let vp_h = camera.viewport_phys_height as f32;
-        if px_x < 0.0 || px_y < 0.0 || px_x >= vp_w || px_y >= vp_h {
+        if !px_x.is_finite()
+            || !px_y.is_finite()
+            || !(0.0..vp_w).contains(&px_x)
+            || !(0.0..vp_h).contains(&px_y)
+        {
             return None;
         }
         let (wx, wy) = camera.screen_to_world(px_x, px_y);
+        if !wx.is_finite() || !wy.is_finite() {
+            return self.hit_test_oracle(camera, px_x, px_y);
+        }
         // `screen_to_world` 的 `f32` 除法与正向 `(x - origin) * scale` 在块边界可能存在 1–2 ULP 舍入差；
-        // 以保守回环容差扫描覆盖该误差区间的 1..=4 个相邻块，保证与暴力 Oracle 严格 0 偏差。
+        // 以保守回环容差扫描完整误差区间覆盖的相邻块，极端大坐标导致容差跨越多块时无缝退回线性扫描，
+        // 保证全值域与暴力 Oracle 严格 0 偏差。
         let eps_x = (wx.abs().max(camera.origin_x.abs()) + (px_x / scale).abs()).max(1.0)
             * 8.0
             * f32::EPSILON;
         let eps_y = (wy.abs().max(camera.origin_y.abs()) + (px_y / scale).abs()).max(1.0)
             * 8.0
             * f32::EPSILON;
-        let mut best_idx = self
-            .grid
-            .oversized_nodes()
-            .iter()
-            .rev()
-            .copied()
-            .find(|&idx| node_hit_at_phys(&self.nodes[idx], camera, scale, px_x, px_y));
         let chunk_size = self.grid.chunk_size;
         let fx0 = ((wx - eps_x) / chunk_size).floor();
         let fx1 = ((wx + eps_x) / chunk_size).floor();
         let fy0 = ((wy - eps_y) / chunk_size).floor();
         let fy1 = ((wy + eps_y) / chunk_size).floor();
-        if fx0.is_finite()
+        let valid_span = fx0.is_finite()
             && fx1.is_finite()
             && fy0.is_finite()
             && fy1.is_finite()
@@ -513,20 +514,31 @@ impl InfiniteCanvasScene {
             && fx1 <= (i32::MAX as f32)
             && fy0 >= (i32::MIN as f32)
             && fy1 <= (i32::MAX as f32)
-        {
-            let cx0 = fx0 as i32;
-            let cx1 = (fx1 as i32).min(cx0.saturating_add(1));
-            let cy0 = fy0 as i32;
-            let cy1 = (fy1 as i32).min(cy0.saturating_add(1));
-            for cy in cy0..=cy1 {
-                for cx in cx0..=cx1 {
-                    if let Some(bucket) = self.grid.chunks.get(&(cx, cy))
-                        && let Some(hit) = bucket.iter().rev().copied().find(|&idx| {
+            && (fx1 - fx0) <= 16.0
+            && (fy1 - fy0) <= 16.0;
+        if !valid_span {
+            return self.hit_test_oracle(camera, px_x, px_y);
+        }
+        let mut best_idx = self
+            .grid
+            .oversized_nodes()
+            .iter()
+            .rev()
+            .copied()
+            .find(|&idx| node_hit_at_phys(&self.nodes[idx], camera, scale, px_x, px_y));
+        let cx0 = fx0 as i32;
+        let cx1 = fx1 as i32;
+        let cy0 = fy0 as i32;
+        let cy1 = fy1 as i32;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                if let Some(bucket) = self.grid.chunks.get(&(cx, cy))
+                    && let Some(hit) =
+                        bucket.iter().rev().copied().find(|&idx| {
                             node_hit_at_phys(&self.nodes[idx], camera, scale, px_x, px_y)
                         })
-                    {
-                        best_idx = Some(best_idx.map_or(hit, |prev| prev.max(hit)));
-                    }
+                {
+                    best_idx = Some(best_idx.map_or(hit, |prev| prev.max(hit)));
                 }
             }
         }
@@ -544,7 +556,11 @@ impl InfiniteCanvasScene {
         let scale = camera.validate().ok()?;
         let vp_w = camera.viewport_phys_width as f32;
         let vp_h = camera.viewport_phys_height as f32;
-        if px_x < 0.0 || px_y < 0.0 || px_x >= vp_w || px_y >= vp_h {
+        if !px_x.is_finite()
+            || !px_y.is_finite()
+            || !(0.0..vp_w).contains(&px_x)
+            || !(0.0..vp_h).contains(&px_y)
+        {
             return None;
         }
         for n in self.nodes.iter().rev() {

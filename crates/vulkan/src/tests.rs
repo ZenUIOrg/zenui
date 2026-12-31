@@ -155,6 +155,18 @@ fn dynamic_rendering_and_synchronization2_enforce_aliasing_first_use() {
         .expect("aliasing transition");
     assert_eq!(alias.old_layout, VulkanImageLayout::Undefined);
     assert_eq!(alias.new_layout, VulkanImageLayout::ColorAttachmentOptimal);
+
+    // Vulkan 规范禁止 `newLayout == VK_IMAGE_LAYOUT_UNDEFINED`：目标态 Common 必须规范化为 General
+    let to_common = plan_state_barrier(ResourceState::RenderTarget, ResourceState::Common);
+    assert_eq!(
+        to_common.old_layout,
+        VulkanImageLayout::ColorAttachmentOptimal
+    );
+    assert_eq!(to_common.new_layout, VulkanImageLayout::General);
+    let alias_common = plan_aliasing_first_use(TransientFirstUseOp::Discard, ResourceState::Common)
+        .expect("aliasing common transition");
+    assert_eq!(alias_common.old_layout, VulkanImageLayout::Undefined);
+    assert_eq!(alias_common.new_layout, VulkanImageLayout::General);
 }
 
 #[test]

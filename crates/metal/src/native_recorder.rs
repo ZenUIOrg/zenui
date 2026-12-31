@@ -16,16 +16,17 @@ use objc2_metal::{
     MTLScissorRect, MTLSize, MTLViewport,
 };
 use zenui_gpu::{
-    AliasingBarrier, BindGroupId, BindSlotResource, BufferId, ClearColor, CommandRecorder,
-    ComputePassDescriptor, ComputePipelineId, Extent3d, GpuError, IndexFormat, LoadOp,
-    RESERVED_MSL_SIZES_BUFFER_SLOT, RenderPassDescriptor, RenderPipelineId, ResourceBarrier,
-    StoreOp, TextureCopyOrigin, TextureDataLayout, ViewportRect,
+    AliasingBarrier, BindGroupId, BindSlotResource, BufferId, BufferUsages, ClearColor,
+    CommandRecorder, ComputePassDescriptor, ComputePipelineId, Extent3d, GpuError, IndexFormat,
+    LoadOp, RESERVED_MSL_SIZES_BUFFER_SLOT, RenderPassDescriptor, RenderPipelineId,
+    ResourceBarrier, StoreOp, TextureCopyOrigin, TextureDataLayout, ViewportRect,
 };
 
 use crate::abi::map_vertex_buffer_slot;
 use crate::native::{MetalBindGroup, MetalComputePipeline, MetalDevice, MetalRenderPipeline};
 use crate::native_conv::{
     to_mtl_index_type, to_mtl_load_action, to_mtl_primitive, to_mtl_store_action,
+    validate_metal_texture_region_copy, validate_metal_texture_to_buffer_copy,
 };
 
 enum ActiveMetalPass {
@@ -469,6 +470,12 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid("MTLCommandBuffer::renderCommandEncoderWithDescriptor returned nil");
             return;
         };
+        self.root_constants = [0u8; 128];
+        self.root_constants_len = 0;
+        self.bound_groups = std::array::from_fn(|_| None);
+        for v in &mut self.bound_dyn_offsets {
+            v.clear();
+        }
         self.active_pass = ActiveMetalPass::Render {
             encoder,
             pipeline: None,
@@ -501,6 +508,12 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid("MTLCommandBuffer::computeCommandEncoder returned nil");
             return;
         };
+        self.root_constants = [0u8; 128];
+        self.root_constants_len = 0;
+        self.bound_groups = std::array::from_fn(|_| None);
+        for v in &mut self.bound_dyn_offsets {
+            v.clear();
+        }
         self.active_pass = ActiveMetalPass::Compute {
             encoder,
             pipeline: None,
@@ -518,6 +531,9 @@ impl CommandRecorder for MetalCommandRecorder {
     }
 
     fn set_pipeline(&mut self, pipeline: RenderPipelineId) {
+        if self.error.is_some() {
+            return;
+        }
         let Some(pipe) = self.device.get_render_pipeline(pipeline) else {
             self.latch_invalid(format!("unknown Metal render pipeline {}", pipeline.raw()));
             return;
@@ -531,6 +547,8 @@ impl CommandRecorder for MetalCommandRecorder {
             encoder.setRenderPipelineState(&pipe.pso);
             if let Some(ref ds) = pipe.depth_stencil {
                 encoder.setDepthStencilState(Some(ds));
+            } else if let Some(def_ds) = self.device.default_depth_stencil() {
+                encoder.setDepthStencilState(Some(def_ds));
             }
             *slot = Some(pipe);
         } else {
@@ -539,6 +557,9 @@ impl CommandRecorder for MetalCommandRecorder {
     }
 
     fn set_compute_pipeline(&mut self, pipeline: ComputePipelineId) {
+        if self.error.is_some() {
+            return;
+        }
         let Some(pipe) = self.device.get_compute_pipeline(pipeline) else {
             self.latch_invalid(format!("unknown Metal compute pipeline {}", pipeline.raw()));
             return;
@@ -556,6 +577,13 @@ impl CommandRecorder for MetalCommandRecorder {
     }
 
     fn set_bind_slots(&mut self, group: u32, bind_group: BindGroupId, dynamic_offsets: &[u32]) {
+        if self.error.is_some() {
+            return;
+        }
+        if matches!(self.active_pass, ActiveMetalPass::None) {
+            self.latch_invalid("set_bind_slots requires active render or compute pass");
+            return;
+        }
         if group as usize >= self.bound_groups.len() {
             self.latch_invalid(format!("bind group index {group} out of range"));
             return;
@@ -564,12 +592,31 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid(format!("unknown bind group {}", bind_group.raw()));
             return;
         };
+        if dynamic_offsets.len() != bg.dynamic_offset_count {
+            self.latch_invalid(format!(
+                "Metal dynamic offset count {} != expected {}",
+                dynamic_offsets.len(),
+                bg.dynamic_offset_count
+            ));
+            return;
+        }
         self.bound_groups[group as usize] = Some(bg);
         self.bound_dyn_offsets[group as usize].clear();
         self.bound_dyn_offsets[group as usize].extend_from_slice(dynamic_offsets);
     }
 
     fn set_root_constants(&mut self, offset_bytes: u32, data: &[u8]) {
+        if self.error.is_some() || data.is_empty() {
+            return;
+        }
+        if matches!(self.active_pass, ActiveMetalPass::None) {
+            self.latch_invalid("set_root_constants requires active render or compute pass");
+            return;
+        }
+        if !offset_bytes.is_multiple_of(4) || !data.len().is_multiple_of(4) {
+            self.latch_invalid("Metal root constants offset and length must be 4-byte aligned");
+            return;
+        }
         let start = offset_bytes as usize;
         let Some(end) = start.checked_add(data.len()) else {
             self.latch_invalid("root constants offset overflow");
@@ -583,7 +630,7 @@ impl CommandRecorder for MetalCommandRecorder {
         self.root_constants_len = self.root_constants_len.max(end);
     }
 
-    fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferId, offset: u64, _size: Option<u64>) {
+    fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferId, offset: u64, size: Option<u64>) {
         let mtl_slot = match map_vertex_buffer_slot(slot) {
             Ok(s) => s,
             Err(err) => {
@@ -593,19 +640,22 @@ impl CommandRecorder for MetalCommandRecorder {
                 return;
             }
         };
-        let Some(buf) = self.device.get_buffer(buffer) else {
+        let Some((buf, buf_size, buf_usage)) = self.device.get_buffer_meta(buffer) else {
             self.latch_invalid(format!("unknown vertex buffer {}", buffer.raw()));
             return;
         };
-        if offset as usize > buf.length() {
+        if !buf_usage.contains(BufferUsages::VERTEX)
+            || offset >= buf_size
+            || size.is_some_and(|s| s == 0 || offset.checked_add(s).is_none_or(|e| e > buf_size))
+        {
             self.latch_invalid(format!(
-                "vertex buffer offset {offset} > length {}",
-                buf.length()
+                "invalid Metal vertex buffer {} binding at offset {offset}",
+                buffer.raw()
             ));
             return;
         }
         if let ActiveMetalPass::Render { ref encoder, .. } = self.active_pass {
-            // SAFETY: 顶点缓冲存活，`mtl_slot` 已由 `map_vertex_buffer_slot` 限制在 `20..30`。
+            // SAFETY: 顶点缓冲存活，`mtl_slot` 已由 `map_vertex_buffer_slot` 限制在 `20..30`，偏移 `< buf_size`。
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(
                     Some(&buf),
@@ -623,12 +673,22 @@ impl CommandRecorder for MetalCommandRecorder {
         buffer: BufferId,
         format: IndexFormat,
         offset: u64,
-        _size: Option<u64>,
+        size: Option<u64>,
     ) {
-        let Some(buf) = self.device.get_buffer(buffer) else {
+        let Some((buf, buf_size, buf_usage)) = self.device.get_buffer_meta(buffer) else {
             self.latch_invalid(format!("unknown index buffer {}", buffer.raw()));
             return;
         };
+        if !buf_usage.contains(BufferUsages::INDEX)
+            || offset >= buf_size
+            || size.is_some_and(|s| s == 0 || offset.checked_add(s).is_none_or(|e| e > buf_size))
+        {
+            self.latch_invalid(format!(
+                "invalid Metal index buffer {} binding at offset {offset}",
+                buffer.raw()
+            ));
+            return;
+        }
         if let ActiveMetalPass::Render {
             ref mut index_buffer,
             ..
@@ -706,6 +766,7 @@ impl CommandRecorder for MetalCommandRecorder {
         if self.error.is_some() {
             return;
         }
+        let mut draw_err: Option<String> = None;
         if let ActiveMetalPass::Render {
             ref encoder,
             pipeline: Some(ref pipe),
@@ -716,24 +777,44 @@ impl CommandRecorder for MetalCommandRecorder {
                 IndexFormat::Uint16 => 2u64,
                 IndexFormat::Uint32 => 4u64,
             };
-            let byte_off = ib_off.saturating_add(u64::from(indices.start) * elem_bytes);
-            // SAFETY: 索引缓冲与当前渲染管线有效，绘制参数合法。
-            unsafe {
-                encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
-                    to_mtl_primitive(pipe.topology),
-                    (indices.end - indices.start) as usize,
-                    to_mtl_index_type(fmt),
-                    ib,
-                    byte_off as usize,
-                    (instances.end - instances.start) as usize,
-                    base_vertex as isize,
-                    instances.start as usize,
-                );
+            let count = u64::from(indices.end - indices.start);
+            let byte_off = u64::from(indices.start)
+                .checked_mul(elem_bytes)
+                .and_then(|v| ib_off.checked_add(v));
+            let byte_end = byte_off.and_then(|o| {
+                count
+                    .checked_mul(elem_bytes)
+                    .and_then(|len| o.checked_add(len))
+            });
+            match (byte_off, byte_end) {
+                (Some(off), Some(end)) if end as usize <= ib.length() => {
+                    // SAFETY: 索引缓冲与当前渲染管线有效，且 `off..end <= ib.length()` 已校验。
+                    unsafe {
+                        encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+                            to_mtl_primitive(pipe.topology),
+                            count as usize,
+                            to_mtl_index_type(fmt),
+                            ib,
+                            off as usize,
+                            (instances.end - instances.start) as usize,
+                            base_vertex as isize,
+                            instances.start as usize,
+                        );
+                    }
+                }
+                _ => {
+                    draw_err = Some(String::from(
+                        "Metal draw_indexed index range exceeds index buffer length",
+                    ));
+                }
             }
         } else {
-            self.latch_invalid(
+            draw_err = Some(String::from(
                 "draw_indexed requires active render pass, pipeline, and index buffer",
-            );
+            ));
+        }
+        if let Some(msg) = draw_err {
+            self.latch_invalid(msg);
         }
     }
 
@@ -785,22 +866,20 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid("copy_buffer_to_buffer cannot run inside an active pass");
             return;
         }
-        let (Some(s_buf), Some(d_buf), Some(cb)) = (
-            self.device.get_buffer(src),
-            self.device.get_buffer(dst),
+        let (Some((s_buf, s_size, s_usage)), Some((d_buf, d_size, d_usage)), Some(cb)) = (
+            self.device.get_buffer_meta(src),
+            self.device.get_buffer_meta(dst),
             self.cmd_buf.as_ref(),
         ) else {
             self.latch_invalid("copy_buffer_to_buffer unknown buffer or command buffer");
             return;
         };
-        if src_offset
-            .checked_add(size)
-            .is_none_or(|e| e as usize > s_buf.length())
-            || dst_offset
-                .checked_add(size)
-                .is_none_or(|e| e as usize > d_buf.length())
+        if !s_usage.contains(BufferUsages::COPY_SRC)
+            || !d_usage.contains(BufferUsages::COPY_DST)
+            || src_offset.checked_add(size).is_none_or(|e| e > s_size)
+            || dst_offset.checked_add(size).is_none_or(|e| e > d_size)
         {
-            self.latch_invalid("copy_buffer_to_buffer range exceeds buffer length");
+            self.latch_invalid("copy_buffer_to_buffer usage or range invalid");
             return;
         }
         let Some(blit) = cb.blitCommandEncoder() else {
@@ -827,30 +906,37 @@ impl CommandRecorder for MetalCommandRecorder {
         layout: TextureDataLayout,
         extent: Extent3d,
     ) {
-        if self.error.is_some() || extent.width == 0 || extent.height == 0 {
+        if self.error.is_some() {
             return;
         }
         if !matches!(self.active_pass, ActiveMetalPass::None) {
             self.latch_invalid("copy_texture_to_buffer cannot run inside an active pass");
             return;
         }
-        let (Some(tex), Some(buf), Some(cb)) = (
-            self.device.get_texture(src.texture),
-            self.device.get_buffer(dst),
+        let (Some((tex, meta)), Some((buf, buf_size, buf_usage)), Some(cb)) = (
+            self.device.get_texture_meta(src.texture),
+            self.device.get_buffer_meta(dst),
             self.cmd_buf.as_ref(),
         ) else {
             self.latch_invalid("copy_texture_to_buffer unknown handle");
             return;
         };
+        let (bpr, bpi, dst_off) = match validate_metal_texture_to_buffer_copy(
+            &meta, buf_usage, buf_size, src, layout, extent,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                if self.error.is_none() {
+                    self.error = Some(err);
+                }
+                return;
+            }
+        };
         let Some(blit) = cb.blitCommandEncoder() else {
             self.latch_invalid("blitCommandEncoder returned nil");
             return;
         };
-        let bpr = layout.bytes_per_row as usize;
-        let bpi = layout
-            .rows_per_image
-            .map_or(0, |r| (r as usize).saturating_mul(bpr));
-        // SAFETY: 源纹理与目标缓冲存活，尺寸与步长由调用方保证在界内。
+        // SAFETY: `validate_metal_texture_to_buffer_copy` 已验证源纹理、目标缓冲用途、非深度、mip、区域与总字节界限。
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                 &tex,
@@ -864,10 +950,10 @@ impl CommandRecorder for MetalCommandRecorder {
                 MTLSize {
                     width: extent.width as usize,
                     height: extent.height as usize,
-                    depth: extent.depth_or_array_layers.max(1) as usize,
+                    depth: extent.depth_or_array_layers as usize,
                 },
                 &buf,
-                layout.offset as usize,
+                dst_off,
                 bpr,
                 bpi,
             );
@@ -881,26 +967,32 @@ impl CommandRecorder for MetalCommandRecorder {
         dst: TextureCopyOrigin,
         extent: Extent3d,
     ) {
-        if self.error.is_some() || extent.width == 0 || extent.height == 0 {
+        if self.error.is_some() {
             return;
         }
         if !matches!(self.active_pass, ActiveMetalPass::None) {
             self.latch_invalid("copy_texture_region cannot run inside an active pass");
             return;
         }
-        let (Some(s_tex), Some(d_tex), Some(cb)) = (
-            self.device.get_texture(src.texture),
-            self.device.get_texture(dst.texture),
+        let (Some((s_tex, s_meta)), Some((d_tex, d_meta)), Some(cb)) = (
+            self.device.get_texture_meta(src.texture),
+            self.device.get_texture_meta(dst.texture),
             self.cmd_buf.as_ref(),
         ) else {
             self.latch_invalid("copy_texture_region unknown texture");
             return;
         };
+        if let Err(err) = validate_metal_texture_region_copy(&s_meta, &d_meta, src, dst, extent) {
+            if self.error.is_none() {
+                self.error = Some(err);
+            }
+            return;
+        }
         let Some(blit) = cb.blitCommandEncoder() else {
             self.latch_invalid("blitCommandEncoder returned nil");
             return;
         };
-        // SAFETY: 源/目标纹理存活，区域大小由调用方保证不越界。
+        // SAFETY: `validate_metal_texture_region_copy` 已验证双侧用途、格式一致、mip 与区域不越界。
         unsafe {
             blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                 &s_tex,
@@ -914,7 +1006,7 @@ impl CommandRecorder for MetalCommandRecorder {
                 MTLSize {
                     width: extent.width as usize,
                     height: extent.height as usize,
-                    depth: extent.depth_or_array_layers.max(1) as usize,
+                    depth: extent.depth_or_array_layers as usize,
                 },
                 &d_tex,
                 0,

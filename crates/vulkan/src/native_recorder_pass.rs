@@ -46,11 +46,48 @@ pub(crate) struct DeferredDepthAtt {
     pub(crate) store_op: StoreOp,
 }
 
+pub(crate) struct PendingPushConstants {
+    buf: [u8; 128],
+    len: usize,
+}
+
+impl PendingPushConstants {
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: [0u8; 128],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn write(&mut self, offset_bytes: u32, data: &[u8]) {
+        let start = offset_bytes as usize;
+        let end = start + data.len();
+        if end <= self.buf.len() {
+            self.buf[start..end].copy_from_slice(data);
+            self.len = self.len.max(end);
+        }
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf = [0u8; 128];
+        self.len = 0;
+    }
+}
+
 pub(crate) enum RecordedRenderCmd {
     SetPipeline {
         pipeline: vk::Pipeline,
         layout: vk::PipelineLayout,
         root_constants_bytes: u32,
+        set_layout_count: usize,
     },
     SetBindSlots {
         group: u32,
@@ -88,7 +125,6 @@ pub(crate) struct ActiveVkRenderPass {
     pub(crate) color_atts: Vec<DeferredColorAtt>,
     pub(crate) depth_att: Option<DeferredDepthAtt>,
     pub(crate) render_extent: vk::Extent2D,
-    pub(crate) initial_groups: [Option<(VkBindGroupEntry, Vec<u32>)>; 8],
     pub(crate) cmds: Vec<RecordedRenderCmd>,
     pub(crate) has_pipeline: bool,
 }
@@ -99,12 +135,13 @@ pub(crate) fn bind_sets_now(
     bind_point: vk::PipelineBindPoint,
     layout: vk::PipelineLayout,
     sets: &[Option<(vk::DescriptorSet, Vec<u32>)>; 8],
+    set_layout_count: usize,
 ) {
-    for (group, slot) in sets.iter().enumerate() {
+    for (group, slot) in sets.iter().enumerate().take(set_layout_count) {
         let Some((set, dyn_offs)) = slot else {
             continue;
         };
-        // SAFETY: 命令缓冲处于录制态，管线布局与描述符集均有效且动态偏移数量已校验。
+        // SAFETY: 命令缓冲处于录制态，管线布局与描述符集均有效且 `group < set_layout_count`、动态偏移数量已校验。
         unsafe {
             dev.cmd_bind_descriptor_sets(cb, bind_point, layout, group as u32, &[*set], dyn_offs);
         }
@@ -165,51 +202,51 @@ impl VulkanCommandRecorder {
             return;
         };
 
-        // 1) 精确回放绑定槽位与推常量边界，仅收集真正被 `Draw`/`DrawIndexed` 消费的采样纹理并校验 RTV+SRV 冲突
-        let mut sim_groups: [Option<Vec<TextureId>>; 8] = std::array::from_fn(|i| {
-            rp.initial_groups[i]
-                .as_ref()
-                .map(|(entry, _)| entry.sampled_textures.clone())
-        });
+        // 1) 精确回放绑定槽位与推常量边界，仅收集当前管线布局范围内被 `Draw`/`DrawIndexed` 消费的采样纹理并校验 RTV+SRV 冲突
+        let mut sim_groups: [Option<Vec<TextureId>>; 8] = std::array::from_fn(|_| None);
         let mut sim_pc_max: Option<u32> = None;
-        let mut sim_pending_pc: Option<(u32, u32)> = None;
+        let mut sim_set_count: usize = 0;
+        let mut sim_pending_pc_end: u32 = 0;
         let mut sampled_textures = Vec::new();
         for cmd in &rp.cmds {
             match cmd {
                 RecordedRenderCmd::SetPipeline {
                     root_constants_bytes,
+                    set_layout_count,
                     ..
                 } => {
-                    if let Some((off, len)) = sim_pending_pc.take()
-                        && off
-                            .checked_add(len)
-                            .is_none_or(|end| end > *root_constants_bytes)
-                    {
+                    if sim_pending_pc_end > 0 && sim_pending_pc_end > *root_constants_bytes {
                         self.latch_invalid(format!(
-                            "Vulkan render push constants {off}..+{len} exceed pipeline range {root_constants_bytes}"
+                            "Vulkan render push constants 0..{sim_pending_pc_end} exceed pipeline range {root_constants_bytes}"
                         ));
                         return;
                     }
+                    sim_pending_pc_end = 0;
                     sim_pc_max = Some(*root_constants_bytes);
+                    sim_set_count = *set_layout_count;
                 }
                 RecordedRenderCmd::SetRootConstants { offset_bytes, data } => {
                     let len = data.len() as u32;
+                    let Some(end) = offset_bytes.checked_add(len) else {
+                        self.latch_invalid("Vulkan render push constants offset overflow");
+                        return;
+                    };
                     if let Some(max_pc) = sim_pc_max {
-                        if offset_bytes.checked_add(len).is_none_or(|end| end > max_pc) {
+                        if end > max_pc {
                             self.latch_invalid(format!(
                                 "Vulkan render push constants {offset_bytes}..+{len} exceed pipeline range {max_pc}"
                             ));
                             return;
                         }
                     } else {
-                        sim_pending_pc = Some((*offset_bytes, len));
+                        sim_pending_pc_end = sim_pending_pc_end.max(end);
                     }
                 }
                 RecordedRenderCmd::SetBindSlots { group, entry, .. } => {
                     sim_groups[*group as usize] = Some(entry.sampled_textures.clone());
                 }
                 RecordedRenderCmd::Draw { .. } | RecordedRenderCmd::DrawIndexed { .. } => {
-                    for slot in sim_groups.iter().flatten() {
+                    for slot in sim_groups.iter().take(sim_set_count).flatten() {
                         sampled_textures.extend_from_slice(slot);
                     }
                 }
@@ -387,15 +424,11 @@ impl VulkanCommandRecorder {
             dev.cmd_set_scissor(cb, 0, &[default_sc]);
         }
 
-        // 4) 从通道起始槽位快照重放全部已校验命令
-        let mut cur_pipeline: Option<(vk::PipelineLayout, u32)> = None;
-        let mut pending_push: Option<(u32, Vec<u8>)> = None;
+        // 4) 重放通道内全部已校验命令
+        let mut cur_pipeline: Option<(vk::PipelineLayout, u32, usize)> = None;
+        let mut pending_push = PendingPushConstants::new();
         let mut pending_sets: [Option<(vk::DescriptorSet, Vec<u32>)>; 8] =
-            std::array::from_fn(|i| {
-                rp.initial_groups[i]
-                    .as_ref()
-                    .map(|(entry, offs)| (entry.set, offs.clone()))
-            });
+            std::array::from_fn(|_| None);
         let mut sets_dirty = true;
 
         for cmd in rp.cmds {
@@ -404,21 +437,23 @@ impl VulkanCommandRecorder {
                     pipeline,
                     layout,
                     root_constants_bytes,
+                    set_layout_count,
                 } => {
-                    // SAFETY: 位于动态渲染通道内，管线与管线布局有效。
+                    // SAFETY: 位于动态渲染通道内，管线与管线布局有效，前置推常量范围已在步骤 1 校验。
                     unsafe {
                         dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                        if let Some((off, ref bytes)) = pending_push.take() {
+                        if pending_push.len() > 0 {
                             dev.cmd_push_constants(
                                 cb,
                                 layout,
                                 vk::ShaderStageFlags::ALL_GRAPHICS,
-                                off,
-                                bytes,
+                                0,
+                                pending_push.as_slice(),
                             );
+                            pending_push.clear();
                         }
                     }
-                    cur_pipeline = Some((layout, root_constants_bytes));
+                    cur_pipeline = Some((layout, root_constants_bytes, set_layout_count));
                     sets_dirty = true;
                 }
                 RecordedRenderCmd::SetBindSlots {
@@ -450,7 +485,7 @@ impl VulkanCommandRecorder {
                     }
                 }
                 RecordedRenderCmd::SetRootConstants { offset_bytes, data } => {
-                    if let Some((layout, _)) = cur_pipeline {
+                    if let Some((layout, _, _)) = cur_pipeline {
                         // SAFETY: 步骤 1 已校验偏移与长度 4 字节对齐且在当前管线推常量上限内。
                         unsafe {
                             dev.cmd_push_constants(
@@ -462,7 +497,7 @@ impl VulkanCommandRecorder {
                             );
                         }
                     } else {
-                        pending_push = Some((offset_bytes, data));
+                        pending_push.write(offset_bytes, &data);
                     }
                 }
                 RecordedRenderCmd::SetScissor(rect) => {
@@ -499,7 +534,7 @@ impl VulkanCommandRecorder {
                     vertices,
                     instances,
                 } => {
-                    if let Some((layout, _)) = cur_pipeline {
+                    if let Some((layout, _, set_layout_count)) = cur_pipeline {
                         if sets_dirty {
                             bind_sets_now(
                                 dev,
@@ -507,6 +542,7 @@ impl VulkanCommandRecorder {
                                 vk::PipelineBindPoint::GRAPHICS,
                                 layout,
                                 &pending_sets,
+                                set_layout_count,
                             );
                             sets_dirty = false;
                         }
@@ -527,7 +563,7 @@ impl VulkanCommandRecorder {
                     base_vertex,
                     instances,
                 } => {
-                    if let Some((layout, _)) = cur_pipeline {
+                    if let Some((layout, _, set_layout_count)) = cur_pipeline {
                         if sets_dirty {
                             bind_sets_now(
                                 dev,
@@ -535,6 +571,7 @@ impl VulkanCommandRecorder {
                                 vk::PipelineBindPoint::GRAPHICS,
                                 layout,
                                 &pending_sets,
+                                set_layout_count,
                             );
                             sets_dirty = false;
                         }

@@ -28,15 +28,15 @@ use crate::native_conv::{
 };
 use crate::native_recorder_pass::{
     ActiveVkRenderPass, DeferredColorAtt, DeferredDepthAtt, ImageTransitionParams,
-    RecordedRenderCmd, bind_sets_now,
+    PendingPushConstants, RecordedRenderCmd, bind_sets_now,
 };
 
 enum ActiveVulkanPass {
     None,
     Render(Box<ActiveVkRenderPass>),
     Compute {
-        pipeline_layout: Option<(vk::PipelineLayout, u32)>,
-        pending_push: Option<(u32, Vec<u8>)>,
+        pipeline_layout: Option<(vk::PipelineLayout, u32, usize)>,
+        pending_push: PendingPushConstants,
     },
 }
 
@@ -45,6 +45,7 @@ pub struct VulkanCommandRecorder {
     pub(crate) device: VulkanDevice,
     pub(crate) cmd_buf: Option<vk::CommandBuffer>,
     pub(crate) error: Option<GpuError>,
+    holds_unsubmitted_token: bool,
     active_pass: ActiveVulkanPass,
     bound_groups: [Option<(VkBindGroupEntry, Vec<u32>)>; 8],
     local_layouts: HashMap<u64, vk::ImageLayout>,
@@ -56,6 +57,10 @@ impl Drop for VulkanCommandRecorder {
         if let Some(cb) = self.cmd_buf.take() {
             self.device.free_unused_command_buffer(cb);
         }
+        if self.holds_unsubmitted_token {
+            self.holds_unsubmitted_token = false;
+            self.device.release_unsubmitted_recorder();
+        }
     }
 }
 
@@ -65,24 +70,34 @@ pub struct VulkanCommandBuffer {
     cmd_buf: Option<vk::CommandBuffer>,
     error: Option<GpuError>,
     final_layouts: HashMap<u64, vk::ImageLayout>,
+    holds_unsubmitted_token: bool,
 }
 
 impl VulkanCommandBuffer {
     pub(crate) fn take_submission(
         &mut self,
-    ) -> Result<(vk::CommandBuffer, HashMap<u64, vk::ImageLayout>), GpuError> {
+    ) -> Result<(vk::CommandBuffer, HashMap<u64, vk::ImageLayout>, bool), GpuError> {
         if let Some(err) = self.error.take() {
             if let Some(cb) = self.cmd_buf.take() {
                 self.device.free_unused_command_buffer(cb);
             }
+            if self.holds_unsubmitted_token {
+                self.holds_unsubmitted_token = false;
+                self.device.release_unsubmitted_recorder();
+            }
             return Err(err);
         }
         let Some(cb) = self.cmd_buf.take() else {
+            if self.holds_unsubmitted_token {
+                self.holds_unsubmitted_token = false;
+                self.device.release_unsubmitted_recorder();
+            }
             return Err(GpuError::Validation {
                 message: String::from("Vulkan command buffer already consumed"),
             });
         };
-        Ok((cb, std::mem::take(&mut self.final_layouts)))
+        let held = std::mem::replace(&mut self.holds_unsubmitted_token, false);
+        Ok((cb, std::mem::take(&mut self.final_layouts), held))
     }
 }
 
@@ -90,6 +105,10 @@ impl Drop for VulkanCommandBuffer {
     fn drop(&mut self) {
         if let Some(cb) = self.cmd_buf.take() {
             self.device.free_unused_command_buffer(cb);
+        }
+        if self.holds_unsubmitted_token {
+            self.holds_unsubmitted_token = false;
+            self.device.release_unsubmitted_recorder();
         }
     }
 }
@@ -104,6 +123,7 @@ impl VulkanCommandRecorder {
             device,
             cmd_buf: cb,
             error,
+            holds_unsubmitted_token: true,
             active_pass: ActiveVulkanPass::None,
             bound_groups: std::array::from_fn(|_| None),
             local_layouts: HashMap::new(),
@@ -119,14 +139,23 @@ impl VulkanCommandRecorder {
             if let Some(cb) = self.cmd_buf.take() {
                 self.device.free_unused_command_buffer(cb);
             }
+            if self.holds_unsubmitted_token {
+                self.holds_unsubmitted_token = false;
+                self.device.release_unsubmitted_recorder();
+            }
             return VulkanCommandBuffer {
                 device: self.device.clone(),
                 cmd_buf: None,
                 error: Some(err),
                 final_layouts: HashMap::new(),
+                holds_unsubmitted_token: false,
             };
         }
         let Some(cb) = self.cmd_buf.take() else {
+            if self.holds_unsubmitted_token {
+                self.holds_unsubmitted_token = false;
+                self.device.release_unsubmitted_recorder();
+            }
             return VulkanCommandBuffer {
                 device: self.device.clone(),
                 cmd_buf: None,
@@ -134,19 +163,28 @@ impl VulkanCommandRecorder {
                     message: String::from("Vulkan command buffer missing"),
                 }),
                 final_layouts: HashMap::new(),
+                holds_unsubmitted_token: false,
             };
         };
         // SAFETY: 命令缓冲处于录制态且全部动态渲染通道已关闭。
         let res = unsafe { self.device.raw_device().end_command_buffer(cb) };
         match res {
-            Ok(()) => VulkanCommandBuffer {
-                device: self.device.clone(),
-                cmd_buf: Some(cb),
-                error: None,
-                final_layouts: std::mem::take(&mut self.local_layouts),
-            },
+            Ok(()) => {
+                let held = std::mem::replace(&mut self.holds_unsubmitted_token, false);
+                VulkanCommandBuffer {
+                    device: self.device.clone(),
+                    cmd_buf: Some(cb),
+                    error: None,
+                    final_layouts: std::mem::take(&mut self.local_layouts),
+                    holds_unsubmitted_token: held,
+                }
+            }
             Err(e) => {
                 self.device.free_unused_command_buffer(cb);
+                if self.holds_unsubmitted_token {
+                    self.holds_unsubmitted_token = false;
+                    self.device.release_unsubmitted_recorder();
+                }
                 VulkanCommandBuffer {
                     device: self.device.clone(),
                     cmd_buf: None,
@@ -154,6 +192,7 @@ impl VulkanCommandRecorder {
                         message: format!("vkEndCommandBuffer failed: {e}"),
                     }),
                     final_layouts: HashMap::new(),
+                    holds_unsubmitted_token: false,
                 }
             }
         }
@@ -287,7 +326,7 @@ impl CommandRecorder for VulkanCommandRecorder {
             None
         };
 
-        let initial_groups = self.bound_groups.clone();
+        self.bound_groups = std::array::from_fn(|_| None);
         self.active_pass = ActiveVulkanPass::Render(Box::new(ActiveVkRenderPass {
             color_atts,
             depth_att,
@@ -295,7 +334,6 @@ impl CommandRecorder for VulkanCommandRecorder {
                 width: 1,
                 height: 1,
             }),
-            initial_groups,
             cmds: Vec::new(),
             has_pipeline: false,
         }));
@@ -320,9 +358,10 @@ impl CommandRecorder for VulkanCommandRecorder {
             self.latch_invalid("begin_compute_pass called while another pass is active");
             return;
         }
+        self.bound_groups = std::array::from_fn(|_| None);
         self.active_pass = ActiveVulkanPass::Compute {
             pipeline_layout: None,
-            pending_push: None,
+            pending_push: PendingPushConstants::new(),
         };
     }
 
@@ -338,7 +377,7 @@ impl CommandRecorder for VulkanCommandRecorder {
         if self.error.is_some() {
             return;
         }
-        let Some((vk_pipe, vk_layout, root_constants_bytes)) =
+        let Some((vk_pipe, vk_layout, root_constants_bytes, set_layout_count)) =
             self.device.get_render_pipeline(pipeline)
         else {
             self.latch_invalid(format!("unknown Vulkan render pipeline {}", pipeline.raw()));
@@ -350,6 +389,7 @@ impl CommandRecorder for VulkanCommandRecorder {
                 pipeline: vk_pipe,
                 layout: vk_layout,
                 root_constants_bytes,
+                set_layout_count,
             });
         } else {
             self.latch_invalid("set_pipeline requires active render pass");
@@ -360,7 +400,7 @@ impl CommandRecorder for VulkanCommandRecorder {
         if self.error.is_some() {
             return;
         }
-        let Some((vk_pipe, vk_layout, root_constants_bytes)) =
+        let Some((vk_pipe, vk_layout, root_constants_bytes, set_layout_count)) =
             self.device.get_compute_pipeline(pipeline)
         else {
             self.latch_invalid(format!(
@@ -378,14 +418,11 @@ impl CommandRecorder for VulkanCommandRecorder {
             ref mut pending_push,
         } = self.active_pass
         {
-            if let Some((off, bytes)) = pending_push.take() {
-                if off
-                    .checked_add(bytes.len() as u32)
-                    .is_none_or(|end| end > root_constants_bytes)
-                {
+            if pending_push.len() > 0 {
+                if pending_push.len() as u32 > root_constants_bytes {
                     push_err = Some(format!(
-                        "Vulkan compute push constants {off}..+{} exceed pipeline range {root_constants_bytes}",
-                        bytes.len()
+                        "Vulkan compute push constants 0..{} exceed pipeline range {root_constants_bytes}",
+                        pending_push.len()
                     ));
                 } else {
                     // SAFETY: 命令缓冲录制中，计算管线与管线布局有效，推常量区间已校验。
@@ -396,11 +433,12 @@ impl CommandRecorder for VulkanCommandRecorder {
                             cb,
                             vk_layout,
                             vk::ShaderStageFlags::COMPUTE,
-                            off,
-                            &bytes,
+                            0,
+                            pending_push.as_slice(),
                         );
                     }
-                    *pipeline_layout = Some((vk_layout, root_constants_bytes));
+                    pending_push.clear();
+                    *pipeline_layout = Some((vk_layout, root_constants_bytes, set_layout_count));
                 }
             } else {
                 // SAFETY: 命令缓冲录制中，计算管线有效。
@@ -411,7 +449,7 @@ impl CommandRecorder for VulkanCommandRecorder {
                         vk_pipe,
                     );
                 }
-                *pipeline_layout = Some((vk_layout, root_constants_bytes));
+                *pipeline_layout = Some((vk_layout, root_constants_bytes, set_layout_count));
             }
         } else {
             push_err = Some(String::from(
@@ -425,6 +463,10 @@ impl CommandRecorder for VulkanCommandRecorder {
 
     fn set_bind_slots(&mut self, group: u32, bind_group: BindGroupId, dynamic_offsets: &[u32]) {
         if self.error.is_some() {
+            return;
+        }
+        if matches!(self.active_pass, ActiveVulkanPass::None) {
+            self.latch_invalid("set_bind_slots requires active render or compute pass");
             return;
         }
         if group as usize >= self.bound_groups.len() {
@@ -462,8 +504,8 @@ impl CommandRecorder for VulkanCommandRecorder {
             return;
         };
         if !buf_usage.contains(BufferUsages::VERTEX)
-            || offset > buf_size
-            || size.is_some_and(|s| offset.checked_add(s).is_none_or(|e| e > buf_size))
+            || offset >= buf_size
+            || size.is_some_and(|s| s == 0 || offset.checked_add(s).is_none_or(|e| e > buf_size))
         {
             self.latch_invalid(format!(
                 "invalid Vulkan vertex buffer binding {} at offset {offset}",
@@ -497,8 +539,8 @@ impl CommandRecorder for VulkanCommandRecorder {
             return;
         };
         if !buf_usage.contains(BufferUsages::INDEX)
-            || offset > buf_size
-            || size.is_some_and(|s| offset.checked_add(s).is_none_or(|e| e > buf_size))
+            || offset >= buf_size
+            || size.is_some_and(|s| s == 0 || offset.checked_add(s).is_none_or(|e| e > buf_size))
         {
             self.latch_invalid(format!(
                 "invalid Vulkan index buffer binding {} at offset {offset}",
@@ -547,7 +589,7 @@ impl CommandRecorder for VulkanCommandRecorder {
                 pipeline_layout,
                 ref mut pending_push,
             } => {
-                if let (Some(cb), Some((layout, max_pc))) = (self.cmd_buf, pipeline_layout) {
+                if let (Some(cb), Some((layout, max_pc, _))) = (self.cmd_buf, pipeline_layout) {
                     if offset_bytes
                         .checked_add(len_u32)
                         .is_none_or(|end| end > max_pc)
@@ -568,7 +610,7 @@ impl CommandRecorder for VulkanCommandRecorder {
                         }
                     }
                 } else {
-                    *pending_push = Some((offset_bytes, data.to_vec()));
+                    pending_push.write(offset_bytes, data);
                 }
             }
             ActiveVulkanPass::None => {
@@ -654,7 +696,7 @@ impl CommandRecorder for VulkanCommandRecorder {
             return;
         }
         let ActiveVulkanPass::Compute {
-            pipeline_layout: Some((layout, _)),
+            pipeline_layout: Some((layout, _, set_layout_count)),
             ..
         } = self.active_pass
         else {
@@ -665,11 +707,11 @@ impl CommandRecorder for VulkanCommandRecorder {
             return;
         };
 
-        // 校验同一存储缓冲不得在单次计算派发中同时绑定为只读与读写槽位，并转换已绑定采样纹理布局。
+        // 校验同一存储缓冲不得在当前管线布局范围内同时绑定为只读与读写槽位，并转换已绑定采样纹理布局。
         let mut ro_bufs = HashSet::new();
         let mut rw_bufs = HashSet::new();
         let mut sampled_tex = Vec::new();
-        for slot in &self.bound_groups {
+        for slot in self.bound_groups.iter().take(set_layout_count) {
             if let Some((entry, _)) = slot {
                 ro_bufs.extend(entry.ro_storage_buffers.iter().copied());
                 rw_bufs.extend(entry.rw_storage_buffers.iter().copied());
@@ -718,6 +760,7 @@ impl CommandRecorder for VulkanCommandRecorder {
             vk::PipelineBindPoint::COMPUTE,
             layout,
             &sets_snapshot,
+            set_layout_count,
         );
         // 计算前后均加全局存储屏障，确保跨派发及计算→顶点/着色器消费零竞态。
         self.emit_memory_barrier(
@@ -778,12 +821,26 @@ impl CommandRecorder for VulkanCommandRecorder {
             dst_offset,
             size,
         };
-        // SAFETY: 源与目标缓冲有效且位于通道外。
+        self.emit_memory_barrier(
+            cb,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+            vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        // SAFETY: 源与目标缓冲有效且位于通道外，前置屏障保证前序写入可见。
         unsafe {
             self.device
                 .raw_device()
                 .cmd_copy_buffer(cb, s, d, &[region]);
         }
+        self.emit_memory_barrier(
+            cb,
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        );
     }
 
     fn copy_texture_region(
@@ -792,7 +849,11 @@ impl CommandRecorder for VulkanCommandRecorder {
         dst: TextureCopyOrigin,
         extent: Extent3d,
     ) {
-        if self.error.is_some() || extent.width == 0 || extent.height == 0 {
+        if self.error.is_some()
+            || extent.width == 0
+            || extent.height == 0
+            || extent.depth_or_array_layers == 0
+        {
             return;
         }
         if !matches!(self.active_pass, ActiveVulkanPass::None) {
@@ -858,35 +919,56 @@ impl CommandRecorder for VulkanCommandRecorder {
             return;
         }
         let s_lay = self.current_layout(src.texture, s_dev_lay);
-        let d_lay = self.current_layout(dst.texture, d_dev_lay);
         let s_aspect = to_vk_image_aspect(s_meta.format);
         let d_aspect = to_vk_image_aspect(d_meta.format);
-        self.transition_image(
-            cb,
-            &ImageTransitionParams {
-                image: s_img,
-                aspect: s_aspect,
-                old_layout: s_lay,
-                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-                src_access: vk::AccessFlags2::MEMORY_WRITE,
-                dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
-                dst_access: vk::AccessFlags2::TRANSFER_READ,
-            },
-        );
-        self.transition_image(
-            cb,
-            &ImageTransitionParams {
-                image: d_img,
-                aspect: d_aspect,
-                old_layout: d_lay,
-                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
-                src_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
-                dst_access: vk::AccessFlags2::TRANSFER_WRITE,
-            },
-        );
+        let (src_copy_lay, dst_copy_lay) = if src.texture == dst.texture {
+            self.transition_image(
+                cb,
+                &ImageTransitionParams {
+                    image: s_img,
+                    aspect: s_aspect,
+                    old_layout: s_lay,
+                    new_layout: vk::ImageLayout::GENERAL,
+                    src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                    src_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+                },
+            );
+            (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
+        } else {
+            let d_lay = self.current_layout(dst.texture, d_dev_lay);
+            self.transition_image(
+                cb,
+                &ImageTransitionParams {
+                    image: s_img,
+                    aspect: s_aspect,
+                    old_layout: s_lay,
+                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                    src_access: vk::AccessFlags2::MEMORY_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_READ,
+                },
+            );
+            self.transition_image(
+                cb,
+                &ImageTransitionParams {
+                    image: d_img,
+                    aspect: d_aspect,
+                    old_layout: d_lay,
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                    src_access: vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    dst_stage: vk::PipelineStageFlags2::ALL_TRANSFER,
+                    dst_access: vk::AccessFlags2::TRANSFER_WRITE,
+                },
+            );
+            (
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            )
+        };
         let region = vk::ImageCopy {
             src_subresource: vk::ImageSubresourceLayers {
                 aspect_mask: s_aspect,
@@ -916,19 +998,19 @@ impl CommandRecorder for VulkanCommandRecorder {
                 depth: extent.depth_or_array_layers.max(1),
             },
         };
-        // SAFETY: 两图像已切换至对应传输布局。
+        // SAFETY: 两图像（或同图像自拷贝）已切换至对应传输布局。
         unsafe {
             self.device.raw_device().cmd_copy_image(
                 cb,
                 s_img,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                src_copy_lay,
                 d_img,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                dst_copy_lay,
                 &[region],
             );
         }
-        self.set_local_layout(src.texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-        self.set_local_layout(dst.texture, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        self.set_local_layout(src.texture, src_copy_lay);
+        self.set_local_layout(dst.texture, dst_copy_lay);
     }
 
     fn copy_texture_to_buffer(
@@ -1000,6 +1082,7 @@ impl CommandRecorder for VulkanCommandRecorder {
                 .is_none_or(|e| e > mip_d)
             || bpr < row_bytes
             || !bpr.is_multiple_of(u64::from(bpp))
+            || !layout.offset.is_multiple_of(u64::from(bpp))
             || rows_per_img < extent.height
             || req_bytes
                 .and_then(|r| layout.offset.checked_add(r))
@@ -1044,7 +1127,7 @@ impl CommandRecorder for VulkanCommandRecorder {
                 depth: extent.depth_or_array_layers,
             },
         };
-        // SAFETY: 源图像处于 `TRANSFER_SRC_OPTIMAL`，目标缓冲有效且边界已校验。
+        // SAFETY: 源图像处于 `TRANSFER_SRC_OPTIMAL`，目标缓冲有效且边界与对齐已校验。
         unsafe {
             self.device.raw_device().cmd_copy_image_to_buffer(
                 cb,
@@ -1054,6 +1137,13 @@ impl CommandRecorder for VulkanCommandRecorder {
                 &[region],
             );
         }
+        self.emit_memory_barrier(
+            cb,
+            vk::PipelineStageFlags2::ALL_TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+        );
         self.set_local_layout(src.texture, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
     }
 

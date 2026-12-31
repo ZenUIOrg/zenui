@@ -760,6 +760,78 @@ fn stage5_infinite_canvas_zero_leak_and_error_guards() {
         );
     }
 
+    // 大世界坐标导致 `eps > chunk_size` 跨多块与 NaN 查询坐标均须与暴力 Oracle 0 偏差
+    for (chunk_size, node_x, node_w, origin_x, zoom, px_x, expect_hit) in [
+        (
+            512.0_f32, 1.0e9_f32, 128.0_f32, 1.0e9_f32, 1.0_f32, 50.0_f32, true,
+        ),
+        (
+            64.0_f32,
+            150_000_000.0_f32,
+            64.0_f32,
+            150_000_000.0_f32,
+            1.0_f32,
+            16.0_f32,
+            true,
+        ),
+        (
+            256.0_f32,
+            100.0_f32,
+            100.0_f32,
+            -600_000_000.0_f32,
+            1.0e-6_f32,
+            600.0001_f32,
+            false,
+        ),
+        (
+            256.0_f32,
+            0.0_f32,
+            100.0_f32,
+            0.0_f32,
+            1.0_f32,
+            f32::NAN,
+            false,
+        ),
+    ] {
+        let large_scene = InfiniteCanvasScene::from_nodes(
+            vec![InfiniteCanvasNode {
+                id: 88,
+                x: node_x,
+                y: 0.0,
+                width: node_w,
+                height: 100.0,
+                corner_radius: 0.0,
+                color: [255, 255, 255, 255],
+                z_rank: 0,
+                enabled: true,
+            }],
+            chunk_size,
+        );
+        let large_cam = InfiniteCanvasCamera {
+            origin_x,
+            origin_y: 0.0,
+            zoom,
+            dpr: 1.0,
+            viewport_phys_width: 2_000,
+            viewport_phys_height: 400,
+            min_size_phys_px: 1.0,
+        };
+        let oracle = large_scene.hit_test_oracle(&large_cam, px_x, 5.0);
+        let grid = large_scene.hit_test_screen(&large_cam, px_x, 5.0);
+        assert_eq!(
+            grid, oracle,
+            "large-coord / NaN hit parity mismatch for chunk={chunk_size}, x={node_x}, origin={origin_x}, px={px_x}"
+        );
+        if expect_hit {
+            assert_eq!(oracle, Some(88));
+        }
+        if px_x.is_nan() {
+            assert_eq!(oracle, None);
+            assert_eq!(large_scene.hit_test_oracle(&large_cam, 5.0, f32::NAN), None);
+            assert_eq!(large_scene.hit_test_screen(&large_cam, 5.0, f32::NAN), None);
+        }
+    }
+
     // 越界剪裁矩形与格式不匹配均返回显式错误
     assert!(matches!(
         engine.render_gpu_driven(

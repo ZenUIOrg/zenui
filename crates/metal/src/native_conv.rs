@@ -6,11 +6,20 @@ use objc2_metal::{
     MTLSamplerMipFilter, MTLStoreAction, MTLTextureUsage, MTLVertexFormat, MTLVertexStepFunction,
 };
 use zenui_gpu::{
-    AddressMode, BlendFactor, BlendOperation, ColorWrites, CompareFunction, Extent3d, FilterMode,
-    GpuError, IndexFormat, LoadOp, PrimitiveTopology, StoreOp, TextureCopyOrigin,
-    TextureDataLayout, TextureDimension, TextureFormat, TextureUsages, VertexFormat,
-    VertexStepMode,
+    AddressMode, BlendFactor, BlendOperation, BufferUsages, ColorWrites, CompareFunction, Extent3d,
+    FilterMode, GpuError, IndexFormat, LoadOp, Origin3d, PrimitiveTopology, StoreOp,
+    TextureCopyOrigin, TextureDataLayout, TextureDimension, TextureFormat, TextureUsages,
+    VertexFormat, VertexStepMode,
 };
+
+#[derive(Clone, Copy)]
+pub(crate) struct MetalTexMeta {
+    pub(crate) size: Extent3d,
+    pub(crate) format: TextureFormat,
+    pub(crate) dimension: TextureDimension,
+    pub(crate) usage: TextureUsages,
+    pub(crate) mip_level_count: u32,
+}
 
 pub(crate) fn to_mtl_pixel_format(format: TextureFormat) -> MTLPixelFormat {
     match format {
@@ -170,95 +179,201 @@ pub(crate) fn to_mtl_vertex_format(format: VertexFormat) -> MTLVertexFormat {
     }
 }
 
-/// 校验纹理写入区域的用途、mip、原点+范围、行步长与源切片总字节数，返回 `(bytes_per_row, bytes_per_image, start_offset)`。
-#[allow(clippy::too_many_arguments)]
+/// 校验纹理写入区域的用途、mip、原点+范围、行步长整除与源切片总字节数。
+///
+/// 返回 `Ok(None)` 表示已校验通过的零范围空写入，返回 `Ok(Some((bpr, bpi, start)))`
+/// 表示可安全下发 `replaceRegion` 的规范化步长与起始偏移。
 pub(crate) fn validate_metal_texture_write(
-    tex_size: Extent3d,
-    tex_format: TextureFormat,
-    tex_dim: TextureDimension,
-    tex_usage: TextureUsages,
-    mip_level_count: u32,
+    meta: &MetalTexMeta,
     dst: TextureCopyOrigin,
     data_len: usize,
     layout: TextureDataLayout,
     extent: Extent3d,
-) -> Result<(usize, usize, usize), GpuError> {
-    if !tex_usage.contains(TextureUsages::COPY_DST) {
+) -> Result<Option<(usize, usize, usize)>, GpuError> {
+    if !meta.usage.contains(TextureUsages::COPY_DST) {
         return Err(GpuError::InvalidDescriptor {
             message: String::from("write_texture_region target lacks COPY_DST usage"),
         });
     }
-    if tex_format.is_depth() {
+    if meta.format.is_depth() {
         return Err(GpuError::InvalidDescriptor {
             message: String::from("write_texture_region does not support depth textures"),
         });
     }
-    if dst.mip_level >= mip_level_count {
+    if dst.mip_level >= meta.mip_level_count {
         return Err(GpuError::InvalidDescriptor {
             message: format!(
-                "write_texture_region mip_level {} >= mip_level_count {mip_level_count}",
-                dst.mip_level
+                "write_texture_region mip_level {} >= mip_level_count {}",
+                dst.mip_level, meta.mip_level_count
             ),
         });
     }
     if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
+        return Ok(None);
+    }
+    let (bpr, bpi, start) = validate_metal_texture_buffer_layout(
+        meta,
+        dst.mip_level,
+        dst.origin,
+        data_len as u64,
+        layout,
+        extent,
+        "write_texture_region",
+    )?;
+    Ok(Some((bpr, bpi, start)))
+}
+
+/// 校验 `copy_texture_to_buffer` 的用途、非深度格式、mip、源范围与目标缓冲容量。
+pub(crate) fn validate_metal_texture_to_buffer_copy(
+    meta: &MetalTexMeta,
+    dst_usage: BufferUsages,
+    dst_len: u64,
+    src: TextureCopyOrigin,
+    layout: TextureDataLayout,
+    extent: Extent3d,
+) -> Result<(usize, usize, usize), GpuError> {
+    if !meta.usage.contains(TextureUsages::COPY_SRC) || !dst_usage.contains(BufferUsages::COPY_DST)
+    {
         return Err(GpuError::InvalidDescriptor {
-            message: String::from("write_texture_region extent dimensions must be > 0"),
+            message: String::from("copy_texture_to_buffer missing COPY_SRC or COPY_DST usage"),
         });
     }
-    let mip_w = (tex_size.width >> dst.mip_level).max(1);
-    let mip_h = (tex_size.height >> dst.mip_level).max(1);
-    let mip_d = if tex_dim == TextureDimension::D3 {
-        (tex_size.depth_or_array_layers >> dst.mip_level).max(1)
+    if meta.format.is_depth() {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("copy_texture_to_buffer does not support depth textures"),
+        });
+    }
+    if src.mip_level >= meta.mip_level_count {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("copy_texture_to_buffer mip_level out of range"),
+        });
+    }
+    if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("copy_texture_to_buffer extent dimensions must be > 0"),
+        });
+    }
+    validate_metal_texture_buffer_layout(
+        meta,
+        src.mip_level,
+        src.origin,
+        dst_len,
+        layout,
+        extent,
+        "copy_texture_to_buffer",
+    )
+}
+
+/// 校验 `copy_texture_region` 的用途、格式一致、mip 与双侧区域边界。
+pub(crate) fn validate_metal_texture_region_copy(
+    src_meta: &MetalTexMeta,
+    dst_meta: &MetalTexMeta,
+    src: TextureCopyOrigin,
+    dst: TextureCopyOrigin,
+    extent: Extent3d,
+) -> Result<(), GpuError> {
+    if !src_meta.usage.contains(TextureUsages::COPY_SRC)
+        || !dst_meta.usage.contains(TextureUsages::COPY_DST)
+    {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("copy_texture_region missing COPY_SRC or COPY_DST usage"),
+        });
+    }
+    if src_meta.format != dst_meta.format {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("copy_texture_region format mismatch"),
+        });
+    }
+    if src.mip_level >= src_meta.mip_level_count || dst.mip_level >= dst_meta.mip_level_count {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("copy_texture_region mip_level out of range"),
+        });
+    }
+    if extent.width == 0 || extent.height == 0 || extent.depth_or_array_layers == 0 {
+        return Err(GpuError::InvalidDescriptor {
+            message: String::from("copy_texture_region extent dimensions must be > 0"),
+        });
+    }
+    check_mip_bounds(
+        src_meta,
+        src.mip_level,
+        src.origin,
+        extent,
+        "copy_texture_region src",
+    )?;
+    check_mip_bounds(
+        dst_meta,
+        dst.mip_level,
+        dst.origin,
+        extent,
+        "copy_texture_region dst",
+    )?;
+    Ok(())
+}
+
+fn check_mip_bounds(
+    meta: &MetalTexMeta,
+    mip_level: u32,
+    origin: Origin3d,
+    extent: Extent3d,
+    op: &str,
+) -> Result<(), GpuError> {
+    let mip_w = (meta.size.width >> mip_level).max(1);
+    let mip_h = (meta.size.height >> mip_level).max(1);
+    let mip_d = if meta.dimension == TextureDimension::D3 {
+        (meta.size.depth_or_array_layers >> mip_level).max(1)
     } else {
-        tex_size.depth_or_array_layers.max(1)
+        meta.size.depth_or_array_layers.max(1)
     };
-    let end_x =
-        dst.origin
-            .x
-            .checked_add(extent.width)
-            .ok_or_else(|| GpuError::InvalidDescriptor {
-                message: String::from("write_texture_region origin.x + width overflow"),
-            })?;
-    let end_y =
-        dst.origin
-            .y
-            .checked_add(extent.height)
-            .ok_or_else(|| GpuError::InvalidDescriptor {
-                message: String::from("write_texture_region origin.y + height overflow"),
-            })?;
-    let end_z = dst
-        .origin
-        .z
-        .checked_add(extent.depth_or_array_layers)
-        .ok_or_else(|| GpuError::InvalidDescriptor {
-            message: String::from("write_texture_region origin.z + depth overflow"),
-        })?;
-    if end_x > mip_w || end_y > mip_h || end_z > mip_d {
+    let end_x = origin.x.checked_add(extent.width);
+    let end_y = origin.y.checked_add(extent.height);
+    let end_z = origin.z.checked_add(extent.depth_or_array_layers);
+    if end_x.is_none_or(|v| v > mip_w)
+        || end_y.is_none_or(|v| v > mip_h)
+        || end_z.is_none_or(|v| v > mip_d)
+    {
         return Err(GpuError::InvalidDescriptor {
-            message: format!(
-                "write_texture_region ({end_x}x{end_y}x{end_z}) exceeds mip ({mip_w}x{mip_h}x{mip_d})"
-            ),
+            message: format!("{op} region exceeds mip ({mip_w}x{mip_h}x{mip_d})"),
         });
     }
-    let bpp = u64::from(tex_format.bytes_per_pixel());
+    Ok(())
+}
+
+fn validate_metal_texture_buffer_layout(
+    meta: &MetalTexMeta,
+    mip_level: u32,
+    origin: Origin3d,
+    buf_len: u64,
+    layout: TextureDataLayout,
+    extent: Extent3d,
+    op: &str,
+) -> Result<(usize, usize, usize), GpuError> {
+    check_mip_bounds(meta, mip_level, origin, extent, op)?;
+    let bpp = u64::from(meta.format.bytes_per_pixel());
+    if bpp == 0 {
+        return Err(GpuError::InvalidDescriptor {
+            message: format!("{op} unsupported zero-bpp format"),
+        });
+    }
     let row_bytes =
         u64::from(extent.width)
             .checked_mul(bpp)
             .ok_or_else(|| GpuError::InvalidDescriptor {
-                message: String::from("write_texture_region row_bytes overflow"),
+                message: format!("{op} row_bytes overflow"),
             })?;
     let bpr = u64::from(layout.bytes_per_row);
-    if bpr < row_bytes {
+    if bpr < row_bytes || !bpr.is_multiple_of(bpp) {
         return Err(GpuError::InvalidDescriptor {
-            message: format!("write_texture_region bytes_per_row {bpr} < row_bytes {row_bytes}"),
+            message: format!(
+                "{op} bytes_per_row {bpr} must be >= {row_bytes} and multiple of {bpp}"
+            ),
         });
     }
     let rows_per_img = u64::from(layout.rows_per_image.unwrap_or(extent.height));
     if rows_per_img < u64::from(extent.height) {
         return Err(GpuError::InvalidDescriptor {
             message: format!(
-                "write_texture_region rows_per_image {rows_per_img} < height {}",
+                "{op} rows_per_image {rows_per_img} < height {}",
                 extent.height
             ),
         });
@@ -266,46 +381,44 @@ pub(crate) fn validate_metal_texture_write(
     let bpi = bpr
         .checked_mul(rows_per_img)
         .ok_or_else(|| GpuError::InvalidDescriptor {
-            message: String::from("write_texture_region bytes_per_image overflow"),
+            message: format!("{op} bytes_per_image overflow"),
         })?;
     let depth_span = u64::from(extent.depth_or_array_layers - 1)
         .checked_mul(bpi)
         .ok_or_else(|| GpuError::InvalidDescriptor {
-            message: String::from("write_texture_region depth span overflow"),
+            message: format!("{op} depth span overflow"),
         })?;
     let row_span = u64::from(extent.height - 1)
         .checked_mul(bpr)
         .ok_or_else(|| GpuError::InvalidDescriptor {
-            message: String::from("write_texture_region row span overflow"),
+            message: format!("{op} row span overflow"),
         })?;
     let min_bytes = depth_span
         .checked_add(row_span)
         .and_then(|v| v.checked_add(row_bytes))
         .ok_or_else(|| GpuError::InvalidDescriptor {
-            message: String::from("write_texture_region total bytes overflow"),
+            message: format!("{op} total bytes overflow"),
         })?;
     let required_end =
         layout
             .offset
             .checked_add(min_bytes)
             .ok_or_else(|| GpuError::InvalidDescriptor {
-                message: String::from("write_texture_region offset + required overflow"),
+                message: format!("{op} offset + required overflow"),
             })?;
-    if required_end > data_len as u64 {
+    if required_end > buf_len {
         return Err(GpuError::InvalidDescriptor {
-            message: format!(
-                "write_texture_region requires {required_end} bytes but slice len is {data_len}"
-            ),
+            message: format!("{op} requires {required_end} bytes but buffer len is {buf_len}"),
         });
     }
     let bpr_usize = usize::try_from(bpr).map_err(|_| GpuError::InvalidDescriptor {
-        message: String::from("write_texture_region bytes_per_row exceeds usize"),
+        message: format!("{op} bytes_per_row exceeds usize"),
     })?;
     let bpi_usize = usize::try_from(bpi).map_err(|_| GpuError::InvalidDescriptor {
-        message: String::from("write_texture_region bytes_per_image exceeds usize"),
+        message: format!("{op} bytes_per_image exceeds usize"),
     })?;
     let start_usize = usize::try_from(layout.offset).map_err(|_| GpuError::InvalidDescriptor {
-        message: String::from("write_texture_region offset exceeds usize"),
+        message: format!("{op} offset exceeds usize"),
     })?;
     Ok((bpr_usize, bpi_usize, start_usize))
 }

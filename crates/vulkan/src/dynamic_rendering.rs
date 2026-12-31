@@ -172,10 +172,18 @@ pub const fn map_resource_state(
 }
 
 /// 根据前后 [`ResourceState`] 规划 Vulkan 1.3 `synchronization2` 内存与图像屏障。
+///
+/// Vulkan 规范禁止 `newLayout == VK_IMAGE_LAYOUT_UNDEFINED`，因此目标态为 `ResourceState::Common`
+/// 时一律将 `new_layout` 规范化为 `VulkanImageLayout::General`。
 #[must_use]
 pub const fn plan_state_barrier(before: ResourceState, after: ResourceState) -> VulkanBarrierPlan {
     let (src_stage, src_access, old_layout) = map_resource_state(before);
-    let (dst_stage, dst_access, new_layout) = map_resource_state(after);
+    let (dst_stage, dst_access, raw_new_layout) = map_resource_state(after);
+    let new_layout = if matches!(raw_new_layout, VulkanImageLayout::Undefined) {
+        VulkanImageLayout::General
+    } else {
+        raw_new_layout
+    };
     VulkanBarrierPlan {
         src_stage,
         src_access,
@@ -218,7 +226,12 @@ pub fn plan_aliasing_first_use(
     dst_state: ResourceState,
 ) -> Result<VulkanBarrierPlan, GpuError> {
     let _ = first_use;
-    let (dst_stage, dst_access, new_layout) = map_resource_state(dst_state);
+    let (dst_stage, dst_access, raw_new_layout) = map_resource_state(dst_state);
+    let new_layout = if matches!(raw_new_layout, VulkanImageLayout::Undefined) {
+        VulkanImageLayout::General
+    } else {
+        raw_new_layout
+    };
     Ok(VulkanBarrierPlan {
         src_stage: VulkanStageMask::ALL_COMMANDS,
         src_access: VulkanAccessMask::NONE,
