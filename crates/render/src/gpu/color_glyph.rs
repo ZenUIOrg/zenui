@@ -183,9 +183,12 @@ fn compute_bitmap_dest_bounds(
     Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
 }
 
-/// `iCCP`/`zTXt` 元数据块解压上限（`IDAT` 像素流由 `zune-png` 按 `row_size * height` 独立限额）。
+/// `iCCP`/`zTXt` 压缩元数据块解压上限（`IDAT` 像素流由 [`verify_idat_zlib_stream`] 按精确期望扫描线字节数校验）。
 #[cfg(feature = "bitmap-glyphs")]
 const MAX_PNG_METADATA_INFLATE_BYTES: usize = 256 * 1024;
+
+#[cfg(feature = "bitmap-glyphs")]
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 #[cfg(feature = "bitmap-glyphs")]
 fn png_crc32(chunk_type: &[u8], payload: &[u8]) -> u32 {
@@ -207,8 +210,8 @@ fn png_crc32(chunk_type: &[u8], payload: &[u8]) -> u32 {
 struct PngValidatedMeta<'a> {
     expected_raw_bytes: usize,
     idat_slices: Vec<&'a [u8]>,
-    pre_idat_ztxt: u8,
-    pre_idat_iccp: u8,
+    canonical_chunks: Vec<&'a [u8]>,
+    has_ancillary_chunks: bool,
 }
 
 #[cfg(feature = "bitmap-glyphs")]
@@ -259,37 +262,69 @@ fn expected_png_raw_bytes(
     }
 }
 
-/// 严格校验 PNG 签名、逐块边界与 CRC-32、唯一 `IHDR` 合法性（PNG Table 11.1 颜色类型/位深组合）、
-/// `PLTE` 约束、严格连续的 `IDAT` 序列、显式 `IEND` 终止块，以及压缩元数据块数量上限。
+/// 校验单个 `zTXt`/`iCCP` 块的关键字 NUL 终止、压缩方式（`0`）、无 `FDICT` 标志及上限内 zlib/Adler-32。
+#[cfg(feature = "bitmap-glyphs")]
+fn verify_compressed_metadata_chunk(payload: &[u8]) -> Option<()> {
+    use zune_inflate::{DeflateDecoder, DeflateOptions};
+
+    let keyword_len = payload.iter().take(80).position(|&b| b == 0)?;
+    if keyword_len == 0 || keyword_len > 79 {
+        return None;
+    }
+    let comp_method_idx = keyword_len + 1;
+    if *payload.get(comp_method_idx)? != 0 {
+        return None;
+    }
+    let zlib_bytes = payload.get(comp_method_idx + 1..)?;
+    if zlib_bytes.get(1).is_none_or(|flg| flg & 0x20 != 0) {
+        return None;
+    }
+    let options = DeflateOptions::default()
+        .set_limit(MAX_PNG_METADATA_INFLATE_BYTES)
+        .set_confirm_checksum(true);
+    DeflateDecoder::new_with_options(zlib_bytes, options)
+        .decode_zlib()
+        .ok()?;
+    Some(())
+}
+
+/// 严格校验 PNG 签名、ASCII 块类型、逐块边界与 CRC-32、唯一 `IHDR` 合法性（PNG 颜色类型/位深表）、
+/// `PLTE`/`tRNS` 约束、严格连续的 `IDAT` 序列、禁用 APNG 与未知关键块、辅助元数据块合法性及
+/// 无尾随垃圾的 `IEND` 终止块，并收集仅含像素解码所需规范块（`IHDR`/`PLTE`/`tRNS`/`IDAT`/`IEND`）的切片。
 ///
-/// 原因：`zune-png 0.5.4` 流式解码器在未见 `IEND` 或短但完整的 `IDAT` deflate 流时以零填充行
-/// 返回 `Ok`，跳过 `IDAT` CRC 与 zlib/Adler-32 校验，且接受非法 `(color_type, bit_depth)` 组合；
-/// 前置校验配合 [`verify_idat_zlib_stream`] 可闭默认拒收截断或损坏字形，让调用方诚实回退。
+/// 原因：`zune-png 0.5.4` 的辅助块/APNG 解析（如 `fdAT`、`iTXt`、`gAMA`、`iCCP`/`zTXt`）与流式
+/// `IDAT` 解码存在截断行零填充、跳 CRC/Adler-32 及块游标错位风险；前置验证后仅把规范像素块以
+/// 严格模式送入 `zune-png`，从根源消除双解析器差异。
 #[cfg(feature = "bitmap-glyphs")]
 fn validate_png_chunks(png_bytes: &[u8]) -> Option<PngValidatedMeta<'_>> {
-    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     const MAX_ZTXT_CHUNKS: u8 = 4;
     const MAX_ICCP_CHUNKS: u8 = 1;
-    if png_bytes.get(..8)? != PNG_SIG {
+    if png_bytes.get(..8)? != PNG_SIGNATURE {
         return None;
     }
     let mut pos = 8_usize;
     let mut chunk_index = 0_usize;
     let mut expected_raw_bytes = 0_usize;
     let mut color_type = 0_u8;
+    let mut bit_depth = 0_u8;
     let mut saw_plte = false;
+    let mut plte_entries = 0_usize;
+    let mut saw_trns = false;
     let mut saw_idat = false;
     let mut idat_closed = false;
+    let mut has_ancillary_chunks = false;
     let mut idat_slices = Vec::new();
+    let mut canonical_chunks = Vec::new();
     let mut total_ztxt = 0_u8;
     let mut total_iccp = 0_u8;
-    let mut pre_idat_ztxt = 0_u8;
-    let mut pre_idat_iccp = 0_u8;
     while pos < png_bytes.len() {
         let len_end = pos.checked_add(4)?;
         let type_end = len_end.checked_add(4)?;
         let len = u32::from_be_bytes(png_bytes.get(pos..len_end)?.try_into().ok()?) as usize;
         let kind = png_bytes.get(len_end..type_end)?;
+        if !kind.iter().all(u8::is_ascii_alphabetic) {
+            return None;
+        }
         let payload_end = type_end.checked_add(len)?;
         let crc_end = payload_end.checked_add(4)?;
         let payload = png_bytes.get(type_end..payload_end)?;
@@ -298,6 +333,8 @@ fn validate_png_chunks(png_bytes: &[u8]) -> Option<PngValidatedMeta<'_>> {
         if png_crc32(kind, payload) != expected_crc {
             return None;
         }
+        let raw_chunk = png_bytes.get(pos..crc_end)?;
+
         if chunk_index == 0 {
             if kind != b"IHDR" || len != 13 {
                 return None;
@@ -311,7 +348,7 @@ fn validate_png_chunks(png_bytes: &[u8]) -> Option<PngValidatedMeta<'_>> {
             {
                 return None;
             }
-            let bit_depth = payload[8];
+            bit_depth = payload[8];
             color_type = payload[9];
             let compression = payload[10];
             let filter = payload[11];
@@ -334,54 +371,110 @@ fn validate_png_chunks(png_bytes: &[u8]) -> Option<PngValidatedMeta<'_>> {
                 channels,
                 interlace,
             )?;
-        } else if kind == b"IHDR" {
-            return None;
+            canonical_chunks.push(raw_chunk);
+            pos = crc_end;
+            chunk_index += 1;
+            continue;
         }
 
+        if kind == b"IHDR" {
+            return None;
+        }
         if kind == b"IDAT" {
             if idat_closed {
                 return None;
             }
             saw_idat = true;
             idat_slices.push(payload);
+            canonical_chunks.push(raw_chunk);
         } else {
             if saw_idat {
                 idat_closed = true;
             }
-            if kind == b"PLTE" {
-                if saw_plte || saw_idat || color_type == 0 || color_type == 4 {
-                    return None;
+            match kind {
+                // 不支持 APNG 动画帧块，防止 `zune-png` 将 `fdAT` 当作图像主体绕过 `IDAT` 校验。
+                b"acTL" | b"fcTL" | b"fdAT" => return None,
+                b"PLTE" => {
+                    if saw_plte
+                        || saw_idat
+                        || saw_trns
+                        || color_type == 0
+                        || color_type == 4
+                        || len == 0
+                        || len > 768
+                        || !len.is_multiple_of(3)
+                    {
+                        return None;
+                    }
+                    let entries = len / 3;
+                    if color_type == 3 && entries > (1_usize << usize::from(bit_depth)) {
+                        return None;
+                    }
+                    saw_plte = true;
+                    plte_entries = entries;
+                    canonical_chunks.push(raw_chunk);
                 }
-                if len == 0 || len > 768 || !len.is_multiple_of(3) {
-                    return None;
+                b"tRNS" => {
+                    if saw_trns || saw_idat {
+                        return None;
+                    }
+                    let valid_len = match color_type {
+                        0 => len == 2,
+                        2 => len == 6,
+                        3 => saw_plte && len >= 1 && len <= plte_entries,
+                        _ => false,
+                    };
+                    if !valid_len {
+                        return None;
+                    }
+                    saw_trns = true;
+                    canonical_chunks.push(raw_chunk);
                 }
-                saw_plte = true;
-            } else if kind == b"zTXt" {
-                total_ztxt = total_ztxt.checked_add(1)?;
-                if total_ztxt > MAX_ZTXT_CHUNKS {
-                    return None;
+                b"IEND" => {
+                    if len != 0
+                        || !saw_idat
+                        || (color_type == 3 && !saw_plte)
+                        || crc_end != png_bytes.len()
+                    {
+                        return None;
+                    }
+                    canonical_chunks.push(raw_chunk);
+                    return Some(PngValidatedMeta {
+                        expected_raw_bytes,
+                        idat_slices,
+                        canonical_chunks,
+                        has_ancillary_chunks,
+                    });
                 }
-                if !saw_idat {
-                    pre_idat_ztxt += 1;
+                _ => {
+                    // 未知关键块（首字节第 5 位为 0）按 PNG 规范必须拒收。
+                    if kind[0] & 0x20 == 0 {
+                        return None;
+                    }
+                    has_ancillary_chunks = true;
+                    if kind == b"gAMA" {
+                        if len != 4 {
+                            return None;
+                        }
+                    } else if kind == b"iTXt" {
+                        let keyword_len = payload.iter().take(80).position(|&b| b == 0)?;
+                        if keyword_len == 0 || keyword_len > 79 || keyword_len + 5 > len {
+                            return None;
+                        }
+                    } else if kind == b"zTXt" {
+                        total_ztxt = total_ztxt.checked_add(1)?;
+                        if total_ztxt > MAX_ZTXT_CHUNKS {
+                            return None;
+                        }
+                        verify_compressed_metadata_chunk(payload)?;
+                    } else if kind == b"iCCP" {
+                        total_iccp = total_iccp.checked_add(1)?;
+                        if total_iccp > MAX_ICCP_CHUNKS {
+                            return None;
+                        }
+                        verify_compressed_metadata_chunk(payload)?;
+                    }
                 }
-            } else if kind == b"iCCP" {
-                total_iccp = total_iccp.checked_add(1)?;
-                if total_iccp > MAX_ICCP_CHUNKS {
-                    return None;
-                }
-                if !saw_idat {
-                    pre_idat_iccp += 1;
-                }
-            } else if kind == b"IEND" {
-                if len != 0 || !saw_idat || (color_type == 3 && !saw_plte) {
-                    return None;
-                }
-                return Some(PngValidatedMeta {
-                    expected_raw_bytes,
-                    idat_slices,
-                    pre_idat_ztxt,
-                    pre_idat_iccp,
-                });
             }
         }
         pos = crc_end;
@@ -390,7 +483,7 @@ fn validate_png_chunks(png_bytes: &[u8]) -> Option<PngValidatedMeta<'_>> {
     None
 }
 
-/// 校验串联 `IDAT` 的完整 zlib 头、Adler-32 校验和与精确解压扫描线字节数（涵盖普通与 Adam7）。
+/// 校验串联 `IDAT` 的完整 zlib 头（禁止 `FDICT`）、Adler-32 校验和与精确解压扫描线字节数（涵盖普通与 Adam7）。
 #[cfg(feature = "bitmap-glyphs")]
 fn verify_idat_zlib_stream(idat_slices: &[&[u8]], expected_raw_bytes: usize) -> Option<()> {
     use std::borrow::Cow;
@@ -410,6 +503,10 @@ fn verify_idat_zlib_stream(idat_slices: &[&[u8]], expected_raw_bytes: usize) -> 
             Cow::Owned(buf)
         }
     };
+    // PNG 禁止 zlib 预设字典（RFC 1950 `FDICT` 位）；`zune-inflate 0.2.56` 未校验该标志。
+    if joined.get(1).is_none_or(|flg| flg & 0x20 != 0) {
+        return None;
+    }
     let options = DeflateOptions::default()
         .set_limit(expected_raw_bytes)
         .set_confirm_checksum(true);
@@ -422,6 +519,7 @@ fn verify_idat_zlib_stream(idat_slices: &[&[u8]], expected_raw_bytes: usize) -> 
 /// 将 PNG 字节解码为行紧凑预乘 RGBA8（自动展开调色板/灰度/RGB/`tRNS`/Adam7 并将 16-bit 降至 8-bit）。
 #[cfg(feature = "bitmap-glyphs")]
 fn decode_png_premul_rgba8(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use std::borrow::Cow;
     use zune_png::PngDecoder;
     use zune_png::zune_core::bytestream::ZCursor;
     use zune_png::zune_core::colorspace::ColorSpace;
@@ -430,28 +528,31 @@ fn decode_png_premul_rgba8(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let validated = validate_png_chunks(png_bytes)?;
     verify_idat_zlib_stream(&validated.idat_slices, validated.expected_raw_bytes)?;
 
-    // 块边界、CRC-32、`IHDR`/`PLTE` 合法性、`IDAT` 连续性、zlib 头/Adler-32 与完整扫描线长度
-    // 已由上方前置检查严格保证；`inflate_set_limit` 额外约束 `zune-png` 解析 `iCCP`/`zTXt` 时的解压上限。
+    // 仅将已验证的规范像素块（`IHDR`/`PLTE`/`tRNS`/`IDAT`/`IEND`）以严格模式送入 `zune-png`；
+    // 无辅助块的常规字形直接零拷贝借用原切片，彻底消除辅助块与 APNG 解析差异。
+    let canonical: Cow<'_, [u8]> = if !validated.has_ancillary_chunks {
+        Cow::Borrowed(png_bytes)
+    } else {
+        let total = validated
+            .canonical_chunks
+            .iter()
+            .try_fold(PNG_SIGNATURE.len(), |acc, c| acc.checked_add(c.len()))?;
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(PNG_SIGNATURE);
+        for chunk in &validated.canonical_chunks {
+            buf.extend_from_slice(chunk);
+        }
+        Cow::Owned(buf)
+    };
+
     let options = DecoderOptions::default()
+        .set_strict_mode(true)
         .png_set_strip_to_8bit(true)
         .png_set_add_alpha_channel(true)
-        .inflate_set_limit(MAX_PNG_METADATA_INFLATE_BYTES)
         .set_max_width(MAX_DECODED_PNG_DIM as usize)
         .set_max_height(MAX_DECODED_PNG_DIM as usize);
-    let mut decoder = PngDecoder::new_with_options(ZCursor::new(png_bytes), options);
+    let mut decoder = PngDecoder::new_with_options(ZCursor::new(canonical.as_ref()), options);
     decoder.decode_headers().ok()?;
-    // `zune-png` 在 `iCCP`/`zTXt` 解压触及 `inflate_set_limit` 或损坏时仅记警告而不返回 `Err`；
-    // 核对解析数量确保超限/损坏元数据闭默认拒收而非静默放行。
-    if validated.pre_idat_ztxt > 0
-        && decoder
-            .info()
-            .is_none_or(|info| info.ztxt_chunk.len() != usize::from(validated.pre_idat_ztxt))
-    {
-        return None;
-    }
-    if validated.pre_idat_iccp > 0 && decoder.info().is_none_or(|info| info.icc_profile.is_none()) {
-        return None;
-    }
     let (w_usize, h_usize) = decoder.dimensions()?;
     let w = u32::try_from(w_usize).ok()?;
     let h = u32::try_from(h_usize).ok()?;
@@ -984,5 +1085,150 @@ mod tests {
         png_chunk(&mut bad_plte, b"IDAT", &zlib_stored(&[0, 0]));
         png_chunk(&mut bad_plte, b"IEND", &[]);
         assert!(decode_png_premul_rgba8(&bad_plte).is_none());
+
+        // 17. 位于 IDAT 之前的 APNG `fdAT` 块不得劫持像素流，必须闭默认拒收。
+        let mut fdat_smuggle = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut fdat_smuggle,
+            b"IHDR",
+            &[0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0],
+        );
+        let mut fdat_payload = vec![0, 0, 0, 0];
+        fdat_payload.extend_from_slice(&zlib_stored(&[]));
+        png_chunk(&mut fdat_smuggle, b"fdAT", &fdat_payload);
+        png_chunk(&mut fdat_smuggle, b"IDAT", &z16);
+        png_chunk(&mut fdat_smuggle, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&fdat_smuggle).is_none());
+
+        // 18. 畸形长度 `gAMA`（含嵌入伪造 `IDAT` 或 0 字节）与短 `iTXt` 均须闭默认拒收。
+        let mut bad_gama_empty = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut bad_gama_empty,
+            b"IHDR",
+            &[0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0],
+        );
+        png_chunk(&mut bad_gama_empty, b"gAMA", &[]);
+        png_chunk(&mut bad_gama_empty, b"IDAT", &z16);
+        png_chunk(&mut bad_gama_empty, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&bad_gama_empty).is_none());
+
+        let mut bad_gama_fake_idat = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut bad_gama_fake_idat,
+            b"IHDR",
+            &[0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0],
+        );
+        let mut fake_gama = vec![0, 0, 177, 143, 0, 0, 0, 0, 0, 0, 0, 7];
+        fake_gama.extend_from_slice(b"IDAT");
+        fake_gama.extend_from_slice(&[0x78, 0x01, 0x01, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0]);
+        fake_gama.extend_from_slice(b"IEND");
+        png_chunk(&mut bad_gama_fake_idat, b"gAMA", &fake_gama);
+        png_chunk(&mut bad_gama_fake_idat, b"IDAT", &z16);
+        png_chunk(&mut bad_gama_fake_idat, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&bad_gama_fake_idat).is_none());
+
+        let mut bad_itxt = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut bad_itxt,
+            b"IHDR",
+            &[0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0],
+        );
+        png_chunk(&mut bad_itxt, b"iTXt", &[0x00]);
+        png_chunk(
+            &mut bad_itxt,
+            &[0, 0, 0, 7],
+            b"IDAT\x78\x01\x01\0\0\xFF\xFF",
+        );
+        png_chunk(&mut bad_itxt, b"IDAT", &z16);
+        png_chunk(&mut bad_itxt, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&bad_itxt).is_none());
+
+        // 19. 合法辅助块（`gAMA`/`sRGB`/`tEXt`）经规范像素块重组后正常解码真实像素。
+        let mut valid_ancillary = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut valid_ancillary,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        png_chunk(&mut valid_ancillary, b"gAMA", &45_455_u32.to_be_bytes());
+        png_chunk(&mut valid_ancillary, b"sRGB", &[0]);
+        png_chunk(&mut valid_ancillary, b"tEXt", b"Title\0glyph");
+        png_chunk(
+            &mut valid_ancillary,
+            b"IDAT",
+            &zlib_stored(&[0, 200, 100, 50, 255]),
+        );
+        png_chunk(&mut valid_ancillary, b"IEND", &[]);
+        assert_eq!(
+            decode_png_premul_rgba8(&valid_ancillary),
+            Some((1, 1, vec![200, 100, 50, 255]))
+        );
+
+        // 20. 禁用 zlib `FDICT=1`、禁止 `IEND` 尾随字节、拒绝缺 `PLTE` 的索引色及 `IDAT` 后的 `PLTE`。
+        let mut fdict_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut fdict_png,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        // CMF=0x78, FLG=0x3E（FDICT=1 且 (0x78*256+0x3E)%31 == 0）
+        let mut fdict_zlib = vec![0x78, 0x3E, 0, 0, 0, 0];
+        fdict_zlib.extend_from_slice(&zlib_stored(&[0, 1, 2, 3, 255])[2..]);
+        png_chunk(&mut fdict_png, b"IDAT", &fdict_zlib);
+        png_chunk(&mut fdict_png, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&fdict_png).is_none());
+
+        let mut trailing_after_iend = valid16.clone();
+        trailing_after_iend.extend_from_slice(&[0xDE, 0xAD]);
+        assert!(decode_png_premul_rgba8(&trailing_after_iend).is_none());
+
+        let mut indexed_no_plte = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut indexed_no_plte,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0],
+        );
+        png_chunk(&mut indexed_no_plte, b"IDAT", &zlib_stored(&[0, 0]));
+        png_chunk(&mut indexed_no_plte, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&indexed_no_plte).is_none());
+
+        let mut plte_after_idat = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut plte_after_idat,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0],
+        );
+        png_chunk(&mut plte_after_idat, b"IDAT", &zlib_stored(&[0, 0]));
+        png_chunk(&mut plte_after_idat, b"PLTE", &[1, 2, 3]);
+        png_chunk(&mut plte_after_idat, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&plte_after_idat).is_none());
+
+        // 21. 未知关键块（大写首字节）与超出 `2^bit_depth` 的索引调色板闭默认拒收。
+        let mut unknown_critical = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut unknown_critical,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        png_chunk(&mut unknown_critical, b"XUNK", &[1, 2, 3]);
+        png_chunk(
+            &mut unknown_critical,
+            b"IDAT",
+            &zlib_stored(&[0, 1, 2, 3, 255]),
+        );
+        png_chunk(&mut unknown_critical, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&unknown_critical).is_none());
+
+        let mut plte_over_depth = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut plte_over_depth,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 1, 3, 0, 0, 0],
+        );
+        // 1-bit 索引最多 2 项（6 字节），提供 3 项（9 字节）须拒收。
+        png_chunk(&mut plte_over_depth, b"PLTE", &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        png_chunk(&mut plte_over_depth, b"IDAT", &zlib_stored(&[0, 0]));
+        png_chunk(&mut plte_over_depth, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&plte_over_depth).is_none());
     }
 }

@@ -320,6 +320,15 @@ fn verify_css_generated_header(
     Ok(())
 }
 
+fn verify_aot_shaders_content(rust_module: &str, disk: &str, expected: &str) -> Result<(), String> {
+    if normalize_lf(disk) != expected {
+        return Err(format!(
+            "{rust_module} 与着色器目录/清单漂移；请运行 `cargo run -p xtask --features shaders --locked -- build-shaders`"
+        ));
+    }
+    Ok(())
+}
+
 /// 在 `check-architecture` 中零重型依赖校验全部 `GENERATED_FILES` 离线生成制品的新鲜度。
 pub fn check_render_generated(workspace: &Workspace) -> Result<String, Vec<String>> {
     let mut violations = Vec::new();
@@ -331,11 +340,10 @@ pub fn check_render_generated(workspace: &Workspace) -> Result<String, Vec<Strin
                     let abs = workspace.root.join(&catalog.rust_module);
                     match files::read(&abs) {
                         Ok(disk) => {
-                            if normalize_lf(&disk) != expected {
-                                violations.push(format!(
-                                    "{} 与着色器目录/清单漂移；请运行 `cargo run -p xtask --features shaders --locked -- build-shaders`",
-                                    catalog.rust_module
-                                ));
+                            if let Err(err) =
+                                verify_aot_shaders_content(&catalog.rust_module, &disk, &expected)
+                            {
+                                violations.push(err);
                             }
                         }
                         Err(err) => violations.push(err),
@@ -531,7 +539,14 @@ mod tests {
         let expected = shaders_manifest::generate_aot_rust_module(&catalog, &manifest)
             .expect("generate aot_shaders.rs");
         let disk = files::read(&root.join(&catalog.rust_module)).expect("read aot_shaders.rs");
-        assert_eq!(normalize_lf(&disk), expected);
-        assert_ne!(format!("{expected}// hand edit\n"), expected);
+        assert!(verify_aot_shaders_content(&catalog.rust_module, &disk, &expected).is_ok());
+        assert!(
+            verify_aot_shaders_content(
+                &catalog.rust_module,
+                &format!("{disk}// hand edit\n"),
+                &expected,
+            )
+            .is_err()
+        );
     }
 }

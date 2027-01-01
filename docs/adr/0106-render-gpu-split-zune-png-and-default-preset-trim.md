@@ -28,7 +28,7 @@ supersedes: [0103]
 
 3. **单栈 `zune-png`、裁剪 `taffy` 与消除生产 `glifo`**：
    - `PaintSink` 改为直接接收 `&[PositionedGlyph]` 并在 `PaintGlyphRun` 上传递 `(offset_x, offset_y)`，将 `glifo` 移出生产 `[dependencies]`（仅保留于 `[dev-dependencies]` 供参考探针使用）。
-   - `bitmap-glyphs` 改为 `["dep:zune-png"]`，统一使用单套 `zune-png` / `zune-inflate` 解码栈并清除 `png` 与 `deny.toml` 中的 `miniz_oxide@0.8.9` 重复跳过项；解码入口执行严格 PNG 块边界/CRC-32/IEND 前置校验并收紧 `iCCP`/`zTXt` 元数据解压上限至 256 KiB。
+   - `bitmap-glyphs` 改为 `["dep:zune-png", "dep:zune-inflate"]`，统一使用单套 `zune-png` / `zune-inflate` 解码栈并清除 `png` 与 `deny.toml` 中的 `miniz_oxide@0.8.9` 重复跳过项；解码入口前置校验 PNG 块边界、ASCII 块类型、CRC-32、`IHDR`/`PLTE`/`tRNS` 合法性、严格连续 `IDAT`、完整 zlib（含 `FDICT=0`/Adler-32 与精确扫描线长度）及 `iCCP`/`zTXt` 256 KiB 解压上限，仅将已验证的规范像素块（`IHDR`/`PLTE`/`tRNS`/`IDAT`/`IEND`）以严格模式送入 `zune-png` 消除解析差异。
    - 根 `Cargo.toml` 裁剪 `taffy` 移除 `taffy_tree`（`slotmap`）、`flexbox_balance` 与 `content_size`，并将 `taffy/detailed_layout_info` 绑定至 `css-grid`。
 
 4. **全工作区零 `build.rs` 与离线代码生成新鲜度门禁**：
