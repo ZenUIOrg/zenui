@@ -48,9 +48,12 @@ mod entry;
 mod options;
 mod render;
 
-pub use entry::{TableColumn, TableColumnPin, TableColumnWidth, TableRow, TableRowKey};
+#[allow(unused_imports)]
+pub use entry::TableColumnPin;
+pub use entry::{TableColumn, TableColumnWidth, TableRow, TableRowKey};
 pub use options::{TableActivate, TableOptions, TableSelection, TableSelectionChange};
 
+#[allow(unused_imports)]
 pub(crate) use entry::{AllTableRows, CELLS_FIELD, DISABLED_FIELD, row_text};
 
 use zenui_macro::component;

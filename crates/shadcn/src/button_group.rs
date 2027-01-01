@@ -175,7 +175,7 @@ pub fn ButtonGroupSeparator(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "button"))]
 mod tests {
     use std::sync::Arc;
 

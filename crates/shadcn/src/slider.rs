@@ -10,11 +10,12 @@
 //!   仅由 `zenui::ui` 导出（ADR-0068）。
 
 use zenui_macro::{component, recipe, view};
+use zenui_runtime::memo;
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
-use zenui_runtime::{MountPlan, MountResult, Read, memo};
+use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
 use zenui_ui::{
     BoolProp, DirectionProp, Slider as UiSlider, SliderChange, SliderCommit, SliderContext,
@@ -22,7 +23,7 @@ use zenui_ui::{
     SliderIndicator as UiSliderIndicator, SliderOrientation, SliderThumb as UiSliderThumb,
     SliderThumbAlignment, SliderTrack as UiSliderTrack, SliderValues,
 };
-use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr, semantic_label};
+use zenui_view::{Children, ClassInput, PartContext, PartRenderer, Read, attr, semantic_label};
 
 /// `Slider` 根容器的编译期 nova 配方表（`Origin::Components`）。
 #[must_use]
@@ -161,7 +162,6 @@ pub fn Slider(
         });
         let labels = thumb_labels.clone();
         let control_children = Children::from(move || -> MountResult<MountPlan> {
-            let mut nodes = Vec::with_capacity(2);
             let track_skin = PartContext::new()
                 .attr(attr("data-slot", "slider-track"))
                 .sheet(slider_track_recipe());
@@ -182,7 +182,7 @@ pub fn Slider(
                     <UiSliderIndicator context={ctx} render={ind_render} />
                 </UiSliderTrack>
             };
-            nodes.extend(track_plan?.into_nodes());
+            let mut plan = track_plan?;
 
             let labels_for_thumbs = labels.clone();
             let thumbs_plan = ctx.for_each_thumb(move |index| {
@@ -229,8 +229,8 @@ pub fn Slider(
                     />
                 }
             })?;
-            nodes.extend(thumbs_plan.into_nodes());
-            Ok(MountPlan::new(nodes))
+            plan.append(thumbs_plan);
+            Ok(plan)
         });
 
         view! {

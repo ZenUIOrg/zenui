@@ -245,6 +245,7 @@ impl CalendarOptions {
     }
 
     /// 发布网格根引用给同 crate 的日期选择器。
+    #[allow(dead_code)]
     pub(crate) fn grid_probe(mut self, probe: Rc<Cell<Option<ElementRef>>>) -> Self {
         self.grid_probe = Some(probe);
         self

@@ -19,6 +19,7 @@ shaders = ["dep:naga"]
 naga = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+zenui-cli.workspace = true
 zenui-gpu.workspace = true
 
 [lints]

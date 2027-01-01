@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 
 use zenui_macro::{component, recipe, view};
-use zenui_runtime::{Memo, Once, Read, Signal, memo, once};
+use zenui_runtime::{Memo, Once, Signal, memo, once};
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
@@ -25,7 +25,7 @@ use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_ui::BoolProp;
 use zenui_view::{
-    Children, ChildrenFactory, ClassInput, PartContext, PartRenderer, attr, semantic_role,
+    Children, ChildrenFactory, ClassInput, PartContext, PartRenderer, Read, attr, semantic_role,
     semantic_state, show,
 };
 
@@ -148,7 +148,7 @@ impl From<Read<Vec<String>>> for FieldErrors {
 }
 
 /// 过滤空白并按首次出现顺序去重错误消息。
-pub(crate) fn dedupe_field_errors(errors: &[String]) -> Vec<String> {
+fn dedupe_field_errors(errors: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut unique = Vec::new();
     for raw in errors {
@@ -485,14 +485,14 @@ pub fn FieldSeparator(
             root = ::zenui_runtime;
             <Separator class="absolute inset-x-0 top-1/2" />
         };
-        let mut nodes = sep_plan?.into_nodes();
+        let mut plan = sep_plan?;
         if let Some(children) = children {
             let content_part = content_part.children(children);
             let content_plan: MountResult<MountPlan> =
                 view! { root = ::zenui_runtime; <view part={content_part} /> };
-            nodes.extend(content_plan?.into_nodes());
+            plan.append(content_plan?);
         }
-        Ok(MountPlan::new(nodes))
+        Ok(plan)
     });
     let part = PartContext::new()
         .attr(attr("data-slot", "field-separator"))
@@ -595,21 +595,21 @@ pub fn FieldError(
 }
 
 fn render_multi_error_list(items: Vec<String>) -> MountResult<MountPlan> {
-    let mut item_nodes = Vec::with_capacity(items.len());
+    let mut item_plan = MountPlan::new(Vec::with_capacity(items.len()));
     for msg in items {
-        let item_plan: MountResult<MountPlan> = view! {
+        let row: MountResult<MountPlan> = view! {
             root = ::zenui_runtime;
             <view role="listitem" class="flex items-start gap-1.5">
                 <text aria:hidden={true}>{"•"}</text>
                 <text>{once(msg)}</text>
             </view>
         };
-        item_nodes.extend(item_plan?.into_nodes());
+        item_plan.append(row?);
     }
     let list_part = PartContext::new()
         .attr(semantic_role(Role::List))
         .sheet(recipe!(root = ::zenui_runtime; "ms-2 flex flex-col gap-1"))
-        .children(Children::from(move || Ok(MountPlan::new(item_nodes))));
+        .children(Children::from(move || Ok(item_plan)));
     view! { root = ::zenui_runtime; <view part={list_part} /> }
 }
 
@@ -959,6 +959,7 @@ mod tests {
         assert!(dedupe_field_errors(&[String::from("   ")]).is_empty());
     }
 
+    #[cfg(all(feature = "checkbox", feature = "radio-group", feature = "switch"))]
     #[test]
     fn selectable_field_label_suppresses_inner_control_focus_ring_without_breaking_standalone() {
         let env = themed_env(Theme::light());

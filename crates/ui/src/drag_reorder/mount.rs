@@ -135,9 +135,9 @@ pub(super) fn mount_reorder(
         inline.push(zenui_view::style_css("max-height", Read::Static(height)));
     }
     let classes = if max_height.is_some() {
-        *SCROLLABLE_ROOT
+        scrollable_root()
     } else {
-        *ROOT
+        root_styles()
     };
     let root_node = crate::ui_element_with_ref("view", root, root_attrs, classes, inline, children);
     Ok(MountPlan::new(vec![root_node]))
@@ -224,7 +224,7 @@ fn row(
         "height",
         Read::Static(Length::px(row_height)),
     )];
-    crate::ui_element_with_ref("view", *row_ref, attrs, *ROW, inline, children)
+    crate::ui_element_with_ref("view", *row_ref, attrs, row_styles(), inline, children)
 }
 
 fn grip(slot: usize, adapter: Rc<RefCell<ReorderAdapter>>) -> PlanNode {
@@ -234,7 +234,7 @@ fn grip(slot: usize, adapter: Rc<RefCell<ReorderAdapter>>) -> PlanNode {
             semantic_role(Role::Spacer),
             on_pointer_down(pointer_down_handler(slot, adapter)),
         ],
-        *GRIP,
+        grip_styles(),
         Vec::new(),
         Vec::new(),
     )
@@ -252,23 +252,31 @@ fn indicator(drop: zenui_runtime::Signal<Option<usize>>, slot: usize) -> PlanNod
     crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
-        *INDICATOR,
+        indicator_styles(),
         inline,
         Vec::new(),
     )
 }
 
-static ROOT: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col w-full"));
-static SCROLLABLE_ROOT: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col w-full overflow-y-auto"));
-static ROW: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+#[inline]
+fn root_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col w-full")
+}
+#[inline]
+fn scrollable_root() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col w-full overflow-y-auto")
+}
+#[inline]
+fn row_styles() -> &'static Sheet {
     crate::ui_recipe!(
         "flex flex-row items-center gap-2 px-2 rounded-sm text-sm text-foreground bg-surface hover:bg-muted focus:bg-muted data-selected:bg-primary data-selected:text-primary-foreground data-highlighted:bg-muted-hover disabled:opacity-50 disabled:text-disabled-foreground shrink-0"
     )
-});
-static GRIP: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+}
+#[inline]
+fn grip_styles() -> &'static Sheet {
     crate::ui_recipe!("w-1 h-4 rounded-full bg-muted-pressed shrink-0 cursor-grab")
-});
-static INDICATOR: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-full bg-primary rounded-full shrink-0"));
+}
+#[inline]
+fn indicator_styles() -> &'static Sheet {
+    crate::ui_recipe!("w-full bg-primary rounded-full shrink-0")
+}

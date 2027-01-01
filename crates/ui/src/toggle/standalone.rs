@@ -4,11 +4,12 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::kernel::{ChangeDetails, ChangeReason, ChangeSource, resolve_source};
-use zenui_runtime::{
-    ChangeEvent, ClickEvent, ElementRef, ElementRefError, KeyEvent, Memo, Once, Read, Signal, memo,
-    signal,
-};
+#[cfg(feature = "toolbar")]
+use zenui_runtime::{ChangeEvent, ClickEvent, KeyEvent, signal};
+use zenui_runtime::{ElementRef, ElementRefError, Memo, Once, Read, Signal, memo};
+#[cfg(feature = "toolbar")]
 use zenui_style::vocabulary::AttrKey;
+#[cfg(feature = "toolbar")]
 use zenui_view::{element_with_ref, keyed_attr, on_change, on_click, on_keydown, semantic_state};
 
 use crate::control::{BoolChange, BoolProp, ControllerSlot};
@@ -215,6 +216,7 @@ impl StandaloneToggleCore {
 }
 
 /// 供未迁移的 `ToolbarToggleButton` 使用的极简无外部依赖构造辅助（不暴露任何旧版公开 API）。
+#[cfg(feature = "toolbar")]
 #[allow(
     clippy::too_many_arguments,
     reason = "internal bridge for unmigrated toolbar until toolbar migrates"

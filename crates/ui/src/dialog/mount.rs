@@ -21,49 +21,58 @@ use super::DialogController;
 use super::options::AlertDialogOptions;
 use crate::overlay_shell::WindowSurface;
 
-static FRAME_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("flex flex-col items-center justify-center z-50 transition duration-150")
-    });
-static FRAME_STILL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("flex flex-col items-center justify-center z-50 transition-none")
-    });
-static BACKDROP_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute inset-0"));
-static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "relative flex flex-col gap-3 bg-surface text-foreground border border-border rounded-lg shadow-lg p-4"
-        )
-    });
-static TITLE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-lg font-semibold text-foreground"));
-static DESCRIPTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
-static ACTIONS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row justify-between gap-2"));
-static ACTIONS_SPACER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex-1"));
-static CANCEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-2 py-1 rounded-sm bg-muted text-foreground border-0 hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring"
-        )
-    });
-static CONFIRM_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-2 py-1 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-ring"
-        )
-    });
-static CONFIRM_DANGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-2 py-1 rounded-sm bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover focus-visible:outline-2 focus-visible:outline-ring"
-        )
-    });
-
+#[inline]
+fn frame_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-col items-center justify-center z-50 transition duration-150")
+}
+#[inline]
+fn frame_still_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-col items-center justify-center z-50 transition-none")
+}
+#[inline]
+fn backdrop_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("absolute inset-0")
+}
+#[inline]
+fn panel_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "relative flex flex-col gap-3 bg-surface text-foreground border border-border rounded-lg shadow-lg p-4"
+    )
+}
+#[inline]
+fn title_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-lg font-semibold text-foreground")
+}
+#[inline]
+fn description_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-muted-foreground")
+}
+#[inline]
+fn actions_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-row justify-between gap-2")
+}
+#[inline]
+fn actions_spacer_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex-1")
+}
+#[inline]
+fn cancel_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-2 py-1 rounded-sm bg-muted text-foreground border-0 hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring"
+    )
+}
+#[inline]
+fn confirm_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-2 py-1 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-ring"
+    )
+}
+#[inline]
+fn confirm_danger_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-2 py-1 rounded-sm bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover focus-visible:outline-2 focus-visible:outline-ring"
+    )
+}
 /// 一次挂载的输入；`Dialog` 与 `AlertDialog` 共用同一份结构。
 pub(crate) struct DialogSpec {
     /// 面板标题；同时是框架的 `labelled-by` 目标。
@@ -104,9 +113,9 @@ pub(crate) fn mount_dialog(
     // 进入与退出共用一个根过渡；任一方向声明动画时保留 `transition-fast`，
     // 两个方向都关闭时根不声明过渡，场景因此既不进入也不退出。
     let frame_styles = if options.has_enter_motion() || options.has_exit_motion() {
-        *FRAME_STYLES
+        frame_styles()
     } else {
-        *FRAME_STILL_STYLES
+        frame_still_styles()
     };
     // 窗口框架是始终挂载的稳定根；窗口事实不依赖面板当前是否打开。
     let mut frame = WindowSurface::new(controller.clone(), open, frame_styles)
@@ -152,7 +161,7 @@ pub(crate) fn mount_dialog(
         "text",
         title_ref,
         Vec::new(),
-        *TITLE_STYLES,
+        title_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(title))],
     ));
@@ -161,7 +170,7 @@ pub(crate) fn mount_dialog(
             "text",
             description_ref,
             Vec::new(),
-            *DESCRIPTION_STYLES,
+            description_styles(),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(description))],
         ));
@@ -171,7 +180,7 @@ pub(crate) fn mount_dialog(
     let panel = crate::ui_element(
         "view",
         panel_attrs,
-        *PANEL_STYLES,
+        panel_styles(),
         vec![zenui_view::style_css("width", Read::Static(em(22.0)))],
         panel_children,
     );
@@ -195,7 +204,7 @@ fn build_backdrop(controller: &DialogController, outside_dismiss: bool) -> PlanN
     crate::ui_element(
         "view",
         attrs,
-        *BACKDROP_STYLES,
+        backdrop_styles(),
         vec![zenui_view::style_css(
             "background-color",
             Read::Static(Color::Token(ColorToken::Overlay)),
@@ -213,9 +222,9 @@ pub(crate) fn alert_actions(
     let cancel_label = options.cancel_label_value().to_owned();
     let confirm_label = options.confirm_label_value().to_owned();
     let confirm_styles = if options.is_danger() {
-        *CONFIRM_DANGER_STYLES
+        confirm_danger_styles()
     } else {
-        *CONFIRM_STYLES
+        confirm_styles()
     };
 
     let cancel_click = {
@@ -240,7 +249,7 @@ pub(crate) fn alert_actions(
             semantic_label(Read::Static(cancel_label.clone())),
             on_click(cancel_click),
         ],
-        *CANCEL_STYLES,
+        cancel_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(cancel_label))],
     );
@@ -257,14 +266,14 @@ pub(crate) fn alert_actions(
     let spacer = crate::ui_element(
         "view",
         vec![semantic_role(Role::Spacer)],
-        *ACTIONS_SPACER_STYLES,
+        actions_spacer_styles(),
         Vec::new(),
         Vec::new(),
     );
     crate::ui_element(
         "view",
         Vec::new(),
-        *ACTIONS_STYLES,
+        actions_styles(),
         Vec::new(),
         vec![spacer, cancel, confirm],
     )

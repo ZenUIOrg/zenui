@@ -15,7 +15,7 @@ serde_json.workspace = true
 zenui-macro.workspace = true
 zenui-render = { workspace = true, features = ["full", "system-fonts"] }
 zenui-runtime.workspace = true
-zenui-ui.workspace = true
+zenui-ui = { workspace = true, features = ["all"] }
 
 [lints]
 workspace = true

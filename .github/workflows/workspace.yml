@@ -44,6 +44,7 @@ jobs:
               - 'src/**'
               - 'tests/**'
               - 'crates/**'
+              - 'registry/**'
               - 'templates/**'
               - '.github/workflows/**'
               - '.github/actions/**'
@@ -325,9 +326,18 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Clippy (zenui-style static default-off & zenui-render 3 presets)
+      - name: Clippy (zenui-style static default-off, vertical component isolation & zenui-render 3 presets)
         run: |
           cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
+          cargo clippy -p zenui-behavior --no-default-features --locked -- -D warnings
+          cargo clippy -p zenui-ui --no-default-features --features button --locked -- -D warnings
+          cargo clippy -p zenui-shadcn --no-default-features --features card --locked -- -D warnings
+          cargo clippy -p zenui-shadcn --no-default-features --features button --locked -- -D warnings
+          cargo clippy -p zenui --no-default-features --locked -- -D warnings
+          cargo clippy -p zenui --no-default-features --features shadcn-card --locked -- -D warnings
+          cargo clippy -p zenui --no-default-features --features shadcn-button --locked -- -D warnings
+          cargo clippy -p zenui --no-default-features --features ui-button --locked -- -D warnings
+          cargo clippy -p zenui-cli --no-default-features --locked -- -D warnings
           cargo clippy -p zenui-render --no-default-features --features minimal --lib --test preset_fail_closed --locked -- -D warnings
           cargo clippy -p zenui-render --no-default-features --features standard --lib --test preset_fail_closed --locked -- -D warnings
           cargo clippy -p zenui-render --no-default-features --features full --lib --test preset_fail_closed --locked -- -D warnings
@@ -381,7 +391,8 @@ jobs:
         run: |
           cargo doc --workspace --no-deps --locked
           cargo doc -p zenui-style --no-default-features --no-deps --locked
-          cargo doc -p zenui --no-deps --locked
+          cargo doc -p zenui --no-default-features --no-deps --locked
+          cargo doc -p zenui --features sdk-all --no-deps --locked
 
       # 全仓文档检查：链接、索引可达性、ADR/验收元数据、证据引用、
       # 架构表与注释引用。docs-only PR 也要跑，避免旧文档绕过检查。
@@ -544,12 +555,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Clippy (zenui-style static default-off & render/windows 3 presets)
+      - name: Clippy (zenui-style static default-off, vertical component isolation & render/windows 3 presets)
         run: |
           cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
-          cargo clippy -p zenui-render --no-default-features --features minimal --locked -- -D warnings
-          cargo clippy -p zenui-render --no-default-features --features standard --locked -- -D warnings
-          cargo clippy -p zenui-render --no-default-features --features full --locked -- -D warnings
+          cargo clippy -p zenui --no-default-features --locked -- -D warnings
+          cargo clippy -p zenui --no-default-features --features shadcn-button --locked -- -D warnings
+          cargo clippy -p zenui --no-default-features --features ui-button --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features minimal --lib --test preset_fail_closed --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features standard --lib --test preset_fail_closed --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features full --lib --test preset_fail_closed --locked -- -D warnings
           cargo clippy -p zenui-windows --no-default-features --features minimal --locked -- -D warnings
           cargo clippy -p zenui-windows --no-default-features --features standard --locked -- -D warnings
           cargo clippy -p zenui-windows --no-default-features --features full --locked -- -D warnings

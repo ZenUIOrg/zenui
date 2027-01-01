@@ -18,7 +18,9 @@ pub(crate) mod mount;
 mod options;
 pub(crate) mod styles;
 
-pub use options::{FieldContext, FieldControl, FieldFlag, FieldOptions, FieldSubmitHandler};
+#[allow(unused_imports)]
+pub(crate) use options::FieldFlag;
+pub use options::{FieldContext, FieldControl, FieldOptions, FieldSubmitHandler};
 
 use zenui_macro::component;
 #[allow(

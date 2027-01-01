@@ -1082,6 +1082,7 @@ impl PopoverController {
     }
 
     /// 受控模式下先从外部来源同步再读取打开状态；若同步通知期间被更内层请求抢占则返回 `None`。
+    #[allow(dead_code)]
     pub(crate) fn sync_and_is_open(&self) -> Option<bool> {
         let core_rc = self.controller.target()?;
         if !self.sync_from_source_unless_preempted(&core_rc) {

@@ -42,6 +42,7 @@ pub use group::{
     ToggleGroup, ToggleGroupContext, ToggleGroupContextBuilder, ToggleGroupController,
     ToggleGroupOrientation, ToggleGroupValue,
 };
+#[cfg(feature = "toolbar")]
 pub(crate) use standalone::toolbar_toggle_element;
 pub use standalone::{ToggleController, ToggleValue};
 

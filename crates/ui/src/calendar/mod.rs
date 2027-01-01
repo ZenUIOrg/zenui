@@ -27,6 +27,7 @@ mod tests;
 pub use options::{
     CalendarHandler, CalendarMonth, CalendarMonthHandler, CalendarOptions, CalendarValue,
 };
+#[allow(unused_imports)]
 pub(crate) use range::mount_range_calendar;
 pub use range::{DateRangeHandler, DateRangeValue, RangeCalendar, RangeCalendarOptions};
 

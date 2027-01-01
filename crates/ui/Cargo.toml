@@ -9,8 +9,179 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Internal ZenUI component layer, re-exported by the facade as zenui::ui"
 
+[features]
+default = []
+
+# 内部无环基础设施特性（外部通过具名组件特性启用）。
+_prop = []
+_change = ["_prop", "dep:zenui-behavior", "zenui-behavior/kernel-change"]
+_props = []
+_action-legacy = [
+    "_prop",
+    "dep:zenui-behavior",
+    "zenui-behavior/kernel",
+    "zenui-behavior/pressable",
+]
+_form-bridge = ["dep:zenui-behavior", "zenui-behavior/field"]
+_overlay-arrow = []
+_overlay-shell = ["dep:zenui-behavior", "zenui-behavior/popup"]
+
+# 零 `zenui-behavior` 依赖组件特性（独立编译零拉入 `zenui-behavior`）。
+button = ["_prop"]
+avatar = ["_prop"]
+image = ["_prop"]
+meter = ["_prop"]
+progress = ["_prop"]
+separator = []
+scroll-view = []
+visually-hidden = []
+drop-zone = ["_prop"]
+file-picker = ["_prop"]
+
+# 按最小行为子集垂直隔离的交互组件特性。
+announcer = [
+    "dep:zenui-behavior",
+    "zenui-behavior/announce",
+    "zenui-behavior/kernel-clock",
+]
+link = ["_action-legacy"]
+breadcrumb = ["_action-legacy", "link"]
+checkbox = ["_change", "zenui-behavior/kernel", "zenui-behavior/toggle"]
+switch = ["_change", "zenui-behavior/kernel", "zenui-behavior/toggle"]
+input = ["_change", "zenui-behavior/kernel"]
+radio = ["_change", "zenui-behavior/kernel", "zenui-behavior/roving"]
+slider = ["_change", "zenui-behavior/kernel"]
+toggle = ["_change", "zenui-behavior/kernel", "zenui-behavior/toggle-group"]
+native-select = [
+    "_change",
+    "_overlay-shell",
+    "zenui-behavior/kernel",
+    "zenui-behavior/roving",
+]
+disclosure = ["_props", "dep:zenui-behavior", "zenui-behavior/disclosure"]
+drag-reorder = ["_prop", "dep:zenui-behavior", "zenui-behavior/drag"]
+resizable-split = ["_prop", "dep:zenui-behavior", "zenui-behavior/drag"]
+calendar = [
+    "dep:zenui-behavior",
+    "zenui-behavior/kernel",
+    "zenui-behavior/locale",
+    "zenui-behavior/roving",
+    "zenui-behavior/selection",
+]
+listbox = [
+    "_prop",
+    "dep:zenui-behavior",
+    "zenui-behavior/kernel",
+    "zenui-behavior/roving",
+    "zenui-behavior/selection",
+]
+table = [
+    "_prop",
+    "dep:zenui-behavior",
+    "zenui-behavior/kernel",
+    "zenui-behavior/roving",
+    "zenui-behavior/selection",
+]
+data-grid = ["table", "zenui-behavior/drag"]
+tabs = ["_props", "dep:zenui-behavior", "zenui-behavior/tabs"]
+tree = [
+    "_props",
+    "dep:zenui-behavior",
+    "zenui-behavior/disclosure",
+    "zenui-behavior/roving",
+    "zenui-behavior/selection",
+]
+segmented = [
+    "_action-legacy",
+    "_props",
+    "zenui-behavior/roving",
+    "zenui-behavior/selection",
+]
+pagination = ["_action-legacy", "_prop"]
+toolbar = ["_action-legacy", "toggle", "zenui-behavior/roving"]
+field = ["_prop", "_form-bridge", "dep:zenui-behavior", "zenui-behavior/field"]
+form = ["_prop", "_form-bridge", "dep:zenui-behavior", "zenui-behavior/field"]
+text-field = ["field"]
+textarea = ["text-field"]
+search-input = ["_action-legacy", "text-field"]
+number-input = ["field", "zenui-behavior/locale"]
+time-picker = ["field", "zenui-behavior/locale"]
+dialog = ["_overlay-shell", "zenui-behavior/kernel"]
+sheet = ["_overlay-shell", "zenui-behavior/kernel"]
+menu = ["_overlay-shell", "zenui-behavior/menu"]
+popover = ["_overlay-shell", "_overlay-arrow", "zenui-behavior/kernel"]
+tooltip = ["_overlay-shell", "_overlay-arrow", "zenui-behavior/tooltip"]
+toast = ["dep:zenui-behavior", "zenui-behavior/toast"]
+overlay-host = ["dialog", "toast"]
+select = ["listbox", "_overlay-shell"]
+combobox = ["field", "listbox", "_overlay-shell"]
+autocomplete = ["combobox"]
+command-palette = ["field", "listbox", "_overlay-shell"]
+date-picker = ["calendar", "field", "popover"]
+date-range = ["date-picker"]
+
+# 暴露完整 `zenui::ui::behavior` 模块。
+behavior = ["dep:zenui-behavior", "zenui-behavior/all"]
+
+# 全部无样式原语与行为集合（供全量 SDK、测试与画廊使用）。
+all = [
+    "announcer",
+    "autocomplete",
+    "avatar",
+    "behavior",
+    "breadcrumb",
+    "button",
+    "calendar",
+    "checkbox",
+    "combobox",
+    "command-palette",
+    "data-grid",
+    "date-picker",
+    "date-range",
+    "dialog",
+    "disclosure",
+    "drag-reorder",
+    "drop-zone",
+    "field",
+    "file-picker",
+    "form",
+    "image",
+    "input",
+    "link",
+    "listbox",
+    "menu",
+    "meter",
+    "native-select",
+    "number-input",
+    "overlay-host",
+    "pagination",
+    "popover",
+    "progress",
+    "radio",
+    "resizable-split",
+    "scroll-view",
+    "search-input",
+    "segmented",
+    "select",
+    "separator",
+    "sheet",
+    "slider",
+    "switch",
+    "table",
+    "tabs",
+    "text-field",
+    "textarea",
+    "time-picker",
+    "toast",
+    "toggle",
+    "toolbar",
+    "tooltip",
+    "tree",
+    "visually-hidden",
+]
+
 [dependencies]
-zenui-behavior.workspace = true
+zenui-behavior = { workspace = true, optional = true }
 zenui-core.workspace = true
 zenui-macro.workspace = true
 zenui-presentation.workspace = true

@@ -173,7 +173,7 @@ pub fn Breadcrumb(
                     None => crate::ui_element(
                         "text",
                         Vec::new(),
-                        *CURRENT_STYLES,
+                        current_styles(),
                         Vec::new(),
                         vec![PlanNode::Text(Read::Static(item.label.clone()))],
                     ),
@@ -182,7 +182,7 @@ pub fn Breadcrumb(
             Slot::Ellipsis => children.push(crate::ui_element(
                 "text",
                 vec![semantic_label(Read::Static(options.overflow_label.clone()))],
-                *OVERFLOW_STYLES,
+                overflow_styles(),
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static(String::from("…")))],
             )),
@@ -224,18 +224,25 @@ fn visible_slots(len: usize, max_items: Option<usize>) -> Vec<Slot> {
 }
 
 fn root_styles(wrap: bool) -> &'static ::zenui_style::cascade::Sheet {
-    if wrap { *WRAP_STYLES } else { *NOWRAP_STYLES }
+    if wrap { wrap_styles() } else { nowrap_styles() }
 }
 
-static WRAP_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row flex-wrap items-center gap-1"));
-static NOWRAP_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center gap-1"));
-static CURRENT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-foreground font-medium"));
-static OVERFLOW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
-
+#[inline]
+fn wrap_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-row flex-wrap items-center gap-1")
+}
+#[inline]
+fn nowrap_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-row items-center gap-1")
+}
+#[inline]
+fn current_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-foreground font-medium")
+}
+#[inline]
+fn overflow_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-muted-foreground")
+}
 #[cfg(test)]
 mod tests {
     use super::{Slot, visible_slots};

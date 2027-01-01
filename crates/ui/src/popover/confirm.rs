@@ -21,29 +21,32 @@ use zenui_view::{PlanNode, on_click, semantic_label};
 use super::PopoverController;
 use super::mount::{PopoverSpec, mount_popover};
 
-static MESSAGE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-foreground"));
-static ACTIONS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row justify-between gap-2"));
-static CANCEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-2 py-1 rounded-sm bg-muted text-foreground border-0 hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring"
-        )
-    });
-static CONFIRM_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-2 py-1 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-ring"
-        )
-    });
-static CONFIRM_DANGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-2 py-1 rounded-sm bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover focus-visible:outline-2 focus-visible:outline-ring"
-        )
-    });
-
+#[inline]
+fn message_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-foreground")
+}
+#[inline]
+fn actions_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-row justify-between gap-2")
+}
+#[inline]
+fn cancel_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-2 py-1 rounded-sm bg-muted text-foreground border-0 hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring"
+    )
+}
+#[inline]
+fn confirm_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-2 py-1 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover focus-visible:outline-2 focus-visible:outline-ring"
+    )
+}
+#[inline]
+fn confirm_danger_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-2 py-1 rounded-sm bg-destructive text-primary-foreground border-0 hover:bg-destructive-hover focus-visible:outline-2 focus-visible:outline-ring"
+    )
+}
 /// 确认动作回调；确认按钮激活时调用一次。
 #[derive(Clone)]
 pub struct PopconfirmHandler(Rc<dyn Fn()>);
@@ -170,9 +173,9 @@ pub fn Popconfirm(
         let controller = controller.clone();
         let on_confirm = on_confirm.clone();
         let confirm_styles = if options.is_danger() {
-            *CONFIRM_DANGER_STYLES
+            confirm_danger_styles()
         } else {
-            *CONFIRM_STYLES
+            confirm_styles()
         };
         zenui_runtime::Children::from(move || {
             let close = controller.clone();
@@ -210,7 +213,7 @@ pub fn Popconfirm(
                     semantic_label(Read::Static(cancel_label.clone())),
                     on_click(cancel_click),
                 ],
-                *CANCEL_STYLES,
+                cancel_styles(),
                 Vec::new(),
                 vec![PlanNode::Text(Read::Static(cancel_label.clone()))],
             );
@@ -219,14 +222,14 @@ pub fn Popconfirm(
                     "text",
                     message_ref,
                     Vec::new(),
-                    *MESSAGE_STYLES,
+                    message_styles(),
                     Vec::new(),
                     vec![PlanNode::Text(Read::Static(message.clone()))],
                 ),
                 crate::ui_element(
                     "view",
                     Vec::new(),
-                    *ACTIONS_STYLES,
+                    actions_styles(),
                     Vec::new(),
                     vec![cancel, confirm],
                 ),

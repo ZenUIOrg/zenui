@@ -22,7 +22,7 @@ use zenui_ui::{
     ProgressLabel as UiProgressLabel, ProgressTrack as UiProgressTrack,
     ProgressValue as UiProgressValue,
 };
-use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr};
+use zenui_view::{Children, ClassInput, PartContext, PartRenderer, PlanNode, attr};
 
 /// `Progress` 根容器的编译期 nova 配方表（`Origin::Components`）。
 #[must_use]
@@ -113,9 +113,9 @@ pub fn Progress(
         children
     } else {
         Some(Children::from(move || -> MountResult<MountPlan> {
-            let mut nodes = Vec::new();
+            let mut plan = MountPlan::new(Vec::with_capacity(2));
             if let Some(children) = children {
-                nodes.extend(children.mount()?.into_nodes());
+                plan.push(PlanNode::Children(children));
             }
             let track: MountResult<MountPlan> = view! {
                 root = ::zenui_runtime;
@@ -123,8 +123,8 @@ pub fn Progress(
                     <ProgressIndicator value={track_ctx} />
                 </ProgressTrack>
             };
-            nodes.extend(track?.into_nodes());
-            Ok(MountPlan::new(nodes))
+            plan.append(track?);
+            Ok(plan)
         }))
     };
     view! {

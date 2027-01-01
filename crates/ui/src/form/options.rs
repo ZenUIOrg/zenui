@@ -7,7 +7,7 @@
 use std::fmt;
 use std::rc::Rc;
 
-use crate::field::FieldFlag;
+use crate::prop::FieldFlag;
 
 type FieldKeyCallback = dyn Fn(&[String]);
 

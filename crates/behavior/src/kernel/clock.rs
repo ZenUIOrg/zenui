@@ -25,7 +25,7 @@ pub trait Clock {
 /// 挂载到 runtime 的组件不使用它，而是由 [`zenui_runtime::MountCx::clock`]
 /// 注入 `RuntimeClock`。不依赖平台 API；`Instant` 在支持的宿主上单调。时钟
 /// 本身不调度帧或线程，只回答读数；适配器按
-/// [`BehaviorHost::next_timeout`](super::BehaviorHost::next_timeout) 决定何时
+/// `BehaviorHost::next_timeout` 决定何时
 /// 轮询。
 #[derive(Clone, Copy, Debug)]
 pub struct HostClock {
@@ -106,7 +106,7 @@ impl Clock for FakeClock {
 /// runtime 时钟句柄满足行为层 `Clock`：turn 内返回外层 turn 的固定读数。
 ///
 /// 组件适配器通过 [`zenui_runtime::MountCx::clock`] 取得句柄后交给
-/// [`BehaviorHost::mount`](super::BehaviorHost::mount)，不再自建
+/// `BehaviorHost::mount`，不再自建
 /// [`HostClock`]；同一 host 的计时器截止与事件载荷因此共用一个时间来源。
 impl Clock for zenui_runtime::RuntimeClock {
     fn now(&self) -> Duration {

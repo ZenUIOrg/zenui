@@ -10,7 +10,7 @@ rust-version.workspace = true
 description = "Interactive visible ZenUI component gallery"
 
 [dependencies]
-zenui.workspace = true
+zenui = { workspace = true, features = ["sdk-all"] }
 zenui-render = { workspace = true, features = ["full"] }
 
 [target.'cfg(windows)'.dependencies]

@@ -30,7 +30,7 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult, Once, Signal};
 
 use crate::field::{FieldFlag, FieldOptions};
-use crate::form::FormField;
+use crate::form_bridge::FormField;
 
 pub(crate) use mount::mount_textarea;
 

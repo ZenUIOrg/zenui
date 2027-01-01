@@ -28,6 +28,7 @@ mod edges;
 mod files;
 mod gate;
 mod metadata;
+mod shadcn_sync;
 #[cfg(feature = "shaders")]
 mod shaders;
 #[cfg(feature = "shaders")]
@@ -53,16 +54,18 @@ fn run() -> Result<(), String> {
         Some("size-report") => size_report::run(),
         Some("check-architecture") => check_architecture(),
         Some("check-docs") => docs::run(args.next().as_deref() == Some("--warn")),
+        Some("generate-shadcn") => shadcn_sync::generate(),
+        Some("check-shadcn-sync") => shadcn_sync::check_command(),
         Some("build-shaders") => run_build_shaders(),
         Some("check-shaders") => {
             let verify_dxc = args.any(|arg| arg == "--verify-dxc");
             run_check_shaders(verify_dxc)
         }
         Some(other) => Err(format!(
-            "未知命令 `{other}`；可用命令：gate、binary-size、size-report、check-architecture、check-docs、build-shaders、check-shaders"
+            "未知命令 `{other}`；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、build-shaders、check-shaders"
         )),
         None => Err(
-            "缺少命令；可用命令：gate、binary-size、size-report、check-architecture、check-docs、build-shaders、check-shaders"
+            "缺少命令；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、build-shaders、check-shaders"
                 .to_owned(),
         ),
     }
@@ -135,6 +138,11 @@ pub(crate) fn check_architecture() -> Result<(), String> {
         println!("  {line}");
     }
     failures.extend(violations);
+
+    match shadcn_sync::check(&workspace) {
+        Ok(note) => println!("{note}"),
+        Err(violations) => failures.extend(violations),
+    }
 
     match consumer::check(&workspace) {
         Ok(notes) => {

@@ -214,26 +214,32 @@ impl TableColumn {
         &self.key
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn is_sortable(&self) -> bool {
         self.sortable
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn is_resizable(&self) -> bool {
         self.resizable
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn is_editable(&self) -> bool {
         self.editable
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn pin_side(&self) -> TableColumnPin {
         self.pin
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn min_width_limit(&self) -> Option<Length> {
         self.min_width
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn max_width_limit(&self) -> Option<Length> {
         self.max_width
     }

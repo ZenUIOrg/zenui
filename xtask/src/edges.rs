@@ -141,7 +141,8 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "zenui-runtime",
         ],
     ),
-    ("xtask", &["zenui-gpu"]),
+    ("zenui-cli", &["zenui-css", "zenui-style", "zenui-tailwind"]),
+    ("xtask", &["zenui-cli", "zenui-gpu"]),
 ];
 
 /// 独立 DX12 后端 `zenui-dx12` 允许启用的最小 `windows` crate 特性白名单（ADR-0095）。

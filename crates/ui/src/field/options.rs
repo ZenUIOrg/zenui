@@ -8,81 +8,11 @@ use std::fmt;
 use std::rc::Rc;
 
 use zenui_behavior::field::FieldPoliteness;
-use zenui_runtime::{ElementRef, Memo, MountPlan, MountResult, Once, Read, Signal};
+use zenui_runtime::{ElementRef, Memo, MountPlan, MountResult, Read};
 
-use crate::form::FormField;
-
-/// 字段布尔事实的响应式来源。
-///
-/// `required`、`invalid`、`read-only`、`disabled` 与 `filled` 接受静态
-/// `bool`、`Once<bool>`、`Signal<bool>`、`Memo<bool>` 或类型擦除的
-/// `Read<bool>`。`Signal`、`Memo` 与动态 `Read` 均保留响应式更新，读取失败
-/// 按“收紧”处理：禁用与只读按真，必填与校验失败按假，已填写按真。
-#[derive(Clone)]
-pub enum FieldFlag {
-    /// 静态值或显式一次快照。
-    Static(bool),
-    /// 响应式 signal。
-    Signal(Signal<bool>),
-    /// 响应式 memo。
-    Memo(Memo<bool>),
-    /// 类型擦除读源；按响应式追踪语义读取。
-    Read(Read<bool>),
-}
-
-impl FieldFlag {
-    /// 当前值；读取失败时返回 `unknown`。
-    pub(crate) fn value_or(&self, unknown: bool) -> bool {
-        match self {
-            Self::Static(value) => *value,
-            Self::Signal(signal) => signal.try_get().unwrap_or(unknown),
-            Self::Memo(memo) => memo.try_get().unwrap_or(unknown),
-            Self::Read(read) => read.read_tracked().unwrap_or(unknown),
-        }
-    }
-}
-
-impl Default for FieldFlag {
-    fn default() -> Self {
-        Self::Static(false)
-    }
-}
-
-impl fmt::Debug for FieldFlag {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("FieldFlag")
-    }
-}
-
-impl From<bool> for FieldFlag {
-    fn from(value: bool) -> Self {
-        Self::Static(value)
-    }
-}
-
-impl From<Once<bool>> for FieldFlag {
-    fn from(value: Once<bool>) -> Self {
-        Self::Static(value.into_inner())
-    }
-}
-
-impl From<Signal<bool>> for FieldFlag {
-    fn from(value: Signal<bool>) -> Self {
-        Self::Signal(value)
-    }
-}
-
-impl From<Memo<bool>> for FieldFlag {
-    fn from(value: Memo<bool>) -> Self {
-        Self::Memo(value)
-    }
-}
-
-impl From<Read<bool>> for FieldFlag {
-    fn from(value: Read<bool>) -> Self {
-        Self::Read(value)
-    }
-}
+use crate::form_bridge::FormField;
+#[allow(unused_imports)]
+pub use crate::prop::FieldFlag;
 
 /// 单字段提交回调。
 ///
@@ -413,16 +343,19 @@ impl FieldContext {
         self.access_key
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn invalid_memo(&self) -> Memo<bool> {
         self.invalid
     }
 
     /// 禁用状态；组合控件在自己的派生 memo 里保持响应式。
+    #[allow(dead_code)]
     pub(crate) const fn disabled_memo(&self) -> Memo<bool> {
         self.disabled
     }
 
     /// 只读状态；组合控件在自己的派生 memo 里保持响应式。
+    #[allow(dead_code)]
     pub(crate) const fn read_only_memo(&self) -> Memo<bool> {
         self.read_only
     }

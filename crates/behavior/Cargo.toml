@@ -9,6 +9,68 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Internal ZenUI behavior layer: state machines, typed commands and injected clock"
 
+[features]
+default = []
+# 内核细粒度叶子特性：打破 `announce <-> kernel/action` 循环，让纯 `announce` 或
+# 仅使用 `ChangeDetails`/`Controller` 的原语零耦合引入。
+kernel-clock = []
+kernel-change = []
+kernel-controller = ["kernel-change"]
+kernel = ["kernel-clock", "kernel-change", "kernel-controller"]
+announce = ["kernel-clock"]
+kernel-action = ["announce", "kernel-change", "kernel-clock", "kernel-controller"]
+locale = []
+
+# 1:1 逐行为模块垂直隔离特性（严格无环 DAG）。
+carousel = ["kernel-change", "roving"]
+disclosure = ["kernel"]
+drag = ["kernel"]
+drawer = ["kernel-change"]
+field = ["kernel"]
+menu = ["kernel", "roving"]
+menubar = ["kernel-change", "roving"]
+navigation-menu = ["kernel-change"]
+otp-input = ["kernel-change"]
+popup = ["kernel"]
+pressable = ["kernel"]
+radio = ["kernel", "roving", "selection"]
+roving = ["kernel"]
+selection = ["roving"]
+shortcuts = ["popup"]
+tabs = ["kernel", "roving", "selection"]
+toast = ["kernel"]
+toggle = ["kernel"]
+toggle-group = ["kernel-change", "roving"]
+tooltip = ["kernel", "popup"]
+
+# 完整行为集合（供测试、画廊与全量 SDK 汇总使用）。
+all = [
+    "announce",
+    "carousel",
+    "disclosure",
+    "drag",
+    "drawer",
+    "field",
+    "kernel",
+    "kernel-action",
+    "locale",
+    "menu",
+    "menubar",
+    "navigation-menu",
+    "otp-input",
+    "popup",
+    "pressable",
+    "radio",
+    "roving",
+    "selection",
+    "shortcuts",
+    "tabs",
+    "toast",
+    "toggle",
+    "toggle-group",
+    "tooltip",
+]
+
 [dependencies]
 zenui-core.workspace = true
 zenui-presentation.workspace = true
@@ -22,3 +84,58 @@ zenui-macro.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "disclosure"
+path = "tests/disclosure/main.rs"
+required-features = ["disclosure"]
+
+[[test]]
+name = "drag"
+path = "tests/drag/main.rs"
+required-features = ["drag"]
+
+[[test]]
+name = "kernel"
+path = "tests/kernel/main.rs"
+required-features = ["kernel", "kernel-action", "announce", "field", "pressable"]
+
+[[test]]
+name = "locale"
+path = "tests/locale/main.rs"
+required-features = ["locale"]
+
+[[test]]
+name = "menu"
+path = "tests/menu/main.rs"
+required-features = ["menu", "popup"]
+
+[[test]]
+name = "popup"
+path = "tests/popup/main.rs"
+required-features = ["popup", "shortcuts"]
+
+[[test]]
+name = "roving"
+path = "tests/roving/main.rs"
+required-features = ["roving"]
+
+[[test]]
+name = "selection"
+path = "tests/selection/main.rs"
+required-features = ["selection"]
+
+[[test]]
+name = "tabs"
+path = "tests/tabs/main.rs"
+required-features = ["tabs"]
+
+[[test]]
+name = "toast"
+path = "tests/toast/main.rs"
+required-features = ["toast"]
+
+[[test]]
+name = "tooltip"
+path = "tests/tooltip/main.rs"
+required-features = ["tooltip"]

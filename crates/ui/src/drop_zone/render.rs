@@ -10,23 +10,23 @@ use zenui_view::{PlanNode, keyed_attr, semantic_label, semantic_relation, semant
 
 use super::controller::DropZoneController;
 
-static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col items-center justify-center gap-1 p-6 bg-surface text-foreground border border-border rounded-md hover:bg-muted data-drag-over:border-primary data-drag-over:bg-muted"
-        )
-    });
-static LABEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm font-semibold"));
-static DESCRIPTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
-static STATUS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-xs text-muted-foreground"));
-
-/// 根节点的 class 声明；内部测试用它断言悬停与拖放悬停样式。
-#[cfg(test)]
+#[inline]
 pub(crate) fn root_styles() -> &'static ::zenui_style::cascade::Sheet {
-    *ROOT_STYLES
+    crate::ui_recipe!(
+        "flex flex-col items-center justify-center gap-1 p-6 bg-surface text-foreground border border-border rounded-md hover:bg-muted data-drag-over:border-primary data-drag-over:bg-muted"
+    )
+}
+#[inline]
+fn label_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm font-semibold")
+}
+#[inline]
+fn description_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-muted-foreground")
+}
+#[inline]
+fn status_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-xs text-muted-foreground")
 }
 
 /// 构造拖放区域的完整挂载计划。
@@ -47,7 +47,7 @@ pub(crate) fn root(
     children.push(crate::ui_element(
         "text",
         vec![hit_transparent()],
-        *LABEL_STYLES,
+        label_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(label.clone()))],
     ));
@@ -56,7 +56,7 @@ pub(crate) fn root(
             "text",
             description_ref,
             vec![hit_transparent()],
-            *DESCRIPTION_STYLES,
+            description_styles(),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(description))],
         ));
@@ -69,7 +69,7 @@ pub(crate) fn root(
                 Ok(MountPlan::new(vec![crate::ui_element(
                     "text",
                     vec![semantic_role(Role::Status), hit_transparent()],
-                    *STATUS_STYLES,
+                    status_styles(),
                     Vec::new(),
                     vec![PlanNode::Text(message.clone())],
                 )]))
@@ -86,7 +86,7 @@ pub(crate) fn root(
     Ok(crate::ui_element(
         "view",
         attrs,
-        *ROOT_STYLES,
+        root_styles(),
         Vec::new(),
         children,
     ))

@@ -115,6 +115,18 @@ mod tests {
         .style;
         assert!((size_px(overridden.layout.width) - 24.0).abs() < 0.05);
         assert!((size_px(overridden.layout.height) - 24.0).abs() < 0.05);
+    }
+
+    #[cfg(feature = "button")]
+    #[test]
+    fn spinner_inside_xs_button_scales_down_to_12px() {
+        let mut env = Environment::new();
+        env.theme_vars = Arc::new(Theme::light().to_cascade_theme_vars());
+        let set = Compose::run(ComposeInput::new().with_recipe(spinner_recipe())).unwrap();
+        let mut facts = NodeFacts::new("icon").with_attr("data-slot", "spinner");
+        for &tok in spinner_recipe().tokens().unwrap_or(&[]) {
+            facts = facts.with_class(tok);
+        }
 
         // 嵌入 ButtonSize::Xs 时应随父级 [&_icon:not([class*='size-'])]:size-3 自动缩为 12×12。
         let [btn_base, btn_var, btn_xs] =

@@ -8,6 +8,7 @@
 use zenui_runtime::{Memo, Read, Signal, memo};
 
 /// 一个布尔呈现状态：非受控镜像或受控派生。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum BoolSource {
     /// 组件持有的镜像；行为提交后由适配器写回。
@@ -16,6 +17,7 @@ pub(crate) enum BoolSource {
     Memo(Memo<bool>),
 }
 
+#[allow(dead_code)]
 impl BoolSource {
     /// 非受控镜像。
     pub(crate) const fn signal(value: Signal<bool>) -> Self {

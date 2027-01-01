@@ -9,11 +9,78 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Internal ZenUI skin layer for shadcn ui-sdk, re-exported by the facade as zenui::shadcn"
 
+[features]
+default = []
+
+# 纯结构皮肤部件（零 `zenui-ui`、零 `zenui-behavior` 依赖）。
+alert = []
+aspect-ratio = []
+badge = []
+card = []
+empty = []
+kbd = []
+label = []
+marker = []
+skeleton = []
+spinner = []
+
+# 仅依赖零行为 `zenui-ui` 原语的皮肤部件（零 `zenui-behavior` 依赖）。
+avatar = ["dep:zenui-ui", "zenui-ui/avatar"]
+button = ["dep:zenui-ui", "zenui-ui/button"]
+button-group = ["separator"]
+field = ["label", "separator", "dep:zenui-ui", "zenui-ui/_prop"]
+item = ["separator"]
+progress = ["dep:zenui-ui", "zenui-ui/progress"]
+separator = ["dep:zenui-ui", "zenui-ui/separator"]
+
+# 按最小垂直行为切片委托 `zenui-ui` 的交互皮肤部件。
+checkbox = ["dep:zenui-ui", "zenui-ui/checkbox"]
+input = ["dep:zenui-ui", "zenui-ui/input"]
+input-group = ["button", "input", "textarea"]
+native-select = ["dep:zenui-ui", "zenui-ui/native-select"]
+radio-group = ["dep:zenui-ui", "zenui-ui/radio"]
+slider = ["dep:zenui-ui", "zenui-ui/slider"]
+switch = ["dep:zenui-ui", "zenui-ui/switch"]
+textarea = ["dep:zenui-ui", "zenui-ui/input"]
+toggle = ["dep:zenui-ui", "zenui-ui/toggle"]
+toggle-group = ["toggle"]
+
+# 全部 27 个 shadcn 皮肤部件（供全量 SDK、画廊与集成测试使用）。
+all = [
+    "alert",
+    "aspect-ratio",
+    "avatar",
+    "badge",
+    "button",
+    "button-group",
+    "card",
+    "checkbox",
+    "empty",
+    "field",
+    "input",
+    "input-group",
+    "item",
+    "kbd",
+    "label",
+    "marker",
+    "native-select",
+    "progress",
+    "radio-group",
+    "separator",
+    "skeleton",
+    "slider",
+    "spinner",
+    "switch",
+    "textarea",
+    "toggle",
+    "toggle-group",
+]
+
 [dependencies]
 zenui-macro.workspace = true
 zenui-runtime.workspace = true
 zenui-style.workspace = true
-zenui-ui.workspace = true
+zenui-ui = { workspace = true, optional = true }
 zenui-view.workspace = true
 
 [lints]

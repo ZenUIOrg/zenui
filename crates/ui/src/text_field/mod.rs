@@ -24,8 +24,9 @@ use zenui_macro::component;
 use zenui_runtime::{MountPlan, MountResult, Once, Signal};
 
 use crate::field::{FieldFlag, FieldOptions};
-use crate::form::FormField;
+use crate::form_bridge::FormField;
 
+#[allow(unused_imports)]
 pub(crate) use mount::{
     ControlDecorator, TextInputMode, TextInputSpec, mount_text_field, mount_text_input,
 };

@@ -1,20 +1,28 @@
-//! 最小公共 SDK consumer。
+//! 三模式公共 SDK 纵向隔离 consumer 校验。
 //!
-//! 在 target 目录内生成一个独立 workspace，只声明 `zenui` path 依赖，编译
-//! canonical path 与 `view!` 的最小程序；随后读取它自己的依赖树，确认没有
-//! 直接内部 crate，也没有 gpu/dx12/render/host/windows 进入 headless 依赖图。
+//! 在 target 目录内生成三份独立最小 workspace（共享同一 `minimal-consumer-target` 构建缓存），
+//! 分别验证垂直组件隔离与单源注册表（ADR-0105）的三条硬隔离不变量：
+//! 1. **Mode 0（裸 `zenui`，`default = []`）**：只编译核心 `Runtime`/`view!`/`RowStoreQuery`，
+//!    目标依赖树零 `zenui-ui`、零 `zenui-shadcn`、零 `zenui-behavior`、零 `zenui-css-parse`/
+//!    `zenui-css`/`zenui-tailwind`、零 GPU/render/host/windows；
+//! 2. **Mode A（1:1 托管 Cargo Feature：`shadcn-button` + `shadcn-label`）**：挂载
+//!    `zenui::shadcn::{Button, Label}`，断言 `zenui-shadcn` 仅开启 `button`/`label`（绝不含
+//!    `card`/`all`）、`zenui-ui` 仅开启 `_prop`/`button`，且 **`zenui-behavior` 彻底缺席**；
+//! 3. **Mode B（`zenui add button --style maia` 源码拷贝模式：`ui-button`）**：直接调用
+//!    `zenui_cli::add::add_components` 生成本地拥有的 `components::ui::button::Button` 并完成
+//!    编译，断言 **`zenui-shadcn` 与 `zenui-behavior` 双双彻底缺席**。
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use zenui_cli::add::{AddOptions, add_components};
+
 use crate::metadata::Workspace;
 
-/// 只使用 facade 的公开入口；编译失败即表示规范路径或依赖边界被破坏。
-const SOURCE: &str = r#"//! 最小公共 SDK consumer：只依赖 `zenui`。
-//!
-//! `zenui::model`、`zenui::style`、`zenui::view`、`zenui::presentation` 与
-//! `zenui::prelude` 是应用可见的规范入口；本文件不引用实现 crate 的路径。
+/// Mode 0（裸 `zenui`）：只使用 facade 核心契约与宏，零组件/皮肤/行为依赖。
+const BARE_SOURCE: &str = r#"//! 裸 `zenui` consumer：验证 `default = []` 下零组件/皮肤/行为拉入。
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -23,10 +31,8 @@ const SOURCE: &str = r#"//! 最小公共 SDK consumer：只依赖 `zenui`。
 )]
 
 use zenui::prelude::*;
-use zenui::shadcn::Label;
-use zenui::ui::Button;
 
-/// 引用四个契约模块与 facade 根的类型，验证路径仍然解析。
+/// 引用四个契约模块与 facade 根的类型，验证规范路径仍然解析。
 pub fn canonical_paths() {
     #[derive(Clone)]
     struct ConsumerRow;
@@ -47,21 +53,9 @@ pub fn canonical_paths() {
     let _length: zenui::style::Length = zenui::style::px(1.0);
     let _plan: Option<zenui::view::MountPlan> = None;
     let _snapshot: Option<zenui::presentation::PresentationSnapshot> = None;
-    // 行为层只经 facade 暴露；当前没有导出项，路径解析本身就是契约。
-    use zenui::ui::behavior as _;
 }
 
-/// 组件层与皮肤层只经 facade 进入 consumer，同时证明 `zenui::ui` 与 `zenui::shadcn` 两条公共路径。
-pub fn ui_component() -> MountResult<MountPlan> {
-    view! {
-        <view>
-            <Label>"shadcn"</Label>
-            <Button>"ui"</Button>
-        </view>
-    }
-}
-
-/// 一个最小组件：`view!` 的展开只生成 facade 契约路径。
+/// 最小组件：`view!` 的展开只生成 facade 契约路径。
 #[component]
 pub fn Counter() -> MountResult<MountPlan> {
     let count = signal(0u32);
@@ -87,6 +81,68 @@ pub fn runtime() -> Runtime {
 }
 "#;
 
+/// Mode A（1:1 托管特性）：只启用 `shadcn-button` + `shadcn-label`。
+const MODE_A_SOURCE: &str = r#"//! Mode A consumer：仅启用 `shadcn-button` 与 `shadcn-label`，零 `zenui-behavior`、零 `Card`。
+
+#![forbid(unsafe_code)]
+#![allow(
+    unused_braces,
+    reason = "{} is the intentionally supported event-expression syntax"
+)]
+
+use zenui::prelude::*;
+use zenui::shadcn::{Button, ButtonSize, ButtonVariant, Label};
+
+pub fn managed_shadcn_button() -> MountResult<MountPlan> {
+    view! {
+        <view class="flex items-center gap-2">
+            <Label>"Action"</Label>
+            <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>"Save"</Button>
+        </view>
+    }
+}
+"#;
+
+/// Mode B（拷贝模式）：挂载由 `zenui add button --style maia` 生成的本地组件，仅启用 `ui-button`。
+const MODE_B_SOURCE: &str = r#"//! Mode B consumer：使用拷贝生成的本地 Maia `Button`，零 `zenui-shadcn`、零 `zenui-behavior`。
+
+#![forbid(unsafe_code)]
+#![allow(
+    unused_braces,
+    reason = "{} is the intentionally supported event-expression syntax"
+)]
+
+pub mod components;
+
+use components::ui::button::{Button, ButtonSize, ButtonVariant};
+use zenui::prelude::*;
+
+pub fn owned_copy_in_button() -> MountResult<MountPlan> {
+    view! {
+        <Button variant={ButtonVariant::Default} size={ButtonSize::Default}>
+            "Owned Maia Button"
+        </Button>
+    }
+}
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsumerMode {
+    Bare,
+    ManagedShadcnButton,
+    CopyInUiButton,
+}
+
+impl ConsumerMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Bare => "裸 zenui（default = []）",
+            Self::ManagedShadcnButton => "Mode A（shadcn-button + shadcn-label）",
+            Self::CopyInUiButton => "Mode B（zenui add button --style maia + ui-button）",
+        }
+    }
+}
+
 pub fn check(workspace: &Workspace) -> Result<Vec<String>, Vec<String>> {
     let base = workspace
         .target_directory
@@ -106,7 +162,6 @@ pub fn check(workspace: &Workspace) -> Result<Vec<String>, Vec<String>> {
 }
 
 fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
-    let mut violations = Vec::new();
     if let Err(error) = fs::remove_dir_all(base)
         && error.kind() != std::io::ErrorKind::NotFound
     {
@@ -115,66 +170,188 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
             base.display()
         )]);
     }
-    let source_dir = base.join("src");
-    if let Err(error) = fs::create_dir_all(&source_dir) {
-        return Err(vec![format!(
-            "无法创建临时 consumer 目录 {}：{error}",
-            source_dir.display()
-        )]);
-    }
-    let facade = workspace.root.join("crates").join("zenui");
-    let manifest = base.join("Cargo.toml");
-    let manifest_text = format!(
-        "[package]\nname = \"zenui-minimal-consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nzenui = {{ path = \"{}\" }}\n\n[workspace]\n",
-        facade.to_string_lossy().replace('\\', "/")
-    );
-    if let Err(error) = fs::write(&manifest, manifest_text) {
-        return Err(vec![format!("无法写入 {}：{error}", manifest.display())]);
-    }
-    if let Err(error) = fs::write(source_dir.join("lib.rs"), SOURCE) {
-        return Err(vec![format!("无法写入最小 consumer 源码：{error}")]);
-    }
 
     let target = base
         .parent()
         .expect("consumer directory has a parent")
         .join("minimal-consumer-target");
+    let facade_path = workspace
+        .root
+        .join("crates")
+        .join("zenui")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let mut violations = Vec::new();
+
+    // 1. Mode 0: 裸 zenui（default = []）
+    check_mode_crate(
+        &base.join("mode-bare"),
+        "zenui-consumer-bare",
+        &facade_path,
+        &[],
+        BARE_SOURCE,
+        None,
+        &target,
+        ConsumerMode::Bare,
+        &mut violations,
+    );
+
+    // 2. Mode A: 1:1 托管特性（shadcn-button + shadcn-label）
+    check_mode_crate(
+        &base.join("mode-a-managed"),
+        "zenui-consumer-mode-a",
+        &facade_path,
+        &["shadcn-button", "shadcn-label"],
+        MODE_A_SOURCE,
+        None,
+        &target,
+        ConsumerMode::ManagedShadcnButton,
+        &mut violations,
+    );
+
+    // 3. Mode B: `zenui add button --style maia` 源码拷贝模式（仅 ui-button，零 zenui-shadcn）
+    let mode_b_dir = base.join("mode-b-copyin");
+    let ui_out = mode_b_dir.join("src").join("components").join("ui");
+    let copy_report = add_components(&AddOptions {
+        registry_dir: workspace.root.join("registry"),
+        out_dir: ui_out,
+        style: "maia".to_owned(),
+        components: vec!["button".to_owned()],
+        dry_run: false,
+        overwrite: true,
+        validate_css: false,
+    });
+    match copy_report {
+        Ok(report) => {
+            let feats: Vec<&str> = report.ui_features.iter().map(String::as_str).collect();
+            if feats != ["ui-button"] {
+                violations.push(format!(
+                    "Mode B：`zenui add button --style maia` 应仅要求 [\"ui-button\"]，实际为 {feats:?}"
+                ));
+            }
+            check_mode_crate(
+                &mode_b_dir,
+                "zenui-consumer-mode-b",
+                &facade_path,
+                &feats,
+                MODE_B_SOURCE,
+                Some("pub mod ui;\n"),
+                &target,
+                ConsumerMode::CopyInUiButton,
+                &mut violations,
+            );
+        }
+        Err(err) => violations.push(format!("Mode B 生成拷贝组件失败：{err}")),
+    }
+
+    if violations.is_empty() {
+        Ok(vec![
+            "三模式最小 consumer 全部通过：Bare 零 ui/shadcn/behavior；Mode A（shadcn-button + shadcn-label）零 behavior/card；Mode B（zenui add button --style maia + ui-button）零 shadcn/behavior；全部不含 gpu/render/host/windows/css-parse/tailwind"
+                .to_owned(),
+        ])
+    } else {
+        Err(violations)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_mode_crate(
+    dir: &Path,
+    pkg_name: &str,
+    facade_path: &str,
+    features: &[&str],
+    lib_source: &str,
+    components_mod: Option<&str>,
+    target: &Path,
+    mode: ConsumerMode,
+    violations: &mut Vec<String>,
+) {
+    let src_dir = dir.join("src");
+    if let Err(error) = fs::create_dir_all(&src_dir) {
+        violations.push(format!(
+            "{}：无法创建目录 {}：{error}",
+            mode.label(),
+            src_dir.display()
+        ));
+        return;
+    }
+    if let Some(comp_mod) = components_mod {
+        let comp_dir = src_dir.join("components");
+        if let Err(error) = fs::create_dir_all(&comp_dir)
+            .and_then(|()| fs::write(comp_dir.join("mod.rs"), comp_mod))
+        {
+            violations.push(format!(
+                "{}：无法写入 components/mod.rs：{error}",
+                mode.label()
+            ));
+            return;
+        }
+    }
+
+    let features_clause = if features.is_empty() {
+        String::new()
+    } else {
+        let quoted: Vec<String> = features.iter().map(|f| format!("\"{f}\"")).collect();
+        format!(", features = [{}]", quoted.join(", "))
+    };
+    let manifest = dir.join("Cargo.toml");
+    let manifest_text = format!(
+        "[package]\nname = \"{pkg_name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nzenui = {{ path = \"{facade_path}\", default-features = false{features_clause} }}\n\n[workspace]\n"
+    );
+    if let Err(error) = fs::write(&manifest, manifest_text) {
+        violations.push(format!(
+            "{}：无法写入 {}：{error}",
+            mode.label(),
+            manifest.display()
+        ));
+        return;
+    }
+    if let Err(error) = fs::write(src_dir.join("lib.rs"), lib_source) {
+        violations.push(format!("{}：无法写入 lib.rs：{error}", mode.label()));
+        return;
+    }
+
     let status = Command::new(env!("CARGO"))
         .args(["check", "--quiet", "--manifest-path"])
         .arg(&manifest)
         .arg("--target-dir")
-        .arg(&target)
+        .arg(target)
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_PROFILE_DEV_DEBUG", "0")
         .status();
     match status {
         Ok(status) if status.success() => {}
-        Ok(status) => violations.push(format!("最小 consumer 编译失败（{status}）")),
-        Err(error) => violations.push(format!("无法运行最小 consumer 的 cargo check：{error}")),
-    }
-    if !violations.is_empty() {
-        return Err(violations);
+        Ok(status) => {
+            violations.push(format!("{} 编译失败（{status}）", mode.label()));
+            return;
+        }
+        Err(error) => {
+            violations.push(format!("{} 无法运行 cargo check：{error}", mode.label()));
+            return;
+        }
     }
 
     let output = Command::new(env!("CARGO"))
         .args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(&manifest)
         .output();
-    let output = match output {
-        Ok(output) if output.status.success() => output,
-        Ok(output) => {
-            return Err(vec![format!(
-                "最小 consumer 的 cargo metadata 失败：{}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )]);
+    match output {
+        Ok(output) if output.status.success() => {
+            match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                Ok(metadata) => check_tree(&metadata, mode, violations),
+                Err(error) => {
+                    violations.push(format!("{} 无法解析 metadata：{error}", mode.label()))
+                }
+            }
         }
-        Err(error) => return Err(vec![format!("无法运行 cargo metadata：{error}")]),
-    };
-    let metadata: serde_json::Value = match serde_json::from_slice(&output.stdout) {
-        Ok(metadata) => metadata,
-        Err(error) => return Err(vec![format!("无法解析最小 consumer 的 metadata：{error}")]),
-    };
-    check_tree(&metadata, &mut violations);
+        Ok(output) => violations.push(format!(
+            "{} 的 cargo metadata 失败：{}",
+            mode.label(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => violations.push(format!("{} 无法运行 cargo metadata：{error}", mode.label())),
+    }
 
     let tree_output = Command::new(env!("CARGO"))
         .args(["tree", "--manifest-path"])
@@ -191,28 +368,18 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
     match tree_output {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            check_target_tree(&stdout, &mut violations);
+            check_target_tree(&stdout, mode, violations);
         }
-        Ok(output) => {
-            return Err(vec![format!(
-                "最小 consumer 的 cargo tree 失败：{}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )]);
-        }
-        Err(error) => return Err(vec![format!("无法运行 cargo tree：{error}")]),
-    }
-
-    if violations.is_empty() {
-        Ok(vec![
-            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-metal / zenui-vulkan / zenui-render / zenui-host / zenui-windows；目标侧不含 zenui-css-parse / zenui-css / zenui-tailwind 且 zenui-style 未开启 runtime-css / cssom-trace / blob-encode / enforce-render-caps"
-                .to_owned(),
-        ])
-    } else {
-        Err(violations)
+        Ok(output) => violations.push(format!(
+            "{} 的 cargo tree 失败：{}",
+            mode.label(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Err(error) => violations.push(format!("{} 无法运行 cargo tree：{error}", mode.label())),
     }
 }
 
-fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
+fn check_tree(metadata: &serde_json::Value, mode: ConsumerMode, violations: &mut Vec<String>) {
     let names: Vec<&str> = metadata["packages"]
         .as_array()
         .map(|packages| {
@@ -223,7 +390,7 @@ fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
         })
         .unwrap_or_default();
     if !names.contains(&"zenui") {
-        violations.push("最小 consumer 的依赖树里没有 zenui".to_owned());
+        violations.push(format!("{} 的依赖树里没有 zenui", mode.label()));
     }
     for forbidden in [
         "zenui-gpu",
@@ -236,19 +403,20 @@ fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
     ] {
         if names.contains(&forbidden) {
             violations.push(format!(
-                "最小 consumer 的 headless 依赖树包含 {forbidden}；facade 不得链接它"
+                "{} 的 headless 依赖树包含 {forbidden}；facade 不得链接它",
+                mode.label()
             ));
         }
     }
     let Some(root) = metadata["resolve"]["root"].as_str() else {
-        violations.push("最小 consumer 的 metadata 缺少 resolve.root".to_owned());
+        violations.push(format!("{} 的 metadata 缺少 resolve.root", mode.label()));
         return;
     };
     let Some(node) = metadata["resolve"]["nodes"]
         .as_array()
         .and_then(|nodes| nodes.iter().find(|node| node["id"].as_str() == Some(root)))
     else {
-        violations.push("最小 consumer 的 metadata 缺少根节点".to_owned());
+        violations.push(format!("{} 的 metadata 缺少根节点", mode.label()));
         return;
     };
     let direct: Vec<&str> = node["deps"]
@@ -261,17 +429,25 @@ fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
         .unwrap_or_default();
     if direct != ["zenui"] {
         violations.push(format!(
-            "最小 consumer 的直接依赖必须只有 zenui，实际为 {direct:?}"
+            "{} 的直接依赖必须只有 zenui，实际为 {direct:?}",
+            mode.label()
         ));
     }
 }
 
-/// 校验最小静态 consumer 的目标侧（不含 proc-macro 宿主侧）依赖树：
-/// 禁止 `zenui-css-parse` / `zenui-css` / `zenui-tailwind` 进入默认目标二进制，
-/// 且 `zenui-style` 不得开启 `runtime-css` / `cssom-trace` / `blob-encode`。
-fn check_target_tree(tree_stdout: &str, violations: &mut Vec<String>) {
+/// 校验目标侧（不含 proc-macro 宿主侧）依赖树：
+/// - 所有模式禁止 `zenui-css-parse` / `zenui-css` / `zenui-tailwind`，且 `zenui-style` 不得开启
+///   `runtime-css` / `cssom-trace` / `blob-encode` / `enforce-render-caps`；
+/// - `Bare`：禁止 `zenui-ui`、`zenui-shadcn` 与 `zenui-behavior`；
+/// - `ManagedShadcnButton`：禁止 `zenui-behavior`，且 `zenui-shadcn` 不得激活 `card`/`all`、
+///   `zenui-ui` 仅激活 `_prop`/`button`；
+/// - `CopyInUiButton`：禁止 `zenui-shadcn` 与 `zenui-behavior`，且 `zenui-ui` 仅激活 `_prop`/`button`。
+fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec<String>) {
     let mut saw_style = false;
-    let mut reported = std::collections::BTreeSet::new();
+    let mut saw_ui = false;
+    let mut saw_shadcn = false;
+    let mut reported = BTreeSet::new();
+
     for line in tree_stdout.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -280,39 +456,110 @@ fn check_target_tree(tree_stdout: &str, violations: &mut Vec<String>) {
         let Some(name) = trimmed.split_whitespace().next() else {
             continue;
         };
+        let feats = parse_tree_features(trimmed);
+
         if matches!(name, "zenui-css-parse" | "zenui-css" | "zenui-tailwind")
             && reported.insert(format!("crate:{name}"))
         {
             violations.push(format!(
-                "最小 consumer 的目标侧依赖树包含 {name}；默认静态应用不得链接 CSS 样式表解析器或运行期 Tailwind 编译器"
+                "{} 的目标侧依赖树包含 {name}；默认静态应用不得链接 CSS 样式表解析器或运行期 Tailwind 编译器",
+                mode.label()
             ));
         }
-        if name == "zenui-style" {
-            saw_style = true;
-            if let Some(open) = trimmed.rfind('[')
-                && let Some(close) = trimmed[open + 1..].find(']')
-            {
-                let features = &trimmed[open + 1..open + 1 + close];
-                for feat in features
-                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
-                    .filter(|f| !f.is_empty())
-                {
-                    if matches!(
-                        feat,
-                        "runtime-css" | "cssom-trace" | "blob-encode" | "enforce-render-caps"
-                    ) && reported.insert(format!("style-feat:{feat}"))
+        if name == "zenui-behavior" && reported.insert("crate:zenui-behavior".to_owned()) {
+            violations.push(format!(
+                "{} 的目标侧依赖树包含 zenui-behavior；该模式不得拉入行为状态机 crate",
+                mode.label()
+            ));
+        }
+        if name == "zenui-ui" {
+            saw_ui = true;
+            if mode == ConsumerMode::Bare && reported.insert("crate:zenui-ui".to_owned()) {
+                violations.push(format!(
+                    "{} 的目标侧依赖树包含 zenui-ui；裸 zenui 必须零组件拉入",
+                    mode.label()
+                ));
+            } else if matches!(
+                mode,
+                ConsumerMode::ManagedShadcnButton | ConsumerMode::CopyInUiButton
+            ) {
+                for feat in &feats {
+                    if !matches!(feat.as_str(), "default" | "_prop" | "button")
+                        && reported.insert(format!("ui-feat:{feat}"))
                     {
                         violations.push(format!(
-                            "最小 consumer 的目标侧 zenui-style 不得开启 `{feat}` feature"
+                            "{} 的目标侧 zenui-ui 意外开启了多余特性 `{feat}`",
+                            mode.label()
                         ));
                     }
                 }
             }
         }
+        if name == "zenui-shadcn" {
+            saw_shadcn = true;
+            if matches!(mode, ConsumerMode::Bare | ConsumerMode::CopyInUiButton)
+                && reported.insert("crate:zenui-shadcn".to_owned())
+            {
+                violations.push(format!(
+                    "{} 的目标侧依赖树包含 zenui-shadcn；该模式必须零 zenui-shadcn 依赖",
+                    mode.label()
+                ));
+            } else if mode == ConsumerMode::ManagedShadcnButton {
+                for feat in &feats {
+                    if !matches!(feat.as_str(), "default" | "button" | "label")
+                        && reported.insert(format!("shadcn-feat:{feat}"))
+                    {
+                        violations.push(format!(
+                            "{} 的目标侧 zenui-shadcn 意外开启了多余特性 `{feat}`（未请求组件不得编译）",
+                            mode.label()
+                        ));
+                    }
+                }
+            }
+        }
+        if name == "zenui-style" {
+            saw_style = true;
+            for feat in &feats {
+                if matches!(
+                    feat.as_str(),
+                    "runtime-css" | "cssom-trace" | "blob-encode" | "enforce-render-caps"
+                ) && reported.insert(format!("style-feat:{feat}"))
+                {
+                    violations.push(format!(
+                        "{} 的目标侧 zenui-style 不得开启 `{feat}` feature",
+                        mode.label()
+                    ));
+                }
+            }
+        }
     }
+
     if !saw_style {
-        violations.push("最小 consumer 的目标侧依赖树缺少 zenui-style".to_owned());
+        violations.push(format!("{} 的目标侧依赖树缺少 zenui-style", mode.label()));
     }
+    if mode == ConsumerMode::ManagedShadcnButton && (!saw_shadcn || !saw_ui) {
+        violations.push(format!(
+            "{} 的目标侧依赖树应包含 zenui-shadcn 与 zenui-ui",
+            mode.label()
+        ));
+    }
+    if mode == ConsumerMode::CopyInUiButton && !saw_ui {
+        violations.push(format!("{} 的目标侧依赖树应包含 zenui-ui", mode.label()));
+    }
+}
+
+fn parse_tree_features(line: &str) -> Vec<String> {
+    let Some(open) = line.rfind('[') else {
+        return Vec::new();
+    };
+    let Some(close) = line[open + 1..].find(']') else {
+        return Vec::new();
+    };
+    line[open + 1..open + 1 + close]
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|f| !f.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[cfg(test)]
@@ -340,45 +587,88 @@ mod tests {
             }
         });
         let mut violations = Vec::new();
-        check_tree(&metadata, &mut violations);
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("zenui-gpu")),
-            "{violations:?}"
-        );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("zenui-dx12")),
-            "{violations:?}"
-        );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("zenui-metal")),
-            "{violations:?}"
-        );
-        assert!(
-            violations
-                .iter()
-                .any(|message| message.contains("zenui-vulkan")),
-            "{violations:?}"
-        );
+        check_tree(&metadata, ConsumerMode::Bare, &mut violations);
+        for forbidden in ["zenui-gpu", "zenui-dx12", "zenui-metal", "zenui-vulkan"] {
+            assert!(
+                violations.iter().any(|message| message.contains(forbidden)),
+                "{violations:?}"
+            );
+        }
     }
 
     #[test]
-    fn target_tree_accepts_minimal_static_graph() {
+    fn bare_mode_rejects_ui_shadcn_and_behavior() {
         let sample = "\
-zenui-minimal-consumer v0.0.0 (E:\\code\\[work]\\consumer) []
-zenui v0.1.0 (E:\\code\\[work]\\crates\\zenui) [default]
-zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [default] (*)
-zenui-css-ir v0.1.0 (E:\\code\\[work]\\crates\\css-ir) []
-zenui-css-value-parse v0.1.0 (E:\\code\\[work]\\crates\\css-value-parse) []
+zenui-consumer-bare v0.0.0 []
+zenui v0.1.0 []
+zenui-style v0.1.0 [default]
+zenui-ui v0.1.0 [button]
+zenui-shadcn v0.1.0 [button]
+zenui-behavior v0.1.0 [kernel]
 ";
         let mut violations = Vec::new();
-        check_target_tree(sample, &mut violations);
-        assert!(violations.is_empty(), "{violations:?}");
+        check_target_tree(sample, ConsumerMode::Bare, &mut violations);
+        for needle in ["zenui-ui", "zenui-shadcn", "zenui-behavior"] {
+            assert!(
+                violations.iter().any(|m| m.contains(needle)),
+                "expected violation for {needle}, got {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mode_a_and_mode_b_accept_minimal_isolated_trees_and_reject_leaks() {
+        let mode_a_ok = "\
+zenui-consumer-mode-a v0.0.0 []
+zenui v0.1.0 [shadcn,shadcn-button,shadcn-label]
+zenui-style v0.1.0 [default]
+zenui-shadcn v0.1.0 [button,default,label]
+zenui-ui v0.1.0 [_prop,button,default]
+";
+        let mut v = Vec::new();
+        check_target_tree(mode_a_ok, ConsumerMode::ManagedShadcnButton, &mut v);
+        assert!(v.is_empty(), "{v:?}");
+
+        let mode_a_bad = "\
+zenui-consumer-mode-a v0.0.0 []
+zenui v0.1.0 [shadcn,shadcn-button,shadcn-label]
+zenui-style v0.1.0 [default]
+zenui-shadcn v0.1.0 [button,card,label]
+zenui-ui v0.1.0 [_prop,button,dialog]
+zenui-behavior v0.1.0 [kernel]
+";
+        let mut v = Vec::new();
+        check_target_tree(mode_a_bad, ConsumerMode::ManagedShadcnButton, &mut v);
+        for needle in ["`card`", "`dialog`", "zenui-behavior"] {
+            assert!(
+                v.iter().any(|m| m.contains(needle)),
+                "expected {needle} in {v:?}"
+            );
+        }
+
+        let mode_b_ok = "\
+zenui-consumer-mode-b v0.0.0 []
+zenui v0.1.0 [ui,ui-button]
+zenui-style v0.1.0 [default]
+zenui-ui v0.1.0 [_prop,button,default]
+";
+        let mut v = Vec::new();
+        check_target_tree(mode_b_ok, ConsumerMode::CopyInUiButton, &mut v);
+        assert!(v.is_empty(), "{v:?}");
+
+        let mode_b_bad = "\
+zenui-consumer-mode-b v0.0.0 []
+zenui v0.1.0 [ui,ui-button]
+zenui-style v0.1.0 [default]
+zenui-shadcn v0.1.0 [button]
+zenui-ui v0.1.0 [_prop,button]
+";
+        let mut v = Vec::new();
+        check_target_tree(mode_b_bad, ConsumerMode::CopyInUiButton, &mut v);
+        assert!(
+            v.iter().any(|m| m.contains("zenui-shadcn")),
+            "expected zenui-shadcn rejection in {v:?}"
+        );
     }
 
     #[test]
@@ -392,7 +682,7 @@ zenui-css v0.1.0 []
 zenui-tailwind v0.1.0 []
 ";
         let mut violations = Vec::new();
-        check_target_tree(sample, &mut violations);
+        check_target_tree(sample, ConsumerMode::Bare, &mut violations);
         for needle in [
             "zenui-css-parse",
             "zenui-css",

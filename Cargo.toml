@@ -30,6 +30,7 @@ members = [
     "crates/perf",
     "crates/platform-tests",
     "crates/conformance",
+    "crates/cli",
     "xtask",
 ]
 resolver = "3"
@@ -53,6 +54,7 @@ rust-version = "1.90.0"
 [workspace.dependencies]
 zenui = { path = "crates/zenui", default-features = false }
 zenui-behavior = { path = "crates/behavior" }
+zenui-cli = { path = "crates/cli", default-features = false }
 zenui-core = { path = "crates/core" }
 zenui-css = { path = "crates/css" }
 zenui-css-ir = { path = "crates/css-ir" }

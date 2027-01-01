@@ -15,9 +15,9 @@ zenui-view.workspace = true
 zenui-macro.workspace = true
 zenui-presentation.workspace = true
 zenui-runtime.workspace = true
-zenui-shadcn.workspace = true
+zenui-shadcn = { workspace = true, optional = true }
 zenui-style.workspace = true
-zenui-ui.workspace = true
+zenui-ui = { workspace = true, optional = true }
 
 [features]
 default = []
@@ -25,11 +25,115 @@ default = []
 # 仅在应用使用运行期动态字符串 `class={Signal<String>}` 时按需启用。
 dynamic-class = ["zenui-runtime/dynamic-class"]
 
+# 组件层与皮肤层按需入口（默认零拉入 `zenui-ui` / `zenui-shadcn` / `zenui-behavior`）。
+ui = ["dep:zenui-ui"]
+shadcn = ["dep:zenui-shadcn"]
+ui-behavior = ["ui", "zenui-ui/behavior"]
+ui-prop = ["ui", "zenui-ui/_prop"]
+
+# 无样式组件原语 1:1 垂直特性（转发至 `zenui-ui/<comp>`）。
+ui-announcer = ["ui", "zenui-ui/announcer"]
+ui-autocomplete = ["ui", "zenui-ui/autocomplete"]
+ui-avatar = ["ui", "zenui-ui/avatar"]
+ui-breadcrumb = ["ui", "zenui-ui/breadcrumb"]
+ui-button = ["ui", "zenui-ui/button"]
+ui-calendar = ["ui", "zenui-ui/calendar"]
+ui-checkbox = ["ui", "zenui-ui/checkbox"]
+ui-combobox = ["ui", "zenui-ui/combobox"]
+ui-command-palette = ["ui", "zenui-ui/command-palette"]
+ui-data-grid = ["ui", "zenui-ui/data-grid"]
+ui-date-picker = ["ui", "zenui-ui/date-picker"]
+ui-date-range = ["ui", "zenui-ui/date-range"]
+ui-dialog = ["ui", "zenui-ui/dialog"]
+ui-disclosure = ["ui", "zenui-ui/disclosure"]
+ui-drag-reorder = ["ui", "zenui-ui/drag-reorder"]
+ui-drop-zone = ["ui", "zenui-ui/drop-zone"]
+ui-field = ["ui", "zenui-ui/field"]
+ui-file-picker = ["ui", "zenui-ui/file-picker"]
+ui-form = ["ui", "zenui-ui/form"]
+ui-image = ["ui", "zenui-ui/image"]
+ui-input = ["ui", "zenui-ui/input"]
+ui-link = ["ui", "zenui-ui/link"]
+ui-listbox = ["ui", "zenui-ui/listbox"]
+ui-menu = ["ui", "zenui-ui/menu"]
+ui-meter = ["ui", "zenui-ui/meter"]
+ui-native-select = ["ui", "zenui-ui/native-select"]
+ui-number-input = ["ui", "zenui-ui/number-input"]
+ui-overlay-host = ["ui", "zenui-ui/overlay-host"]
+ui-pagination = ["ui", "zenui-ui/pagination"]
+ui-popover = ["ui", "zenui-ui/popover"]
+ui-progress = ["ui", "zenui-ui/progress"]
+ui-radio = ["ui", "zenui-ui/radio"]
+ui-resizable-split = ["ui", "zenui-ui/resizable-split"]
+ui-scroll-view = ["ui", "zenui-ui/scroll-view"]
+ui-search-input = ["ui", "zenui-ui/search-input"]
+ui-segmented = ["ui", "zenui-ui/segmented"]
+ui-select = ["ui", "zenui-ui/select"]
+ui-separator = ["ui", "zenui-ui/separator"]
+ui-sheet = ["ui", "zenui-ui/sheet"]
+ui-slider = ["ui", "zenui-ui/slider"]
+ui-switch = ["ui", "zenui-ui/switch"]
+ui-table = ["ui", "zenui-ui/table"]
+ui-tabs = ["ui", "zenui-ui/tabs"]
+ui-text-field = ["ui", "zenui-ui/text-field"]
+ui-textarea = ["ui", "zenui-ui/textarea"]
+ui-time-picker = ["ui", "zenui-ui/time-picker"]
+ui-toast = ["ui", "zenui-ui/toast"]
+ui-toggle = ["ui", "zenui-ui/toggle"]
+ui-toolbar = ["ui", "zenui-ui/toolbar"]
+ui-tooltip = ["ui", "zenui-ui/tooltip"]
+ui-tree = ["ui", "zenui-ui/tree"]
+ui-visually-hidden = ["ui", "zenui-ui/visually-hidden"]
+
+# shadcn 皮肤部件 1:1 垂直特性（转发至 `zenui-shadcn/<comp>`）。
+shadcn-alert = ["shadcn", "zenui-shadcn/alert"]
+shadcn-aspect-ratio = ["shadcn", "zenui-shadcn/aspect-ratio"]
+shadcn-avatar = ["shadcn", "zenui-shadcn/avatar"]
+shadcn-badge = ["shadcn", "zenui-shadcn/badge"]
+shadcn-button = ["shadcn", "zenui-shadcn/button"]
+shadcn-button-group = ["shadcn", "zenui-shadcn/button-group"]
+shadcn-card = ["shadcn", "zenui-shadcn/card"]
+shadcn-checkbox = ["shadcn", "zenui-shadcn/checkbox"]
+shadcn-empty = ["shadcn", "zenui-shadcn/empty"]
+shadcn-field = ["shadcn", "zenui-shadcn/field"]
+shadcn-input = ["shadcn", "zenui-shadcn/input"]
+shadcn-input-group = ["shadcn", "zenui-shadcn/input-group"]
+shadcn-item = ["shadcn", "zenui-shadcn/item"]
+shadcn-kbd = ["shadcn", "zenui-shadcn/kbd"]
+shadcn-label = ["shadcn", "zenui-shadcn/label"]
+shadcn-marker = ["shadcn", "zenui-shadcn/marker"]
+shadcn-native-select = ["shadcn", "zenui-shadcn/native-select"]
+shadcn-progress = ["shadcn", "zenui-shadcn/progress"]
+shadcn-radio-group = ["shadcn", "zenui-shadcn/radio-group"]
+shadcn-separator = ["shadcn", "zenui-shadcn/separator"]
+shadcn-skeleton = ["shadcn", "zenui-shadcn/skeleton"]
+shadcn-slider = ["shadcn", "zenui-shadcn/slider"]
+shadcn-spinner = ["shadcn", "zenui-shadcn/spinner"]
+shadcn-switch = ["shadcn", "zenui-shadcn/switch"]
+shadcn-textarea = ["shadcn", "zenui-shadcn/textarea"]
+shadcn-toggle = ["shadcn", "zenui-shadcn/toggle"]
+shadcn-toggle-group = ["shadcn", "zenui-shadcn/toggle-group"]
+
+# 整层便捷组合（供测试、画廊或快速原型按需启用）。
+ui-all = ["ui", "zenui-ui/all"]
+shadcn-all = ["shadcn", "zenui-shadcn/all"]
+sdk-all = ["ui-all", "shadcn-all"]
+
 [dev-dependencies]
 zenui-demo.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "sdk"
+path = "tests/sdk.rs"
+required-features = ["ui-button", "ui-behavior", "shadcn-label"]
+
+[[test]]
+name = "ui"
+path = "tests/ui/main.rs"
+required-features = ["sdk-all"]
 
 [[example]]
 name = "minimal_todo"

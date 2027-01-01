@@ -1253,6 +1253,7 @@ fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<To
             });
         } else {
             setters.push(quote! {
+                #[inline]
                 pub fn #field(mut self, value: impl ::core::convert::Into<#field_type>) -> Self {
                     self.#field = ::core::option::Option::Some(value.into());
                     self
@@ -1310,6 +1311,7 @@ fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<To
         #(#cfg_and_allow_attrs)*
         #[allow(missing_docs)]
         impl #impl_generics #name #ty_generics #where_clause {
+            #[inline]
             pub fn builder() -> #builder_name #ty_generics {
                 #builder_name {
                     #(#defaults,)*
@@ -1323,6 +1325,7 @@ fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<To
         impl #impl_generics #builder_name #ty_generics #where_clause {
             #(#setters)*
 
+            #[inline]
             pub fn mount(self) -> #root::MountResult<#root::MountPlan> {
                 #render_call
             }

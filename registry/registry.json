@@ -1,0 +1,511 @@
+{
+  "schema_version": 1,
+  "default_style": "nova",
+  "styles": [
+    "nova",
+    "vega",
+    "maia",
+    "lyra",
+    "mira"
+  ],
+  "adapt_file": "styles/zenui-adapt.toml",
+  "components": [
+    {
+      "name": "alert",
+      "module": "alert",
+      "file": "components/alert.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-alert",
+        "cn-alert-action",
+        "cn-alert-description",
+        "cn-alert-title",
+        "cn-alert-variant-default",
+        "cn-alert-variant-destructive"
+      ],
+      "description": "Status banner with default and destructive variants"
+    },
+    {
+      "name": "aspect-ratio",
+      "module": "aspect_ratio",
+      "file": "components/aspect_ratio.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-aspect-ratio"
+      ],
+      "description": "Container maintaining a fixed width/height ratio"
+    },
+    {
+      "name": "avatar",
+      "module": "avatar",
+      "file": "components/avatar.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-avatar"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-avatar",
+        "cn-avatar-badge",
+        "cn-avatar-fallback",
+        "cn-avatar-group",
+        "cn-avatar-group-count",
+        "cn-avatar-image"
+      ],
+      "description": "User avatar with image loading fallback and badge/group slots"
+    },
+    {
+      "name": "badge",
+      "module": "badge",
+      "file": "components/badge.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-badge",
+        "cn-badge-variant-default",
+        "cn-badge-variant-destructive",
+        "cn-badge-variant-ghost",
+        "cn-badge-variant-link",
+        "cn-badge-variant-outline",
+        "cn-badge-variant-secondary"
+      ],
+      "description": "Compact status pill across 6 semantic variants"
+    },
+    {
+      "name": "button",
+      "module": "button",
+      "file": "components/button.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-button"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-button",
+        "cn-button-size-default",
+        "cn-button-size-icon",
+        "cn-button-size-icon-lg",
+        "cn-button-size-icon-sm",
+        "cn-button-size-icon-xs",
+        "cn-button-size-lg",
+        "cn-button-size-sm",
+        "cn-button-size-xs",
+        "cn-button-variant-default",
+        "cn-button-variant-destructive",
+        "cn-button-variant-ghost",
+        "cn-button-variant-link",
+        "cn-button-variant-outline",
+        "cn-button-variant-secondary"
+      ],
+      "description": "Interactive action button across 6 variants and 8 sizes"
+    },
+    {
+      "name": "button-group",
+      "module": "button_group",
+      "file": "components/button_group.rs",
+      "shadcn_deps": [
+        "separator"
+      ],
+      "ui_features": [
+        "ui-separator"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-button-group",
+        "cn-button-group-orientation-horizontal",
+        "cn-button-group-orientation-vertical",
+        "cn-button-group-separator",
+        "cn-button-group-text"
+      ],
+      "description": "Connected horizontal or vertical button cluster"
+    },
+    {
+      "name": "card",
+      "module": "card",
+      "file": "components/card.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-card",
+        "cn-card-action",
+        "cn-card-content",
+        "cn-card-description",
+        "cn-card-footer",
+        "cn-card-header",
+        "cn-card-title"
+      ],
+      "description": "Surface container with header, title, description, action, content and footer"
+    },
+    {
+      "name": "checkbox",
+      "module": "checkbox",
+      "file": "components/checkbox.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-checkbox"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-checkbox",
+        "cn-checkbox-indicator"
+      ],
+      "description": "Tri-state accessible checkbox with indicator"
+    },
+    {
+      "name": "empty",
+      "module": "empty",
+      "file": "components/empty.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-empty",
+        "cn-empty-content",
+        "cn-empty-description",
+        "cn-empty-header",
+        "cn-empty-media",
+        "cn-empty-media-variant-default",
+        "cn-empty-media-variant-icon",
+        "cn-empty-title"
+      ],
+      "description": "Empty-state placeholder with media, header and content slots"
+    },
+    {
+      "name": "field",
+      "module": "field",
+      "file": "components/field.rs",
+      "shadcn_deps": [
+        "label",
+        "separator"
+      ],
+      "ui_features": [
+        "ui-prop",
+        "ui-separator"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-field",
+        "cn-field-content",
+        "cn-field-description",
+        "cn-field-error",
+        "cn-field-error-hidden",
+        "cn-field-error-list",
+        "cn-field-group",
+        "cn-field-label",
+        "cn-field-legend",
+        "cn-field-orientation-horizontal",
+        "cn-field-orientation-responsive",
+        "cn-field-orientation-vertical",
+        "cn-field-separator",
+        "cn-field-separator-content",
+        "cn-field-set",
+        "cn-field-title"
+      ],
+      "description": "Responsive form field layout with label, description, separator and error alert"
+    },
+    {
+      "name": "input",
+      "module": "input",
+      "file": "components/input.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-input"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-input"
+      ],
+      "description": "Single-line text input with validation and forced-colors styling"
+    },
+    {
+      "name": "input-group",
+      "module": "input_group",
+      "file": "components/input_group.rs",
+      "shadcn_deps": [
+        "button",
+        "input",
+        "textarea"
+      ],
+      "ui_features": [
+        "ui-button",
+        "ui-input"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-input-group",
+        "cn-input-group-addon",
+        "cn-input-group-addon-align-block-end",
+        "cn-input-group-addon-align-block-start",
+        "cn-input-group-addon-align-inline-end",
+        "cn-input-group-addon-align-inline-start",
+        "cn-input-group-button",
+        "cn-input-group-button-size-icon-sm",
+        "cn-input-group-button-size-icon-xs",
+        "cn-input-group-button-size-sm",
+        "cn-input-group-button-size-xs",
+        "cn-input-group-input",
+        "cn-input-group-text",
+        "cn-input-group-textarea"
+      ],
+      "description": "Composite input container with inline/block addons, text and action buttons"
+    },
+    {
+      "name": "item",
+      "module": "item",
+      "file": "components/item.rs",
+      "shadcn_deps": [
+        "separator"
+      ],
+      "ui_features": [
+        "ui-separator"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-item",
+        "cn-item-actions",
+        "cn-item-content",
+        "cn-item-description",
+        "cn-item-footer",
+        "cn-item-group",
+        "cn-item-header",
+        "cn-item-media",
+        "cn-item-media-variant-default",
+        "cn-item-media-variant-icon",
+        "cn-item-media-variant-image",
+        "cn-item-separator",
+        "cn-item-size-default-sm",
+        "cn-item-size-xs",
+        "cn-item-title",
+        "cn-item-variant-default",
+        "cn-item-variant-muted",
+        "cn-item-variant-outline"
+      ],
+      "description": "List/card media item with actions, header, footer and separator"
+    },
+    {
+      "name": "kbd",
+      "module": "kbd",
+      "file": "components/kbd.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-kbd",
+        "cn-kbd-group"
+      ],
+      "description": "Keyboard shortcut keycap and keycap group"
+    },
+    {
+      "name": "label",
+      "module": "label",
+      "file": "components/label.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-label"
+      ],
+      "description": "Form field text label with peer-disabled styling"
+    },
+    {
+      "name": "marker",
+      "module": "marker",
+      "file": "components/marker.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-marker",
+        "cn-marker-content",
+        "cn-marker-icon",
+        "cn-marker-variant-border",
+        "cn-marker-variant-separator"
+      ],
+      "description": "Inline divider/border section marker with icon and content"
+    },
+    {
+      "name": "native-select",
+      "module": "native_select",
+      "file": "components/native_select.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-native-select"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-native-select",
+        "cn-native-select-icon",
+        "cn-native-select-optgroup",
+        "cn-native-select-optgroup-label",
+        "cn-native-select-option",
+        "cn-native-select-option-check",
+        "cn-native-select-popup",
+        "cn-native-select-wrapper"
+      ],
+      "description": "Accessible select-only combobox with popup option list and optgroups"
+    },
+    {
+      "name": "progress",
+      "module": "progress",
+      "file": "components/progress.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-progress"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-progress",
+        "cn-progress-indicator",
+        "cn-progress-label",
+        "cn-progress-track",
+        "cn-progress-value"
+      ],
+      "description": "Determinate and indeterminate progress bar with track, indicator, label and value"
+    },
+    {
+      "name": "radio-group",
+      "module": "radio_group",
+      "file": "components/radio_group.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-radio"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-radio-group",
+        "cn-radio-group-indicator",
+        "cn-radio-group-indicator-icon",
+        "cn-radio-group-item"
+      ],
+      "description": "Single-selection radio group and radio item indicators"
+    },
+    {
+      "name": "separator",
+      "module": "separator",
+      "file": "components/separator.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-separator"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-separator-horizontal",
+        "cn-separator-vertical"
+      ],
+      "description": "Horizontal or vertical visual divider"
+    },
+    {
+      "name": "skeleton",
+      "module": "skeleton",
+      "file": "components/skeleton.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-skeleton"
+      ],
+      "description": "Pulsing placeholder block hidden from assistive tech"
+    },
+    {
+      "name": "slider",
+      "module": "slider",
+      "file": "components/slider.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-slider"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-slider",
+        "cn-slider-control",
+        "cn-slider-indicator",
+        "cn-slider-thumb",
+        "cn-slider-track"
+      ],
+      "description": "Single-value, range and multi-thumb slider with track, range and thumb"
+    },
+    {
+      "name": "spinner",
+      "module": "spinner",
+      "file": "components/spinner.rs",
+      "shadcn_deps": [],
+      "ui_features": [],
+      "pure_structural": true,
+      "hooks": [
+        "cn-spinner"
+      ],
+      "description": "Animated loading indicator icon"
+    },
+    {
+      "name": "switch",
+      "module": "switch",
+      "file": "components/switch.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-switch"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-switch",
+        "cn-switch-thumb"
+      ],
+      "description": "Binary toggle switch with default and sm sizes"
+    },
+    {
+      "name": "textarea",
+      "module": "textarea",
+      "file": "components/textarea.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-input"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-textarea"
+      ],
+      "description": "Multi-line text input with auto-scroll and submit shortcut support"
+    },
+    {
+      "name": "toggle",
+      "module": "toggle",
+      "file": "components/toggle.rs",
+      "shadcn_deps": [],
+      "ui_features": [
+        "ui-toggle"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-toggle",
+        "cn-toggle-size-default",
+        "cn-toggle-size-lg",
+        "cn-toggle-size-sm",
+        "cn-toggle-variant-default",
+        "cn-toggle-variant-outline"
+      ],
+      "description": "Two-state pressed toggle button across default and outline variants"
+    },
+    {
+      "name": "toggle-group",
+      "module": "toggle_group",
+      "file": "components/toggle_group.rs",
+      "shadcn_deps": [
+        "toggle"
+      ],
+      "ui_features": [
+        "ui-toggle"
+      ],
+      "pure_structural": false,
+      "hooks": [
+        "cn-toggle-group",
+        "cn-toggle-group-item"
+      ],
+      "description": "Connected or spaced single/multiple toggle button group"
+    }
+  ]
+}

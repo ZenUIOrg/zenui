@@ -36,7 +36,7 @@ pub fn VisuallyHidden(text: impl Into<Read<String>>) -> MountResult<MountPlan> {
     Ok(MountPlan::new(vec![crate::ui_element(
         "view",
         Vec::new(),
-        *CONTAINER_STYLES,
+        container_styles(),
         vec![zenui_view::style_css(
             "opacity",
             Read::Static(Opacity::percent(0)),
@@ -44,16 +44,18 @@ pub fn VisuallyHidden(text: impl Into<Read<String>>) -> MountResult<MountPlan> {
         vec![crate::ui_element(
             "text",
             Vec::new(),
-            *TEXT_STYLES,
+            text_styles(),
             Vec::new(),
             vec![PlanNode::Text(text)],
         )],
     )]))
 }
 
-static CONTAINER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("absolute w-px h-px overflow-hidden pointer-events-none")
-    });
-static TEXT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));
+#[inline]
+fn container_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("absolute w-px h-px overflow-hidden pointer-events-none")
+}
+#[inline]
+fn text_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm")
+}
