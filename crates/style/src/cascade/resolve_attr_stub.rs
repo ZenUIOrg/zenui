@@ -179,7 +179,8 @@ pub(crate) fn probe_attr_type_syntax_active(
 }
 
 /// 提取 `raw` 中当前处于活跃求值路径的 `Pending` 自定义属性目标（仅穿透 `var()` 及其回退），
-/// 保证关闭 `css-attr` 时纯 `var(--*)` 成环拆分与非环依赖回退与完整求值器保持完全一致。
+/// 保证关闭 `css-attr` 时纯 `var(--*)` 成环拆分与非环依赖回退与完整求值器保持完全一致；
+/// 命中任意活跃 `attr(` 时立即短路返回，防止内嵌或后续 `var()` 伪造依赖环吞掉闭默认错误。
 pub(crate) fn extract_active_pending_targets(
     raw: &str,
     _facts: &Facts,
@@ -189,7 +190,7 @@ pub(crate) fn extract_active_pending_targets(
     let mut out = Vec::new();
     let mut seen: HashSet<CustomPropId> = HashSet::new();
     let mut remaining_steps = MAX_SUBST_STEPS;
-    collect_pending_var_targets(
+    let _ = collect_pending_var_targets(
         raw,
         lookup_var,
         &mut out,
@@ -207,15 +208,22 @@ fn collect_pending_var_targets(
     seen: &mut HashSet<CustomPropId>,
     depth: usize,
     remaining_steps: &mut usize,
-) {
+) -> bool {
     if depth > MAX_VAR_DEPTH || *remaining_steps == 0 || !has_real_var_or_attr_token(raw) {
-        return;
+        return false;
     }
     let Ok(tokens) = tokenize(raw) else {
-        return;
+        return false;
     };
     let mut i = 0;
     while i < tokens.len() && *remaining_steps > 0 {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("attr")
+        {
+            // 桩模式下进入任意真实 `attr(` 均会在流式求值处立即短路（完整 `attr(...)` 返回
+            // `UnsupportedRenderCapability`，未闭合 `attr(` 返回 `Invalid`），绝不求值其参数或后续记号。
+            return true;
+        }
         if let CssToken::Function(name) = &tokens[i].token
             && name.eq_ignore_ascii_case("var")
             && let Some(close_idx) = find_matching_paren(&tokens, i)
@@ -233,15 +241,17 @@ fn collect_pending_var_targets(
                     }
                     CustomLookup::Valid { .. } => {}
                     CustomLookup::GuaranteedInvalid | CustomLookup::Missing(_) => {
-                        if let Some(fb_raw) = fb {
-                            collect_pending_var_targets(
+                        if let Some(fb_raw) = fb
+                            && collect_pending_var_targets(
                                 fb_raw,
                                 lookup_var,
                                 out,
                                 seen,
                                 depth + 1,
                                 remaining_steps,
-                            );
+                            )
+                        {
+                            return true;
                         }
                     }
                 }
@@ -251,6 +261,7 @@ fn collect_pending_var_targets(
         }
         i += 1;
     }
+    false
 }
 
 pub(crate) fn has_attr_tainted_url(_text: &str, tainted_spans: &[(usize, usize)]) -> bool {

@@ -317,3 +317,49 @@ fn non_root_theme_attr_fails_closed_with_unsupported_render_capability() {
         "expected UnsupportedRenderCapability(css-attr), got {err:?}"
     );
 }
+
+#[cfg(all(
+    feature = "enforce-render-caps",
+    not(feature = "render-cap-css-attr"),
+    not(feature = "runtime-css")
+))]
+#[test]
+fn attr_with_cyclic_var_fallback_and_trailing_var_fails_closed_instead_of_iacvt() {
+    let cases = [
+        // `attr(...)` 回退中引用与自身互指的 `var(--b)`：不得被 SCC 误拆为 IACVT。
+        "--a: attr(data-c type(<color>), var(--b)); --b: var(--a); color: var(--a, rgb(1, 2, 3))",
+        // `attr(...)` 后跟互指 `var(--b)`：流式求值先命中 `attr(...)` 即刻报错，不得被后续边拖入环。
+        "--a: attr(data-c type(<color>)) var(--b); --b: var(--a); color: var(--a, rgb(1, 2, 3))",
+        // 活跃回退命中 `attr(...)` 后跟互指 `var(--b)`：递归返回须向外层短路。
+        "--a: var(--missing, attr(data-c type(<color>), var(--b))) var(--b); --b: var(--a); color: var(--a, rgb(1, 2, 3))",
+    ];
+    let facts = Facts::standalone(NodeFacts::new("view").with_attr("data-c", "rgb(9, 8, 7)"));
+    let env = Environment::default();
+    let inherited = Inherited::root(&env);
+    for css in cases {
+        let decls = InlineDecl::parse_css(css, CapabilityMatrix::CURRENT).expect("parse case");
+        let mut input = ComposeInput::new();
+        for d in decls {
+            input = input.with_inline(d);
+        }
+        let style_set = Compose::run(input).expect("compose case");
+        let err = Resolve::run(ResolveInput::new(
+            style_set,
+            &facts,
+            &inherited,
+            &env,
+            ThemeGeneration::new(0),
+        ))
+        .expect_err("active attr() in stub must fail closed rather than cycle-break to IACVT");
+        assert!(
+            matches!(
+                err,
+                ResolveError::UnsupportedRenderCapability {
+                    feature: "css-attr",
+                    ..
+                }
+            ),
+            "case `{css}` expected UnsupportedRenderCapability(css-attr), got {err:?}"
+        );
+    }
+}
