@@ -204,7 +204,7 @@ fn find_next_recipe_string(source: &str, from: usize) -> Option<RecipeStringSpan
     None
 }
 
-fn skip_quoted_string(bytes: &[u8], quote_pos: usize) -> usize {
+pub(crate) fn skip_quoted_string(bytes: &[u8], quote_pos: usize) -> usize {
     let mut i = quote_pos + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
@@ -219,7 +219,7 @@ fn skip_quoted_string(bytes: &[u8], quote_pos: usize) -> usize {
     bytes.len()
 }
 
-fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 2;
     let mut depth = 1usize;
     while i + 1 < bytes.len() && depth > 0 {
@@ -236,7 +236,7 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     if depth > 0 { bytes.len() } else { i }
 }
 
-fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
     if matches!(bytes[i], b'b' | b'c') {
         i += 1;
@@ -267,11 +267,17 @@ fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
-fn try_skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn try_skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     let next = *bytes.get(start + 1)?;
     if next == b'\\' {
-        let mut i = start + 2;
-        while i < bytes.len() && i < start + 12 {
+        // 转义字符字面量（如 `'\''`、`'\n'`、`'\x7f'`、`'\u{10FFFF}'`）中，
+        // `\` 后的首字节属于转义内容而非闭合引号，必须从 `start + 3` 起扫描闭合 `'`。
+        let escaped = *bytes.get(start + 2)?;
+        if escaped == b'\n' {
+            return None;
+        }
+        let mut i = start + 3;
+        while i < bytes.len() && i < start + 16 {
             if bytes[i] == b'\'' {
                 return Some(i + 1);
             }
@@ -284,7 +290,6 @@ fn try_skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     } else if next != b'\'' && next != b'\n' {
         // 单 UTF-8 标量字符后紧跟闭合 `'`；生命周期 `'static` 在下一字节不会是 `'`。
         let mut i = start + 1;
-        // 跳过单个 UTF-8 字符（1..=4 字节）
         let width = if next < 0x80 {
             1
         } else if next & 0xE0 == 0xC0 {
@@ -305,7 +310,7 @@ fn try_skip_char_literal(bytes: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-fn is_ident_byte(b: u8) -> bool {
+pub(crate) fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
@@ -322,10 +327,11 @@ fn split_prod_and_test_tail(source: &str) -> (&str, &str) {
 
     for line in source.split_inclusive('\n') {
         let trimmed = line.trim();
+        let code_part = strip_line_comment_outside_strings(trimmed);
         if attr_bracket_depth > 0 {
-            current_attr_buf.push_str(trimmed);
+            current_attr_buf.push_str(code_part);
             current_attr_buf.push(' ');
-            attr_bracket_depth = update_attr_bracket_depth(trimmed, attr_bracket_depth);
+            attr_bracket_depth = update_attr_bracket_depth(code_part, attr_bracket_depth);
             if attr_bracket_depth == 0 {
                 if is_cfg_test_attr(&current_attr_buf) {
                     has_cfg_test = true;
@@ -341,9 +347,9 @@ fn split_prod_and_test_tail(source: &str) -> (&str, &str) {
                 pending_attr_start = Some(offset);
             }
             current_attr_buf.clear();
-            current_attr_buf.push_str(trimmed);
+            current_attr_buf.push_str(code_part);
             current_attr_buf.push(' ');
-            attr_bracket_depth = update_attr_bracket_depth(trimmed, 0);
+            attr_bracket_depth = update_attr_bracket_depth(code_part, 0);
             if attr_bracket_depth == 0 {
                 if is_cfg_test_attr(&current_attr_buf) {
                     has_cfg_test = true;
@@ -375,14 +381,31 @@ fn split_prod_and_test_tail(source: &str) -> (&str, &str) {
     (source, "")
 }
 
-fn update_attr_bracket_depth(line: &str, mut depth: usize) -> usize {
+fn strip_line_comment_outside_strings(line: &str) -> &str {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut in_str = false;
     while i < bytes.len() {
         if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
+            return &line[..i];
         }
+        if in_str && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = !in_str;
+        }
+        i += 1;
+    }
+    line
+}
+
+fn update_attr_bracket_depth(line: &str, mut depth: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
         if in_str && bytes[i] == b'\\' {
             i = (i + 2).min(bytes.len());
             continue;
@@ -400,14 +423,16 @@ fn update_attr_bracket_depth(line: &str, mut depth: usize) -> usize {
 
 fn is_cfg_test_attr(attr: &str) -> bool {
     let trimmed = attr.trim();
-    if !trimmed.starts_with("#[cfg(") {
+    let Some(rest) = trimmed.strip_prefix("#[cfg(") else {
         return false;
-    }
-    // 精确按标识符边界匹配 `test`，避免误伤 `feature = "my-test"` 或 `test_support`
-    let bytes = trimmed.as_bytes();
+    };
+    // 精确按标识符边界匹配正向 `test` 谓词，跳过字符串字面量与 `not(...)` 否定分支
+    let bytes = rest.as_bytes();
     let mut i = 0usize;
     let mut in_str = false;
-    while i < bytes.len() {
+    let mut paren_depth = 1usize;
+    let mut not_depths: Vec<usize> = Vec::new();
+    while i < bytes.len() && paren_depth > 0 {
         if in_str && bytes[i] == b'\\' {
             i = (i + 2).min(bytes.len());
             continue;
@@ -417,14 +442,46 @@ fn is_cfg_test_attr(attr: &str) -> bool {
             i += 1;
             continue;
         }
-        if !in_str && bytes[i..].starts_with(b"test") {
-            let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-            let next_ok = bytes.get(i + 4).is_none_or(|b| !is_ident_byte(*b));
-            if prev_ok && next_ok {
-                return true;
+        if in_str {
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if not_depths.last() == Some(&paren_depth) {
+                    not_depths.pop();
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b if is_ident_byte(b) => {
+                let start = i;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &rest[start..i];
+                if ident == "not" {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'(') {
+                        paren_depth += 1;
+                        not_depths.push(paren_depth);
+                        i = j + 1;
+                    }
+                } else if ident == "test" && not_depths.len().is_multiple_of(2) {
+                    return true;
+                }
+            }
+            _ => {
+                i += 1;
             }
         }
-        i += 1;
     }
     false
 }

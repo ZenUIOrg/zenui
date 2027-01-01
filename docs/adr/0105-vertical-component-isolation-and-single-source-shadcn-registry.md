@@ -10,7 +10,7 @@ supersedes: [0055, 0068, 0070]
 
 [ADR-0055](0055-ui-crate-and-facade.md) 建立了 `zenui -> zenui-ui -> zenui-behavior` 的公共组件路径，[ADR-0068](0068-shadcn-skin-crate-and-second-public-path.md) 引入了 `zenui::shadcn` 皮肤层，[ADR-0070](0070-shadcn-theme-roles-and-oklch.md) 确立了 shadcn 语义颜色与主题变量契约。但旧结构将全部行为状态机、52 个无样式原语与 27 个皮肤部件无条件打包进 `zenui` 默认依赖树：
 
-- 只引入单个 `Button` 或纯结构 `Card` 的应用，仍需在编译期展开全部 323 个组件/行为源码文件（~105k 行、440 次 `recipe!`/`ui_recipe!` 宏与 462 个外层冗余同步静态量），并且无法避免把无关行为模块与同步包装引入构建图；
+- 只引入单个 `Button` 或纯结构 `Card` 的应用，仍需在编译期展开全部 323 个组件/行为源码文件（~117k 总行 / ~107k 非测试源码行、440 次 `recipe!`/`ui_recipe!` 宏与 462 个外层冗余同步静态量），并且无法避免把无关行为模块与同步包装引入构建图；
 - `zenui-behavior` 存在 `announce <-> kernel` 循环、`zenui-ui` 存在 `field <-> form` 循环，且 `action::Button` 与旧 `Pressable` 基础设施、`control.rs` 与 `zenui-behavior/kernel` 耦合在同一模块内；
 - 多套视觉风格（`nova`/`vega`/`maia`/`lyra`/`mira`）除了运行期变量驱动的 ~90% 外观差异外，仍有 ~7–10% 纯结构性尺寸/圆角/密度差异；把 5 套完整皮肤同时塞进运行期二进制会造成 5× 体积膨胀与多皮肤优先级陷阱。
 

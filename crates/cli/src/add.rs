@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::manifest::RegistryManifest;
 use crate::style_map::{AdaptRules, StyleMap};
-use crate::transform::expand_for_copy_in;
+use crate::transform::{
+    expand_for_copy_in, is_ident_byte, skip_block_comment, skip_quoted_string,
+    try_skip_char_literal, try_skip_raw_string,
+};
 
 /// `zenui add` 的运行选项。
 #[derive(Clone, Debug)]
@@ -143,9 +146,17 @@ pub fn add_components(options: &AddOptions) -> Result<AddReport, String> {
 
     for (module, dest, content) in rendered_files {
         modules_for_mod_rs.insert(module);
-        if dest.symlink_metadata().is_ok() && !options.overwrite {
-            skipped_files.push(dest);
-            continue;
+        if let Ok(meta) = dest.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "拒绝经符号链接写入目标路径 {}（请先移除链接）",
+                    dest.display()
+                ));
+            }
+            if !options.overwrite {
+                skipped_files.push(dest);
+                continue;
+            }
         }
         if !options.dry_run {
             fs::write(&dest, content.as_bytes())
@@ -174,6 +185,14 @@ pub fn add_components(options: &AddOptions) -> Result<AddReport, String> {
 }
 
 fn update_mod_rs(mod_file: &Path, modules: &BTreeSet<String>) -> Result<(), String> {
+    if let Ok(meta) = mod_file.symlink_metadata()
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "拒绝经符号链接修改模块索引 {}（请先移除链接）",
+            mod_file.display()
+        ));
+    }
     let existing = if mod_file.is_file() {
         fs::read_to_string(mod_file)
             .map_err(|err| format!("无法读取 {}：{err}", mod_file.display()))?
@@ -196,86 +215,45 @@ fn update_mod_rs(mod_file: &Path, modules: &BTreeSet<String>) -> Result<(), Stri
         .map_err(|err| format!("无法写入 {}：{err}", mod_file.display()))
 }
 
-/// 在顶层花括号深度（跳过注释、字符串与嵌套块，如 `#[cfg(test)] mod tests { ... }`）
-/// 检测 `mod.rs` 是否已声明 `[pub[(...)]] mod <module>`（以 `;` 或 `{` 结尾）。
+/// 在顶层花括号深度（复用 `transform` 单源词法助手跳过注释、原始字符串、字符字面量与普通字符串，
+/// 忽略嵌套块如 `#[cfg(test)] mod tests { ... }`）检测 `mod.rs` 是否已声明
+/// `[pub[(...)]] mod <module>`（以 `;` 或 `{` 结尾）。
 fn has_top_level_mod_decl(source: &str, module: &str) -> bool {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     let mut brace_depth = 0usize;
-    let mut block_comment_depth = 0usize;
 
     while i < bytes.len() {
-        // 块注释（支持 Rust 嵌套块注释）
-        if block_comment_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_comment_depth += 1;
-                i += 2;
-            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_comment_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
+        // 跳过可嵌套块注释 `/* ... */`
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_comment_depth = 1;
-            i += 2;
+            i = skip_block_comment(bytes, i);
             continue;
         }
-        // 行注释
+        // 跳过行注释
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        // 字符/字节字面量（如 `'"'`、`'\''`），避免误伤后续引号配对
-        if bytes[i] == b'\''
-            && let Some(&next) = bytes.get(i + 1)
+        // 跳过原始字符串 `r"..."` / `r#"..."#` / `br#"..."#` / `cr#"..."#`
+        if matches!(bytes[i], b'r' | b'b' | b'c')
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && let Some(end) = try_skip_raw_string(bytes, i)
         {
-            if next == b'\\' {
-                let mut k = i + 2;
-                while k < bytes.len() && k < i + 12 && bytes[k] != b'\n' {
-                    if bytes[k] == b'\'' {
-                        i = k + 1;
-                        break;
-                    }
-                    k += 1;
-                }
-                if k < bytes.len() && bytes.get(k) == Some(&b'\'') {
-                    continue;
-                }
-            } else if next != b'\'' && next != b'\n' {
-                let width = if next < 0x80 {
-                    1
-                } else if next & 0xE0 == 0xC0 {
-                    2
-                } else if next & 0xF0 == 0xE0 {
-                    3
-                } else {
-                    4
-                };
-                if bytes.get(i + 1 + width) == Some(&b'\'') {
-                    i = i + 2 + width;
-                    continue;
-                }
-            }
+            i = end;
+            continue;
         }
-        // 普通字符串字面量
+        // 跳过字符/字节字面量（如 `'\''`、`'"'`、`'\u{10FFFF}'`）
+        if bytes[i] == b'\''
+            && let Some(end) = try_skip_char_literal(bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        // 跳过普通字符串字面量
         if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+            i = skip_quoted_string(bytes, i);
             continue;
         }
         if bytes[i] == b'{' {
@@ -291,7 +269,7 @@ fn has_top_level_mod_decl(source: &str, module: &str) -> bool {
 
         if brace_depth == 0
             && bytes[i..].starts_with(b"mod")
-            && (i == 0 || !is_ascii_ident_byte(bytes[i - 1]))
+            && (i == 0 || !is_ident_byte(bytes[i - 1]))
             && bytes.get(i + 3).is_some_and(u8::is_ascii_whitespace)
         {
             let mut j = i + 3;
@@ -299,7 +277,7 @@ fn has_top_level_mod_decl(source: &str, module: &str) -> bool {
                 j += 1;
             }
             let name_start = j;
-            while j < bytes.len() && is_ascii_ident_byte(bytes[j]) {
+            while j < bytes.len() && is_ident_byte(bytes[j]) {
                 j += 1;
             }
             let found = &source[name_start..j];
@@ -313,10 +291,6 @@ fn has_top_level_mod_decl(source: &str, module: &str) -> bool {
         i += 1;
     }
     false
-}
-
-fn is_ascii_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// 格式化 `Cargo.toml` 最小特性依赖建议（零 `zenui-shadcn`）。

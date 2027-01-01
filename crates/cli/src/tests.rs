@@ -409,12 +409,12 @@ fn transform_escapes_rust_literals_survives_unicode_and_strips_multiline_cfg_tes
             .expect("escaped candidates must pass CURRENT validation");
     }
 
-    // Unicode 标识符 + malformed `recipe!(root_id)` + 多行 `#[cfg(all(...))]` + 中间 `#[allow(...)]`
+    // Unicode 标识符 + 转义单引号 `'\''` 紧邻 `'"'` + malformed `recipe!(root_id; "cn-fake")` + 多行 `#[cfg(all(...))]` + 中间 `#[allow(...)]`
     let template = concat!(
-        "pub fn demo() -> &'static Sheet {\n",
+        "pub fn demo(s: &str) -> &'static Sheet {\n",
         "    let 标签 = 1;\n",
-        "    let _ = 标签;\n",
-        "    let _ = recipe!(root_id);\n",
+        "    let _ = (标签, ['\\\'', '\"'], s.replace('\\\'','\"'));\n",
+        "    let _ = recipe!(root_id; \"cn-fake\");\n",
         "    recipe!(root = ::zenui_runtime; \"cn-esc\")\n",
         "}\n",
         "\n",
@@ -441,6 +441,10 @@ fn transform_escapes_rust_literals_survives_unicode_and_strips_multiline_cfg_tes
 
     let copy_in = expand_for_copy_in(template, &map, &[]).expect("expand copy-in");
     assert!(
+        copy_in.contains("recipe!(root_id; \"cn-fake\")"),
+        "malformed root_id call must not expand cn-fake:\n{copy_in}"
+    );
+    assert!(
         copy_in.contains(
             r#"recipe!("flex before:content-[\"x\"] [&[data-state=\"open\"]]:bg-primary [[data-x=\\&]]:z-10 data-[foo=bar\\\"baz]:p-4")"#
         ),
@@ -460,6 +464,26 @@ fn transform_escapes_rust_literals_survives_unicode_and_strips_multiline_cfg_tes
         managed.contains("fn internal_only()"),
         "managed output must preserve test tail:\n{managed}"
     );
+
+    // 否定 `#[cfg(not(test))]` 与注释里的 `// test` 绝不被误判为测试尾段而剥离
+    let non_test_mods = concat!(
+        "#[cfg(\n",
+        "    feature = \"x\" // test\n",
+        ")]\n",
+        "mod tests {\n",
+        "    pub fn keep_a() {}\n",
+        "}\n",
+        "#[cfg(not(test))]\n",
+        "mod tests_b {\n",
+        "    pub fn keep_b() {}\n",
+        "}\n",
+    );
+    let kept = expand_for_copy_in(non_test_mods, &map, &[]).expect("expand non-test");
+    assert!(kept.contains("keep_a"), "{kept}");
+    assert!(kept.contains("keep_b"), "{kept}");
+    let not_test_mod_tests = "#[cfg(not(test))]\nmod tests {\n    pub fn keep_c() {}\n}\n";
+    let kept_c = expand_for_copy_in(not_test_mod_tests, &map, &[]).expect("expand not(test)");
+    assert!(kept_c.contains("keep_c"), "{kept_c}");
 }
 
 #[test]
@@ -519,6 +543,12 @@ fn update_mod_rs_recognizes_visibility_and_comments_and_ignores_nested_test_mods
     fs::write(
         out_dir.join("mod.rs"),
         concat!(
+            "const ASSET_DIR: &str = r#\"C:\\assets\\\"#;\n",
+            "const BACKSLASH: &str = r\"\\\";\n",
+            "const INNER_QUOTES: &str = r#\"a\"b\"#;\n",
+            "const TRICKY_RAW: &str = r#\"x\"'\\abcdefghij'\"#;\n",
+            "const FAKE_DECL: &str = r#\"add \"pub mod input_group;\" to enable\"#;\n",
+            "const CHAR_PAIR: [char; 2] = ['\\\'','\"'];\n",
             "pub(crate) mod button;\n",
             "pub(super) mod input;\n",
             "pub mod textarea; // customized\n",
@@ -546,7 +576,7 @@ fn update_mod_rs_recognizes_visibility_and_comments_and_ignores_nested_test_mods
     assert_eq!(
         mod_rs.matches("mod button;").count(),
         1,
-        "must not duplicate pub(crate) mod button:\n{mod_rs}"
+        "must not duplicate pub(crate) mod button after raw strings and escaped quotes:\n{mod_rs}"
     );
     assert_eq!(
         mod_rs.matches("mod input;").count(),
@@ -559,8 +589,8 @@ fn update_mod_rs_recognizes_visibility_and_comments_and_ignores_nested_test_mods
         "must not duplicate commented mod textarea:\n{mod_rs}"
     );
     assert!(
-        mod_rs.contains("pub mod input_group;\n"),
-        "nested mod inside tests block must not mask top-level pub mod input_group:\n{mod_rs}"
+        mod_rs.ends_with("pub mod input_group;\n"),
+        "raw-string fake decl & nested mod inside tests must not mask top-level pub mod input_group:\n{mod_rs}"
     );
 }
 

@@ -14,7 +14,7 @@ use zenui_style::cascade::{
 use zenui_style::theme::Theme;
 use zenui_tailwind::utility::DesignSystem;
 
-use crate::style_map::StyleMap;
+use crate::style_map::{StyleMap, split_whitespace_aware};
 
 /// 校验给定风格表中指定钩子集合是否全部通过 `DesignSystem::zenui()` 与 `CapabilityMatrix::CURRENT`。
 ///
@@ -34,7 +34,16 @@ pub fn validate_style_subset(
             errors.push(format!("风格 `{}` 缺少钩子 `.{hook}`", style_map.name));
             continue;
         };
-        let tokens: Vec<&str> = classes.split_whitespace().collect();
+        let tokens = match split_whitespace_aware(hook, classes) {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                errors.push(format!(
+                    "风格 `{}` 的 `.{hook}` 词法错误：{err}",
+                    style_map.name
+                ));
+                continue;
+            }
+        };
         if let Err(err) = ds.lower_candidates_checked(&tokens, CapabilityMatrix::CURRENT) {
             errors.push(format!(
                 "风格 `{}` 的 `.{hook}` 未通过 CURRENT 校验：{err}",
@@ -75,7 +84,16 @@ pub fn validate_and_resolve_all(style_map: &StyleMap) -> Result<usize, String> {
     let mut resolved_count = 0usize;
 
     for (hook, classes) in &style_map.hooks {
-        let tokens: Vec<&str> = classes.split_whitespace().collect();
+        let tokens = match split_whitespace_aware(hook, classes) {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                errors.push(format!(
+                    "风格 `{}` 的 `.{hook}` 词法错误：{err}",
+                    style_map.name
+                ));
+                continue;
+            }
+        };
         let lowered = match ds.lower_candidates_checked(&tokens, CapabilityMatrix::CURRENT) {
             Ok(lowered) => lowered,
             Err(err) => {

@@ -95,11 +95,13 @@ impl AdaptRules {
         adapted
     }
 
-    /// 对空格分隔的工具类串逐 token 规范化并保持原始顺序。
+    /// 对空格分隔的工具类串逐 token 规范化并保持原始顺序（保留带引号/括号任意值完整性）。
     #[must_use]
     pub fn adapt_class_list(&self, classes: &str) -> String {
-        let mut out = Vec::new();
-        for tok in classes.split_whitespace() {
+        let tokens = split_whitespace_aware("adapt_class_list", classes)
+            .unwrap_or_else(|_| classes.split_whitespace().collect());
+        let mut out = Vec::with_capacity(tokens.len());
+        for tok in tokens {
             out.push(self.adapt_token(tok));
         }
         out.join(" ")
@@ -291,7 +293,10 @@ fn split_css_statements<'a>(selector: &str, body: &'a str) -> Result<Vec<&'a str
 }
 
 /// 按顶层空白切分 `@apply` 候选列表，保留带引号/括号任意值完整性。
-fn split_whitespace_aware<'a>(selector: &str, input: &'a str) -> Result<Vec<&'a str>, String> {
+pub(crate) fn split_whitespace_aware<'a>(
+    selector: &str,
+    input: &'a str,
+) -> Result<Vec<&'a str>, String> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     let mut sq = 0usize;
@@ -490,7 +495,7 @@ fn rewrite_bracket_selector_tags(token: &str, map: &BTreeMap<String, String>) ->
     }
     let mut out = String::with_capacity(token.len() + 8);
     for seg in variants {
-        if let Some(open_sq) = seg.find('[')
+        if let Some(open_sq) = find_unescaped_open_bracket(seg)
             && is_selector_variant_prefix(&seg[..open_sq])
         {
             out.push_str(&rewrite_selector_variant_segment(seg, map));
@@ -501,6 +506,22 @@ fn rewrite_bracket_selector_tags(token: &str, map: &BTreeMap<String, String>) ->
     }
     out.push_str(core);
     out
+}
+
+fn find_unescaped_open_bracket(seg: &str) -> Option<usize> {
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'[' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 fn is_selector_variant_prefix(prefix: &str) -> bool {
