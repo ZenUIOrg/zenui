@@ -1,6 +1,6 @@
 //! 生产文件与分层集成测试目标预算。
 //!
-//! 行数预算只约束 SDK crate：验证 crate（app、conformance、demo、perf、
+//! 行数预算只约束 SDK crate：验证 crate（conformance、demo、perf、
 //! test-support）与 xtask 不随 SDK 发布，它们的文件不在硬上限内。例外只写在
 //! [`FILE_EXCEPTIONS`] 里，每条带理由；超过例外上限或未登记的 SDK 文件都会失败。
 //!

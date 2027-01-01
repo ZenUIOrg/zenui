@@ -2,7 +2,7 @@
 //!
 //! - `gate [--fast|--pr|--ci-mirror]`：本地高速门禁编排器，采用统一特征单次编译与
 //!   无头并发 ∥ GPU/UIA 串行双泳道调度；
-//! - `binary-size [--profile <name|all>] [--json]`：构建并解析可执行文件总字节数与 PE 节区占用；
+//! - `binary-size [--profile <name|all>] [--clean-target] [--check-budget] [--budget <path>] [--preset <name>] [--forbid-symbol <substr>] [--json]`：构建并解析可执行文件总字节数、PE 节区/IAT 导入表、`/lldmap` 逐 crate 归因与预算门禁；
 //! - `size-report`：读取 `cargo metadata` 与成员目录，报告生产文件行数热点、
 //!   按层分配的顶层集成测试目标与上限；
 //! - `check-architecture`：校验依赖边、unsafe 边界、文件与分层测试目标预算，并编译只依赖
@@ -276,6 +276,17 @@ fn parse_lockfile_packages(lock_text: &str) -> std::collections::BTreeSet<(Strin
 fn verify_lockfile_subset(root_text: &str, template_text: &str) -> Result<String, Vec<String>> {
     let root_pkgs = parse_lockfile_packages(root_text);
     let template_pkgs = parse_lockfile_packages(template_text);
+    if root_pkgs.is_empty() {
+        return Err(vec![
+            "模板锁文件同步：根 Cargo.lock 未解析出任何包条目".to_owned(),
+        ]);
+    }
+    if !template_pkgs.iter().any(|(name, _)| name == "minimal-app") || template_pkgs.len() < 2 {
+        return Err(vec![
+            "模板锁文件同步：templates/minimal-app/Cargo.lock 缺少 minimal-app 或依赖条目"
+                .to_owned(),
+        ]);
+    }
     let drifted: Vec<String> = template_pkgs
         .iter()
         .filter(|(name, _)| name != "minimal-app")
@@ -284,7 +295,7 @@ fn verify_lockfile_subset(root_text: &str, template_text: &str) -> Result<String
         .collect();
     if drifted.is_empty() {
         Ok(format!(
-            "模板锁文件同步：templates/minimal-app/Cargo.lock（{} 个依赖项）是根 Cargo.lock 的严格子集",
+            "模板锁文件同步：templates/minimal-app/Cargo.lock（{} 个依赖项）是根 Cargo.lock 的子集",
             template_pkgs.len().saturating_sub(1)
         ))
     } else {

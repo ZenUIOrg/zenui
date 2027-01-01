@@ -223,6 +223,10 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.vello_common]
 opt-level = 2
+[profile.dev.package.color]
+opt-level = 2
+[profile.dev.package.peniko]
+opt-level = 2
 [profile.dev.package.kurbo]
 opt-level = 2
 [profile.dev.package.fearless_simd]

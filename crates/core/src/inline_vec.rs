@@ -144,27 +144,22 @@ impl<T, const N: usize> InlineVec<T, N> {
     }
 
     /// 清空全部元素；已溢出到堆的实例保留堆容量以避免重复分配。
+    ///
+    /// 若某个元素的 `Drop` 发生 panic，已析构元素不会被重复释放且剩余前缀保持紧密无空洞。
     pub fn clear(&mut self) {
-        match &mut self.inner {
-            Inner::Inline { len, slots } => {
-                for slot in &mut slots[..*len] {
-                    *slot = None;
-                }
-                *len = 0;
-            }
-            Inner::Heap(vec) => vec.clear(),
-        }
+        self.truncate(0);
     }
 
     /// 截断到至多 `new_len` 个元素；若当前长度不大于 `new_len` 则不作修改。
+    ///
+    /// 若被截断元素的 `Drop` 发生 panic，已移除槽位已完成收缩且 `slots[..len]` 维持紧密不变量。
     pub fn truncate(&mut self, new_len: usize) {
         match &mut self.inner {
             Inner::Inline { len, slots } => {
-                if new_len < *len {
-                    for slot in &mut slots[new_len..*len] {
-                        *slot = None;
-                    }
-                    *len = new_len;
+                while *len > new_len {
+                    *len -= 1;
+                    let removed = slots[*len].take();
+                    drop(removed);
                 }
             }
             Inner::Heap(vec) => vec.truncate(new_len),
@@ -172,22 +167,57 @@ impl<T, const N: usize> InlineVec<T, N> {
     }
 
     /// 按顺序保留满足谓词 `keep` 的元素。
+    ///
+    /// 内联存储采用栈上 RAII 守卫：即使谓词 `keep` 或被移除元素的 `Drop` 发生 panic，
+    /// 尚未处理的尾部元素也会在 unwind 时被紧密平移并更新长度，保持 `slots[..len]` 零空洞。
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut keep: F) {
         match &mut self.inner {
             Inner::Inline { len, slots } => {
-                let mut write = 0usize;
-                for read in 0..*len {
-                    let keep_item = slots[read].as_ref().is_some_and(&mut keep);
-                    if keep_item {
-                        if write != read {
-                            slots[write] = slots[read].take();
+                struct RetainGuard<'a, T, const N: usize> {
+                    len: &'a mut usize,
+                    slots: &'a mut [Option<T>; N],
+                    orig_len: usize,
+                    read: usize,
+                    write: usize,
+                }
+
+                impl<T, const N: usize> Drop for RetainGuard<'_, T, N> {
+                    fn drop(&mut self) {
+                        while self.read < self.orig_len {
+                            if self.write != self.read {
+                                self.slots[self.write] = self.slots[self.read].take();
+                            }
+                            self.write += 1;
+                            self.read += 1;
                         }
-                        write += 1;
-                    } else {
-                        slots[read] = None;
+                        *self.len = self.write;
                     }
                 }
-                *len = write;
+
+                let orig_len = *len;
+                let mut guard = RetainGuard {
+                    len,
+                    slots,
+                    orig_len,
+                    read: 0,
+                    write: 0,
+                };
+                while guard.read < guard.orig_len {
+                    let keep_item = guard.slots[guard.read].as_ref().is_some_and(&mut keep);
+                    if keep_item {
+                        if guard.write != guard.read {
+                            guard.slots[guard.write] = guard.slots[guard.read].take();
+                        }
+                        guard.write += 1;
+                        guard.read += 1;
+                    } else {
+                        // 先取出并推进 `read`，再执行 `drop`：即使 `Drop` panic，
+                        // `RetainGuard` 也不会再次访问当前槽位或留下空洞。
+                        let removed = guard.slots[guard.read].take();
+                        guard.read += 1;
+                        drop(removed);
+                    }
+                }
             }
             Inner::Heap(vec) => vec.retain(keep),
         }
@@ -603,5 +633,97 @@ mod tests {
         assert_eq!(iter.next().map(|x| x.id), Some(0));
         assert_eq!(drops.load(Ordering::SeqCst), 4);
         assert!(iter.next().is_none());
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn retain_predicate_panic_preserves_dense_inline_invariant() {
+        let mut v: InlineVec<i32, 4> = [10, 20, 30, 40].into_iter().collect();
+        let outcome = crate::catch_panic(|| {
+            v.retain(|&x| match x {
+                10 => false,
+                20 => true,
+                30 => panic!("predicate boom"),
+                _ => true,
+            });
+        });
+        assert!(outcome.is_err());
+        assert_eq!(v.len(), 3);
+        assert_eq!(v.get(0), Some(&20));
+        assert_eq!(v.get(1), Some(&30));
+        assert_eq!(v.get(2), Some(&40));
+        assert_eq!(v[0], 20);
+        assert_eq!(v[1], 30);
+        assert_eq!(v[2], 40);
+        assert_eq!(v.iter().len(), 3);
+        assert_eq!(v.iter().copied().collect::<Vec<_>>(), vec![20, 30, 40]);
+        assert_eq!(v, [20, 30, 40].into_iter().collect());
+        assert_eq!(v.pop(), Some(40));
+        assert_eq!(v.pop(), Some(30));
+        assert_eq!(v.pop(), Some(20));
+        assert_eq!(v.pop(), None);
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn retain_and_truncate_drop_panic_preserve_dense_inline_invariant() {
+        struct BoomDrop {
+            id: usize,
+            panic_on_drop: bool,
+        }
+        impl Drop for BoomDrop {
+            fn drop(&mut self) {
+                if self.panic_on_drop {
+                    panic!("drop boom {}", self.id);
+                }
+            }
+        }
+
+        // retain 中被丢弃元素的 Drop panic
+        let mut v: InlineVec<BoomDrop, 4> = InlineVec::new();
+        v.push(BoomDrop {
+            id: 1,
+            panic_on_drop: false,
+        });
+        v.push(BoomDrop {
+            id: 2,
+            panic_on_drop: true,
+        });
+        v.push(BoomDrop {
+            id: 3,
+            panic_on_drop: false,
+        });
+        let outcome = crate::catch_panic(|| {
+            v.retain(|item| item.id != 2);
+        });
+        assert!(outcome.is_err());
+        assert_eq!(v.len(), 2);
+        assert_eq!(v.iter().map(|i| i.id).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(v[0].id, 1);
+        assert_eq!(v[1].id, 3);
+
+        // truncate / clear 中元素的 Drop panic
+        let mut t: InlineVec<BoomDrop, 4> = InlineVec::new();
+        t.push(BoomDrop {
+            id: 10,
+            panic_on_drop: false,
+        });
+        t.push(BoomDrop {
+            id: 20,
+            panic_on_drop: true,
+        });
+        t.push(BoomDrop {
+            id: 30,
+            panic_on_drop: false,
+        });
+        let outcome = crate::catch_panic(|| {
+            t.clear();
+        });
+        assert!(outcome.is_err());
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.iter().len(), 1);
+        assert_eq!(t[0].id, 10);
+        t.clear();
+        assert!(t.is_empty());
     }
 }

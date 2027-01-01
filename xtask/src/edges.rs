@@ -1166,6 +1166,7 @@ mod tests {
             ALLOWED.iter().map(|(name, _)| *name).collect();
         let rank_set: std::collections::BTreeSet<&str> =
             RANKS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(rank_set.len(), RANKS.len(), "RANKS 中存在重复成员条目");
         assert_eq!(
             allowed_set, rank_set,
             "ALLOWED 与 RANKS 成员集合必须一一对应"

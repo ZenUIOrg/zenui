@@ -303,10 +303,10 @@ fn is_shader_path(path: &str) -> bool {
         )
 }
 
-/// 独立模板自身与 `workspace_drift.rs` 断言对齐的根清单/工具链文件均触发模板检查。
+/// 独立模板自身与 `workspace_drift.rs` 断言对齐的根清单/锁文件/工具链均触发模板检查。
 fn is_template_trigger_path(path: &str) -> bool {
     path.starts_with("templates/minimal-app/")
-        || matches!(path, "Cargo.toml" | "rust-toolchain.toml")
+        || matches!(path, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml")
 }
 
 /// 沿工作区全部依赖边（正常、build、dev）计算 `roots` 的传递反向闭包。

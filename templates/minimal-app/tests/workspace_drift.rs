@@ -35,7 +35,9 @@ fn all_tables(manifest: &str) -> BTreeMap<String, Vec<String>> {
     let mut tables = BTreeMap::new();
     let mut current: Option<String> = None;
     for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
+        if line.starts_with("[[") && line.ends_with("]]") {
+            current = None;
+        } else if line.starts_with('[') && line.ends_with(']') {
             let name = line.trim_matches(['[', ']']).to_owned();
             tables.entry(name.clone()).or_insert_with(Vec::new);
             current = Some(name);
@@ -158,6 +160,10 @@ fn dev_profiles_match_the_root_workspace() {
         "profile.dev.build-override",
         "profile.dev.package.\"*\"",
     ] {
+        assert!(
+            template.contains_key(table),
+            "templates/minimal-app missing [{table}]"
+        );
         assert_eq!(
             template.get(table),
             root_tables.get(table),
@@ -180,6 +186,10 @@ fn release_profile_matches_the_root_workspace() {
         "profile.release-size.package.fearless_simd",
         "profile.release-abort",
     ] {
+        assert!(
+            template.contains_key(table),
+            "templates/minimal-app missing [{table}]"
+        );
         assert_eq!(
             template.get(table),
             root_tables.get(table),
@@ -197,7 +207,16 @@ fn cargo_lock_versions_are_subset_of_root_workspace() {
         fs::read_to_string(Path::new("Cargo.lock")).expect("read templates/minimal-app/Cargo.lock");
     let root_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read root Cargo.lock");
     let root_pkgs = lockfile_packages(&root_lock);
-    let drifted: Vec<(String, String)> = lockfile_packages(&template_lock)
+    let template_pkgs = lockfile_packages(&template_lock);
+    assert!(
+        !root_pkgs.is_empty(),
+        "root Cargo.lock parsed zero packages"
+    );
+    assert!(
+        template_pkgs.iter().any(|(name, _)| name == "minimal-app") && template_pkgs.len() >= 2,
+        "templates/minimal-app/Cargo.lock missing minimal-app or dependencies"
+    );
+    let drifted: Vec<(String, String)> = template_pkgs
         .into_iter()
         .filter(|(name, _)| name != "minimal-app")
         .filter(|pair| !root_pkgs.contains(pair))
