@@ -1,14 +1,15 @@
-//! GPU 层内建视觉调色板（[`Theme`] 的单源派生视图）。
+//! 内建视觉调色板（[`Theme`] 的单源派生视图）与已解析颜色字面值解包。
 
+use zenui_style::Color;
 use zenui_style::theme::{MissingToken, Theme, ThemeMode};
 use zenui_style::token::ColorToken;
 
-/// GPU 层绘制内建视觉时使用的调色板；各字段是 RGBA 字节，按目标视图的转移
+/// 场景与渲染层绘制内建视觉时使用的调色板；各字段是 RGBA 字节，按目标视图的转移
 /// 函数解释。
 ///
 /// 调色板只是 [`Theme`] 的派生视图：[`RenderPalette::from_theme`] 是唯一的
 /// 构造入口，把颜色 token 映射到字段。场景在构建时从 [`crate::SceneEnv`] 的
-/// 主题派生调色板，绘制记录缓存与 [`super::GpuRenderer`] 只使用场景携带的那一份；
+/// 主题派生调色板，绘制记录缓存与 GPU 渲染器只使用场景携带的那一份；
 /// 没有与主题并列的内建 palette，也没有静默回退。
 ///
 /// 纯色（0 或 255）在两种 BGRA 格式下写出相同的字节；中间调在 sRGB 视图上
@@ -143,6 +144,28 @@ impl RenderPalette {
     }
 }
 
+/// 场景解析后的颜色字面值到 RGBA 字节。
+///
+/// 场景在样式解析时已把 class token 与 inline [`Color::Token`] 都展开为
+/// [`Color::Literal`]；绘制不再按调色板分派语义角色。
+///
+/// # Panics
+///
+/// 未解析的颜色 token 到达绘制说明场景样式解析被绕过，是内部不变量错误。
+pub(crate) fn resolve_color(color: Color) -> [u8; 4] {
+    match color {
+        Color::Literal(rgba) => rgba,
+        Color::Token(token) => {
+            unreachable!("scene style resolution expands color tokens before paint: {token:?}")
+        }
+        Color::TokenAlpha(token, percent) => {
+            unreachable!(
+                "scene style resolution expands alpha color tokens before paint: {token:?}/{percent}"
+            )
+        }
+    }
+}
+
 const fn with_alpha(color: [u8; 4], alpha: u8) -> [u8; 4] {
     [color[0], color[1], color[2], alpha]
 }
@@ -152,7 +175,6 @@ mod tests {
     use zenui_style::Color;
     use zenui_style::theme::HighContrastColors;
 
-    use super::super::resolve_color;
     use super::*;
 
     const COLORS: HighContrastColors = HighContrastColors {

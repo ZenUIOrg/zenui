@@ -12,19 +12,60 @@
 use std::collections::{HashMap, VecDeque};
 
 use vello_common::kurbo::Rect as KurboRect;
-use zenui_gpu::RectU32;
 use zenui_presentation::NodeId;
 use zenui_style::cascade::{BackgroundBoxVal, BlendModeVal};
 
-use crate::gpu::{RenderPalette, resolve_color};
 use crate::layout::geometry::{Rect, Viewport};
 use crate::paint::{CornerRadii, effective_border_widths};
+use crate::palette::{RenderPalette, resolve_color};
 use crate::scene::{
     ClipId, ClipShape, DisplayItemKey, DisplayList, DisplayPayload, EffectId, ElementPart,
     PaintKey, PropertyTrees, ScrollAxis, ScrollContainer, Visual, effective_paint_bounds,
     intersect_rect,
 };
 use crate::text::ColorGlyphFormat;
+
+/// 无符号整数物理像素矩形（与 `zenui_gpu::RectU32` 同构，供无 GPU 场景规划复用）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RectU32 {
+    /// 左上角物理像素 X 坐标。
+    pub x: u32,
+    /// 左上角物理像素 Y 坐标。
+    pub y: u32,
+    /// 矩形物理像素宽度。
+    pub width: u32,
+    /// 矩形物理像素高度。
+    pub height: u32,
+}
+
+impl RectU32 {
+    /// 构造无符号整数物理像素矩形。
+    #[must_use]
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl From<RectU32> for zenui_gpu::RectU32 {
+    #[inline]
+    fn from(r: RectU32) -> Self {
+        Self::new(r.x, r.y, r.width, r.height)
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl From<zenui_gpu::RectU32> for RectU32 {
+    #[inline]
+    fn from(r: zenui_gpu::RectU32) -> Self {
+        Self::new(r.x, r.y, r.width, r.height)
+    }
+}
 
 /// 自适应滚动瓦片环默认单块瓦片物理边长（像素）。
 pub const DEFAULT_SCROLL_TILE_SIZE_PX: u32 = 256;

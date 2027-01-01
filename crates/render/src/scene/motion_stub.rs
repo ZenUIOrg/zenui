@@ -101,7 +101,7 @@ impl MotionPresence {
         _env: &SceneEnv,
         _viewport: Viewport,
         _shaper: &mut TextShaper,
-        _palette: crate::gpu::RenderPalette,
+        _palette: crate::palette::RenderPalette,
     ) -> Result<(Vec<NodeId>, Option<f64>), SceneError> {
         Ok((Vec::new(), None))
     }

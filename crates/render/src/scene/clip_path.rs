@@ -7,18 +7,20 @@
 
 use std::sync::Arc;
 
-use vello_common::kurbo::{
-    BezPath, Circle as KurboCircle, Ellipse as KurboEllipse, Point as KurboPoint,
-    Rect as KurboRect, Shape, SvgArc, Vec2,
-};
+use vello_common::kurbo::{BezPath, Point as KurboPoint, Rect as KurboRect, Shape};
+#[cfg(feature = "effects")]
+use vello_common::kurbo::{Circle as KurboCircle, Ellipse as KurboEllipse, SvgArc, Vec2};
 use vello_common::peniko::Fill;
+#[cfg(feature = "effects")]
 use zenui_style::cascade::{
     ClipBasicShape, ClipFillRule, ClipGeometryBox, ClipPathSegment, ClipPathVal, ClipRoundRadii,
     ClipShapeRadius, LengthPercentage, LengthPercentageOrAuto,
 };
 
 use crate::layout::geometry::{Point, Rect};
-use crate::paint::{CornerRadii, build_rounded_rect_path};
+use crate::paint::CornerRadii;
+#[cfg(feature = "effects")]
+use crate::paint::build_rounded_rect_path;
 
 use super::intersect_rect;
 use super::paint_visuals::PaintVisuals;
@@ -27,6 +29,7 @@ use super::style::ResolvedStyle;
 
 /// 精确本地点内判定快路径（与 `path` 同源，避免常见几何形状在命中热路径上做路径求交）。
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(feature = "effects"), allow(dead_code))]
 enum ClipExactShape {
     Empty,
     Rect(Rect),
@@ -51,6 +54,7 @@ pub(crate) struct ResolvedClipPath {
 }
 
 impl ResolvedClipPath {
+    #[cfg(feature = "effects")]
     fn empty(fill_rule: Fill) -> Self {
         Self {
             path: BezPath::new(),
@@ -180,6 +184,7 @@ pub(crate) fn border_box_hit_contains(
     rounded_rect_contains(local_box, corners, local_pt)
 }
 
+#[cfg(feature = "effects")]
 fn fill_rule_to_peniko(rule: ClipFillRule) -> Fill {
     match rule {
         ClipFillRule::NonZero => Fill::NonZero,
@@ -196,6 +201,7 @@ fn kurbo_rect(r: Rect) -> KurboRect {
     )
 }
 
+#[cfg(feature = "effects")]
 fn rect_from_kurbo(r: KurboRect) -> Rect {
     let w = (r.x1 - r.x0).max(0.0) as f32;
     let h = (r.y1 - r.y0).max(0.0) as f32;
@@ -209,6 +215,7 @@ fn rect_from_kurbo(r: KurboRect) -> Rect {
 }
 
 /// CSS Backgrounds & Borders 3/4 外扩圆角（用于 `clip-path: margin-box` 无形状形式，与阴影/外轮廓法向系数一致）。
+#[cfg(feature = "effects")]
 fn outset_corner_radii(base: CornerRadii, margin: [f32; 4]) -> CornerRadii {
     let adjust_corner = |(rx, ry): (f64, f64),
                          mx: f64,
@@ -250,6 +257,7 @@ fn outset_corner_radii(base: CornerRadii, margin: [f32; 4]) -> CornerRadii {
     }
 }
 
+#[cfg(feature = "effects")]
 fn resolve_reference_box(
     gbox: ClipGeometryBox,
     border_box: Rect,
@@ -308,6 +316,7 @@ fn resolve_reference_box(
     }
 }
 
+#[cfg(feature = "effects")]
 fn eval_round_radii(round: Option<ClipRoundRadii>, box_w: f64, box_h: f64) -> CornerRadii {
     let Some(r) = round else {
         return CornerRadii::ZERO;
@@ -331,6 +340,7 @@ fn eval_round_radii(round: Option<ClipRoundRadii>, box_w: f64, box_h: f64) -> Co
     .clamp_overlap(box_w, box_h)
 }
 
+#[cfg(feature = "effects")]
 fn resolved_rect_or_rrect(rect: Rect, radii: CornerRadii) -> ResolvedClipPath {
     if !rect.x.is_finite()
         || !rect.y.is_finite()
@@ -362,6 +372,7 @@ fn resolved_rect_or_rrect(rect: Rect, radii: CornerRadii) -> ResolvedClipPath {
 }
 
 /// 将类型化 [`ClipPathVal`] 按元素本地边框盒与盒模型厚度求值为 [`ResolvedClipPath`]。
+#[cfg(feature = "effects")]
 pub(crate) fn resolve_clip_path(
     val: &ClipPathVal,
     border_box: Rect,
@@ -714,6 +725,7 @@ pub(crate) fn resolve_clip_path(
     }
 }
 
+#[cfg(feature = "effects")]
 fn kurbo_arc_to_path(svg_arc: &SvgArc, path: &mut BezPath) -> bool {
     let Some(arc) = vello_common::kurbo::Arc::from_svg_arc(svg_arc) else {
         return false;
@@ -724,7 +736,8 @@ fn kurbo_arc_to_path(svg_arc: &SvgArc, path: &mut BezPath) -> bool {
     true
 }
 
-/// 按元素本地边框盒、布局边厚与圆角解析 `clip-path`（未声明时返回 `None`）。
+/// 按元素本地边框盒、布局边厚与圆角解析 `clip-path`（未声明或未启用 `effects` 时返回 `None`）。
+#[cfg(feature = "effects")]
 pub(super) fn resolve_element_clip_path(
     local_rect: Rect,
     layout: &taffy::Layout,
@@ -765,6 +778,16 @@ pub(super) fn resolve_element_clip_path(
         margin,
         border_radii,
     )))
+}
+
+#[cfg(not(feature = "effects"))]
+pub(super) fn resolve_element_clip_path(
+    _local_rect: Rect,
+    _layout: &taffy::Layout,
+    _resolved: ResolvedStyle,
+    _paint_visuals: Option<&PaintVisuals>,
+) -> Option<Arc<ResolvedClipPath>> {
+    None
 }
 
 /// 按元素本地边框盒与 `overflow-x`/`overflow-y` 构造供 `ClipTree` 使用的裁剪形状。
@@ -927,7 +950,7 @@ pub(super) fn compute_world_paint_bounds(
     compute_world_paint_bounds_with_matrix(world_mat, transforms, clips, clip_id, local_bounds)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "effects"))]
 mod tests {
     use std::sync::Arc;
 

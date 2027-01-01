@@ -14,6 +14,8 @@ default = []
 # 仅离线 AOT 着色器管线 `build-shaders` / `check-shaders` 需要 `naga`；
 # 默认关闭以让高频运行的 `check-docs` / `check-architecture` / `size-report` / `gate` 零 `naga` 编译开销。
 shaders = ["dep:naga"]
+# 仅离线重生成 `zenui-render` 静态 CSS 表 `generate-render` 需要 `zenui-style`；默认关闭以保持常规门禁轻快。
+codegen = ["dep:zenui-style"]
 
 [dependencies]
 naga = { workspace = true, optional = true }
@@ -21,6 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 zenui-cli.workspace = true
 zenui-gpu.workspace = true
+zenui-style = { workspace = true, features = ["blob-encode", "runtime-css"], optional = true }
 
 [lints]
 workspace = true

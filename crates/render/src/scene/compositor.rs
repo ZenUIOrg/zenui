@@ -32,12 +32,11 @@ use zenui_style::cascade::{BlendModeVal, FixedPercent, LengthPercentage, Transfo
 #[cfg(feature = "motion")]
 use zenui_style::cascade::{ComputedStyle, StandardProperty, Transform2dOp};
 
-use crate::gpu::sdf_atlas::can_rasterize_compositor_icon;
-use crate::gpu::sdf_foreground::resolve_icon_sprite_paint;
-use crate::gpu::{RenderPalette, resolve_color};
+use crate::icon::compositor_raster::{can_rasterize_compositor_icon, resolve_icon_sprite_paint};
 use crate::icon::{ICON_DESIGN_SIZE, IconElement};
 use crate::layout::geometry::{Point, Rect};
 use crate::paint::{CornerRadii, effective_border_widths};
+use crate::palette::{RenderPalette, resolve_color};
 
 use super::incremental::effective_paint_bounds;
 use super::paint_record::{DisplayItem, DisplayPayload, ElementPart, PaintElement};

@@ -293,11 +293,14 @@ pub(crate) fn prepare_text(
     let has_soft_hyphen = source.contains('\u{00AD}');
     let has_tab = preserves_tabs(collapse) && source.contains('\t');
 
+    let has_auto_hyphen =
+        hyphens == HyphensVal::Auto && (cfg!(feature = "hyphenation-en") || hyphenator.is_some());
+
     // 快路径：无变换、无合成小型大写、无软连字符、无需自动断词、无制表位、无需空白改写。
     if transform == TextTransformVal::None
         && synthetic_caps == SyntheticCapsMode::None
         && !has_soft_hyphen
-        && hyphens != HyphensVal::Auto
+        && !has_auto_hyphen
         && !has_tab
         && is_whitespace_already_canonical(source, collapse)
     {

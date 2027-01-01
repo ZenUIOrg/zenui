@@ -1,7 +1,7 @@
-//! 三模式公共 SDK 纵向隔离 consumer 校验。
+//! 四模式公共 SDK 与测试宿主纵向隔离 consumer 校验。
 //!
-//! 在 target 目录内生成三份独立最小 workspace（共享同一 `minimal-consumer-target` 构建缓存），
-//! 分别验证垂直组件隔离与单源注册表（ADR-0105）的三条硬隔离不变量：
+//! 在 target 目录内生成四份独立最小 workspace（共享同一 `minimal-consumer-target` 构建缓存），
+//! 分别验证垂直组件隔离、单源注册表（ADR-0105）与 `zenui-test` 无 GPU 轻量默认图的四条硬隔离不变量：
 //! 1. **Mode 0（裸 `zenui`，`default = []`）**：只编译核心 `Runtime`/`view!`/`RowStoreQuery`，
 //!    目标依赖树零 `zenui-ui`、零 `zenui-shadcn`、零 `zenui-behavior`、零 `zenui-css-parse`/
 //!    `zenui-css`/`zenui-tailwind`、零 GPU/render/host/windows；
@@ -10,7 +10,11 @@
 //!    `card`/`all`）、`zenui-ui` 仅开启 `_prop`/`button`，且 **`zenui-behavior` 彻底缺席**；
 //! 3. **Mode B（`zenui add button --style maia` 源码拷贝模式：`ui-button`）**：直接调用
 //!    `zenui_cli::add::add_components` 生成本地拥有的 `components::ui::button::Button` 并完成
-//!    编译，断言 **`zenui-shadcn` 与 `zenui-behavior` 双双彻底缺席**。
+//!    编译，断言 **`zenui-shadcn` 与 `zenui-behavior` 双双彻底缺席**；
+//! 4. **Mode C（`zenui-test` 默认 `scene` 无头测试宿主）**：挂载 `TestApp::new()` 并构建场景，
+//!    断言目标依赖树零 `zenui-gpu`/`zenui-dx12`/`zenui-metal`/`zenui-vulkan`/`wgpu`/`pollster`/
+//!    `zenui-windows`/`glifo`/`png`，零 `zenui-ui`/`zenui-shadcn`/`zenui-behavior`/`zenui-demo`，
+//!    零 `zenui-css-parse`/`zenui-css`/`zenui-tailwind`，且 `zenui-render` 不开启 `gpu`/`standard`/`full`。
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -126,11 +130,40 @@ pub fn owned_copy_in_button() -> MountResult<MountPlan> {
 }
 "#;
 
+/// Mode C（`zenui-test` 默认 `scene`）：挂载无头 `TestApp`，零 GPU/UI/shadcn/Tailwind/demo。
+const MODE_C_SOURCE: &str = r#"//! Mode C consumer：`zenui-test` 默认 `scene` 零 GPU、零 UI/shadcn/behavior/Tailwind/demo。
+
+#![forbid(unsafe_code)]
+#![allow(
+    unused_braces,
+    reason = "{} is the intentionally supported event-expression syntax"
+)]
+
+use zenui::prelude::*;
+use zenui_test::TestApp;
+
+pub fn headless_smoke() -> String {
+    let mut app = TestApp::new();
+    app.mount_headless(|| {
+        view! {
+            <view class="p-4">
+                <text>"minimal test host"</text>
+            </view>
+        }
+    })
+    .expect("mount headless");
+    let root = app.root();
+    let tree = root.tree().expect("tree");
+    tree.roots[0].children[0].text.clone()
+}
+"#;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsumerMode {
     Bare,
     ManagedShadcnButton,
     CopyInUiButton,
+    MinimalTestHost,
 }
 
 impl ConsumerMode {
@@ -139,6 +172,7 @@ impl ConsumerMode {
             Self::Bare => "裸 zenui（default = []）",
             Self::ManagedShadcnButton => "Mode A（shadcn-button + shadcn-label）",
             Self::CopyInUiButton => "Mode B（zenui add button --style maia + ui-button）",
+            Self::MinimalTestHost => "Mode C（zenui-test 默认 scene，零 GPU/UI/shadcn/Tailwind）",
         }
     }
 }
@@ -181,6 +215,12 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
         .join("zenui")
         .to_string_lossy()
         .replace('\\', "/");
+    let test_host_path = workspace
+        .root
+        .join("crates")
+        .join("test")
+        .to_string_lossy()
+        .replace('\\', "/");
 
     let mut violations = Vec::new();
 
@@ -189,6 +229,7 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
         &base.join("mode-bare"),
         "zenui-consumer-bare",
         &facade_path,
+        None,
         &[],
         BARE_SOURCE,
         None,
@@ -202,6 +243,7 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
         &base.join("mode-a-managed"),
         "zenui-consumer-mode-a",
         &facade_path,
+        None,
         &["shadcn-button", "shadcn-label"],
         MODE_A_SOURCE,
         None,
@@ -234,6 +276,7 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
                 &mode_b_dir,
                 "zenui-consumer-mode-b",
                 &facade_path,
+                None,
                 &feats,
                 MODE_B_SOURCE,
                 Some("pub mod ui;\n"),
@@ -245,9 +288,23 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
         Err(err) => violations.push(format!("Mode B 生成拷贝组件失败：{err}")),
     }
 
+    // 4. Mode C: `zenui-test` 默认 `scene` 最小消费者（零 GPU/DX12/wgpu/UI/shadcn/behavior/Tailwind/demo）
+    check_mode_crate(
+        &base.join("mode-c-test-host"),
+        "zenui-consumer-mode-c",
+        &facade_path,
+        Some(&test_host_path),
+        &[],
+        MODE_C_SOURCE,
+        None,
+        &target,
+        ConsumerMode::MinimalTestHost,
+        &mut violations,
+    );
+
     if violations.is_empty() {
         Ok(vec![
-            "三模式最小 consumer 全部通过：Bare 零 ui/shadcn/behavior；Mode A（shadcn-button + shadcn-label）零 behavior/card；Mode B（zenui add button --style maia + ui-button）零 shadcn/behavior；全部不含 gpu/render/host/windows/css-parse/tailwind"
+            "四模式最小 consumer 全部通过：Bare 零 ui/shadcn/behavior；Mode A（shadcn-button + shadcn-label）零 behavior/card；Mode B（zenui add button --style maia + ui-button）零 shadcn/behavior；Mode C（zenui-test 默认 scene）零 gpu/dx12/wgpu/ui/shadcn/behavior/tailwind/demo"
                 .to_owned(),
         ])
     } else {
@@ -260,6 +317,7 @@ fn check_mode_crate(
     dir: &Path,
     pkg_name: &str,
     facade_path: &str,
+    test_host_path: Option<&str>,
     features: &[&str],
     lib_source: &str,
     components_mod: Option<&str>,
@@ -296,8 +354,11 @@ fn check_mode_crate(
         format!(", features = [{}]", quoted.join(", "))
     };
     let manifest = dir.join("Cargo.toml");
+    let test_host_dep = test_host_path
+        .map(|path| format!("zenui-test = {{ path = \"{path}\" }}\n"))
+        .unwrap_or_default();
     let manifest_text = format!(
-        "[package]\nname = \"{pkg_name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nzenui = {{ path = \"{facade_path}\", default-features = false{features_clause} }}\n\n[workspace]\n"
+        "[package]\nname = \"{pkg_name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n[dependencies]\nzenui = {{ path = \"{facade_path}\", default-features = false{features_clause} }}\n{test_host_dep}\n[workspace]\n"
     );
     if let Err(error) = fs::write(&manifest, manifest_text) {
         violations.push(format!(
@@ -392,18 +453,34 @@ fn check_tree(metadata: &serde_json::Value, mode: ConsumerMode, violations: &mut
     if !names.contains(&"zenui") {
         violations.push(format!("{} 的依赖树里没有 zenui", mode.label()));
     }
-    for forbidden in [
-        "zenui-gpu",
-        "zenui-dx12",
-        "zenui-metal",
-        "zenui-vulkan",
-        "zenui-render",
-        "zenui-host",
-        "zenui-windows",
-    ] {
-        if names.contains(&forbidden) {
+    let forbidden_crates: &[&str] = if mode == ConsumerMode::MinimalTestHost {
+        &[
+            "zenui-gpu",
+            "zenui-dx12",
+            "zenui-metal",
+            "zenui-vulkan",
+            "wgpu",
+            "pollster",
+            "zenui-windows",
+            "zenui-demo",
+            "glifo",
+            "png",
+        ]
+    } else {
+        &[
+            "zenui-gpu",
+            "zenui-dx12",
+            "zenui-metal",
+            "zenui-vulkan",
+            "zenui-render",
+            "zenui-host",
+            "zenui-windows",
+        ]
+    };
+    for forbidden in forbidden_crates {
+        if names.contains(forbidden) {
             violations.push(format!(
-                "{} 的 headless 依赖树包含 {forbidden}；facade 不得链接它",
+                "{} 的依赖树包含 {forbidden}；该隔离模式不得链接它",
                 mode.label()
             ));
         }
@@ -419,7 +496,7 @@ fn check_tree(metadata: &serde_json::Value, mode: ConsumerMode, violations: &mut
         violations.push(format!("{} 的 metadata 缺少根节点", mode.label()));
         return;
     };
-    let direct: Vec<&str> = node["deps"]
+    let mut direct: Vec<&str> = node["deps"]
         .as_array()
         .map(|deps| {
             deps.iter()
@@ -427,9 +504,15 @@ fn check_tree(metadata: &serde_json::Value, mode: ConsumerMode, violations: &mut
                 .collect()
         })
         .unwrap_or_default();
-    if direct != ["zenui"] {
+    direct.sort_unstable();
+    let expected_direct: &[&str] = if mode == ConsumerMode::MinimalTestHost {
+        &["zenui", "zenui_test"]
+    } else {
+        &["zenui"]
+    };
+    if direct != expected_direct {
         violations.push(format!(
-            "{} 的直接依赖必须只有 zenui，实际为 {direct:?}",
+            "{} 的直接依赖必须为 {expected_direct:?}，实际为 {direct:?}",
             mode.label()
         ));
     }
@@ -437,15 +520,19 @@ fn check_tree(metadata: &serde_json::Value, mode: ConsumerMode, violations: &mut
 
 /// 校验目标侧（不含 proc-macro 宿主侧）依赖树：
 /// - 所有模式禁止 `zenui-css-parse` / `zenui-css` / `zenui-tailwind`，且 `zenui-style` 不得开启
-///   `runtime-css` / `cssom-trace` / `blob-encode` / `enforce-render-caps`；
+///   `runtime-css` / `cssom-trace` / `blob-encode`；非 `MinimalTestHost` 模式同时禁止
+///   `enforce-render-caps`（`MinimalTestHost` 通过 `zenui-render/minimal` 合法开启 `enforce-render-caps`）；
 /// - `Bare`：禁止 `zenui-ui`、`zenui-shadcn` 与 `zenui-behavior`；
 /// - `ManagedShadcnButton`：禁止 `zenui-behavior`，且 `zenui-shadcn` 不得激活 `card`/`all`、
 ///   `zenui-ui` 仅激活 `_prop`/`button`；
-/// - `CopyInUiButton`：禁止 `zenui-shadcn` 与 `zenui-behavior`，且 `zenui-ui` 仅激活 `_prop`/`button`。
+/// - `CopyInUiButton`：禁止 `zenui-shadcn` 与 `zenui-behavior`，且 `zenui-ui` 仅激活 `_prop`/`button`；
+/// - `MinimalTestHost`：禁止 GPU/UI/shadcn/behavior/Tailwind/demo/`glifo`/`png`/`slotmap`，且
+///   `zenui-render` 仅允许 `minimal`/`system-fonts`。
 fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec<String>) {
     let mut saw_style = false;
     let mut saw_ui = false;
     let mut saw_shadcn = false;
+    let mut saw_render = false;
     let mut reported = BTreeSet::new();
 
     for line in tree_stdout.lines() {
@@ -466,17 +553,54 @@ fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec
                 mode.label()
             ));
         }
+        if matches!(
+            name,
+            "zenui-gpu"
+                | "zenui-dx12"
+                | "zenui-metal"
+                | "zenui-vulkan"
+                | "wgpu"
+                | "pollster"
+                | "zenui-windows"
+                | "zenui-demo"
+                | "glifo"
+                | "png"
+                | "slotmap"
+        ) && reported.insert(format!("crate:{name}"))
+        {
+            violations.push(format!(
+                "{} 的目标侧依赖树包含 {name}；该隔离模式不得链接 GPU/平台/示例/旧 PNG 依赖",
+                mode.label()
+            ));
+        }
         if name == "zenui-behavior" && reported.insert("crate:zenui-behavior".to_owned()) {
             violations.push(format!(
                 "{} 的目标侧依赖树包含 zenui-behavior；该模式不得拉入行为状态机 crate",
                 mode.label()
             ));
         }
+        if name == "zenui-render" {
+            saw_render = true;
+            if mode == ConsumerMode::MinimalTestHost {
+                for feat in &feats {
+                    if !matches!(feat.as_str(), "minimal" | "system-fonts")
+                        && reported.insert(format!("render-feat:{feat}"))
+                    {
+                        violations.push(format!(
+                            "{} 的目标侧 zenui-render 意外开启了多余特性 `{feat}`（仅允许 minimal / system-fonts）",
+                            mode.label()
+                        ));
+                    }
+                }
+            }
+        }
         if name == "zenui-ui" {
             saw_ui = true;
-            if mode == ConsumerMode::Bare && reported.insert("crate:zenui-ui".to_owned()) {
+            if matches!(mode, ConsumerMode::Bare | ConsumerMode::MinimalTestHost)
+                && reported.insert("crate:zenui-ui".to_owned())
+            {
                 violations.push(format!(
-                    "{} 的目标侧依赖树包含 zenui-ui；裸 zenui 必须零组件拉入",
+                    "{} 的目标侧依赖树包含 zenui-ui；该模式必须零组件拉入",
                     mode.label()
                 ));
             } else if matches!(
@@ -497,8 +621,10 @@ fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec
         }
         if name == "zenui-shadcn" {
             saw_shadcn = true;
-            if matches!(mode, ConsumerMode::Bare | ConsumerMode::CopyInUiButton)
-                && reported.insert("crate:zenui-shadcn".to_owned())
+            if matches!(
+                mode,
+                ConsumerMode::Bare | ConsumerMode::CopyInUiButton | ConsumerMode::MinimalTestHost
+            ) && reported.insert("crate:zenui-shadcn".to_owned())
             {
                 violations.push(format!(
                     "{} 的目标侧依赖树包含 zenui-shadcn；该模式必须零 zenui-shadcn 依赖",
@@ -520,11 +646,15 @@ fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec
         if name == "zenui-style" {
             saw_style = true;
             for feat in &feats {
-                if matches!(
-                    feat.as_str(),
-                    "runtime-css" | "cssom-trace" | "blob-encode" | "enforce-render-caps"
-                ) && reported.insert(format!("style-feat:{feat}"))
-                {
+                let forbidden_style_feat = if mode == ConsumerMode::MinimalTestHost {
+                    matches!(feat.as_str(), "runtime-css" | "cssom-trace" | "blob-encode")
+                } else {
+                    matches!(
+                        feat.as_str(),
+                        "runtime-css" | "cssom-trace" | "blob-encode" | "enforce-render-caps"
+                    )
+                };
+                if forbidden_style_feat && reported.insert(format!("style-feat:{feat}")) {
                     violations.push(format!(
                         "{} 的目标侧 zenui-style 不得开启 `{feat}` feature",
                         mode.label()
@@ -536,6 +666,12 @@ fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec
 
     if !saw_style {
         violations.push(format!("{} 的目标侧依赖树缺少 zenui-style", mode.label()));
+    }
+    if mode == ConsumerMode::MinimalTestHost && !saw_render {
+        violations.push(format!(
+            "{} 的目标侧依赖树应包含无 GPU 的 zenui-render",
+            mode.label()
+        ));
     }
     if mode == ConsumerMode::ManagedShadcnButton && (!saw_shadcn || !saw_ui) {
         violations.push(format!(
@@ -695,6 +831,77 @@ zenui-tailwind v0.1.0 []
             assert!(
                 violations.iter().any(|m| m.contains(needle)),
                 "expected violation containing {needle}, got {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mode_c_test_host_accepts_minimal_no_gpu_tree_and_rejects_gpu_ui_tailwind_leaks() {
+        let mode_c_meta = serde_json::json!({
+            "packages": [
+                { "name": "zenui" },
+                { "name": "zenui-test" },
+                { "name": "zenui-render" }
+            ],
+            "resolve": {
+                "root": "consumer",
+                "nodes": [
+                    {
+                        "id": "consumer",
+                        "deps": [
+                            { "name": "zenui" },
+                            { "name": "zenui_test" }
+                        ]
+                    }
+                ]
+            }
+        });
+        let mut meta_v = Vec::new();
+        check_tree(&mode_c_meta, ConsumerMode::MinimalTestHost, &mut meta_v);
+        assert!(meta_v.is_empty(), "{meta_v:?}");
+
+        let mode_c_ok = "\
+zenui-consumer-mode-c v0.0.0 []
+zenui v0.1.0 []
+zenui-test v0.1.0 [default,scene]
+zenui-render v0.1.0 [minimal,system-fonts]
+zenui-style v0.1.0 [default,enforce-render-caps]
+";
+        let mut ok_v = Vec::new();
+        check_target_tree(mode_c_ok, ConsumerMode::MinimalTestHost, &mut ok_v);
+        assert!(ok_v.is_empty(), "{ok_v:?}");
+
+        let mode_c_bad = "\
+zenui-consumer-mode-c v0.0.0 []
+zenui v0.1.0 [dynamic-class]
+zenui-test v0.1.0 [default,scene]
+zenui-render v0.1.0 [bitmap-glyphs,gpu,minimal,standard,system-fonts]
+zenui-gpu v0.1.0 []
+zenui-dx12 v0.1.0 []
+zenui-ui v0.1.0 [button]
+zenui-shadcn v0.1.0 [button]
+zenui-tailwind v0.1.0 []
+zenui-demo v0.1.0 []
+slotmap v1.1.1 []
+zenui-style v0.1.0 [default,enforce-render-caps]
+";
+        let mut bad_v = Vec::new();
+        check_target_tree(mode_c_bad, ConsumerMode::MinimalTestHost, &mut bad_v);
+        for needle in [
+            "zenui-gpu",
+            "zenui-dx12",
+            "zenui-ui",
+            "zenui-shadcn",
+            "zenui-tailwind",
+            "zenui-demo",
+            "slotmap",
+            "`bitmap-glyphs`",
+            "`gpu`",
+            "`standard`",
+        ] {
+            assert!(
+                bad_v.iter().any(|m| m.contains(needle)),
+                "expected {needle} rejection in {bad_v:?}"
             );
         }
     }

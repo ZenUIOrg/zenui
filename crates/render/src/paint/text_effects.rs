@@ -9,7 +9,7 @@ use zenui_style::cascade::{
     TextDecorationThicknessVal,
 };
 
-use crate::gpu::{RenderPalette, resolve_color};
+use crate::palette::{RenderPalette, resolve_color};
 #[cfg(feature = "shadows")]
 use crate::scene::TextRun;
 use crate::scene::{

@@ -28,6 +28,7 @@ members = [
     "crates/gallery",
     "crates/perf",
     "crates/platform-tests",
+    "crates/sdk-tests",
     "crates/conformance",
     "crates/cli",
     "xtask",
@@ -86,22 +87,19 @@ skrifa = "=0.49.0"
 # `zenui-render` / `zenui-windows` 的默认关闭可选 feature，按需启用而不拖累默认二进制体积。
 parley = { version = "=0.13.0", default-features = false, features = ["std"] }
 parley_engine = "=0.13.0"
-png = "=0.18.1"
+zune-inflate = { version = "=0.2.56", default-features = false, features = ["zlib", "std"] }
+zune-png = { version = "=0.5.4", default-features = false, features = ["std"] }
 pollster = "=0.4.0"
-# 默认不含 `grid`，由 `zenui-render/css-grid` 按需启用，使 `minimal` 预设零 Taffy Grid 代码体积。
+# 默认不含 `grid`/`detailed_layout_info`（由 `zenui-render/css-grid` 按需启用），且关闭
+# `taffy_tree`（移除 `slotmap`）、`flexbox_balance` 与 `content_size`，使 `minimal` 零多余布局代码。
 taffy = { version = "=0.15.1", default-features = false, features = [
     "std",
-    "taffy_tree",
     "flexbox",
-    "flexbox_balance",
     "block_layout",
     "float_layout",
     "calc",
-    "content_size",
-    "detailed_layout_info",
 ] }
-# 探针只使用 CPU 光栅与 glyph run；默认的 png feature 保持关闭。生产
-# 文本路径通过 glifo 的 png feature 解码 CBDT/CBLC 位图字形（见 zenui-render）。
+# 探针只使用 CPU 光栅与 glyph run；生产位图字形经 `zune-png` 单一 inflate 栈解码。
 vello_common = { version = "=0.4.0", default-features = false, features = [
     "std",
 ] }
@@ -230,6 +228,10 @@ opt-level = 2
 [profile.dev.package.kurbo]
 opt-level = 2
 [profile.dev.package.fearless_simd]
+opt-level = 2
+[profile.dev.package.zune-png]
+opt-level = 2
+[profile.dev.package.zune-inflate]
 opt-level = 2
 
 # `zenui-tailwind`（3,747 向量与 10,000 候选冲突/层叠压力单测）与 `zenui-render`（梯度、布局与

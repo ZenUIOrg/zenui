@@ -12,10 +12,12 @@
 
 #[cfg(feature = "builtin-icons")]
 mod builtin;
+pub(crate) mod compositor_raster;
 mod svg;
 
 #[cfg(feature = "builtin-icons")]
 pub use builtin::BuiltinIcon;
+pub use compositor_raster::rasterize_compositor_icon_bgra;
 pub use svg::SvgPathError;
 
 use std::fmt;
@@ -146,6 +148,7 @@ struct IconPathInner {
     commands: Arc<[IconCommand]>,
     fill: bool,
     design_path: OnceLock<BezPath>,
+    #[cfg(feature = "gpu")]
     fingerprint: OnceLock<u64>,
 }
 
@@ -214,12 +217,14 @@ impl IconPath {
                 commands: commands.into_iter().collect::<Vec<_>>().into(),
                 fill,
                 design_path: OnceLock::new(),
+                #[cfg(feature = "gpu")]
                 fingerprint: OnceLock::new(),
             }),
         }
     }
 
     /// 惰性缓存的路径结构指纹，供 GPU 图标图集 O(1) 索引。
+    #[cfg(feature = "gpu")]
     pub(crate) fn fingerprint(&self) -> u64 {
         *self.inner.fingerprint.get_or_init(|| {
             use std::hash::{Hash, Hasher};
@@ -321,6 +326,7 @@ impl IconShape {
     }
 
     /// 图标形状的确定性内容指纹（配合结构相等校验供 GPU 图集无 ABA 命中）。
+    #[cfg(feature = "gpu")]
     pub(crate) fn content_hash(&self) -> u64 {
         let mut acc = 0xcbf2_9ce4_8422_2325_u64 ^ (self.paths.len() as u64);
         for path in self.paths.iter() {

@@ -920,7 +920,7 @@ mod tests {
             text_shadows_explicit: false,
             text_shadows: None,
             text_decoration_line: Some(TextDecorationLineFlags::UNDERLINE),
-            text_decoration_color: super::super::DynamicColorOverride::Inherit,
+            text_decoration_color: super::super::paint_visuals::DynamicColorOverride::Inherit,
             text_decoration_style: None,
             text_decoration_thickness: Some(TextDecorationThicknessVal::FromFont),
             text_underline_offset: Some(LengthPercentageOrAuto::Value(

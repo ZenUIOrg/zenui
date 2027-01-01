@@ -121,8 +121,8 @@
 | 来源协议 | `crates/runtime/tests/schedule/main.rs` | 来源登记/冻结/执行、tick 预算、故障隔离、隐藏与待决关闭抑制 |
 | 公共路径 | `crates/zenui/tests/ui/main.rs` | toast 经 facade `zenui::ui::behavior::toast` 可达 |
 | 公共组件 | `crates/zenui/tests/ui/popover_toast.rs` | 键盘与延迟任务入口的计时、运行时到期 |
-| 公共测试宿主 | `crates/test/tests/test_host/popover_toast.rs` | WindowHidden/WindowClosed 关闭可见项、丢弃排队项并阻止 show 后复活 |
-| 公共测试宿主 | `crates/test/tests/test_host/popover_toast.rs` | 隐藏窗口抑制、show 后到期、悬停暂停与剩余时间 |
+| 公共测试宿主 | `crates/sdk-tests/tests/test_host/popover_toast.rs` | WindowHidden/WindowClosed 关闭可见项、丢弃排队项并阻止 show 后复活 |
+| 公共测试宿主 | `crates/sdk-tests/tests/test_host/popover_toast.rs` | 隐藏窗口抑制、show 后到期、悬停暂停与剩余时间 |
 
 ```sh,run
 cargo test -p zenui-behavior --test toast --locked

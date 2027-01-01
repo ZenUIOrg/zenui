@@ -246,8 +246,8 @@ pub(crate) fn input_style() -> Style {
     }
 }
 
-/// Taffy 错误到场景错误的统一映射。
-pub(crate) fn layout_error(error: taffy::TaffyError) -> SceneError {
+/// Taffy 布局树错误到场景错误的统一映射。
+pub(crate) fn layout_error(error: calc_tree::CalcTreeError) -> SceneError {
     SceneError::Layout {
         message: error.to_string(),
     }

@@ -34,6 +34,7 @@ pub(crate) const THICKNESS: f32 = 8.0;
 /// thumb 的最小长度（逻辑像素）。
 const MIN_THUMB: f32 = 24.0;
 /// 轨道与 thumb 的圆角半径（逻辑像素）。
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) const RADIUS: f32 = 4.0;
 
 impl Scrollbar {

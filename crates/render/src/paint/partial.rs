@@ -14,19 +14,28 @@
 use std::collections::{HashMap, HashSet};
 
 use vello_common::geometry::RectU16;
-use vello_common::kurbo::{Affine, Rect as KurboRect};
+#[cfg(feature = "gpu")]
+use vello_common::kurbo::Affine;
+use vello_common::kurbo::Rect as KurboRect;
+#[cfg(feature = "gpu")]
 use vello_common::peniko::Fill;
 use zenui_style::cascade::BlendModeVal;
 
-use crate::gpu::{RenderError, RenderPalette};
+#[cfg(feature = "gpu")]
+use crate::gpu::RenderError;
 use crate::layout::geometry::Rect;
-#[cfg(feature = "effects")]
+#[cfg(feature = "gpu")]
+use crate::palette::RenderPalette;
+#[cfg(all(feature = "effects", feature = "gpu"))]
 use crate::scene::ClipId;
 use crate::scene::{Damage, DisplayPayload, EffectId, effective_paint_bounds};
 
+#[cfg(feature = "gpu")]
 use super::blend::ResolvedFilterSlot;
+#[cfg(feature = "gpu")]
 use super::clip_stack::ActiveClipStack;
 use super::records::PaintFrame;
+#[cfg(feature = "gpu")]
 use super::sink::PaintSink;
 
 /// 局部编码允许的最大物理脏矩形个数（超过则直接回退全帧，避免复杂裁剪路径拖慢光栅化）。
@@ -37,6 +46,7 @@ const MAX_PARTIAL_AREA_RATIO: f64 = 0.60;
 /// 一次已通过全部前置条件检查的局部编码执行计划。
 pub(crate) struct PartialEncodePlan {
     /// 硬件逐矩形将暂存纹理回写至持久纹理时使用的整数物理像素脏矩形集合。
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) clear_rects: Vec<RectU16>,
     /// 按 CSS 2.2 Appendix E 绘制顺序升序排列的待编码展示项下标。
     pub(crate) included_items: Vec<u32>,
@@ -122,9 +132,10 @@ impl PartialEncodePlan {
 /// 纯 CPU 规划与统计本帧编码条目数（与 GPU `render_prepared_persistent_with_recorder` 共用同一份
 /// `plan_partial_encode` 与 `filter_graph::planned_resolved_filter_spans` 逻辑）。
 ///
-/// 按已提交、有效且无残留 `uncommitted_dirty` 的 [`crate::PersistentTarget`] 建模返回
+/// 按已提交、有效且无残留 `uncommitted_dirty` 的 `PersistentTarget`（需 `gpu` 特性）建模返回
 /// `(ops_encoded, partial_encode)`（调用方应传入与 `scene.viewport().scale()` 一致的 `scale`）；
-/// 若需要结合真实持久目标的有效状态与未提交脏区合并语义进行规划，请使用 [`planned_encode_ops_for_target`]。
+/// 若需要结合真实持久目标的有效状态与未提交脏区合并语义进行规划，请在启用 `gpu` 特性后使用
+/// `planned_encode_ops_for_target`。
 pub fn planned_encode_ops(
     scene: &crate::scene::Scene,
     paint: &super::PaintCache,
@@ -150,6 +161,7 @@ pub fn planned_encode_ops(
 /// 结合真实 [`crate::PersistentTarget`] 事务状态（兼容性、有效位与 `uncommitted_dirty ∪ frame_damage` 合并）
 /// 纯 CPU 规划本帧将实际提交给 GPU 编码器的 `(ops_encoded, partial_encode)`，与
 /// `GpuRenderer::render_prepared_persistent_with_recorder` 的判定逻辑单源完全一致。
+#[cfg(feature = "gpu")]
 pub fn planned_encode_ops_for_target(
     scene: &crate::scene::Scene,
     paint: &super::PaintCache,
@@ -192,7 +204,7 @@ fn planned_encode_ops_with_damage(
         && let Some(plan) = plan_partial_encode(frame, effective_damage, scale, phys_w, phys_h)
     {
         #[cfg(feature = "effects")]
-        let resolved_filters = crate::gpu::filter_graph::planned_resolved_filter_spans(
+        let resolved_filters = super::filter_plan::planned_resolved_filter_spans(
             frame,
             Some(&plan.active_filter_spans),
             scale,
@@ -208,12 +220,8 @@ fn planned_encode_ops_with_damage(
         return (0, false);
     }
     #[cfg(feature = "effects")]
-    let resolved_filters = crate::gpu::filter_graph::planned_resolved_filter_spans(
-        frame,
-        None,
-        scale,
-        (phys_w, phys_h),
-    );
+    let resolved_filters =
+        super::filter_plan::planned_resolved_filter_spans(frame, None, scale, (phys_w, phys_h));
     #[cfg(not(feature = "effects"))]
     let resolved_filters = HashSet::new();
     if dl.effect_spans.len() == 1 {
@@ -548,6 +556,7 @@ pub(crate) fn plan_partial_encode_for_phys_rects(
 
 /// 按已验证的 [`PartialEncodePlan`] 执行单遍 damage-closed 局部编码：以与全帧完全一致的原始几何
 /// 仅编码与脏区相交的展示项与滤镜组，再由调用方按 `clear_rects` 硬件精确回写持久纹理。
+#[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_partial(
     frame: &PaintFrame,
@@ -609,7 +618,7 @@ pub(crate) fn encode_partial(
 /// 独立的 `push_layer`；仅无 GPU 图层的普通透传容器才会跨波次区间切分。
 /// `offscreen_root_clip_ignore` 与 `baked_effect_id` 由调用方显式指定（嵌套 Backdrop Root
 /// 忽略自身祖先裁剪并记为已烘焙，而隔离透传层继承外层 Backdrop Root 的裁剪边界）。
-#[cfg(feature = "effects")]
+#[cfg(all(feature = "effects", feature = "gpu"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_span_range(
     root_span_idx: u32,
@@ -692,7 +701,7 @@ pub(crate) fn encode_span_range(
     })
 }
 
-#[cfg(feature = "effects")]
+#[cfg(all(feature = "effects", feature = "gpu"))]
 #[allow(clippy::too_many_arguments)]
 fn encode_span_body_range(
     span_idx: u32,
@@ -829,6 +838,7 @@ fn encode_span_body_range(
     Ok(())
 }
 
+#[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn encode_item_range(
     start: u32,

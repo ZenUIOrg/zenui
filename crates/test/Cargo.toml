@@ -9,13 +9,19 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Public headless test host for ZenUI applications"
 
-[dependencies]
-zenui = { workspace = true, features = ["dynamic-class", "sdk-all"] }
-zenui-host.workspace = true
-zenui-render = { workspace = true, features = ["full", "system-fonts"] }
+[features]
+default = ["scene"]
+# 最小无头场景驱动预设：仅拉入 `zenui`（default = []）、`zenui-host` 与无 GPU 的 `zenui-render/{minimal,system-fonts}`。
+scene = []
+# 启用 `zenui-render/standard`（含内建图标、渐变、阴影、滤镜与动效场景求值，仍保持零 GPU 依赖）。
+standard = ["scene", "zenui-render/standard"]
+# 启用 `zenui-render/full`（含光学材质与复杂脚本词典，仍保持零 GPU 依赖）。
+full = ["standard", "zenui-render/full"]
 
-[dev-dependencies]
-zenui-demo.workspace = true
+[dependencies]
+zenui.workspace = true
+zenui-host.workspace = true
+zenui-render = { workspace = true, features = ["minimal", "system-fonts"] }
 
 [lints]
 workspace = true

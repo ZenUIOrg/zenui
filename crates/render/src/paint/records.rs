@@ -13,8 +13,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Rect, Viewport};
+use crate::palette::RenderPalette;
 use crate::scene::{
     ClipId, Damage, DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectId,
     ElementPart, PagedItems, PropertyTrees, Scene, ScenePatchManifest, ScrollBlitOp,
@@ -36,6 +36,7 @@ pub(crate) struct PaintFrame {
     revision: u64,
     pub(crate) scene_id: u64,
     /// 若本帧经 O(K) 增量清单差分产出，保留原始补丁清单供混合 SDF 规划器复用 O(K) 缓存。
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) patch_manifest: Option<Arc<ScenePatchManifest>>,
     /// 已交由原生硬件合成器独立绘制、本帧主交换链应省略的有序展示项下标列表。
     pub(crate) omitted_items: Arc<[u32]>,
@@ -140,15 +141,18 @@ impl PaintStats {
         self.glyph_fallbacks
     }
 
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn set_glyph_fallbacks(&mut self, glyph_fallbacks: u64) {
         self.glyph_fallbacks = glyph_fallbacks;
     }
 
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn set_ops_encoded(&mut self, ops_encoded: u64, partial_encode: bool) {
         self.ops_encoded = ops_encoded;
         self.partial_encode = partial_encode;
     }
 
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn set_scroll_blitted(&mut self, scroll_blitted: bool) {
         self.scroll_blitted = scroll_blitted;
     }

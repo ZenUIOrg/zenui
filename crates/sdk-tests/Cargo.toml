@@ -1,0 +1,20 @@
+[package]
+name = "zenui-sdk-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Workspace integration tests exercising zenui-test against the full public SDK and demo fixtures"
+
+[dependencies]
+zenui = { workspace = true, features = ["dynamic-class", "sdk-all"] }
+zenui-demo.workspace = true
+zenui-host.workspace = true
+zenui-render = { workspace = true, features = ["full", "system-fonts"] }
+zenui-test = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true

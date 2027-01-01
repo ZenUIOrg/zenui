@@ -131,6 +131,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &["zenui", "zenui-demo", "zenui-windows"],
     ),
     (
+        "zenui-sdk-tests",
+        &[
+            "zenui",
+            "zenui-demo",
+            "zenui-host",
+            "zenui-render",
+            "zenui-test",
+        ],
+    ),
+    (
         "zenui-test-support",
         &[
             "zenui-core",
@@ -140,7 +150,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("zenui-cli", &["zenui-css", "zenui-style", "zenui-tailwind"]),
-    ("xtask", &["zenui-cli", "zenui-gpu"]),
+    ("xtask", &["zenui-cli", "zenui-gpu", "zenui-style"]),
 ];
 
 /// 独立 DX12 后端 `zenui-dx12` 允许启用的最小 `windows` crate 特性白名单（ADR-0095）。
@@ -208,6 +218,7 @@ const RANKS: &[(&str, u8)] = &[
     ("zenui-gallery", 8),
     ("zenui-perf", 8),
     ("zenui-platform-tests", 8),
+    ("zenui-sdk-tests", 8),
     ("zenui-test-support", 8),
     ("xtask", 8),
 ];
@@ -233,6 +244,7 @@ const SAME_RANK_EDGES: &[(&str, &str)] = &[
     // R8 同层边
     ("xtask", "zenui-cli"),
     ("zenui-platform-tests", "zenui-demo"),
+    ("zenui-sdk-tests", "zenui-demo"),
 ];
 
 /// 仅限 `dev-dependencies` 的跨层向上（`rank(B) > rank(A)`）显式例外白名单。
@@ -241,7 +253,6 @@ const DEV_EXCEPTIONS: &[(&str, &str)] = &[
     ("zenui-render", "zenui"),
     ("zenui-render", "zenui-demo"),
     ("zenui-render", "zenui-test-support"),
-    ("zenui-test", "zenui-demo"),
     ("zenui-windows", "zenui-demo"),
     ("zenui-windows", "zenui-test-support"),
 ];

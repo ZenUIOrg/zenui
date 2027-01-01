@@ -219,7 +219,7 @@ fn transparent_cpu() -> [u8; 4] {
     [pixel.r, pixel.g, pixel.b, pixel.a]
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "gpu"))]
 mod windows_gpu_probe {
     use zenui::{Runtime, view};
     use zenui_render::gpu::PlatformBackend;

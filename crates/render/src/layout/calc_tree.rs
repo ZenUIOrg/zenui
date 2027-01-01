@@ -7,6 +7,7 @@
 //! 百分比混合数学表达式，同时保持增量 `Cache` 行为与代际 `NodeId` 安全检查。
 
 use std::collections::HashMap;
+use std::fmt;
 use std::ptr;
 
 use taffy::compute::BlockContext;
@@ -20,14 +21,13 @@ use taffy::prelude::{
     GridTemplateComponent, MaxTrackSizingFunction, MinTrackSizingFunction, TrackSizingFunction,
 };
 use taffy::style::{ContainingBlockClaims, CoreStyle, Direction as TaffyDirection};
-#[cfg(feature = "css-grid")]
-use taffy::tree::LayoutGridContainer;
 use taffy::tree::traits::CacheTree;
 use taffy::tree::{
-    Cache, ClearState, DetailedLayoutInfo, LayoutBlockContainer, LayoutContainingBlock,
-    LayoutFlexboxContainer, LayoutPartialTree, OofPositioningArea, RoundTree, TaffyError,
-    TaffyResult, TraversePartialTree, TraverseTree,
+    Cache, ClearState, LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer,
+    LayoutPartialTree, OofPositioningArea, RoundTree, TraversePartialTree, TraverseTree,
 };
+#[cfg(feature = "css-grid")]
+use taffy::tree::{DetailedLayoutInfo, LayoutGridContainer};
 #[cfg(feature = "css-grid")]
 use taffy::{DetailedGridInfo, compute_grid_layout};
 use taffy::{
@@ -36,6 +36,29 @@ use taffy::{
     compute_oof_layout_for_area, compute_root_layout, round_layout,
 };
 use zenui_style::cascade::{ContainFlags, FixedPercent, FixedPx, MathLengthId};
+
+/// [`CalcTaffyTree`] 节点索引校验错误（替代 `taffy/taffy_tree` 的 `TaffyError`，免除 `slotmap` 依赖）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CalcTreeError {
+    /// 传入的节点 ID 不存在或代际已失效。
+    Input(NodeId),
+    /// 父节点 ID 不存在或代际已失效。
+    Parent(NodeId),
+    /// 子节点 ID 不存在或代际已失效。
+    Child(NodeId),
+}
+
+impl fmt::Display for CalcTreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input(id) => write!(f, "invalid layout node {id:?}"),
+            Self::Parent(id) => write!(f, "invalid parent layout node {id:?}"),
+            Self::Child(id) => write!(f, "invalid child layout node {id:?}"),
+        }
+    }
+}
+
+pub(crate) type CalcTreeResult<T> = Result<T, CalcTreeError>;
 
 #[path = "calc_tree_style.rs"]
 mod calc_tree_style;
@@ -392,14 +415,28 @@ pub(crate) fn reorder_in_flow_slots<T: Copy>(
     items: &[T],
     in_flow_order: impl Fn(T) -> Option<i32>,
 ) -> Option<Vec<T>> {
-    let mut in_flow: Vec<(usize, i32, T)> = Vec::new();
+    // 快路径：大多数容器全部子项 `order == 0` 或已单调非降序，零堆分配直接返回 `None`。
+    let mut prev_order: Option<i32> = None;
+    let mut sorted = true;
+    for &item in items {
+        if let Some(order) = in_flow_order(item) {
+            if let Some(prev) = prev_order
+                && prev > order
+            {
+                sorted = false;
+                break;
+            }
+            prev_order = Some(order);
+        }
+    }
+    if sorted {
+        return None;
+    }
+    let mut in_flow: Vec<(usize, i32, T)> = Vec::with_capacity(items.len());
     for (idx, &item) in items.iter().enumerate() {
         if let Some(order) = in_flow_order(item) {
             in_flow.push((idx, order, item));
         }
-    }
-    if in_flow.windows(2).all(|w| w[0].1 <= w[1].1) {
-        return None;
     }
     let slots: Vec<usize> = in_flow.iter().map(|&(idx, _, _)| idx).collect();
     crate::sort_util::sort_by_u64_key(&mut in_flow, |&(_, order, _)| {
@@ -432,6 +469,7 @@ struct NodeSlot<NodeContext> {
     parent: Option<NodeId>,
     unrounded_layout: Layout,
     final_layout: Layout,
+    #[cfg(feature = "css-grid")]
     detailed_layout_info: DetailedLayoutInfo,
     cache: Cache,
     last_fixed_icb: Option<(Size<f32>, TaffyDirection)>,
@@ -530,10 +568,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             .map(|_| index)
     }
 
-    fn slot(&self, id: NodeId) -> TaffyResult<&NodeSlot<NodeContext>> {
-        let idx = self
-            .slot_index(id)
-            .ok_or(TaffyError::InvalidInputNode(id))?;
+    fn slot(&self, id: NodeId) -> CalcTreeResult<&NodeSlot<NodeContext>> {
+        let idx = self.slot_index(id).ok_or(CalcTreeError::Input(id))?;
         Ok(&self.slots[idx])
     }
 
@@ -554,7 +590,10 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
             slot.parent = None;
             slot.unrounded_layout = Layout::new();
             slot.final_layout = Layout::new();
-            slot.detailed_layout_info = DetailedLayoutInfo::None;
+            #[cfg(feature = "css-grid")]
+            {
+                slot.detailed_layout_info = DetailedLayoutInfo::None;
+            }
             slot.cache = Cache::new();
             slot.last_fixed_icb = None;
             slot.context = context;
@@ -577,6 +616,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
                 parent: None,
                 unrounded_layout: Layout::new(),
                 final_layout: Layout::new(),
+                #[cfg(feature = "css-grid")]
                 detailed_layout_info: DetailedLayoutInfo::None,
                 cache: Cache::new(),
                 last_fixed_icb: None,
@@ -676,7 +716,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     /// 创建叶节点。
-    pub(crate) fn new_leaf(&mut self, style: Style) -> TaffyResult<NodeId> {
+    pub(crate) fn new_leaf(&mut self, style: Style) -> CalcTreeResult<NodeId> {
         Ok(self.alloc_slot(style, None))
     }
 
@@ -685,7 +725,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         &mut self,
         style: Style,
         context: NodeContext,
-    ) -> TaffyResult<NodeId> {
+    ) -> CalcTreeResult<NodeId> {
         Ok(self.alloc_slot(style, Some(context)))
     }
 
@@ -694,10 +734,10 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         &mut self,
         style: Style,
         children: &[NodeId],
-    ) -> TaffyResult<NodeId> {
+    ) -> CalcTreeResult<NodeId> {
         for &child in children {
             if self.slot_index(child).is_none() {
-                return Err(TaffyError::InvalidChildNode(child));
+                return Err(CalcTreeError::Child(child));
             }
         }
         let id = self.alloc_slot(style, None);
@@ -716,15 +756,13 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     /// 读取节点样式。
-    pub(crate) fn style(&self, node: NodeId) -> TaffyResult<&Style> {
+    pub(crate) fn style(&self, node: NodeId) -> CalcTreeResult<&Style> {
         Ok(&self.slot(node)?.style)
     }
 
     /// 替换节点样式并沿祖先链清空布局缓存。
-    pub(crate) fn set_style(&mut self, node: NodeId, style: Style) -> TaffyResult<()> {
-        let idx = self
-            .slot_index(node)
-            .ok_or(TaffyError::InvalidInputNode(node))?;
+    pub(crate) fn set_style(&mut self, node: NodeId, style: Style) -> CalcTreeResult<()> {
+        let idx = self.slot_index(node).ok_or(CalcTreeError::Input(node))?;
         let was_oof = self.slots[idx].style.position.is_out_of_flow();
         let was_none = self.slots[idx].style.display == Display::None;
         let is_oof = style.position.is_out_of_flow();
@@ -751,10 +789,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
 
     /// 设置节点的 CSS `order`（仅 Flex/Grid 父容器按流内 `(order, DOM 顺序)` 稳定重排）；
     /// 仅当父容器的实际有效子序发生变化时标脏并返回 `Ok(true)`。
-    pub(crate) fn set_order(&mut self, node: NodeId, order: i32) -> TaffyResult<bool> {
-        let idx = self
-            .slot_index(node)
-            .ok_or(TaffyError::InvalidInputNode(node))?;
+    pub(crate) fn set_order(&mut self, node: NodeId, order: i32) -> CalcTreeResult<bool> {
+        let idx = self.slot_index(node).ok_or(CalcTreeError::Input(node))?;
         if self.slots[idx].order == order {
             return Ok(false);
         }
@@ -780,10 +816,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         &mut self,
         node: NodeId,
         establishes: bool,
-    ) -> TaffyResult<bool> {
-        let idx = self
-            .slot_index(node)
-            .ok_or(TaffyError::InvalidInputNode(node))?;
+    ) -> CalcTreeResult<bool> {
+        let idx = self.slot_index(node).ok_or(CalcTreeError::Input(node))?;
         if self.slots[idx].establishes_fixed_cb == establishes {
             return Ok(false);
         }
@@ -797,10 +831,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         &mut self,
         node: NodeId,
         contain: ContainFlags,
-    ) -> TaffyResult<bool> {
-        let idx = self
-            .slot_index(node)
-            .ok_or(TaffyError::InvalidInputNode(node))?;
+    ) -> CalcTreeResult<bool> {
+        let idx = self.slot_index(node).ok_or(CalcTreeError::Input(node))?;
         let prev = self.slots[idx].contain;
         if prev == contain {
             return Ok(false);
@@ -820,10 +852,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         &mut self,
         node: NodeId,
         establishes: bool,
-    ) -> TaffyResult<bool> {
-        let idx = self
-            .slot_index(node)
-            .ok_or(TaffyError::InvalidInputNode(node))?;
+    ) -> CalcTreeResult<bool> {
+        let idx = self.slot_index(node).ok_or(CalcTreeError::Input(node))?;
         if self.slots[idx].establishes_abs_cb == establishes {
             return Ok(false);
         }
@@ -839,7 +869,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         establishes_fixed_cb: bool,
         establishes_abs_cb: bool,
         contain: ContainFlags,
-    ) -> TaffyResult<bool> {
+    ) -> CalcTreeResult<bool> {
         let fixed_changed = self.set_establishes_fixed_cb(node, establishes_fixed_cb)?;
         let abs_changed = self.set_establishes_abs_cb(node, establishes_abs_cb)?;
         let contain_changed = self.set_contain_flags(node, contain)?;
@@ -853,7 +883,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     /// 读取用于布局与绘制的子节点序列（Flex/Grid 容器含非零 `order` 时按稳定重排序，否则为 DOM 序）。
-    pub(crate) fn layout_children(&self, node: NodeId) -> TaffyResult<&[NodeId]> {
+    pub(crate) fn layout_children(&self, node: NodeId) -> CalcTreeResult<&[NodeId]> {
         let slot = self.slot(node)?;
         Ok(slot.ordered_children.as_deref().unwrap_or(&slot.children))
     }
@@ -869,10 +899,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         &mut self,
         node: NodeId,
         context: Option<NodeContext>,
-    ) -> TaffyResult<()> {
-        let idx = self
-            .slot_index(node)
-            .ok_or(TaffyError::InvalidInputNode(node))?;
+    ) -> CalcTreeResult<()> {
+        let idx = self.slot_index(node).ok_or(CalcTreeError::Input(node))?;
         self.slots[idx].context = context;
         self.mark_dirty_idx(idx);
         Ok(())
@@ -885,17 +913,17 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     /// 读取节点直接子列表副本。
-    pub(crate) fn children(&self, node: NodeId) -> TaffyResult<Vec<NodeId>> {
+    pub(crate) fn children(&self, node: NodeId) -> CalcTreeResult<Vec<NodeId>> {
         Ok(self.slot(node)?.children.clone())
     }
 
     /// 借用节点直接子列表切片（只读遍历零堆分配）。
-    pub(crate) fn children_slice(&self, node: NodeId) -> TaffyResult<&[NodeId]> {
+    pub(crate) fn children_slice(&self, node: NodeId) -> CalcTreeResult<&[NodeId]> {
         Ok(&self.slot(node)?.children)
     }
 
     /// 读取该包含块托管的绝对定位后代列表。
-    pub(crate) fn hoisted_children(&self, node: NodeId) -> TaffyResult<&[NodeId]> {
+    pub(crate) fn hoisted_children(&self, node: NodeId) -> CalcTreeResult<&[NodeId]> {
         Ok(&self.slot(node)?.hoisted_children)
     }
 
@@ -907,13 +935,11 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     /// 替换容器的子节点列表。
-    pub(crate) fn set_children(&mut self, node: NodeId, children: &[NodeId]) -> TaffyResult<()> {
-        let idx = self
-            .slot_index(node)
-            .ok_or(TaffyError::InvalidParentNode(node))?;
+    pub(crate) fn set_children(&mut self, node: NodeId, children: &[NodeId]) -> CalcTreeResult<()> {
+        let idx = self.slot_index(node).ok_or(CalcTreeError::Parent(node))?;
         for &child in children {
             if self.slot_index(child).is_none() {
-                return Err(TaffyError::InvalidChildNode(child));
+                return Err(CalcTreeError::Child(child));
             }
         }
         let old = std::mem::take(&mut self.slots[idx].children);
@@ -946,10 +972,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     /// 移除节点并从其父节点与子节点解绑。
-    pub(crate) fn remove(&mut self, node: NodeId) -> TaffyResult<NodeId> {
-        let idx = self
-            .slot_index(node)
-            .ok_or(TaffyError::InvalidInputNode(node))?;
+    pub(crate) fn remove(&mut self, node: NodeId) -> CalcTreeResult<NodeId> {
+        let idx = self.slot_index(node).ok_or(CalcTreeError::Input(node))?;
         if let Some(parent) = self.slots[idx].parent.take()
             && let Some(parent_idx) = self.slot_index(parent)
         {
@@ -975,7 +999,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     /// 读取最终取整后的节点布局结果。
-    pub(crate) fn layout(&self, node: NodeId) -> TaffyResult<&Layout> {
+    pub(crate) fn layout(&self, node: NodeId) -> CalcTreeResult<&Layout> {
         Ok(&self.slot(node)?.final_layout)
     }
 
@@ -1006,7 +1030,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         root: NodeId,
         available_space: Size<AvailableSpace>,
         mut measure_function: MeasureFn,
-    ) -> TaffyResult<()>
+    ) -> CalcTreeResult<()>
     where
         MeasureFn: FnMut(
             LayoutInput,
@@ -1031,7 +1055,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         fixed_icb: Size<f32>,
         fixed_icb_direction: TaffyDirection,
         mut measure_function: MeasureFn,
-    ) -> TaffyResult<()>
+    ) -> CalcTreeResult<()>
     where
         MeasureFn: FnMut(
             LayoutInput,
@@ -1055,10 +1079,8 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
         available_space: Size<AvailableSpace>,
         fixed_icb: Option<(Size<f32>, TaffyDirection)>,
         measure_function: MeasureCallback<'_, NodeContext>,
-    ) -> TaffyResult<()> {
-        let root_idx = self
-            .slot_index(root)
-            .ok_or(TaffyError::InvalidInputNode(root))?;
+    ) -> CalcTreeResult<()> {
+        let root_idx = self.slot_index(root).ok_or(CalcTreeError::Input(root))?;
         if let Some(icb) = fixed_icb
             && self.slots[root_idx].last_fixed_icb != Some(icb)
         {
@@ -1359,9 +1381,6 @@ impl<NodeContext> CalcTaffyView<'_, '_, NodeContext> {
                                     claims,
                                 );
                                 view.add_hoisted_children(node_id, &result.hoisted);
-                                output.scrollable_overflow_rect = output
-                                    .scrollable_overflow_rect
-                                    .union(result.scrollable_overflow_rect);
                                 if result.hoisted.is_empty() {
                                     output.oof_candidates = result.unclaimed;
                                     break;
@@ -1530,6 +1549,7 @@ impl<NodeContext> LayoutContainingBlock for CalcTaffyView<'_, '_, NodeContext> {
         self.tree.add_hoisted_children_idx(idx, hoisted);
     }
 
+    #[cfg(feature = "css-grid")]
     fn get_detailed_layout_info(&self, node_id: NodeId) -> &DetailedLayoutInfo {
         if self.in_fixed_icb_pass && Some(node_id) == self.root_id {
             return &DetailedLayoutInfo::None;

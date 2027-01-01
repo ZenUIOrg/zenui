@@ -1085,7 +1085,7 @@ impl PaintSink for NativeGpuPaintSink<'_> {
     fn fill_glyphs(
         &mut self,
         params: &PaintGlyphRun<'_>,
-        glyphs: &[glifo::Glyph],
+        glyphs: &[crate::scene::PositionedGlyph],
     ) -> Result<(), GlyphDrawError> {
         if glyphs.is_empty() || !(params.font_size.is_finite() && params.font_size > 0.0) {
             return Ok(());
@@ -1144,11 +1144,12 @@ impl PaintSink for NativeGpuPaintSink<'_> {
         let mut skipped_count = 0usize;
 
         for (idx, &glyph) in glyphs.iter().enumerate() {
+            let gx_logical = f64::from(glyph.x + params.offset_x);
+            let gy_logical = f64::from(glyph.y + params.offset_y);
             // 1. 优先尝试原生 `COLRv0`/`COLRv1`/`CBDT`/`CBLC`/`sbix` 彩色字形（直接复用 `SdfMaskAtlas`）。
             if has_color_tables && let Some(fg_rgba) = solid_rgba_u8 {
                 let phys_size = params.font_size * phys_scale;
-                let gx_phys = eff_path
-                    * vello_common::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y));
+                let gx_phys = eff_path * vello_common::kurbo::Point::new(gx_logical, gy_logical);
                 let subpixel_x = if uniform_axis_scale.is_some() {
                     let px_q = (gx_phys.x * 4.0 + 0.5).floor();
                     let px_floor = (px_q * 0.25).floor();
@@ -1311,8 +1312,7 @@ impl PaintSink for NativeGpuPaintSink<'_> {
             // 2. 通用单色轮廓直绘至 `SparseStrips`（完整支持旋转、大字号、任意渐变画刷、`EvenOdd` 挖空与 `FontEmbolden`）。
             let (extract_size, extract_hint, extract_emb, draw_xf) =
                 if let Some(s) = uniform_axis_scale {
-                    let pt = eff_path
-                        * vello_common::kurbo::Point::new(f64::from(glyph.x), f64::from(glyph.y));
+                    let pt = eff_path * vello_common::kurbo::Point::new(gx_logical, gy_logical);
                     let snapped_y = if params.hint {
                         (pt.y + 0.5).floor()
                     } else {
@@ -1329,7 +1329,7 @@ impl PaintSink for NativeGpuPaintSink<'_> {
                         params.font_size,
                         false,
                         logical_emb,
-                        eff_path * Affine::translate((f64::from(glyph.x), f64::from(glyph.y))),
+                        eff_path * Affine::translate((gx_logical, gy_logical)),
                     )
                 };
 
@@ -1380,7 +1380,7 @@ impl PaintSink for NativeGpuPaintSink<'_> {
         &mut self,
         item_transform: Affine,
         params: &PaintGlyphRun<'_>,
-        candidates: &[glifo::Glyph],
+        candidates: &[crate::scene::PositionedGlyph],
         max_skipped: usize,
         out_indices: &mut Vec<usize>,
     ) {

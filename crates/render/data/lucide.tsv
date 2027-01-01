@@ -1,6 +1,6 @@
 # Lucide v0.474.0 official 24x24 icon paths (ISC License; https://lucide.dev).
 # Pinned to match shadcn-ui/apps/v4/package.json (lucide-react@0.474.0).
-# Single source of truth consumed by crates/render/build.rs to generate BuiltinIcon.
+# Single source of truth consumed by xtask generate-render to generate BuiltinIcon.
 # Columns: name<TAB>source_lucide_name<TAB>directional<TAB>paths (| separated SVG 2 d strings)
 activity	activity	false	M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2
 app-window	app-window	false	M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2Z|M10 4v4|M2 8h20|M6 4v4

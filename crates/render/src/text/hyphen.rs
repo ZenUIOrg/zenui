@@ -2,12 +2,13 @@
 //!
 //! 职责边界：
 //! - 公开可插拔的 [`HyphenationProvider`] trait，经 [`crate::TextAssets::with_hyphenation_provider`]
-//!   注入自定义多语种词典，未注入时默认启用内置零 `unsafe` 纯 Rust 英文 Knuth-Liang 规则引擎；
+//!   注入自定义多语种词典；未注入且启用 `hyphenation-en` 特性时使用内置零 `unsafe` 纯 Rust 英文 Knuth-Liang 规则引擎；
 //! - 不受支持的脚本（如中日韩、阿拉伯文等）诚实返回空断点表，按 CSS Text 3 规则优雅退化至 `manual`；
 //! - 实际断行处若命中连字符断点，在行尾插入可见连字符 `'-'` 并同步更新 [`super::transform::SourceMap`]，
 //!   使未断行处保持零宽度不可见，且光标、选区与 UIA 偏移始终无损对齐源文本。
 
 use std::ops::Range;
+#[cfg(feature = "hyphenation-en")]
 use std::sync::OnceLock;
 
 use parley::{Alignment, AlignmentOptions, Layout};
@@ -29,6 +30,10 @@ pub(crate) fn collect_auto_hyphen_points(
     display: &str,
     provider: Option<&dyn HyphenationProvider>,
 ) -> Vec<usize> {
+    #[cfg(not(feature = "hyphenation-en"))]
+    if provider.is_none() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut word_start: Option<usize> = None;
 
@@ -36,7 +41,16 @@ pub(crate) fn collect_auto_hyphen_points(
         let word = &display[start..end];
         let pts = match provider {
             Some(custom) => custom.hyphen_points(word),
-            None => default_english_engine().hyphen_points(word),
+            None => {
+                #[cfg(feature = "hyphenation-en")]
+                {
+                    default_english_engine().hyphen_points(word)
+                }
+                #[cfg(not(feature = "hyphenation-en"))]
+                {
+                    Vec::new()
+                }
+            }
         };
         for rel in pts {
             if rel > 0 && rel < word.len() && word.is_char_boundary(rel) {
@@ -87,21 +101,27 @@ pub(crate) fn insert_visible_hyphens(
 }
 
 /// 单条编译后的 Liang 模式：`(纯字母键, (字符偏移, 优先级数字) 列表)`。
+#[cfg(feature = "hyphenation-en")]
 type LiangPattern = (Box<str>, Box<[(u8, u8)]>);
 
 /// 紧凑纯 Rust Knuth-Liang 英文断词引擎（零外部依赖、零 `unsafe`）。
 ///
 /// 采用标准 Liang 优先级模式表：将小写英文词包裹为 `.word.`，匹配全部前缀/词中/后缀模式并取
 /// 各位点最大优先级数字；仅保留满足 `left_min >= 2`、`right_min >= 3` 且优先级为奇数的内部断词位。
+#[cfg(feature = "hyphenation-en")]
 struct LiangEngine {
     /// 按纯字母键排序的模式表。
     patterns: Vec<LiangPattern>,
 }
 
+#[cfg(feature = "hyphenation-en")]
 const LEFT_MIN: usize = 2;
+#[cfg(feature = "hyphenation-en")]
 const RIGHT_MIN: usize = 3;
+#[cfg(feature = "hyphenation-en")]
 const MIN_WORD_LEN: usize = LEFT_MIN + RIGHT_MIN;
 
+#[cfg(feature = "hyphenation-en")]
 impl LiangEngine {
     fn compile(raw_text: &str) -> Self {
         let mut patterns: Vec<LiangPattern> = Vec::new();
@@ -182,6 +202,7 @@ impl LiangEngine {
     }
 }
 
+#[cfg(feature = "hyphenation-en")]
 fn default_english_engine() -> &'static LiangEngine {
     static ENGINE: OnceLock<LiangEngine> = OnceLock::new();
     ENGINE.get_or_init(|| LiangEngine::compile(include_str!("en_us_patterns.txt")))

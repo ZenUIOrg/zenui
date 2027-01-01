@@ -28,11 +28,13 @@ mod edges;
 mod files;
 mod gate;
 mod metadata;
+mod render_codegen;
 mod shadcn_sync;
 #[cfg(feature = "shaders")]
 mod shaders;
 #[cfg(feature = "shaders")]
 mod shaders_compile;
+mod shaders_manifest;
 mod size_report;
 mod unsafe_scan;
 
@@ -56,16 +58,31 @@ fn run() -> Result<(), String> {
         Some("check-docs") => docs::run(args.next().as_deref() == Some("--warn")),
         Some("generate-shadcn") => shadcn_sync::generate(),
         Some("check-shadcn-sync") => shadcn_sync::check_command(),
+        Some("generate-render") => {
+            let rest: Vec<String> = args.collect();
+            let check_only = match rest.as_slice() {
+                [] => false,
+                [flag] if flag == "--check" => true,
+                _ => {
+                    return Err(format!(
+                        "未知的 `generate-render` 参数 `{}`；仅支持不带参数或 `--check`",
+                        rest.join(" ")
+                    ));
+                }
+            };
+            let workspace = metadata::load()?;
+            render_codegen::generate(&workspace, check_only)
+        }
         Some("build-shaders") => run_build_shaders(),
         Some("check-shaders") => {
             let verify_dxc = args.any(|arg| arg == "--verify-dxc");
             run_check_shaders(verify_dxc)
         }
         Some(other) => Err(format!(
-            "未知命令 `{other}`；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、build-shaders、check-shaders"
+            "未知命令 `{other}`；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、generate-render、build-shaders、check-shaders"
         )),
         None => Err(
-            "缺少命令；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、build-shaders、check-shaders"
+            "缺少命令；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、generate-render、build-shaders、check-shaders"
                 .to_owned(),
         ),
     }
@@ -144,6 +161,11 @@ pub(crate) fn check_architecture() -> Result<(), String> {
         Err(violations) => failures.extend(violations),
     }
 
+    match render_codegen::check_render_generated(&workspace) {
+        Ok(note) => println!("{note}"),
+        Err(violations) => failures.extend(violations),
+    }
+
     match check_build_scripts(&workspace) {
         Ok(note) => println!("{note}"),
         Err(violations) => failures.extend(violations),
@@ -174,8 +196,8 @@ pub(crate) fn check_architecture() -> Result<(), String> {
     }
 }
 
-/// Wave 0 过渡期允许保留 `build.rs` 的成员白名单（Wave 1 移除 `zenui-render/build.rs` 后清空）。
-const BUILD_SCRIPT_EXEMPTIONS: &[&str] = &["zenui-render"];
+/// 工作区零 `build.rs` 豁免表（已于 Wave 1 清空，全部代码生成走离线 `xtask` 入库）。
+const BUILD_SCRIPT_EXEMPTIONS: &[&str] = &[];
 
 /// 按 Cargo `custom-build` 目标校验工作区零 `build.rs` 约束，避免误伤普通源码模块（如 `scene/build.rs`）。
 fn check_build_scripts(workspace: &metadata::Workspace) -> Result<String, Vec<String>> {

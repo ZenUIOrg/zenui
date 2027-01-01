@@ -1191,7 +1191,7 @@ impl CompiledSheet {
 
     /// 克隆本样式表并剥离全部已在 `CURRENT` 编译期静态验证成立的 `RuleCondition::Supports` 条件节点。
     ///
-    /// 严格仅接受 `checked_current == true` 样式表（在宏展开期或 `build.rs` 写入 `ZCS1` 载荷之前调用），
+    /// 严格仅接受 `checked_current == true` 样式表（在宏展开期或 `xtask --features codegen generate-render` 离线编码之前调用），
     /// 使纯静态运行期二进制（未启用 `runtime-css`）无需携带 `@supports` 复解析器即可安全水合。
     ///
     /// # Errors

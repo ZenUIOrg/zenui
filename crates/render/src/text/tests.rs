@@ -733,25 +733,28 @@ fn s08_hyphens_none_manual_and_auto_render_trailing_hyphen_only_on_break() {
     assert_eq!(narrow_none.layout().len(), 1);
     assert!(!narrow_none.display_text().contains('-'));
 
-    // `hyphens: auto` 对无软连字符的长英文词自动断词并渲染 `'-'`。
-    let narrow_auto = shaper.shape(
-        "internationalization",
-        70.0,
-        TextStyle {
-            hyphens: HyphensVal::Auto,
-            ..TextStyle::DEFAULT
-        },
-    );
-    assert!(narrow_auto.layout().len() >= 2);
-    assert!(
-        narrow_auto.display_text().contains('-'),
-        "auto hyphenation must break 'internationalization' with '-', got {:?}",
-        narrow_auto.display_text()
-    );
-    assert_eq!(
-        narrow_auto.caret_stops(Point::ZERO).len(),
-        "internationalization".chars().count() + 1
-    );
+    // `hyphens: auto` 对无软连字符的长英文词自动断词并渲染 `'-'`（仅启用内置英文表时生效）。
+    #[cfg(feature = "hyphenation-en")]
+    {
+        let narrow_auto = shaper.shape(
+            "internationalization",
+            70.0,
+            TextStyle {
+                hyphens: HyphensVal::Auto,
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert!(narrow_auto.layout().len() >= 2);
+        assert!(
+            narrow_auto.display_text().contains('-'),
+            "auto hyphenation must break 'internationalization' with '-', got {:?}",
+            narrow_auto.display_text()
+        );
+        assert_eq!(
+            narrow_auto.caret_stops(Point::ZERO).len(),
+            "internationalization".chars().count() + 1
+        );
+    }
 }
 
 #[test]
@@ -1201,21 +1204,24 @@ fn s08_word_ranges_preserve_1_to_n_hyphenated_and_tab_boundaries() {
     );
 
     // 2. 断词插入行尾 `'-'` 不得将单个词拆成两段词区间。
-    let hy_word = shaper.shape(
-        "internationalization",
-        72.0,
-        TextStyle {
-            hyphens: HyphensVal::Auto,
-            ..TextStyle::DEFAULT
-        },
-    );
-    assert!(hy_word.layout().len() >= 2);
-    assert!(hy_word.display_text().contains('-'));
-    assert_eq!(
-        hy_word.word_ranges(),
-        vec![(0, 20)],
-        "hyphenated single word must stay one word range"
-    );
+    #[cfg(feature = "hyphenation-en")]
+    {
+        let hy_word = shaper.shape(
+            "internationalization",
+            72.0,
+            TextStyle {
+                hyphens: HyphensVal::Auto,
+                ..TextStyle::DEFAULT
+            },
+        );
+        assert!(hy_word.layout().len() >= 2);
+        assert!(hy_word.display_text().contains('-'));
+        assert_eq!(
+            hy_word.word_ranges(),
+            vec![(0, 20)],
+            "hyphenated single word must stay one word range"
+        );
+    }
 
     // 3. 保留模式 `\t` 必须作为词分隔符，绝不作为独立词发射。
     let tab_words = shaper.shape(

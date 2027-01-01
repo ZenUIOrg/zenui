@@ -145,14 +145,14 @@ Escape 只作用于焦点路径上的框架子树。模态面板的焦点被 B07
 | --- | --- | --- |
 | 组件单元 | `crates/ui/src/sheet/tests.rs` | 选项默认、打开/关闭、模态/非模态语义、贴边 inset、逻辑行、Escape、背板策略、受控收敛、关闭原因、Sheet 拒绝非模态、`trigger` 的焦点进入与恢复 |
 | 公共入口 | `crates/zenui/tests/ui/sheet.rs` | 只经 `zenui::ui` 与默认宏根挂载、打开与关闭 |
-| 公共测试宿主 | `crates/test/tests/test_host/sheet.rs` | 四边几何与 RTL 逻辑边、Tab 陷阱与焦点恢复、背景 inert、背板策略、嵌套 AlertDialog 的 Escape 顺序、非模态页面交互与无陷阱、显式外点层、进出场与 reduced motion、UIA Pane/IsDialog/HelpText 与隐藏内容 |
+| 公共测试宿主 | `crates/sdk-tests/tests/test_host/sheet.rs` | 四边几何与 RTL 逻辑边、Tab 陷阱与焦点恢复、背景 inert、背板策略、嵌套 AlertDialog 的 Escape 顺序、非模态页面交互与无陷阱、显式外点层、进出场与 reduced motion、UIA Pane/IsDialog/HelpText 与隐藏内容 |
 | 场景 | `crates/render/tests/scene/motion.rs`、`crates/render/tests/scene/overlay.rs` | `slide-from` 的进入平移、逻辑边方向、reduced motion、`hit-transparent` 的穿透与子元素命中 |
 | gallery | `crates/gallery/src/pages/panels.rs`、`crates/gallery/goldens/panels.golden` | 打开的 Sheet 与 Drawer 单元与确定性绘制记录 |
 
 ```sh,run
 cargo test -p zenui-ui --locked
 cargo test -p zenui --test ui --locked
-cargo test -p zenui-test --test test_host --locked -- --test-threads=1
+cargo test -p zenui-sdk-tests --test test_host --locked -- --test-threads=1
 cargo test -p zenui-gallery --locked
 cargo test -p zenui-render --test scene --locked
 ```

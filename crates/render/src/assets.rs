@@ -124,8 +124,8 @@ impl TextAssets {
 
     /// 注入自定义自动断词连字符提供器，用于覆盖内置英文 Liang 规则或扩展多语言词典。
     ///
-    /// 未配置时，`hyphens: auto` 对英文单词使用内置纯 Rust Liang 引擎，对未覆盖脚本
-    /// 按 CSS Text 3 规范优雅降级为 `hyphens: manual`（仅响应显式软连字符 `\u{00AD}`）。
+    /// 未配置时，启用 `hyphenation-en` 特性后 `hyphens: auto` 对英文单词使用内置纯 Rust Liang 引擎；
+    /// 关闭该特性或遇到未覆盖脚本时，按 CSS Text 3 规范优雅降级为 `hyphens: manual`（仅响应显式软连字符 `\u{00AD}`）。
     #[must_use]
     pub fn with_hyphenation_provider(mut self, provider: Arc<dyn HyphenationProvider>) -> Self {
         self.hyphenator = Some(provider);

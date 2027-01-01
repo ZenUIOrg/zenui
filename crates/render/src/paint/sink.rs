@@ -82,9 +82,11 @@ pub(crate) struct PaintGlyphRun<'a> {
     pub(crate) skew_tan: Option<f64>,
     pub(crate) embolden: bool,
     pub(crate) aliased: bool,
+    pub(crate) offset_x: f32,
+    pub(crate) offset_y: f32,
 }
 
-/// 后端无关的字形绘制部分跳过报告（对应 `glifo::GlyphRenderError`）。
+/// 后端无关的字形绘制部分跳过报告。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GlyphDrawError {
     pub(crate) first_skipped_index: usize,
@@ -190,7 +192,7 @@ pub(crate) trait PaintSink {
     fn fill_glyphs(
         &mut self,
         params: &PaintGlyphRun<'_>,
-        glyphs: &[glifo::Glyph],
+        glyphs: &[crate::scene::PositionedGlyph],
     ) -> Result<(), GlyphDrawError>;
 
     /// 探针探测批量跳过时具体失败的候选字形下标（最多收集 `max_skipped` 个）。
@@ -198,7 +200,7 @@ pub(crate) trait PaintSink {
         &mut self,
         item_transform: Affine,
         params: &PaintGlyphRun<'_>,
-        candidates: &[glifo::Glyph],
+        candidates: &[crate::scene::PositionedGlyph],
         max_skipped: usize,
         out_indices: &mut Vec<usize>,
     );
@@ -377,7 +379,7 @@ impl PaintSink for RecordingPaintSink {
     fn fill_glyphs(
         &mut self,
         _params: &PaintGlyphRun<'_>,
-        glyphs: &[glifo::Glyph],
+        glyphs: &[crate::scene::PositionedGlyph],
     ) -> Result<(), GlyphDrawError> {
         self.glyph_runs += 1;
         self.glyphs_drawn += glyphs.len();
@@ -388,14 +390,14 @@ impl PaintSink for RecordingPaintSink {
         &mut self,
         _item_transform: Affine,
         _params: &PaintGlyphRun<'_>,
-        _candidates: &[glifo::Glyph],
+        _candidates: &[crate::scene::PositionedGlyph],
         _max_skipped: usize,
         _out_indices: &mut Vec<usize>,
     ) {
     }
 }
 
-#[cfg(all(test, feature = "gradients", feature = "shadows"))]
+#[cfg(all(test, feature = "gpu", feature = "gradients", feature = "shadows"))]
 mod tests {
     use std::collections::HashMap;
 

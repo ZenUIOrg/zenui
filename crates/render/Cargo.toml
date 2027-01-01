@@ -10,7 +10,10 @@ rust-version.workspace = true
 description = "Platform-neutral Taffy/Parley scene construction for ZenUI presentation snapshots"
 
 [features]
-default = ["standard", "optical-material", "system-fonts"]
+default = ["standard", "gpu", "system-fonts"]
+# 启用原生 GPU 渲染层（`zenui-gpu` / Windows `zenui-dx12` / 非 Windows 过渡期 `wgpu`）；
+# 无头场景、布局、命中测试与 `zenui-test` 宿主可关闭本特性以彻底零 GPU 依赖编译。
+gpu = ["dep:zenui-gpu", "dep:zenui-dx12", "dep:pollster", "dep:wgpu"]
 # 最小内容预设：保留核心 SDF/Flex/Block 布局、纯色背景与实线边框、单色/LCD/COLR 文本、
 # 自定义 `IconRegistry`、Tier-1 矢量回退与普通不透明度隔离层；裁掉可选着色器族、Grid、渐变、
 # 阴影、滤镜/蒙版、动效、Slug 矢量文本、PNG 位图字形与内建 Lucide 图标表。
@@ -27,13 +30,18 @@ standard = [
     "slug-text",
     "bitmap-glyphs",
     "builtin-icons",
+    "hyphenation-en",
 ]
 # 完整内容预设：标准预设叠加现代光学材质与内置多语种/CJK 复杂脚本词典。
 full = ["standard", "optical-material", "complex-scripts"]
 
 # 原子内容能力开关（按需组合；其中 7 项 CSS 能力同步激活 `zenui-style/render-cap-*` 位集，
 # 由 Layer-1 编译期 `const` 断言与 Layer-2 场景构建期 O(1) 握手双层 fail-closed 守护）。
-css-grid = ["taffy/grid", "zenui-style/render-cap-css-grid"]
+css-grid = [
+    "taffy/grid",
+    "taffy/detailed_layout_info",
+    "zenui-style/render-cap-css-grid",
+]
 gradients = ["zenui-style/render-cap-gradients"]
 dashed-borders = ["zenui-style/render-cap-dashed-borders"]
 motion = ["zenui-style/render-cap-motion"]
@@ -41,11 +49,15 @@ shadows = ["zenui-style/render-cap-shadows"]
 effects = ["gradients", "zenui-style/render-cap-effects"]
 css-attr = ["zenui-style/render-cap-css-attr"]
 optical-material = []
+# 无限画布 GPU 计算剔除（`canvas_cull.wgsl`）与 100k 空间网格索引；默认关闭，按需启用。
+infinite-canvas = []
 slug-text = []
-# CBDT/CBLC/sbix 位图字形以 PNG 存储；关闭时彻底移除 `png`/`fdeflate`/`flate2` 依赖树，
+# CBDT/CBLC/sbix 位图字形以 PNG 存储；经 `zune-png` / `zune-inflate` 单一 inflate 栈解码并校验，关闭时完全移除，
 # 位图字形按契约退化为单色轮廓或确定性替换标记。
-bitmap-glyphs = ["dep:png", "glifo/png"]
+bitmap-glyphs = ["dep:zune-png", "dep:zune-inflate"]
 builtin-icons = []
+# 内置英文 Knuth-Liang 自动断词表（`hyphens: auto`）；关闭时仍完整支持手动软连字符与外部 `HyphenationProvider`。
+hyphenation-en = []
 # 启用阿拉伯/印度/东南亚与 CJK 词典分词及 ICU 正规化表（约 3.65 MiB）；默认关闭，
 # 仅在需要内置多语种词典分词或复杂脚本整形时按需开启（外部仍可经 `DictionaryProvider` 注入语料）。
 complex-scripts = ["parley/complex-scripts"]
@@ -59,35 +71,33 @@ shadow-blur-gl10 = ["shadows"]
 system-fonts = ["parley/system"]
 
 [dependencies]
-glifo.workspace = true
 icu_properties.workspace = true
 parley.workspace = true
-png = { workspace = true, optional = true }
 skrifa.workspace = true
 taffy.workspace = true
 vello_common.workspace = true
-zenui-gpu.workspace = true
+zenui-gpu = { workspace = true, optional = true }
 zenui-presentation.workspace = true
 zenui-style = { workspace = true, features = ["enforce-render-caps"] }
+zune-inflate = { workspace = true, optional = true }
+zune-png = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-zenui-dx12.workspace = true
+zenui-dx12 = { workspace = true, optional = true }
 
 [target.'cfg(not(windows))'.dependencies]
 parley = { workspace = true, features = ["system"] }
-pollster.workspace = true
-wgpu.workspace = true
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-wgpu = { workspace = true, features = ["metal"] }
+wgpu = { workspace = true, optional = true, features = ["metal"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-wgpu = { workspace = true, features = ["vulkan"] }
-
-[build-dependencies]
-zenui-style = { workspace = true, features = ["blob-encode", "runtime-css"] }
+wgpu = { workspace = true, optional = true, features = ["vulkan"] }
 
 [dev-dependencies]
+glifo.workspace = true
 icu_provider.workspace = true
 icu_segmenter.workspace = true
 parley_engine.workspace = true
@@ -100,3 +110,7 @@ zenui-test-support.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "gpu"
+required-features = ["gpu"]

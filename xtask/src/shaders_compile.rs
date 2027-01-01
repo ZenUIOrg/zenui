@@ -21,7 +21,6 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{
     AddressSpace, ArraySize, Expression, Function, Handle, Module, ShaderStage, Type, TypeInner,
 };
-use serde::{Deserialize, Serialize};
 use zenui_gpu::{
     AotBindingManifest, HLSL_SAMPLER_INDEX_BUFFER_SPACE, HlslAotBindingMap, HlslBindingTarget,
     HlslSamplerBindingTarget, MslAotEntryPointMap, MslBindingTarget, NAGA_SAMPLER_HEAP_CAPACITY,
@@ -29,44 +28,9 @@ use zenui_gpu::{
     SpirvBindingTarget, validate_dxbc_container,
 };
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct CatalogEntryPoint {
-    pub stage: String,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct CatalogSamplerSpec {
-    pub group: u32,
-    pub binding: u32,
-    pub heap_slot: u32,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CatalogShaderSpec {
-    pub name: String,
-    #[serde(default)]
-    pub feature: Option<String>,
-    #[serde(default)]
-    pub any_features: Vec<String>,
-    #[serde(default)]
-    pub windows_feature: Option<String>,
-    #[serde(default)]
-    pub preamble: Option<String>,
-    pub parts: Vec<String>,
-    pub entry_points: Vec<CatalogEntryPoint>,
-    #[serde(default)]
-    pub samplers: Vec<CatalogSamplerSpec>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct ShaderCatalog {
-    pub schema_version: u32,
-    pub wgsl_root: String,
-    pub aot_root: String,
-    pub rust_module: String,
-    pub shaders: Vec<CatalogShaderSpec>,
-}
+pub use crate::shaders_manifest::{
+    CatalogEntryPoint, CatalogSamplerSpec, CatalogShaderSpec, ShaderCatalog,
+};
 
 #[derive(Clone, Debug)]
 pub struct CompiledEntryPoint {

@@ -1,4 +1,7 @@
-//! 单色矢量图标与平台合成器离载图标的共享解析光栅化辅助（`#![forbid(unsafe_code)]`）。
+//! 单色矢量图标着色判定与平台合成器离载图标的纯 CPU 解析光栅化辅助（`#![forbid(unsafe_code)]`）。
+//!
+//! 本模块不依赖 GPU 后端，供无头场景合成器规划（[`crate::scene`]）与启用 `gpu` 特性后的
+//! `SdfMaskAtlas` / `sdf_image` 单源共享完全一致的着色判定与光栅化覆盖率契约。
 
 use vello_common::fearless_simd::Level;
 use vello_common::geometry::RectU16;
@@ -8,6 +11,86 @@ use vello_common::strip::{StripAlphaFillSegment, StripFillSegment, visit_strip_f
 use vello_common::strip_generator::{StripGenerator, StripStorage};
 
 use crate::icon::{ICON_DESIGN_SIZE, IconElement};
+use crate::palette::{RenderPalette, resolve_color};
+use crate::scene::{IconPaint, PaintVisuals, ResolvedStyle};
+
+/// 经单源图标着色规则解析后的单色矢量图标绘制参数（GPU 图集精灵与合成器离载共用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedIconSpritePaint {
+    pub(crate) rgba: [u8; 4],
+    pub(crate) fill_explicit: bool,
+    pub(crate) stroke_explicit: bool,
+    pub(crate) has_fill: bool,
+    pub(crate) has_stroke: bool,
+}
+
+/// 解析图标的单色精灵着色参数：
+/// - `Ok(Some(paint))`：可作为单色矢量精灵光栅化；
+/// - `Ok(None)`：全透明无可见像素；
+/// - `Err(())`：多色或半透明多路径重叠，须回退 Tier-1。
+pub(crate) fn resolve_icon_sprite_paint(
+    icon: &IconElement,
+    style: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+    palette: RenderPalette,
+) -> Result<Option<ResolvedIconSpritePaint>, ()> {
+    let base_color = style.text_color().map_or(palette.text, resolve_color);
+    let fill_override = visuals.map_or(&IconPaint::Unset, |v| &v.fill);
+    let stroke_override = visuals.map_or(&IconPaint::Unset, |v| &v.stroke);
+    let fill_paint = fill_override.resolve_with_current(base_color, resolve_color);
+    let stroke_paint = stroke_override.resolve_with_current(base_color, resolve_color);
+    let fill_explicit = !matches!(fill_override, IconPaint::Unset);
+    let stroke_explicit = !matches!(stroke_override, IconPaint::Unset);
+
+    let mut active_color: Option<[u8; 4]> = None;
+    let mut draw_ops = 0_u32;
+    let mut has_fill = false;
+    let mut has_stroke = false;
+    for path in icon.shape().paths() {
+        let should_fill = path.is_filled() || fill_explicit;
+        let should_stroke = !path.is_filled() || stroke_explicit;
+        if should_fill
+            && let Some(fp) = fill_paint
+            && fp[3] > 0
+        {
+            if let Some(prev) = active_color
+                && prev != fp
+            {
+                return Err(());
+            }
+            active_color = Some(fp);
+            has_fill = true;
+            draw_ops += 1;
+        }
+        if should_stroke
+            && icon.stroke() > 0.0
+            && let Some(sp) = stroke_paint
+            && sp[3] > 0
+        {
+            if let Some(prev) = active_color
+                && prev != sp
+            {
+                return Err(());
+            }
+            active_color = Some(sp);
+            has_stroke = true;
+            draw_ops += 1;
+        }
+    }
+    let Some(icon_rgba) = active_color else {
+        return Ok(None);
+    };
+    if draw_ops > 1 && icon_rgba[3] < 255 {
+        return Err(());
+    }
+    Ok(Some(ResolvedIconSpritePaint {
+        rgba: icon_rgba,
+        fill_explicit,
+        stroke_explicit,
+        has_fill,
+        has_stroke,
+    }))
+}
 
 #[inline]
 fn blend_coverage_src_over(dst: u8, src: u8) -> u8 {
@@ -23,7 +106,7 @@ fn blend_coverage_src_over(dst: u8, src: u8) -> u8 {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn blit_strips_to_plane(
+pub(crate) fn blit_strips_to_plane(
     cpu_pixels: &mut [u8],
     stride: usize,
     storage: &StripStorage,
@@ -92,16 +175,16 @@ pub(super) fn blit_strips_to_plane(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct IconTileMetrics {
-    pub(super) design_to_phys: f32,
-    pub(super) min_x: i32,
-    pub(super) min_y: i32,
-    pub(super) w: u16,
-    pub(super) h: u16,
+pub(crate) struct IconTileMetrics {
+    pub(crate) design_to_phys: f32,
+    pub(crate) min_x: i32,
+    pub(crate) min_y: i32,
+    pub(crate) w: u16,
+    pub(crate) h: u16,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compute_icon_tile_metrics(
+pub(crate) fn compute_icon_tile_metrics(
     icon: &IconElement,
     phys_scale: f32,
     fill_explicit: bool,
@@ -196,7 +279,7 @@ pub(super) fn compute_icon_tile_metrics(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn rasterize_icon_to_plane(
+pub(crate) fn rasterize_icon_to_plane(
     icon: &IconElement,
     design_to_phys: f32,
     design_stroke: f32,

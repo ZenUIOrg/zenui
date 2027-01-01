@@ -2,6 +2,7 @@
 
 /// 将 IEEE 754 `f32` 无损映射为与 [`f32::total_cmp`] 严格保序的 `u32` 键（含 sNaN/qNaN 载荷区分）。
 #[inline]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) const fn f32_total_key(x: f32) -> u32 {
     let bits = x.to_bits();
     let mask = ((bits as i32) >> 31) as u32 | (1u32 << 31);
@@ -30,12 +31,14 @@ pub(crate) const fn i32_u32_order_key(hi: i32, lo: u32) -> u64 {
 
 /// 将两个 `f64` 打包为与 `a.total_cmp(&b)` 字典序严格一致的 `u128` 键。
 #[inline]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) const fn f64_pair_total_key(a: f64, b: f64) -> u128 {
     ((f64_total_key(a) as u128) << 64) | (f64_total_key(b) as u128)
 }
 
 /// 原地按 [`f64::total_cmp`] 升序排序（16 项以内走插入排序，大切片共享唯一非泛型实例）。
 #[inline(never)]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn sort_f64s(slice: &mut [f64]) {
     if slice.len() <= 16 {
         for i in 1..slice.len() {

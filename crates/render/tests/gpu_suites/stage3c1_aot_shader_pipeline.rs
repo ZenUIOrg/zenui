@@ -90,14 +90,15 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 
 #[test]
 fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
-    let expected_shaders = 14
+    let expected_shaders = 13
         + usize::from(cfg!(feature = "dashed-borders"))
         + usize::from(cfg!(feature = "shadows")) * 3
         + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)
         + usize::from(cfg!(any(feature = "effects", feature = "shadows"))) * 2
         + usize::from(cfg!(feature = "effects")) * 5
         + usize::from(cfg!(feature = "optical-material"))
-        + usize::from(cfg!(feature = "slug-text"));
+        + usize::from(cfg!(feature = "slug-text"))
+        + usize::from(cfg!(feature = "infinite-canvas"));
     assert_eq!(
         aot_shaders::ALL_SHADERS.len(),
         expected_shaders,
@@ -258,14 +259,15 @@ fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         );
     }
 
-    let expected_dxil = 27
+    let expected_dxil = 26
         + usize::from(cfg!(feature = "dashed-borders")) * 2
         + usize::from(cfg!(feature = "shadows")) * 6
         + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10) * 2
         + usize::from(cfg!(any(feature = "effects", feature = "shadows"))) * 4
         + usize::from(cfg!(feature = "effects")) * 10
         + usize::from(cfg!(feature = "optical-material")) * 5
-        + usize::from(cfg!(feature = "slug-text")) * 2;
+        + usize::from(cfg!(feature = "slug-text")) * 2
+        + usize::from(cfg!(feature = "infinite-canvas"));
     assert_eq!(
         total_dxil,
         expected_dxil,

@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2027-01-01
 supersedes: [0102]
+superseded_by: [0106]
 ---
 
 # 引擎内容分级预设、原子能力门控与双层闭默认握手

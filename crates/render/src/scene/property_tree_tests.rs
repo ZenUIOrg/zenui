@@ -1,11 +1,15 @@
 use zenui_style::PaintTransform;
+use zenui_style::cascade::FixedPx;
+#[cfg(feature = "effects")]
 use zenui_style::cascade::{
-    ClipBasicShape, ClipGeometryBox, ClipPathVal, FixedPercent, FixedPx, LengthPercentage,
+    ClipBasicShape, ClipGeometryBox, ClipPathVal, FixedPercent, LengthPercentage,
 };
 
 use super::*;
+#[cfg(feature = "effects")]
 use crate::scene::clip_path::resolve_clip_path;
 
+#[cfg(feature = "effects")]
 #[test]
 fn clip_tree_tracks_sr_only_overflow_aabb_separately_from_clip_path() {
     let mut pt = PropertyTrees::new(Viewport::new(800.0, 600.0, 1.0).unwrap());
@@ -121,6 +125,7 @@ fn rotated_rounded_clip_and_singular_transform_hit_test() {
     );
 }
 
+#[cfg(feature = "effects")]
 #[test]
 fn effect_tree_finalize_propagates_filter_and_elides_isolation_without_blend() {
     let mut pt = PropertyTrees::new(Viewport::new(400.0, 400.0, 1.0).unwrap());
@@ -226,6 +231,7 @@ fn effect_tree_finalize_is_idempotent_for_active_filters() {
     );
 }
 
+#[cfg(feature = "effects")]
 #[test]
 fn propagate_rect_through_effects_respects_pre_vs_post_filter_clip_order() {
     let mut pt = PropertyTrees::new(Viewport::new(200.0, 200.0, 1.0).unwrap());
