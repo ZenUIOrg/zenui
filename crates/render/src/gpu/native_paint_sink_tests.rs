@@ -374,6 +374,7 @@ fn even_odd_fill_and_root_mix_blend_mode_execute_natively() {
     assert_eq!(device.live_resource_counts(), LiveResourceCounts::ZERO);
 }
 
+#[cfg(any(feature = "effects", feature = "shadows"))]
 #[test]
 fn vertical_only_blur_and_rotated_anisotropic_blur_use_row_norms_without_hazard() {
     let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())

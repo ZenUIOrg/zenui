@@ -824,23 +824,34 @@ fn format_shader_cfg_attr(
     windows_feature: Option<&str>,
     indent: &str,
 ) -> Option<String> {
+    let mut preds = Vec::new();
+    if let Some(feat) = feature {
+        preds.push(format!("feature = {feat:?}"));
+    }
     if !any_features.is_empty() {
         let joined = any_features
             .iter()
             .map(|f| format!("feature = {f:?}"))
             .collect::<Vec<_>>()
             .join(", ");
-        return Some(format!("{indent}#[cfg(any({joined}))]"));
+        preds.push(format!("any({joined})"));
     }
-    match (feature, windows_feature) {
-        (None, None) => None,
-        (Some(feat), None) => Some(format!("{indent}#[cfg(feature = {feat:?})]")),
-        (None, Some(win_feat)) => Some(format!(
-            "{indent}#[cfg(any(not(target_os = \"windows\"), feature = {win_feat:?}))]"
-        )),
-        (Some(feat), Some(win_feat)) => Some(format!(
-            "{indent}#[cfg(all(\n{indent}    feature = {feat:?},\n{indent}    any(not(target_os = \"windows\"), feature = {win_feat:?})\n{indent}))]"
-        )),
+    if let Some(win_feat) = windows_feature {
+        preds.push(format!(
+            "any(not(target_os = \"windows\"), feature = {win_feat:?})"
+        ));
+    }
+    match preds.len() {
+        0 => None,
+        1 => Some(format!("{indent}#[cfg({})]", preds[0])),
+        _ => {
+            let body = preds
+                .into_iter()
+                .map(|p| format!("{indent}    {p}"))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            Some(format!("{indent}#[cfg(all(\n{body}\n{indent}))]"))
+        }
     }
 }
 

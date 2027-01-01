@@ -8,7 +8,7 @@ supersedes: [0102]
 
 ## 背景
 
-在完成默认关闭 `dynamic-class` / `complex-scripts` / `shadow-blur-gl10` 与 `ZCT1` 类型化静态 IR 收敛后，最小桌面应用（`templates/minimal-app`）的剩余静态体积主要来自 `zenui-render` 与 `zenui-style` 中无条件编入的 10 个可选渲染/样式子系统：CSS Grid（`taffy/grid`）、渐变背景、虚线/点线/双线边框着色器、计算值动效与 Presence（`motion_engine`/`motion_pass`/`motion_presence` 及 `zenui-style::cascade::animate`）、内外圆角阴影着色器与 Spandrel LUT、滤镜/背景滤镜/混合模式/蒙版/裁剪路径 Render-Graph、CSS Values 5 `attr()` 求值器、光学材质着色器、Slug GPU 矢量文本管线、PNG 位图字形解码栈（`png` 与底层 DEFLATE 解压依赖）以及 1,500+ 内建 Lucide 图标表。
+在完成默认关闭 `dynamic-class` / `complex-scripts` / `shadow-blur-gl10` 与 `ZCT1` 类型化静态 IR 收敛后，最小桌面应用（`templates/minimal-app`）的剩余静态体积主要来自 `zenui-render` 与 `zenui-style` 中无条件编入的 11 个可选渲染/样式子系统：CSS Grid（`taffy/grid`）、渐变背景、虚线/点线/双线边框着色器、计算值动效与 Presence（`motion_engine`/`motion_pass`/`motion_presence` 及 `zenui-style::cascade::animate`）、内外圆角阴影着色器与 Spandrel LUT、滤镜/背景滤镜/混合模式/蒙版/裁剪路径 Render-Graph、CSS Values 5 `attr()` 求值器、光学材质着色器、Slug GPU 矢量文本管线、PNG 位图字形解码栈（`png` 与底层 DEFLATE 解压依赖）以及 1,500+ 内建 Lucide 图标表。
 
 同时，仅做 Cargo feature 条件裁剪存在静默降级风险：如果应用在开启 `minimal` 预设后仍然编写 `class="grid"`、`class="shadow-md"`、`style="filter: blur(4px)"` 或经 `var(--*)` / 主题自定义变量间接求值这些能力，静默跳过绘制或退回默认样式会造成难以定位的运行时视觉偏差。
 

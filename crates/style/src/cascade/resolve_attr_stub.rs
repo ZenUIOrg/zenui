@@ -3,12 +3,17 @@
 //! 保留 `contains_attr_call_ascii` 与公共共享代换预算函数供 `caps.rs` / `resolve_var.rs`
 //! 精准检测并拦截 `attr(...)`，而将全部 `attr()` 求值器裁出最小构建二进制。
 
-use zenui_css_value_parse::lexer::SpannedToken;
+use std::collections::HashSet;
+
+use zenui_css_value_parse::lexer::{CssToken, SpannedToken, tokenize};
 
 use super::facts::{Facts, ResolveError, StrictMissing};
 use super::property::CustomPropId;
+use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH};
 use super::resolve_custom::{CustomLookup, CustomResolver};
-use super::resolve_var::SubstitutedText;
+use super::resolve_var::{
+    SubstitutedText, find_matching_paren, has_real_var_or_attr_token, split_var_args,
+};
 use super::sheet::PropertySyntax;
 
 /// 快速检测原始文本是否包含 ASCII 大小写无关的 `attr(`（零堆分配）。
@@ -173,13 +178,79 @@ pub(crate) fn probe_attr_type_syntax_active(
     AttrActiveProbe::Fallback
 }
 
+/// 提取 `raw` 中当前处于活跃求值路径的 `Pending` 自定义属性目标（仅穿透 `var()` 及其回退），
+/// 保证关闭 `css-attr` 时纯 `var(--*)` 成环拆分与非环依赖回退与完整求值器保持完全一致。
 pub(crate) fn extract_active_pending_targets(
-    _raw: &str,
+    raw: &str,
     _facts: &Facts,
-    _lookup_var: &dyn Fn(&str) -> CustomLookup,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
     _full_cascade: bool,
 ) -> Vec<CustomPropId> {
-    Vec::new()
+    let mut out = Vec::new();
+    let mut seen: HashSet<CustomPropId> = HashSet::new();
+    let mut remaining_steps = MAX_SUBST_STEPS;
+    collect_pending_var_targets(
+        raw,
+        lookup_var,
+        &mut out,
+        &mut seen,
+        0,
+        &mut remaining_steps,
+    );
+    out
+}
+
+fn collect_pending_var_targets(
+    raw: &str,
+    lookup_var: &dyn Fn(&str) -> CustomLookup,
+    out: &mut Vec<CustomPropId>,
+    seen: &mut HashSet<CustomPropId>,
+    depth: usize,
+    remaining_steps: &mut usize,
+) {
+    if depth > MAX_VAR_DEPTH || *remaining_steps == 0 || !has_real_var_or_attr_token(raw) {
+        return;
+    }
+    let Ok(tokens) = tokenize(raw) else {
+        return;
+    };
+    let mut i = 0;
+    while i < tokens.len() && *remaining_steps > 0 {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("var")
+            && let Some(close_idx) = find_matching_paren(&tokens, i)
+        {
+            *remaining_steps = remaining_steps.saturating_sub(1);
+            let inner = &tokens[i + 1..close_idx];
+            if let Some((var_name, fb)) = split_var_args(raw, inner) {
+                match lookup_var(&var_name) {
+                    CustomLookup::Pending => {
+                        if let Some(cid) = CustomPropId::lookup_existing(&var_name)
+                            && seen.insert(cid)
+                        {
+                            out.push(cid);
+                        }
+                    }
+                    CustomLookup::Valid { .. } => {}
+                    CustomLookup::GuaranteedInvalid | CustomLookup::Missing(_) => {
+                        if let Some(fb_raw) = fb {
+                            collect_pending_var_targets(
+                                fb_raw,
+                                lookup_var,
+                                out,
+                                seen,
+                                depth + 1,
+                                remaining_steps,
+                            );
+                        }
+                    }
+                }
+            }
+            i = close_idx + 1;
+            continue;
+        }
+        i += 1;
+    }
 }
 
 pub(crate) fn has_attr_tainted_url(_text: &str, tainted_spans: &[(usize, usize)]) -> bool {

@@ -190,3 +190,130 @@ fn attr_stub_fails_closed_with_unsupported_render_capability() {
         "expected UnsupportedRenderCapability(css-attr), got {err:?}"
     );
 }
+
+#[cfg(all(
+    feature = "enforce-render-caps",
+    not(feature = "render-cap-css-attr"),
+    not(feature = "runtime-css")
+))]
+#[test]
+fn var_cycle_breaking_and_dependent_fallback_work_in_attr_stub() {
+    // 1. 元素级自定义属性环 `--a <-> --b` 与非环依赖 `--c: var(--a, rgb(10, 20, 30))`。
+    let decls = InlineDecl::parse_css(
+        "--a: var(--b); --b: var(--a); --c: var(--a, rgb(10, 20, 30)); color: var(--c)",
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("parse var cycle decls");
+    let mut input = ComposeInput::new();
+    for d in decls {
+        input = input.with_inline(d);
+    }
+    let style_set = Compose::run(input).expect("compose");
+    let env = Environment::default();
+    let facts = Facts::standalone(NodeFacts::new("view"));
+    let inherited = Inherited::root(&env);
+    let out = Resolve::run(ResolveInput::new(
+        style_set,
+        &facts,
+        &inherited,
+        &env,
+        ThemeGeneration::new(0),
+    ))
+    .expect("var cycle with dependent fallback must resolve");
+    assert_eq!(
+        out.text.color,
+        ColorRgba::new(10, 20, 30, 255),
+        "non-cyclic --c must wake and use fallback color"
+    );
+
+    // 2. 主题层 `ThemeVars` 成环并在非根节点上引用非环依赖 `--tc`。
+    let mut theme = ThemeVars::new();
+    theme.insert("--ta", "var(--tb)").expect("ta");
+    theme.insert("--tb", "var(--ta)").expect("tb");
+    theme
+        .insert("--tc", "var(--ta, rgb(40, 50, 60))")
+        .expect("tc");
+    let theme_env = Environment {
+        theme_vars: std::sync::Arc::new(theme),
+        ..Environment::default()
+    };
+    let mut tree = ElementTree::new();
+    let root_id = tree.add_node(None, NodeFacts::new("view")).expect("root");
+    let child_id = tree
+        .add_node(Some(root_id), NodeFacts::new("view"))
+        .expect("child");
+    let child_facts = Facts::in_tree(std::sync::Arc::new(tree), child_id);
+    let child_decls = InlineDecl::parse_css("color: var(--tc)", CapabilityMatrix::CURRENT)
+        .expect("parse child color");
+    let mut child_input = ComposeInput::new();
+    for d in child_decls {
+        child_input = child_input.with_inline(d);
+    }
+    let child_set = Compose::run(child_input).expect("compose child");
+    let child_inherited = Inherited::root(&theme_env);
+    let child_out = Resolve::run(ResolveInput::new(
+        child_set,
+        &child_facts,
+        &child_inherited,
+        &theme_env,
+        ThemeGeneration::new(0),
+    ))
+    .expect("non-root ThemeVars var cycle with dependent fallback must resolve");
+    assert_eq!(
+        child_out.text.color,
+        ColorRgba::new(40, 50, 60, 255),
+        "non-root ThemeVars --tc must wake and resolve fallback color"
+    );
+}
+
+#[cfg(all(
+    feature = "enforce-render-caps",
+    not(feature = "render-cap-css-attr"),
+    not(feature = "runtime-css")
+))]
+#[test]
+fn non_root_theme_attr_fails_closed_with_unsupported_render_capability() {
+    let mut theme = ThemeVars::new();
+    theme
+        .insert("--t", "attr(data-tint type(<color>), rgb(1, 2, 3))")
+        .expect("insert attr theme var");
+    let env = Environment {
+        theme_vars: std::sync::Arc::new(theme),
+        ..Environment::default()
+    };
+    let mut tree = ElementTree::new();
+    let root_id = tree.add_node(None, NodeFacts::new("view")).expect("root");
+    let child_id = tree
+        .add_node(
+            Some(root_id),
+            NodeFacts::new("view").with_attr("data-tint", "rgb(9, 8, 7)"),
+        )
+        .expect("child");
+    let child_facts = Facts::in_tree(std::sync::Arc::new(tree), child_id);
+    let decls = InlineDecl::parse_css("color: var(--t, rgb(9, 9, 9))", CapabilityMatrix::CURRENT)
+        .expect("parse color var");
+    let mut input = ComposeInput::new();
+    for d in decls {
+        input = input.with_inline(d);
+    }
+    let style_set = Compose::run(input).expect("compose");
+    let inherited = Inherited::root(&env);
+    let err = Resolve::run(ResolveInput::new(
+        style_set,
+        &child_facts,
+        &inherited,
+        &env,
+        ThemeGeneration::new(0),
+    ))
+    .expect_err("non-root ThemeVars attr() must fail closed in resolve_theme");
+    assert!(
+        matches!(
+            err,
+            ResolveError::UnsupportedRenderCapability {
+                feature: "css-attr",
+                ..
+            }
+        ),
+        "expected UnsupportedRenderCapability(css-attr), got {err:?}"
+    );
+}

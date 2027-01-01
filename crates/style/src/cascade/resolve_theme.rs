@@ -156,9 +156,9 @@ fn reduce_theme_stream(
     slots: &BTreeMap<CustomPropId, ThemeSlot>,
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
     resolver: &CustomResolver<'_>,
-) -> StreamOutcome {
+) -> Result<StreamOutcome, ResolveError> {
     let Ok(tokens) = tokenize(raw) else {
-        return StreamOutcome::Failed(ThemeResolved::Invalid);
+        return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
     };
     let mut writer = TokenSafeWriter::with_capacity(raw.len());
     let mut changed = false;
@@ -176,11 +176,11 @@ fn reduce_theme_stream(
             && name.eq_ignore_ascii_case("var")
         {
             let Some(close_idx) = find_matching_paren(&tokens, i) else {
-                return StreamOutcome::Failed(ThemeResolved::Invalid);
+                return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
             };
             let inner = &tokens[i + 1..close_idx];
             let Some((var_name, fb)) = split_var_args(raw, inner) else {
-                return StreamOutcome::Failed(ThemeResolved::Invalid);
+                return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
             };
             let target_id = CustomPropId::lookup_existing(&var_name);
             let lookup = target_id.and_then(|cid| slots.get(&cid));
@@ -233,7 +233,7 @@ fn reduce_theme_stream(
                     }
                     let next_step = steps.saturating_add(1);
                     if next_step > MAX_VAR_DEPTH {
-                        return StreamOutcome::Failed(ThemeResolved::Invalid);
+                        return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
                     }
                     max_steps = max_steps.max(next_step);
                     let rep = if mode == ThemeSubMode::FontSize {
@@ -243,7 +243,7 @@ fn reduce_theme_stream(
                     };
                     writer.push_substituted(rep);
                     if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                        return StreamOutcome::Failed(ThemeResolved::Invalid);
+                        return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
                     }
                     changed = true;
                     prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
@@ -262,12 +262,12 @@ fn reduce_theme_stream(
                     if let Some(ThemeResolved::Valid { value, .. }) = reg_fallback {
                         let next_step = steps.saturating_add(1);
                         if next_step > MAX_VAR_DEPTH {
-                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                            return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
                         }
                         max_steps = max_steps.max(next_step);
                         writer.push_substituted(&value);
                         if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                            return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
                         }
                         changed = true;
                         prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
@@ -277,25 +277,25 @@ fn reduce_theme_stream(
                     if let Some(fb_raw) = fb {
                         let next_step = steps.saturating_add(1);
                         if next_step > MAX_VAR_DEPTH {
-                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                            return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
                         }
                         max_steps = max_steps.max(next_step);
                         writer.push_substituted(fb_raw);
                         if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                            return StreamOutcome::Failed(ThemeResolved::Invalid);
+                            return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
                         }
                         changed = true;
                         prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
                         i = close_idx + 1;
                         continue;
                     }
-                    return StreamOutcome::Failed(match (lookup, reg_fallback) {
+                    return Ok(StreamOutcome::Failed(match (lookup, reg_fallback) {
                         (Some(ThemeSlot::Done(ThemeResolved::MissingTheme(m))), _) => {
                             ThemeResolved::MissingTheme(m.clone())
                         }
                         (None, None) => ThemeResolved::MissingTheme(var_name),
                         _ => ThemeResolved::Invalid,
-                    });
+                    }));
                 }
             }
         }
@@ -303,11 +303,11 @@ fn reduce_theme_stream(
             && name.eq_ignore_ascii_case("attr")
         {
             let Some(close_idx) = find_matching_paren(&tokens, i) else {
-                return StreamOutcome::Failed(ThemeResolved::Invalid);
+                return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
             };
             let inner = &tokens[i + 1..close_idx];
             let lookup_fn = |n: &str| lookup_theme_slot_for_attr(n, slots, prop_defs, resolver);
-            let Ok(outcome) = eval_attr_in_custom_step(
+            let outcome = match eval_attr_in_custom_step(
                 raw,
                 inner,
                 resolver.facts,
@@ -317,8 +317,10 @@ fn reduce_theme_stream(
                 resolver.is_full_cascade(),
                 steps,
                 &mut remaining_steps,
-            ) else {
-                return StreamOutcome::Failed(ThemeResolved::Invalid);
+            ) {
+                Ok(outcome) => outcome,
+                Err(err @ ResolveError::UnsupportedRenderCapability { .. }) => return Err(err),
+                Err(_) => return Ok(StreamOutcome::Failed(ThemeResolved::Invalid)),
             };
             let (rep, attr_adds_taint) = match outcome {
                 CustomAttrOutcome::Pending(deps) => {
@@ -334,10 +336,10 @@ fn reduce_theme_stream(
                     continue;
                 }
                 CustomAttrOutcome::MissingTheme(m) => {
-                    return StreamOutcome::Failed(ThemeResolved::MissingTheme(m));
+                    return Ok(StreamOutcome::Failed(ThemeResolved::MissingTheme(m)));
                 }
                 CustomAttrOutcome::Invalid => {
-                    return StreamOutcome::Failed(ThemeResolved::Invalid);
+                    return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
                 }
                 CustomAttrOutcome::Resolved {
                     value,
@@ -346,13 +348,13 @@ fn reduce_theme_stream(
             };
             let next_step = steps.saturating_add(1);
             if next_step > MAX_VAR_DEPTH {
-                return StreamOutcome::Failed(ThemeResolved::Invalid);
+                return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
             }
             max_steps = max_steps.max(next_step);
             saw_tainted |= attr_adds_taint;
             writer.push_substituted(&rep);
             if writer.len() > MAX_VAR_EXPANDED_BYTES {
-                return StreamOutcome::Failed(ThemeResolved::Invalid);
+                return Ok(StreamOutcome::Failed(ThemeResolved::Invalid));
             }
             changed = true;
             prev_end = tokens[close_idx].span.offset + tokens[close_idx].span.len;
@@ -368,7 +370,7 @@ fn reduce_theme_stream(
         prev_end = tok_end;
         i += 1;
     }
-    if changed {
+    Ok(if changed {
         let next_raw = writer.into_string();
         if !has_real_var_or_attr_token(&next_raw) {
             StreamOutcome::Done(next_raw, saw_deferred, saw_fs_diff, saw_tainted)
@@ -379,7 +381,7 @@ fn reduce_theme_stream(
         StreamOutcome::Done(writer.into_string(), saw_deferred, saw_fs_diff, saw_tainted)
     } else {
         StreamOutcome::NoChange(blocking_deps)
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -393,13 +395,13 @@ pub(super) fn reduce_theme_slot_once(
     slots: &BTreeMap<CustomPropId, ThemeSlot>,
     prop_defs: &BTreeMap<CustomPropId, RegisteredProperty>,
     resolver: &CustomResolver<'_>,
-) -> ThemeStepOutcome {
-    let layout = reduce_theme_stream(raw, steps, ThemeSubMode::Layout, slots, prop_defs, resolver);
+) -> Result<ThemeStepOutcome, ResolveError> {
+    let layout = reduce_theme_stream(raw, steps, ThemeSubMode::Layout, slots, prop_defs, resolver)?;
     let (next_raw, next_steps, done_layout, saw_def, saw_fs, saw_tainted) = match layout {
         StreamOutcome::Done(s, sd, sf, st) => (s, steps, true, sd, sf, st),
         StreamOutcome::Pending(s, ns, sd, sf, st) => (s, ns, false, sd, sf, st),
-        StreamOutcome::Failed(err) => return ThemeStepOutcome::Next(ThemeSlot::Done(err)),
-        StreamOutcome::NoChange(deps) => return ThemeStepOutcome::NoChange(deps),
+        StreamOutcome::Failed(err) => return Ok(ThemeStepOutcome::Next(ThemeSlot::Done(err))),
+        StreamOutcome::NoChange(deps) => return Ok(ThemeStepOutcome::NoChange(deps)),
     };
     let next_dep_flags = deferred_flags | saw_def;
     let next_tainted = attr_tainted | saw_tainted;
@@ -412,7 +414,7 @@ pub(super) fn reduce_theme_slot_once(
             slots,
             prop_defs,
             resolver,
-        ) {
+        )? {
             StreamOutcome::Done(s, _, _, _) | StreamOutcome::Pending(s, _, _, _, _) => s,
             StreamOutcome::NoChange(_) => def_src.to_owned(),
             StreamOutcome::Failed(_) => next_raw.clone(),
@@ -421,25 +423,29 @@ pub(super) fn reduce_theme_slot_once(
     } else {
         None
     };
-    let next_fs_raw = fs_raw.map(|fs_src| {
+    let next_fs_raw = if let Some(fs_src) = fs_raw {
         if saw_fs || fs_src != raw {
-            match reduce_theme_stream(
-                fs_src,
-                steps,
-                ThemeSubMode::FontSize,
-                slots,
-                prop_defs,
-                resolver,
-            ) {
-                StreamOutcome::Done(s, _, _, _) | StreamOutcome::Pending(s, _, _, _, _) => s,
-                StreamOutcome::NoChange(_) => fs_src.to_owned(),
-                StreamOutcome::Failed(_) => next_raw.clone(),
-            }
+            Some(
+                match reduce_theme_stream(
+                    fs_src,
+                    steps,
+                    ThemeSubMode::FontSize,
+                    slots,
+                    prop_defs,
+                    resolver,
+                )? {
+                    StreamOutcome::Done(s, _, _, _) | StreamOutcome::Pending(s, _, _, _, _) => s,
+                    StreamOutcome::NoChange(_) => fs_src.to_owned(),
+                    StreamOutcome::Failed(_) => next_raw.clone(),
+                },
+            )
         } else {
-            next_raw.clone()
+            Some(next_raw.clone())
         }
-    });
-    if done_layout {
+    } else {
+        None
+    };
+    Ok(if done_layout {
         ThemeStepOutcome::Next(ThemeSlot::Done(ThemeResolved::Valid {
             value: next_raw,
             deferred_raw: next_deferred_raw,
@@ -456,7 +462,7 @@ pub(super) fn reduce_theme_slot_once(
             steps: next_steps,
             attr_tainted: next_tainted,
         })
-    }
+    })
 }
 
 impl CustomResolver<'_> {

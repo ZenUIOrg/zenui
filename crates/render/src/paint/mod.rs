@@ -672,8 +672,7 @@ fn self_overflow_clip_kind(
     })
 }
 
-/// 供 `gradient.rs`（`background-clip: text`）直接压入元素自身内边距盒裁剪，返回压入层数。
-#[cfg(feature = "gradients")]
+/// 供 `gradient.rs` 与纯色 `background-clip: text` 直接压入元素自身内边距盒裁剪，返回压入层数。
 pub(super) fn push_self_overflow_clip(
     target: &mut impl PaintSink,
     rect: KurboRect,
@@ -795,6 +794,7 @@ fn paint_item(
         #[cfg(not(feature = "gradients"))]
         {
             let _ = tile_budget;
+            let text_mask_bounds = logical_rect(element.bounds);
             paint_solid_background_only(
                 target,
                 rect,
@@ -802,9 +802,27 @@ fn paint_item(
                 element.padding,
                 corners,
                 bg_color,
+                style,
                 visuals,
+                visible_local_clip,
                 paint_scale,
                 item_transform,
+                !element.text.is_empty(),
+                text_mask_bounds,
+                |mask_scene| {
+                    mask_scene.set_paint(AlphaColor::<Srgb>::WHITE);
+                    for run in element.text.iter() {
+                        glyphs_offset(
+                            mask_scene,
+                            run,
+                            0.0,
+                            0.0,
+                            glyph_fallbacks,
+                            glyph_scale,
+                            item_transform,
+                        );
+                    }
+                },
             );
         }
 
@@ -1625,17 +1643,28 @@ pub(crate) fn color(rgba: [u8; 4]) -> AlphaColor<Srgb> {
 
 #[cfg(not(feature = "gradients"))]
 #[allow(clippy::too_many_arguments)]
-fn paint_solid_background_only(
-    target: &mut impl PaintSink,
+fn paint_solid_background_only<S, F>(
+    target: &mut S,
     border_rect: KurboRect,
     border_widths: [f32; 4],
     padding_widths: [f32; 4],
     corners: CornerRadii,
     bg_color: Option<[u8; 4]>,
+    style: ResolvedStyle,
     visuals: Option<&PaintVisuals>,
+    visible_local_clip: Option<KurboRect>,
     paint_scale: PaintScale,
     item_transform: Affine,
-) {
+    has_text: bool,
+    text_mask_bounds: KurboRect,
+    mut draw_glyph_mask: F,
+) where
+    S: PaintSink,
+    F: FnMut(&mut S),
+{
+    use vello_common::peniko::{BlendMode, Compose, Mix};
+    use zenui_style::cascade::BackgroundBoxVal;
+
     if !paint_scale.is_invertible() || !item_transform.inverse().is_finite() {
         return;
     }
@@ -1645,9 +1674,45 @@ fn paint_solid_background_only(
     if rgba[3] == 0 {
         return;
     }
-    let bottom_clip = visuals.map_or(zenui_style::cascade::BackgroundBoxVal::BorderBox, |v| {
-        v.bg_clip
-    });
+    let layers = visuals.and_then(|v| v.bg_layers.as_deref());
+    let images = layers
+        .and_then(|l| l.images.as_deref())
+        .filter(|s| !s.is_empty());
+    let clip_slice = layers
+        .and_then(|l| l.clips.as_deref())
+        .filter(|s| !s.is_empty());
+    let fallback_clip = visuals.map_or(BackgroundBoxVal::BorderBox, |v| v.bg_clip);
+    // CSS Backgrounds 3：背景底色沿用最底层图像（索引 `N - 1`）经循环取模后的 `background-clip`。
+    let bottom_idx = images.map_or(0, |imgs| imgs.len().saturating_sub(1));
+    let bottom_clip = clip_slice
+        .map(|s| s[bottom_idx % s.len()])
+        .unwrap_or(fallback_clip);
+
+    if bottom_clip == BackgroundBoxVal::Text {
+        if !has_text {
+            return;
+        }
+        let text_cull = visible_local_clip
+            .map(|vc| text_mask_bounds.intersect(vc))
+            .unwrap_or(text_mask_bounds);
+        if text_cull.width() <= 0.0 || text_cull.height() <= 0.0 {
+            return;
+        }
+        let self_clipped =
+            push_self_overflow_clip(target, border_rect, border_widths, corners, style, visuals);
+        target.push_layer(None, None, None);
+        draw_glyph_mask(target);
+        target.push_blend_layer(BlendMode::new(Mix::Normal, Compose::SrcIn));
+        target.set_paint(color(rgba));
+        target.fill_rect(&text_cull);
+        target.pop_layer();
+        target.pop_layer();
+        for _ in 0..self_clipped {
+            target.pop_clip();
+        }
+        return;
+    }
+
     let (clip_rect, clip_corners, clamped) = resolve_bg_box_checked(
         border_rect,
         border_widths,
@@ -1658,22 +1723,93 @@ fn paint_solid_background_only(
     if clip_rect.width() <= 0.0 || clip_rect.height() <= 0.0 {
         return;
     }
-    if clamped {
-        let outer_path = build_rounded_rect_path(border_rect, corners);
-        target.push_clip_path(&outer_path);
-    }
-    target.set_paint(color(rgba));
-    if clip_corners.is_zero() {
-        target.fill_rect(&clip_rect);
-    } else {
-        let path = build_rounded_rect_path(clip_rect, clip_corners);
-        target.fill_path(&path);
-    }
-    if clamped {
-        target.pop_clip();
-    }
+    blend::fill_bg_box_checked(
+        target,
+        border_rect,
+        corners,
+        clip_rect,
+        clip_corners,
+        clamped,
+        rgba,
+    );
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "shadows"))]
 #[path = "tests/blur_budget_tests.rs"]
 mod blur_budget_tests;
+
+#[cfg(all(test, not(feature = "gradients")))]
+mod solid_bg_clip_text_tests {
+    use super::*;
+    use crate::paint::sink::RecordingPaintSink;
+    use std::sync::Arc;
+    use zenui_style::cascade::{BackgroundBoxVal, BackgroundImageLayer, BackgroundLayers};
+
+    #[test]
+    fn solid_background_clip_text_uses_src_in_glyph_mask_and_skips_empty_text() {
+        let rect = KurboRect::new(0.0, 0.0, 120.0, 32.0);
+        let style = ResolvedStyle::initial();
+        let mut visuals = PaintVisuals::default();
+        visuals.bg_clip = BackgroundBoxVal::BorderBox;
+        // 即使标量 `bg_clip` 为 `BorderBox`，两层 `background-image: none, none` 与
+        // `background-clip: padding-box, text` 的最底层索引（`N - 1 = 1`）仍须解析为 `Text`。
+        visuals.bg_layers = Some(Arc::new(BackgroundLayers {
+            images: Some(Arc::from([
+                BackgroundImageLayer::None,
+                BackgroundImageLayer::None,
+            ])),
+            clips: Some(Arc::from([
+                BackgroundBoxVal::PaddingBox,
+                BackgroundBoxVal::Text,
+            ])),
+            ..BackgroundLayers::default()
+        }));
+
+        // 1. 无文本时严禁退化为整盒实色矩形。
+        let mut empty_sink = RecordingPaintSink::new(120, 32);
+        let mut mask_calls = 0usize;
+        paint_solid_background_only(
+            &mut empty_sink,
+            rect,
+            [0.0; 4],
+            [0.0; 4],
+            CornerRadii::ZERO,
+            Some([255, 0, 0, 255]),
+            style,
+            Some(&visuals),
+            None,
+            PaintScale::IDENTITY,
+            Affine::IDENTITY,
+            false,
+            rect,
+            |_| mask_calls += 1,
+        );
+        assert_eq!(mask_calls, 0);
+        assert_eq!(empty_sink.fill_rects, 0);
+        assert_eq!(empty_sink.max_layer_depth, 0);
+        assert!(empty_sink.is_balanced());
+
+        // 2. 有文本时经隔离层 + `Compose::SrcIn` 字形蒙版裁剪绘制。
+        let mut text_sink = RecordingPaintSink::new(120, 32);
+        paint_solid_background_only(
+            &mut text_sink,
+            rect,
+            [0.0; 4],
+            [0.0; 4],
+            CornerRadii::ZERO,
+            Some([255, 0, 0, 255]),
+            style,
+            Some(&visuals),
+            None,
+            PaintScale::IDENTITY,
+            Affine::IDENTITY,
+            true,
+            rect,
+            |_| mask_calls += 1,
+        );
+        assert_eq!(mask_calls, 1);
+        assert_eq!(text_sink.fill_rects, 1);
+        assert_eq!(text_sink.max_layer_depth, 2);
+        assert!(text_sink.is_balanced());
+    }
+}

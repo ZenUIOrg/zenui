@@ -475,6 +475,7 @@ fn run_motion_pass_core(
                 outcome.compositor_spin,
             );
             let anim_computed = Arc::clone(&outcome.animated);
+            super::cascade_bridge::verify_computed_style_capabilities(el.id(), &anim_computed)?;
             descend_children = anim_computed.layout.display != DisplayVal::None;
             animated_by_key.insert(
                 el.key(),
@@ -714,6 +715,10 @@ fn run_motion_pass_core(
                         p_out.finite_deadline_ms,
                         p_out.compositor_spin,
                     );
+                    super::cascade_bridge::verify_computed_style_capabilities(
+                        el.id(),
+                        &p_out.animated,
+                    )?;
                     let p_diff = p_out.animated != p_target_c;
                     let (p_st, p_ord, mut p_res, p_tr, p_pv, p_base_layout_diff) = if !p_diff {
                         (
@@ -1256,6 +1261,7 @@ fn try_run_motion_pass_incremental(
             outcome.finite_deadline_ms,
             outcome.compositor_spin,
         );
+        super::cascade_bridge::verify_computed_style_capabilities(id, &outcome.animated)?;
 
         let (new_resolved, new_tr, new_pv) = if outcome.animated == base_target {
             (target_resolved, target_tr, target_pv)

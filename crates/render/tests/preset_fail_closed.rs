@@ -201,15 +201,19 @@ fn all_seven_direct_capabilities_match_compiled_preset() {
 
 #[test]
 fn var_indirection_through_theme_custom_vars_fails_closed() {
-    // 每条用例在静态内联声明中仅含 `var(--v)`（静态 `required_caps == 0`，除 `transition` 外），
-    // 验证级联后 `verify_computed_style_capabilities` 与主题 `attr()` 校验完全封死间接绕过。
-    let cases: &[(&str, &str, &str, bool, &str)] = &[
+    // 覆盖两种间接路径：
+    // - `expect_zero_static_caps == true` 的条目在静态内联声明中 `required_caps == 0`，
+    //   精准验证级联后 `verify_computed_style_capabilities` 与主题 `ThemeVars::required_caps()` 拦截；
+    // - 其余属性（`box-shadow`/`filter`/`background-blend-mode`/`transition`）对 `var()` 在静态阶段即标位，
+    //   由级联前 `verify_render_capabilities` 拦截。
+    let cases: &[(&str, &str, &str, bool, &str, bool)] = &[
         (
             "display: var(--p4a-disp)",
             "--p4a-disp",
             "grid",
             cfg!(feature = "css-grid"),
             "css-grid",
+            true,
         ),
         (
             "background-image: var(--p4a-bg)",
@@ -217,6 +221,7 @@ fn var_indirection_through_theme_custom_vars_fails_closed() {
             "linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))",
             cfg!(feature = "gradients"),
             "gradients",
+            true,
         ),
         (
             "border-width: 2px; border-style: var(--p4a-bs); border-color: rgb(0, 0, 0)",
@@ -224,6 +229,7 @@ fn var_indirection_through_theme_custom_vars_fails_closed() {
             "dashed",
             cfg!(feature = "dashed-borders"),
             "dashed-borders",
+            true,
         ),
         (
             "box-shadow: var(--p4a-sh)",
@@ -231,6 +237,7 @@ fn var_indirection_through_theme_custom_vars_fails_closed() {
             "0 2px 4px rgba(0, 0, 0, 0.2)",
             cfg!(feature = "shadows"),
             "shadows",
+            false,
         ),
         (
             "filter: var(--p4a-fl)",
@@ -238,6 +245,7 @@ fn var_indirection_through_theme_custom_vars_fails_closed() {
             "blur(4px)",
             cfg!(feature = "effects"),
             "effects",
+            false,
         ),
         (
             "background-blend-mode: var(--p4a-bm)",
@@ -245,6 +253,7 @@ fn var_indirection_through_theme_custom_vars_fails_closed() {
             "normal, multiply",
             cfg!(feature = "effects"),
             "effects",
+            false,
         ),
         (
             "transition: var(--p4a-tr)",
@@ -252,6 +261,7 @@ fn var_indirection_through_theme_custom_vars_fails_closed() {
             "opacity 200ms",
             cfg!(feature = "motion"),
             "motion",
+            false,
         ),
         (
             "color: var(--p4a-at)",
@@ -259,10 +269,19 @@ fn var_indirection_through_theme_custom_vars_fails_closed() {
             "attr(data-tint type(<color>), rgb(10, 20, 30))",
             cfg!(feature = "css-attr"),
             "css-attr",
+            true,
         ),
     ];
 
-    for (inline_css, var_name, var_val, enabled, feature) in cases {
+    for (inline_css, var_name, var_val, enabled, feature, expect_zero_static_caps) in cases {
+        if *expect_zero_static_caps {
+            let ss = style_set_from_inline(inline_css);
+            assert_eq!(
+                ss.try_required_caps().expect("required_caps"),
+                CapabilityFlags::NONE,
+                "{inline_css:?} must have static required_caps == 0 to exercise post-cascade / theme check"
+            );
+        }
         let mut theme = Theme::light();
         theme
             .set_custom_var(*var_name, *var_val)
@@ -273,6 +292,108 @@ fn var_indirection_through_theme_custom_vars_fails_closed() {
         let res = Scene::build_with(&snap, viewport(), &env, &InteractionPaths::default());
         assert_capability_outcome(res, *enabled, feature, inline_css);
     }
+}
+
+#[test]
+fn keyframes_var_indirection_fails_closed_when_target_cap_disabled() {
+    // `@keyframes` 内经 `var(--*)` 间接产生已禁用渲染能力（`display: grid` / `border-top-style: dashed`）：
+    // 在仅开启 `motion` 而关闭 `css-grid`/`dashed-borders` 的构建中，静态能力掩码仅有 `MOTION`，
+    // 基础级联也不含网格/虚线，必须在 `motion_pass` 求值后由 `verify_computed_style_capabilities` 拦截。
+    let cases: &[(&str, &str, &str, &str, bool, &str)] = &[
+        (
+            "@keyframes p4a-kf-grid { from { display: var(--p4a-kf-d); } to { display: var(--p4a-kf-d); } } view { animation: p4a-kf-grid 1s linear infinite; }",
+            "p4a-kf-var-grid",
+            "--p4a-kf-d",
+            "grid",
+            cfg!(feature = "css-grid"),
+            "css-grid",
+        ),
+        (
+            "@keyframes p4a-kf-dash { from { border-top-style: var(--p4a-kf-b); } to { border-top-style: var(--p4a-kf-b); } } view { border-top-width: 2px; border-top-color: rgb(0, 0, 0); animation: p4a-kf-dash 1s linear infinite; }",
+            "p4a-kf-var-dash",
+            "--p4a-kf-b",
+            "dashed",
+            cfg!(feature = "dashed-borders"),
+            "dashed-borders",
+        ),
+    ];
+
+    for (sheet_css, key, var_name, var_val, target_enabled, target_feature) in cases {
+        let compiled = CompiledSheet::parse_css(sheet_css, CapabilityMatrix::CURRENT)
+            .unwrap_or_else(|err| panic!("parse keyframe sheet {key}: {err}"));
+        assert_eq!(
+            compiled.required_caps(),
+            CapabilityFlags::MOTION,
+            "{key}: keyframe var() sheet must carry only MOTION statically"
+        );
+        let sheet = Sheet::try_intern_lowered_class_with(&[*key], || Ok::<_, Infallible>(compiled))
+            .expect("infallible")
+            .expect("intern keyframe sheet");
+        let style_set = Compose::run(ComposeInput::new().with_base(sheet)).expect("compose kf");
+        let snap = PresentationSnapshot::new(
+            vec![SnapshotNode::Element(
+                SnapshotElement::new(
+                    node_id(1),
+                    "view",
+                    Vec::new(),
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(style_set),
+            )],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            1,
+        );
+        let mut theme = Theme::light();
+        theme
+            .set_custom_var(*var_name, *var_val)
+            .expect("set_custom_var");
+        let res = Scene::build_with(
+            &snap,
+            viewport(),
+            &SceneEnv::default().with_theme(theme),
+            &InteractionPaths::default(),
+        );
+        let expected_feature = if !cfg!(feature = "motion") {
+            "motion"
+        } else {
+            target_feature
+        };
+        let expected_ok = cfg!(feature = "motion") && *target_enabled;
+        assert_capability_outcome(res, expected_ok, expected_feature, key);
+    }
+}
+
+#[test]
+fn solid_background_clip_text_builds_in_every_preset() {
+    let text_key = node_id(2).presentation_key();
+    let root = SnapshotNode::Element(
+        SnapshotElement::new(
+            node_id(1),
+            "text",
+            Vec::new(),
+            None,
+            SnapshotSemantics::default(),
+            vec![SnapshotNode::Text(SnapshotText::new(
+                text_key,
+                "Clip Text".to_owned(),
+            ))],
+        )
+        .with_style_set(style_set_from_inline(
+            "background-color: rgb(255, 0, 0); background-clip: text; color: transparent",
+        )),
+    );
+    let snap = PresentationSnapshot::new(vec![root], None, Appearance::Light, Vec::new(), 1);
+    Scene::build_with(
+        &snap,
+        viewport(),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+    )
+    .expect("solid background-clip: text must build cleanly in every preset");
 }
 
 #[test]

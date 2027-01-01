@@ -128,7 +128,11 @@ pub(super) fn apply_pre_layout_motion(
     _layout_recomputed: bool,
     _shaper: &mut TextShaper,
 ) -> Result<PreLayoutMotionSummary, SceneError> {
-    Ok(PreLayoutMotionSummary::default())
+    // 无动效构建不存在任何动画/布局过渡，直接报告 `incremental: true` 以保持 O(K) 增量发射快路径。
+    Ok(PreLayoutMotionSummary {
+        incremental: true,
+        ..PreLayoutMotionSummary::default()
+    })
 }
 
 pub(super) fn collect_taffy_subtree(

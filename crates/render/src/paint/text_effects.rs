@@ -1109,6 +1109,7 @@ pub(super) fn paint_text_decorations_and_selection<S: PaintSink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::TextRun;
     use vello_common::kurbo::Shape;
 
     #[test]

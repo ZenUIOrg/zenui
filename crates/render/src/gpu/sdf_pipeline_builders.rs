@@ -461,6 +461,7 @@ fn build_one_sdf_pipeline(
             QuadKind::Basic,
             ctx.depth_stencil,
         )),
+        #[cfg(feature = "dashed-borders")]
         SdfPipelineKind::QuadDashed => Some(create_quad_pipeline_with_depth(
             device,
             ctx.vp_bgl,
@@ -468,6 +469,8 @@ fn build_one_sdf_pipeline(
             QuadKind::Dashed,
             ctx.depth_stencil,
         )),
+        #[cfg(not(feature = "dashed-borders"))]
+        SdfPipelineKind::QuadDashed => None,
         SdfPipelineKind::AffineQuad => Some(create_affine_quad_pipeline_with_depth(
             device,
             ctx.vp_bgl,

@@ -1,12 +1,16 @@
+#[cfg(feature = "builtin-icons")]
 use std::collections::HashSet;
 
+#[cfg(feature = "builtin-icons")]
+use super::BuiltinIcon;
 use super::{
-    BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry,
-    IconShape, SvgPathError,
+    ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry, IconShape,
+    SvgPathError,
 };
 use crate::layout::geometry::{Point, Rect};
 
 /// shadcn `bases/ui-sdk/ui` 组件直接引用的全部 17 个必需 Lucide 图标名称。
+#[cfg(feature = "builtin-icons")]
 const REQUIRED_SHADCN_ICONS: &[&str] = &[
     "arrow-down",
     "check",
@@ -40,6 +44,7 @@ fn design_points_round_trip_through_fixed_units() {
     );
 }
 
+#[cfg(feature = "builtin-icons")]
 #[test]
 fn builtin_names_are_unique_sorted_and_produce_valid_lucide_geometry() {
     let mut names = HashSet::new();
@@ -129,6 +134,7 @@ fn builtin_names_are_unique_sorted_and_produce_valid_lucide_geometry() {
     assert_eq!(BuiltinIcon::from_name("missing"), None);
 }
 
+#[cfg(feature = "builtin-icons")]
 #[test]
 fn all_required_shadcn_lucide_icons_and_unified_semantics_resolve() {
     let registry = IconRegistry::new();
@@ -173,6 +179,7 @@ fn all_required_shadcn_lucide_icons_and_unified_semantics_resolve() {
     );
 }
 
+#[cfg(feature = "builtin-icons")]
 #[test]
 fn directional_builtin_icons_match_expected_horizontal_set() {
     let directional = BuiltinIcon::ALL
@@ -442,11 +449,19 @@ fn registries_prefer_custom_entries_and_replace_duplicates() {
     let second = IconShape::new([super::IconPath::filled([IconCommand::move_to(12.0, 12.0)])]);
     let mut registry = IconRegistry::new();
     assert!(registry.is_empty());
-    assert_eq!(registry.resolve("check"), Some(BuiltinIcon::Check.shape()));
-    assert_eq!(
-        registry.resolve("triangle-alert"),
-        Some(BuiltinIcon::TriangleAlert.shape())
-    );
+    #[cfg(feature = "builtin-icons")]
+    {
+        assert_eq!(registry.resolve("check"), Some(BuiltinIcon::Check.shape()));
+        assert_eq!(
+            registry.resolve("triangle-alert"),
+            Some(BuiltinIcon::TriangleAlert.shape())
+        );
+    }
+    #[cfg(not(feature = "builtin-icons"))]
+    {
+        assert_eq!(registry.resolve("check"), None);
+        assert_eq!(registry.resolve("triangle-alert"), None);
+    }
     assert_eq!(registry.resolve("app-mark"), None);
 
     registry.register("app-mark", first.clone());

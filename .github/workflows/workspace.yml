@@ -278,8 +278,14 @@ jobs:
           cargo test -p zenui-css-ir -p zenui-css-value-parse -p zenui-css-parse -p zenui-css --locked
           cargo test -p zenui-render --test renderer_probes --test scene --locked
           cargo test -p zenui-render --no-default-features --features minimal --test preset_fail_closed --locked
+          cargo test -p zenui-render --no-default-features --features motion --test preset_fail_closed --locked
           cargo test -p zenui-render --no-default-features --features standard --test preset_fail_closed --locked
           cargo test -p zenui-render --no-default-features --features full --test preset_fail_closed --locked
+          cargo test -p zenui-render --no-default-features --features minimal --lib --no-run --locked
+          cargo test -p zenui-render --no-default-features --features shadows --lib --no-run --locked
+          cargo test -p zenui-render --no-default-features --features effects --lib --no-run --locked
+          cargo test -p zenui-render --no-default-features --features motion --lib --no-run --locked
+          cargo test -p zenui-render --no-default-features --features css-grid --lib --no-run --locked
           cargo test -p zenui-runtime --lib --locked
 
   # Clippy 的平台无关 owner；Windows 的编译检查仍由 windows-lint 承担。
@@ -322,9 +328,9 @@ jobs:
       - name: Clippy (zenui-style static default-off & zenui-render 3 presets)
         run: |
           cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
-          cargo clippy -p zenui-render --no-default-features --features minimal --locked -- -D warnings
-          cargo clippy -p zenui-render --no-default-features --features standard --locked -- -D warnings
-          cargo clippy -p zenui-render --no-default-features --features full --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features minimal --lib --test preset_fail_closed --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features standard --lib --test preset_fail_closed --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features full --lib --test preset_fail_closed --locked -- -D warnings
 
       - name: Clippy (xtask shaders)
         run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
@@ -716,7 +722,7 @@ jobs:
           cache-on-failure: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Template test (drift + headless + hidden host: standard & minimal presets)
+      - name: Template test (drift + headless + hidden host - standard & minimal presets)
         run: |
           cargo test --manifest-path templates/minimal-app/Cargo.toml --workspace --locked -- --test-threads=1
           cargo test --manifest-path templates/minimal-app/Cargo.toml --no-default-features --features minimal --locked -- --test-threads=1

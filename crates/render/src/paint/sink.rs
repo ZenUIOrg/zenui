@@ -151,7 +151,6 @@ pub(crate) trait PaintSink {
     fn push_clip_layer(&mut self, clip_path: &BezPath);
 
     /// 压入混合模式图层。
-    #[cfg_attr(not(feature = "gradients"), allow(dead_code))]
     fn push_blend_layer(&mut self, blend_mode: BlendMode);
 
     /// 压入不透明度图层。
@@ -396,7 +395,7 @@ impl PaintSink for RecordingPaintSink {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gradients", feature = "shadows"))]
 mod tests {
     use std::collections::HashMap;
 

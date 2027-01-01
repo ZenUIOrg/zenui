@@ -343,6 +343,7 @@ impl PaintScale {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "gradients")]
     #[test]
     fn conic_max_radius_phys_handles_anisotropy_and_skew_exactly() {
         // `scale(100, 1)` 上 `0.2×20` 居中圆锥的精确最大等效半径为 1000.0。
@@ -393,14 +394,19 @@ mod tests {
         assert!((skewed.perp_scale_y() - 1.0).abs() < 1e-12);
 
         // Extreme anisotropic + skew matrix uses exact `det / tangent_len`.
-        let aniso_skew = PaintScale::from_affine(Affine::new([1e-13, 0.0, 1000.0, 1.0, 0.0, 0.0]));
-        let period_y = aniso_skew.linear_period_phys(0.0, 1.0, 1.0);
-        assert!(
-            (period_y - 1.0).abs() < 1e-9,
-            "linear_period_phys under [1e-13, 0, 1000, 1] along Y must be 1.0, got {period_y}"
-        );
+        #[cfg(feature = "gradients")]
+        {
+            let aniso_skew =
+                PaintScale::from_affine(Affine::new([1e-13, 0.0, 1000.0, 1.0, 0.0, 0.0]));
+            let period_y = aniso_skew.linear_period_phys(0.0, 1.0, 1.0);
+            assert!(
+                (period_y - 1.0).abs() < 1e-9,
+                "linear_period_phys under [1e-13, 0, 1000, 1] along Y must be 1.0, got {period_y}"
+            );
+        }
     }
 
+    #[cfg(feature = "gradients")]
     #[test]
     fn radial_max_period_phys_exact_extremes() {
         // 1. Corner-dominated elliptical wing: center period is 0.45px, top wing corner is ~4.8px.

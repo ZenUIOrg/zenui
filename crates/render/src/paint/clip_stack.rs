@@ -88,7 +88,7 @@ impl ActiveClipStack {
     }
 
     /// 压入跨越 [`Self::clear`] 保持生效的底层固定矩形裁剪（供离屏滤镜图集 slot 隔离边界使用，
-    /// 并完整纳入 [`Self::with_filter_layer`] 的 N 层裁剪屏障烘焙与恢复流程，杜绝模糊阴影跨区渗色或预模糊裁切）。
+    /// 并完整纳入 `Self::with_filter_layer` 的 N 层裁剪屏障烘焙与恢复流程，杜绝模糊阴影跨区渗色或预模糊裁切）。
     #[cfg(feature = "effects")]
     pub(crate) fn push_pinned_rect(&mut self, target: &mut impl PaintSink, rect: KurboRect) {
         debug_assert_eq!(self.pushed.len(), self.pinned_count);
@@ -330,6 +330,7 @@ fn to_kurbo_rect(r: Rect) -> KurboRect {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "shadows")]
     use vello_common::kurbo::Shape;
 
     use super::*;
@@ -373,6 +374,10 @@ mod tests {
 
         let mut target = RecordingPaintSink::new(200, 200);
         let mut stack = ActiveClipStack::new();
+        #[cfg_attr(not(feature = "shadows"), allow(unused_mut))]
+        let mut expected_filter_layers = 0usize;
+        #[cfg_attr(not(feature = "shadows"), allow(unused_mut))]
+        let mut expected_fill_rects = 0usize;
         stack.sync_to(
             &mut target,
             &pt.clips,
@@ -383,40 +388,45 @@ mod tests {
         );
         assert_eq!(stack.pushed.len(), 2);
 
-        // Run N=2 ClipBarrier both without and with ExtraClip.
-        let blur = PaintFilter::GaussianBlur { std_deviation: 4.0 };
-        stack
-            .with_filter_layer(
-                &mut target,
-                Affine::IDENTITY,
-                blur,
-                None,
-                |s| -> Result<(), ()> {
-                    s.fill_rect(&KurboRect::new(30.0, 30.0, 80.0, 80.0));
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(stack.pushed.len(), 2);
+        #[cfg(feature = "shadows")]
+        {
+            // Run N=2 ClipBarrier both without and with ExtraClip.
+            let blur = PaintFilter::GaussianBlur { std_deviation: 4.0 };
+            stack
+                .with_filter_layer(
+                    &mut target,
+                    Affine::IDENTITY,
+                    blur,
+                    None,
+                    |s| -> Result<(), ()> {
+                        s.fill_rect(&KurboRect::new(30.0, 30.0, 80.0, 80.0));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(stack.pushed.len(), 2);
 
-        let extra_path = KurboRect::new(25.0, 25.0, 90.0, 90.0).to_path(0.1);
-        stack
-            .with_filter_layer(
-                &mut target,
-                Affine::IDENTITY,
-                blur,
-                Some(ExtraClip {
-                    transform: Affine::IDENTITY,
-                    path: &extra_path,
-                    fill_rule: Fill::EvenOdd,
-                }),
-                |s| -> Result<(), ()> {
-                    s.fill_rect(&KurboRect::new(30.0, 30.0, 80.0, 80.0));
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(stack.pushed.len(), 2);
+            let extra_path = KurboRect::new(25.0, 25.0, 90.0, 90.0).to_path(0.1);
+            stack
+                .with_filter_layer(
+                    &mut target,
+                    Affine::IDENTITY,
+                    blur,
+                    Some(ExtraClip {
+                        transform: Affine::IDENTITY,
+                        path: &extra_path,
+                        fill_rule: Fill::EvenOdd,
+                    }),
+                    |s| -> Result<(), ()> {
+                        s.fill_rect(&KurboRect::new(30.0, 30.0, 80.0, 80.0));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(stack.pushed.len(), 2);
+            expected_filter_layers += 2;
+            expected_fill_rects += 2;
+        }
 
         // LCA switch c2 -> c3 keeps c1 and swaps c2 for c3.
         stack.sync_to(
@@ -434,38 +444,46 @@ mod tests {
         stack.clear(&mut target);
         assert!(stack.pushed.is_empty());
 
-        // Verify pinned slot clip survives `clear()` and participates in `with_filter_layer` barrier.
-        let blur2 = PaintFilter::GaussianBlur { std_deviation: 4.0 };
-        stack.push_pinned_rect(&mut target, KurboRect::new(0.0, 0.0, 80.0, 80.0));
-        stack.sync_to(
-            &mut target,
-            &pt.clips,
-            &pt.transforms,
-            1.0,
-            Affine::IDENTITY,
-            c1,
-        );
-        assert_eq!(stack.pushed.len(), 2);
-        stack.clear(&mut target);
-        assert_eq!(stack.pushed.len(), 1);
-        assert_eq!(stack.pushed[0].clip_id, PINNED_CLIP_ID);
-        stack
-            .with_filter_layer(
+        #[cfg(feature = "effects")]
+        {
+            // Verify pinned slot clip survives `clear()` and participates in `with_filter_layer` barrier.
+            stack.push_pinned_rect(&mut target, KurboRect::new(0.0, 0.0, 80.0, 80.0));
+            stack.sync_to(
                 &mut target,
+                &pt.clips,
+                &pt.transforms,
+                1.0,
                 Affine::IDENTITY,
-                blur2,
-                None,
-                |s| -> Result<(), ()> {
-                    s.fill_rect(&KurboRect::new(10.0, 10.0, 40.0, 40.0));
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(stack.pushed.len(), 1);
-        stack.pop_pinned(&mut target);
-        assert!(stack.pushed.is_empty());
+                c1,
+            );
+            assert_eq!(stack.pushed.len(), 2);
+            stack.clear(&mut target);
+            assert_eq!(stack.pushed.len(), 1);
+            assert_eq!(stack.pushed[0].clip_id, PINNED_CLIP_ID);
+            #[cfg(feature = "shadows")]
+            {
+                let blur2 = PaintFilter::GaussianBlur { std_deviation: 4.0 };
+                stack
+                    .with_filter_layer(
+                        &mut target,
+                        Affine::IDENTITY,
+                        blur2,
+                        None,
+                        |s| -> Result<(), ()> {
+                            s.fill_rect(&KurboRect::new(10.0, 10.0, 40.0, 40.0));
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                expected_filter_layers += 1;
+                expected_fill_rects += 1;
+            }
+            assert_eq!(stack.pushed.len(), 1);
+            stack.pop_pinned(&mut target);
+            assert!(stack.pushed.is_empty());
+        }
         assert!(target.is_balanced());
-        assert_eq!(target.filter_layers, 3);
-        assert_eq!(target.fill_rects, 3);
+        assert_eq!(target.filter_layers, expected_filter_layers);
+        assert_eq!(target.fill_rects, expected_fill_rects);
     }
 }
