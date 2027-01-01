@@ -60,9 +60,9 @@ pub use super::sheet_intern::{
 #[path = "sheet_inline.rs"]
 mod sheet_inline;
 
-pub(crate) use sheet_inline::parse_single_property_decls;
-#[cfg(feature = "runtime-css")]
-pub(crate) use sheet_inline::{parse_inline_as_scope_sheet, parse_inline_decls};
+pub(crate) use sheet_inline::{
+    parse_inline_as_scope_sheet, parse_inline_decls, parse_single_property_decls,
+};
 
 #[cfg(feature = "runtime-css")]
 #[path = "sheet_lower.rs"]
@@ -378,9 +378,6 @@ const _: () = assert!(std::mem::size_of::<CompiledRule>() <= 160);
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPropertyRule {
     pub(crate) prop: RegisteredProperty,
-    /// 编译期静态 IR 预解析的 `initial-value` AST（供纯静态模式零解析求值）。
-    #[allow(dead_code)]
-    pub(crate) initial_value_ast: Option<Arc<zenui_css_ir::value::CssValue>>,
     pub(crate) conditions: Arc<[Arc<RuleCondition>]>,
     pub(crate) layer: Option<Arc<str>>,
 }
@@ -485,11 +482,7 @@ pub(crate) struct OriginLayerTable {
     inline_logical_layer: u32,
 }
 
-pub(crate) type RankedPropDef = (
-    (u32, usize, usize),
-    RegisteredProperty,
-    Option<Arc<zenui_css_ir::value::CssValue>>,
-);
+pub(crate) type RankedPropDef = ((u32, usize, usize), RegisteredProperty);
 
 impl OriginLayerTable {
     const EMPTY: Self = Self {
@@ -615,16 +608,9 @@ impl OriginLayerTable {
                     let rank = (logical_layer, sheet_idx, prop_idx);
                     let replace = prop_defs
                         .get(&prop_rule.prop.name)
-                        .is_none_or(|(prev, _, _)| rank >= *prev);
+                        .is_none_or(|(prev, _)| rank >= *prev);
                     if replace {
-                        prop_defs.insert(
-                            prop_rule.prop.name,
-                            (
-                                rank,
-                                prop_rule.prop.clone(),
-                                prop_rule.initial_value_ast.clone(),
-                            ),
-                        );
+                        prop_defs.insert(prop_rule.prop.name, (rank, prop_rule.prop.clone()));
                     }
                 }
             }
@@ -885,9 +871,6 @@ pub(crate) struct CompiledSheetData {
     /// 前端附加的最低优先级主题默认值（如 Tailwind `@theme default` 调色板与间距变量）；
     /// 优先级低于作者规则、祖先继承与 `Environment.theme_vars`。
     pub(crate) theme_defaults: Arc<[(CustomPropId, Arc<str>)]>,
-    /// 编译期静态 IR 预解析的 `@theme default` 值 AST（按 `CustomPropId` 升序排列，供纯静态模式零解析求值）。
-    #[allow(dead_code)]
-    pub(crate) theme_defaults_ast: Arc<[(CustomPropId, Arc<zenui_css_ir::value::CssValue>)]>,
     /// 本表全部规则合并后的关系与状态依赖摘要。
     pub(crate) deps: RelationDeps,
     /// 是否包含针对后代/子元素的组合符规则（如 `space-x-*`、`space-y-*`、`*:*`、`**:*`），
@@ -930,7 +913,6 @@ impl CompiledSheet {
                 checked_current: true,
                 required_caps: CapabilityFlags::NONE,
                 theme_defaults: Arc::from([]),
-                theme_defaults_ast: Arc::from([]),
                 deps: RelationDeps::default(),
                 targets_descendants: false,
                 descendant_has_container_queries: false,
@@ -1167,7 +1149,6 @@ impl CompiledSheet {
                 checked_current: shared.checked_current,
                 required_caps: shared.required_caps,
                 theme_defaults: Arc::clone(&shared.theme_defaults),
-                theme_defaults_ast: Arc::clone(&shared.theme_defaults_ast),
                 deps: shared.deps.clone(),
                 targets_descendants: shared.targets_descendants,
                 descendant_has_container_queries: shared.descendant_has_container_queries,
@@ -1189,17 +1170,8 @@ impl CompiledSheet {
         let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for rule in &self.data.rules {
             for decl in rule.decls.iter() {
-                #[cfg(feature = "runtime-css")]
                 if let Some(raw) = decl.value.raw_var_text() {
                     collect_var_names_from_text(&raw, &mut names);
-                }
-                #[cfg(not(feature = "runtime-css"))]
-                if decl.value.has_var_or_attr() {
-                    let val = decl.value.to_css_value_cow();
-                    super::static_value_parse::collect_var_names_from_css_value(
-                        val.as_ref(),
-                        &mut names,
-                    );
                 }
             }
         }
@@ -1277,7 +1249,6 @@ impl CompiledSheet {
             .iter()
             .map(|p| CompiledPropertyRule {
                 prop: p.prop.clone(),
-                initial_value_ast: p.initial_value_ast.clone(),
                 conditions: strip_slice(&p.conditions),
                 layer: p.layer.clone(),
             })
@@ -1297,7 +1268,6 @@ impl CompiledSheet {
                 checked_current: s.checked_current,
                 required_caps: s.required_caps,
                 theme_defaults: Arc::clone(&s.theme_defaults),
-                theme_defaults_ast: Arc::clone(&s.theme_defaults_ast),
                 deps: s.deps.clone(),
                 targets_descendants: s.targets_descendants,
                 descendant_has_container_queries: s.descendant_has_container_queries,
@@ -1521,7 +1491,6 @@ impl SheetBuilder {
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
                 required_caps,
                 theme_defaults: Arc::from([]),
-                theme_defaults_ast: Arc::from([]),
                 deps: meta.deps,
                 targets_descendants: meta.targets_descendants,
                 descendant_has_container_queries: meta.descendant_has_container_queries,
@@ -1730,7 +1699,6 @@ fn prepare_property_rule(
 }
 
 /// 经统一 CSS 词法器从声明文本提取全部顶层与嵌套 `var(--name ...)` 的解码后自定义属性名。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn collect_var_names_from_text(raw: &str, out: &mut std::collections::BTreeSet<String>) {
     let Ok(tokens) = zenui_css_value_parse::lexer::tokenize(raw) else {
         return;

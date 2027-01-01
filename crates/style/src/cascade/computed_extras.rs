@@ -58,10 +58,6 @@ pub(crate) struct InheritedRare {
     pub(crate) attr_tainted_custom: Option<Arc<BTreeSet<CustomPropId>>>,
     pub(crate) missing_theme_causes: Option<Arc<BTreeMap<CustomPropId, String>>>,
     pub(crate) legacy_justify_items: Option<LegacyJustifyItems>,
-    #[cfg(any(not(feature = "runtime-css"), test))]
-    pub(crate) static_custom_ast: super::computed::PropagationCarrier<
-        Option<Arc<BTreeMap<CustomPropId, zenui_css_ir::value::CssValue>>>,
-    >,
 }
 
 impl InheritedRare {
@@ -92,16 +88,6 @@ impl InheritedRare {
             && self.attr_tainted_custom.is_none()
             && self.missing_theme_causes.is_none()
             && self.legacy_justify_items.is_none()
-            && {
-                #[cfg(any(not(feature = "runtime-css"), test))]
-                {
-                    self.static_custom_ast.0.is_none()
-                }
-                #[cfg(not(any(not(feature = "runtime-css"), test)))]
-                {
-                    true
-                }
-            }
     }
 
     pub(crate) fn into_opt_arc(self) -> Option<Arc<Self>> {
@@ -335,10 +321,6 @@ impl InheritedRare {
             attr_tainted_custom,
             missing_theme_causes,
             legacy_justify_items: p_cssom.and_then(|c| c.legacy_justify_items),
-            #[cfg(any(not(feature = "runtime-css"), test))]
-            static_custom_ast: super::computed::PropagationCarrier(
-                p_prop.and_then(|p| p.static_custom_ast.clone()),
-            ),
         }
         .into_opt_arc()
     }
@@ -669,10 +651,6 @@ pub(crate) struct PropagationState {
     pub(crate) theme_cache_id: u64,
     /// 自 `:root` 起已被作者覆写的内置主题变量 192-bit 掩码。
     pub(crate) overridden_theme_vars: super::theme_palette::ThemeVarMask,
-    /// 纯静态模式下非内置主题自定义属性的已求值 AST 缓存（供后代零解析继承）。
-    #[cfg(any(not(feature = "runtime-css"), test))]
-    pub(crate) static_custom_ast:
-        Option<Arc<BTreeMap<CustomPropId, zenui_css_ir::value::CssValue>>>,
 }
 
 impl ComputedStyle {
@@ -697,13 +675,6 @@ impl ComputedStyle {
 
     pub(crate) fn color_css(&self) -> Option<&Arc<str>> {
         self.cssom().and_then(|c| c.color_css.as_ref())
-    }
-
-    #[cfg(any(not(feature = "runtime-css"), test))]
-    pub(crate) fn static_custom_ast(
-        &self,
-    ) -> Option<&Arc<BTreeMap<CustomPropId, zenui_css_ir::value::CssValue>>> {
-        self.prop_state().and_then(|p| p.static_custom_ast.as_ref())
     }
 
     pub(crate) fn color_system(&self) -> Option<CascadeSystemColor> {

@@ -23,7 +23,6 @@ use super::deps::MatchDepRecorder;
 use super::facts::{Environment, Facts, ResolveError};
 use super::matcher_conditions::resolve_container_unit_basis_opt;
 use super::property::{CustomPropId, PropertyId, StandardProperty};
-#[cfg(feature = "runtime-css")]
 use super::resolve_custom::{CustomResolver, resolve_direction};
 #[cfg(any(test, feature = "cssom-trace"))]
 use super::resolve_format::format_computed_property_default;
@@ -40,10 +39,7 @@ use super::resolve_reset::{
     parent_evaluated_color,
 };
 use super::resolve_slot::{PendingShorthandCache, eval_physical_slot};
-#[cfg(feature = "runtime-css")]
 use super::resolve_var::winning_candidate_var_raw;
-#[cfg(not(feature = "runtime-css"))]
-use super::resolve_var_static::StaticCustomResolver;
 use super::sheet::{
     CascadeKey, CascadeSpecificity, OriginLayerTable, RegisteredProperty, StyleLayers,
 };
@@ -327,40 +323,17 @@ pub(crate) fn resolve_layers_with_trace_inner(
 }
 
 fn validate_inline_for_current(inline: &[InlineDecl]) -> Result<(), ResolveError> {
-    #[cfg(feature = "runtime-css")]
-    {
-        let mut memo = super::capability_resolve::CurrentDeclMemo::default();
-        for &entry in inline {
-            if !entry.is_checked_current() {
-                super::capability_resolve::check_compiled_decl_for_current_memoized(
-                    entry.decl(),
-                    super::capability::RuleTargetContext::INLINE,
-                    &mut memo,
-                )?;
-            }
+    let mut memo = super::capability_resolve::CurrentDeclMemo::default();
+    for &entry in inline {
+        if !entry.is_checked_current() {
+            super::capability_resolve::check_compiled_decl_for_current_memoized(
+                entry.decl(),
+                super::capability::RuleTargetContext::INLINE,
+                &mut memo,
+            )?;
         }
-        Ok(())
     }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        for &entry in inline {
-            if !entry.is_checked_current() {
-                return Err(super::capability::CapabilityError::new(
-                    "inline declaration",
-                    super::capability::CapabilityStatus::Unsupported {
-                        reason: super::capability::cap_reason!(
-                            "unchecked inline declaration cannot enter CURRENT resolve without the `runtime-css` feature"
-                        ),
-                        suggestion: super::capability::cap_hint!(
-                            "construct inline declarations via `InlineDecl::from_typed_*`, `from_static_decls_cached`, or `parse_single_property(..., CURRENT)`"
-                        ),
-                    },
-                )
-                .into());
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 fn collect_inline_candidates(
@@ -370,43 +343,19 @@ fn collect_inline_candidates(
     raw_custom: &mut BTreeMap<CustomPropId, Vec<RawCandidate>>,
     raw_standard: &mut Vec<RawCandidate>,
 ) -> Result<(), ResolveError> {
-    #[cfg(feature = "runtime-css")]
     let mut memo = super::capability_resolve::CurrentDeclMemo::default();
     for (idx, &entry) in inline.iter().enumerate() {
         let decl = entry.decl();
         if is_current {
             if !entry.is_checked_current() {
-                #[cfg(feature = "runtime-css")]
                 super::capability_resolve::check_compiled_decl_for_current_memoized(
                     decl,
                     super::capability::RuleTargetContext::INLINE,
                     &mut memo,
                 )?;
-                #[cfg(not(feature = "runtime-css"))]
-                return Err(super::capability::CapabilityError::new(
-                    "inline declaration",
-                    super::capability::CapabilityStatus::Unsupported {
-                        reason: super::capability::cap_reason!(
-                            "unchecked inline declaration cannot enter CURRENT resolve without the `runtime-css` feature"
-                        ),
-                        suggestion: super::capability::cap_hint!(
-                            "construct inline declarations via `InlineDecl::from_typed_*`, `from_static_decls_cached`, or `parse_single_property(..., CURRENT)`"
-                        ),
-                    },
-                )
-                .into());
             }
-        } else {
-            #[cfg(feature = "runtime-css")]
-            if !super::capability_resolve::allows_inline_decl_in_full_cascade(decl) {
-                continue;
-            }
-            #[cfg(not(feature = "runtime-css"))]
-            if let PropertyId::Standard(p) = decl.property
-                && p.is_rejected_in_full_cascade()
-            {
-                continue;
-            }
+        } else if !super::capability_resolve::allows_inline_decl_in_full_cascade(decl) {
+            continue;
         }
         let importance = if decl.important {
             Importance::Important
@@ -528,12 +477,11 @@ fn resolve_layers_core_with_scratch(
         .chain(layers.components)
         .chain(layers.utilities)
         .any(|s| !s.data.properties.is_empty());
-    let (prop_defs, prop_initial_asts): (
-        BTreeMap<CustomPropId, RegisteredProperty>,
-        BTreeMap<CustomPropId, Arc<zenui_css_ir::value::CssValue>>,
-    ) = if has_any_props {
-        let mut prop_defs_ranked: BTreeMap<CustomPropId, super::sheet::RankedPropDef> =
-            BTreeMap::new();
+    let prop_defs: BTreeMap<CustomPropId, RegisteredProperty> = if has_any_props {
+        let mut prop_defs_ranked: BTreeMap<
+            CustomPropId,
+            ((u32, usize, usize), RegisteredProperty),
+        > = BTreeMap::new();
         for (origin, sheets) in [
             (Origin::Base, layers.base),
             (Origin::Components, layers.components),
@@ -541,20 +489,13 @@ fn resolve_layers_core_with_scratch(
         ] {
             layer_table.collect_origin_properties(origin, sheets, env, &mut prop_defs_ranked);
         }
-        let mut defs = BTreeMap::new();
-        let mut asts = BTreeMap::new();
-        for (k, (_, v, ast)) in prop_defs_ranked {
-            defs.insert(k, v);
-            if let Some(a) = ast {
-                asts.insert(k, a);
-            }
-        }
-        (defs, asts)
+        prop_defs_ranked
+            .into_iter()
+            .map(|(k, (_, v))| (k, v))
+            .collect()
     } else {
-        (BTreeMap::new(), BTreeMap::new())
+        BTreeMap::new()
     };
-    #[cfg(feature = "runtime-css")]
-    let _ = &prop_initial_asts;
 
     // 阶段 1b：跨样式表收集全部命中规则声明。
     let mut raw_custom: BTreeMap<CustomPropId, Vec<RawCandidate>> = BTreeMap::new();
@@ -605,9 +546,6 @@ fn resolve_layers_core_with_scratch(
 
     // 阶段 2：求值自定义属性（确定性活跃依赖图 + Tarjan SCC 循环检测 + 记号级 `var()`/`attr()` 代换）。
     let mut sheet_theme_defaults: BTreeMap<CustomPropId, &str> = BTreeMap::new();
-    #[cfg(not(feature = "runtime-css"))]
-    let mut sheet_theme_defaults_ast: BTreeMap<CustomPropId, &zenui_css_ir::value::CssValue> =
-        BTreeMap::new();
     for sheet in layers
         .base
         .iter()
@@ -617,34 +555,16 @@ fn resolve_layers_core_with_scratch(
         for (id, val) in sheet.data.theme_defaults.iter() {
             sheet_theme_defaults.insert(*id, val.as_ref());
         }
-        #[cfg(not(feature = "runtime-css"))]
-        for (id, val) in sheet.data.theme_defaults_ast.iter() {
-            sheet_theme_defaults_ast.insert(*id, val);
-        }
     }
     let ephemeral_map: BTreeMap<CustomPropId, &str> = if facts.pseudo_element.is_none() {
         ephemeral_custom_props.iter().copied().collect()
     } else {
         BTreeMap::new()
     };
-    #[cfg(feature = "runtime-css")]
     let mut custom_state = CustomResolver::new(
         &prop_defs,
         &raw_custom,
         &sheet_theme_defaults,
-        &ephemeral_map,
-        facts,
-        inherited,
-        parent_style,
-        env,
-    );
-    #[cfg(not(feature = "runtime-css"))]
-    let mut custom_state = StaticCustomResolver::new(
-        &prop_defs,
-        &prop_initial_asts,
-        &raw_custom,
-        &sheet_theme_defaults,
-        &sheet_theme_defaults_ast,
         &ephemeral_map,
         facts,
         inherited,
@@ -661,19 +581,9 @@ fn resolve_layers_core_with_scratch(
             direction_cands.push(c.clone());
         }
     }
-    #[cfg(feature = "runtime-css")]
     let (resolved_dir, dir_author_won, dir_trace) = resolve_direction(
         direction_cands,
         &custom_state,
-        facts,
-        inherited,
-        inherited.from_parent || parent_style.is_some(),
-        env,
-        record_trace,
-    )?;
-    #[cfg(not(feature = "runtime-css"))]
-    let (resolved_dir, dir_author_won, dir_trace) = custom_state.resolve_direction_static(
-        direction_cands,
         facts,
         inherited,
         inherited.from_parent || parent_style.is_some(),
@@ -798,10 +708,7 @@ fn resolve_layers_core_with_scratch(
         used_color_scheme: inherited_scheme,
         calc: base_calc_ctx,
     };
-    #[cfg(feature = "runtime-css")]
     let mut cyclic_shorthand_keys: BTreeSet<CascadeKey> = BTreeSet::new();
-    #[cfg(not(feature = "runtime-css"))]
-    let cyclic_shorthand_keys: BTreeSet<CascadeKey> = BTreeSet::new();
     let mut pending_shorthand_cache: PendingShorthandCache = BTreeMap::new();
     if let Some(cands) = physical_slots.get(StandardProperty::ForcedColorAdjust) {
         let outcome = eval_physical_slot(
@@ -892,15 +799,8 @@ fn resolve_layers_core_with_scratch(
         calc: font_size_ctx,
     };
     if let Some(cands) = physical_slots.get(StandardProperty::FontSize) {
-        #[cfg(feature = "runtime-css")]
         let mut font_size_cyclic = false;
-        #[cfg(not(feature = "runtime-css"))]
-        let font_size_cyclic = false;
-        #[cfg(feature = "runtime-css")]
         let mut fs_cyclic_key: Option<CascadeKey> = None;
-        #[cfg(not(feature = "runtime-css"))]
-        let fs_cyclic_key: Option<CascadeKey> = None;
-        #[cfg(feature = "runtime-css")]
         if custom_state.has_deferred_cycle_targets(true)
             && let Some((raw_fs, wrappers_fs, fs_shorthand_key, fs_win_key)) =
                 winning_candidate_var_raw(
@@ -1052,15 +952,8 @@ fn resolve_layers_core_with_scratch(
         calc: line_height_ctx,
     };
     if let Some(cands) = physical_slots.get(StandardProperty::LineHeight) {
-        #[cfg(feature = "runtime-css")]
         let mut line_height_cyclic = false;
-        #[cfg(not(feature = "runtime-css"))]
-        let line_height_cyclic = false;
-        #[cfg(feature = "runtime-css")]
         let mut lh_cyclic_key: Option<CascadeKey> = None;
-        #[cfg(not(feature = "runtime-css"))]
-        let lh_cyclic_key: Option<CascadeKey> = None;
-        #[cfg(feature = "runtime-css")]
         if (custom_state.has_deferred_cycle_targets(false) || !cyclic_shorthand_keys.is_empty())
             && let Some((raw_lh, wrappers, lh_key, lh_win_key)) = winning_candidate_var_raw(
                 cands,

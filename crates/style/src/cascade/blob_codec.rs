@@ -3,6 +3,7 @@
 //! 编码端（`blob_encode`）与解码端（`blob_decode`）共用本模块的魔数、ABI 指纹与
 //! 枚举标签表，杜绝两端编号漂移；全部读写操作均无 `unsafe` 且执行严格边界与深度校验。
 
+#[cfg(feature = "runtime-css")]
 use std::sync::Arc;
 
 use zenui_css_value_parse::at_rule::{MediaType, RangeOp};
@@ -14,6 +15,9 @@ use zenui_css_value_parse::value::{
 };
 
 use super::property::StandardProperty;
+#[cfg(feature = "runtime-css")]
+use super::raw_ast_verify::DecodeByteBudget;
+#[cfg(feature = "runtime-css")]
 use super::sheet::SheetParseError;
 use super::value::{CascadeSystemColor, CascadeWideKeyword, CompactUnit};
 
@@ -30,74 +34,57 @@ pub(crate) const MAGIC_INLINE: [u8; 4] = *b"ZCI1";
 const BLOB_FORMAT_VERSION: u32 = 3;
 
 /// `CURRENT` 严格作者路径选择器逻辑嵌套上限（与 `zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH` 对齐）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_CURRENT_STRICT_SELECTOR_DEPTH: usize =
     zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH;
 
 /// `CURRENT` Tailwind 下沉路径选择器逻辑嵌套上限（为内部 `:is(...)` 包装预留 4 层余量）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_CURRENT_LOWERED_SELECTOR_DEPTH: usize =
     zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH + 4;
 
 /// `FULL_CASCADE` 去糖 CSS Nesting 选择器逻辑嵌套上限（覆盖 `MAX_DESUGARED_SELECTOR_NODES = 2048` 理论最深 682 层）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_FULL_CASCADE_SELECTOR_NESTING_DEPTH: usize = 1_024;
 
 /// 显式迭代选择器解码工作栈帧上限（零调用栈递归）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_SELECTOR_STACK_FRAMES: usize = 4_096;
 
 /// `PseudoElement::Chained` 链式伪元素最大串联深度（与 `zenui-css` 解析器 `MAX_SELECTOR_DEPTH - 1` 严格一致）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_PSEUDO_ELEMENT_CHAIN: usize =
     zenui_css_value_parse::selector::MAX_SELECTOR_DEPTH - 1;
 
 /// 条件查询逻辑嵌套上限（覆盖 `@container` 嵌套 `style()` 双重 `MAX_QUERY_DEPTH`）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_CONDITION_NESTING_DEPTH: usize =
     zenui_css_value_parse::at_rule::MAX_QUERY_DEPTH * 2 + 8;
 
 /// 单个 `CssValue` 语义容器嵌套上限（覆盖 `zenui_css_value_parse::value::MAX_VALUE_DEPTH` 及合成包装帧余量）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_VALUE_NESTING_DEPTH: usize = zenui_css_value_parse::value::MAX_VALUE_DEPTH + 4;
 
 /// 单个连续 `calc()` 表达式允许的最大运算符总数（与 `zenui_css_value_parse::value::MAX_CALC_OPS` 对齐）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_SINGLE_CALC_OPS: usize = zenui_css_value_parse::value::MAX_CALC_OPS;
 
 /// 单个连续 `calc()` 表达式允许的最大 AST 高度（覆盖最深括号 + 满预算链式算子）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_SINGLE_CALC_DEPTH: usize =
     zenui_css_value_parse::value::MAX_VALUE_DEPTH + zenui_css_value_parse::value::MAX_CALC_OPS;
 
 /// `min()` / `max()` / `MathFn` 参数个数上限（与 `zenui-css` 解析器保持一致）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_MATH_FN_ARGS: usize = 64;
 
 /// 显式迭代值/计算式解码栈帧上限（零调用栈递归，覆盖最坏交错嵌套 `var()` + `calc()`）。
+#[cfg(feature = "runtime-css")]
 pub(crate) const MAX_VALUE_STACK_FRAMES: usize = 4_096;
 
 /// 单次解码允许物化的绝对堆字节上限（覆盖合法字符串表去重紧凑载荷，同时阻断 OOM 炸弹）。
+#[cfg(feature = "runtime-css")]
 const MAX_DECODED_BYTES_BUDGET: usize = 64 << 20;
-
-/// 估算 CSS 源码串词法化最多产出的记号数量：
-/// - 连续 ASCII 空白折叠为 1 个记号；
-/// - 连续 ASCII 字母/数字/下划线（`[A-Za-z0-9_]`）在 CSS Syntax Level 3 中绝不拆分为多个记号，折叠为 1 个记号；
-/// - 其余字节按最坏 1 字节 1 记号计费，严格满足 `tokenize(s).len() <= max_possible_css_tokens(s)`。
-pub(crate) fn max_possible_css_tokens(s: &str) -> usize {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Run {
-        Other,
-        Ws,
-        Word,
-    }
-    let mut count = 0usize;
-    let mut run = Run::Other;
-    for &b in s.as_bytes() {
-        let next = if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
-            Run::Ws
-        } else if b.is_ascii_alphanumeric() || b == b'_' {
-            Run::Word
-        } else {
-            Run::Other
-        };
-        if next == Run::Other || next != run {
-            count += 1;
-            run = next;
-        }
-    }
-    count
-}
 
 /// 编译期 FNV-1a 32 位 ABI 指纹：纳入格式版本（[`BLOB_FORMAT_VERSION`]）与
 /// `StandardProperty::ALL` 全量名称与顺序；调整二进制标签布局时必须同步递增格式版本。
@@ -200,11 +187,13 @@ impl BlobWriter {
 }
 
 /// 字符串表包装器：记录每个条目的引用状态，在 Phase 1 末拒绝未引用填充串以阻断预算膨胀。
+#[cfg(feature = "runtime-css")]
 pub(crate) struct StringTable<'a> {
     items: Vec<&'a str>,
     used: Vec<bool>,
 }
 
+#[cfg(feature = "runtime-css")]
 impl<'a> StringTable<'a> {
     pub(crate) fn new(items: Vec<&'a str>) -> Self {
         let used = vec![false; items.len()];
@@ -231,6 +220,7 @@ impl<'a> StringTable<'a> {
 }
 
 /// 严格定界、零 `unsafe` 且带累计堆分配字节预算的二进制游标读取器。
+#[cfg(feature = "runtime-css")]
 pub(crate) struct BlobReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -238,6 +228,18 @@ pub(crate) struct BlobReader<'a> {
     max_decoded_bytes: usize,
 }
 
+#[cfg(feature = "runtime-css")]
+impl DecodeByteBudget for BlobReader<'_> {
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), SheetParseError> {
+        BlobReader::charge_bytes(self, bytes)
+    }
+
+    fn check_transient_bytes(&self, bytes: usize) -> Result<(), SheetParseError> {
+        BlobReader::check_transient_bytes(self, bytes)
+    }
+}
+
+#[cfg(feature = "runtime-css")]
 impl<'a> BlobReader<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
         Self {
@@ -315,7 +317,7 @@ impl<'a> BlobReader<'a> {
         parse_ast: bool,
         src_copies: usize,
     ) -> Result<(), SheetParseError> {
-        self.check_css_tokenize_transient_with_extra(s, parse_ast, src_copies, 0)
+        <Self as DecodeByteBudget>::check_css_tokenize_transient(self, s, parse_ast, src_copies)
     }
 
     /// 校验 CSS 词法化/解析瞬时峰值（额外叠加调用方同时存活的临时缓冲字节数）。
@@ -326,22 +328,13 @@ impl<'a> BlobReader<'a> {
         src_copies: usize,
         extra_live_bytes: usize,
     ) -> Result<(), SheetParseError> {
-        const TOKEN_BYTES: usize =
-            std::mem::size_of::<zenui_css_value_parse::lexer::SpannedToken>();
-        const AST_BYTES: usize = std::mem::size_of::<zenui_css_value_parse::value::CssValue>();
-        let tokens = max_possible_css_tokens(s);
-        let per_tok = if parse_ast {
-            TOKEN_BYTES
-                .saturating_mul(2)
-                .saturating_add(AST_BYTES.saturating_mul(2))
-        } else {
-            TOKEN_BYTES.saturating_mul(2)
-        };
-        let peak = tokens
-            .saturating_mul(per_tok)
-            .saturating_add(s.len().saturating_mul(src_copies))
-            .saturating_add(extra_live_bytes);
-        self.check_transient_bytes(peak)
+        <Self as DecodeByteBudget>::check_css_tokenize_transient_with_extra(
+            self,
+            s,
+            parse_ast,
+            src_copies,
+            extra_live_bytes,
+        )
     }
 
     pub(crate) fn expect_eof(&self) -> Result<(), SheetParseError> {
@@ -511,6 +504,7 @@ impl<'a> BlobReader<'a> {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) fn check_bounded_depth(depth: usize, max: usize) -> Result<usize, SheetParseError> {
     let next = depth + 1;
     if next > max {
@@ -532,6 +526,7 @@ pub(crate) const fn wide_kw_to_u8(kw: CascadeWideKeyword) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_wide_kw(tag: u8) -> Option<CascadeWideKeyword> {
     match tag {
         0 => Some(CascadeWideKeyword::Initial),
@@ -548,6 +543,7 @@ pub(crate) const fn css_wide_kw_to_u8(kw: CssWideKeyword) -> u8 {
     wide_kw_to_u8(CascadeWideKeyword::from_css(kw))
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_css_wide_kw(tag: u8) -> Option<CssWideKeyword> {
     match u8_to_wide_kw(tag) {
         Some(kw) => Some(kw.to_css()),
@@ -560,6 +556,7 @@ pub(crate) const fn compact_unit_to_u8(u: CompactUnit) -> u8 {
     u as u8
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_compact_unit(tag: u8) -> Option<CompactUnit> {
     match tag {
         0 => Some(CompactUnit::Px),
@@ -637,6 +634,7 @@ pub(crate) fn unit_to_tag(u: &Unit) -> Option<u8> {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) fn tag_to_fixed_unit(tag: u8) -> Option<Unit> {
     u8_to_compact_unit(tag).map(|u| match u {
         CompactUnit::Px => Unit::Px,
@@ -698,6 +696,7 @@ pub(crate) const fn sys_color_to_u8(c: CascadeSystemColor) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_sys_color(tag: u8) -> Option<CascadeSystemColor> {
     match tag {
         0 => Some(CascadeSystemColor::Canvas),
@@ -728,6 +727,7 @@ pub(crate) const fn css_sys_color_to_u8(c: SystemColor) -> u8 {
     sys_color_to_u8(CascadeSystemColor::from_css(c))
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_css_sys_color(tag: u8) -> Option<SystemColor> {
     match u8_to_sys_color(tag) {
         Some(c) => Some(c.to_css()),
@@ -756,6 +756,7 @@ pub(crate) const fn color_space_to_u8(s: ColorSpace) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_color_space(tag: u8) -> Option<ColorSpace> {
     match tag {
         0 => Some(ColorSpace::Srgb),
@@ -787,6 +788,7 @@ pub(crate) const fn hue_method_to_u8(h: HueInterpolationMethod) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_hue_method(tag: u8) -> Option<HueInterpolationMethod> {
     match tag {
         0 => Some(HueInterpolationMethod::Shorter),
@@ -808,6 +810,7 @@ pub(crate) const fn calc_const_to_u8(c: CalcConst) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_calc_const(tag: u8) -> Option<CalcConst> {
     match tag {
         0 => Some(CalcConst::Infinity),
@@ -827,6 +830,7 @@ pub(crate) const fn list_sep_to_u8(s: ListSeparator) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_list_sep(tag: u8) -> Option<ListSeparator> {
     match tag {
         0 => Some(ListSeparator::Space),
@@ -845,6 +849,7 @@ pub(crate) const fn combinator_to_u8(c: Combinator) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_combinator(tag: u8) -> Option<Combinator> {
     match tag {
         0 => Some(Combinator::Descendant),
@@ -864,6 +869,7 @@ pub(crate) const fn attr_ns_to_u8(ns: AttrNamespace) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_attr_ns(tag: u8) -> Option<AttrNamespace> {
     match tag {
         0 => Some(AttrNamespace::Default),
@@ -882,6 +888,7 @@ pub(crate) const fn attr_case_to_u8(cs: AttrCaseSensitivity) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_attr_case(tag: u8) -> Option<AttrCaseSensitivity> {
     match tag {
         0 => Some(AttrCaseSensitivity::Default),
@@ -900,6 +907,7 @@ pub(crate) const fn text_dir_to_u8(d: TextDirection) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_text_dir(tag: u8) -> Option<TextDirection> {
     match tag {
         0 => Some(TextDirection::Ltr),
@@ -920,6 +928,7 @@ pub(crate) const fn range_op_to_u8(op: RangeOp) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_range_op(tag: u8) -> Option<RangeOp> {
     match tag {
         0 => Some(RangeOp::Lt),
@@ -941,6 +950,7 @@ pub(crate) const fn media_type_to_u8(mt: MediaType) -> u8 {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(crate) const fn u8_to_media_type(tag: u8) -> Option<MediaType> {
     match tag {
         0 => Some(MediaType::All),

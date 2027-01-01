@@ -669,14 +669,8 @@ pub(super) fn format_static_sheet_rust(required_caps: u32, t: &EmitTables) -> St
         for p in &t.properties {
             let _ = write!(
                 out,
-                "__z::StaticPropRule{{custom_idx:{},syntax:{},inherits:{},initial_raw:{},initial_val:{},cond_start:{},cond_len:{}}},",
-                p.custom_idx,
-                p.syntax,
-                p.inherits,
-                p.initial_raw,
-                p.initial_val,
-                p.cond_start,
-                p.cond_len,
+                "__z::StaticPropRule{{custom_idx:{},syntax:{},inherits:{},initial_raw:{},cond_start:{},cond_len:{}}},",
+                p.custom_idx, p.syntax, p.inherits, p.initial_raw, p.cond_start, p.cond_len,
             );
         }
         out.push_str("],");
@@ -715,8 +709,8 @@ pub(super) fn format_static_sheet_rust(required_caps: u32, t: &EmitTables) -> St
         for td in &t.theme_defaults {
             let _ = write!(
                 out,
-                "__z::StaticThemeDefault{{custom_idx:{},raw:{},val:{}}},",
-                td.custom_idx, td.raw, td.val
+                "__z::StaticThemeDefault{{custom_idx:{},raw:{}}},",
+                td.custom_idx, td.raw
             );
         }
         out.push_str("],");

@@ -1,16 +1,17 @@
 //! 类型化静态级联 IR（`ZCT1`）选择器、`@media`、`@container` 与 `@property` 语法表水合器。
 //!
 //! 与 [`super::static_ir_hydrate_nodes`] 共用 [`HydrateBudget`] 与先计费后分配不变量，
-//! 强制后序无环、嵌套深度上限、空复合/空列表拒绝与 `CURRENT` 合法枚举约束。
+//! 在每条 DAG 边上同时累加节点数与物化子树堆字节数（阻断大字符串/大分支复用放大 OOM），
+//! 并强制后序无环、嵌套深度上限、空复合/空列表拒绝与 `CURRENT` 合法枚举约束。
 
 use zenui_css_ir::at_rule::{
     ContainerCondition, ContainerFeature, ContainerQuery, MediaCondition, MediaFeature, MediaQuery,
     MediaQueryList,
 };
 use zenui_css_ir::selector::{
-    AnPlusB, AttrMatcher, AttrNamespace, AttributeSelector, ComplexSelector, CompoundSelector,
-    ElementSelector, MAX_COMBINATOR_CHAIN, PseudoClass, RelativeSelector, SelectorList,
-    SimpleSelector,
+    AnPlusB, AttrMatcher, AttrNamespace, AttributeSelector, Combinator, ComplexSelector,
+    CompoundSelector, ElementSelector, MAX_COMBINATOR_CHAIN, PseudoClass, RelativeSelector,
+    SelectorList, SimpleSelector,
 };
 use zenui_css_ir::value::CssValue;
 
@@ -25,6 +26,27 @@ use super::static_ir_hydrate_nodes::{
     u32_slice,
 };
 
+const SIMPLE_SEL_SIZE: usize = std::mem::size_of::<SimpleSelector>();
+const COMPOUND_SEL_SIZE: usize = std::mem::size_of::<CompoundSelector>();
+const COMPLEX_SEL_SIZE: usize = std::mem::size_of::<ComplexSelector>();
+const REL_SEL_SIZE: usize = std::mem::size_of::<RelativeSelector>();
+const SEL_LIST_SIZE: usize = std::mem::size_of::<SelectorList>();
+const COMB_EXTRA_SIZE: usize =
+    std::mem::size_of::<(Combinator, CompoundSelector)>().saturating_sub(COMPOUND_SEL_SIZE);
+
+const MEDIA_COND_SIZE: usize = std::mem::size_of::<MediaCondition>();
+const MEDIA_FEAT_SIZE: usize = std::mem::size_of::<MediaFeature>();
+const MEDIA_QUERY_SIZE: usize = std::mem::size_of::<MediaQuery>();
+const MEDIA_LIST_SIZE: usize = std::mem::size_of::<MediaQueryList>();
+
+const CONT_COND_SIZE: usize = std::mem::size_of::<ContainerCondition>();
+const CONT_FEAT_SIZE: usize = std::mem::size_of::<ContainerFeature>();
+const CONT_QUERY_SIZE: usize = std::mem::size_of::<ContainerQuery>();
+
+const PROP_SYNTAX_SIZE: usize = std::mem::size_of::<PropertySyntax>();
+
+pub(super) type HydratedTable<T> = (Vec<T>, Vec<usize>, Vec<usize>);
+
 pub(super) enum HydratedSel {
     Simple(SimpleSelector),
     Compound(CompoundSelector),
@@ -38,16 +60,23 @@ pub(super) fn hydrate_selectors(
     u32s: &[u32],
     nodes: &[StaticSelNode],
     budget: &mut HydrateBudget,
-) -> Result<(Vec<HydratedSel>, Vec<usize>), SheetParseError> {
+) -> Result<HydratedTable<HydratedSel>, SheetParseError> {
     if nodes.len() > MAX_HYDRATED_TREE_NODES {
         return Err(bad_static("static IR selector table exceeds node budget"));
     }
+    budget.charge_bytes(
+        nodes
+            .len()
+            .saturating_mul(std::mem::size_of::<HydratedSel>()),
+    )?;
     let mut out: Vec<HydratedSel> = Vec::with_capacity(nodes.len());
     let mut sizes: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut node_bytes_tbl: Vec<usize> = Vec::with_capacity(nodes.len());
     let mut depths: Vec<u16> = Vec::with_capacity(nodes.len());
 
     for (cur_idx, &node) in nodes.iter().enumerate() {
         let mut size = 1usize;
+        let mut bytes: usize;
         let mut max_depth = 0u16;
         let built = match node {
             StaticSelNode::Class(s) => {
@@ -55,16 +84,20 @@ pub(super) fn hydrate_selectors(
                 if name.is_empty() {
                     return Err(bad_static("empty class selector in static IR"));
                 }
+                bytes = SIMPLE_SEL_SIZE.saturating_add(name.len());
                 budget.charge_nodes(1)?;
-                HydratedSel::Simple(SimpleSelector::Class(budget.charge_str(name)?))
+                budget.charge_bytes(bytes)?;
+                HydratedSel::Simple(SimpleSelector::Class(name.to_owned()))
             }
             StaticSelNode::Id(s) => {
                 let name = str_at(strings, s)?;
                 if name.is_empty() {
                     return Err(bad_static("empty id selector in static IR"));
                 }
+                bytes = SIMPLE_SEL_SIZE.saturating_add(name.len());
                 budget.charge_nodes(1)?;
-                HydratedSel::Simple(SimpleSelector::Id(budget.charge_str(name)?))
+                budget.charge_bytes(bytes)?;
+                HydratedSel::Simple(SimpleSelector::Id(name.to_owned()))
             }
             StaticSelNode::Attr {
                 name,
@@ -75,57 +108,78 @@ pub(super) fn hydrate_selectors(
                 if attr_name.is_empty() {
                     return Err(bad_static("empty attribute selector name in static IR"));
                 }
+                let val_str = match matcher {
+                    StaticAttrMatcher::Exists => None,
+                    StaticAttrMatcher::Exact(v)
+                    | StaticAttrMatcher::Includes(v)
+                    | StaticAttrMatcher::Prefix(v)
+                    | StaticAttrMatcher::Suffix(v)
+                    | StaticAttrMatcher::Substring(v) => Some(str_at(strings, v)?),
+                };
+                bytes = SIMPLE_SEL_SIZE
+                    .saturating_add(attr_name.len())
+                    .saturating_add(val_str.map_or(0, str::len));
                 budget.charge_nodes(1)?;
-                let attr_owned = budget.charge_str(attr_name)?;
+                budget.charge_bytes(bytes)?;
                 let css_matcher = match matcher {
                     StaticAttrMatcher::Exists => None,
-                    StaticAttrMatcher::Exact(v) => {
-                        Some(AttrMatcher::Exact(budget.charge_str(str_at(strings, v)?)?))
+                    StaticAttrMatcher::Exact(_) => {
+                        Some(AttrMatcher::Exact(val_str.expect("validated").to_owned()))
                     }
-                    StaticAttrMatcher::Includes(v) => Some(AttrMatcher::Includes(
-                        budget.charge_str(str_at(strings, v)?)?,
+                    StaticAttrMatcher::Includes(_) => Some(AttrMatcher::Includes(
+                        val_str.expect("validated").to_owned(),
                     )),
-                    StaticAttrMatcher::Prefix(v) => {
-                        Some(AttrMatcher::Prefix(budget.charge_str(str_at(strings, v)?)?))
+                    StaticAttrMatcher::Prefix(_) => {
+                        Some(AttrMatcher::Prefix(val_str.expect("validated").to_owned()))
                     }
-                    StaticAttrMatcher::Suffix(v) => {
-                        Some(AttrMatcher::Suffix(budget.charge_str(str_at(strings, v)?)?))
+                    StaticAttrMatcher::Suffix(_) => {
+                        Some(AttrMatcher::Suffix(val_str.expect("validated").to_owned()))
                     }
-                    StaticAttrMatcher::Substring(v) => Some(AttrMatcher::Substring(
-                        budget.charge_str(str_at(strings, v)?)?,
+                    StaticAttrMatcher::Substring(_) => Some(AttrMatcher::Substring(
+                        val_str.expect("validated").to_owned(),
                     )),
                 };
                 HydratedSel::Simple(SimpleSelector::Attribute(AttributeSelector {
                     namespace: AttrNamespace::Default,
-                    name: attr_owned,
+                    name: attr_name.to_owned(),
                     matcher: css_matcher,
                     case_sensitivity: case.to_css(),
                 }))
             }
             StaticSelNode::Pseudo(p) => {
+                bytes = SIMPLE_SEL_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 HydratedSel::Simple(SimpleSelector::PseudoClass(p.to_css()))
             }
             StaticSelNode::NthChild(a, b) => {
+                bytes = SIMPLE_SEL_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 HydratedSel::Simple(SimpleSelector::PseudoClass(PseudoClass::NthChild(
                     AnPlusB { a, b },
                 )))
             }
             StaticSelNode::NthLastChild(a, b) => {
+                bytes = SIMPLE_SEL_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 HydratedSel::Simple(SimpleSelector::PseudoClass(PseudoClass::NthLastChild(
                     AnPlusB { a, b },
                 )))
             }
             StaticSelNode::NthOfType(a, b) => {
+                bytes = SIMPLE_SEL_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 HydratedSel::Simple(SimpleSelector::PseudoClass(PseudoClass::NthOfType(
                     AnPlusB { a, b },
                 )))
             }
             StaticSelNode::NthLastOfType(a, b) => {
+                bytes = SIMPLE_SEL_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 HydratedSel::Simple(SimpleSelector::PseudoClass(PseudoClass::NthLastOfType(
                     AnPlusB { a, b },
                 )))
@@ -137,6 +191,7 @@ pub(super) fn hydrate_selectors(
                 if ids.is_empty() {
                     return Err(bad_static("empty functional pseudo-class in static IR"));
                 }
+                bytes = SIMPLE_SEL_SIZE;
                 for &id in ids {
                     let i = id as usize;
                     if i >= cur_idx || !matches!(out[i], HydratedSel::Complex(_)) {
@@ -144,15 +199,21 @@ pub(super) fn hydrate_selectors(
                             "invalid functional pseudo-class child in static IR",
                         ));
                     }
-                    size = size.saturating_add(sizes[i]);
+                    size = size
+                        .checked_add(sizes[i])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[i])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[i]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR selector depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let mut list = Vec::with_capacity(ids.len());
                 for &id in ids {
                     let HydratedSel::Complex(c) = &out[id as usize] else {
@@ -173,20 +234,27 @@ pub(super) fn hydrate_selectors(
                 if ids.is_empty() {
                     return Err(bad_static("empty :has() in static IR"));
                 }
+                bytes = SIMPLE_SEL_SIZE;
                 for &id in ids {
                     let i = id as usize;
                     if i >= cur_idx || !matches!(out[i], HydratedSel::RelSel(_)) {
                         return Err(bad_static("invalid :has() child in static IR"));
                     }
-                    size = size.saturating_add(sizes[i]);
+                    size = size
+                        .checked_add(sizes[i])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[i])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[i]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR selector depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let mut rels = Vec::with_capacity(ids.len());
                 for &id in ids {
                     let HydratedSel::RelSel(r) = &out[id as usize] else {
@@ -206,20 +274,31 @@ pub(super) fn hydrate_selectors(
                 if element.is_none() && ids.is_empty() && pseudo_element.is_none() {
                     return Err(bad_static("empty CompoundSelector in static IR"));
                 }
+                let tag_len = match element {
+                    Some(StaticElement::Tag(t)) => t.as_str().len(),
+                    _ => 0,
+                };
+                bytes = COMPOUND_SEL_SIZE.saturating_add(tag_len);
                 for &id in ids {
                     let i = id as usize;
                     if i >= cur_idx || !matches!(out[i], HydratedSel::Simple(_)) {
                         return Err(bad_static("invalid compound selector child in static IR"));
                     }
-                    size = size.saturating_add(sizes[i]);
+                    size = size
+                        .checked_add(sizes[i])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[i])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[i]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR selector depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let mut simples = Vec::with_capacity(ids.len());
                 for &id in ids {
                     let HydratedSel::Simple(sim) = &out[id as usize] else {
@@ -249,8 +328,14 @@ pub(super) fn hydrate_selectors(
                 if hi >= cur_idx || !matches!(out[hi], HydratedSel::Compound(_)) {
                     return Err(bad_static("invalid complex head in static IR"));
                 }
-                size = size.saturating_add(sizes[hi]);
+                size = size
+                    .checked_add(sizes[hi])
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                bytes = COMPLEX_SEL_SIZE
+                    .checked_add(node_bytes_tbl[hi])
+                    .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                 budget.preview_nodes_fit(size)?;
+                budget.preview_bytes_fit(bytes)?;
                 max_depth = max_depth.max(depths[hi]);
                 let pair_len = tail_len
                     .checked_mul(2)
@@ -264,15 +349,21 @@ pub(super) fn hydrate_selectors(
                     if ci >= cur_idx || !matches!(out[ci], HydratedSel::Compound(_)) {
                         return Err(bad_static("invalid complex tail in static IR"));
                     }
-                    size = size.saturating_add(sizes[ci]);
+                    size = size
+                        .checked_add(sizes[ci])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[ci].saturating_add(COMB_EXTRA_SIZE))
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[ci]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR selector depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let HydratedSel::Compound(head_comp) = &out[hi] else {
                     unreachable!()
                 };
@@ -299,13 +390,18 @@ pub(super) fn hydrate_selectors(
                 if si >= cur_idx || !matches!(out[si], HydratedSel::Complex(_)) {
                     return Err(bad_static("invalid RelSel child in static IR"));
                 }
-                size = size.saturating_add(sizes[si]);
+                size = size
+                    .checked_add(sizes[si])
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                bytes = REL_SEL_SIZE
+                    .checked_add(node_bytes_tbl[si])
+                    .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                 max_depth = max_depth.max(depths[si]);
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR selector depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let HydratedSel::Complex(c) = &out[si] else {
                     unreachable!()
                 };
@@ -319,20 +415,27 @@ pub(super) fn hydrate_selectors(
                 if ids.is_empty() {
                     return Err(bad_static("empty selector list in static IR"));
                 }
+                bytes = SEL_LIST_SIZE;
                 for &id in ids {
                     let i = id as usize;
                     if i >= cur_idx || !matches!(out[i], HydratedSel::Complex(_)) {
                         return Err(bad_static("invalid selector list child in static IR"));
                     }
-                    size = size.saturating_add(sizes[i]);
+                    size = size
+                        .checked_add(sizes[i])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[i])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[i]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR selector depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let mut selectors = Vec::with_capacity(ids.len());
                 for &id in ids {
                     let HydratedSel::Complex(c) = &out[id as usize] else {
@@ -343,12 +446,12 @@ pub(super) fn hydrate_selectors(
                 HydratedSel::List(SelectorList { selectors })
             }
         };
-        let depth = max_depth.saturating_add(1);
         out.push(built);
         sizes.push(size);
-        depths.push(depth);
+        node_bytes_tbl.push(bytes);
+        depths.push(max_depth.saturating_add(1));
     }
-    Ok((out, sizes))
+    Ok((out, sizes, node_bytes_tbl))
 }
 
 pub(super) enum HydratedMedia {
@@ -357,23 +460,32 @@ pub(super) enum HydratedMedia {
     List(MediaQueryList),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hydrate_media_nodes(
     strings: &[&str],
     u32s: &[u32],
     vals: &[CssValue],
     val_sizes: &[usize],
+    val_bytes: &[usize],
     nodes: &[StaticMediaNode],
     budget: &mut HydrateBudget,
-) -> Result<(Vec<HydratedMedia>, Vec<usize>), SheetParseError> {
+) -> Result<HydratedTable<HydratedMedia>, SheetParseError> {
     if nodes.len() > MAX_HYDRATED_TREE_NODES {
         return Err(bad_static("static IR media table exceeds node budget"));
     }
+    budget.charge_bytes(
+        nodes
+            .len()
+            .saturating_mul(std::mem::size_of::<HydratedMedia>()),
+    )?;
     let mut out: Vec<HydratedMedia> = Vec::with_capacity(nodes.len());
     let mut sizes: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut node_bytes_tbl: Vec<usize> = Vec::with_capacity(nodes.len());
     let mut depths: Vec<u16> = Vec::with_capacity(nodes.len());
 
     for (cur_idx, &node) in nodes.iter().enumerate() {
         let mut size = 1usize;
+        let mut bytes: usize;
         let mut max_depth = 0u16;
         let built = match node {
             StaticMediaNode::Width(op, vi) | StaticMediaNode::Height(op, vi) => {
@@ -384,8 +496,17 @@ pub(super) fn hydrate_media_nodes(
                 if !super::capability_calc::is_static_length_value(v) {
                     return Err(bad_static("@media width/height requires a static length"));
                 }
-                size = 1usize.saturating_add(val_sizes[idx]);
+                size = 1usize
+                    .checked_add(val_sizes[idx].saturating_mul(2))
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                // `MediaFeature` 同时存入 `MediaCondition::Feature` 与 `Vec<MediaFeature>`（2× 副本）。
+                bytes = MEDIA_COND_SIZE.saturating_add(
+                    MEDIA_FEAT_SIZE
+                        .saturating_add(val_bytes[idx])
+                        .saturating_mul(2),
+                );
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let f = if matches!(node, StaticMediaNode::Width(..)) {
                     MediaFeature::Width {
                         op: op.to_css(),
@@ -404,8 +525,11 @@ pub(super) fn hydrate_media_nodes(
                 if !v.eq_ignore_ascii_case("portrait") && !v.eq_ignore_ascii_case("landscape") {
                     return Err(bad_static("invalid @media orientation in static IR"));
                 }
+                bytes = MEDIA_COND_SIZE
+                    .saturating_add(MEDIA_FEAT_SIZE.saturating_add(v.len()).saturating_mul(2));
                 budget.charge_nodes(1)?;
-                let f = MediaFeature::Orientation(budget.charge_str(v)?);
+                budget.charge_bytes(bytes)?;
+                let f = MediaFeature::Orientation(v.to_owned());
                 HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
             }
             StaticMediaNode::PrefersColorScheme(s) => {
@@ -413,8 +537,11 @@ pub(super) fn hydrate_media_nodes(
                 if !v.eq_ignore_ascii_case("light") && !v.eq_ignore_ascii_case("dark") {
                     return Err(bad_static("invalid prefers-color-scheme in static IR"));
                 }
+                bytes = MEDIA_COND_SIZE
+                    .saturating_add(MEDIA_FEAT_SIZE.saturating_add(v.len()).saturating_mul(2));
                 budget.charge_nodes(1)?;
-                let f = MediaFeature::PrefersColorScheme(budget.charge_str(v)?);
+                budget.charge_bytes(bytes)?;
+                let f = MediaFeature::PrefersColorScheme(v.to_owned());
                 HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
             }
             StaticMediaNode::PrefersReducedMotion(s) => {
@@ -422,8 +549,11 @@ pub(super) fn hydrate_media_nodes(
                 if !v.eq_ignore_ascii_case("no-preference") && !v.eq_ignore_ascii_case("reduce") {
                     return Err(bad_static("invalid prefers-reduced-motion in static IR"));
                 }
+                bytes = MEDIA_COND_SIZE
+                    .saturating_add(MEDIA_FEAT_SIZE.saturating_add(v.len()).saturating_mul(2));
                 budget.charge_nodes(1)?;
-                let f = MediaFeature::PrefersReducedMotion(budget.charge_str(v)?);
+                budget.charge_bytes(bytes)?;
+                let f = MediaFeature::PrefersReducedMotion(v.to_owned());
                 HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
             }
             StaticMediaNode::PrefersContrast(s) => {
@@ -434,8 +564,11 @@ pub(super) fn hydrate_media_nodes(
                 {
                     return Err(bad_static("invalid prefers-contrast in static IR"));
                 }
+                bytes = MEDIA_COND_SIZE
+                    .saturating_add(MEDIA_FEAT_SIZE.saturating_add(v.len()).saturating_mul(2));
                 budget.charge_nodes(1)?;
-                let f = MediaFeature::PrefersContrast(budget.charge_str(v)?);
+                budget.charge_bytes(bytes)?;
+                let f = MediaFeature::PrefersContrast(v.to_owned());
                 HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
             }
             StaticMediaNode::ForcedColors(s) => {
@@ -443,8 +576,11 @@ pub(super) fn hydrate_media_nodes(
                 if !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("active") {
                     return Err(bad_static("invalid forced-colors in static IR"));
                 }
+                bytes = MEDIA_COND_SIZE
+                    .saturating_add(MEDIA_FEAT_SIZE.saturating_add(v.len()).saturating_mul(2));
                 budget.charge_nodes(1)?;
-                let f = MediaFeature::ForcedColors(budget.charge_str(v)?);
+                budget.charge_bytes(bytes)?;
+                let f = MediaFeature::ForcedColors(v.to_owned());
                 HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
             }
             StaticMediaNode::Pointer(s) | StaticMediaNode::AnyPointer(s) => {
@@ -455,8 +591,11 @@ pub(super) fn hydrate_media_nodes(
                 {
                     return Err(bad_static("invalid pointer media feature in static IR"));
                 }
+                bytes = MEDIA_COND_SIZE
+                    .saturating_add(MEDIA_FEAT_SIZE.saturating_add(v.len()).saturating_mul(2));
                 budget.charge_nodes(1)?;
-                let owned = budget.charge_str(v)?;
+                budget.charge_bytes(bytes)?;
+                let owned = v.to_owned();
                 let f = if matches!(node, StaticMediaNode::Pointer(_)) {
                     MediaFeature::Pointer(owned)
                 } else {
@@ -469,8 +608,11 @@ pub(super) fn hydrate_media_nodes(
                 if !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("hover") {
                     return Err(bad_static("invalid hover media feature in static IR"));
                 }
+                bytes = MEDIA_COND_SIZE
+                    .saturating_add(MEDIA_FEAT_SIZE.saturating_add(v.len()).saturating_mul(2));
                 budget.charge_nodes(1)?;
-                let owned = budget.charge_str(v)?;
+                budget.charge_bytes(bytes)?;
+                let owned = v.to_owned();
                 let f = if matches!(node, StaticMediaNode::Hover(_)) {
                     MediaFeature::Hover(owned)
                 } else {
@@ -483,13 +625,18 @@ pub(super) fn hydrate_media_nodes(
                 if ci >= cur_idx || !matches!(out[ci], HydratedMedia::Cond(..)) {
                     return Err(bad_static("invalid media Not child in static IR"));
                 }
-                size = size.saturating_add(sizes[ci]);
+                size = size
+                    .checked_add(sizes[ci])
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                bytes = MEDIA_COND_SIZE
+                    .checked_add(node_bytes_tbl[ci])
+                    .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                 max_depth = max_depth.max(depths[ci]);
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR media depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let HydratedMedia::Cond(c, feats) = &out[ci] else {
                     unreachable!()
                 };
@@ -500,20 +647,27 @@ pub(super) fn hydrate_media_nodes(
                 if ids.is_empty() {
                     return Err(bad_static("empty media And/Or in static IR"));
                 }
+                bytes = MEDIA_COND_SIZE;
                 for &id in ids {
                     let ci = id as usize;
                     if ci >= cur_idx || !matches!(out[ci], HydratedMedia::Cond(..)) {
                         return Err(bad_static("invalid media And/Or child in static IR"));
                     }
-                    size = size.saturating_add(sizes[ci]);
+                    size = size
+                        .checked_add(sizes[ci])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[ci])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[ci]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR media depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let mut children = Vec::with_capacity(ids.len());
                 let mut feats = Vec::new();
                 for &id in ids {
@@ -539,7 +693,9 @@ pub(super) fn hydrate_media_nodes(
                     if media_type.is_none() {
                         return Err(bad_static("empty media query in static IR"));
                     }
+                    bytes = MEDIA_QUERY_SIZE;
                     budget.charge_nodes(1)?;
+                    budget.charge_bytes(bytes)?;
                     HydratedMedia::Query(MediaQuery {
                         negated,
                         media_type: media_type.map(StaticMediaType::to_css),
@@ -551,13 +707,18 @@ pub(super) fn hydrate_media_nodes(
                     if ci >= cur_idx || !matches!(out[ci], HydratedMedia::Cond(..)) {
                         return Err(bad_static("invalid media query cond in static IR"));
                     }
-                    size = size.saturating_add(sizes[ci]);
+                    size = size
+                        .checked_add(sizes[ci])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = MEDIA_QUERY_SIZE
+                        .checked_add(node_bytes_tbl[ci])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     max_depth = max_depth.max(depths[ci]);
-                    let depth = max_depth.saturating_add(1);
-                    if depth > MAX_HYDRATED_DEPTH {
+                    if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                         return Err(bad_static("static IR media depth exceeds limit"));
                     }
                     budget.charge_nodes(size)?;
+                    budget.charge_bytes(bytes)?;
                     let HydratedMedia::Cond(c, f) = &out[ci] else {
                         unreachable!()
                     };
@@ -574,20 +735,27 @@ pub(super) fn hydrate_media_nodes(
                 if ids.is_empty() {
                     return Err(bad_static("empty media query list in static IR"));
                 }
+                bytes = MEDIA_LIST_SIZE;
                 for &id in ids {
                     let qi = id as usize;
                     if qi >= cur_idx || !matches!(out[qi], HydratedMedia::Query(_)) {
                         return Err(bad_static("invalid media list child in static IR"));
                     }
-                    size = size.saturating_add(sizes[qi]);
+                    size = size
+                        .checked_add(sizes[qi])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[qi])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[qi]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR media depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let mut queries = Vec::with_capacity(ids.len());
                 for &id in ids {
                     let HydratedMedia::Query(q) = &out[id as usize] else {
@@ -598,12 +766,12 @@ pub(super) fn hydrate_media_nodes(
                 HydratedMedia::List(MediaQueryList { queries })
             }
         };
-        let depth = max_depth.saturating_add(1);
         out.push(built);
         sizes.push(size);
-        depths.push(depth);
+        node_bytes_tbl.push(bytes);
+        depths.push(max_depth.saturating_add(1));
     }
-    Ok((out, sizes))
+    Ok((out, sizes, node_bytes_tbl))
 }
 
 pub(super) enum HydratedContainer {
@@ -611,23 +779,32 @@ pub(super) enum HydratedContainer {
     Query(ContainerQuery),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn hydrate_container_nodes(
     strings: &[&str],
     u32s: &[u32],
     vals: &[CssValue],
     val_sizes: &[usize],
+    val_bytes: &[usize],
     nodes: &[StaticContainerNode],
     budget: &mut HydrateBudget,
-) -> Result<(Vec<HydratedContainer>, Vec<usize>), SheetParseError> {
+) -> Result<HydratedTable<HydratedContainer>, SheetParseError> {
     if nodes.len() > MAX_HYDRATED_TREE_NODES {
         return Err(bad_static("static IR container table exceeds node budget"));
     }
+    budget.charge_bytes(
+        nodes
+            .len()
+            .saturating_mul(std::mem::size_of::<HydratedContainer>()),
+    )?;
     let mut out: Vec<HydratedContainer> = Vec::with_capacity(nodes.len());
     let mut sizes: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut node_bytes_tbl: Vec<usize> = Vec::with_capacity(nodes.len());
     let mut depths: Vec<u16> = Vec::with_capacity(nodes.len());
 
     for (cur_idx, &node) in nodes.iter().enumerate() {
         let mut size = 1usize;
+        let mut bytes: usize;
         let mut max_depth = 0u16;
         let built = match node {
             StaticContainerNode::InlineSize(op, vi) | StaticContainerNode::BlockSize(op, vi) => {
@@ -640,8 +817,17 @@ pub(super) fn hydrate_container_nodes(
                         "@container size condition requires a static length",
                     ));
                 }
-                size = 1usize.saturating_add(val_sizes[idx]);
+                size = 1usize
+                    .checked_add(val_sizes[idx].saturating_mul(2))
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                // `ContainerFeature` 同时存入 `ContainerCondition::Feature` 与 `Vec<ContainerFeature>`（2× 副本）。
+                bytes = CONT_COND_SIZE.saturating_add(
+                    CONT_FEAT_SIZE
+                        .saturating_add(val_bytes[idx])
+                        .saturating_mul(2),
+                );
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let f = if matches!(node, StaticContainerNode::InlineSize(..)) {
                     ContainerFeature::InlineSize {
                         op: op.to_css(),
@@ -660,13 +846,18 @@ pub(super) fn hydrate_container_nodes(
                 if ci >= cur_idx || !matches!(out[ci], HydratedContainer::Cond(..)) {
                     return Err(bad_static("invalid container Not child in static IR"));
                 }
-                size = size.saturating_add(sizes[ci]);
+                size = size
+                    .checked_add(sizes[ci])
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                bytes = CONT_COND_SIZE
+                    .checked_add(node_bytes_tbl[ci])
+                    .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                 max_depth = max_depth.max(depths[ci]);
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR container depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let HydratedContainer::Cond(c, f) = &out[ci] else {
                     unreachable!()
                 };
@@ -677,20 +868,27 @@ pub(super) fn hydrate_container_nodes(
                 if ids.is_empty() {
                     return Err(bad_static("empty container And/Or in static IR"));
                 }
+                bytes = CONT_COND_SIZE;
                 for &id in ids {
                     let ci = id as usize;
                     if ci >= cur_idx || !matches!(out[ci], HydratedContainer::Cond(..)) {
                         return Err(bad_static("invalid container And/Or child in static IR"));
                     }
-                    size = size.saturating_add(sizes[ci]);
+                    size = size
+                        .checked_add(sizes[ci])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[ci])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[ci]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR container depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let mut children = Vec::with_capacity(ids.len());
                 let mut feats = Vec::new();
                 for &id in ids {
@@ -717,8 +915,8 @@ pub(super) fn hydrate_container_nodes(
                     return Err(bad_static("invalid container query cond in static IR"));
                 }
                 let cname = opt_str_at(strings, name)?;
-                let cname_owned = if let Some(n) = cname {
-                    if n.is_empty()
+                if let Some(n) = cname
+                    && (n.is_empty()
                         || n.len() > MAX_INTERNED_NAME_BYTES
                         || [
                             "none",
@@ -733,40 +931,42 @@ pub(super) fn hydrate_container_nodes(
                             "revert-layer",
                         ]
                         .iter()
-                        .any(|k| n.eq_ignore_ascii_case(k))
-                    {
-                        return Err(bad_static(
-                            "invalid or reserved @container query name in static IR",
-                        ));
-                    }
-                    Some(budget.charge_str(n)?)
-                } else {
-                    None
-                };
-                size = size.saturating_add(sizes[ci]);
+                        .any(|k| n.eq_ignore_ascii_case(k)))
+                {
+                    return Err(bad_static(
+                        "invalid or reserved @container query name in static IR",
+                    ));
+                }
+                size = size
+                    .checked_add(sizes[ci])
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                bytes = CONT_QUERY_SIZE
+                    .saturating_add(cname.map_or(0, str::len))
+                    .checked_add(node_bytes_tbl[ci])
+                    .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                 max_depth = max_depth.max(depths[ci]);
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR container depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let HydratedContainer::Cond(c, f) = &out[ci] else {
                     unreachable!()
                 };
                 HydratedContainer::Query(ContainerQuery {
-                    name: cname_owned,
+                    name: cname.map(str::to_owned),
                     negated,
                     features: f.clone(),
                     condition: Some(c.clone()),
                 })
             }
         };
-        let depth = max_depth.saturating_add(1);
         out.push(built);
         sizes.push(size);
-        depths.push(depth);
+        node_bytes_tbl.push(bytes);
+        depths.push(max_depth.saturating_add(1));
     }
-    Ok((out, sizes))
+    Ok((out, sizes, node_bytes_tbl))
 }
 
 pub(super) fn hydrate_syntax_nodes(
@@ -774,80 +974,115 @@ pub(super) fn hydrate_syntax_nodes(
     u32s: &[u32],
     nodes: &[StaticSyntaxNode],
     budget: &mut HydrateBudget,
-) -> Result<(Vec<PropertySyntax>, Vec<usize>), SheetParseError> {
+) -> Result<HydratedTable<PropertySyntax>, SheetParseError> {
     if nodes.len() > MAX_HYDRATED_TREE_NODES {
         return Err(bad_static("static IR syntax table exceeds node budget"));
     }
+    budget.charge_bytes(nodes.len().saturating_mul(PROP_SYNTAX_SIZE))?;
     let mut out: Vec<PropertySyntax> = Vec::with_capacity(nodes.len());
     let mut sizes: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut node_bytes_tbl: Vec<usize> = Vec::with_capacity(nodes.len());
     let mut depths: Vec<u16> = Vec::with_capacity(nodes.len());
 
     for (cur_idx, &node) in nodes.iter().enumerate() {
         let mut size = 1usize;
+        let mut bytes: usize;
         let mut max_depth = 0u16;
         let built = match node {
             StaticSyntaxNode::Universal => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Universal
             }
             StaticSyntaxNode::Length => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Length
             }
             StaticSyntaxNode::Percentage => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Percentage
             }
             StaticSyntaxNode::LengthPercentage => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::LengthPercentage
             }
             StaticSyntaxNode::Color => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Color
             }
             StaticSyntaxNode::Number => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Number
             }
             StaticSyntaxNode::Integer => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Integer
             }
             StaticSyntaxNode::Angle => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Angle
             }
             StaticSyntaxNode::Time => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Time
             }
             StaticSyntaxNode::Resolution => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Resolution
             }
             StaticSyntaxNode::CustomIdent => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::CustomIdent
             }
             StaticSyntaxNode::StringVal => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::StringVal
             }
             StaticSyntaxNode::Url => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Url
             }
             StaticSyntaxNode::Image => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Image
             }
             StaticSyntaxNode::TransformFunction => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::TransformFunction
             }
             StaticSyntaxNode::TransformList => {
+                bytes = PROP_SYNTAX_SIZE;
                 budget.charge_nodes(1)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::TransformList
             }
             StaticSyntaxNode::Ident(s) => {
@@ -867,31 +1102,44 @@ pub(super) fn hydrate_syntax_nodes(
                 {
                     return Err(bad_static("invalid @property syntax Ident in static IR"));
                 }
+                bytes = PROP_SYNTAX_SIZE.saturating_add(txt.len());
                 budget.charge_nodes(1)?;
-                PropertySyntax::Ident(budget.charge_str(txt)?)
+                budget.charge_bytes(bytes)?;
+                PropertySyntax::Ident(txt.to_owned())
             }
             StaticSyntaxNode::Union(s, len) => {
                 let ids = u32_slice(u32s, s, len)?;
-                if ids.is_empty() {
-                    return Err(bad_static("empty @property syntax Union in static IR"));
+                if ids.len() < 2 {
+                    return Err(bad_static(
+                        "@property syntax Union requires at least two branches in static IR",
+                    ));
                 }
+                bytes = PROP_SYNTAX_SIZE;
                 for &id in ids {
                     let i = id as usize;
                     if i >= cur_idx {
                         return Err(bad_static("non-post-order syntax union in static IR"));
                     }
-                    if matches!(out[i], PropertySyntax::Universal) {
-                        return Err(bad_static("Universal syntax cannot appear in Union"));
+                    if matches!(out[i], PropertySyntax::Universal | PropertySyntax::Union(_)) {
+                        return Err(bad_static(
+                            "Universal or nested Union syntax cannot appear in Union",
+                        ));
                     }
-                    size = size.saturating_add(sizes[i]);
+                    size = size
+                        .checked_add(sizes[i])
+                        .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                    bytes = bytes
+                        .checked_add(node_bytes_tbl[i])
+                        .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                     budget.preview_nodes_fit(size)?;
+                    budget.preview_bytes_fit(bytes)?;
                     max_depth = max_depth.max(depths[i]);
                 }
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR syntax depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 let mut items = Vec::with_capacity(ids.len());
                 for &id in ids {
                     items.push(out[id as usize].clone());
@@ -912,23 +1160,28 @@ pub(super) fn hydrate_syntax_nodes(
                 ) {
                     return Err(bad_static("invalid @property syntax multiplier target"));
                 }
-                size = size.saturating_add(sizes[i]);
+                size = size
+                    .checked_add(sizes[i])
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                bytes = PROP_SYNTAX_SIZE
+                    .checked_add(node_bytes_tbl[i])
+                    .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
                 max_depth = max_depth.max(depths[i]);
-                let depth = max_depth.saturating_add(1);
-                if depth > MAX_HYDRATED_DEPTH {
+                if max_depth.saturating_add(1) > MAX_HYDRATED_DEPTH {
                     return Err(bad_static("static IR syntax depth exceeds limit"));
                 }
                 budget.charge_nodes(size)?;
+                budget.charge_bytes(bytes)?;
                 PropertySyntax::Multiplier(
                     Box::new(out[i].clone()),
                     if is_comma { '#' } else { '+' },
                 )
             }
         };
-        let depth = max_depth.saturating_add(1);
         out.push(built);
         sizes.push(size);
-        depths.push(depth);
+        node_bytes_tbl.push(bytes);
+        depths.push(max_depth.saturating_add(1));
     }
-    Ok((out, sizes))
+    Ok((out, sizes, node_bytes_tbl))
 }

@@ -757,6 +757,26 @@ pub(crate) fn try_escape_css_string_literal_bounded(s: &str, max_bytes: usize) -
     Some(out)
 }
 
+/// 转义任意文本为合法 CSS 双引号字符串字面量（按 CSSOM 字符串序列化转义全部 ASCII 控制字符、`\`、`"` 与 `\0`）。
+pub(crate) fn escape_css_string_literal(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\0' => out.push_str("\\fffd "),
+            '\x01'..='\x1F' | '\x7F' => {
+                let _ = write!(out, "\\{:x} ", ch as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 pub(crate) fn find_matching_paren(tokens: &[SpannedToken], func_idx: usize) -> Option<usize> {
     let mut depth = 1usize;
     let mut i = func_idx + 1;
@@ -1217,8 +1237,67 @@ pub(crate) fn substitute_resolved_vars_with_attrs(
     Ok(StandardSubOutcome::Value(writer.into_substituted()))
 }
 
-/// 迭代式 Tarjan SCC 算法：复用无条件共享实现。
-pub(crate) use super::sort_util::tarjan_cyclic_nodes;
+/// 迭代式 Tarjan SCC 算法：返回有向邻接表中全部属于长度 >= 2 强连通分量或含自环的顶点下标。
+pub(crate) fn tarjan_cyclic_nodes(adj: &[Vec<usize>]) -> Vec<usize> {
+    let n = adj.len();
+    let mut disc = vec![usize::MAX; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut timer = 0usize;
+    let mut cyclic = Vec::new();
+
+    for start in 0..n {
+        if disc[start] != usize::MAX {
+            continue;
+        }
+        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        disc[start] = timer;
+        low[start] = timer;
+        timer += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+
+        while let Some((u, edge_idx)) = call_stack.last_mut() {
+            let u_val = *u;
+            if *edge_idx < adj[u_val].len() {
+                let v = adj[u_val][*edge_idx];
+                *edge_idx += 1;
+                if disc[v] == usize::MAX {
+                    disc[v] = timer;
+                    low[v] = timer;
+                    timer += 1;
+                    tarjan_stack.push(v);
+                    on_stack[v] = true;
+                    call_stack.push((v, 0));
+                } else if on_stack[v] {
+                    low[u_val] = low[u_val].min(disc[v]);
+                }
+            } else {
+                if low[u_val] == disc[u_val] {
+                    let mut scc = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == u_val {
+                            break;
+                        }
+                    }
+                    let is_cycle =
+                        scc.len() >= 2 || (scc.len() == 1 && adj[scc[0]].contains(&scc[0]));
+                    if is_cycle {
+                        cyclic.extend(scc);
+                    }
+                }
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[u_val]);
+                }
+            }
+        }
+    }
+    cyclic
+}
 
 pub(super) type WinningVarRaw = (String, Vec<CustomPropId>, Option<CascadeKey>, CascadeKey);
 

@@ -1,6 +1,6 @@
 //! 从单源数据表 `data/lucide.tsv` 生成 `BuiltinIcon` 枚举，并在构建期将框架内置
 //! preflight / intrinsic / fallback `@keyframes` 样式表经 `CapabilityMatrix::CURRENT`
-//! 预编译为确定性类型化静态 IR（`StaticSheet`），使运行期 `zenui-render` 零 CSS 解析器依赖。
+//! 预编译为确定性类型化静态 IR（`StaticSheet`），使运行期 `zenui-render` 零样式表解析器依赖。
 
 use std::collections::BTreeSet;
 use std::env;

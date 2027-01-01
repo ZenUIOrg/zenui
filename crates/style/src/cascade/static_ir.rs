@@ -5,7 +5,7 @@
 //!   在宿主编译期直接发射平坦后序数组构成的 `const StaticSheet` / `StaticInlineDecls`；
 //! - 封闭枚举在 Rust 类型系统层面排除了 `@layer`、`@supports`、`@container style(...)`、
 //!   CSS Nesting `&` 与全部 `FULL_CASCADE` 专属选择器/媒体特征；
-//! - 与内部水合管线配合实现零 `zenui-css-value-parse`、零调用栈递归、
+//! - 与内部水合管线配合实现零样式表解析（`zenui-css-parse`）、零调用栈递归、
 //!   两阶段三池原子水合。
 
 use std::hash::{Hash, Hasher};
@@ -902,8 +902,6 @@ pub struct StaticPropRule {
     pub inherits: bool,
     /// 可选初始值文本在 `strings` 中的下标（`NONE_U32` 为 `None`）。
     pub initial_raw: u32,
-    /// 可选预解析初始值在 `val_nodes` 中的下标（`NONE_U32` 为 `None`）。
-    pub initial_val: u32,
     /// 条件切片起始偏移（`conditions`）。
     pub cond_start: u32,
     /// 条件数量。
@@ -938,15 +936,13 @@ pub struct StaticKeyframe {
     pub cond_len: u32,
 }
 
-/// 静态 `@theme default` 条目（携带编译期预解析 `val_nodes` 下标）。
+/// 静态 `@theme default` 条目。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StaticThemeDefault {
     /// 自定义属性在 `custom_props` 中的下标。
     pub custom_idx: u32,
     /// 原始值文本在 `strings` 中的下标。
     pub raw: u32,
-    /// 可选预解析值在 `val_nodes` 中的下标（`NONE_U32` 为 `None`）。
-    pub val: u32,
 }
 
 /// 静态已编译样式表（`const` 构造、零解析水合、类型系统封闭不可伪造）。

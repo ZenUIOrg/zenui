@@ -13,12 +13,9 @@ use std::sync::Arc;
 use zenui_css_value_parse::at_rule::{
     MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET, render_tokens_raw,
 };
-use zenui_css_value_parse::lexer::{CssToken, SpannedToken, tokenize};
 use zenui_css_value_parse::parser::{LayerOrderDecl, RuleCondition};
 use zenui_css_value_parse::selector::{PseudoClass, SelectorList, SimpleSelector};
-use zenui_css_value_parse::value::{
-    CssValue, ListSeparator, parse_value_tokens, validate_declaration_value_tokens,
-};
+use zenui_css_value_parse::value::CssValue;
 
 use super::InlineDecl;
 use super::blob_codec::{
@@ -34,6 +31,10 @@ use super::property::{
     PropertyId, StandardProperty,
 };
 use super::property_syntax::is_valid_full_cascade_property_parts;
+use super::raw_ast_verify::{
+    check_tokens_match_css_value, tokenize_and_validate_custom_raw,
+    validate_canonical_css_raw_matches_value,
+};
 use super::sheet::{
     CompiledPropertyRule, CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef,
     KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError, next_sheet_identity_id,
@@ -45,7 +46,6 @@ use super::sheet_descendant::{
 use super::value::{
     CompactColor, Decl, DeclInternError, F32Bits, MAX_INTERNED_VALUE_BYTES, MAX_INTERNED_VALUES,
     NamedColorId, PoolValueTag, StagedBlobPoolEntry, Value, ValuePoolId,
-    parse_custom_css_wide_keyword_tokens,
 };
 use super::viewport_deps::extract_sheet_viewport_media_deps;
 
@@ -145,80 +145,6 @@ pub(super) fn opt_str_at<'a>(
     }
 }
 
-/// 单次词法化并校验自定义属性原文：
-/// 必须至少包含一个非空白记号（允许 `U+00A0` 等非 ASCII 标识符、拒绝 `""`/`"   "`/`"/*c*/"`），
-/// 不能为已折叠为内联 `Value::Wide` 的 CSS 全局关键字，且满足 `<declaration-value>` 语法。
-fn tokenize_and_validate_custom_raw(raw: &str) -> Result<Vec<SpannedToken>, SheetParseError> {
-    let tokens = tokenize(raw)
-        .map_err(|_| bad("invalid custom property raw value syntax in compiled style blob"))?;
-    if !tokens
-        .iter()
-        .any(|tok| !matches!(tok.token, CssToken::Whitespace))
-    {
-        return Err(bad(
-            "empty custom property must use inline Value::Empty in compiled style blob",
-        ));
-    }
-    if parse_custom_css_wide_keyword_tokens(&tokens).is_some() {
-        return Err(bad(
-            "CSS-wide keyword custom property must use inline Value::Wide in compiled style blob",
-        ));
-    }
-    validate_declaration_value_tokens(&tokens, 0, true)
-        .map_err(|_| bad("invalid custom property raw value syntax in compiled style blob"))?;
-    Ok(tokens)
-}
-
-/// 校验已词法化的规范池原文与线载 `CssValue` AST 语义严格一致，防止伪造载荷令
-/// `direct_var`/AST 快路径与原文替换路径出现分叉。
-fn check_tokens_match_css_value(
-    raw: &str,
-    tokens: &[SpannedToken],
-    value: &CssValue,
-    allow_empty_comma_raw_tokens: bool,
-) -> Result<(), SheetParseError> {
-    let matches = match parse_value_tokens(tokens) {
-        Ok(parsed) => {
-            parsed == *value
-                || (allow_empty_comma_raw_tokens
-                    && matches!(
-                        (&parsed, value),
-                        (
-                            CssValue::List {
-                                separator: ListSeparator::Comma,
-                                items,
-                            },
-                            CssValue::RawTokens(raw_s),
-                        ) if items.iter().any(|i| matches!(i, CssValue::Empty)) && raw_s == raw
-                    ))
-        }
-        Err(_) => matches!(value, CssValue::RawTokens(raw_s) if raw_s == raw),
-    };
-    if !matches {
-        return Err(bad(
-            "pooled raw text disagrees with decoded CssValue AST in compiled style blob",
-        ));
-    }
-    Ok(())
-}
-
-/// 单次词法化并校验标准属性池项携带的规范原文 `raw` 与线载 `CssValue` AST 完全一致。
-fn validate_canonical_css_raw_matches_value(
-    raw: &str,
-    value: &CssValue,
-) -> Result<(), SheetParseError> {
-    let tokens = tokenize(raw)
-        .map_err(|_| bad("invalid pooled declaration raw text syntax in compiled style blob"))?;
-    validate_declaration_value_tokens(&tokens, 0, true)
-        .map_err(|_| bad("invalid pooled declaration raw text syntax in compiled style blob"))?;
-    if render_tokens_raw(&tokens) != raw {
-        return Err(bad(
-            "non-canonical pooled declaration raw text in compiled style blob",
-        ));
-    }
-    check_tokens_match_css_value(raw, &tokens, value, true)
-}
-
 fn validate_layer_name(name: &str) -> Result<(), SheetParseError> {
     if name.is_empty()
         || name.len() > zenui_css_value_parse::at_rule::MAX_LAYER_NAME_BYTES.saturating_mul(4)
@@ -289,20 +215,11 @@ fn is_canonical_scope_selector(list: &SelectorList) -> bool {
 
 /// 从 `ZCS1` 编译期二进制载荷零解析水合 [`CompiledSheet`]（两阶段事务提交，失败零池污染）。
 ///
-/// 启用 `runtime-css` 特性时，通用往返入口允许解码 `FULL_CASCADE` 载荷（`checked_current = false`）与
-/// Tailwind 下沉载荷；默认静态构建（未启用 `runtime-css`）强制要求 `checked_current == true`，
-/// 非 `CURRENT` 载荷返回 [`SheetParseError::UnsupportedInput`]。宏展开的 `CURRENT` 专用入口
-/// （[`super::Sheet::scope_compiled_blob`]、[`super::Sheet::interned_compiled_blob`]）始终要求
-/// `checked_current == true`。
+/// 通用往返入口允许解码 `FULL_CASCADE` 载荷（`checked_current = false`）与 Tailwind 下沉载荷；
+/// 宏展开的 `CURRENT` 专用入口（[`super::Sheet::scope_compiled_blob`]、
+/// [`super::Sheet::interned_compiled_blob`]）始终要求 `checked_current == true`。
 pub fn decode_compiled_sheet(bytes: &[u8]) -> Result<CompiledSheet, SheetParseError> {
-    #[cfg(feature = "runtime-css")]
-    {
-        decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered, false)
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered, true)
-    }
+    decode_compiled_sheet_with_mode(bytes, SelectorCheckMode::Lowered, false)
 }
 
 /// 按指定 [`SelectorCheckMode`] 与 `require_current` 策略从 `ZCS1` 载荷水合 [`CompiledSheet`]。
@@ -326,20 +243,10 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         return Err(bad("unknown sheet flag bits in compiled style blob"));
     }
     let checked_current = (sheet_flags & 1) != 0;
-    if !checked_current {
-        #[cfg(not(feature = "runtime-css"))]
-        {
-            let _ = require_current;
-            return Err(SheetParseError::UnsupportedInput(
-                "decoding non-CURRENT compiled style sheet blobs requires the `runtime-css` feature",
-            ));
-        }
-        #[cfg(feature = "runtime-css")]
-        if require_current {
-            return Err(bad(
-                "compiled style sheet blob for CURRENT entry point is missing checked_current flag",
-            ));
-        }
+    if !checked_current && require_current {
+        return Err(bad(
+            "compiled style sheet blob for CURRENT entry point is missing checked_current flag",
+        ));
     }
     let header_caps = CapabilityFlags::from_bits(r.read_u32()?)
         .ok_or_else(|| bad("unknown capability flag bits in compiled style sheet blob"))?;
@@ -578,7 +485,6 @@ pub(crate) fn decode_compiled_sheet_with_mode(
                 inherits: sp.inherits,
                 initial_value: sp.initial_value,
             },
-            initial_value_ast: None,
             conditions: sp.conditions,
             layer: sp.layer,
         })
@@ -631,7 +537,6 @@ pub(crate) fn decode_compiled_sheet_with_mode(
             checked_current,
             required_caps: header_caps,
             theme_defaults,
-            theme_defaults_ast: Arc::from([]),
             deps: meta.deps,
             targets_descendants: meta.targets_descendants,
             descendant_has_container_queries: meta.descendant_has_container_queries,
@@ -645,14 +550,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
 
 /// 从 `ZCI1` 编译期二进制载荷水合 [`InlineDecl`] 切片（两阶段事务提交，失败零池污染）。
 pub fn decode_inline_decls(bytes: &[u8]) -> Result<Vec<InlineDecl>, SheetParseError> {
-    #[cfg(feature = "runtime-css")]
-    {
-        decode_inline_decls_checked(bytes, false)
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        decode_inline_decls_checked(bytes, true)
-    }
+    decode_inline_decls_checked(bytes, false)
 }
 
 /// 按 `require_current` 策略从 `ZCI1` 载荷水合 [`InlineDecl`] 切片。
@@ -685,20 +583,10 @@ pub(crate) fn decode_inline_decls_checked(
     let mut staged = Vec::with_capacity(decl_count);
     for _ in 0..decl_count {
         let checked_current = r.read_bool()?;
-        if !checked_current {
-            #[cfg(not(feature = "runtime-css"))]
-            {
-                let _ = require_current;
-                return Err(SheetParseError::UnsupportedInput(
-                    "decoding non-CURRENT compiled inline blobs requires the `runtime-css` feature",
-                ));
-            }
-            #[cfg(feature = "runtime-css")]
-            if require_current {
-                return Err(bad(
-                    "compiled inline style blob for CURRENT entry point is missing checked_current flag",
-                ));
-            }
+        if !checked_current && require_current {
+            return Err(bad(
+                "compiled inline style blob for CURRENT entry point is missing checked_current flag",
+            ));
         }
         let decl = read_staged_decl(&mut r, &pool_entries, &mut used_custom, &mut used_pool)?;
         staged.push((checked_current, decl));
@@ -822,8 +710,7 @@ fn read_pool_table(
                 }
                 let value = read_css_value(r, strings, raw.is_none())?;
                 if let Some(raw_str) = raw {
-                    r.check_css_tokenize_transient(raw_str, true, 3)?;
-                    validate_canonical_css_raw_matches_value(raw_str, &value)?;
+                    validate_canonical_css_raw_matches_value(r, raw_str, &value)?;
                 }
                 let entry = StagedBlobPoolEntry::prepare_css(value, raw)?;
                 if raw.is_none() && entry.has_var_or_attr() {

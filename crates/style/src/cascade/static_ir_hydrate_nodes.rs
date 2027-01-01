@@ -1,25 +1,46 @@
 //! 类型化静态级联 IR（`ZCT1`）值与 `calc` 联合迭代水合器及公共前置预算器。
 //!
 //! 全部构建器严格执行**先计费后分配**：在任何 `Vec::with_capacity` 或子 AST `.clone()` 之前先检查
-//! 累计节点预算（`MAX_HYDRATED_TREE_NODES`）、累计字节预算（`MAX_HYDRATED_BYTES`）与嵌套深度
-//! （`MAX_HYDRATED_DEPTH`），并使用 O(depth) 切片游标栈阻断 DAG 指数放大与宽树误拒。
+//! 累计节点预算（`MAX_HYDRATED_TREE_NODES`）、累计子树堆字节预算（`MAX_HYDRATED_BYTES`）与嵌套深度
+//! （`MAX_HYDRATED_DEPTH` / `MAX_SINGLE_CALC_DEPTH` / `MAX_SINGLE_CALC_OPS`），
+//! 并复用 `raw_ast_verify` 单一真值源校验 `var()` 回退原文与 `attr()` 原始记号，
+//! 彻底阻断 DAG 字节放大 OOM 与原文/AST 伪造。
 
 use zenui_css_ir::value::{
-    CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, ListSeparator, SystemColor, Unit,
-    named_color_by_index,
+    CalcExpr, ColorMixStop, CssColor, CssValue, ListSeparator, MAX_CALC_OPS, MAX_VALUE_DEPTH,
+    SystemColor, Unit,
 };
+use zenui_css_value_parse::value::{lookup_named_color, named_color_by_index, parse_hex_color};
+
+#[path = "static_ir_hydrate_calc.rs"]
+mod calc;
+use calc::build_one_calc;
 
 use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId};
+use super::raw_ast_verify::{
+    DecodeByteBudget, validate_attr_raw_tokens, validate_var_fallback_raw,
+};
 use super::sheet::SheetParseError;
 use super::static_ir::{NONE_U32, StaticCalc, StaticHueMethod, StaticUnit, StaticVal};
-use super::value::DeclInternError;
+use super::value::{DeclInternError, MAX_INTERNED_VALUE_BYTES};
 
-/// 静态 IR 水合展开的 AST 嵌套深度上限（阻断伪造超深树）。
+/// 静态 IR 水合展开的 `CssValue`/选择器/条件嵌套深度上限（阻断伪造超深树）。
 pub(super) const MAX_HYDRATED_DEPTH: u16 = 64;
+/// 单个连续 `calc()` 表达式允许的最大 AST 深度（对齐 `blob_codec::MAX_SINGLE_CALC_DEPTH`）。
+const MAX_SINGLE_CALC_DEPTH: u16 = (MAX_VALUE_DEPTH + MAX_CALC_OPS) as u16;
+/// 单个连续 `calc()` 表达式允许的最大运算符总数（对齐 `zenui-css-ir::MAX_CALC_OPS`）。
+const MAX_SINGLE_CALC_OPS: usize = MAX_CALC_OPS;
+/// `min()` / `max()` / `MathFn` 参数个数上限（与解析器保持一致）。
+const MAX_MATH_FN_ARGS: usize = 64;
+/// 联合 DFS 显式工作栈上限（覆盖 `Val` 与 `Calc` 合法交错最深路径）。
+const MAX_DFS_STACK_DEPTH: usize = MAX_HYDRATED_DEPTH as usize + MAX_SINGLE_CALC_DEPTH as usize + 4;
 /// 单张静态样式表/内联批水合展开后的累计 AST 节点预算（阻断 DAG 指数放大炸弹）。
 pub(super) const MAX_HYDRATED_TREE_NODES: usize = 65_536;
 /// 单张静态样式表/内联批水合展开后的累计堆字节预算（对齐 `BlobReader` 的 64 MiB 上限）。
 pub(super) const MAX_HYDRATED_BYTES: usize = 64 * 1024 * 1024;
+
+const CSS_VAL_SIZE: usize = std::mem::size_of::<CssValue>();
+const COLOR_MIX_STOP_SIZE: usize = std::mem::size_of::<ColorMixStop>();
 
 /// 静态 IR 水合期的节点与字节双维度前置预算器。
 #[derive(Default)]
@@ -28,9 +49,22 @@ pub(super) struct HydrateBudget {
     bytes: usize,
 }
 
+impl DecodeByteBudget for HydrateBudget {
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), SheetParseError> {
+        HydrateBudget::charge_bytes(self, bytes)
+    }
+
+    fn check_transient_bytes(&self, bytes: usize) -> Result<(), SheetParseError> {
+        HydrateBudget::check_transient_bytes(self, bytes)
+    }
+}
+
 impl HydrateBudget {
     pub(super) fn charge_nodes(&mut self, count: usize) -> Result<(), SheetParseError> {
-        let next = self.nodes.saturating_add(count);
+        let next = self
+            .nodes
+            .checked_add(count)
+            .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
         if next > MAX_HYDRATED_TREE_NODES {
             return Err(bad_static("static IR hydrated AST node budget exceeded"));
         }
@@ -39,7 +73,10 @@ impl HydrateBudget {
     }
 
     pub(super) fn charge_bytes(&mut self, count: usize) -> Result<(), SheetParseError> {
-        let next = self.bytes.saturating_add(count);
+        let next = self
+            .bytes
+            .checked_add(count)
+            .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
         if next > MAX_HYDRATED_BYTES {
             return Err(bad_static("static IR hydrated byte budget exceeded"));
         }
@@ -47,16 +84,48 @@ impl HydrateBudget {
         Ok(())
     }
 
+    pub(super) fn check_transient_bytes(&self, extra: usize) -> Result<(), SheetParseError> {
+        let peak = self
+            .bytes
+            .checked_add(extra)
+            .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
+        if peak > MAX_HYDRATED_BYTES {
+            return Err(bad_static("static IR hydrated byte budget exceeded"));
+        }
+        Ok(())
+    }
+
+    pub(super) const fn remaining_budget_bytes(&self) -> usize {
+        MAX_HYDRATED_BYTES.saturating_sub(self.bytes)
+    }
+
     pub(super) fn preview_nodes_fit(&self, extra: usize) -> Result<(), SheetParseError> {
-        if self.nodes.saturating_add(extra) > MAX_HYDRATED_TREE_NODES {
+        let next = self
+            .nodes
+            .checked_add(extra)
+            .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+        if next > MAX_HYDRATED_TREE_NODES {
             return Err(bad_static("static IR hydrated AST node budget exceeded"));
         }
         Ok(())
     }
 
-    pub(super) fn charge_str(&mut self, s: &str) -> Result<String, SheetParseError> {
-        self.charge_bytes(s.len())?;
-        Ok(s.to_owned())
+    pub(super) fn preview_bytes_fit(&self, extra: usize) -> Result<(), SheetParseError> {
+        self.check_transient_bytes(extra)
+    }
+
+    /// 在向 Phase 1 哈希表/哈希集插入新键前按 `hashbrown` 翻倍扩容策略保守预扣桶内存。
+    pub(super) fn charge_hash_growth<T>(
+        &mut self,
+        len: usize,
+        cap: usize,
+    ) -> Result<(), SheetParseError> {
+        if len >= cap {
+            let add_buckets = if cap == 0 { 8 } else { cap.saturating_mul(2) };
+            let bytes = add_buckets.saturating_mul(std::mem::size_of::<T>().saturating_add(2));
+            self.charge_bytes(bytes)?;
+        }
+        Ok(())
     }
 }
 
@@ -101,12 +170,28 @@ pub(super) fn u32_slice(u32s: &[u32], start: u32, len: u32) -> Result<&[u32], Sh
         .ok_or_else(|| bad_static("static IR u32 slice out of bounds"))
 }
 
-fn hydrate_unit(
+fn validate_unit_spec<'a>(
     unit: StaticUnit,
-    strings: &[&str],
-    budget: &mut HydrateBudget,
-) -> Result<Unit, SheetParseError> {
-    Ok(match unit {
+    strings: &[&'a str],
+) -> Result<(Option<&'a str>, usize), SheetParseError> {
+    match unit {
+        StaticUnit::Other(idx) => {
+            let s = str_at(strings, idx)?;
+            if s.is_empty()
+                || s.len() > MAX_INTERNED_NAME_BYTES
+                || s.bytes().any(|b| b.is_ascii_uppercase())
+                || (s.len() <= 16 && !matches!(Unit::from_css(s), Unit::Other(_)))
+            {
+                return Err(bad_static("invalid custom unit in static IR"));
+            }
+            Ok((Some(s), s.len()))
+        }
+        _ => Ok((None, 0)),
+    }
+}
+
+fn materialize_unit(unit: StaticUnit, custom_str: Option<&str>) -> Unit {
+    match unit {
         StaticUnit::Px => Unit::Px,
         StaticUnit::Pt => Unit::Pt,
         StaticUnit::Rem => Unit::Rem,
@@ -138,25 +223,15 @@ fn hydrate_unit(
         StaticUnit::Cqb => Unit::Cqb,
         StaticUnit::Cqmin => Unit::Cqmin,
         StaticUnit::Cqmax => Unit::Cqmax,
-        StaticUnit::Other(idx) => {
-            let s = str_at(strings, idx)?;
-            if s.is_empty()
-                || s.len() > MAX_INTERNED_NAME_BYTES
-                || s.bytes().any(|b| b.is_ascii_uppercase())
-                || (s.len() <= 16 && !matches!(Unit::from_css(s), Unit::Other(_)))
-            {
-                return Err(bad_static("invalid custom unit in static IR"));
-            }
-            budget.charge_bytes(s.len())?;
-            Unit::Other(s.to_owned())
-        }
-    })
+        StaticUnit::Other(_) => Unit::Other(custom_str.expect("validated").to_owned()),
+    }
 }
 
 pub(super) struct HydratedValues {
     pub(super) vals: Vec<CssValue>,
     pub(super) sizes: Vec<usize>,
-    pub(super) has_raw: Vec<bool>,
+    pub(super) bytes: Vec<usize>,
+    pub(super) has_unescaped_raw: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -341,7 +416,16 @@ fn children_iter_for<'a>(
     }
 }
 
-/// 联合水合平坦 `val_nodes` 与 `calc_nodes`（O(depth) 切片游标 DFS 检环 + 深度上限 + 先计费后分配 DAG 预算 + 深层 `RawTokens` 传播）。
+struct BuiltVal {
+    val: CssValue,
+    size: usize,
+    bytes: usize,
+    depth: u16,
+    has_unescaped_raw: bool,
+}
+
+/// 联合水合平坦 `val_nodes` 与 `calc_nodes`（O(depth) 切片游标 DFS 检环 + 深度/运算符上限 +
+/// 先计费后分配 DAG 节点与子树字节双预算 + 单源 `var()`/`attr()` 校验）。
 pub(super) fn hydrate_values_and_calcs(
     strings: &[&str],
     f64s: &[f64],
@@ -353,12 +437,26 @@ pub(super) fn hydrate_values_and_calcs(
     if val_nodes.len().saturating_add(calc_nodes.len()) > MAX_HYDRATED_TREE_NODES {
         return Err(bad_static("static IR value/calc table exceeds node budget"));
     }
+    let table_overhead = val_nodes
+        .len()
+        .saturating_mul(std::mem::size_of::<Option<CssValue>>())
+        .saturating_add(
+            calc_nodes
+                .len()
+                .saturating_mul(std::mem::size_of::<Option<CalcExpr>>()),
+        );
+    budget.charge_bytes(table_overhead)?;
+
     let mut vals: Vec<Option<CssValue>> = vec![None; val_nodes.len()];
     let mut calcs: Vec<Option<CalcExpr>> = vec![None; calc_nodes.len()];
     let mut val_sizes: Vec<usize> = vec![0; val_nodes.len()];
     let mut calc_sizes: Vec<usize> = vec![0; calc_nodes.len()];
+    let mut val_bytes: Vec<usize> = vec![0; val_nodes.len()];
+    let mut calc_bytes: Vec<usize> = vec![0; calc_nodes.len()];
     let mut val_depths: Vec<u16> = vec![0; val_nodes.len()];
     let mut calc_depths: Vec<u16> = vec![0; calc_nodes.len()];
+    let mut calc_val_depths: Vec<u16> = vec![0; calc_nodes.len()];
+    let mut calc_ops: Vec<usize> = vec![0; calc_nodes.len()];
     let mut val_has_raw: Vec<bool> = vec![false; val_nodes.len()];
     let mut calc_has_raw: Vec<bool> = vec![false; calc_nodes.len()];
 
@@ -399,7 +497,7 @@ pub(super) fn hydrate_values_and_calcs(
                         return Err(bad_static("cyclic static IR value/calc reference"));
                     }
                     if st == 0 {
-                        if stack.len() >= usize::from(MAX_HYDRATED_DEPTH) {
+                        if stack.len() >= MAX_DFS_STACK_DEPTH {
                             return Err(bad_static("static IR value/calc depth exceeds limit"));
                         }
                         match child {
@@ -414,7 +512,7 @@ pub(super) fn hydrate_values_and_calcs(
                     stack.pop();
                     match finished {
                         NodeRef::Val(vi) => {
-                            let (built, size, depth, has_raw) = build_one_val(
+                            let built = build_one_val(
                                 val_nodes[vi],
                                 strings,
                                 f64s,
@@ -423,20 +521,25 @@ pub(super) fn hydrate_values_and_calcs(
                                 &calcs,
                                 &val_sizes,
                                 &calc_sizes,
+                                &val_bytes,
+                                &calc_bytes,
                                 &val_depths,
                                 &calc_depths,
+                                &calc_val_depths,
+                                &calc_ops,
                                 &val_has_raw,
                                 &calc_has_raw,
                                 budget,
                             )?;
-                            vals[vi] = Some(built);
-                            val_sizes[vi] = size;
-                            val_depths[vi] = depth;
-                            val_has_raw[vi] = has_raw;
+                            vals[vi] = Some(built.val);
+                            val_sizes[vi] = built.size;
+                            val_bytes[vi] = built.bytes;
+                            val_depths[vi] = built.depth;
+                            val_has_raw[vi] = built.has_unescaped_raw;
                             val_state[vi] = 2;
                         }
                         NodeRef::Calc(ci) => {
-                            let (built, size, depth, has_raw) = build_one_calc(
+                            let built = build_one_calc(
                                 calc_nodes[ci],
                                 strings,
                                 f64s,
@@ -445,16 +548,23 @@ pub(super) fn hydrate_values_and_calcs(
                                 &calcs,
                                 &val_sizes,
                                 &calc_sizes,
+                                &val_bytes,
+                                &calc_bytes,
                                 &val_depths,
                                 &calc_depths,
+                                &calc_val_depths,
+                                &calc_ops,
                                 &val_has_raw,
                                 &calc_has_raw,
                                 budget,
                             )?;
-                            calcs[ci] = Some(built);
-                            calc_sizes[ci] = size;
-                            calc_depths[ci] = depth;
-                            calc_has_raw[ci] = has_raw;
+                            calcs[ci] = Some(built.calc);
+                            calc_sizes[ci] = built.size;
+                            calc_bytes[ci] = built.bytes;
+                            calc_depths[ci] = built.calc_depth;
+                            calc_val_depths[ci] = built.val_depth;
+                            calc_ops[ci] = built.ops;
+                            calc_has_raw[ci] = built.has_unescaped_raw;
                             calc_state[ci] = 2;
                         }
                     }
@@ -470,19 +580,26 @@ pub(super) fn hydrate_values_and_calcs(
     Ok(HydratedValues {
         vals: out_vals,
         sizes: val_sizes,
-        has_raw: val_has_raw,
+        bytes: val_bytes,
+        has_unescaped_raw: val_has_raw,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn precheck_val_children(
     ids: &[u32],
     allow_none: bool,
+    base_bytes: usize,
     val_sizes: &[usize],
+    val_bytes: &[usize],
     val_depths: &[u16],
     val_has_raw: &[bool],
     budget: &HydrateBudget,
-) -> Result<(usize, u16, bool), SheetParseError> {
+) -> Result<(usize, usize, u16, bool), SheetParseError> {
     let mut size = 1usize;
+    let mut bytes = base_bytes;
+    budget.preview_nodes_fit(size)?;
+    budget.preview_bytes_fit(bytes)?;
     let mut max_depth = 0u16;
     let mut has_raw = false;
     for &id in ids {
@@ -493,8 +610,14 @@ fn precheck_val_children(
         if i >= val_sizes.len() {
             return Err(bad_static("missing child val in static IR"));
         }
-        size = size.saturating_add(val_sizes[i]);
+        size = size
+            .checked_add(val_sizes[i])
+            .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+        bytes = bytes
+            .checked_add(val_bytes[i])
+            .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
         budget.preview_nodes_fit(size)?;
+        budget.preview_bytes_fit(bytes)?;
         max_depth = max_depth.max(val_depths[i]);
         has_raw |= val_has_raw[i];
     }
@@ -502,7 +625,7 @@ fn precheck_val_children(
     if depth > MAX_HYDRATED_DEPTH {
         return Err(bad_static("static IR value depth exceeds limit"));
     }
-    Ok((size, depth, has_raw))
+    Ok((size, bytes, depth, has_raw))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -515,12 +638,16 @@ fn build_one_val(
     calcs: &[Option<CalcExpr>],
     val_sizes: &[usize],
     calc_sizes: &[usize],
+    val_bytes: &[usize],
+    calc_bytes: &[usize],
     val_depths: &[u16],
     calc_depths: &[u16],
+    calc_val_depths: &[u16],
+    calc_ops: &[usize],
     val_has_raw: &[bool],
     calc_has_raw: &[bool],
     budget: &mut HydrateBudget,
-) -> Result<(CssValue, usize, u16, bool), SheetParseError> {
+) -> Result<BuiltVal, SheetParseError> {
     let clone_val = |idx: u32| -> Result<CssValue, SheetParseError> {
         vals.get(idx as usize)
             .and_then(|v| v.clone())
@@ -530,111 +657,212 @@ fn build_one_val(
     match node {
         StaticVal::Empty => {
             budget.charge_nodes(1)?;
-            Ok((CssValue::Empty, 1, 1, false))
+            budget.charge_bytes(CSS_VAL_SIZE)?;
+            Ok(BuiltVal {
+                val: CssValue::Empty,
+                size: 1,
+                bytes: CSS_VAL_SIZE,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Wide(kw) => {
             budget.charge_nodes(1)?;
-            Ok((CssValue::Wide(kw.to_css()), 1, 1, false))
+            budget.charge_bytes(CSS_VAL_SIZE)?;
+            Ok(BuiltVal {
+                val: CssValue::Wide(kw.to_css()),
+                size: 1,
+                bytes: CSS_VAL_SIZE,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Ident(s) => {
             let txt = str_at(strings, s)?;
             if txt.is_empty() {
                 return Err(bad_static("empty Ident in static IR"));
             }
+            if txt.len() <= 32 {
+                let lower = txt.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "initial"
+                        | "inherit"
+                        | "unset"
+                        | "revert"
+                        | "revert-layer"
+                        | "currentcolor"
+                        | "-webkit-link"
+                        | "-webkit-activelink"
+                ) || SystemColor::from_css(&lower).is_some()
+                    || lookup_named_color(&lower).is_some()
+                {
+                    return Err(bad_static(
+                        "non-canonical keyword or color encoded as Ident in static IR",
+                    ));
+                }
+            }
+            let bytes = CSS_VAL_SIZE.saturating_add(txt.len());
             budget.charge_nodes(1)?;
-            Ok((CssValue::Ident(budget.charge_str(txt)?), 1, 1, false))
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::Ident(txt.to_owned()),
+                size: 1,
+                bytes,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Str(s) => {
             let txt = str_at(strings, s)?;
+            let bytes = CSS_VAL_SIZE.saturating_add(txt.len());
             budget.charge_nodes(1)?;
-            Ok((CssValue::String(budget.charge_str(txt)?), 1, 1, false))
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::String(txt.to_owned()),
+                size: 1,
+                bytes,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Num(fi) => {
+            let v = f64_at(f64s, fi)?;
             budget.charge_nodes(1)?;
-            Ok((CssValue::Number(f64_at(f64s, fi)?), 1, 1, false))
+            budget.charge_bytes(CSS_VAL_SIZE)?;
+            Ok(BuiltVal {
+                val: CssValue::Number(v),
+                size: 1,
+                bytes: CSS_VAL_SIZE,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Pct(fi) => {
+            let v = f64_at(f64s, fi)?;
             budget.charge_nodes(1)?;
-            Ok((CssValue::Percentage(f64_at(f64s, fi)?), 1, 1, false))
+            budget.charge_bytes(CSS_VAL_SIZE)?;
+            Ok(BuiltVal {
+                val: CssValue::Percentage(v),
+                size: 1,
+                bytes: CSS_VAL_SIZE,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Dim(fi, unit) => {
-            budget.charge_nodes(1)?;
             let value = f64_at(f64s, fi)?;
-            let unit = hydrate_unit(unit, strings, budget)?;
-            Ok((CssValue::Dimension { value, unit }, 1, 1, false))
+            let (custom_str, unit_bytes) = validate_unit_spec(unit, strings)?;
+            let bytes = CSS_VAL_SIZE.saturating_add(unit_bytes);
+            budget.charge_nodes(1)?;
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::Dimension {
+                    value,
+                    unit: materialize_unit(unit, custom_str),
+                },
+                size: 1,
+                bytes,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::ColorHex(rgba) => {
             budget.charge_nodes(1)?;
-            Ok((CssValue::Color(CssColor::Hex(rgba)), 1, 1, false))
+            budget.charge_bytes(CSS_VAL_SIZE)?;
+            Ok(BuiltVal {
+                val: CssValue::Color(CssColor::Hex(rgba)),
+                size: 1,
+                bytes: CSS_VAL_SIZE,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::ColorNamed(idx, raw_idx) => {
             let (name, rgba) = named_color_by_index(idx)
                 .ok_or_else(|| bad_static("invalid named color index in static IR"))?;
-            let raw = match opt_str_at(strings, raw_idx)? {
-                None => None,
-                Some(r) => {
-                    if !r.eq_ignore_ascii_case(name) || r == name {
-                        return Err(bad_static("mismatched ColorNamed raw string in static IR"));
-                    }
-                    budget.charge_bytes(r.len())?;
-                    Some(Box::<str>::from(r))
-                }
-            };
+            let raw_opt = opt_str_at(strings, raw_idx)?;
+            if let Some(r) = raw_opt
+                && (!r.eq_ignore_ascii_case(name) || r == name)
+            {
+                return Err(bad_static("mismatched ColorNamed raw string in static IR"));
+            }
+            let bytes = CSS_VAL_SIZE.saturating_add(raw_opt.map_or(0, str::len));
             budget.charge_nodes(1)?;
-            Ok((
-                CssValue::Color(CssColor::Named { name, rgba, raw }),
-                1,
-                1,
-                false,
-            ))
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::Color(CssColor::Named {
+                    name,
+                    rgba,
+                    raw: raw_opt.map(Box::<str>::from),
+                }),
+                size: 1,
+                bytes,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::ColorCurrent(raw_idx) => {
-            let raw = match opt_str_at(strings, raw_idx)? {
-                None => None,
-                Some(r) => {
-                    if !r.eq_ignore_ascii_case("currentcolor") || r == "currentcolor" {
-                        return Err(bad_static(
-                            "mismatched ColorCurrent raw string in static IR",
-                        ));
-                    }
-                    budget.charge_bytes(r.len())?;
-                    Some(Box::<str>::from(r))
-                }
-            };
+            let raw_opt = opt_str_at(strings, raw_idx)?;
+            if let Some(r) = raw_opt
+                && (!r.eq_ignore_ascii_case("currentcolor") || r == "currentcolor")
+            {
+                return Err(bad_static(
+                    "mismatched ColorCurrent raw string in static IR",
+                ));
+            }
+            let bytes = CSS_VAL_SIZE.saturating_add(raw_opt.map_or(0, str::len));
             budget.charge_nodes(1)?;
-            Ok((CssValue::Color(CssColor::CurrentColor(raw)), 1, 1, false))
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::Color(CssColor::CurrentColor(raw_opt.map(Box::<str>::from))),
+                size: 1,
+                bytes,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::ColorSystem(sys, raw_idx) => {
             let css_sys = sys.to_css();
-            let raw = match opt_str_at(strings, raw_idx)? {
-                None => None,
-                Some(r) => {
-                    if SystemColor::from_css(r) != Some(css_sys) || r == css_sys.canonical_lower() {
-                        return Err(bad_static("mismatched ColorSystem raw string in static IR"));
-                    }
-                    budget.charge_bytes(r.len())?;
-                    Some(Box::<str>::from(r))
-                }
-            };
+            let raw_opt = opt_str_at(strings, raw_idx)?;
+            if let Some(r) = raw_opt
+                && (r.len() > 32
+                    || r == css_sys.canonical_lower()
+                    || SystemColor::from_css(&r.to_ascii_lowercase()) != Some(css_sys))
+            {
+                return Err(bad_static("mismatched ColorSystem raw string in static IR"));
+            }
+            let bytes = CSS_VAL_SIZE.saturating_add(raw_opt.map_or(0, str::len));
             budget.charge_nodes(1)?;
-            Ok((
-                CssValue::Color(CssColor::System {
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::Color(CssColor::System {
                     color: css_sys,
-                    raw,
+                    raw: raw_opt.map(Box::<str>::from),
                 }),
-                1,
-                1,
-                false,
-            ))
+                size: 1,
+                bytes,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::ColorRgb(s) => {
             let p = u32_slice(u32s, s, 4)?;
             if p[0] == NONE_U32 || p[1] == NONE_U32 || p[2] == NONE_U32 {
                 return Err(bad_static("missing rgb channel in static IR"));
             }
-            let (size, depth, has_raw) =
-                precheck_val_children(p, true, val_sizes, val_depths, val_has_raw, budget)?;
+            let (size, bytes, depth, has_raw) = precheck_val_children(
+                p,
+                true,
+                CSS_VAL_SIZE,
+                val_sizes,
+                val_bytes,
+                val_depths,
+                val_has_raw,
+                budget,
+            )?;
             budget.charge_nodes(size)?;
+            budget.charge_bytes(bytes)?;
             let r = Box::new(clone_val(p[0])?);
             let g = Box::new(clone_val(p[1])?);
             let b = Box::new(clone_val(p[2])?);
@@ -643,21 +871,31 @@ fn build_one_val(
             } else {
                 Some(Box::new(clone_val(p[3])?))
             };
-            Ok((
-                CssValue::Color(CssColor::Rgb { r, g, b, alpha }),
+            Ok(BuiltVal {
+                val: CssValue::Color(CssColor::Rgb { r, g, b, alpha }),
                 size,
+                bytes,
                 depth,
-                has_raw,
-            ))
+                has_unescaped_raw: has_raw,
+            })
         }
         StaticVal::ColorHsl(s, legacy_comma) => {
             let p = u32_slice(u32s, s, 4)?;
             if p[0] == NONE_U32 || p[1] == NONE_U32 || p[2] == NONE_U32 {
                 return Err(bad_static("missing hsl channel in static IR"));
             }
-            let (size, depth, has_raw) =
-                precheck_val_children(p, true, val_sizes, val_depths, val_has_raw, budget)?;
+            let (size, bytes, depth, has_raw) = precheck_val_children(
+                p,
+                true,
+                CSS_VAL_SIZE,
+                val_sizes,
+                val_bytes,
+                val_depths,
+                val_has_raw,
+                budget,
+            )?;
             budget.charge_nodes(size)?;
+            budget.charge_bytes(bytes)?;
             let h = Box::new(clone_val(p[0])?);
             let sat = Box::new(clone_val(p[1])?);
             let l = Box::new(clone_val(p[2])?);
@@ -666,8 +904,8 @@ fn build_one_val(
             } else {
                 Some(Box::new(clone_val(p[3])?))
             };
-            Ok((
-                CssValue::Color(CssColor::Hsl {
+            Ok(BuiltVal {
+                val: CssValue::Color(CssColor::Hsl {
                     h,
                     s: sat,
                     l,
@@ -675,18 +913,28 @@ fn build_one_val(
                     legacy_comma,
                 }),
                 size,
+                bytes,
                 depth,
-                has_raw,
-            ))
+                has_unescaped_raw: has_raw,
+            })
         }
         StaticVal::ColorOklch(s) => {
             let p = u32_slice(u32s, s, 4)?;
             if p[0] == NONE_U32 || p[1] == NONE_U32 || p[2] == NONE_U32 {
                 return Err(bad_static("missing oklch channel in static IR"));
             }
-            let (size, depth, has_raw) =
-                precheck_val_children(p, true, val_sizes, val_depths, val_has_raw, budget)?;
+            let (size, bytes, depth, has_raw) = precheck_val_children(
+                p,
+                true,
+                CSS_VAL_SIZE,
+                val_sizes,
+                val_bytes,
+                val_depths,
+                val_has_raw,
+                budget,
+            )?;
             budget.charge_nodes(size)?;
+            budget.charge_bytes(bytes)?;
             let l = Box::new(clone_val(p[0])?);
             let c = Box::new(clone_val(p[1])?);
             let h = Box::new(clone_val(p[2])?);
@@ -695,12 +943,13 @@ fn build_one_val(
             } else {
                 Some(Box::new(clone_val(p[3])?))
             };
-            Ok((
-                CssValue::Color(CssColor::Oklch { l, c, h, alpha }),
+            Ok(BuiltVal {
+                val: CssValue::Color(CssColor::Oklch { l, c, h, alpha }),
                 size,
+                bytes,
                 depth,
-                has_raw,
-            ))
+                has_unescaped_raw: has_raw,
+            })
         }
         StaticVal::ColorMix(space, hue_method, s) => {
             let css_space = space.to_css();
@@ -713,9 +962,19 @@ fn build_one_val(
             if p[0] == NONE_U32 || p[2] == NONE_U32 {
                 return Err(bad_static("missing color-mix stop color in static IR"));
             }
-            let (size, depth, has_raw) =
-                precheck_val_children(p, true, val_sizes, val_depths, val_has_raw, budget)?;
+            let base = CSS_VAL_SIZE.saturating_add(COLOR_MIX_STOP_SIZE.saturating_mul(2));
+            let (size, bytes, depth, has_raw) = precheck_val_children(
+                p,
+                true,
+                base,
+                val_sizes,
+                val_bytes,
+                val_depths,
+                val_has_raw,
+                budget,
+            )?;
             budget.charge_nodes(size)?;
+            budget.charge_bytes(bytes)?;
             let lc = clone_val(p[0])?;
             let lp = if p[1] == NONE_U32 {
                 None
@@ -728,8 +987,8 @@ fn build_one_val(
             } else {
                 Some(clone_val(p[3])?)
             };
-            Ok((
-                CssValue::Color(CssColor::ColorMix {
+            Ok(BuiltVal {
+                val: CssValue::Color(CssColor::ColorMix {
                     space: css_space,
                     hue_method: hue_method.map(StaticHueMethod::to_css),
                     left: Box::new(ColorMixStop {
@@ -742,9 +1001,10 @@ fn build_one_val(
                     }),
                 }),
                 size,
+                bytes,
                 depth,
-                has_raw,
-            ))
+                has_unescaped_raw: has_raw,
+            })
         }
         StaticVal::Var(name_idx, fb_idx, fb_raw_idx) => {
             let name = str_at(strings, name_idx)?;
@@ -753,374 +1013,305 @@ fn build_one_val(
                     "invalid var() custom property name in static IR",
                 ));
             }
-            let (size, depth, has_raw) = if fb_idx == NONE_U32 {
-                (1, 1, false)
+            if (fb_idx == NONE_U32) != (fb_raw_idx == NONE_U32) {
+                return Err(bad_static(
+                    "var() fallback AST and fallback_raw must either both be present or both be NONE in static IR",
+                ));
+            }
+            let fb_raw_opt = opt_str_at(strings, fb_raw_idx)?;
+            let base = CSS_VAL_SIZE
+                .saturating_add(name.len())
+                .saturating_add(fb_raw_opt.map_or(0, str::len));
+            let (size, bytes, depth) = if fb_idx == NONE_U32 {
+                budget.preview_nodes_fit(1)?;
+                budget.preview_bytes_fit(base)?;
+                (1, base, 1)
             } else {
-                precheck_val_children(&[fb_idx], false, val_sizes, val_depths, val_has_raw, budget)?
+                let fb_ref = vals
+                    .get(fb_idx as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| bad_static("missing child val in static IR"))?;
+                let fb_raw = fb_raw_opt.expect("bi-implication checked");
+                validate_var_fallback_raw(budget, fb_raw, fb_ref)?;
+                let (s, b, d, _) = precheck_val_children(
+                    &[fb_idx],
+                    false,
+                    base,
+                    val_sizes,
+                    val_bytes,
+                    val_depths,
+                    val_has_raw,
+                    budget,
+                )?;
+                (s, b, d)
             };
             budget.charge_nodes(size)?;
-            let name_owned = budget.charge_str(name)?;
-            let fallback_raw = match opt_str_at(strings, fb_raw_idx)? {
-                Some(r) => Some(budget.charge_str(r)?),
-                None => None,
-            };
+            budget.charge_bytes(bytes)?;
             let fallback = if fb_idx == NONE_U32 {
                 None
             } else {
                 Some(Box::new(clone_val(fb_idx)?))
             };
-            Ok((
-                CssValue::Var {
-                    name: name_owned,
+            Ok(BuiltVal {
+                val: CssValue::Var {
+                    name: name.to_owned(),
                     fallback,
-                    fallback_raw,
+                    fallback_raw: fb_raw_opt.map(str::to_owned),
                 },
                 size,
+                bytes,
                 depth,
-                has_raw,
-            ))
+                // 回退分支已通过 `validate_var_fallback_raw` 单源核验，内部合法 `RawTokens` 不再向外污染。
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Calc(ci_u) => {
             let ci = ci_u as usize;
             if ci >= calc_sizes.len() {
                 return Err(bad_static("missing calc child in static IR"));
             }
-            let size = 1usize.saturating_add(calc_sizes[ci]);
-            let depth = calc_depths[ci].saturating_add(1);
+            if calc_ops[ci] > MAX_SINGLE_CALC_OPS {
+                return Err(bad_static("static IR calc operator count exceeds limit"));
+            }
+            if calc_depths[ci] > MAX_SINGLE_CALC_DEPTH {
+                return Err(bad_static("static IR calc depth exceeds limit"));
+            }
+            let depth = calc_val_depths[ci].saturating_add(1);
             if depth > MAX_HYDRATED_DEPTH {
                 return Err(bad_static("static IR value depth exceeds limit"));
             }
+            let size = 1usize
+                .checked_add(calc_sizes[ci])
+                .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+            let bytes = CSS_VAL_SIZE
+                .checked_add(calc_bytes[ci])
+                .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
             budget.charge_nodes(size)?;
+            budget.charge_bytes(bytes)?;
             let expr = calcs
                 .get(ci)
                 .and_then(|c| c.clone())
                 .ok_or_else(|| bad_static("missing calc child in static IR"))?;
-            Ok((CssValue::Calc(expr), size, depth, calc_has_raw[ci]))
+            Ok(BuiltVal {
+                val: CssValue::Calc(expr),
+                size,
+                bytes,
+                depth,
+                has_unescaped_raw: calc_has_raw[ci],
+            })
         }
         StaticVal::Ratio(n, d) => {
+            let num = f64_at(f64s, n)?;
+            let den = f64_at(f64s, d)?;
             budget.charge_nodes(1)?;
-            Ok((
-                CssValue::Ratio {
-                    numerator: f64_at(f64s, n)?,
-                    denominator: f64_at(f64s, d)?,
+            budget.charge_bytes(CSS_VAL_SIZE)?;
+            Ok(BuiltVal {
+                val: CssValue::Ratio {
+                    numerator: num,
+                    denominator: den,
                 },
-                1,
-                1,
-                false,
-            ))
+                size: 1,
+                bytes: CSS_VAL_SIZE,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Func(name_idx, s, len) => {
             let name = str_at(strings, name_idx)?;
-            if name.is_empty() {
-                return Err(bad_static("empty function name in static IR"));
+            if name.is_empty() || name.bytes().any(|b| b.is_ascii_uppercase()) || name == "var" {
+                return Err(bad_static("invalid CssValue::Function name in static IR"));
             }
             let ids = u32_slice(u32s, s, len)?;
-            let (size, depth, has_raw) =
-                precheck_val_children(ids, false, val_sizes, val_depths, val_has_raw, budget)?;
+            let base = CSS_VAL_SIZE.saturating_add(name.len());
+            let mut size = 1usize;
+            let mut bytes = base;
+            budget.preview_nodes_fit(size)?;
+            budget.preview_bytes_fit(bytes)?;
+            let mut max_depth = 0u16;
+            let mut has_raw = false;
+            let is_attr = name == "attr";
+            for &id in ids {
+                let i = id as usize;
+                if i >= val_sizes.len() {
+                    return Err(bad_static("missing child val in static IR"));
+                }
+                size = size
+                    .checked_add(val_sizes[i])
+                    .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+                bytes = bytes
+                    .checked_add(val_bytes[i])
+                    .ok_or_else(|| bad_static("static IR hydrated byte budget overflow"))?;
+                budget.preview_nodes_fit(size)?;
+                budget.preview_bytes_fit(bytes)?;
+                max_depth = max_depth.max(val_depths[i]);
+                if is_attr && let Some(CssValue::RawTokens(raw_s)) = vals[i].as_ref() {
+                    validate_attr_raw_tokens(budget, raw_s)?;
+                } else {
+                    has_raw |= val_has_raw[i];
+                }
+            }
+            let depth = max_depth.saturating_add(1);
+            if depth > MAX_HYDRATED_DEPTH {
+                return Err(bad_static("static IR value depth exceeds limit"));
+            }
             budget.charge_nodes(size)?;
-            let name_owned = budget.charge_str(name)?;
+            budget.charge_bytes(bytes)?;
             let mut args = Vec::with_capacity(ids.len());
             for &id in ids {
                 args.push(clone_val(id)?);
             }
-            Ok((
-                CssValue::Function {
-                    name: name_owned,
+            Ok(BuiltVal {
+                val: CssValue::Function {
+                    name: name.to_owned(),
                     args,
                 },
                 size,
+                bytes,
                 depth,
-                has_raw,
-            ))
+                has_unescaped_raw: has_raw,
+            })
         }
         StaticVal::SpaceList(s, len) | StaticVal::CommaList(s, len) => {
             let ids = u32_slice(u32s, s, len)?;
-            let (size, depth, has_raw) =
-                precheck_val_children(ids, false, val_sizes, val_depths, val_has_raw, budget)?;
-            budget.charge_nodes(size)?;
-            let mut items = Vec::with_capacity(ids.len());
-            for &id in ids {
-                items.push(clone_val(id)?);
+            if ids.len() < 2 {
+                return Err(bad_static(
+                    "CssValue::List requires at least two items in static IR",
+                ));
             }
             let separator = if matches!(node, StaticVal::SpaceList(..)) {
                 ListSeparator::Space
             } else {
                 ListSeparator::Comma
             };
-            Ok((CssValue::List { separator, items }, size, depth, has_raw))
+            for &id in ids {
+                let Some(child) = vals.get(id as usize).and_then(Option::as_ref) else {
+                    return Err(bad_static("missing child val in static IR"));
+                };
+                let bad_nested = matches!(
+                    (separator, child),
+                    (ListSeparator::Space, CssValue::List { .. })
+                        | (
+                            ListSeparator::Comma,
+                            CssValue::List {
+                                separator: ListSeparator::Comma,
+                                ..
+                            },
+                        )
+                );
+                if bad_nested {
+                    return Err(bad_static(
+                        "invalid nested CssValue::List shape in static IR",
+                    ));
+                }
+            }
+            let (size, bytes, depth, has_raw) = precheck_val_children(
+                ids,
+                false,
+                CSS_VAL_SIZE,
+                val_sizes,
+                val_bytes,
+                val_depths,
+                val_has_raw,
+                budget,
+            )?;
+            budget.charge_nodes(size)?;
+            budget.charge_bytes(bytes)?;
+            let mut items = Vec::with_capacity(ids.len());
+            for &id in ids {
+                items.push(clone_val(id)?);
+            }
+            Ok(BuiltVal {
+                val: CssValue::List { separator, items },
+                size,
+                bytes,
+                depth,
+                has_unescaped_raw: has_raw,
+            })
         }
         StaticVal::Delim(ch) => {
             budget.charge_nodes(1)?;
-            Ok((CssValue::Delim(ch), 1, 1, false))
+            budget.charge_bytes(CSS_VAL_SIZE)?;
+            Ok(BuiltVal {
+                val: CssValue::Delim(ch),
+                size: 1,
+                bytes: CSS_VAL_SIZE,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Hash(s) => {
             let txt = str_at(strings, s)?;
+            if txt.is_empty() || parse_hex_color(txt).is_some() {
+                return Err(bad_static("invalid CssValue::Hash in static IR"));
+            }
+            let bytes = CSS_VAL_SIZE.saturating_add(txt.len());
             budget.charge_nodes(1)?;
-            Ok((CssValue::Hash(budget.charge_str(txt)?), 1, 1, false))
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::Hash(txt.to_owned()),
+                size: 1,
+                bytes,
+                depth: 1,
+                has_unescaped_raw: false,
+            })
         }
         StaticVal::Paren(inner) => {
-            let (size, depth, has_raw) =
-                precheck_val_children(&[inner], false, val_sizes, val_depths, val_has_raw, budget)?;
+            let (size, bytes, depth, has_raw) = precheck_val_children(
+                &[inner],
+                false,
+                CSS_VAL_SIZE,
+                val_sizes,
+                val_bytes,
+                val_depths,
+                val_has_raw,
+                budget,
+            )?;
             budget.charge_nodes(size)?;
-            Ok((
-                CssValue::ParenBlock(Box::new(clone_val(inner)?)),
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::ParenBlock(Box::new(clone_val(inner)?)),
                 size,
+                bytes,
                 depth,
-                has_raw,
-            ))
+                has_unescaped_raw: has_raw,
+            })
         }
         StaticVal::Bracket(inner) => {
-            let (size, depth, has_raw) =
-                precheck_val_children(&[inner], false, val_sizes, val_depths, val_has_raw, budget)?;
+            let (size, bytes, depth, has_raw) = precheck_val_children(
+                &[inner],
+                false,
+                CSS_VAL_SIZE,
+                val_sizes,
+                val_bytes,
+                val_depths,
+                val_has_raw,
+                budget,
+            )?;
             budget.charge_nodes(size)?;
-            Ok((
-                CssValue::BracketBlock(Box::new(clone_val(inner)?)),
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::BracketBlock(Box::new(clone_val(inner)?)),
                 size,
+                bytes,
                 depth,
-                has_raw,
-            ))
+                has_unescaped_raw: has_raw,
+            })
         }
         StaticVal::RawTokens(s) => {
             let txt = str_at(strings, s)?;
-            budget.charge_nodes(1)?;
-            Ok((CssValue::RawTokens(budget.charge_str(txt)?), 1, 1, true))
-        }
-    }
-}
-
-fn precheck_calc_children(
-    ids: &[u32],
-    calc_sizes: &[usize],
-    calc_depths: &[u16],
-    calc_has_raw: &[bool],
-    budget: &HydrateBudget,
-) -> Result<(usize, u16, bool), SheetParseError> {
-    let mut size = 1usize;
-    let mut max_depth = 0u16;
-    let mut has_raw = false;
-    for &id in ids {
-        let i = id as usize;
-        if i >= calc_sizes.len() {
-            return Err(bad_static("missing calc child in static IR"));
-        }
-        size = size.saturating_add(calc_sizes[i]);
-        budget.preview_nodes_fit(size)?;
-        max_depth = max_depth.max(calc_depths[i]);
-        has_raw |= calc_has_raw[i];
-    }
-    let depth = max_depth.saturating_add(1);
-    if depth > MAX_HYDRATED_DEPTH {
-        return Err(bad_static("static IR calc depth exceeds limit"));
-    }
-    Ok((size, depth, has_raw))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_one_calc(
-    node: StaticCalc,
-    strings: &[&str],
-    f64s: &[f64],
-    u32s: &[u32],
-    vals: &[Option<CssValue>],
-    calcs: &[Option<CalcExpr>],
-    val_sizes: &[usize],
-    calc_sizes: &[usize],
-    val_depths: &[u16],
-    calc_depths: &[u16],
-    val_has_raw: &[bool],
-    calc_has_raw: &[bool],
-    budget: &mut HydrateBudget,
-) -> Result<(CalcExpr, usize, u16, bool), SheetParseError> {
-    let clone_calc = |idx: u32| -> Result<CalcExpr, SheetParseError> {
-        calcs
-            .get(idx as usize)
-            .and_then(|c| c.clone())
-            .ok_or_else(|| bad_static("missing calc child in static IR"))
-    };
-    match node {
-        StaticCalc::Num(fi) => {
-            budget.charge_nodes(1)?;
-            Ok((CalcExpr::Number(f64_at(f64s, fi)?), 1, 1, false))
-        }
-        StaticCalc::Const(c) => {
-            budget.charge_nodes(1)?;
-            Ok((CalcExpr::Const(c.to_css()), 1, 1, false))
-        }
-        StaticCalc::Pct(fi) => {
-            budget.charge_nodes(1)?;
-            Ok((CalcExpr::Percentage(f64_at(f64s, fi)?), 1, 1, false))
-        }
-        StaticCalc::Dim(fi, unit) => {
-            budget.charge_nodes(1)?;
-            let value = f64_at(f64s, fi)?;
-            let unit = hydrate_unit(unit, strings, budget)?;
-            Ok((CalcExpr::Dimension { value, unit }, 1, 1, false))
-        }
-        StaticCalc::SizeKeyword => {
-            budget.charge_nodes(1)?;
-            Ok((CalcExpr::SizeKeyword, 1, 1, false))
-        }
-        StaticCalc::Var(name_idx, fb_idx, fb_raw_idx) => {
-            let name = str_at(strings, name_idx)?;
-            if !PropertyId::is_valid_custom_name(name) || name.len() > MAX_INTERNED_NAME_BYTES {
-                return Err(bad_static("invalid calc var() name in static IR"));
+            if txt.len() > MAX_INTERNED_VALUE_BYTES {
+                return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
             }
-            let (size, depth, has_raw) = if fb_idx == NONE_U32 {
-                (1, 1, false)
-            } else {
-                precheck_val_children(&[fb_idx], false, val_sizes, val_depths, val_has_raw, budget)?
-            };
-            budget.charge_nodes(size)?;
-            budget.charge_bytes(name.len())?;
-            let fb_raw = match opt_str_at(strings, fb_raw_idx)? {
-                Some(r) => {
-                    budget.charge_bytes(r.len())?;
-                    Some(r.to_owned())
-                }
-                None => None,
-            };
-            let fallback = if fb_idx == NONE_U32 {
-                None
-            } else {
-                let v = vals
-                    .get(fb_idx as usize)
-                    .and_then(|v| v.clone())
-                    .ok_or_else(|| bad_static("missing calc var fallback in static IR"))?;
-                Some(Box::new(v))
-            };
-            Ok((
-                CalcExpr::Var {
-                    name: name.to_owned(),
-                    fallback,
-                    fallback_raw: fb_raw,
-                },
-                size,
-                depth,
-                has_raw,
-            ))
-        }
-        StaticCalc::Neg(a) => {
-            let (size, depth, has_raw) =
-                precheck_calc_children(&[a], calc_sizes, calc_depths, calc_has_raw, budget)?;
-            budget.charge_nodes(size)?;
-            Ok((
-                CalcExpr::Neg(Box::new(clone_calc(a)?)),
-                size,
-                depth,
-                has_raw,
-            ))
-        }
-        StaticCalc::Add(a, b)
-        | StaticCalc::Sub(a, b)
-        | StaticCalc::Mul(a, b)
-        | StaticCalc::Div(a, b) => {
-            let (size, depth, has_raw) =
-                precheck_calc_children(&[a, b], calc_sizes, calc_depths, calc_has_raw, budget)?;
-            budget.charge_nodes(size)?;
-            let ca = Box::new(clone_calc(a)?);
-            let cb = Box::new(clone_calc(b)?);
-            let built = match node {
-                StaticCalc::Add(..) => CalcExpr::Add(ca, cb),
-                StaticCalc::Sub(..) => CalcExpr::Sub(ca, cb),
-                StaticCalc::Mul(..) => CalcExpr::Mul(ca, cb),
-                StaticCalc::Div(..) => CalcExpr::Div(ca, cb),
-                _ => unreachable!(),
-            };
-            Ok((built, size, depth, has_raw))
-        }
-        StaticCalc::Min(s, len) | StaticCalc::Max(s, len) => {
-            let ids = u32_slice(u32s, s, len)?;
-            let (size, depth, has_raw) =
-                precheck_calc_children(ids, calc_sizes, calc_depths, calc_has_raw, budget)?;
-            budget.charge_nodes(size)?;
-            let mut items = Vec::with_capacity(ids.len());
-            for &id in ids {
-                items.push(clone_calc(id)?);
-            }
-            let built = if matches!(node, StaticCalc::Min(..)) {
-                CalcExpr::Min(items)
-            } else {
-                CalcExpr::Max(items)
-            };
-            Ok((built, size, depth, has_raw))
-        }
-        StaticCalc::Clamp(a, b, c) => {
-            let (size, depth, has_raw) =
-                precheck_calc_children(&[a, b, c], calc_sizes, calc_depths, calc_has_raw, budget)?;
-            budget.charge_nodes(size)?;
-            Ok((
-                CalcExpr::Clamp(
-                    Box::new(clone_calc(a)?),
-                    Box::new(clone_calc(b)?),
-                    Box::new(clone_calc(c)?),
-                ),
-                size,
-                depth,
-                has_raw,
-            ))
-        }
-        StaticCalc::MathFn(name_idx, s, len) => {
-            let name = str_at(strings, name_idx)?;
-            if name.is_empty() {
-                return Err(bad_static("empty math fn name in static IR"));
-            }
-            let pair_len = len
-                .checked_mul(2)
-                .ok_or_else(|| bad_static("static IR math fn args overflow"))?;
-            let raw = u32_slice(u32s, s, pair_len)?;
-            let mut size = 1usize;
-            let mut max_depth = 0u16;
-            let mut has_raw = false;
-            for chunk in raw.as_chunks::<2>().0 {
-                match chunk[0] {
-                    0 => {
-                        let i = chunk[1] as usize;
-                        if i >= calc_sizes.len() {
-                            return Err(bad_static("missing calc child in static IR"));
-                        }
-                        size = size.saturating_add(calc_sizes[i]);
-                        budget.preview_nodes_fit(size)?;
-                        max_depth = max_depth.max(calc_depths[i]);
-                        has_raw |= calc_has_raw[i];
-                    }
-                    1 => {
-                        let kw = str_at(strings, chunk[1])?;
-                        if kw.is_empty() {
-                            return Err(bad_static("empty math fn keyword in static IR"));
-                        }
-                        size = size.saturating_add(1);
-                        budget.preview_nodes_fit(size)?;
-                    }
-                    _ => return Err(bad_static("invalid math fn arg tag in static IR")),
-                }
-            }
-            let depth = max_depth.saturating_add(1);
-            if depth > MAX_HYDRATED_DEPTH {
-                return Err(bad_static("static IR calc depth exceeds limit"));
-            }
-            budget.charge_nodes(size)?;
-            budget.charge_bytes(name.len())?;
-            let mut args = Vec::with_capacity(len as usize);
-            for chunk in raw.as_chunks::<2>().0 {
-                match chunk[0] {
-                    0 => args.push(CalcMathArg::Expr(clone_calc(chunk[1])?)),
-                    1 => {
-                        let kw = str_at(strings, chunk[1])?;
-                        budget.charge_bytes(kw.len())?;
-                        args.push(CalcMathArg::Keyword(kw.to_owned()));
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            Ok((
-                CalcExpr::MathFn {
-                    name: name.to_owned(),
-                    args,
-                },
-                size,
-                depth,
-                has_raw,
-            ))
+            let bytes = CSS_VAL_SIZE.saturating_add(txt.len());
+            budget.charge_nodes(1)?;
+            budget.charge_bytes(bytes)?;
+            Ok(BuiltVal {
+                val: CssValue::RawTokens(txt.to_owned()),
+                size: 1,
+                bytes,
+                depth: 1,
+                has_unescaped_raw: true,
+            })
         }
     }
 }

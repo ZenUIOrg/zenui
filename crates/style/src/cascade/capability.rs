@@ -10,17 +10,6 @@ use std::fmt;
 use std::sync::Arc;
 
 #[cfg(feature = "runtime-css")]
-use zenui_css_ir::at_rule::SupportsCondition;
-use zenui_css_ir::parser::RuleCondition;
-#[cfg(feature = "runtime-css")]
-use zenui_css_ir::parser::{ParsedDeclaration, ParsedRule, ParsedSheet};
-#[cfg(feature = "runtime-css")]
-use zenui_css_ir::selector::SelectorProfile;
-use zenui_css_ir::selector::{
-    CompoundSelector, PseudoClass, PseudoElement, SelectorList, SimpleSelector,
-};
-use zenui_css_ir::value::CssValue;
-#[cfg(feature = "runtime-css")]
 use zenui_css_parse::at_rule::{
     parse_container_query_list, parse_media_query_list, parse_media_query_list_full_cascade,
     parse_supports_condition,
@@ -33,13 +22,26 @@ use zenui_css_parse::selector::{
     parse_selector_list_unforgiving,
 };
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::parser::{parse_inline_style, parse_inline_style_full_cascade_strict};
+use zenui_css_value_parse::at_rule::SupportsCondition;
+use zenui_css_value_parse::parser::{ParsedDeclaration, RuleCondition};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::parser::{
+    ParsedRule, ParsedSheet, parse_inline_style, parse_inline_style_full_cascade_strict,
+};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::selector::SelectorProfile;
+use zenui_css_value_parse::selector::{
+    CompoundSelector, PseudoClass, PseudoElement, SelectorList, SimpleSelector,
+};
+use zenui_css_value_parse::value::CssValue;
 
 #[cfg(feature = "runtime-css")]
-use super::capability_conditions::{check_property_rule, check_rule_condition};
+use super::capability_conditions::check_property_rule;
 #[cfg(feature = "runtime-css")]
-use super::capability_props::check_full_cascade_property_and_value;
-use super::capability_props::{full_cascade_property_status, standard_property_status};
+use super::capability_conditions::check_rule_condition;
+use super::capability_props::{
+    check_full_cascade_property_and_value, full_cascade_property_status, standard_property_status,
+};
 use super::capability_values::check_property_value;
 use super::property::{PropertyId, StandardProperty};
 
@@ -274,49 +276,33 @@ impl CapabilityMatrix {
     /// 按原始 CSS 属性名查询准入状态（始终校验单个合法 CSS 标识符且不驻留未知名称，
     /// 防止非法/未知属性名污染全局属性驻留表，并与 `Self::check_declaration_css` 保持一致）。
     pub fn property_name_status(self, property: &str) -> CapabilityStatus {
-        #[cfg(feature = "runtime-css")]
-        let decoded: std::borrow::Cow<'_, str> = {
-            let Ok(tokens) = zenui_css_value_parse::lexer::tokenize(property) else {
-                return CapabilityStatus::Unsupported {
-                    reason: crate::cascade::capability::cap_reason!("invalid CSS property name"),
-                    suggestion: crate::cascade::capability::cap_hint!(
-                        "provide a single valid CSS property identifier"
-                    ),
-                };
+        let Ok(tokens) = zenui_css_value_parse::lexer::tokenize(property) else {
+            return CapabilityStatus::Unsupported {
+                reason: crate::cascade::capability::cap_reason!("invalid CSS property name"),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "provide a single valid CSS property identifier"
+                ),
             };
-            let [tok] = tokens.as_slice() else {
-                return CapabilityStatus::Unsupported {
-                    reason: crate::cascade::capability::cap_reason!(
-                        "CSS property name must be a single identifier"
-                    ),
-                    suggestion: crate::cascade::capability::cap_hint!(
-                        "provide a single valid CSS property identifier without whitespace or delimiters"
-                    ),
-                };
-            };
-            let zenui_css_value_parse::lexer::CssToken::Ident(decoded) = &tok.token else {
-                return CapabilityStatus::Unsupported {
-                    reason: crate::cascade::capability::cap_reason!("invalid CSS property name"),
-                    suggestion: crate::cascade::capability::cap_hint!(
-                        "provide a single valid CSS property identifier"
-                    ),
-                };
-            };
-            std::borrow::Cow::Owned(decoded.clone())
         };
-        #[cfg(not(feature = "runtime-css"))]
-        let decoded: std::borrow::Cow<'_, str> = {
-            if !is_simple_css_ident(property) {
-                return CapabilityStatus::Unsupported {
-                    reason: crate::cascade::capability::cap_reason!("invalid CSS property name"),
-                    suggestion: crate::cascade::capability::cap_hint!(
-                        "provide a single valid CSS property identifier"
-                    ),
-                };
-            }
-            std::borrow::Cow::Borrowed(property)
+        let [tok] = tokens.as_slice() else {
+            return CapabilityStatus::Unsupported {
+                reason: crate::cascade::capability::cap_reason!(
+                    "CSS property name must be a single identifier"
+                ),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "provide a single valid CSS property identifier without whitespace or delimiters"
+                ),
+            };
         };
-        if decoded.as_ref() == "--" {
+        let zenui_css_value_parse::lexer::CssToken::Ident(decoded) = &tok.token else {
+            return CapabilityStatus::Unsupported {
+                reason: crate::cascade::capability::cap_reason!("invalid CSS property name"),
+                suggestion: crate::cascade::capability::cap_hint!(
+                    "provide a single valid CSS property identifier"
+                ),
+            };
+        };
+        if decoded == "--" {
             return CapabilityStatus::Unsupported {
                 reason: crate::cascade::capability::cap_reason!(
                     "bare `--` is not a valid custom property name"
@@ -326,7 +312,7 @@ impl CapabilityMatrix {
                 ),
             };
         }
-        if PropertyId::is_valid_custom_name(decoded.as_ref()) {
+        if PropertyId::is_valid_custom_name(decoded) {
             if decoded.len() > super::property::MAX_INTERNED_NAME_BYTES {
                 return CapabilityStatus::Unsupported {
                     reason: crate::cascade::capability::cap_reason!(
@@ -342,7 +328,7 @@ impl CapabilityMatrix {
         let lower = if decoded.bytes().any(|b| b.is_ascii_uppercase()) {
             std::borrow::Cow::Owned(decoded.to_ascii_lowercase())
         } else {
-            std::borrow::Cow::Borrowed(decoded.as_ref())
+            std::borrow::Cow::Borrowed(decoded.as_str())
         };
         match StandardProperty::from_css_name(lower.as_ref()) {
             Some(std_prop) => match self.profile {
@@ -484,7 +470,10 @@ impl CapabilityMatrix {
             || !parsed[0].property.eq_ignore_ascii_case(decoded_prop)
             || parsed[0].important
             || (!decoded_prop.starts_with("--")
-                && matches!(parsed[0].value, zenui_css_ir::value::CssValue::Empty))
+                && matches!(
+                    parsed[0].value,
+                    zenui_css_value_parse::value::CssValue::Empty
+                ))
         {
             return Err(CapabilityError::new(
                 text,
@@ -502,7 +491,6 @@ impl CapabilityMatrix {
     }
 
     /// 校验内联 `style="..."` 中的单条声明（在 `CURRENT` 下额外拒绝仅限 `::before`/`::after` 的 `content`）。
-    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_inline_declaration(
         self,
         decl: &ParsedDeclaration,
@@ -742,7 +730,7 @@ impl CapabilityMatrix {
         }
         // CSS Conditional Rules Level 3 `<declaration>` 允许尾部 `!important`（与 Chrome 一致）；
         // 任何非尾部 `!important` 的顶层 `!`（如 `! bogus`、`!important bogus`）都会在 `parse_inline_style` 阶段失败。
-        let escaped_prop = zenui_css_ir::lexer::escape_css_ident(prop);
+        let escaped_prop = zenui_css_value_parse::at_rule::escape_css_ident(prop);
         // 自定义属性保留 `val_trimmed` 紧邻冒号形态，避免人为插入空格改变空值边界。
         let text = if prop.starts_with("--") {
             format!("{escaped_prop}:{val_trimmed}")
@@ -871,12 +859,10 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 属性或取值不在当前能力矩阵允许集合内时返回 [`CapabilityError`]。
-    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_declaration(self, decl: &ParsedDeclaration) -> Result<(), CapabilityError> {
         self.check_property_and_value(&decl.property, &decl.value, &decl.raw_value)
     }
 
-    #[cfg(feature = "runtime-css")]
     fn check_property_and_value(
         self,
         property: &str,
@@ -1209,31 +1195,6 @@ impl CapabilityMatrix {
         }
         Ok(())
     }
-}
-
-/// 静态无解析路径校验单个非转义 CSS 属性标识符（拒绝空白、定界符、纯数字开头与裸 `-`）。
-#[cfg(not(feature = "runtime-css"))]
-fn is_simple_css_ident(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return false;
-    }
-    let valid_char = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80;
-    if !bytes.iter().all(|&b| valid_char(b)) {
-        return false;
-    }
-    if bytes[0].is_ascii_digit() {
-        return false;
-    }
-    if bytes[0] == b'-' {
-        if bytes.len() == 1 {
-            return false;
-        }
-        if bytes[1].is_ascii_digit() {
-            return false;
-        }
-    }
-    true
 }
 
 /// 规则或内联声明的目标上下文，供编译期与解析期 `CapabilityMatrix::CURRENT` 单源复用。

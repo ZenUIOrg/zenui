@@ -9,25 +9,20 @@
 
 use std::borrow::Cow;
 
-use zenui_css_ir::value::{CssValue, ListSeparator, Unit};
+use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::{CapabilityMatrix, CapabilityProfile};
 use super::capability_props::standard_property_status;
-#[cfg(feature = "runtime-css")]
 use super::decl_validate::is_valid_shorthand_component;
-#[cfg(feature = "runtime-css")]
 use super::decl_validate_fn::{
     repeat_counts_have_strict_ints, steps_args_have_strict_ints,
     top_level_non_zero_numbers_are_ints,
 };
 use super::property::{CustomPropId, StandardProperty};
-#[cfg(feature = "runtime-css")]
 use super::resolve_custom::reparse_substituted_value;
 use super::shorthand_bg_font::{
     expand_background_position, expand_background_shorthand, expand_font_shorthand,
 };
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) use super::shorthand_expand::expand_shorthand_after_var_ast;
 pub(crate) use super::shorthand_expand::serialize_css_value_raw;
 use super::shorthand_expand::{
     expand_animation_shorthand, expand_border_shorthand, expand_columns, expand_container,
@@ -53,13 +48,11 @@ pub(crate) enum ExpandedDecl {
         direct_var_id: Option<CustomPropId>,
         has_var_or_attr: bool,
     },
-    /// 含 `var()` 的简写：待 `var()` 代换后按原简写语法展开并提取 `target` 分量。
+    /// 含 `var()` 的简写：待 `var()` 代换后按原简写语法重新解析并提取 `target` 分量。
     PendingShorthand {
         target: StandardProperty,
         shorthand: StandardProperty,
         raw_text: String,
-        #[cfg(any(not(feature = "runtime-css"), test))]
-        value: Cow<'static, CssValue>,
     },
 }
 
@@ -386,8 +379,6 @@ pub(crate) fn expand_to_physical_into(
                 target,
                 shorthand: prop,
                 raw_text: raw.clone(),
-                #[cfg(any(not(feature = "runtime-css"), test))]
-                value: value.clone(),
             });
         }
         return;
@@ -705,8 +696,6 @@ pub(crate) fn expand_to_physical(
                 target,
                 shorthand: prop,
                 raw_text: raw.clone(),
-                #[cfg(any(not(feature = "runtime-css"), test))]
-                value: Cow::Owned(value.clone()),
             })
             .collect();
     }
@@ -725,7 +714,6 @@ pub(crate) fn expand_to_physical(
 
 /// 在 `var()` 代换完成后重新解析并展开待代换简写，校验全部分量合法性与当前能力矩阵约束（整条简写原子 IACVT）；
 /// 若代换后语法非法、超出能力矩阵、含嵌套 CSS 全局关键字或包含 `!important` 注入则返回 `None`。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn expand_shorthand_after_var(
     shorthand: StandardProperty,
     substituted_text: &str,

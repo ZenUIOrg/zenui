@@ -1042,7 +1042,7 @@ fn bounded_validation_cache_style_query_transient_large_collections_and_singlefl
         let actual = zenui_css_value_parse::lexer::tokenize(sample)
             .unwrap()
             .len();
-        let bound = super::super::blob_codec::max_possible_css_tokens(sample);
+        let bound = super::super::raw_ast_verify::max_possible_css_tokens(sample);
         assert!(
             actual <= bound,
             "actual {actual} > bound {bound} for {sample:?}"

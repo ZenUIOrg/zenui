@@ -43,12 +43,8 @@ pub(super) struct CurrentValidationCache<'a> {
     custom_pool_checked: Vec<bool>,
     serialized_pool_raw: HashMap<usize, String>,
     std_pool_checked: HashSet<(usize, StandardProperty, RuleTargetContext)>,
-    #[cfg(feature = "runtime-css")]
     supports_decl: HashMap<(&'a str, &'a str), bool>,
-    #[cfg(feature = "runtime-css")]
     supports_sel: HashMap<&'a str, bool>,
-    #[cfg(not(feature = "runtime-css"))]
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> CurrentValidationCache<'a> {
@@ -58,42 +54,27 @@ impl<'a> CurrentValidationCache<'a> {
             custom_pool_checked: vec![false; pool_len],
             serialized_pool_raw: HashMap::new(),
             std_pool_checked: HashSet::new(),
-            #[cfg(feature = "runtime-css")]
             supports_decl: HashMap::new(),
-            #[cfg(feature = "runtime-css")]
             supports_sel: HashMap::new(),
-            #[cfg(not(feature = "runtime-css"))]
-            _marker: std::marker::PhantomData,
         })
     }
 
     pub(super) fn check_supports_syntax_and_active(
         &mut self,
-        #[cfg_attr(not(feature = "runtime-css"), allow(unused_variables))] r: &mut BlobReader<'_>,
+        r: &mut BlobReader<'_>,
         conditions: &'a [Arc<RuleCondition>],
     ) -> Result<bool, SheetParseError> {
-        #[cfg_attr(not(feature = "runtime-css"), allow(unused_mut))]
         let mut active = true;
         for cond in conditions {
             if let RuleCondition::Supports(sup) = cond.as_ref() {
-                #[cfg(feature = "runtime-css")]
-                {
-                    CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
-                    if !CapabilityMatrix::CURRENT.evaluate_supports_current_cached(
-                        r,
-                        sup,
-                        &mut self.supports_decl,
-                        &mut self.supports_sel,
-                    )? {
-                        active = false;
-                    }
-                }
-                #[cfg(not(feature = "runtime-css"))]
-                {
-                    let _ = sup;
-                    return Err(SheetParseError::UnsupportedInput(
-                        "`@supports` conditions in compiled style blobs require the `runtime-css` feature",
-                    ));
+                CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
+                if !CapabilityMatrix::CURRENT.evaluate_supports_current_cached(
+                    r,
+                    sup,
+                    &mut self.supports_decl,
+                    &mut self.supports_sel,
+                )? {
+                    active = false;
                 }
             }
         }

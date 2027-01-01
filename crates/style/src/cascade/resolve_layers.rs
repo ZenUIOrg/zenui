@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[cfg(all(feature = "runtime-css", any(test, feature = "cssom-trace")))]
+#[cfg(any(test, feature = "cssom-trace"))]
 use zenui_css_value_parse::lexer::{CssToken, tokenize};
 
 use super::computed::ComputedStyle;
@@ -53,102 +53,54 @@ const MASK_LAYER_PROPS: [StandardProperty; 7] = [
 /// 按词法层级统计顶层逗号分隔图层数（忽略 `url("a,b")`、`image-set(...)`、`calc(...)` 内部逗号），至少返回 1。
 #[cfg(any(test, feature = "cssom-trace"))]
 fn count_top_level_layers(text: &str) -> usize {
-    #[cfg(feature = "runtime-css")]
-    {
-        let Ok(tokens) = tokenize(text) else {
-            return 1;
-        };
-        let mut depth = 0usize;
-        let mut count = 1usize;
-        for tok in &tokens {
-            match &tok.token {
-                CssToken::Function(_)
-                | CssToken::LeftParen
-                | CssToken::LeftBracket
-                | CssToken::LeftBrace => depth += 1,
-                CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                    depth = depth.saturating_sub(1);
-                }
-                CssToken::Comma if depth == 0 => count += 1,
-                _ => {}
+    let Ok(tokens) = tokenize(text) else {
+        return 1;
+    };
+    let mut depth = 0usize;
+    let mut count = 1usize;
+    for tok in &tokens {
+        match &tok.token {
+            CssToken::Function(_)
+            | CssToken::LeftParen
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                depth = depth.saturating_sub(1);
             }
+            CssToken::Comma if depth == 0 => count += 1,
+            _ => {}
         }
-        count
     }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        split_top_level_comma_items(text).len().max(1)
-    }
+    count
 }
 
 /// 按顶层逗号切分已格式化的列表属性，保留函数与括号内部逗号不被误拆。
 #[cfg(any(test, feature = "cssom-trace"))]
 fn split_top_level_comma_items(text: &str) -> Vec<&str> {
-    #[cfg(feature = "runtime-css")]
-    {
-        let Ok(tokens) = tokenize(text) else {
-            return vec![text.trim()];
-        };
-        let mut depth = 0usize;
-        let mut start = 0usize;
-        let mut out = Vec::new();
-        for tok in &tokens {
-            match &tok.token {
-                CssToken::Function(_)
-                | CssToken::LeftParen
-                | CssToken::LeftBracket
-                | CssToken::LeftBrace => depth += 1,
-                CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                    depth = depth.saturating_sub(1);
-                }
-                CssToken::Comma if depth == 0 => {
-                    out.push(text[start..tok.span.offset].trim());
-                    start = tok.span.offset + tok.span.len;
-                }
-                _ => {}
+    let Ok(tokens) = tokenize(text) else {
+        return vec![text.trim()];
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut out = Vec::new();
+    for tok in &tokens {
+        match &tok.token {
+            CssToken::Function(_)
+            | CssToken::LeftParen
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                depth = depth.saturating_sub(1);
             }
-        }
-        out.push(text[start..].trim());
-        out
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        let bytes = text.as_bytes();
-        let mut depth = 0usize;
-        let mut start = 0usize;
-        let mut i = 0usize;
-        let mut out = Vec::new();
-        while i < bytes.len() {
-            match bytes[i] {
-                b'"' | b'\'' => {
-                    let q = bytes[i];
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' {
-                            i += 2;
-                            continue;
-                        }
-                        if bytes[i] == q {
-                            i += 1;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    out.push(text[start..i].trim());
-                    start = i + 1;
-                }
-                _ => {}
+            CssToken::Comma if depth == 0 => {
+                out.push(text[start..tok.span.offset].trim());
+                start = tok.span.offset + tok.span.len;
             }
-            i += 1;
+            _ => {}
         }
-        out.push(text[start..].trim());
-        out
     }
+    out.push(text[start..].trim());
+    out
 }
 
 #[cfg(any(test, feature = "cssom-trace"))]

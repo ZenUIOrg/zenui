@@ -78,6 +78,7 @@ pub mod motion_ir;
 pub mod property;
 mod property_syntax;
 mod property_syntax_traits;
+mod raw_ast_verify;
 mod relation;
 pub mod resolve;
 mod resolve_apply;
@@ -85,15 +86,11 @@ mod resolve_apply_bg;
 mod resolve_apply_eval;
 mod resolve_apply_fx;
 mod resolve_apply_text_fx;
-#[cfg(feature = "runtime-css")]
 mod resolve_attr;
 mod resolve_current_color;
 mod resolve_current_color_compound;
-#[cfg(feature = "runtime-css")]
 mod resolve_custom;
-#[cfg(feature = "runtime-css")]
 mod resolve_custom_commit;
-#[cfg(feature = "runtime-css")]
 mod resolve_custom_defer;
 mod resolve_format;
 mod resolve_format_fx;
@@ -101,16 +98,8 @@ mod resolve_inherit;
 mod resolve_layers;
 mod resolve_reset;
 mod resolve_slot;
-#[cfg(feature = "runtime-css")]
 mod resolve_theme;
-#[cfg(feature = "runtime-css")]
 mod resolve_var;
-#[cfg(any(not(feature = "runtime-css"), test))]
-mod resolve_var_static;
-#[cfg(any(not(feature = "runtime-css"), test))]
-mod resolve_var_static_commit;
-#[cfg(any(not(feature = "runtime-css"), test))]
-mod resolve_var_static_eval;
 mod scroll_types;
 pub mod sheet;
 mod sheet_descendant;
@@ -124,15 +113,13 @@ mod slab;
 mod sort_util;
 #[doc(hidden)]
 pub mod static_ir;
-#[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
+#[cfg(any(feature = "blob-encode", test))]
 mod static_ir_emit;
-#[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
+#[cfg(any(feature = "blob-encode", test))]
 mod static_ir_emit_fmt;
 mod static_ir_hydrate;
 mod static_ir_hydrate_conds;
 mod static_ir_hydrate_nodes;
-#[cfg(any(not(feature = "runtime-css"), test))]
-mod static_value_parse;
 mod text_types;
 pub(crate) mod theme_palette;
 mod typed_inline;
@@ -200,7 +187,7 @@ pub use sheet::{
 };
 #[cfg(feature = "runtime-css")]
 pub use sheet::{LoweredSheetBuilder, LoweredSheetChecker, SheetBuilder};
-#[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
+#[cfg(any(feature = "blob-encode", test))]
 #[doc(hidden)]
 pub use static_ir_emit::{
     OwnedStaticInlineDecls, OwnedStaticSheet, build_static_inline, build_static_sheet,
@@ -424,8 +411,6 @@ impl Parse {
         input: ParseInput<'_>,
         matrix: CapabilityMatrix,
     ) -> Result<CompiledSheet, SheetParseError> {
-        #[cfg(not(feature = "runtime-css"))]
-        let _ = matrix;
         match input {
             #[cfg(feature = "runtime-css")]
             ParseInput::ScopeText(css) => CompiledSheet::parse_css(css, matrix),
@@ -433,12 +418,15 @@ impl Parse {
             ParseInput::ScopeText(_) => Err(SheetParseError::UnsupportedInput(
                 "parsing CSS stylesheets requires the `runtime-css` feature",
             )),
-            #[cfg(feature = "runtime-css")]
-            ParseInput::StyleText(inline) => sheet::parse_inline_as_scope_sheet(inline, matrix),
-            #[cfg(not(feature = "runtime-css"))]
-            ParseInput::StyleText(_) => Err(SheetParseError::UnsupportedInput(
-                "parsing inline CSS text requires the `runtime-css` feature",
-            )),
+            ParseInput::StyleText(inline) => {
+                #[cfg(not(feature = "runtime-css"))]
+                if matrix.profile() != CapabilityProfile::Current {
+                    return Err(SheetParseError::UnsupportedInput(
+                        "parsing FULL_CASCADE inline style sheets requires the `runtime-css` feature",
+                    ));
+                }
+                sheet::parse_inline_as_scope_sheet(inline, matrix)
+            }
             ParseInput::ClassTokens(_) => Err(SheetParseError::UnsupportedInput(
                 "class tokens must be lowered by zenui-tailwind before entering zenui-style",
             )),
@@ -510,7 +498,6 @@ impl InlineDecl {
     /// # Errors
     ///
     /// 声明语法错误、属性或值被能力矩阵拒绝或值池满时返回 [`SheetParseError`]。
-    #[cfg(feature = "runtime-css")]
     pub fn parse_css(input: &str, matrix: CapabilityMatrix) -> Result<Vec<Self>, SheetParseError> {
         let checked = matrix.profile() == CapabilityProfile::Current;
         Ok(sheet::parse_inline_decls(input, matrix)?
@@ -587,7 +574,6 @@ impl InlineDecl {
     /// # Errors
     ///
     /// 声明语法错误、属性或值被能力矩阵拒绝或全局池满时返回 [`SheetParseError`]。
-    #[cfg(feature = "runtime-css")]
     pub fn parse_css_cached(
         cache: &'static OnceLock<Box<[Self]>>,
         input: &str,
@@ -1778,7 +1764,7 @@ mod phase1_pr3_tests;
 mod phase1_pr4_oracle_tests;
 #[cfg(all(test, feature = "runtime-css"))]
 mod phase1_pr4_tests;
-#[cfg(all(test, feature = "runtime-css"))]
+#[cfg(test)]
 mod phase2_gate_tests;
 #[cfg(test)]
 mod phase3b_parity_tests;

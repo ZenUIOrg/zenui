@@ -4,9 +4,8 @@
 //! `transition-duration: calc(1px)`、`opacity: calc(1px)`、`width: calc(10cqw)` 或
 //! `@media (width >= calc(var(--bp)))`）借 `CssValue::Calc(_)` 绕过 S01 准入检查。
 
-use zenui_css_ir::value::{CalcExpr, CssValue, ListSeparator, Unit};
-#[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::{CalcExpr, CssValue, ListSeparator, Unit};
 
 pub(super) use super::capability_color::is_color_value;
 
@@ -430,7 +429,7 @@ fn infer_calc_type(expr: &CalcExpr, allow_var: bool) -> Option<CalcType> {
                     consts.push(Some(ConstCalcVal::Scalar(*n)));
                 }
                 CalcExpr::Const(c) => {
-                    if matches!(c, zenui_css_ir::value::CalcConst::NaN) {
+                    if matches!(c, zenui_css_value_parse::value::CalcConst::NaN) {
                         return None;
                     }
                     types.push(T::Number);
@@ -720,7 +719,7 @@ pub(crate) fn calc_contains_percentage(expr: &CalcExpr) -> bool {
             }
             CalcExpr::MathFn { args, .. } => {
                 for arg in args {
-                    if let zenui_css_ir::value::CalcMathArg::Expr(e) = arg {
+                    if let zenui_css_value_parse::value::CalcMathArg::Expr(e) = arg {
                         stack.push(e);
                     }
                 }
@@ -763,344 +762,84 @@ pub(super) fn is_integer_value(v: &CssValue) -> bool {
 /// 校验声明原文顶层（不含 `calc(...)`/`var(...)` 内部）的所有数字词法单元均为 `<integer>`
 /// （不含小数点或科学计数法，如拒绝 `2.0` / `1e2`，放行 `2` / `-1` / `calc(2.0)`）。
 pub(super) fn top_level_numbers_are_integers(raw_value: &str) -> bool {
-    #[cfg(feature = "runtime-css")]
-    {
-        let Ok(tokens) = tokenize(raw_value) else {
-            return false;
-        };
-        let mut depth = 0usize;
-        for tok in &tokens {
-            match tok.token {
-                CssToken::LeftParen
-                | CssToken::Function(_)
-                | CssToken::LeftBracket
-                | CssToken::LeftBrace => depth += 1,
-                CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                    depth = depth.saturating_sub(1);
-                }
-                CssToken::Number { is_int: false, .. } if depth == 0 => return false,
-                _ => {}
-            }
-        }
-        true
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        static_top_level_numbers_are_integers(raw_value)
-    }
-}
-
-/// 校验声明原文顶层所有同名函数（如 `repeat(...)`、`steps(...)`）第 1 个实参中的直接数字记号
-/// 均为 CSS `<integer>`（不含小数点或科学计数法），同时放行嵌套在 `calc(...)`/`var(...)` 内部的浮点数值。
-pub(super) fn function_first_arg_numbers_are_integers(raw_value: &str, fn_name: &str) -> bool {
-    #[cfg(feature = "runtime-css")]
-    {
-        let Ok(tokens) = tokenize(raw_value) else {
-            return false;
-        };
-        let mut outer_depth = 0usize;
-        let mut idx = 0usize;
-        while idx < tokens.len() {
-            match &tokens[idx].token {
-                CssToken::Function(name)
-                    if outer_depth == 0 && name.eq_ignore_ascii_case(fn_name) =>
-                {
-                    outer_depth = 1;
-                    idx += 1;
-                    let mut inner_depth = 0usize;
-                    while idx < tokens.len() {
-                        match &tokens[idx].token {
-                            CssToken::LeftParen
-                            | CssToken::Function(_)
-                            | CssToken::LeftBracket
-                            | CssToken::LeftBrace => {
-                                inner_depth += 1;
-                                outer_depth += 1;
-                            }
-                            CssToken::RightParen
-                            | CssToken::RightBracket
-                            | CssToken::RightBrace => {
-                                if inner_depth == 0 {
-                                    outer_depth = outer_depth.saturating_sub(1);
-                                    idx += 1;
-                                    break;
-                                }
-                                inner_depth -= 1;
-                                outer_depth = outer_depth.saturating_sub(1);
-                            }
-                            CssToken::Comma if inner_depth == 0 => {
-                                idx += 1;
-                                break;
-                            }
-                            CssToken::Number { is_int: false, .. } if inner_depth == 0 => {
-                                return false;
-                            }
-                            _ => {}
-                        }
-                        idx += 1;
-                    }
-                }
-                CssToken::LeftParen
-                | CssToken::Function(_)
-                | CssToken::LeftBracket
-                | CssToken::LeftBrace => {
-                    outer_depth += 1;
-                    idx += 1;
-                }
-                CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                    outer_depth = outer_depth.saturating_sub(1);
-                    idx += 1;
-                }
-                _ => {
-                    idx += 1;
-                }
-            }
-        }
-        true
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        static_function_first_arg_numbers_are_integers(raw_value, fn_name)
-    }
-}
-
-#[cfg(not(feature = "runtime-css"))]
-fn scan_static_number_info(bytes: &[u8], i: usize) -> Option<(usize, bool, bool)> {
-    let mut j = i;
-    if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
-        j += 1;
-    }
-    let start_digits = j;
-    let mut all_zero = true;
-    while j < bytes.len() && bytes[j].is_ascii_digit() {
-        if bytes[j] != b'0' {
-            all_zero = false;
-        }
-        j += 1;
-    }
-    let mut non_int = false;
-    if j < bytes.len() && bytes[j] == b'.' && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
-        non_int = true;
-        j += 1;
-        while j < bytes.len() && bytes[j].is_ascii_digit() {
-            if bytes[j] != b'0' {
-                all_zero = false;
-            }
-            j += 1;
-        }
-    }
-    if j == start_digits {
-        return None;
-    }
-    if j < bytes.len() && matches!(bytes[j], b'e' | b'E') {
-        let mut k = j + 1;
-        if k < bytes.len() && matches!(bytes[k], b'+' | b'-') {
-            k += 1;
-        }
-        let exp_start = k;
-        while k < bytes.len() && bytes[k].is_ascii_digit() {
-            k += 1;
-        }
-        if k > exp_start {
-            non_int = true;
-            j = k;
-        }
-    }
-    // 紧跟 `%` 或标识符起点为百分比/维度，不作为纯 `<number>` 拒绝。
-    if j < bytes.len() && (bytes[j] == b'%' || super::value_helpers::starts_css_ident(bytes, j)) {
-        if bytes[j] == b'%' {
-            j += 1;
-        } else {
-            let mut sink = [0u8; 4];
-            let (next, _) = super::value_helpers::scan_css_ident_decoded(bytes, j, &mut sink);
-            j = next;
-        }
-        return Some((j, false, false));
-    }
-    Some((j, non_int, all_zero))
-}
-
-#[cfg(not(feature = "runtime-css"))]
-fn skip_static_comment(bytes: &[u8], i: usize) -> Option<usize> {
-    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-        let mut j = i + 2;
-        while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
-            j += 1;
-        }
-        return Some(if j + 1 < bytes.len() {
-            j + 2
-        } else {
-            bytes.len()
-        });
-    }
-    None
-}
-
-#[cfg(not(feature = "runtime-css"))]
-fn skip_static_quoted(bytes: &[u8], i: usize) -> usize {
-    let q = bytes[i];
-    let mut j = i + 1;
-    while j < bytes.len() && bytes[j] != q {
-        if bytes[j] == b'\\' {
-            j = (j + 2).min(bytes.len());
-        } else if matches!(bytes[j], b'\n' | b'\r' | 0x0C) {
-            break;
-        } else {
-            j += 1;
-        }
-    }
-    if j < bytes.len() && bytes[j] == q {
-        j + 1
-    } else {
-        j
-    }
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(super) fn top_level_non_zero_numbers_are_ints_static(
-    raw: &str,
-    allow_zero_float: bool,
-) -> bool {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
+    let Ok(tokens) = tokenize(raw_value) else {
+        return false;
+    };
     let mut depth = 0usize;
-    while i < bytes.len() {
-        if let Some(next) = skip_static_comment(bytes, i) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'"' | b'\'' => {
-                i = skip_static_quoted(bytes, i);
-            }
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
+    for tok in &tokens {
+        match tok.token {
+            CssToken::LeftParen
+            | CssToken::Function(_)
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
                 depth = depth.saturating_sub(1);
-                i += 1;
             }
-            b'#' | b'@' => {
-                i += 1;
-                while i < bytes.len() && super::value_helpers::is_css_ident_continue_byte(bytes[i])
-                {
-                    i += 1;
-                }
-            }
-            _ if depth == 0 && super::value_helpers::starts_css_number(bytes, i) => {
-                if let Some((next, non_int, all_zero)) = scan_static_number_info(bytes, i) {
-                    if non_int && !(allow_zero_float && all_zero) {
-                        return false;
-                    }
-                    i = next;
-                } else {
-                    i += 1;
-                }
-            }
-            _ if super::value_helpers::starts_css_ident(bytes, i) => {
-                let mut sink = [0u8; 4];
-                let (next, _) = super::value_helpers::scan_css_ident_decoded(bytes, i, &mut sink);
-                i = next;
-            }
-            _ => i += 1,
+            CssToken::Number { is_int: false, .. } if depth == 0 => return false,
+            _ => {}
         }
     }
     true
 }
 
-#[cfg(not(feature = "runtime-css"))]
-fn static_top_level_numbers_are_integers(raw: &str) -> bool {
-    top_level_non_zero_numbers_are_ints_static(raw, false)
-}
-
-#[cfg(not(feature = "runtime-css"))]
-fn static_function_first_arg_numbers_are_integers(raw: &str, fn_name: &str) -> bool {
-    let bytes = raw.as_bytes();
-    let fn_bytes = fn_name.as_bytes();
-    let mut i = 0usize;
+/// 校验声明原文顶层所有同名函数（如 `repeat(...)`、`steps(...)`）第 1 个实参中的直接数字记号
+/// 均为 CSS `<integer>`（不含小数点或科学计数法），同时放行嵌套在 `calc(...)`/`var(...)` 内部的浮点数值。
+pub(super) fn function_first_arg_numbers_are_integers(raw_value: &str, fn_name: &str) -> bool {
+    let Ok(tokens) = tokenize(raw_value) else {
+        return false;
+    };
     let mut outer_depth = 0usize;
-    while i < bytes.len() {
-        if let Some(next) = skip_static_comment(bytes, i) {
-            i = next;
-            continue;
-        }
-        match bytes[i] {
-            b'"' | b'\'' => {
-                i = skip_static_quoted(bytes, i);
-            }
-            b'(' | b'[' | b'{' => {
-                outer_depth += 1;
-                i += 1;
-            }
-            b')' | b']' | b'}' => {
-                outer_depth = outer_depth.saturating_sub(1);
-                i += 1;
-            }
-            b'#' | b'@' => {
-                i += 1;
-                while i < bytes.len() && super::value_helpers::is_css_ident_continue_byte(bytes[i])
-                {
-                    i += 1;
-                }
-            }
-            _ if super::value_helpers::starts_css_number(bytes, i) => {
-                i = super::value_helpers::skip_css_numeric_token(bytes, i);
-            }
-            _ if super::value_helpers::starts_css_ident(bytes, i) => {
-                let mut buf = [0u8; 32];
-                let (next_i, len_opt) =
-                    super::value_helpers::scan_css_ident_decoded(bytes, i, &mut buf);
-                i = next_i;
-                if i < bytes.len() && bytes[i] == b'(' {
-                    let is_target = outer_depth == 0
-                        && len_opt.is_some_and(|n| buf[..n].eq_ignore_ascii_case(fn_bytes));
-                    i += 1;
-                    outer_depth += 1;
-                    if is_target {
-                        let arg_start = i;
-                        let mut inner_depth = 0usize;
-                        let mut first_arg_end = bytes.len();
-                        while i < bytes.len() {
-                            if let Some(next) = skip_static_comment(bytes, i) {
-                                i = next;
-                                continue;
-                            }
-                            match bytes[i] {
-                                b'"' | b'\'' => {
-                                    i = skip_static_quoted(bytes, i);
-                                }
-                                b'(' | b'[' | b'{' => {
-                                    inner_depth += 1;
-                                    outer_depth += 1;
-                                    i += 1;
-                                }
-                                b')' | b']' | b'}' => {
-                                    if inner_depth == 0 {
-                                        first_arg_end = i;
-                                        outer_depth = outer_depth.saturating_sub(1);
-                                        i += 1;
-                                        break;
-                                    }
-                                    inner_depth -= 1;
-                                    outer_depth = outer_depth.saturating_sub(1);
-                                    i += 1;
-                                }
-                                b',' if inner_depth == 0 => {
-                                    first_arg_end = i;
-                                    i += 1;
-                                    break;
-                                }
-                                _ => i += 1,
-                            }
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        match &tokens[idx].token {
+            CssToken::Function(name) if outer_depth == 0 && name.eq_ignore_ascii_case(fn_name) => {
+                outer_depth = 1;
+                idx += 1;
+                let mut inner_depth = 0usize;
+                while idx < tokens.len() {
+                    match &tokens[idx].token {
+                        CssToken::LeftParen
+                        | CssToken::Function(_)
+                        | CssToken::LeftBracket
+                        | CssToken::LeftBrace => {
+                            inner_depth += 1;
+                            outer_depth += 1;
                         }
-                        if !static_top_level_numbers_are_integers(&raw[arg_start..first_arg_end]) {
+                        CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                            if inner_depth == 0 {
+                                outer_depth = outer_depth.saturating_sub(1);
+                                idx += 1;
+                                break;
+                            }
+                            inner_depth -= 1;
+                            outer_depth = outer_depth.saturating_sub(1);
+                        }
+                        CssToken::Comma if inner_depth == 0 => {
+                            idx += 1;
+                            break;
+                        }
+                        CssToken::Number { is_int: false, .. } if inner_depth == 0 => {
                             return false;
                         }
+                        _ => {}
                     }
+                    idx += 1;
                 }
             }
-            _ => i += 1,
+            CssToken::LeftParen
+            | CssToken::Function(_)
+            | CssToken::LeftBracket
+            | CssToken::LeftBrace => {
+                outer_depth += 1;
+                idx += 1;
+            }
+            CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                outer_depth = outer_depth.saturating_sub(1);
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
         }
     }
     true
@@ -1220,7 +959,7 @@ pub(super) fn classify_timing_function(v: &CssValue) -> TimingStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenui_css_ir::value::CalcConst;
+    use zenui_css_value_parse::value::CalcConst;
 
     #[test]
     fn const_unit_relative_folds_case_insensitive_other_units_to_nan() {

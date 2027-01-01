@@ -3,8 +3,10 @@
 
 use crate::cascade::{
     CapabilityFlags, CapabilityMatrix, Environment, Facts, Inherited, InlineDecl, NodeFacts, Parse,
-    ParseInput, Resolve, StyleLayers, decode_inline_decls, encode_inline_decls,
+    ParseInput, Resolve, StyleLayers,
 };
+#[cfg(feature = "runtime-css")]
+use crate::cascade::{decode_inline_decls, encode_inline_decls};
 use crate::token::ColorToken;
 use crate::{Color, Length, LengthUnit, Opacity};
 
@@ -163,6 +165,7 @@ fn typed_inline_decl_constructors_match_parse_single_property_across_all_types()
     assert!(InlineDecl::from_typed_opacity("unknown-prop", Opacity::percent(50), cur).is_err());
 }
 
+#[cfg(feature = "runtime-css")]
 #[test]
 fn inline_blob_v3_covers_two_keyword_grid_logical_dashed_borders_and_shared_pool_fast_decode() {
     let cur = CapabilityMatrix::CURRENT;
@@ -275,6 +278,7 @@ fn runtime_css_sheet_caps_and_without_supports_conditions_fail_closed_on_full_ca
     assert_eq!(decoded.required_caps(), CapabilityFlags::CSS_GRID);
 }
 
+#[cfg(feature = "runtime-css")]
 #[test]
 fn inline_blob_v3_rejects_forged_required_caps_and_unknown_flag_bits() {
     let decls = InlineDecl::parse_css(
@@ -320,8 +324,8 @@ fn parse_inline_style_text_works_under_current_without_css_parse_crate() {
 #[cfg(not(feature = "runtime-css"))]
 #[test]
 fn static_build_enforces_zero_bypass_fail_closed_for_runtime_css_paths() {
-    use crate::cascade::blob_codec::{BLOB_ABI_HASH, BlobWriter, MAGIC_INLINE, MAGIC_SHEET};
-    use crate::cascade::{Sheet, SheetParseError, decode_compiled_sheet};
+    use crate::cascade::static_ir_emit::build_static_sheet;
+    use crate::cascade::{Sheet, SheetParseError};
     use std::sync::OnceLock;
 
     assert!(matches!(
@@ -346,85 +350,15 @@ fn static_build_enforces_zero_bypass_fail_closed_for_runtime_css_paths() {
         Err(SheetParseError::UnsupportedInput(_))
     ));
 
-    // checked_current == false 的 ZCS1 载荷在静态构建中必须返回 UnsupportedInput。
-    let mut unchecked_sheet = BlobWriter::new();
-    unchecked_sheet.write_bytes(&MAGIC_SHEET);
-    unchecked_sheet.write_u32(BLOB_ABI_HASH);
-    unchecked_sheet.write_u8(0); // checked_current = false
-    unchecked_sheet.write_u32(0); // required_caps
-    assert!(matches!(
-        decode_compiled_sheet(unchecked_sheet.as_slice()),
-        Err(SheetParseError::UnsupportedInput(_))
-    ));
-
-    // checked_current == false 的 ZCI1 载荷在静态构建中必须返回 UnsupportedInput。
-    let mut unchecked_inline = BlobWriter::new();
-    unchecked_inline.write_bytes(&MAGIC_INLINE);
-    unchecked_inline.write_u32(BLOB_ABI_HASH);
-    unchecked_inline.write_u32(0); // required_caps
-    unchecked_inline.write_varint(0); // strings
-    unchecked_inline.write_varint(0); // custom props
-    unchecked_inline.write_varint(0); // pool entries
-    unchecked_inline.write_varint(1); // 1 decl
-    unchecked_inline.write_bool(false); // checked_current = false
-    assert!(matches!(
-        decode_inline_decls(unchecked_inline.as_slice()),
-        Err(SheetParseError::UnsupportedInput(_))
-    ));
-
-    // 含未剥离 `@supports not selector(...)` 的 `checked_current = true` ZCS1 载荷必须返回 UnsupportedInput，
-    // 绝不静默返回 Ok(false) 导致取反后放行。
-    let mut supports_sheet = BlobWriter::new();
-    supports_sheet.write_bytes(&MAGIC_SHEET);
-    supports_sheet.write_u32(BLOB_ABI_HASH);
-    supports_sheet.write_u8(1); // checked_current = true
-    supports_sheet.write_u32(0); // required_caps = 0
-    // StringTable: ["view", ".a"]
-    supports_sheet.write_varint(2);
-    for s in ["view", ".a"] {
-        supports_sheet.write_varint(s.len());
-        supports_sheet.write_bytes(s.as_bytes());
-    }
-    supports_sheet.write_varint(0); // custom props
-    supports_sheet.write_varint(0); // pool entries
-    supports_sheet.write_varint(1); // 1 rule
-    // Rule 0: flags=0, layer=None, label=None, SelectorList(1 complex: head Tag("view"), 0 simples, no pseudo, 0 tail)
-    supports_sheet.write_u8(0);
-    supports_sheet.write_opt_varint(None);
-    supports_sheet.write_opt_varint(None);
-    supports_sheet.write_varint(1); // 1 selector
-    supports_sheet.write_u8(2); // ElementSelector::Tag
-    supports_sheet.write_varint(0); // "view"
-    supports_sheet.write_varint(0); // 0 simples
-    supports_sheet.write_u8(0); // no pseudo_element
-    supports_sheet.write_varint(0); // 0 tail
-    // Conditions: 1 -> Supports(Not(Selector(".a")))
-    supports_sheet.write_varint(1);
-    supports_sheet.write_u8(2); // RuleCondition::Supports
-    supports_sheet.write_u8(5); // SupportsCondition::Not
-    supports_sheet.write_u8(1); // SupportsCondition::Selector
-    supports_sheet.write_varint(1); // ".a"
-    supports_sheet.write_varint(0); // 0 decls
-    // properties, keyframes, layer_order, hooks, theme_defaults = 0
-    supports_sheet.write_varint(0);
-    supports_sheet.write_varint(0);
-    supports_sheet.write_varint(0);
-    supports_sheet.write_varint(0);
-    supports_sheet.write_varint(0);
-    assert!(matches!(
-        decode_compiled_sheet(supports_sheet.as_slice()),
-        Err(SheetParseError::UnsupportedInput(_))
-    ));
-
-    // 静态构建下有效 v3 CURRENT ZCS1 载荷完整端到端水合与求值（无需 zenui-css-parse）。
+    // 静态构建下有效 CURRENT `ZCT1`（StaticSheet）端到端水合与求值（零 zenui-css-parse）。
     let src_sheet = Parse::run(
         ParseInput::StyleText("padding-top: 12px; display: block grid"),
         CapabilityMatrix::CURRENT,
     )
     .expect("inline CURRENT sheet");
     assert_eq!(src_sheet.required_caps(), CapabilityFlags::CSS_GRID);
-    let mut zcs_blob = crate::cascade::encode_compiled_sheet(&src_sheet);
-    let hydrated = decode_compiled_sheet(&zcs_blob).expect("static ZCS1 v3 decode");
+    let mut owned = build_static_sheet(&src_sheet).expect("build ZCT1 StaticSheet");
+    let hydrated = owned.hydrate(true).expect("static ZCT1 hydrate");
     assert_eq!(hydrated.rule_count(), 1);
     assert_eq!(hydrated.required_caps(), CapabilityFlags::CSS_GRID);
 
@@ -455,9 +389,9 @@ fn static_build_enforces_zero_bypass_fail_closed_for_runtime_css_paths() {
     .expect("resolve hydrated");
     assert_eq!(resolved_src, resolved_hydrated);
 
-    // 篡改 ZCS1 头部 required_caps 为 0 在静态构建中亦须在 Phase 1 拒收。
-    zcs_blob[9..13].copy_from_slice(&0u32.to_le_bytes());
-    assert!(decode_compiled_sheet(&zcs_blob).is_err());
+    // 篡改 ZCT1 required_caps 为 0 在静态构建中亦须在 Phase 1 拒收。
+    owned.required_caps = 0;
+    assert!(owned.hydrate(true).is_err());
 }
 
 #[test]

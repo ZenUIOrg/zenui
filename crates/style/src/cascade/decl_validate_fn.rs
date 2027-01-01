@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use zenui_css_ir::value::{CalcExpr, CalcMathArg, CssValue, Unit};
-#[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::calc_eval::{EvalQty, css_saturate_i32, eval_css_qty};
 use super::capability_calc::{
@@ -397,71 +396,57 @@ pub(super) fn is_valid_font_family(v: &CssValue) -> bool {
 
 /// 校验原始声明文本中所有 `steps(...)` 首参字面数字均为严格 `<integer>`（拒绝 `steps(1.0)`，允许 `steps(calc(1.5 + 0.5))`）。
 pub(crate) fn steps_args_have_strict_ints(raw: &str) -> bool {
-    #[cfg(feature = "runtime-css")]
-    {
-        let Ok(tokens) = tokenize(raw) else {
-            return true;
-        };
-        let mut i = 0usize;
-        while i < tokens.len() {
-            if let CssToken::Function(name) = &tokens[i].token
-                && name.eq_ignore_ascii_case("steps")
-            {
-                let mut depth = 1usize;
-                i += 1;
-                let mut in_first_arg = true;
-                while i < tokens.len() && depth > 0 {
-                    match &tokens[i].token {
-                        CssToken::Function(_) | CssToken::LeftParen => depth += 1,
-                        CssToken::RightParen => depth -= 1,
-                        CssToken::Comma if depth == 1 => in_first_arg = false,
-                        CssToken::Number { is_int: false, .. } if depth == 1 && in_first_arg => {
-                            return false;
-                        }
-                        _ => {}
-                    }
-                    i += 1;
-                }
-                continue;
-            }
+    let Ok(tokens) = tokenize(raw) else {
+        return true;
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("steps")
+        {
+            let mut depth = 1usize;
             i += 1;
+            let mut in_first_arg = true;
+            while i < tokens.len() && depth > 0 {
+                match &tokens[i].token {
+                    CssToken::Function(_) | CssToken::LeftParen => depth += 1,
+                    CssToken::RightParen => depth -= 1,
+                    CssToken::Comma if depth == 1 => in_first_arg = false,
+                    CssToken::Number { is_int: false, .. } if depth == 1 && in_first_arg => {
+                        return false;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
         }
-        true
+        i += 1;
     }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        super::capability_calc::function_first_arg_numbers_are_integers(raw, "steps")
-    }
+    true
 }
 
 /// 校验顶层（非括号内）数字字面量均为严格 `<integer>`；当 `allow_zero_float` 为真时允许 `0.0`（用于 `columns: 0.0` 长度零值）。
 pub(crate) fn top_level_non_zero_numbers_are_ints(raw: &str, allow_zero_float: bool) -> bool {
-    #[cfg(feature = "runtime-css")]
-    {
-        let Ok(tokens) = tokenize(raw) else {
-            return false;
-        };
-        let mut depth = 0usize;
-        for tok in &tokens {
-            match &tok.token {
-                CssToken::Function(_) | CssToken::LeftParen | CssToken::LeftBracket => depth += 1,
-                CssToken::RightParen | CssToken::RightBracket => depth = depth.saturating_sub(1),
-                CssToken::Number {
-                    value,
-                    is_int: false,
-                    ..
-                } if depth == 0 && !(allow_zero_float && *value == 0.0) => {
-                    return false;
-                }
-                _ => {}
+    let Ok(tokens) = tokenize(raw) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match &tok.token {
+            CssToken::Function(_) | CssToken::LeftParen | CssToken::LeftBracket => depth += 1,
+            CssToken::RightParen | CssToken::RightBracket => depth = depth.saturating_sub(1),
+            CssToken::Number {
+                value,
+                is_int: false,
+                ..
+            } if depth == 0 && !(allow_zero_float && *value == 0.0) => {
+                return false;
             }
+            _ => {}
         }
-        true
     }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        super::capability_calc::top_level_non_zero_numbers_are_ints_static(raw, allow_zero_float)
-    }
+    true
 }
 
 /// 单一真源 `color-scheme` 解析器（CSS Color Adjust 1：`normal` 仅允许独项，`only` 仅允许首项或末项且至少含一个配色方案标识）。
@@ -495,7 +480,7 @@ pub(crate) fn eval_color_scheme(value: &CssValue) -> Option<Option<Arc<str>>> {
             }
             _ => {
                 seen_scheme = true;
-                out.push(zenui_css_ir::lexer::escape_css_ident(&s));
+                out.push(zenui_css_value_parse::at_rule::escape_css_ident(&s));
             }
         }
     }
@@ -639,34 +624,27 @@ fn is_fixed_size(v: &CssValue) -> bool {
 
 /// 校验原始声明文本中所有 `repeat(...)` 首参字面数字均为严格 `<integer>`（拒绝 `repeat(1.0, 1fr)`）。
 pub(super) fn repeat_counts_have_strict_ints(raw: &str) -> bool {
-    #[cfg(feature = "runtime-css")]
-    {
-        let Ok(tokens) = tokenize(raw) else {
-            return true;
-        };
-        let mut i = 0usize;
-        while i < tokens.len() {
-            if let CssToken::Function(name) = &tokens[i].token
-                && name.eq_ignore_ascii_case("repeat")
-            {
-                let mut j = i + 1;
-                while j < tokens.len() && matches!(tokens[j].token, CssToken::Whitespace) {
-                    j += 1;
-                }
-                if let Some(tok) = tokens.get(j)
-                    && matches!(tok.token, CssToken::Number { is_int: false, .. })
-                {
-                    return false;
-                }
+    let Ok(tokens) = tokenize(raw) else {
+        return true;
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let CssToken::Function(name) = &tokens[i].token
+            && name.eq_ignore_ascii_case("repeat")
+        {
+            let mut j = i + 1;
+            while j < tokens.len() && matches!(tokens[j].token, CssToken::Whitespace) {
+                j += 1;
             }
-            i += 1;
+            if let Some(tok) = tokens.get(j)
+                && matches!(tok.token, CssToken::Number { is_int: false, .. })
+            {
+                return false;
+            }
         }
-        true
+        i += 1;
     }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        super::capability_calc::function_first_arg_numbers_are_integers(raw, "repeat")
-    }
+    true
 }
 
 fn classify_repeat_fn(v: &CssValue) -> Option<(bool, bool)> {
@@ -1249,7 +1227,7 @@ pub(crate) fn is_full_cascade_transform_fn(v: &CssValue) -> bool {
         return false;
     };
     let mut buf = [0u8; 16];
-    let Some(lower) = super::value_helpers::ascii_lower_stack(name, &mut buf) else {
+    let Some(lower) = super::property_syntax::ascii_lower_stack(name, &mut buf) else {
         return false;
     };
     match lower {

@@ -13,7 +13,6 @@ use std::sync::{Arc, OnceLock};
 use zenui_css_ir::parser::ParsedRule;
 #[cfg(feature = "runtime-css")]
 use zenui_css_ir::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
-#[cfg(feature = "runtime-css")]
 use zenui_css_ir::value::CssValue;
 #[cfg(feature = "runtime-css")]
 use zenui_css_ir::value::CssWideKeyword;
@@ -26,7 +25,6 @@ use super::capability::{CapabilityError, CapabilityMatrix};
 use super::deps::TreeRelationFacts;
 use super::facts_index::TreeIndex;
 use super::property::{CustomPropId, PropertyId};
-#[cfg(feature = "runtime-css")]
 use super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
 #[cfg(feature = "runtime-css")]
 use super::sheet::LayerRankTable;
@@ -908,7 +906,6 @@ struct CompiledThemeCache {
     is_pure_literal: bool,
     derived_dep_mask: ThemeVarMask,
     root_custom_props: Option<Arc<super::computed::CustomProps>>,
-    #[cfg(feature = "runtime-css")]
     parsed_values: HashMap<CustomPropId, OnceLock<Option<CssValue>>>,
 }
 
@@ -1017,10 +1014,7 @@ impl ThemeVars {
         let PropertyId::Custom(id) = PropertyId::try_from_css_name(name)? else {
             return Err(DeclInternError::UnknownProperty(name.to_owned()));
         };
-        #[cfg(feature = "runtime-css")]
         let val = zenui_css_value_parse::parser::recover_declaration_value_eof(&value.into());
-        #[cfg(not(feature = "runtime-css"))]
-        let val = value.into();
         self.vars.insert(id, val);
         self.typed_entries.remove(&id);
         if let Some(slot) = theme_var_slot_from_name(name) {
@@ -1193,7 +1187,6 @@ impl ThemeVars {
     }
 
     /// 读取纯主题快表中的预归约值（对派生变量返回如 `"10px"` / `"calc(10px * 0.6)"`），未命中类型化表或缓存失效时回退原文。
-    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn reduced_get(&self, id: CustomPropId) -> Option<&str> {
         if let Some(entry) = self.typed_entries.get(&id)
@@ -1202,14 +1195,6 @@ impl ThemeVars {
             return Some(reduced_raw);
         }
         self.vars.get(&id).map(String::as_str)
-    }
-
-    /// 迭代全部类型化主题条目（供纯静态模式在 `:root` 覆写依赖变量时动态重算派生变量）。
-    #[cfg(any(not(feature = "runtime-css"), test))]
-    pub(crate) fn iter_typed_entries(
-        &self,
-    ) -> impl Iterator<Item = (CustomPropId, &super::theme_palette::TypedThemeEntry)> {
-        self.typed_entries.iter().map(|(&id, entry)| (id, entry))
     }
 
     fn compiled_cache(&self) -> &CompiledThemeCache {
@@ -1235,24 +1220,12 @@ impl ThemeVars {
                         }
                     } else {
                         total_bytes = total_bytes.saturating_add(raw.len());
-                        #[cfg(feature = "runtime-css")]
                         let invalid_raw = has_real_var_or_attr_token(raw)
                             || parse_single_wide_keyword(raw).is_some()
                             || zenui_css_value_parse::value::validate_declaration_value_str(
                                 raw, false, true,
                             )
                             .is_err();
-                        #[cfg(not(feature = "runtime-css"))]
-                        let invalid_raw = {
-                            let lower = raw.trim_ascii().to_ascii_lowercase();
-                            lower.contains("var(")
-                                || lower.contains("attr(")
-                                || matches!(
-                                    lower.as_str(),
-                                    "initial" | "inherit" | "unset" | "revert" | "revert-layer"
-                                )
-                                || !super::static_value_parse::is_safe_static_value_syntax(raw)
-                        };
                         if total_bytes > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES
                             || raw.len() > super::resolve::MAX_VAR_EXPANDED_BYTES
                             || raw.contains('\0')
@@ -1266,14 +1239,10 @@ impl ThemeVars {
             }
             let mut theme_id = 0u64;
             let mut root_custom_props = None;
-            #[cfg(feature = "runtime-css")]
             let mut parsed_values = HashMap::new();
             if is_pure {
                 let mut map = BTreeMap::new();
-                #[cfg(feature = "runtime-css")]
-                {
-                    parsed_values.reserve(self.vars.len());
-                }
+                parsed_values.reserve(self.vars.len());
                 for (&id, raw) in &self.vars {
                     if let Some(typed) = self.typed_entries.get(&id)
                         && let Some((reduced_raw, reduced_val)) = typed.reduced_pair()
@@ -1282,17 +1251,11 @@ impl ThemeVars {
                             id,
                             super::computed::CustomPropValue::Valid(reduced_raw.to_owned()),
                         );
-                        #[cfg(feature = "runtime-css")]
-                        {
-                            let slot = OnceLock::new();
-                            let _ = slot.set(Some(reduced_val.clone()));
-                            parsed_values.insert(id, slot);
-                        }
-                        #[cfg(not(feature = "runtime-css"))]
-                        let _ = reduced_val;
+                        let slot = OnceLock::new();
+                        let _ = slot.set(Some(reduced_val.clone()));
+                        parsed_values.insert(id, slot);
                     } else {
                         map.insert(id, super::computed::CustomPropValue::Valid(raw.clone()));
-                        #[cfg(feature = "runtime-css")]
                         parsed_values.insert(id, OnceLock::new());
                     }
                 }
@@ -1305,7 +1268,6 @@ impl ThemeVars {
                 is_pure_literal: is_pure,
                 derived_dep_mask,
                 root_custom_props,
-                #[cfg(feature = "runtime-css")]
                 parsed_values,
             }
         })
@@ -1337,7 +1299,6 @@ impl ThemeVars {
     }
 
     /// 对纯字面量或预归约主题变量返回其精确归约文本与预解析 `&CssValue`，零词法化、零分配直接借用。
-    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn cached_parsed_value(
         &self,
@@ -1358,7 +1319,6 @@ impl ThemeVars {
         Some((raw, parsed.as_ref()))
     }
 
-    #[cfg(feature = "runtime-css")]
     pub(crate) fn revert_layer_fallback(&self, id: CustomPropId, depth: usize) -> Option<&str> {
         self.revert_fallbacks
             .get(&id)
@@ -1513,7 +1473,6 @@ pub(crate) struct StrictMissing<'a> {
 }
 
 impl<'a> StrictMissing<'a> {
-    #[cfg(feature = "runtime-css")]
     pub(crate) const DISABLED: Self = Self {
         all: false,
         theme_vars: None,
@@ -1529,7 +1488,6 @@ impl<'a> StrictMissing<'a> {
         }
     }
 
-    #[cfg(feature = "runtime-css")]
     pub(crate) fn when(self, active: bool) -> Self {
         if active { self } else { Self::DISABLED }
     }

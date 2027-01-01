@@ -906,19 +906,11 @@ pub(crate) fn interpolate_custom_prop_value_cont(
             return Some(CustomPropValue::Valid(format!("{num}{unit}")));
         }
     }
-    // 3. 标准颜色文本（经 `parse_value` 或静态解析器 + Oklab 插值）。
-    #[cfg(feature = "runtime-css")]
-    let parsed_colors = (
-        zenui_css_value_parse::value::parse_value(ta).ok(),
-        zenui_css_value_parse::value::parse_value(tb).ok(),
-    );
-    #[cfg(not(feature = "runtime-css"))]
-    let parsed_colors = (
-        super::static_value_parse::parse_static_css_value(ta),
-        super::static_value_parse::parse_static_css_value(tb),
-    );
-    if let (Some(va), Some(vb)) = parsed_colors
-        && let (Some(ca), Some(cb)) = (parse_simple_color(&va), parse_simple_color(&vb))
+    // 3. 标准颜色文本（经 `parse_value` + Oklab 插值）。
+    if let (Ok(va), Ok(vb)) = (
+        zenui_css_value_parse::value::parse_value(ta),
+        zenui_css_value_parse::value::parse_value(tb),
+    ) && let (Some(ca), Some(cb)) = (parse_simple_color(&va), parse_simple_color(&vb))
     {
         let c = interpolate_color_oklab(ca, cb, t);
         let [r, g, b_ch, a_ch] = c.to_array();
@@ -934,7 +926,7 @@ pub(crate) fn interpolate_custom_prop_value_cont(
     None
 }
 
-fn parse_simple_color(v: &zenui_css_ir::value::CssValue) -> Option<ColorRgba> {
+fn parse_simple_color(v: &zenui_css_value_parse::value::CssValue) -> Option<ColorRgba> {
     let ctx = super::color_eval::ColorEvalCtx {
         current_color: super::color_eval::EvaluatedColor::from_rgba8(ColorRgba::BLACK),
         system_colors: super::facts::SystemColorPalette::light(),

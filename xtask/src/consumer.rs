@@ -193,7 +193,7 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
 
     if violations.is_empty() {
         Ok(vec![
-            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-metal / zenui-vulkan / zenui-render / zenui-host / zenui-windows；目标侧不含 zenui-css-value-parse / zenui-css-parse / zenui-css / zenui-tailwind 且 zenui-style 未开启 runtime-css / cssom-trace / blob-encode"
+            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-metal / zenui-vulkan / zenui-render / zenui-host / zenui-windows；目标侧不含 zenui-css-parse / zenui-css / zenui-tailwind 且 zenui-style 未开启 runtime-css / cssom-trace / blob-encode"
                 .to_owned(),
         ])
     } else {
@@ -256,8 +256,8 @@ fn check_tree(metadata: &serde_json::Value, violations: &mut Vec<String>) {
 }
 
 /// 校验最小静态 consumer 的目标侧（不含 proc-macro 宿主侧）依赖树：
-/// 禁止 `zenui-css-value-parse` / `zenui-css-parse` / `zenui-css` / `zenui-tailwind`
-/// 进入默认目标二进制，且 `zenui-style` 不得开启 `runtime-css` / `cssom-trace` / `blob-encode`。
+/// 禁止 `zenui-css-parse` / `zenui-css` / `zenui-tailwind` 进入默认目标二进制，
+/// 且 `zenui-style` 不得开启 `runtime-css` / `cssom-trace` / `blob-encode`。
 fn check_target_tree(tree_stdout: &str, violations: &mut Vec<String>) {
     let mut saw_style = false;
     let mut reported = std::collections::BTreeSet::new();
@@ -269,13 +269,11 @@ fn check_target_tree(tree_stdout: &str, violations: &mut Vec<String>) {
         let Some(name) = trimmed.split_whitespace().next() else {
             continue;
         };
-        if matches!(
-            name,
-            "zenui-css-value-parse" | "zenui-css-parse" | "zenui-css" | "zenui-tailwind"
-        ) && reported.insert(format!("crate:{name}"))
+        if matches!(name, "zenui-css-parse" | "zenui-css" | "zenui-tailwind")
+            && reported.insert(format!("crate:{name}"))
         {
             violations.push(format!(
-                "最小 consumer 的目标侧依赖树包含 {name}；默认静态应用不得链接 CSS 解析器或运行期 Tailwind 编译器"
+                "最小 consumer 的目标侧依赖树包含 {name}；默认静态应用不得链接 CSS 样式表解析器或运行期 Tailwind 编译器"
             ));
         }
         if name == "zenui-style" {
@@ -363,6 +361,7 @@ zenui-minimal-consumer v0.0.0 (E:\\code\\[work]\\consumer) []
 zenui v0.1.0 (E:\\code\\[work]\\crates\\zenui) [default]
 zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [default] (*)
 zenui-css-ir v0.1.0 (E:\\code\\[work]\\crates\\css-ir) []
+zenui-css-value-parse v0.1.0 (E:\\code\\[work]\\crates\\css-value-parse) []
 ";
         let mut violations = Vec::new();
         check_target_tree(sample, &mut violations);
@@ -375,7 +374,6 @@ zenui-css-ir v0.1.0 (E:\\code\\[work]\\crates\\css-ir) []
 zenui-minimal-consumer v0.0.0 []
 zenui v0.1.0 [default,dynamic-class]
 zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [blob-encode, cssom-trace runtime-css] (*)
-zenui-css-value-parse v0.1.0 []
 zenui-css-parse v0.1.0 []
 zenui-css v0.1.0 []
 zenui-tailwind v0.1.0 []
@@ -383,7 +381,6 @@ zenui-tailwind v0.1.0 []
         let mut violations = Vec::new();
         check_target_tree(sample, &mut violations);
         for needle in [
-            "zenui-css-value-parse",
             "zenui-css-parse",
             "zenui-css",
             "zenui-tailwind",

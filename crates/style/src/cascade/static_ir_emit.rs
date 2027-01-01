@@ -77,7 +77,7 @@ pub(super) struct EmitTables {
 
 /// 拥有所有权的编译期静态样式表 IR（供宿主侧生成 Rust 源码与宏测试往返水合）。
 pub struct OwnedStaticSheet {
-    required_caps: u32,
+    pub(crate) required_caps: u32,
     tables: EmitTables,
 }
 
@@ -1097,20 +1097,12 @@ pub fn build_static_sheet(sheet: &CompiledSheet) -> Result<OwnedStaticSheet, She
         let custom_idx = t.intern_custom_prop(prop.prop.name);
         let syntax = t.emit_syntax(&prop.prop.syntax);
         let initial_raw = t.intern_opt_str(prop.prop.initial_value.as_deref());
-        let initial_val = match prop.prop.initial_value.as_deref() {
-            Some(raw) => match zenui_css_value_parse::value::parse_value(raw) {
-                Ok(parsed) => t.emit_val(&parsed)?,
-                Err(_) => NONE_U32,
-            },
-            None => NONE_U32,
-        };
         let (cond_start, cond_len) = t.emit_conditions(&prop.conditions)?;
         t.properties.push(StaticPropRule {
             custom_idx,
             syntax,
             inherits: prop.prop.inherits,
             initial_raw,
-            initial_val,
             cond_start,
             cond_len,
         });
@@ -1173,14 +1165,9 @@ pub fn build_static_sheet(sheet: &CompiledSheet) -> Result<OwnedStaticSheet, She
     for (cid, raw) in sorted_defaults {
         let custom_idx = t.intern_custom_prop(cid);
         let raw_idx = t.intern_str(raw);
-        let val_idx = match zenui_css_value_parse::value::parse_value(raw) {
-            Ok(parsed) => t.emit_val(&parsed)?,
-            Err(_) => NONE_U32,
-        };
         t.theme_defaults.push(StaticThemeDefault {
             custom_idx,
             raw: raw_idx,
-            val: val_idx,
         });
     }
 

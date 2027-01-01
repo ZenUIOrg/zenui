@@ -73,7 +73,7 @@ impl ThemeVarMask {
     }
 
     /// 两个掩码是否存在交集。
-    #[cfg(any(not(feature = "runtime-css"), test))]
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn intersects(self, other: Self) -> bool {
         ((self.0[0] & other.0[0]) | (self.0[1] & other.0[1]) | (self.0[2] & other.0[2])) != 0
@@ -255,13 +255,9 @@ fn short_color_slug_token(slug: &str) -> Option<ColorToken> {
     }
 }
 
-/// 主题变量的类型化值与预归约缓存条目。
+/// 主题变量的类型化预归约缓存条目（符号表达原文由 `ThemeVars::vars` 单一持有）。
 #[derive(Clone, Debug)]
 pub(crate) struct TypedThemeEntry {
-    /// 原始符号 [`CssValue`]（含 `var(--radius)` 等引用，供 `:root` 或 `ThemeVars::insert`
-    /// 覆写上游依赖变量时动态求值，绝不因上游覆写而被丢弃）。
-    #[cfg_attr(feature = "runtime-css", allow(dead_code))]
-    pub(crate) symbolic: CssValue,
     /// `:root` 与主题表未覆写上游依赖变量时的预归约 `(CSS文本, 无var() CssValue)` 缓存；
     /// 一旦上游依赖被 `ThemeVars::insert` / `insert_typed` 改写即置为 `None`，触发动态重算。
     pub(crate) reduced: Option<(String, CssValue)>,
@@ -272,23 +268,19 @@ pub(crate) struct TypedThemeEntry {
 impl TypedThemeEntry {
     /// 构造无上游变量依赖的纯字面量类型化主题条目。
     pub(crate) fn literal(raw: impl Into<String>, value: CssValue) -> Self {
-        let raw = raw.into();
         Self {
-            symbolic: value.clone(),
-            reduced: Some((raw, value)),
+            reduced: Some((raw.into(), value)),
             deps: ThemeVarMask::EMPTY,
         }
     }
 
     /// 构造依赖上游主题变量（如 `--radius` / `--focus-ring-width`）的预归约条目。
     pub(crate) fn derived(
-        symbolic: CssValue,
         reduced_raw: String,
         reduced_value: CssValue,
         deps: ThemeVarMask,
     ) -> Self {
         Self {
-            symbolic,
             reduced: Some((reduced_raw, reduced_value)),
             deps,
         }

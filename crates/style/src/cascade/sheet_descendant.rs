@@ -1258,12 +1258,12 @@ pub(crate) fn build_rule_descendant_filter_budgeted<E>(
 
 /// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、按分支剪枝视图、
 /// 后代 `@container` 合取标记与伪元素 4 位掩码。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> FinalizedSheetMeta {
     finalize_compiled_rules_inner(rules, false)
 }
 
-/// 复用 Phase 1 已预算构造的后代目标标记与剪枝视图完成表级汇总（供 `blob_decode` Phase 2 调用）。
-#[cfg(feature = "runtime-css")]
+/// 复用 Phase 1 已预算构造的后代目标标记与剪枝视图完成表级汇总（供静态 IR 与 `blob_decode` Phase 2 调用）。
 pub(crate) fn finalize_compiled_rules_with_precomputed_filters(
     rules: &mut [CompiledRule],
 ) -> FinalizedSheetMeta {

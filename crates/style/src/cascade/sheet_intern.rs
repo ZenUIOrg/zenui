@@ -716,7 +716,7 @@ impl Sheet {
     }
 
     /// 供 `view!` / `recipe!` 宏展开编译期类型化静态 IR（[`super::static_ir::StaticSheet`]）
-    /// 使用的按规范化 token 与静态表内容去重驻留入口（零解析、零 `zenui-css-value-parse`）。
+    /// 使用的按规范化 token 与静态表内容去重驻留入口（零样式表解析器 `zenui-css-parse`）。
     #[doc(hidden)]
     pub fn interned_static_sheet(
         tokens: &'static [&'static str],

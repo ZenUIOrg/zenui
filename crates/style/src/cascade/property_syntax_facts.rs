@@ -3,13 +3,12 @@
 //! 供 `property_syntax` 在 `CURRENT` / `FULL_CASCADE` 构表与运行期校验间复用，
 //! 彻底消除多分支 `Union` 的深拷贝、急切 `Debug` 格式化放大与 `O(|Union| × |raw_init|)` 重复分词。
 
-#[cfg(feature = "runtime-css")]
-use zenui_css_ir::property_syntax::SyntaxDataType;
-use zenui_css_ir::property_syntax::SyntaxMultiplier;
-#[cfg(not(feature = "runtime-css"))]
-use zenui_css_ir::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
-#[cfg(feature = "runtime-css")]
+use std::borrow::Cow;
+
 use zenui_css_value_parse::lexer::{CssToken, tokenize};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::property_syntax::SyntaxDataType;
+use zenui_css_value_parse::property_syntax::SyntaxMultiplier;
 
 use super::super::sheet::PropertySyntax;
 
@@ -157,190 +156,81 @@ pub(super) struct RawInitFacts {
 
 impl RawInitFacts {
     pub(super) fn from_raw(raw: &str) -> Self {
-        #[cfg(feature = "runtime-css")]
-        {
-            let Ok(tokens) = tokenize(raw) else {
-                return Self {
-                    top_level_numbers_are_ints: false,
-                    single_ident: None,
-                    plus_uniform_ident: None,
-                    hash_uniform_ident: None,
-                };
+        let Ok(tokens) = tokenize(raw) else {
+            return Self {
+                top_level_numbers_are_ints: false,
+                single_ident: None,
+                plus_uniform_ident: None,
+                hash_uniform_ident: None,
             };
-            let mut depth = 0usize;
-            let mut top_ints = true;
-            let mut non_ws_count = 0usize;
-            let mut first_ident: Option<&str> = None;
-            let mut all_same_ident = true;
-            let mut hash_valid = true;
-            let mut expect_ident = true;
-
-            for tok in &tokens {
-                match &tok.token {
-                    CssToken::Whitespace => continue,
-                    CssToken::LeftParen
-                    | CssToken::Function(_)
-                    | CssToken::LeftBracket
-                    | CssToken::LeftBrace => {
-                        depth += 1;
-                        all_same_ident = false;
-                        hash_valid = false;
-                    }
-                    CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
-                        depth = depth.saturating_sub(1);
-                        all_same_ident = false;
-                        hash_valid = false;
-                    }
-                    CssToken::Number { is_int: false, .. } if depth == 0 => {
-                        top_ints = false;
-                        all_same_ident = false;
-                        hash_valid = false;
-                    }
-                    CssToken::Ident(s) => {
-                        if non_ws_count == 0 {
-                            first_ident = Some(s.as_str());
-                        } else if first_ident != Some(s.as_str()) {
-                            all_same_ident = false;
-                            hash_valid = false;
-                        }
-                        if !expect_ident {
-                            hash_valid = false;
-                        }
-                        expect_ident = false;
-                    }
-                    CssToken::Comma => {
-                        all_same_ident = false;
-                        if expect_ident {
-                            hash_valid = false;
-                        }
-                        expect_ident = true;
-                    }
-                    _ => {
-                        all_same_ident = false;
-                        hash_valid = false;
-                    }
-                }
-                non_ws_count += 1;
-            }
-            let single_ident = if non_ws_count == 1 && all_same_ident {
-                first_ident.map(str::to_owned)
-            } else {
-                None
-            };
-            let plus_uniform_ident = if non_ws_count >= 1 && all_same_ident {
-                first_ident.map(str::to_owned)
-            } else {
-                None
-            };
-            let hash_uniform_ident = if non_ws_count >= 1 && hash_valid && !expect_ident {
-                first_ident.map(str::to_owned)
-            } else {
-                None
-            };
-            Self {
-                top_level_numbers_are_ints: top_ints,
-                single_ident,
-                plus_uniform_ident,
-                hash_uniform_ident,
-            }
-        }
-        #[cfg(not(feature = "runtime-css"))]
-        {
-            Self::from_raw_static(raw)
-        }
-    }
-
-    #[cfg(not(feature = "runtime-css"))]
-    fn from_raw_static(raw: &str) -> Self {
-        use super::super::capability_calc::top_level_numbers_are_integers;
-        use super::super::value_helpers::{
-            scan_css_ident_decoded, starts_css_ident, starts_css_number,
         };
-
-        let top_ints = top_level_numbers_are_integers(raw);
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
+        let mut depth = 0usize;
+        let mut top_ints = true;
         let mut non_ws_count = 0usize;
-        let mut first_ident: Option<String> = None;
+        let mut first_ident: Option<&str> = None;
         let mut all_same_ident = true;
         let mut hash_valid = true;
         let mut expect_ident = true;
 
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b.is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = if i + 1 < bytes.len() {
-                    i + 2
-                } else {
-                    bytes.len()
-                };
-                continue;
-            }
-            if b == b',' {
-                all_same_ident = false;
-                if expect_ident {
-                    hash_valid = false;
-                }
-                expect_ident = true;
-                non_ws_count += 1;
-                i += 1;
-                continue;
-            }
-            if !starts_css_number(bytes, i) && starts_css_ident(bytes, i) {
-                let start = i;
-                let mut buf = [0u8; 64];
-                let (next_i, decoded_len) = scan_css_ident_decoded(bytes, i, &mut buf);
-                if next_i < bytes.len() && bytes[next_i] == b'(' {
-                    all_same_ident = false;
-                    hash_valid = false;
-                    break;
-                }
-                let ident_str = if let Some(n) = decoded_len
-                    && let Ok(s) = std::str::from_utf8(&buf[..n])
-                {
-                    s.to_owned()
-                } else {
-                    raw[start..next_i].to_owned()
-                };
-                if non_ws_count == 0 {
-                    first_ident = Some(ident_str);
-                } else if first_ident.as_deref() != Some(ident_str.as_str()) {
+        for tok in &tokens {
+            match &tok.token {
+                CssToken::Whitespace => continue,
+                CssToken::LeftParen
+                | CssToken::Function(_)
+                | CssToken::LeftBracket
+                | CssToken::LeftBrace => {
+                    depth += 1;
                     all_same_ident = false;
                     hash_valid = false;
                 }
-                if !expect_ident {
+                CssToken::RightParen | CssToken::RightBracket | CssToken::RightBrace => {
+                    depth = depth.saturating_sub(1);
+                    all_same_ident = false;
                     hash_valid = false;
                 }
-                expect_ident = false;
-                non_ws_count += 1;
-                i = next_i;
-                continue;
+                CssToken::Number { is_int: false, .. } if depth == 0 => {
+                    top_ints = false;
+                    all_same_ident = false;
+                    hash_valid = false;
+                }
+                CssToken::Ident(s) => {
+                    if non_ws_count == 0 {
+                        first_ident = Some(s.as_str());
+                    } else if first_ident != Some(s.as_str()) {
+                        all_same_ident = false;
+                        hash_valid = false;
+                    }
+                    if !expect_ident {
+                        hash_valid = false;
+                    }
+                    expect_ident = false;
+                }
+                CssToken::Comma => {
+                    all_same_ident = false;
+                    if expect_ident {
+                        hash_valid = false;
+                    }
+                    expect_ident = true;
+                }
+                _ => {
+                    all_same_ident = false;
+                    hash_valid = false;
+                }
             }
-            all_same_ident = false;
-            hash_valid = false;
             non_ws_count += 1;
-            break;
         }
         let single_ident = if non_ws_count == 1 && all_same_ident {
-            first_ident.clone()
+            first_ident.map(str::to_owned)
         } else {
             None
         };
         let plus_uniform_ident = if non_ws_count >= 1 && all_same_ident {
-            first_ident.clone()
+            first_ident.map(str::to_owned)
         } else {
             None
         };
         let hash_uniform_ident = if non_ws_count >= 1 && hash_valid && !expect_ident {
-            first_ident
+            first_ident.map(str::to_owned)
         } else {
             None
         };
@@ -362,11 +252,6 @@ impl RawInitFacts {
             SyntaxMultiplier::Plus => self.plus_uniform_ident.as_deref() == Some(expected),
             SyntaxMultiplier::Hash => self.hash_uniform_ident.as_deref() == Some(expected),
         }
-    }
-
-    #[cfg(not(feature = "runtime-css"))]
-    pub(super) fn single_ident_ref(&self) -> Option<&str> {
-        self.single_ident.as_deref()
     }
 }
 
@@ -442,7 +327,17 @@ pub(super) fn visit_public_syntax_components<'a>(
     if count == 0 { None } else { Some(matched) }
 }
 
-pub(crate) use super::super::value_helpers::truncate_diag_text;
+pub(crate) fn truncate_diag_text(s: &str, max_bytes: usize) -> Cow<'_, str> {
+    if s.len() <= max_bytes {
+        Cow::Borrowed(s)
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        Cow::Owned(format!("{}...", &s[..end]))
+    }
+}
 
 pub(super) fn summarize_public_syntax_for_diag(syntax: &PropertySyntax) -> String {
     match syntax {
@@ -458,7 +353,6 @@ pub(super) fn summarize_public_syntax_for_diag(syntax: &PropertySyntax) -> Strin
 }
 
 /// 检测记号流中是否含仅依赖本元素 `font-size` 的字体相对长度单位（`em`/`ex`/`ch`/`cap`/`ic`）。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn contains_font_relative_unit(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
@@ -475,7 +369,6 @@ pub(crate) fn contains_font_relative_unit(raw: &str) -> bool {
 }
 
 /// 检测记号流中是否含依赖 `:root` 计算 `font-size` 的根字体相对长度单位（`rem`/`rex`/`rch`/`rcap`/`ric`）。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn contains_root_font_relative_unit(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
@@ -492,7 +385,6 @@ pub(crate) fn contains_root_font_relative_unit(raw: &str) -> bool {
 }
 
 /// 检测记号流中是否含依赖本元素计算 `line-height` 的 `lh` 单位。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn contains_lh_unit(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
@@ -506,7 +398,6 @@ pub(crate) fn contains_lh_unit(raw: &str) -> bool {
 }
 
 /// 检测记号流中是否含依赖根元素计算 `line-height` 的 `rlh` 单位。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn contains_rlh_unit(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
@@ -520,7 +411,6 @@ pub(crate) fn contains_rlh_unit(raw: &str) -> bool {
 }
 
 /// 检测记号流中是否包含依赖使用态 `color-scheme` 的表达式（`light-dark(` 或系统色关键字）。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
     let Ok(tokens) = tokenize(raw) else {
         return false;
@@ -536,292 +426,19 @@ pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
     })
 }
 
-/// 纯静态模式：迭代检测 `CssValue` AST 中是否含满足谓词的单位或依赖 `color-scheme` 的节点。
-#[cfg(not(feature = "runtime-css"))]
-fn ast_any_unit(root: &CssValue, pred: fn(&Unit) -> bool) -> bool {
-    enum Node<'a> {
-        Val(&'a CssValue),
-        Calc(&'a CalcExpr),
-    }
-    let mut stack = vec![Node::Val(root)];
-    while let Some(node) = stack.pop() {
-        match node {
-            Node::Val(v) => match v {
-                CssValue::Dimension { unit, .. } => {
-                    if pred(unit) {
-                        return true;
-                    }
-                }
-                CssValue::Calc(e) => stack.push(Node::Calc(e)),
-                CssValue::List { items, .. } | CssValue::Function { args: items, .. } => {
-                    for it in items {
-                        stack.push(Node::Val(it));
-                    }
-                }
-                CssValue::ParenBlock(i) | CssValue::BracketBlock(i) => stack.push(Node::Val(i)),
-                CssValue::Color(CssColor::Rgb { r, g, b, alpha }) => {
-                    stack.push(Node::Val(r));
-                    stack.push(Node::Val(g));
-                    stack.push(Node::Val(b));
-                    if let Some(a) = alpha.as_deref() {
-                        stack.push(Node::Val(a));
-                    }
-                }
-                CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
-                    stack.push(Node::Val(h));
-                    stack.push(Node::Val(s));
-                    stack.push(Node::Val(l));
-                    if let Some(a) = alpha.as_deref() {
-                        stack.push(Node::Val(a));
-                    }
-                }
-                CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
-                    stack.push(Node::Val(l));
-                    stack.push(Node::Val(c));
-                    stack.push(Node::Val(h));
-                    if let Some(a) = alpha.as_deref() {
-                        stack.push(Node::Val(a));
-                    }
-                }
-                CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-                    stack.push(Node::Val(&left.color));
-                    stack.push(Node::Val(&right.color));
-                    if let Some(p) = &left.percentage {
-                        stack.push(Node::Val(p));
-                    }
-                    if let Some(p) = &right.percentage {
-                        stack.push(Node::Val(p));
-                    }
-                }
-                _ => {}
-            },
-            Node::Calc(e) => match e {
-                CalcExpr::Dimension { unit, .. } => {
-                    if pred(unit) {
-                        return true;
-                    }
-                }
-                CalcExpr::Neg(a) => stack.push(Node::Calc(a)),
-                CalcExpr::Add(a, b)
-                | CalcExpr::Sub(a, b)
-                | CalcExpr::Mul(a, b)
-                | CalcExpr::Div(a, b) => {
-                    stack.push(Node::Calc(a));
-                    stack.push(Node::Calc(b));
-                }
-                CalcExpr::Min(xs) | CalcExpr::Max(xs) => {
-                    for x in xs {
-                        stack.push(Node::Calc(x));
-                    }
-                }
-                CalcExpr::Clamp(a, b, c) => {
-                    stack.push(Node::Calc(a));
-                    stack.push(Node::Calc(b));
-                    stack.push(Node::Calc(c));
-                }
-                CalcExpr::MathFn { args, .. } => {
-                    for a in args {
-                        if let CalcMathArg::Expr(ex) = a {
-                            stack.push(Node::Calc(ex));
-                        }
-                    }
-                }
-                _ => {}
-            },
-        }
-    }
-    false
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn ast_contains_font_relative_unit(v: &CssValue) -> bool {
-    ast_any_unit(v, |u| {
-        matches!(u, Unit::Em | Unit::Ex | Unit::Ch | Unit::Cap | Unit::Ic)
-    })
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn ast_contains_root_font_relative_unit(v: &CssValue) -> bool {
-    ast_any_unit(v, |u| {
-        matches!(u, Unit::Rem)
-            || matches!(
-                u,
-                Unit::Other(s) if matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "rex" | "rch" | "rcap" | "ric"
-                )
-            )
-    })
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn ast_contains_lh_unit(v: &CssValue) -> bool {
-    ast_any_unit(v, |u| matches!(u, Unit::Lh))
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn ast_contains_rlh_unit(v: &CssValue) -> bool {
-    ast_any_unit(v, |u| matches!(u, Unit::Rlh))
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn ast_contains_light_dark_fn(root: &CssValue) -> bool {
-    let mut stack = vec![root];
-    while let Some(v) = stack.pop() {
-        match v {
-            CssValue::Color(CssColor::System { .. } | CssColor::WebkitLink { .. }) => return true,
-            CssValue::Function { name, args } => {
-                if name.eq_ignore_ascii_case("light-dark") {
-                    return true;
-                }
-                stack.extend(args.iter());
-            }
-            CssValue::List { items, .. } => stack.extend(items.iter()),
-            CssValue::ParenBlock(i) | CssValue::BracketBlock(i) => stack.push(i),
-            CssValue::Color(CssColor::ColorMix { left, right, .. }) => {
-                stack.push(&left.color);
-                stack.push(&right.color);
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 /// 判定原始文本是否为单个严格 `<integer>` 记号（拒绝 `1.0`、`1e2` 等非整数词法）。
-pub(crate) use super::super::value_helpers::is_strict_integer_raw;
-
-fn is_transform_angle_arg(v: &zenui_css_ir::value::CssValue) -> bool {
-    super::super::capability_calc::is_angle_value(v)
-        || matches!(v, zenui_css_ir::value::CssValue::Number(n) if *n == 0.0)
-}
-
-pub(crate) fn is_s01_2d_transform_fn(v: &zenui_css_ir::value::CssValue) -> bool {
-    use super::super::capability_calc::{
-        is_finite_number, is_length_percentage, is_number_or_percentage,
-    };
-    let zenui_css_ir::value::CssValue::Function { name, args } = v else {
+pub(crate) fn is_strict_integer_raw(raw: &str) -> bool {
+    let Ok(tokens) = tokenize(raw) else {
         return false;
     };
-    let mut buf = [0u8; 16];
-    let Some(lower) = ascii_lower_stack(name, &mut buf) else {
+    let mut non_ws = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, CssToken::Whitespace));
+    let Some(first) = non_ws.next() else {
         return false;
     };
-    match lower {
-        "translate" => (1..=2).contains(&args.len()) && args.iter().all(is_length_percentage),
-        "translatex" | "translatey" => args.len() == 1 && is_length_percentage(&args[0]),
-        "scale" => (1..=2).contains(&args.len()) && args.iter().all(is_number_or_percentage),
-        "scalex" | "scaley" => args.len() == 1 && is_number_or_percentage(&args[0]),
-        "rotate" | "rotatez" => args.len() == 1 && is_transform_angle_arg(&args[0]),
-        "skew" => (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle_arg),
-        "skewx" | "skewy" => args.len() == 1 && is_transform_angle_arg(&args[0]),
-        "matrix" => args.len() == 6 && args.iter().all(is_finite_number),
-        _ => false,
-    }
-}
-
-pub(crate) fn is_3d_transform_fn(v: &zenui_css_ir::value::CssValue) -> bool {
-    use super::super::capability_calc::{
-        is_finite_number, is_length_percentage, is_length_value, is_non_negative_length_value,
-        is_number_or_percentage,
-    };
-    let zenui_css_ir::value::CssValue::Function { name, args } = v else {
+    if non_ws.next().is_some() {
         return false;
-    };
-    let mut buf = [0u8; 16];
-    let Some(lower) = ascii_lower_stack(name, &mut buf) else {
-        return false;
-    };
-    match lower {
-        "translatez" => args.len() == 1 && is_length_value(&args[0]),
-        "translate3d" => {
-            args.len() == 3
-                && is_length_percentage(&args[0])
-                && is_length_percentage(&args[1])
-                && is_length_value(&args[2])
-        }
-        "scalez" => args.len() == 1 && is_number_or_percentage(&args[0]),
-        "scale3d" => args.len() == 3 && args.iter().all(is_number_or_percentage),
-        "rotatex" | "rotatey" => args.len() == 1 && is_transform_angle_arg(&args[0]),
-        "rotate3d" => {
-            args.len() == 4
-                && args[..3].iter().all(is_finite_number)
-                && is_transform_angle_arg(&args[3])
-        }
-        "matrix3d" => args.len() == 16 && args.iter().all(is_finite_number),
-        "perspective" => {
-            args.len() == 1
-                && (matches!(&args[0], zenui_css_ir::value::CssValue::Ident(s) if s.eq_ignore_ascii_case("none"))
-                    || is_non_negative_length_value(&args[0]))
-        }
-        _ => false,
     }
-}
-
-pub(crate) fn is_any_2d_transform_fn(v: &zenui_css_ir::value::CssValue) -> bool {
-    is_s01_2d_transform_fn(v)
-}
-
-pub(crate) fn is_any_transform_fn(v: &zenui_css_ir::value::CssValue) -> bool {
-    is_any_2d_transform_fn(v) || is_3d_transform_fn(v)
-}
-
-pub(super) fn matches_transform_component_ref(
-    comp: SyntaxComponentRef<'_>,
-    v: &zenui_css_ir::value::CssValue,
-    pred: fn(&zenui_css_ir::value::CssValue) -> bool,
-) -> bool {
-    use zenui_css_ir::value::{CssValue, ListSeparator};
-    let check_single = |item: &CssValue| match comp.data_type {
-        SyntaxDataTypeRef::TransformFunction => pred(item),
-        SyntaxDataTypeRef::TransformList => match item {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => !items.is_empty() && items.iter().all(pred),
-            other => pred(other),
-        },
-        _ => false,
-    };
-    match comp.multiplier {
-        SyntaxMultiplier::Single => check_single(v),
-        SyntaxMultiplier::Plus => match v {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => !items.is_empty() && items.iter().all(check_single),
-            CssValue::List {
-                separator: ListSeparator::Comma,
-                ..
-            }
-            | CssValue::Empty => false,
-            other => check_single(other),
-        },
-        SyntaxMultiplier::Hash => match v {
-            CssValue::List {
-                separator: ListSeparator::Comma,
-                items,
-            } => !items.is_empty() && items.iter().all(check_single),
-            CssValue::Empty => false,
-            other => check_single(other),
-        },
-    }
-}
-
-pub(super) fn value_contains_transform_kind(
-    v: &zenui_css_ir::value::CssValue,
-    pred: fn(&zenui_css_ir::value::CssValue) -> bool,
-) -> bool {
-    let mut stack = vec![v];
-    while let Some(node) = stack.pop() {
-        match node {
-            zenui_css_ir::value::CssValue::List { items, .. } => stack.extend(items.iter()),
-            other => {
-                if pred(other) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    matches!(first.token, CssToken::Number { is_int: true, .. })
 }

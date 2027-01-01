@@ -502,33 +502,20 @@ impl Theme {
                 );
             } else if let (Some(base_val), Some(base_raw)) = (base_radius, base_radius_raw.as_ref())
             {
-                let (symbolic, reduced_raw, reduced_value) = if let Some((f, f_str)) = factor_opt {
-                    let sym = CssValue::Calc(CalcExpr::Mul(
-                        Box::new(CalcExpr::Var {
-                            name: "--radius".to_owned(),
-                            fallback: None,
-                            fallback_raw: None,
-                        }),
-                        Box::new(CalcExpr::Number(f)),
-                    ));
+                let (reduced_raw, reduced_value) = if let Some((f, f_str)) = factor_opt {
                     let red_raw = format!("calc({base_raw} * {f_str})");
                     let red_val = CssValue::Calc(CalcExpr::Mul(
                         Box::new(radius_to_calc_expr(base_val)),
                         Box::new(CalcExpr::Number(f)),
                     ));
-                    (sym, red_raw, red_val)
+                    (red_raw, red_val)
                 } else {
-                    let sym = CssValue::Var {
-                        name: "--radius".to_owned(),
-                        fallback: None,
-                        fallback_raw: None,
-                    };
-                    (sym, base_raw.clone(), radius_to_css_value(base_val))
+                    (base_raw.clone(), radius_to_css_value(base_val))
                 };
                 let _ = vars.insert_typed(
                     var_name,
                     derived_expr,
-                    TypedThemeEntry::derived(symbolic, reduced_raw, reduced_value, dep_radius),
+                    TypedThemeEntry::derived(reduced_raw, reduced_value, dep_radius),
                 );
             }
         }
@@ -548,21 +535,11 @@ impl Theme {
                 TypedThemeEntry::literal(raw, radius_to_css_value(ctrl_rad)),
             );
         } else if let (Some(base_val), Some(base_raw)) = (base_radius, base_radius_raw.as_ref()) {
-            let sym = CssValue::Var {
-                name: "--radius-lg".to_owned(),
-                fallback: None,
-                fallback_raw: None,
-            };
             let deps = dep_radius.union(ThemeVarMask::from_slot(SLOT_RADIUS_LG));
             let _ = vars.insert_typed(
                 "--radius-control",
                 "var(--radius-lg)",
-                TypedThemeEntry::derived(
-                    sym,
-                    base_raw.clone(),
-                    radius_to_css_value(base_val),
-                    deps,
-                ),
+                TypedThemeEntry::derived(base_raw.clone(), radius_to_css_value(base_val), deps),
             );
         }
         let ring_px = self.focus_ring_width();
@@ -580,11 +557,6 @@ impl Theme {
             "--ring-width-focus",
             "var(--focus-ring-width)",
             TypedThemeEntry::derived(
-                CssValue::Var {
-                    name: "--focus-ring-width".to_owned(),
-                    fallback: None,
-                    fallback_raw: None,
-                },
                 ring_raw,
                 ring_val,
                 ThemeVarMask::from_slot(SLOT_FOCUS_RING_WIDTH),

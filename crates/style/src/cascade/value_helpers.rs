@@ -3,14 +3,15 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use zenui_css_ir::value::{
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+use zenui_css_value_parse::value::{
     CalcConst, CalcExpr, CalcMathArg, CssColor, CssValue, CssWideKeyword, ListSeparator,
 };
-#[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::lexer::{CssToken, tokenize};
 
 use super::color_spaces::color_space_css_name;
 use super::property::StandardProperty;
+pub(crate) use super::property_syntax::truncate_diag_text;
+pub(crate) use super::resolve_var::escape_css_string_literal;
 
 enum ValOrCalc<'a> {
     Val(&'a CssValue),
@@ -127,7 +128,7 @@ pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
                 CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
                     stack.push(ValOrCalc::Val(inner));
                 }
-                CssValue::RawTokens(raw) if has_var_in_raw(raw) => {
+                CssValue::RawTokens(raw) if super::resolve_var::has_real_var_token(raw) => {
                     return true;
                 }
                 _ => {}
@@ -186,7 +187,10 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
                     fallback_raw,
                     ..
                 } => {
-                    if fallback_raw.as_deref().is_some_and(has_attr_in_raw) {
+                    if fallback_raw
+                        .as_deref()
+                        .is_some_and(super::resolve_var::has_real_attr_token)
+                    {
                         return true;
                     }
                     if let Some(fb) = fallback {
@@ -203,7 +207,7 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
                 CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
                     stack.push(ValOrCalc::Val(inner));
                 }
-                CssValue::RawTokens(raw) if has_attr_in_raw(raw) => {
+                CssValue::RawTokens(raw) if super::resolve_var::has_real_attr_token(raw) => {
                     return true;
                 }
                 _ => {}
@@ -214,7 +218,10 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
                     fallback_raw,
                     ..
                 } => {
-                    if fallback_raw.as_deref().is_some_and(has_attr_in_raw) {
+                    if fallback_raw
+                        .as_deref()
+                        .is_some_and(super::resolve_var::has_real_attr_token)
+                    {
                         return true;
                     }
                     if let Some(fb) = fallback {
@@ -286,7 +293,7 @@ enum FmtItem<'a> {
 
 fn push_color_mix_stop<'a>(
     stack: &mut Vec<FmtItem<'a>>,
-    stop: &'a zenui_css_ir::value::ColorMixStop,
+    stop: &'a zenui_css_value_parse::value::ColorMixStop,
 ) {
     if let Some(p) = &stop.percentage {
         stack.push(FmtItem::Val(p));
@@ -711,16 +718,12 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut BoundedFmtBuf) -> bool {
                         out.push_str(color_space_css_name(*space));
                         if let Some(m) = hue_method {
                             out.push_str(match m {
-                                zenui_css_ir::value::HueInterpolationMethod::Shorter => {
-                                    " shorter hue"
-                                }
-                                zenui_css_ir::value::HueInterpolationMethod::Longer => {
-                                    " longer hue"
-                                }
-                                zenui_css_ir::value::HueInterpolationMethod::Increasing => {
+                                zenui_css_value_parse::value::HueInterpolationMethod::Shorter => " shorter hue",
+                                zenui_css_value_parse::value::HueInterpolationMethod::Longer => " longer hue",
+                                zenui_css_value_parse::value::HueInterpolationMethod::Increasing => {
                                     " increasing hue"
                                 }
-                                zenui_css_ir::value::HueInterpolationMethod::Decreasing => {
+                                zenui_css_value_parse::value::HueInterpolationMethod::Decreasing => {
                                     " decreasing hue"
                                 }
                             });
@@ -890,378 +893,6 @@ pub(crate) const fn is_integer_sensitive_property(prop: StandardProperty) -> boo
     )
 }
 
-/// 转义任意文本为合法 CSS 双引号字符串字面量（按 CSSOM 字符串序列化转义全部 ASCII 控制字符、`\`、`"` 与 `\0`）。
-pub(crate) fn escape_css_string_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\0' => out.push_str("\\fffd "),
-            '\x01'..='\x1F' | '\x7F' => {
-                let _ = write!(out, "\\{:x} ", ch as u32);
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// 栈上小缓冲 ASCII 小写折叠（零堆分配；超出缓冲长度返回 `None`）。
-pub(crate) fn ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8]) -> Option<&'a str> {
-    let bytes = s.as_bytes();
-    if bytes.len() > buf.len() || !bytes.is_ascii() {
-        return None;
-    }
-    for (dst, &b) in buf.iter_mut().zip(bytes) {
-        *dst = b.to_ascii_lowercase();
-    }
-    std::str::from_utf8(&buf[..bytes.len()]).ok()
-}
-
-/// 报价、注释、转义与标识符边界感知的 CSS 函数调用扫描器（零堆分配）。
-///
-/// 跳过 `/* ... */` 注释、引号字符串（含反斜杠转义）、数字/维度、哈希与 `@keyword` 记号，
-/// 解码标识符内的简单 CSS 转义（如 `\61 ttr(`），并在 `top_level_only == true` 时仅匹配括号深度 0 的调用。
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn scan_has_css_fn_call(raw: &str, fn_name: &str, top_level_only: bool) -> bool {
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        // 跳过 `/* ... */` 注释
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = if i + 1 < bytes.len() {
-                i + 2
-            } else {
-                bytes.len()
-            };
-            continue;
-        }
-        // 跳过引号字符串（遵守反斜杠转义与未转义换行 bad-string 终止）
-        if b == b'"' || b == b'\'' {
-            let q = b;
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i];
-                if c == b'\\' {
-                    i += 1;
-                    if i < bytes.len() {
-                        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                            i += 2;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    continue;
-                }
-                if c == q {
-                    i += 1;
-                    break;
-                }
-                if matches!(c, b'\n' | b'\r' | 0x0C) {
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        match b {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                i += 1;
-                continue;
-            }
-            b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-                continue;
-            }
-            b'#' | b'@' => {
-                // `#attr(` / `@attr(` 属于 Hash/AtKeyword 记号而非函数调用，整段跳过后续标识符。
-                i += 1;
-                while i < bytes.len() && is_css_ident_continue_byte(bytes[i]) {
-                    i += 1;
-                }
-                continue;
-            }
-            _ => {}
-        }
-        // 跳过数字 / 百分比 / 维度记号（如 `10attr(` 是 Dimension + `(` 而非 `attr(` 函数）
-        if starts_css_number(bytes, i) {
-            i = skip_css_numeric_token(bytes, i);
-            continue;
-        }
-        // CSS 标识符起点（含反斜杠转义）
-        if starts_css_ident(bytes, i) {
-            let mut decoded = [0u8; 32];
-            let (next_i, len_opt) = scan_css_ident_decoded(bytes, i, &mut decoded);
-            i = next_i;
-            if i < bytes.len() && bytes[i] == b'(' {
-                if (!top_level_only || depth == 0)
-                    && let Some(n) = len_opt
-                    && decoded[..n].eq_ignore_ascii_case(fn_name.as_bytes())
-                {
-                    return true;
-                }
-                depth += 1;
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-#[cfg(not(feature = "runtime-css"))]
-#[inline]
-pub(crate) fn is_css_ident_continue_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn starts_css_number(bytes: &[u8], i: usize) -> bool {
-    let b = bytes[i];
-    if b.is_ascii_digit() {
-        return true;
-    }
-    if b == b'.' {
-        return i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
-    }
-    if matches!(b, b'+' | b'-') && i + 1 < bytes.len() {
-        let n = bytes[i + 1];
-        return n.is_ascii_digit()
-            || (n == b'.' && i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit());
-    }
-    false
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn skip_css_numeric_token(bytes: &[u8], mut i: usize) -> usize {
-    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-        i += 1;
-    }
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-        i += 2;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        let mut j = i + 1;
-        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
-            j += 1;
-        }
-        if j < bytes.len() && bytes[j].is_ascii_digit() {
-            i = j + 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-    }
-    if i < bytes.len() && bytes[i] == b'%' {
-        return i + 1;
-    }
-    if i < bytes.len() && starts_css_ident(bytes, i) {
-        let mut sink = [0u8; 4];
-        let (next, _) = scan_css_ident_decoded(bytes, i, &mut sink);
-        return next;
-    }
-    i
-}
-
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn starts_css_ident(bytes: &[u8], i: usize) -> bool {
-    if i >= bytes.len() {
-        return false;
-    }
-    let b = bytes[i];
-    if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
-        return true;
-    }
-    if b == b'\\' {
-        return i + 1 < bytes.len() && !matches!(bytes[i + 1], b'\n' | b'\r' | 0x0C);
-    }
-    if b == b'-' && i + 1 < bytes.len() {
-        let n = bytes[i + 1];
-        return n.is_ascii_alphabetic()
-            || n == b'_'
-            || n == b'-'
-            || n >= 0x80
-            || (n == b'\\'
-                && i + 2 < bytes.len()
-                && !matches!(bytes[i + 2], b'\n' | b'\r' | 0x0C));
-    }
-    false
-}
-
-/// 扫描单个 CSS 标识符记号（解码简单反斜杠/十六进制转义至栈缓冲 `out`）。
-/// 返回 `(结束字节偏移, 若解码后全为 ASCII 且长度 <= out.len() 则为 Some(len))`。
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn scan_css_ident_decoded(
-    bytes: &[u8],
-    mut i: usize,
-    out: &mut [u8],
-) -> (usize, Option<usize>) {
-    let mut len = 0usize;
-    let mut overflow = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_css_ident_continue_byte(b) {
-            if len < out.len() {
-                out[len] = b;
-                len += 1;
-            } else {
-                overflow = true;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() && !matches!(bytes[i + 1], b'\n' | b'\r' | 0x0C) {
-            i += 1;
-            if bytes[i].is_ascii_hexdigit() {
-                let mut val: u32 = 0;
-                let mut digits = 0usize;
-                while i < bytes.len() && digits < 6 && bytes[i].is_ascii_hexdigit() {
-                    let d = match bytes[i] {
-                        b'0'..=b'9' => (bytes[i] - b'0') as u32,
-                        b'a'..=b'f' => (bytes[i] - b'a' + 10) as u32,
-                        b'A'..=b'F' => (bytes[i] - b'A' + 10) as u32,
-                        _ => 0,
-                    };
-                    val = (val << 4) | d;
-                    digits += 1;
-                    i += 1;
-                }
-                // CSS Syntax 3：十六进制转义后可选消费单个空白（含 `\r\n`）。
-                if i < bytes.len() {
-                    if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                        i += 2;
-                    } else if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
-                        i += 1;
-                    }
-                }
-                if val <= 0x7F && len < out.len() {
-                    out[len] = val as u8;
-                    len += 1;
-                } else {
-                    overflow = true;
-                }
-            } else {
-                let c = bytes[i];
-                if len < out.len() {
-                    out[len] = c;
-                    len += 1;
-                } else {
-                    overflow = true;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    (i, (!overflow).then_some(len))
-}
-
-/// 剥离首尾未转义的 CSS ASCII 空白（动态模式走词法级 `trim_css_ascii_ws`，静态模式保留尾随反斜杠转义空格）。
-pub(crate) fn trim_css_ws(s: &str) -> &str {
-    #[cfg(feature = "runtime-css")]
-    {
-        zenui_css_value_parse::lexer::trim_css_ascii_ws(s)
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        let s = s.trim_ascii_start();
-        let trimmed = s.trim_ascii_end();
-        // 保留形如 `foo\ ` 的转义尾随空格。
-        if trimmed.len() < s.len() {
-            let bs_count = trimmed
-                .as_bytes()
-                .iter()
-                .rev()
-                .take_while(|&&b| b == b'\\')
-                .count();
-            if bs_count % 2 == 1 {
-                return &s[..trimmed.len() + 1];
-            }
-        }
-        trimmed
-    }
-}
-
-pub(crate) fn has_var_in_raw(raw: &str) -> bool {
-    #[cfg(feature = "runtime-css")]
-    {
-        super::resolve_var::has_real_var_token(raw)
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        scan_has_css_fn_call(raw, "var", false)
-    }
-}
-
-pub(crate) fn has_attr_in_raw(raw: &str) -> bool {
-    #[cfg(feature = "runtime-css")]
-    {
-        super::resolve_var::has_real_attr_token(raw)
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        scan_has_css_fn_call(raw, "attr", false)
-    }
-}
-
-/// 判定原始文本是否为单个严格 `<integer>` 记号（拒绝 `1.0`、`1e2` 等非整数词法）。
-pub(crate) fn is_strict_integer_raw(raw: &str) -> bool {
-    #[cfg(feature = "runtime-css")]
-    {
-        let Ok(tokens) = tokenize(raw) else {
-            return false;
-        };
-        let mut non_ws = tokens
-            .iter()
-            .filter(|t| !matches!(t.token, CssToken::Whitespace));
-        let Some(first) = non_ws.next() else {
-            return false;
-        };
-        if non_ws.next().is_some() {
-            return false;
-        }
-        matches!(first.token, CssToken::Number { is_int: true, .. })
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        let s = raw.trim_ascii();
-        let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-    }
-}
-
-/// 将诊断文本按 UTF-8 字符边界截断至 `max_bytes` 字节内。
-pub(crate) fn truncate_diag_text(s: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
-    if s.len() <= max_bytes {
-        std::borrow::Cow::Borrowed(s)
-    } else {
-        let mut end = max_bytes;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        std::borrow::Cow::Owned(format!("{}...", &s[..end]))
-    }
-}
-
 /// 判断标准属性是否对原始 `<integer>` 词法敏感且当前原文包含非整数数字记号（如 `2.0`、`1e2`）。
 ///
 /// 正常整数与普通属性命中字节快路径零分词开销；仅当上述 21 个严格整数敏感属性出现非整数数字词素时
@@ -1271,17 +902,9 @@ pub(crate) fn needs_raw_lexeme_preservation(prop: StandardProperty, raw: &str) -
     {
         return false;
     }
-    #[cfg(feature = "runtime-css")]
-    {
-        tokenize(raw).is_ok_and(|tokens| {
-            tokens
-                .iter()
-                .any(|t| matches!(t.token, CssToken::Number { is_int: false, .. }))
-        })
-    }
-    #[cfg(not(feature = "runtime-css"))]
-    {
-        // 静态模式下保守对整数敏感属性中包含 `.`/`e`/`E` 的原文保留词素。
-        true
-    }
+    tokenize(raw).is_ok_and(|tokens| {
+        tokens
+            .iter()
+            .any(|t| matches!(t.token, CssToken::Number { is_int: false, .. }))
+    })
 }

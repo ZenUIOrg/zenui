@@ -20,10 +20,8 @@ pub use super::computed_bg::{
 };
 pub use super::computed_enums::*;
 pub use super::computed_extras::Effects;
-#[cfg(feature = "runtime-css")]
-pub(crate) use super::computed_extras::ParentSlotMeta;
 pub(crate) use super::computed_extras::{
-    CssomExtras, InitialCurrentColorMask, LegacyJustifyItems, PropagationState,
+    CssomExtras, InitialCurrentColorMask, LegacyJustifyItems, ParentSlotMeta, PropagationState,
 };
 pub use super::computed_mask::{
     MaskBoxVal, MaskClipVal, MaskCompositeVal, MaskLayers, MaskModeVal,
@@ -1009,7 +1007,6 @@ impl Inherited {
         self.rare().and_then(|r| r.legacy_justify_items)
     }
 
-    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn font_size_custom_unscaled(&self) -> Option<&Arc<BTreeMap<CustomPropId, String>>> {
         self.rare()
@@ -1051,18 +1048,9 @@ impl Inherited {
             .and_then(|r| r.inherited_current_color_exprs.as_ref())
     }
 
-    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn parent_slot_meta(&self) -> Option<&Arc<ParentSlotMeta>> {
         self.rare().and_then(|r| r.parent_slot_meta.as_ref())
-    }
-
-    #[cfg(any(not(feature = "runtime-css"), test))]
-    #[inline]
-    pub(crate) fn static_custom_ast(
-        &self,
-    ) -> Option<&Arc<BTreeMap<CustomPropId, zenui_css_ir::value::CssValue>>> {
-        self.rare().and_then(|r| r.static_custom_ast.0.as_ref())
     }
 
     #[inline]

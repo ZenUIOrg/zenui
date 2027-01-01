@@ -293,20 +293,18 @@ impl ResolveTrace {
                 if let Some(ref slots) = self.style.slots
                     && let Some(val) = slots.values.get(&cid)
                 {
-                    let raw = val.as_valid().unwrap_or("");
-                    #[cfg(feature = "runtime-css")]
-                    return zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned();
-                    #[cfg(not(feature = "runtime-css"))]
-                    return raw.trim_ascii().to_owned();
+                    return zenui_css_value_parse::lexer::trim_css_ascii_ws(
+                        val.as_valid().unwrap_or(""),
+                    )
+                    .to_owned();
                 }
                 if let Some(ref custom) = self.style.custom
                     && let Some(val) = custom.values.get(&cid)
                 {
-                    let raw = val.as_valid().unwrap_or("");
-                    #[cfg(feature = "runtime-css")]
-                    return zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned();
-                    #[cfg(not(feature = "runtime-css"))]
-                    return raw.trim_ascii().to_owned();
+                    return zenui_css_value_parse::lexer::trim_css_ascii_ws(
+                        val.as_valid().unwrap_or(""),
+                    )
+                    .to_owned();
                 }
                 String::new()
             }

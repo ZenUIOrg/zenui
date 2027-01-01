@@ -1,24 +1,25 @@
 //! Phase 3B 回归与安全不变量测试：
 //! - 类型化 145 变量主题调色板与 `:root` 覆写动态重算；
-//! - `ZCT1` 静态级联 IR（[`StaticSheet`] / [`StaticInlineDecls`]）抗恶意构造与零全局池污染；
-//! - 纯静态模式（`not(feature = "runtime-css")`）下 `parse_single_property` / `from_typed_*` /
-//!   `StaticCustomResolver` 端到端求值；
-//! - `runtime-css` 下的 `StaticCustomResolver` vs `CustomResolver` 差异等价与环检测测试。
+//! - `ZCT1` 静态级联 IR（[`StaticSheet`] / [`StaticInlineDecls`]）抗恶意构造、DAG 字节放大 DoS、
+//!   原文↔AST 伪造拦截与零全局池污染；
+//! - 单一真值源 `CustomResolver` + `zenui-css-value-parse` 在默认特性与 `--all-features` 下的端到端语义。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::resolve_custom::CustomResolver;
+use super::resolve_var::substitute_resolved_vars_checked;
+use super::shorthand::expand_shorthand_after_var;
 use super::static_ir::{
     NONE_U32, StaticCalc, StaticCond, StaticDecl, StaticDeclVal, StaticInlineDecls,
     StaticMediaNode, StaticMediaType, StaticPoolEntry, StaticPropId, StaticRule, StaticSelNode,
     StaticSheet, StaticVal,
 };
 use super::static_ir_hydrate::{hydrate_static_inline_decls, hydrate_static_sheet};
-use super::static_value_parse::{
-    is_safe_static_value_syntax, parse_static_css_value, parse_static_font_family_items,
-};
 use super::{
-    CapabilityFlags, CapabilityMatrix, CompactUnit, CustomPropId, Environment, Facts, Inherited,
-    InlineDecl, NodeFacts, PseudoStateFlags, Resolve, StandardProperty, StyleLayers,
+    CapabilityFlags, CapabilityMatrix, CascadeDirection, CompactUnit, ComputedStyle, CustomPropId,
+    CustomPropValue, Environment, Facts, Inherited, InlineDecl, NodeFacts, PseudoStateFlags,
+    Resolve, ResolveError, StandardProperty, StyleLayers,
 };
 use crate::theme::{StylePreset, Theme};
 use crate::token::{ColorToken, RadiusValue, SpacingUnit};
@@ -164,19 +165,20 @@ fn static_sheet_rejects_unknown_cap_bits_and_cyclic_and_dag_bomb_nodes() {
     );
 
     // 4. 指数级 DAG 树节点炸弹（2^20 = 1,048,576 叶子 > MAX_HYDRATED_TREE_NODES = 65_536）
-    let mut dag_vals: Vec<StaticVal> = Vec::with_capacity(21);
-    let mut dag_u32s: Vec<u32> = Vec::with_capacity(40);
-    dag_vals.push(StaticVal::Num(0));
+    let mut list_vals: Vec<StaticVal> = Vec::with_capacity(21);
+    let mut list_u32s: Vec<u32> = Vec::with_capacity(40);
+    list_vals.push(StaticVal::Num(0));
     for level in 0u32..20 {
-        let start = dag_u32s.len() as u32;
-        dag_u32s.push(level);
-        dag_u32s.push(level);
-        dag_vals.push(StaticVal::SpaceList(start, 2));
+        let start = list_u32s.len() as u32;
+        list_u32s.push(level);
+        list_u32s.push(level);
+        list_vals.push(StaticVal::Func(0, start, 2));
     }
     let dag_bomb = StaticSheet {
+        strings: &["fn"],
         f64s: &[1.0],
-        u32s: Box::leak(dag_u32s.into_boxed_slice()),
-        val_nodes: Box::leak(dag_vals.into_boxed_slice()),
+        u32s: Box::leak(list_u32s.into_boxed_slice()),
+        val_nodes: Box::leak(list_vals.into_boxed_slice()),
         pool_entries: &[StaticPoolEntry::Css {
             val: 20,
             raw: NONE_U32,
@@ -413,7 +415,7 @@ fn static_ir_enforces_adr0086_current_target_and_value_gates() {
         "forged StaticDeclVal::Ident referencing CssValue::Var must be rejected"
     );
 
-    // 7. CURRENT 排除的值（如 `display: contents` / `border-top-style: ridge`）在 StaticInlineDecls 与
+    // 7. CURRENT 排除的值（如 `display: contents` / `position: sticky`）在 StaticInlineDecls 与
     // `InlineDecl::parse_single_property(..., CURRENT)` 上均走单源 CURRENT 门禁严格拒绝
     const FORGED_CONTENTS: StaticInlineDecls = StaticInlineDecls {
         required_caps: 0,
@@ -527,7 +529,7 @@ fn static_single_property_and_typed_inline_and_theme_resolve() {
     );
     let imp =
         InlineDecl::parse_single_property("width", "10px !important", CapabilityMatrix::CURRENT)
-            .expect("trailing `!important` matches runtime-css single-property parsing");
+            .expect("trailing `!important` matches single-property parsing");
     assert_eq!(imp.len(), 1);
     assert!(imp[0].decl().important);
     assert!(
@@ -603,30 +605,200 @@ fn static_single_property_and_typed_inline_and_theme_resolve() {
         assert!((style.paint.opacity.to_f64() - 0.1).abs() < 1e-3);
     }
 
-    // 4. `static_value_parse` 辅助单元测试
-    assert!(is_safe_static_value_syntax("rgb(10, 20, 30)"));
-    assert!(!is_safe_static_value_syntax("10px; color: red"));
-    assert!(parse_static_css_value("12px").is_some());
-    assert!(parse_static_css_value("var(--color-primary, #112233)").is_some());
-    assert!(parse_static_css_value("calc(1px + 2px)").is_some());
-    assert!(parse_static_css_value("calc(1px + )").is_none());
-    let fams = parse_static_font_family_items("\"Segoe UI\", Inter, sans-serif");
-    assert_eq!(fams.len(), 3);
-    assert_eq!(fams[0], ("Segoe UI".to_owned(), true));
+    // 4. 单源 `CustomResolver`：`:root` 覆写 `--radius: 0px` 重算 `--radius-lg`/`--radius-sm`、
+    // 互环带回退、以及 `strict_theme_tokens` 与 O(1) 主题直查（默认特性与 `--all-features` 双轨均执行）
+    let theme = Theme::light().with_style_preset(StylePreset::Maia);
+    let env = Environment {
+        theme_vars: Arc::new(theme.to_cascade_theme_vars()),
+        ..Default::default()
+    };
+    let facts_root = Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT));
+    let inherited_root = Inherited::root(&env);
+
+    let radius_id = CustomPropId::try_intern("--radius").expect("intern --radius");
+    let radius_lg_id = CustomPropId::try_intern("--radius-lg").expect("intern --radius-lg");
+    let override_decl =
+        InlineDecl::parse_single_property("--radius", "0px", CapabilityMatrix::CURRENT)
+            .expect("parse --radius")[0]
+            .decl();
+    let mut raw_custom = BTreeMap::new();
+    raw_custom.insert(
+        radius_id,
+        vec![super::resolve::RawCandidate {
+            key: super::CascadeKey::new(
+                super::Origin::Utilities,
+                super::Importance::Normal,
+                0,
+                super::CascadeSpecificity::ZERO,
+                0,
+                0,
+                0,
+            ),
+            logical_layer: 1,
+            decl: override_decl,
+            label: None,
+            from_default_sheet: false,
+        }],
+    );
+    let empty_props = BTreeMap::new();
+    let empty_defaults = BTreeMap::new();
+    let empty_ephemeral = BTreeMap::new();
+    let mut resolver = CustomResolver::new(
+        &empty_props,
+        &raw_custom,
+        &empty_defaults,
+        &empty_ephemeral,
+        &facts_root,
+        &inherited_root,
+        None,
+        &env,
+    );
+    resolver.resolve_all().expect("resolve_all");
+    let mut style = ComputedStyle::default();
+    let mut traces = BTreeMap::new();
+    resolver.commit_into_style(&mut style, &mut traces, false);
+    assert_eq!(
+        style
+            .custom
+            .as_deref()
+            .and_then(|c| c.values.get(&radius_lg_id)),
+        Some(&CustomPropValue::Valid("0px".to_owned()))
+    );
+
+    let child_inherited = Inherited::from_parent(&style);
+    let facts_child = Facts::standalone(NodeFacts::new("view"));
+    let empty_raw = BTreeMap::new();
+    let mut child_res = CustomResolver::new(
+        &empty_props,
+        &empty_raw,
+        &empty_defaults,
+        &empty_ephemeral,
+        &facts_child,
+        &child_inherited,
+        Some(&style),
+        &env,
+    );
+    child_res.resolve_all().expect("child resolve");
+    let sub_border = substitute_resolved_vars_checked(
+        "1px solid var(--color-border)",
+        &child_res,
+        &facts_child,
+        super::facts::StrictMissing::from_env(&env),
+        0,
+    )
+    .expect("substitute border")
+    .expect("valid border text");
+    let expanded = expand_shorthand_after_var(
+        StandardProperty::Border,
+        &sub_border.text,
+        CascadeDirection::Ltr,
+        CapabilityMatrix::CURRENT,
+    )
+    .expect("expand border shorthand");
+    assert!(!expanded.is_empty());
+
+    // 互环带回退：`--a: var(--b, 10px); --b: var(--a); --c: var(--a, 20px)`
+    let id_a = CustomPropId::try_intern("--p3b-cyc-a").unwrap();
+    let id_b = CustomPropId::try_intern("--p3b-cyc-b").unwrap();
+    let id_c = CustomPropId::try_intern("--p3b-cyc-c").unwrap();
+    let make_cand = |prop: &str, raw: &str| super::resolve::RawCandidate {
+        key: super::CascadeKey::new(
+            super::Origin::Utilities,
+            super::Importance::Normal,
+            0,
+            super::CascadeSpecificity::ZERO,
+            0,
+            0,
+            0,
+        ),
+        logical_layer: 1,
+        decl: InlineDecl::parse_single_property(prop, raw, CapabilityMatrix::CURRENT).unwrap()[0]
+            .decl(),
+        label: None,
+        from_default_sheet: false,
+    };
+    let mut cyc_map = BTreeMap::new();
+    cyc_map.insert(
+        id_a,
+        vec![make_cand("--p3b-cyc-a", "var(--p3b-cyc-b, 10px)")],
+    );
+    cyc_map.insert(id_b, vec![make_cand("--p3b-cyc-b", "var(--p3b-cyc-a)")]);
+    cyc_map.insert(
+        id_c,
+        vec![make_cand("--p3b-cyc-c", "var(--p3b-cyc-a, 20px)")],
+    );
+    let mut cyc_res = CustomResolver::new(
+        &empty_props,
+        &cyc_map,
+        &empty_defaults,
+        &empty_ephemeral,
+        &facts_root,
+        &inherited_root,
+        None,
+        &env,
+    );
+    cyc_res.resolve_all().expect("cycle resolve");
+    let mut cyc_style = ComputedStyle::default();
+    cyc_res.commit_into_style(&mut cyc_style, &mut traces, false);
+    let custom_vals = &cyc_style.custom.as_deref().unwrap().values;
+    assert_eq!(
+        custom_vals.get(&id_a),
+        Some(&CustomPropValue::GuaranteedInvalid)
+    );
+    assert_eq!(
+        custom_vals.get(&id_b),
+        Some(&CustomPropValue::GuaranteedInvalid)
+    );
+    assert_eq!(
+        custom_vals.get(&id_c),
+        Some(&CustomPropValue::Valid("20px".to_owned()))
+    );
+
+    // `strict_theme_tokens` 报错与 O(1) 主题直查
+    let strict_env = Environment {
+        theme_vars: Arc::new(theme.to_cascade_theme_vars()),
+        strict_theme_tokens: true,
+        ..Default::default()
+    };
+    let strict_inherited = Inherited::root(&strict_env);
+    let mut strict_res = CustomResolver::new(
+        &empty_props,
+        &empty_raw,
+        &empty_defaults,
+        &empty_ephemeral,
+        &facts_root,
+        &strict_inherited,
+        None,
+        &strict_env,
+    );
+    strict_res.resolve_all().expect("strict resolve");
+    let primary_id = CustomPropId::try_intern("--color-primary").unwrap();
+    assert!(
+        strict_res
+            .lookup_direct_theme_var(primary_id, false)
+            .is_some()
+    );
+    let Err(err) = substitute_resolved_vars_checked(
+        "var(--color-nonexistent)",
+        &strict_res,
+        &facts_root,
+        super::facts::StrictMissing::from_env(&strict_env),
+        0,
+    ) else {
+        panic!("strict_theme_tokens must error on missing var");
+    };
+    assert!(matches!(
+        err,
+        ResolveError::MissingThemeToken { ref name } if name == "--color-nonexistent"
+    ));
 }
 
 #[cfg(feature = "runtime-css")]
-mod parity_with_runtime_css {
-    use std::collections::BTreeMap;
-
+mod roundtrip_with_runtime_css {
     use super::*;
-    use crate::cascade::resolve_var_static::StaticCustomResolver;
-    use crate::cascade::shorthand_expand::expand_shorthand_after_var_ast;
+    use crate::cascade::CompiledSheet;
     use crate::cascade::static_ir_emit::{
         build_static_inline, build_static_sheet, emit_static_inline_rust, emit_static_sheet_rust,
-    };
-    use crate::cascade::{
-        CascadeDirection, CompiledSheet, ComputedStyle, CustomPropValue, ResolveError,
     };
 
     #[test]
@@ -765,227 +937,5 @@ mod parity_with_runtime_css {
             hydrate_static_inline_decls(&FORGED_DEP_SYS).is_err(),
             "forged deprecated system color `Menu` on `color` must be rejected"
         );
-    }
-
-    #[test]
-    fn static_custom_resolver_parity_for_root_override_cycles_and_strict_tokens() {
-        let theme = Theme::light().with_style_preset(StylePreset::Maia);
-        let env = Environment {
-            theme_vars: Arc::new(theme.to_cascade_theme_vars()),
-            ..Default::default()
-        };
-        let facts_root =
-            Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT));
-        let inherited_root = Inherited::root(&env);
-
-        // 1. `:root` 覆写 `--radius: 0px` 触发派生变量 `--radius-lg` / `--radius-sm` 动态重算
-        let radius_id = CustomPropId::try_intern("--radius").expect("intern --radius");
-        let radius_lg_id = CustomPropId::try_intern("--radius-lg").expect("intern --radius-lg");
-        let radius_sm_id = CustomPropId::try_intern("--radius-sm").expect("intern --radius-sm");
-        let override_decl =
-            InlineDecl::parse_single_property("--radius", "0px", CapabilityMatrix::CURRENT)
-                .expect("parse --radius")[0]
-                .decl();
-        let mut raw_custom = BTreeMap::new();
-        raw_custom.insert(
-            radius_id,
-            vec![super::super::resolve::RawCandidate {
-                key: super::super::CascadeKey::new(
-                    super::super::Origin::Utilities,
-                    super::super::Importance::Normal,
-                    0,
-                    super::super::CascadeSpecificity::ZERO,
-                    0,
-                    0,
-                    0,
-                ),
-                logical_layer: 1,
-                decl: override_decl,
-                label: None,
-                from_default_sheet: false,
-            }],
-        );
-        let empty_props = BTreeMap::new();
-        let empty_asts = BTreeMap::new();
-        let empty_defaults = BTreeMap::new();
-        let empty_defaults_ast = BTreeMap::new();
-        let empty_ephemeral = BTreeMap::new();
-
-        let mut static_res = StaticCustomResolver::new(
-            &empty_props,
-            &empty_asts,
-            &raw_custom,
-            &empty_defaults,
-            &empty_defaults_ast,
-            &empty_ephemeral,
-            &facts_root,
-            &inherited_root,
-            None,
-            &env,
-        );
-        static_res.resolve_all().expect("static resolve_all");
-        let mut style = ComputedStyle::default();
-        let mut traces = BTreeMap::new();
-        static_res.commit_into_style(&mut style, &mut traces, false);
-        assert_eq!(static_res.revision(), 0);
-        assert_eq!(
-            style
-                .custom
-                .as_deref()
-                .and_then(|c| c.values.get(&radius_lg_id)),
-            Some(&CustomPropValue::Valid("0px".to_owned()))
-        );
-        assert!(
-            style
-                .static_custom_ast()
-                .and_then(|m| m.get(&radius_sm_id))
-                .is_some(),
-            "recomputed derived --radius-sm must propagate AST to children"
-        );
-
-        // 继承到子节点：验证 `Inherited::from_parent` 正确传递 `static_custom_ast`
-        let child_inherited = Inherited::from_parent(&style);
-        assert!(
-            child_inherited
-                .static_custom_ast()
-                .and_then(|m| m.get(&radius_sm_id))
-                .is_some()
-        );
-        let facts_child = Facts::standalone(NodeFacts::new("view"));
-        let empty_raw = BTreeMap::new();
-        let mut child_res = StaticCustomResolver::new(
-            &empty_props,
-            &empty_asts,
-            &empty_raw,
-            &empty_defaults,
-            &empty_defaults_ast,
-            &empty_ephemeral,
-            &facts_child,
-            &child_inherited,
-            Some(&style),
-            &env,
-        );
-        child_res.resolve_all().expect("child resolve");
-        let border_val =
-            zenui_css_value_parse::value::parse_value("1px solid var(--color-border)").unwrap();
-        let (sub_border, sub_border_raw) = child_res
-            .substitute_standard_value(
-                &border_val,
-                super::super::facts::StrictMissing::from_env(&env),
-            )
-            .expect("substitute border")
-            .expect("valid border ast");
-        let expanded = expand_shorthand_after_var_ast(
-            StandardProperty::Border,
-            sub_border,
-            sub_border_raw.as_deref(),
-            CascadeDirection::Ltr,
-            CapabilityMatrix::CURRENT,
-        )
-        .expect("expand border shorthand");
-        assert!(!expanded.is_empty());
-
-        // 2. 互环带回退：`--a: var(--b, 10px); --b: var(--a); --c: var(--a, 20px)`
-        // 规范要求：环成员 `--a` 与 `--b` 均为 GuaranteedInvalid（绝不取 10px），非环成员 `--c` 取 20px！
-        let id_a = CustomPropId::try_intern("--p3b-cyc-a").unwrap();
-        let id_b = CustomPropId::try_intern("--p3b-cyc-b").unwrap();
-        let id_c = CustomPropId::try_intern("--p3b-cyc-c").unwrap();
-        let make_cand = |prop: &str, raw: &str| super::super::resolve::RawCandidate {
-            key: super::super::CascadeKey::new(
-                super::super::Origin::Utilities,
-                super::super::Importance::Normal,
-                0,
-                super::super::CascadeSpecificity::ZERO,
-                0,
-                0,
-                0,
-            ),
-            logical_layer: 1,
-            decl: InlineDecl::parse_single_property(prop, raw, CapabilityMatrix::CURRENT).unwrap()
-                [0]
-            .decl(),
-            label: None,
-            from_default_sheet: false,
-        };
-        let mut cyc_map = BTreeMap::new();
-        cyc_map.insert(
-            id_a,
-            vec![make_cand("--p3b-cyc-a", "var(--p3b-cyc-b, 10px)")],
-        );
-        cyc_map.insert(id_b, vec![make_cand("--p3b-cyc-b", "var(--p3b-cyc-a)")]);
-        cyc_map.insert(
-            id_c,
-            vec![make_cand("--p3b-cyc-c", "var(--p3b-cyc-a, 20px)")],
-        );
-        let mut cyc_res = StaticCustomResolver::new(
-            &empty_props,
-            &empty_asts,
-            &cyc_map,
-            &empty_defaults,
-            &empty_defaults_ast,
-            &empty_ephemeral,
-            &facts_root,
-            &inherited_root,
-            None,
-            &env,
-        );
-        cyc_res.resolve_all().expect("cycle resolve");
-        let mut cyc_style = ComputedStyle::default();
-        cyc_res.commit_into_style(&mut cyc_style, &mut traces, false);
-        let custom_vals = &cyc_style.custom.as_deref().unwrap().values;
-        assert_eq!(
-            custom_vals.get(&id_a),
-            Some(&CustomPropValue::GuaranteedInvalid)
-        );
-        assert_eq!(
-            custom_vals.get(&id_b),
-            Some(&CustomPropValue::GuaranteedInvalid)
-        );
-        assert_eq!(
-            custom_vals.get(&id_c),
-            Some(&CustomPropValue::Valid(" 20px".to_owned()))
-        );
-        assert!(cyc_res.is_var_missing_or_invalid("--p3b-cyc-a"));
-        assert!(!cyc_res.is_var_missing_or_invalid("--p3b-cyc-c"));
-
-        // 3. `strict_theme_tokens` 报错与直连查找
-        let strict_env = Environment {
-            theme_vars: Arc::new(theme.to_cascade_theme_vars()),
-            strict_theme_tokens: true,
-            ..Default::default()
-        };
-        let strict_inherited = Inherited::root(&strict_env);
-        let mut strict_res = StaticCustomResolver::new(
-            &empty_props,
-            &empty_asts,
-            &empty_raw,
-            &empty_defaults,
-            &empty_defaults_ast,
-            &empty_ephemeral,
-            &facts_root,
-            &strict_inherited,
-            None,
-            &strict_env,
-        );
-        strict_res.resolve_all().expect("strict resolve");
-        let primary_id = CustomPropId::try_intern("--color-primary").unwrap();
-        assert!(strict_res.lookup_direct_theme_var(primary_id).is_some());
-        let missing_var =
-            zenui_css_value_parse::value::parse_value("var(--color-nonexistent)").unwrap();
-        let err = strict_res
-            .substitute_standard_value(
-                &missing_var,
-                super::super::facts::StrictMissing::from_env(&strict_env),
-            )
-            .expect_err("strict_theme_tokens must error on missing var");
-        assert!(matches!(
-            err,
-            ResolveError::MissingThemeToken { ref name } if name == "--color-nonexistent"
-        ));
-        let (dir, won, _) = strict_res
-            .resolve_direction_static(&[], &facts_root, &inherited_root, false, &strict_env, false)
-            .expect("resolve_direction_static");
-        assert_eq!(dir, CascadeDirection::Ltr);
-        assert!(!won);
     }
 }

@@ -27,7 +27,6 @@ dynamic-class = ["zenui-runtime/dynamic-class"]
 
 [dev-dependencies]
 zenui-demo.workspace = true
-zenui-style = { workspace = true, features = ["runtime-css"] }
 
 [lints]
 workspace = true

@@ -290,40 +290,33 @@ impl StagedRelationCompounds {
     }
 
     /// 分析单条规则的关系依赖并将新增纯局部复合选择器暂存到本地表；超出 4,096 上限时原子回滚。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn stage_rule(
         &mut self,
         selector: &SelectorList,
         conditions: &[std::sync::Arc<RuleCondition>],
         match_subject_directly: bool,
     ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
-        #[cfg(feature = "runtime-css")]
-        {
-            self.stage_rule_inner(selector, conditions, match_subject_directly, None)
-        }
-        #[cfg(not(feature = "runtime-css"))]
-        {
-            self.stage_rule_inner(selector, conditions, match_subject_directly)
-        }
+        self.stage_rule_inner(selector, conditions, match_subject_directly, None)
     }
 
     /// 带内存预算检查的规则关系暂存：规范化克隆与入表前先记账，超限时立即中止并回滚。
-    #[cfg(feature = "runtime-css")]
     pub(crate) fn stage_rule_budgeted(
         &mut self,
         selector: &SelectorList,
         conditions: &[std::sync::Arc<RuleCondition>],
         match_subject_directly: bool,
-        reader: &mut super::blob_codec::BlobReader<'_>,
+        budget: &mut dyn super::raw_ast_verify::DecodeByteBudget,
     ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
-        self.stage_rule_inner(selector, conditions, match_subject_directly, Some(reader))
+        self.stage_rule_inner(selector, conditions, match_subject_directly, Some(budget))
     }
 
-    fn stage_rule_inner(
+    fn stage_rule_inner<'b>(
         &mut self,
         selector: &SelectorList,
         conditions: &[std::sync::Arc<RuleCondition>],
         match_subject_directly: bool,
-        #[cfg(feature = "runtime-css")] mut reader: Option<&mut super::blob_codec::BlobReader<'_>>,
+        mut budget: Option<&mut (dyn super::raw_ast_verify::DecodeByteBudget + 'b)>,
     ) -> Result<PreparedRuleRelationPlan, super::sheet::SheetParseError> {
         let saved_len = self.checkpoint();
         let (plan, budget_err) = {
@@ -331,10 +324,7 @@ impl StagedRelationCompounds {
                 plan: PreparedRuleRelationPlan::default(),
                 staged_compounds: &mut self.compounds,
                 staged_index: &mut self.index,
-                #[cfg(feature = "runtime-css")]
-                reader: reader.as_deref_mut(),
-                #[cfg(not(feature = "runtime-css"))]
-                reader: std::marker::PhantomData,
+                budget: budget.as_deref_mut(),
                 budget_err: None,
             };
             analyze_selector_list_core(
@@ -350,9 +340,8 @@ impl StagedRelationCompounds {
             self.rollback(saved_len);
             return Err(err);
         }
-        #[cfg(feature = "runtime-css")]
-        if let Some(r) = reader
-            && let Err(err) = r.charge_bytes(plan.estimated_commit_bytes(&self.compounds))
+        if let Some(b) = budget
+            && let Err(err) = b.charge_bytes(plan.estimated_commit_bytes(&self.compounds))
         {
             self.rollback(saved_len);
             return Err(err);
@@ -386,8 +375,7 @@ pub(crate) struct PreparedRuleRelationPlan {
 
 impl PreparedRuleRelationPlan {
     /// 估算 Phase 2 [`Self::commit`] 将为本条规则新物化的关系位集与 `compound_lookup` 堆字节数，
-    /// 供 `blob_decode` 在 Phase 1 零锁阶段计入解码内存预算。
-    #[cfg(feature = "runtime-css")]
+    /// 供静态 IR 水合器与 `blob_decode` 在 Phase 1 零锁阶段计入解码内存预算。
     pub(crate) fn estimated_commit_bytes(&self, staged_compounds: &[CompoundSelector]) -> usize {
         if self.staged_axes.is_empty() {
             return 0;
@@ -509,16 +497,11 @@ trait DepsSink {
     fn add_axis_compound(&mut self, axis: RelationAxis, canonical: CompoundSelector);
 }
 
-#[cfg(feature = "runtime-css")]
-type DepsBudgetReader<'b, 'c> = Option<&'b mut super::blob_codec::BlobReader<'c>>;
-#[cfg(not(feature = "runtime-css"))]
-type DepsBudgetReader<'b, 'c> = std::marker::PhantomData<(&'b (), &'c ())>;
-
 struct PrepareDepsSink<'a, 'b, 'c> {
     plan: PreparedRuleRelationPlan,
     staged_compounds: &'a mut Vec<CompoundSelector>,
     staged_index: &'a mut HashMap<CompoundSelector, usize>,
-    reader: DepsBudgetReader<'b, 'c>,
+    budget: Option<&'b mut (dyn super::raw_ast_verify::DecodeByteBudget + 'c)>,
     budget_err: Option<super::sheet::SheetParseError>,
 }
 
@@ -537,15 +520,12 @@ impl DepsSink for PrepareDepsSink<'_, '_, '_> {
         ) else {
             return false;
         };
-        #[cfg(feature = "runtime-css")]
-        if let Some(r) = self.reader.as_deref()
-            && let Err(err) = r.check_transient_bytes(bytes)
+        if let Some(b) = self.budget.as_deref()
+            && let Err(err) = b.check_transient_bytes(bytes)
         {
             self.budget_err = Some(err);
             return false;
         }
-        #[cfg(not(feature = "runtime-css"))]
-        let _ = (bytes, &self.reader);
         true
     }
 
@@ -579,12 +559,11 @@ impl DepsSink for PrepareDepsSink<'_, '_, '_> {
         let idx = if let Some(&existing) = self.staged_index.get(&canonical) {
             existing
         } else {
-            #[cfg(feature = "runtime-css")]
-            if let Some(r) = self.reader.as_deref_mut() {
+            if let Some(b) = self.budget.as_deref_mut() {
                 // 记账 3×：暂存 Vec 副本 + 暂存索引键副本 + Phase 2 全局关系池共享 `Arc<CompoundSelector>`。
                 let bytes =
                     super::sheet_descendant::compound_ast_bytes(&canonical).saturating_mul(3);
-                if let Err(err) = r.charge_bytes(bytes) {
+                if let Err(err) = b.charge_bytes(bytes) {
                     self.budget_err = Some(err);
                     return;
                 }
