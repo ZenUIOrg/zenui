@@ -230,9 +230,6 @@ fn an_empty_filter_projection_is_reused_across_order_changes() {
 fn the_core_root_names_the_model_rowset() {
     let store = make_store();
     insert(&store, 1);
-    // `zenui_core::RowSet` 是模型 newtype；旧业务键集合保留为 `LegacyRowSet`。
     let set: zenui_core::RowSet = store.rowset(store.ids());
     assert_eq!(set.len(), 1);
-    let legacy = zenui_core::LegacyRowSet::empty();
-    assert!(legacy.is_empty());
 }

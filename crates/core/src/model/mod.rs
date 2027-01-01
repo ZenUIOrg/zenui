@@ -19,7 +19,7 @@ mod rows;
 mod store;
 
 pub use change::ChangeSet;
-pub use id::{FieldId, FilterId, RowId, StoreId};
+pub use id::{FieldId, FilterId, Generation, RowId, StoreId};
 pub use row::{FieldDef, FilterSpec, Row, RowKey, Schema, SchemaBuilder, SchemaError};
 pub use rows::{RowSet, RowSetData, Rows};
 pub use store::{

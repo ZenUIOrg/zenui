@@ -1,10 +1,10 @@
 //! 模板与根 workspace 的 drift 检查。
 //!
-//! 模板是独立 workspace；工具链、包元数据与 profile 若静默分叉，CI 的模板
-//! 构建就会和根 workspace 验证不同的编译条件。模板被复制到仓库外时
-//! 找不到根清单，检查直接跳过。
+//! 模板是独立 workspace；工具链、包元数据、基础 profile 与锁文件版本若静默分叉，
+//! CI 的模板构建就会和根 workspace 验证不同的编译条件或依赖版本。模板被复制到
+//! 仓库外时找不到根清单，检查直接跳过。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,30 +30,35 @@ fn normalized(path: &Path) -> String {
         .join("\n")
 }
 
-/// `[profile.<family>]` 及其所有子表的非注释行。
-fn profiles(manifest: &str, family: &str) -> BTreeMap<String, Vec<String>> {
-    let prefix = format!("profile.{family}");
-    let mut profiles = BTreeMap::new();
+/// 解析清单里每个 `[<table>]` 下的非注释键值对行。
+fn all_tables(manifest: &str) -> BTreeMap<String, Vec<String>> {
+    let mut tables = BTreeMap::new();
     let mut current: Option<String> = None;
     for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') && line.ends_with(']') {
+        if line.starts_with('[') && line.ends_with(']') && !line.starts_with("[[") {
             let name = line.trim_matches(['[', ']']).to_owned();
-            let matches = name == prefix || name.starts_with(&format!("{prefix}."));
-            current = matches.then(|| {
-                profiles.entry(name.clone()).or_insert_with(Vec::new);
-                name
-            });
+            tables.entry(name.clone()).or_insert_with(Vec::new);
+            current = Some(name);
         } else if let Some(name) = &current
             && !line.is_empty()
             && !line.starts_with('#')
         {
-            profiles
+            tables
                 .entry(name.clone())
                 .or_insert_with(Vec::new)
                 .push(line.to_owned());
         }
     }
-    profiles
+    tables
+}
+
+/// `[profile.<family>]` 及其所有子表的非注释行。
+fn profiles(manifest: &str, family: &str) -> BTreeMap<String, Vec<String>> {
+    let prefix = format!("profile.{family}");
+    all_tables(manifest)
+        .into_iter()
+        .filter(|(name, _)| *name == prefix || name.starts_with(&format!("{prefix}.")))
+        .collect()
 }
 
 /// `[<table>]` 中指定键的原始值。
@@ -71,6 +76,45 @@ fn table_fields(manifest: &str, table: &str, keys: &[&str]) -> BTreeMap<String, 
         }
     }
     fields
+}
+
+/// 从 `Cargo.lock` 提取全部 `(name, version)` 包版本集合。
+fn lockfile_packages(lock_text: &str) -> BTreeSet<(String, String)> {
+    let mut packages = BTreeSet::new();
+    let mut in_pkg = false;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+
+    let flush = |name: &mut Option<String>,
+                 version: &mut Option<String>,
+                 out: &mut BTreeSet<(String, String)>| {
+        if let (Some(n), Some(v)) = (name.take(), version.take()) {
+            out.insert((n, v));
+        }
+    };
+
+    for line in lock_text.lines().map(str::trim) {
+        if line == "[[package]]" {
+            flush(&mut name, &mut version, &mut packages);
+            in_pkg = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            flush(&mut name, &mut version, &mut packages);
+            in_pkg = false;
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = ") {
+            name = Some(rest.trim().trim_matches('"').to_owned());
+        } else if let Some(rest) = line.strip_prefix("version = ") {
+            version = Some(rest.trim().trim_matches('"').to_owned());
+        }
+    }
+    flush(&mut name, &mut version, &mut packages);
+    packages
 }
 
 #[test]
@@ -107,27 +151,19 @@ fn dev_profiles_match_the_root_workspace() {
     let Some(root) = repo_root() else {
         return;
     };
-    let template = normalized(Path::new("Cargo.toml"));
-    let root_manifest = normalized(&root.join("Cargo.toml"));
-    assert_eq!(
-        profiles(&template, "dev"),
-        profiles(&root_manifest, "dev"),
-        "templates/minimal-app dev profiles drifted from the root workspace"
-    );
-}
-
-#[test]
-fn dev_ui_profile_matches_the_root_workspace() {
-    let Some(root) = repo_root() else {
-        return;
-    };
-    let template = normalized(Path::new("Cargo.toml"));
-    let root_manifest = normalized(&root.join("Cargo.toml"));
-    assert_eq!(
-        profiles(&template, "dev-ui"),
-        profiles(&root_manifest, "dev-ui"),
-        "templates/minimal-app dev-ui profile drifted from the root workspace"
-    );
+    let template = all_tables(&normalized(Path::new("Cargo.toml")));
+    let root_tables = all_tables(&normalized(&root.join("Cargo.toml")));
+    for table in [
+        "profile.dev",
+        "profile.dev.build-override",
+        "profile.dev.package.\"*\"",
+    ] {
+        assert_eq!(
+            template.get(table),
+            root_tables.get(table),
+            "templates/minimal-app [{table}] drifted from the root workspace"
+        );
+    }
 }
 
 #[test]
@@ -135,15 +171,41 @@ fn release_profile_matches_the_root_workspace() {
     let Some(root) = repo_root() else {
         return;
     };
-    let template = normalized(Path::new("Cargo.toml"));
-    let root_manifest = normalized(&root.join("Cargo.toml"));
-    for family in ["release", "release-dist", "release-size", "release-abort"] {
+    let template = all_tables(&normalized(Path::new("Cargo.toml")));
+    let root_tables = all_tables(&normalized(&root.join("Cargo.toml")));
+    for table in [
+        "profile.release",
+        "profile.release-dist",
+        "profile.release-size",
+        "profile.release-size.package.fearless_simd",
+        "profile.release-abort",
+    ] {
         assert_eq!(
-            profiles(&template, family),
-            profiles(&root_manifest, family),
-            "templates/minimal-app {family} profile drifted from the root workspace"
+            template.get(table),
+            root_tables.get(table),
+            "templates/minimal-app [{table}] drifted from the root workspace"
         );
     }
+}
+
+#[test]
+fn cargo_lock_versions_are_subset_of_root_workspace() {
+    let Some(root) = repo_root() else {
+        return;
+    };
+    let template_lock =
+        fs::read_to_string(Path::new("Cargo.lock")).expect("read templates/minimal-app/Cargo.lock");
+    let root_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read root Cargo.lock");
+    let root_pkgs = lockfile_packages(&root_lock);
+    let drifted: Vec<(String, String)> = lockfile_packages(&template_lock)
+        .into_iter()
+        .filter(|(name, _)| name != "minimal-app")
+        .filter(|pair| !root_pkgs.contains(pair))
+        .collect();
+    assert!(
+        drifted.is_empty(),
+        "templates/minimal-app/Cargo.lock drifted from root Cargo.lock: {drifted:?}"
+    );
 }
 
 #[test]

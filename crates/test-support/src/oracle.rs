@@ -26,7 +26,7 @@ use std::rc::Rc;
 use zenui_core::model::{
     FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder, StoreError, TransactionError,
 };
-use zenui_core::{Filter, PanicInfo, catch_panic};
+use zenui_core::{PanicInfo, catch_panic};
 use zenui_macro::view;
 use zenui_presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotValue};
 use zenui_runtime::prelude::*;
@@ -191,6 +191,32 @@ impl Drop for OracleSession {
 // ---------------------------------------------------------------------------
 // 独立参考状态机。
 // ---------------------------------------------------------------------------
+
+/// oracle 内部的行过滤枚举（独立于生产通用 `FilterId`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Filter {
+    All,
+    Active,
+    Completed,
+}
+
+impl Filter {
+    const fn matches(self, completed: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => !completed,
+            Self::Completed => completed,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Completed => "completed",
+        }
+    }
+}
 
 /// 应用级状态；两个窗口共享同一份，与 `Runtime::setup` 里的 Signal/Store 对应。
 #[derive(Clone, Debug, PartialEq)]

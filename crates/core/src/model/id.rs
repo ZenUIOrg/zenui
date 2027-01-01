@@ -1,7 +1,19 @@
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::handle::Generation;
+/// 槽位代际：单调非零代际，槽位复用时推进以拒绝过期身份。
+///
+/// 采用 [`NonZeroU32`] 使 [`Option<RowId>`] 自动获得零字节 niche 优化。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Generation(NonZeroU32);
+
+impl Generation {
+    /// 原始非零代际值，用于诊断与快照输出。
+    pub const fn raw(self) -> u32 {
+        self.0.get()
+    }
+}
 
 /// 8 字节 arena 行身份：32-bit slot + 32-bit generation，与 `NodeRef` 同构。
 ///
@@ -44,11 +56,11 @@ static NEXT_ROW_GENERATION: AtomicU32 = AtomicU32::new(1);
 /// arena 只在 slot 复用时比较代际，所以跨 Store 的唯一性来自这里是单调的。
 /// 进程生命周期内的行分配上限是 2^32（与既有 arena 的代际预算同级）。
 pub(crate) fn next_generation() -> Generation {
-    let raw = NEXT_ROW_GENERATION.fetch_add(1, Ordering::Relaxed);
-    if raw == 0 {
-        Generation::from_raw(1)
-    } else {
-        Generation::from_raw(raw)
+    loop {
+        let raw = NEXT_ROW_GENERATION.fetch_add(1, Ordering::Relaxed);
+        if let Some(nz) = NonZeroU32::new(raw) {
+            return Generation(nz);
+        }
     }
 }
 
@@ -108,6 +120,7 @@ mod tests {
     #[test]
     fn row_id_is_eight_bytes_and_keeps_slot_and_generation() {
         assert_eq!(std::mem::size_of::<RowId>(), 8);
+        assert_eq!(std::mem::size_of::<Option<RowId>>(), 8);
         let first = RowId::new(3, next_generation());
         let second = RowId::new(3, next_generation());
         assert_eq!(first.slot(), 3);

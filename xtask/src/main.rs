@@ -144,6 +144,16 @@ pub(crate) fn check_architecture() -> Result<(), String> {
         Err(violations) => failures.extend(violations),
     }
 
+    match check_build_scripts(&workspace) {
+        Ok(note) => println!("{note}"),
+        Err(violations) => failures.extend(violations),
+    }
+
+    match check_template_lockfile_sync(&workspace) {
+        Ok(note) => println!("{note}"),
+        Err(violations) => failures.extend(violations),
+    }
+
     match consumer::check(&workspace) {
         Ok(notes) => {
             for note in notes {
@@ -161,5 +171,173 @@ pub(crate) fn check_architecture() -> Result<(), String> {
             eprintln!("检查失败：{failure}");
         }
         Err(format!("{} 项架构检查未通过", failures.len()))
+    }
+}
+
+/// Wave 0 过渡期允许保留 `build.rs` 的成员白名单（Wave 1 移除 `zenui-render/build.rs` 后清空）。
+const BUILD_SCRIPT_EXEMPTIONS: &[&str] = &["zenui-render"];
+
+/// 按 Cargo `custom-build` 目标校验工作区零 `build.rs` 约束，避免误伤普通源码模块（如 `scene/build.rs`）。
+fn check_build_scripts(workspace: &metadata::Workspace) -> Result<String, Vec<String>> {
+    check_build_scripts_with_exemptions(&workspace.packages, BUILD_SCRIPT_EXEMPTIONS)
+}
+
+fn check_build_scripts_with_exemptions(
+    packages: &[metadata::Package],
+    exemptions: &[&str],
+) -> Result<String, Vec<String>> {
+    let mut violations = Vec::new();
+    let mut seen_exempt = std::collections::BTreeSet::new();
+    for package in packages {
+        let has_build_script = package
+            .targets
+            .iter()
+            .any(|target| target.kind.iter().any(|kind| kind == "custom-build"));
+        if has_build_script {
+            if exemptions.contains(&package.name.as_str()) {
+                seen_exempt.insert(package.name.as_str());
+            } else {
+                violations.push(format!(
+                    "构建脚本禁令：成员 `{}` 包含 `custom-build`（build.rs）；代码生成应改为离线 `xtask` 落盘",
+                    package.name
+                ));
+            }
+        }
+    }
+    for &exempt in exemptions {
+        if !seen_exempt.contains(exempt) {
+            violations.push(format!(
+                "构建脚本白名单过时：`{exempt}` 已不再包含 `custom-build`，请同步清理 BUILD_SCRIPT_EXEMPTIONS"
+            ));
+        }
+    }
+    if violations.is_empty() {
+        Ok(format!(
+            "构建脚本：0 个未豁免 custom-build（过渡豁免：{}）",
+            if exemptions.is_empty() {
+                "无".to_owned()
+            } else {
+                exemptions.join("、")
+            }
+        ))
+    } else {
+        Err(violations)
+    }
+}
+
+/// 校验独立模板 `templates/minimal-app/Cargo.lock` 中除模板自身外的所有 `(name, version)`
+/// 都是根 `Cargo.lock` 的严格子集，防止模板依赖图静默漂移。
+fn check_template_lockfile_sync(workspace: &metadata::Workspace) -> Result<String, Vec<String>> {
+    let root_lock_path = workspace.root.join("Cargo.lock");
+    let template_lock_path = workspace.root.join("templates/minimal-app/Cargo.lock");
+    let root_text = files::read(&root_lock_path).map_err(|err| vec![err])?;
+    let template_text = files::read(&template_lock_path).map_err(|err| vec![err])?;
+    verify_lockfile_subset(&root_text, &template_text)
+}
+
+fn parse_lockfile_packages(lock_text: &str) -> std::collections::BTreeSet<(String, String)> {
+    let mut packages = std::collections::BTreeSet::new();
+    let mut in_pkg = false;
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+
+    let flush = |name: &mut Option<String>,
+                 version: &mut Option<String>,
+                 out: &mut std::collections::BTreeSet<(String, String)>| {
+        if let (Some(n), Some(v)) = (name.take(), version.take()) {
+            out.insert((n, v));
+        }
+    };
+
+    for line in lock_text.lines().map(str::trim) {
+        if line == "[[package]]" {
+            flush(&mut name, &mut version, &mut packages);
+            in_pkg = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            flush(&mut name, &mut version, &mut packages);
+            in_pkg = false;
+            continue;
+        }
+        if !in_pkg {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = ") {
+            name = Some(rest.trim().trim_matches('"').to_owned());
+        } else if let Some(rest) = line.strip_prefix("version = ") {
+            version = Some(rest.trim().trim_matches('"').to_owned());
+        }
+    }
+    flush(&mut name, &mut version, &mut packages);
+    packages
+}
+
+fn verify_lockfile_subset(root_text: &str, template_text: &str) -> Result<String, Vec<String>> {
+    let root_pkgs = parse_lockfile_packages(root_text);
+    let template_pkgs = parse_lockfile_packages(template_text);
+    let drifted: Vec<String> = template_pkgs
+        .iter()
+        .filter(|(name, _)| name != "minimal-app")
+        .filter(|pair| !root_pkgs.contains(*pair))
+        .map(|(name, ver)| format!("{name}@{ver}"))
+        .collect();
+    if drifted.is_empty() {
+        Ok(format!(
+            "模板锁文件同步：templates/minimal-app/Cargo.lock（{} 个依赖项）是根 Cargo.lock 的严格子集",
+            template_pkgs.len().saturating_sub(1)
+        ))
+    } else {
+        Err(vec![format!(
+            "模板锁文件漂移：templates/minimal-app/Cargo.lock 包含根 Cargo.lock 不存在的版本：{}",
+            drifted.join(", ")
+        )])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn pkg_with_kinds(name: &str, kinds: &[&str]) -> metadata::Package {
+        metadata::Package {
+            name: name.to_owned(),
+            dir: PathBuf::from(name),
+            targets: vec![metadata::Target {
+                name: "build-script-build".to_owned(),
+                kind: kinds.iter().map(|k| (*k).to_owned()).collect(),
+            }],
+            features: BTreeMap::new(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_script_gate_rejects_unexempt_custom_build_and_stale_exemption() {
+        let pkgs = vec![
+            pkg_with_kinds("zenui-core", &["lib"]),
+            pkg_with_kinds("zenui-style", &["custom-build"]),
+        ];
+        let errs = check_build_scripts_with_exemptions(&pkgs, &["zenui-render"])
+            .expect_err("must reject unexempt build script and stale exemption");
+        assert!(errs.iter().any(|e| e.contains("zenui-style")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("zenui-render")), "{errs:?}");
+
+        let ok =
+            check_build_scripts_with_exemptions(&[pkg_with_kinds("zenui-core", &["lib"])], &[]);
+        assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    #[test]
+    fn template_lockfile_subset_check_accepts_subset_and_rejects_drift() {
+        let root = "[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"beta\"\nversion = \"2.0.0\"\n";
+        let ok_tpl = "[[package]]\nname = \"minimal-app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n";
+        assert!(verify_lockfile_subset(root, ok_tpl).is_ok());
+
+        let bad_tpl = "[[package]]\nname = \"minimal-app\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"alpha\"\nversion = \"1.0.1\"\n";
+        let errs = verify_lockfile_subset(root, bad_tpl).expect_err("must catch drift");
+        assert!(errs[0].contains("alpha@1.0.1"), "{errs:?}");
     }
 }
