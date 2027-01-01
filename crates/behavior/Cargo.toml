@@ -72,7 +72,6 @@ all = [
 ]
 
 [dependencies]
-zenui-core.workspace = true
 zenui-presentation.workspace = true
 zenui-runtime.workspace = true
 zenui-style.workspace = true

@@ -1,7 +1,7 @@
 use std::fmt;
 
+use zenui_core::PanicInfo;
 use zenui_core::model::{FieldId, RowId, StoreError, StoreId};
-use zenui_core::{Fatal, PanicInfo, ValueError};
 
 use crate::{HandlerError, ReadFault};
 
@@ -64,8 +64,7 @@ pub enum MountError {
         /// 固定的开发者原因。
         reason: &'static str,
     },
-    /// 写事务或字段写入被拒；[`WriteError`] 区分值校验、上下文门与模型
-    /// 拒绝。
+    /// 写事务或字段写入被拒；[`WriteError`] 区分模型拒绝与上下文阶段门。
     Write(WriteError),
     /// Store 拒绝的读取或投影。
     Store(StoreError),
@@ -257,9 +256,6 @@ impl From<CreationError> for MountError {
 }
 
 /// 运行时阶段；挂载期、绑定期、memo 计算、事件派发与任务交付各有独立规则。
-///
-/// 这是 runtime 的执行阶段，不是 [`zenui_core::Phase`] 的事务阶段：后者描述
-/// 模型事务的开始与提交，不能与本类型互换。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
     /// 空闲：没有挂载、事件或刷新正在执行。
@@ -365,11 +361,6 @@ impl std::error::Error for FieldError {}
 /// 写事务、字段写入与上下文门拒绝的 typed 原因。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WriteError {
-    /// 事务内部不变量被破坏；表示调用方违反事务/阶段契约，而不是可重试
-    /// 的用户值错误。
-    Fatal(Fatal),
-    /// 提交前可拒绝的值错误：无效句柄、模型拒绝、阶段违规或调用方中止。
-    Rejected(ValueError),
     /// 通用行 Store 拒绝的写事务（重复键、键变更、非法顺序等）。
     Model(StoreError),
     /// 当前阶段禁止写入。
@@ -384,8 +375,6 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Fatal(error) => write!(f, "{error}"),
-            Self::Rejected(error) => write!(f, "{error}"),
             Self::Model(error) => write!(f, "{error}"),
             Self::Context { operation, phase } => {
                 write!(f, "{operation} is not allowed during {phase:?}")
@@ -395,18 +384,6 @@ impl fmt::Display for WriteError {
 }
 
 impl std::error::Error for WriteError {}
-
-impl From<Fatal> for WriteError {
-    fn from(error: Fatal) -> Self {
-        Self::Fatal(error)
-    }
-}
-
-impl From<ValueError> for WriteError {
-    fn from(error: ValueError) -> Self {
-        Self::Rejected(error)
-    }
-}
 
 impl From<StoreError> for WriteError {
     fn from(error: StoreError) -> Self {

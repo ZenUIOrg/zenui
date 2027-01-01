@@ -24,7 +24,7 @@ cargo run --locked
 cargo build --manifest-path templates/minimal-app/Cargo.toml --release --locked
 ```
 
-模板提供三档引擎内容预设：`standard`（默认）、`minimal`（关闭 Grid、渐变、虚线边框、阴影、滤镜/蒙版、动效、光学材质、Slug 文本、PNG 位图字形、`attr()` 与内建图标表，体积最小，误用未编入 CSS 能力在编译期或首次构图显式 fail-closed）与 `full`（叠加光学材质、内置多语种/CJK 复杂脚本词典与 `dynamic-class`）：
+模板提供三档引擎内容预设：`standard`（默认）、`minimal`（关闭 Grid、渐变、虚线边框、阴影、滤镜/蒙版、动效、光学材质、Slug 文本、PNG 位图字形、`attr()` 与内建图标表，体积最小，误用未编入 CSS 能力在编译期或首次构图显式 fail-closed）与 `full`（叠加光学材质与内置多语种/CJK 复杂脚本词典；运行期动态字符串样式编译 `zenui/dynamic-class` 需在 `[dependencies]` 中显式按需启用）：
 
 ```sh,ignore
 cargo build --manifest-path templates/minimal-app/Cargo.toml --no-default-features --features minimal --profile release-size --locked
@@ -44,7 +44,7 @@ cargo test --manifest-path templates/minimal-app/Cargo.toml --workspace --locked
 
 release 构建与产物说明见 `## 发布`。
 
-测试包含 headless 组件点击、字体加载与缺失诊断、工具链/dev-profile drift 检查，以及 Windows 隐藏宿主
+测试包含 headless 组件点击、字体加载与缺失诊断、工具链/包字段/基础 dev 与 release profile 及 `Cargo.lock` 子集 drift 检查，以及 Windows 隐藏宿主
 （宿主在没有硬件适配器时回退 WARP）的读回 smoke。隐藏 smoke 是 partial evidence；可见窗口仍需人工运行。
 
 ## 许可证

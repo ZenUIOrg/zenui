@@ -4,10 +4,8 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::handle::Generation;
-
 use super::change::ChangeSet;
-use super::id::{FieldId, FilterId, RowId, StoreId, next_generation};
+use super::id::{FieldId, FilterId, Generation, RowId, StoreId, next_generation};
 use super::row::{FieldDef, FilterDef, FilterSpec, Row, Schema};
 use super::rows::{RowSet, RowSetData, Rows};
 
@@ -643,17 +641,19 @@ impl<R> RowSlots<R> {
 
     /// 预留一个未填充的槽位；代际在预留时分配，因此同一行身份永不复用。
     fn reserve(&mut self) -> Option<RowId> {
+        let generation = next_generation();
         let slot = match self.free.pop() {
-            Some(slot) => slot,
+            Some(slot) => {
+                self.generations[slot as usize] = generation;
+                slot
+            }
             None => {
                 let slot = u32::try_from(self.values.len()).ok()?;
                 self.values.push(None);
-                self.generations.push(Generation::FIRST);
+                self.generations.push(generation);
                 slot
             }
         };
-        let generation = next_generation();
-        self.generations[slot as usize] = generation;
         Some(RowId::new(slot, generation))
     }
 

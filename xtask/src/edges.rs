@@ -51,7 +51,6 @@ const ALLOWED: &[(&str, &[&str])] = &[
     (
         "zenui-behavior",
         &[
-            "zenui-core",
             "zenui-style",
             "zenui-presentation",
             "zenui-view",
@@ -119,7 +118,6 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "zenui-style",
         ],
     ),
-    ("zenui-app", &["zenui-core"]),
     ("zenui-conformance", &["zenui", "zenui-windows"]),
     ("zenui-demo", &["zenui-macro", "zenui-runtime"]),
     ("zenui-gallery", &["zenui", "zenui-render", "zenui-windows"]),
@@ -166,11 +164,138 @@ const DX12_ALLOWED_WINDOWS_FEATURES: &[&str] = &[
     "Win32_System_Threading",
 ];
 
+/// 工作区 crate 显式分层等级（Waves 0–2 过渡表；Wave 3 样式拆分时原子升级至目标表）。
+///
+/// 每条正常/build 工作区依赖 `A -> B` 必须满足 `rank(B) <= rank(A)`，且当
+/// `rank(B) == rank(A)` 时必须显式登记在 [`SAME_RANK_EDGES`] 中；全图同时执行
+/// 实时 DFS 无环校验。
+const RANKS: &[(&str, u8)] = &[
+    // R0：零引擎词汇与被动 IR
+    ("zenui-core", 0),
+    ("zenui-css-ir", 0),
+    // R1：解析/编译前端、契约层与预拆分的 style/css（Wave 3 将 style 升至 R2 并删除 css）
+    ("zenui-css-value-parse", 1),
+    ("zenui-css-parse", 1),
+    ("zenui-css", 1),
+    ("zenui-style", 1),
+    ("zenui-tailwind", 1),
+    ("zenui-macro", 1),
+    ("zenui-presentation", 1),
+    ("zenui-view", 1),
+    ("zenui-gpu", 1),
+    // R2：独立原生 GPU 后端
+    ("zenui-dx12", 2),
+    ("zenui-metal", 2),
+    ("zenui-vulkan", 2),
+    // R3：headless 运行时与渲染引擎
+    ("zenui-runtime", 3),
+    ("zenui-render", 3),
+    // R4：行为与无样式 UI 原语
+    ("zenui-behavior", 4),
+    ("zenui-ui", 4),
+    // R5：皮肤层与宿主契约
+    ("zenui-shadcn", 5),
+    ("zenui-host", 5),
+    // R6：公共 facade 与平台宿主
+    ("zenui", 6),
+    ("zenui-windows", 6),
+    // R7：公共测试宿主
+    ("zenui-test", 7),
+    // R8：工具、示例、性能与验证 crate
+    ("zenui-cli", 8),
+    ("zenui-conformance", 8),
+    ("zenui-demo", 8),
+    ("zenui-gallery", 8),
+    ("zenui-perf", 8),
+    ("zenui-platform-tests", 8),
+    ("zenui-test-support", 8),
+    ("xtask", 8),
+];
+
+/// 同层（`rank(A) == rank(B)`）允许的正常/build 依赖白名单（须严格无环）。
+const SAME_RANK_EDGES: &[(&str, &str)] = &[
+    // R1 过渡同层边
+    ("zenui-css-parse", "zenui-css-value-parse"),
+    ("zenui-css", "zenui-css-parse"),
+    ("zenui-css", "zenui-css-value-parse"),
+    ("zenui-style", "zenui-css-parse"),
+    ("zenui-style", "zenui-css-value-parse"),
+    ("zenui-presentation", "zenui-style"),
+    ("zenui-view", "zenui-presentation"),
+    ("zenui-view", "zenui-style"),
+    ("zenui-tailwind", "zenui-css"),
+    ("zenui-tailwind", "zenui-style"),
+    ("zenui-macro", "zenui-css"),
+    ("zenui-macro", "zenui-style"),
+    ("zenui-macro", "zenui-tailwind"),
+    // R4 同层边
+    ("zenui-ui", "zenui-behavior"),
+    // R8 同层边
+    ("xtask", "zenui-cli"),
+    ("zenui-platform-tests", "zenui-demo"),
+];
+
+/// 仅限 `dev-dependencies` 的跨层向上（`rank(B) > rank(A)`）显式例外白名单。
+const DEV_EXCEPTIONS: &[(&str, &str)] = &[
+    ("zenui", "zenui-demo"),
+    ("zenui-render", "zenui"),
+    ("zenui-render", "zenui-demo"),
+    ("zenui-render", "zenui-test-support"),
+    ("zenui-test", "zenui-demo"),
+    ("zenui-windows", "zenui-demo"),
+    ("zenui-windows", "zenui-test-support"),
+];
+
 fn allowed_dependencies(crate_name: &str) -> Option<&'static [&'static str]> {
     ALLOWED
         .iter()
         .find(|(member, _)| *member == crate_name)
         .map(|(_, allowed)| *allowed)
+}
+
+fn rank_of(crate_name: &str) -> Option<u8> {
+    RANKS
+        .iter()
+        .find(|(member, _)| *member == crate_name)
+        .map(|(_, rank)| *rank)
+}
+
+fn check_live_graph_acyclic(workspace: &Workspace, violations: &mut Vec<String>) {
+    let mut adj: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+    for package in &workspace.packages {
+        let entry = adj.entry(package.name.as_str()).or_default();
+        for dep in &package.dependencies {
+            if dep.workspace && matches!(dep.kind, DepKind::Normal | DepKind::Build) {
+                entry.push(dep.name.as_str());
+            }
+        }
+    }
+    let mut state: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new();
+
+    fn dfs<'a>(
+        node: &'a str,
+        adj: &std::collections::BTreeMap<&'a str, Vec<&'a str>>,
+        state: &mut std::collections::BTreeMap<&'a str, u8>,
+        violations: &mut Vec<String>,
+    ) {
+        state.insert(node, 1);
+        if let Some(neighbors) = adj.get(node) {
+            for &next in neighbors {
+                match state.get(next).copied().unwrap_or(0) {
+                    0 => dfs(next, adj, state, violations),
+                    1 => violations.push(format!("依赖图存在环：{node} → {next}")),
+                    _ => {}
+                }
+            }
+        }
+        state.insert(node, 2);
+    }
+
+    for package in &workspace.packages {
+        if state.get(package.name.as_str()).copied().unwrap_or(0) == 0 {
+            dfs(package.name.as_str(), &adj, &mut state, violations);
+        }
+    }
 }
 
 pub struct EdgeReport {
@@ -193,6 +318,13 @@ pub fn check(workspace: &Workspace) -> Result<EdgeReport, Vec<String>> {
             ));
             continue;
         };
+        let pkg_rank = rank_of(&package.name);
+        if pkg_rank.is_none() {
+            violations.push(format!(
+                "成员 `{}` 未在分层表 RANKS 中登记等级；新增 crate 需要同步更新 RANKS",
+                package.name
+            ));
+        }
         for dependency in &package.dependencies {
             if dependency.workspace {
                 match dependency.kind {
@@ -206,6 +338,28 @@ pub fn check(workspace: &Workspace) -> Result<EdgeReport, Vec<String>> {
                                 dependency.kind.label()
                             ));
                         }
+                        if let (Some(src_rank), Some(dst_rank)) =
+                            (pkg_rank, rank_of(&dependency.name))
+                        {
+                            if dst_rank > src_rank {
+                                violations.push(format!(
+                                    "分层倒置：{} (R{src_rank}) → {} (R{dst_rank})（{}）",
+                                    package.name,
+                                    dependency.name,
+                                    dependency.kind.label()
+                                ));
+                            } else if dst_rank == src_rank
+                                && !SAME_RANK_EDGES
+                                    .contains(&(package.name.as_str(), dependency.name.as_str()))
+                            {
+                                violations.push(format!(
+                                    "未登记的同层依赖边：{} (R{src_rank}) → {} (R{dst_rank})（{}）；需在 SAME_RANK_EDGES 显式登记并保证无环",
+                                    package.name,
+                                    dependency.name,
+                                    dependency.kind.label()
+                                ));
+                            }
+                        }
                         if package.name == "zenui-conformance"
                             && dependency.name == "zenui-windows"
                             && !is_windows_target_cfg(dependency.target.as_deref())
@@ -216,13 +370,28 @@ pub fn check(workspace: &Workspace) -> Result<EdgeReport, Vec<String>> {
                             );
                         }
                     }
-                    DepKind::Dev => dev_edges += 1,
+                    DepKind::Dev => {
+                        dev_edges += 1;
+                        if let (Some(src_rank), Some(dst_rank)) =
+                            (pkg_rank, rank_of(&dependency.name))
+                            && dst_rank > src_rank
+                            && !DEV_EXCEPTIONS
+                                .contains(&(package.name.as_str(), dependency.name.as_str()))
+                        {
+                            violations.push(format!(
+                                "未登记的跨层 dev 依赖：{} (R{src_rank}) → {} (R{dst_rank})；需在 DEV_EXCEPTIONS 显式登记",
+                                package.name, dependency.name
+                            ));
+                        }
+                    }
                 }
             }
             check_special_rules(package, dependency, &mut violations);
         }
         check_package_feature_rules(package, &mut violations);
     }
+
+    check_live_graph_acyclic(workspace, &mut violations);
 
     // test-support 的生产 feature 由它自己启用；缺了它 oracle 读不到运行时钩子。
     if let Some(test_support) = workspace.package("zenui-test-support")
@@ -989,6 +1158,101 @@ mod tests {
                 dfs(member, &graph, &mut state);
             }
         }
+    }
+
+    #[test]
+    fn ranks_table_matches_allowed_and_validates_same_rank_and_dev_tables() {
+        let allowed_set: std::collections::BTreeSet<&str> =
+            ALLOWED.iter().map(|(name, _)| *name).collect();
+        let rank_set: std::collections::BTreeSet<&str> =
+            RANKS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            allowed_set.len(),
+            ALLOWED.len(),
+            "ALLOWED 中存在重复成员条目"
+        );
+        assert_eq!(rank_set.len(), RANKS.len(), "RANKS 中存在重复成员条目");
+        assert_eq!(
+            allowed_set, rank_set,
+            "ALLOWED 与 RANKS 成员集合必须一一对应"
+        );
+
+        for &(src, dst) in SAME_RANK_EDGES {
+            let sr = rank_of(src).expect("src rank");
+            let dr = rank_of(dst).expect("dst rank");
+            assert_eq!(sr, dr, "SAME_RANK_EDGES 条目 {src} → {dst} 不是同层");
+            let allowed = allowed_dependencies(src).expect("src allowed");
+            assert!(
+                allowed.contains(&dst),
+                "SAME_RANK_EDGES 条目 {src} → {dst} 未在 ALLOWED 中"
+            );
+        }
+        for &(src, dst) in DEV_EXCEPTIONS {
+            let sr = rank_of(src).expect("src rank");
+            let dr = rank_of(dst).expect("dst rank");
+            assert!(
+                dr > sr,
+                "DEV_EXCEPTIONS 条目 {src} (R{sr}) → {dst} (R{dr}) 不是向上跨层依赖"
+            );
+        }
+        for &(member, deps) in ALLOWED {
+            let sr = rank_of(member).expect("member rank");
+            for &dep in deps {
+                let dr = rank_of(dep).expect("dep rank");
+                assert!(
+                    dr <= sr,
+                    "ALLOWED 中存在分层倒置：{member} (R{sr}) → {dep} (R{dr})"
+                );
+                if dr == sr {
+                    assert!(
+                        SAME_RANK_EDGES.contains(&(member, dep)),
+                        "ALLOWED 中的同层边 {member} → {dep} 未登记在 SAME_RANK_EDGES"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rank_inversion_unlisted_same_rank_cycle_and_dev_inversion_are_rejected() {
+        let ws = workspace_with(vec![
+            pkg(
+                "zenui-core",
+                vec![
+                    ws_dep("zenui-runtime", DepKind::Normal, None),
+                    ws_dep("zenui-css-ir", DepKind::Normal, None),
+                    ws_dep("zenui-demo", DepKind::Dev, None),
+                ],
+            ),
+            pkg(
+                "zenui-runtime",
+                vec![ws_dep("zenui-core", DepKind::Normal, None)],
+            ),
+            pkg("zenui-css-ir", vec![]),
+        ]);
+        let violations = check(&ws).err().expect("must reject rank/cycle violations");
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("分层倒置：zenui-core (R0) → zenui-runtime (R3)")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("未登记的同层依赖边：zenui-core (R0) → zenui-css-ir (R0)")),
+            "{violations:?}"
+        );
+        assert!(
+            violations.iter().any(|m| m.contains("依赖图存在环：")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("未登记的跨层 dev 依赖：zenui-core (R0) → zenui-demo (R8)")),
+            "{violations:?}"
+        );
     }
 
     #[test]

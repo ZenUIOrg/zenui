@@ -13,74 +13,29 @@ rust-version = "1.90.0"
 default = ["standard"]
 minimal = ["zenui-windows/minimal"]
 standard = ["zenui-windows/standard"]
-full = ["zenui-windows/full", "zenui/dynamic-class"]
+full = ["zenui-windows/full"]
 
 [dependencies]
 zenui = { path = "../../crates/zenui" }
 zenui-windows = { path = "../../crates/windows", default-features = false }
 
-# 与根 workspace 保持一致：开发构建优化依赖、关闭第三方 debuginfo，本地 crate 保持快速增量编译。
-# `tests/workspace_drift.rs` 会在任何 dev/release-profile 设置或工具链分叉时报错。
+# 与根 workspace 的基础 dev/release profile 保持一致；`tests/workspace_drift.rs` 校验
+# 工具链、包字段、基础 profile 表与 Cargo.lock 版本子集不发生静默漂移。
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.dev.build-override]
+opt-level = 0
+
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 0
 debug = false
-
-[profile.dev.package.zenui-tailwind]
-opt-level = 1
-[profile.dev.package.zenui-render]
-opt-level = 1
-
-[profile.dev-ui]
-inherits = "dev"
-
-[profile.dev-ui.package.zenui-core]
-opt-level = 2
-[profile.dev-ui.package.zenui-css]
-opt-level = 2
-[profile.dev-ui.package.zenui-css-ir]
-opt-level = 2
-[profile.dev-ui.package.zenui-css-value-parse]
-opt-level = 2
-[profile.dev-ui.package.zenui-css-parse]
-opt-level = 2
-[profile.dev-ui.package.zenui-style]
-opt-level = 2
-[profile.dev-ui.package.zenui-tailwind]
-opt-level = 2
-[profile.dev-ui.package.zenui-presentation]
-opt-level = 2
-[profile.dev-ui.package.zenui-runtime]
-opt-level = 2
-[profile.dev-ui.package.zenui-render]
-opt-level = 2
-[profile.dev-ui.package.zenui-windows]
-opt-level = 2
 
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "debuginfo"
-
-[profile.release.package.naga]
-opt-level = "s"
-[profile.release.package.wgpu-core]
-opt-level = "s"
-[profile.release.package.zenui-css]
-opt-level = "s"
-[profile.release.package.zenui-css-ir]
-opt-level = "s"
-[profile.release.package.zenui-css-value-parse]
-opt-level = "s"
-[profile.release.package.zenui-css-parse]
-opt-level = "s"
-[profile.release.package.zenui-shadcn]
-opt-level = "s"
-[profile.release.package.zenui-windows]
-opt-level = "s"
 
 [profile.release-dist]
 inherits = "release"
@@ -93,19 +48,10 @@ strip = "symbols"
 inherits = "release-dist"
 opt-level = "s"
 
-[profile.release-size.package.vello_common]
-opt-level = 3
 [profile.release-size.package.fearless_simd]
-opt-level = 3
-[profile.release-size.package.kurbo]
-opt-level = 3
-[profile.release-size.package.taffy]
-opt-level = 3
-[profile.release-size.package.harfrust]
-opt-level = 3
-[profile.release-size.package.skrifa]
 opt-level = 3
 
 [profile.release-abort]
-inherits = "release-size"
+inherits = "release-dist"
+opt-level = "z"
 panic = "abort"

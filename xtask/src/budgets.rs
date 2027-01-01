@@ -1,6 +1,6 @@
 //! 生产文件与分层集成测试目标预算。
 //!
-//! 行数预算只约束 SDK crate：验证 crate（app、conformance、demo、perf、
+//! 行数预算只约束 SDK crate：验证 crate（conformance、demo、perf、
 //! test-support）与 xtask 不随 SDK 发布，它们的文件不在硬上限内。例外只写在
 //! [`FILE_EXCEPTIONS`] 里，每条带理由；超过例外上限或未登记的 SDK 文件都会失败。
 //!
@@ -25,16 +25,10 @@ pub struct FileException {
 }
 
 /// 已登记的引擎例外；路径相对 workspace 根，使用 `/`。
-pub const FILE_EXCEPTIONS: &[FileException] = &[
-    FileException {
-        path: "crates/runtime/src/runtime/state.rs",
-        reason: "运行时引擎的状态机核心：绑定、memo 槽、窗口与会话状态共享同一组私有字段，拆分会让事务与释放不变量跨模块；D13 引擎例外，上限 3,000 行。",
-    },
-    FileException {
-        path: "crates/core/src/txn.rs",
-        reason: "core 的事务引擎：staging、flush 与 quarantine 共享同一组行集字段，拆分会让提交顺序不变量跨模块；D13 引擎例外，上限 3,000 行。",
-    },
-];
+pub const FILE_EXCEPTIONS: &[FileException] = &[FileException {
+    path: "crates/runtime/src/runtime/state.rs",
+    reason: "运行时引擎的状态机核心：绑定、memo 槽、窗口与会话状态共享同一组私有字段，拆分会让事务与释放不变量跨模块；D13 引擎例外，上限 3,000 行。",
+}];
 
 /// 一个测试层及其顶层集成测试目标上限。
 #[derive(Clone, Copy)]
@@ -107,7 +101,7 @@ pub const TEST_LAYERS: &[TestLayer] = &[
     TestLayer {
         name: "engine",
         limit: 10,
-        rationale: "core、runtime、app 与 demo 的 headless 引擎与数据流；crate 内单元测试不占顶层预算。",
+        rationale: "core、runtime 与 demo 的 headless 引擎与数据流；crate 内单元测试不占顶层预算。",
     },
 ];
 
@@ -247,11 +241,6 @@ pub const TEST_TARGETS: &[TestTarget] = &[
         package: "zenui-perf",
         target: "workloads",
         layer: "perf",
-    },
-    TestTarget {
-        package: "zenui-app",
-        target: "app",
-        layer: "engine",
     },
     TestTarget {
         package: "zenui-core",

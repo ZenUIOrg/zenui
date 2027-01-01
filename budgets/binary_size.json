@@ -1,0 +1,28 @@
+{
+  "forbidden_dlls": [
+    "dwrite.dll",
+    "opengl32.dll",
+    "vulkan-1.dll"
+  ],
+  "forbidden_symbols": [],
+  "presets": {
+    "minimal": {
+      "release": 16500000,
+      "release-dist": 15100000,
+      "release-size": 11700000,
+      "release-abort": 7150000
+    },
+    "standard": {
+      "release": 19100000,
+      "release-dist": 17500000,
+      "release-size": 13700000,
+      "release-abort": 8450000
+    },
+    "full": {
+      "release": 23100000,
+      "release-dist": 21500000,
+      "release-size": 17700000,
+      "release-abort": 12450000
+    }
+  }
+}

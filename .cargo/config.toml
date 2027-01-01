@@ -1,0 +1,4 @@
+# Windows MSVC 使用随锁定工具链分发的 `rust-lld` 链接器，加速增量与发布链接，
+# 并使 `xtask binary-size` 可通过 `/lldmap:` 输出逐 crate 字节归因。
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

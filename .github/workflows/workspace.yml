@@ -46,6 +46,8 @@ jobs:
               - 'crates/**'
               - 'registry/**'
               - 'templates/**'
+              - 'budgets/**'
+              - '.cargo/**'
               - '.github/workflows/**'
               - '.github/actions/**'
               - '.github/scripts/**'
@@ -775,6 +777,8 @@ jobs:
 
       - name: Template release build
         shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
         run: |
           cargo build --manifest-path templates/minimal-app/Cargo.toml --release --locked
           $exe = Join-Path $env:CARGO_TARGET_DIR 'release\minimal-app.exe'

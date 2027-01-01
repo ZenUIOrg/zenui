@@ -1748,17 +1748,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "zenui-app"
-version = "0.1.0"
-dependencies = [
- "zenui-core",
-]
-
-[[package]]
 name = "zenui-behavior"
 version = "0.1.0"
 dependencies = [
- "zenui-core",
  "zenui-macro",
  "zenui-presentation",
  "zenui-runtime",

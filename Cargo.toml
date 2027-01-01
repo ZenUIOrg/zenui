@@ -5,7 +5,6 @@ members = [
     "crates/shadcn",
     "crates/behavior",
     "crates/core",
-    "crates/app",
     "crates/macro",
     "crates/presentation",
     "crates/style",
@@ -194,14 +193,44 @@ unimplemented = "warn"
 
 # 日常开发与测试默认快速增量编译：本地 crate 保持 opt-level = 0 与行号级调试信息
 #（保留 panic 栈文件名与行号，产物与链接体积比全量 debug = 2 缩小一个数量级）；
-# 第三方依赖保持 opt-level = 3 与 debug = false，编一次即可长期复用且运行不卡顿。
+# 第三方依赖默认 opt-level = 0 + debug = false，跳过 build-override 调试信息字段避免
+# 宿主机/目标机二次重编，仅对核心热循环排版/布局/光栅 crate 显式开启定向优化。
 # 需要手动交互体验 gallery / todo_host 的完整优化帧率时使用 `--profile dev-ui`。
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.dev.build-override]
+opt-level = 0
+
 [profile.dev.package."*"]
-opt-level = 3
+opt-level = 0
 debug = false
+
+# 仅对数值/光栅/布局/排版热循环依赖开启优化，兼顾首次冷编速度与运行帧率。
+[profile.dev.package.vello_cpu]
+opt-level = 3
+[profile.dev.package.taffy]
+opt-level = 2
+[profile.dev.package.parley]
+opt-level = 2
+[profile.dev.package.parley_engine]
+opt-level = 2
+[profile.dev.package.harfrust]
+opt-level = 2
+[profile.dev.package.skrifa]
+opt-level = 2
+[profile.dev.package.read-fonts]
+opt-level = 2
+[profile.dev.package.vello_common]
+opt-level = 2
+[profile.dev.package.color]
+opt-level = 2
+[profile.dev.package.peniko]
+opt-level = 2
+[profile.dev.package.kurbo]
+opt-level = 2
+[profile.dev.package.fearless_simd]
+opt-level = 2
 
 # `zenui-tailwind`（3,747 向量与 10,000 候选冲突/层叠压力单测）与 `zenui-render`（梯度、布局与
 # 场景光栅热循环，含 < 200ms DoS 上界单测）：opt-level = 1 比 opt-level = 0 将热循环运行速度提升
@@ -239,12 +268,12 @@ opt-level = 2
 [profile.dev-ui.package.zenui-windows]
 opt-level = 2
 
-# release 产物统一优化：thin LTO 兼顾链接时间，单 codegen unit 换取更快的
-# 运行时代码，strip 去掉调试信息但保留符号，崩溃栈仍可解析。
+# release 产物统一优化：thin LTO + 16 codegen units 兼顾构建速度与运行性能，
+# strip 去掉调试信息但保留符号，崩溃栈仍可解析；极限分发请用 `release-dist`。
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = "debuginfo"
 
 # 对冷路径 crate（着色器转译、API 验证、冷态配方/窗口胶水）启用体积优先优化，
@@ -275,27 +304,18 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 
-# 极致体积分发 profile：全局 opt-level = "s" + Fat LTO + 去符号，同时将 6 个核心数值/SIMD
-# 热循环 crate 显式固定为 opt-level = 3，避免光栅/排版/布局热路径出现性能退化。
+# 极致体积分发 profile：全局 opt-level = "s" + Fat LTO + 去符号，仅将 SIMD 核
+# `fearless_simd` 显式固定为 opt-level = 3，消除其余 5 个重型 crate 的 -O3 代码膨胀。
 [profile.release-size]
 inherits = "release-dist"
 opt-level = "s"
 
-[profile.release-size.package.vello_common]
-opt-level = 3
 [profile.release-size.package.fearless_simd]
 opt-level = 3
-[profile.release-size.package.kurbo]
-opt-level = 3
-[profile.release-size.package.taffy]
-opt-level = 3
-[profile.release-size.package.harfrust]
-opt-level = 3
-[profile.release-size.package.skrifa]
-opt-level = 3
 
-# 终极体积 profile：在 release-size 基础上启用 panic = "abort"，剔除 unwind 表（.pdata）与
-# 运行时 panic 收敛分支（用户闭包 panic 直接终止进程，不再走 catch_panic 恢复）。
+# 终极体积 profile：直接继承 release-dist（零 -O3 包覆盖），启用 opt-level = "z" 与
+# panic = "abort"，剔除 unwind 表（.pdata）与运行时 panic 收敛分支。
 [profile.release-abort]
-inherits = "release-size"
+inherits = "release-dist"
+opt-level = "z"
 panic = "abort"

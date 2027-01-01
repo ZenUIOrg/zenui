@@ -7,7 +7,7 @@ publish.workspace = true
 repository.workspace = true
 readme.workspace = true
 rust-version.workspace = true
-description = "Headless model, reactive graph, ownership, and transaction primitives for ZenUI"
+description = "Zero-dependency row store model, InlineVec, and panic containment primitives for ZenUI"
 
 [lints]
 workspace = true
