@@ -480,13 +480,15 @@ fn two_todo_windows_share_the_application_state() {
     let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.setup(TodoState::new).expect("application setup");
     app.declare_windows(move |catalog| {
-        let main_state = state;
+        let main_state = state.clone();
         catalog.window(WindowSpec::new("main").primary(), move |window| {
-            view! { <TodoApp window={window} state={main_state} /> }
+            let st = main_state.clone();
+            view! { <TodoApp window={window} state={st} /> }
         })?;
         let details_state = state;
         catalog.window(WindowSpec::new("details"), move |window| {
-            view! { <TodoApp window={window} state={details_state} /> }
+            let st = details_state.clone();
+            view! { <TodoApp window={window} state={st} /> }
         })?;
         Ok(())
     })

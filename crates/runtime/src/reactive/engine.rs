@@ -81,10 +81,8 @@ impl State {
             CompactDepKind::Projection(id) => {
                 self.reactive.projections.bump(id);
             }
-            CompactDepKind::Rows(slot) => {
-                let ver = self.reactive.alloc_source_version();
-                self.reactive.rows_versions[slot as usize] = ver;
-                self.reactive.rows_bumped[slot as usize] = true;
+            CompactDepKind::Filter(id) => {
+                self.reactive.filters.bump(id);
             }
             CompactDepKind::Appearance => {
                 let ver = self.reactive.alloc_source_version();
@@ -987,6 +985,7 @@ impl State {
         let resolved = std::mem::take(&mut self.reactive.resolved_deps_scratch);
         let mut subtree_hooks: Vec<u32> = Vec::new();
         let mut removed_fields: Vec<u32> = Vec::new();
+        let mut removed_filters: Vec<u32> = Vec::new();
 
         self.reactive.replace_memo_deps_with_hooks(
             memo,
@@ -999,6 +998,8 @@ impl State {
             |dep| {
                 if let Some(field_id) = dep.as_field() {
                     removed_fields.push(field_id);
+                } else if let Some(filter_id) = dep.as_filter() {
+                    removed_filters.push(filter_id);
                 }
             },
         );
@@ -1006,6 +1007,9 @@ impl State {
 
         for field_id in removed_fields {
             self.reactive.defer_field_reclaim(field_id);
+        }
+        for filter_id in removed_filters {
+            self.reactive.defer_filter_reclaim(filter_id);
         }
         for slot in subtree_hooks {
             self.note_staged_subtree_watcher(slot);
@@ -1126,6 +1130,9 @@ pub(crate) fn read_memo_slot(
             borrowed.id, runtime,
             "a handle from another ZenUI Runtime must not access this one"
         );
+        if borrowed.pending_deps_dirty.get() {
+            borrowed.apply_pending_store_deps();
+        }
         let Some(&hot) = borrowed.reactive.memos_hot.get(id as usize) else {
             return Ok(Err(zenui_view::ReadFault::Disposed));
         };

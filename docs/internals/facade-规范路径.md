@@ -23,11 +23,11 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 根路径按用途分三组：
 
-- runtime 引擎类型：`Runtime`、`Signal`、`Memo`、`Once`、`Field`、`Store`、`Transaction`、`Owner`、`MountCx`、`ElementRef`、`ElementRefError`、`ElementAnchor`、`ScrollRequest`、`ScrollRequestKind`、`KeySelector`、`SetSelector`、`BitsetSelector`、窗口/会话/菜单/托盘/任务/文件对话框词汇，以及 `memo`、`once`、`signal`、`signal_in`、`key_selector`、`set_selector`、`hash_set_selector`、`bitset_selector`、`element_ref`、`element_ref_in`、`mount_cx`、`on_cleanup` 函数。
+- runtime 引擎类型：`Runtime`、`Signal`、`Memo`、`Once`、`Field`、`RowField`、`RowStoreField`、`RowStoreQuery`、`Owner`、`MountCx`、`ElementRef`、`ElementRefError`、`ElementAnchor`、`ScrollRequest`、`ScrollRequestKind`、`KeySelector`、`SetSelector`、`BitsetSelector`、窗口/会话/菜单/托盘/任务/文件对话框词汇，以及 `memo`、`once`、`signal`、`signal_in`、`key_selector`、`set_selector`、`hash_set_selector`、`bitset_selector`、`element_ref`、`element_ref_in`、`mount_cx`、`on_cleanup` 函数。
 - runtime 与输入契约共享的词汇：`ActivationId`、`EventSource`、`EventTarget`、`Modifiers`、`WindowTarget`、`Phase`、`CreationError`、`FieldError`、`WriteError`。它们定义在 `zenui-view`，但由 runtime 的公开 API 直接返回或接收，因此在根固定。
-- 核心词汇：`PanicInfo` 与查询过滤 `Filter`。`Filter` 是 `Store::rows`/`keys`/`is_empty` 的参数类型。
+- 核心词汇：`PanicInfo`。
 
-`zenui::model` 转发 `zenui-core` 的 `model` 模块；`zenui::style` 转发整个 `zenui-style` crate。两者不增加或裁减成员。行 Store 的规范路径是 `zenui::model::Store`；prelude 中的 `RowStore` 是它的别名，避免与 runtime 的 `Store` 同名冲突。
+`zenui::model` 转发 `zenui-core` 的 `model` 模块；`zenui::style` 转发整个 `zenui-style` crate。两者不增加或裁减成员。通用行 Store 的规范路径是 `zenui::model::Store`；prelude 中的 `RowStore` 是它的别名（原 Todo 专用 `Store`/`TodoId`/`TodoRow`/`Transaction`/`WriteOp`/`Filter` 已按 [ADR-0104](../adr/0104-generic-reactive-row-store-and-extract-todo-domain.md) 迁出运行时与 facade）。
 
 ## 宏契约
 

@@ -286,7 +286,7 @@ _Avoid_: warning, log line
 _Avoid_: action error, command error
 
 **HandlerOutcome**:
-事件槽的返回值：`Ok` 或 `Err(HandlerError)`。`Err` 与 panic 停止本事件剩余处理器、传播阶段与默认动作，但已提交写入保留并继续 flush；两者作为 `TurnError::HandlerFailed`/`TurnError::HandlerPanicked` 进入 `TurnReport.errors`。处理器尾值 `()`、`Result<(), E>` 与 `WriteOp<T>` 经适配器归一为它。每个事件槽接受零参数或一参数闭包：零参数形式由 `view!` 按槽位的 payload 类型包装成 `&mut Payload` 处理器，不接收 payload，也不能 `consume`/`prevent_default`；需要控制 flow 时写一参数。零参数事件处理器不是数据位置的隐式 memo。
+事件槽的返回值：`Ok` 或 `Err(HandlerError)`。`Err` 与 panic 停止本事件剩余处理器、传播阶段与默认动作，但已提交写入保留并继续 flush；两者作为 `TurnError::HandlerFailed`/`TurnError::HandlerPanicked` 进入 `TurnReport.errors`。处理器尾值 `()` 与 `Result<(), E>`（含 `StoreError`/`WriteError`）经适配器归一为它。每个事件槽接受零参数或一参数闭包：零参数形式由 `view!` 按槽位的 payload 类型包装成 `&mut Payload` 处理器，不接收 payload，也不能 `consume`/`prevent_default`；需要控制 flow 时写一参数。零参数事件处理器不是数据位置的隐式 memo。
 _Avoid_: handler result, callback status
 
 **EventFlow**:
@@ -330,7 +330,7 @@ _Avoid_: list data, row provider
 _Avoid_: row handle, row item
 
 **Field**:
-typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field`、`RowStoreField::field` 或 Todo `Store` accessor 构造。读取返回 `Result<T, FieldError>`；删除后同一业务 key 重建会分配新 `RowId`，旧句柄返回 `MissingRow`，不命中新行；句柄以弱引用读取，不延长 Store 存活。写尝试与文本编辑结算的完整规则见 [ADR-0019](docs/adr/0019-text-edit-origin-and-revision.md)。
+typed 字段句柄，身份是 `StoreId + RowId + FieldId`，由 `RowView::field` 或 `RowStoreField::field` 构造。读取返回 `Result<T, FieldError>`；删除后同一业务 key 重建会分配新 `RowId`，旧句柄返回 `MissingRow`，不命中新行；句柄以弱引用读取，不延长 Store 存活。写尝试与文本编辑结算的完整规则见 [ADR-0019](docs/adr/0019-text-edit-origin-and-revision.md) 与 [ADR-0104](docs/adr/0104-generic-reactive-row-store-and-extract-todo-domain.md)。
 _Avoid_: row property, field cell
 
 **Owner**:

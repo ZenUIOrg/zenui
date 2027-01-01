@@ -441,6 +441,7 @@ fn element_style_set_overflow_matches_id_selector_and_enforces_dynamic_class_cap
 #[test]
 fn dynamic_css_color_memo_chain_inside_for_updates_on_store_commit() {
     use crate::prelude::*;
+    use crate::runtime::tests::todo_fixture::{TodoFilter, TodoRow, TodoStore};
     use zenui_style::{Color, token::ColorToken};
     use zenui_view::{
         ForStore, MountPlan, PlanNode, Read, element, for_each, keyed_attr, on_change, on_click0,
@@ -450,25 +451,30 @@ fn dynamic_css_color_memo_chain_inside_for_updates_on_store_commit() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
-            let todos = Store::new();
-            let visible = memo(move || todos.rows(Filter::All));
+            let todos = TodoStore::new();
+            let visible = {
+                let todos = todos.clone();
+                memo(move || todos.rows(TodoFilter::All))
+            };
+            let add_todos = todos.clone();
+            let row_todos = todos.clone();
             Ok(MountPlan::new(vec![
                 element(
                     "button",
                     vec![
                         semantic_label("Add A"),
                         on_click0(move || {
-                            let _ = Transaction::new().write(todos.insert("A")).finish();
+                            let _ = add_todos.insert("A");
                         }),
                     ],
                     Vec::new(),
                 ),
                 for_each(
                     todos.for_source(visible),
-                    |row: &crate::TodoRow| row.id,
+                    |row: &TodoRow| row.id,
                     move |row| {
-                        let todo = row.key();
-                        let completed = todos.completed(todo);
+                        let row_id = row.id();
+                        let completed = row_todos.completed(row_id);
                         let done = memo(move || completed.get().is_ok_and(|d| d));
                         let tint = memo(move || {
                             if done.get() {
@@ -477,6 +483,7 @@ fn dynamic_css_color_memo_chain_inside_for_updates_on_store_commit() {
                                 Color::Token(ColorToken::Foreground)
                             }
                         });
+                        let change_todos = row_todos.clone();
                         Ok(MountPlan::new(vec![element(
                             "view",
                             Vec::new(),
@@ -492,9 +499,7 @@ fn dynamic_css_color_memo_chain_inside_for_updates_on_store_commit() {
                                         semantic_label("Complete A"),
                                         on_change(move |event: &mut crate::ChangeEvent| {
                                             let d = event.proposed();
-                                            let _ = Transaction::new()
-                                                .write(todos.set_completed(todo, d))
-                                                .finish();
+                                            let _ = change_todos.set_completed(row_id, d);
                                         }),
                                     ],
                                     Vec::new(),
@@ -629,12 +634,17 @@ fn part_context_multi_dynamic_classes_and_caller_inline_precedence() {
             .expect("apply_to");
 
         // 验证 `For::with_dynamic_class` 同样作用于行根节点并响应刷新。
-        let todos = Store::new();
-        let visible = memo(move || todos.rows(Filter::All));
+        use crate::runtime::tests::todo_fixture::{TodoFilter, TodoRow, TodoStore};
+        let todos = TodoStore::new();
+        let visible = {
+            let todos = todos.clone();
+            memo(move || todos.rows(TodoFilter::All))
+        };
+        let seed_todos = todos.clone();
         let row_cls = signal(String::from("p-2"));
         let rows_node = for_each(
             todos.for_source(visible),
-            |row: &crate::TodoRow| row.id,
+            |row: &TodoRow| row.id,
             |_| {
                 Ok(MountPlan::new(vec![element(
                     "view",
@@ -653,7 +663,7 @@ fn part_context_multi_dynamic_classes_and_caller_inline_precedence() {
                 vec![
                     semantic_label("seed"),
                     on_click0(move || {
-                        let _ = Transaction::new().write(todos.insert("Item1")).finish();
+                        let _ = seed_todos.insert("Item1");
                     }),
                 ],
                 Vec::new(),

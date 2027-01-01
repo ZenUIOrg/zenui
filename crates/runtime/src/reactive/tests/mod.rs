@@ -31,6 +31,10 @@ fn assert_quiescent_invariants(state: &State, ctx: &str) {
         r.pending_field_reclaims.is_empty(),
         "{ctx}: pending_field_reclaims non-empty"
     );
+    assert!(
+        r.pending_filter_reclaims.is_empty(),
+        "{ctx}: pending_filter_reclaims non-empty"
+    );
     #[cfg(panic = "unwind")]
     assert!(
         r.pending_panic_lifts.is_empty(),

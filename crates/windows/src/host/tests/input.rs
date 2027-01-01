@@ -755,34 +755,38 @@ fn a_factory_panic_during_input_is_a_diagnostic_and_the_loop_continues() {
 }
 
 #[component]
-fn HostFieldBinding(store: Store, id: TodoId) -> MountResult<MountPlan> {
+fn HostFieldBinding(store: TodoStore, id: RowId) -> MountResult<MountPlan> {
     view! { <view aria:label="bound"><text>{store.title(id)}</text></view> }
 }
 
 #[component]
 fn HostFieldFaultWindow() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let target: Signal<Option<TodoId>> = signal(None);
+    let store = TodoStore::new();
+    let target: Signal<Option<RowId>> = signal(None);
     let ready = signal(false);
+    let seed_store = store.clone();
+    let delete_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("row")).finish()?;
-                let id = store
-                    .keys(Filter::All)
-                    .into_iter()
-                    .next()
-                    .expect("the inserted row");
+                let (_key, id) = seed_store.insert("row")?;
                 target.set(Some(id));
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="bind" on:click={move || ready.set(true)}>"Bind"</button>
             <button aria:label="delete" on:click={move || -> Result<(), WriteError> {
                 let id = target.get().expect("seeded");
-                Transaction::new().write(store.remove(id)).finish()
+                delete_store.remove(id)?;
+                Ok(())
             }}>"Delete"</button>
             <Show when={ready}>
-                <HostFieldBinding store={store} id={target.get().expect("seeded")} />
+                {{
+                    let store = store.clone();
+                    ChildrenFactory::from(move || {
+                        let store = store.clone();
+                        view! { <HostFieldBinding store={store} id={target.get().expect("seeded")} /> }
+                    })
+                }}
             </Show>
         </view>
     }
@@ -906,26 +910,31 @@ fn turn_cleanup_panics_surface_as_diagnostics_and_later_cleanups_run() {
 
 #[component]
 fn HostStagingWriteWindow() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
+    let seed_store = store.clone();
+    let grow_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"Seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"Arm"</button>
             <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("c")).finish()
+                grow_store.insert("c")?;
+                Ok(())
             }}>"Grow"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
                     if armed.get() {
-                        let first = store.keys(Filter::All)[0];
-                        let _ = Transaction::new().write(store.remove(first)).finish();
+                        let first = row_store.ids()[0];
+                        let _ = row_store.remove(first);
                     }
                     view! { <text>{once(row.key().raw().to_string())}</text> }
                 }}
@@ -2501,6 +2510,7 @@ fn scrolling_keydown_host(consume: bool) -> Host {
                             HandlerOutcome::Ok
                         })
                         .map_err(|_| MountError::Component("register window keydown"))?;
+                    let state = state.clone();
                     view! { <TodoApp window={window} state={state} /> }
                 },
             )
@@ -2819,7 +2829,10 @@ fn wheel_and_pointer_ticks_reuse_the_runtime_snapshot() {
         .map(SnapshotElement::id)
         .collect();
     let builds = host.runtime.presentation_builds();
-    let counters = host.runtime.counters();
+    let counters = (
+        host.runtime.binding_evaluations(),
+        host.runtime.memo_recomputes(),
+    );
     // 不移动滚动偏移的瞬态输入完全复用快照；每次 tick 都不构建。
     for step in 0..30 {
         send_msg(
@@ -2852,6 +2865,14 @@ fn wheel_and_pointer_ticks_reuse_the_runtime_snapshot() {
             "snapshot rebuilt after blink {step}"
         );
     }
+    assert_eq!(
+        (
+            host.runtime.binding_evaluations(),
+            host.runtime.memo_recomputes(),
+        ),
+        counters,
+        "pointer and blink ticks inside the same row window leave runtime counters flat"
+    );
     // 滚轮跨过行边界时窗口推进；每次事件至多重建一次快照（一帧两遍场景）。
     let before_wheel = host.runtime.presentation_builds();
     send_msg(
@@ -2870,6 +2891,10 @@ fn wheel_and_pointer_ticks_reuse_the_runtime_snapshot() {
     assert!(
         builds <= before_wheel + 1,
         "crossing a row boundary rebuilds the snapshot at most once"
+    );
+    let post_wheel_counters = (
+        host.runtime.binding_evaluations(),
+        host.runtime.memo_recomputes(),
     );
     // 新窗口内继续指针/闪烁瞬态：再次完全复用快照。
     for step in 0..10 {
@@ -2899,9 +2924,12 @@ fn wheel_and_pointer_ticks_reuse_the_runtime_snapshot() {
         );
     }
     assert_eq!(
-        host.runtime.counters(),
-        counters,
-        "wheel and pointer ticks leave runtime counters flat"
+        (
+            host.runtime.binding_evaluations(),
+            host.runtime.memo_recomputes(),
+        ),
+        post_wheel_counters,
+        "post-wheel pointer and blink ticks leave runtime counters flat"
     );
     let after: Vec<NodeId> = host
         .runtime

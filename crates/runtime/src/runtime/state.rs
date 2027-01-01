@@ -22,12 +22,20 @@ impl Drop for FlushScope {
 }
 
 impl PendingChanges {
+    pub(super) fn new(deps_dirty: Rc<Cell<bool>>) -> Self {
+        Self {
+            deps_dirty,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn record(&mut self, store: StoreId, changes: &ChangeSet, updated: &[RowId]) {
         if changes.is_empty() && updated.is_empty() {
             return;
         }
         if !changes.is_empty() {
             self.net_commits = self.net_commits.wrapping_add(1);
+            self.deps_dirty.set(true);
         }
         self.log.push(PendingEntry {
             store,
@@ -65,16 +73,6 @@ impl PendingChanges {
             .map(|entry| entry.store)
     }
 
-    /// 净变化非空的提交所属 Store；通用投影 `For` 据此保守重跑。
-    ///
-    /// 只有相等写入的提交不改变成员、顺序或行数据，不重跑结构触发。
-    pub(super) fn stores(&self) -> impl Iterator<Item = StoreId> + '_ {
-        self.log
-            .iter()
-            .filter(|entry| !entry.changes.is_empty())
-            .map(|entry| entry.store)
-    }
-
     /// 每次提交的 Store 归属、净变化、更新行、记录时的 turn 与 flush 归属；
     /// 字段失效按精确 `(row, field)` 应用，更新行按写尝试推进编辑器代数。
     ///
@@ -105,7 +103,20 @@ impl PendingChanges {
 
     /// 丢弃本次 flush 开始时已经存在的提交；之后追加的提交保留。
     pub(super) fn drain_consumed(&mut self, mark: usize) {
-        self.log.drain(..mark.min(self.log.len()));
+        let drained = mark.min(self.log.len());
+        self.log.drain(..drained);
+        self.applied_deps = self.applied_deps.saturating_sub(drained);
+        let remaining_dirty = self.log[self.applied_deps..]
+            .iter()
+            .any(|e| !e.changes.is_empty());
+        self.deps_dirty.set(remaining_dirty);
+    }
+
+    /// 刷新失败需重试时重置依赖同步游标，保证下一次 `refresh` 重新推进投影与过滤版本。
+    pub(super) fn reset_applied_deps_for_retry(&mut self) {
+        self.applied_deps = 0;
+        let has_changes = self.log.iter().any(|e| !e.changes.is_empty());
+        self.deps_dirty.set(has_changes);
     }
 
     #[cfg(test)]
@@ -354,12 +365,7 @@ impl State {
     pub(crate) fn memory_report(&self) -> MemoryReport {
         use std::mem::size_of;
 
-        let mut projections: Vec<&RowSet> = self
-            .rowset_cache
-            .iter()
-            .flatten()
-            .map(|cached| &cached.set)
-            .collect();
+        let mut projections: Vec<&RowSet> = Vec::new();
         for for_node in self.nodes.forces.live_values() {
             if let Some(rows) = &for_node.committed_rows {
                 projections.push(rows);
@@ -470,7 +476,6 @@ impl State {
             field_write_entries: self.reactive.fields.write_attempt_entries(),
             write_epoch_entries: self.reactive.write_epoch_entries(),
             pending_row_purges: self.pending_row_purges.len(),
-            cached_row_sets: self.rowset_cache.iter().flatten().count(),
             store_readers: self
                 .store_readers
                 .values()
@@ -727,6 +732,10 @@ impl State {
         );
         let id = NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed);
         let shared = crate::clock::ClockShared::new(source);
+        let pending_deps_dirty = Rc::new(Cell::new(false));
+        let pending = Rc::new(RefCell::new(PendingChanges::new(Rc::clone(
+            &pending_deps_dirty,
+        ))));
         Self {
             id,
             clock: crate::clock::RuntimeClock::new(id, shared),
@@ -747,7 +756,8 @@ impl State {
             read_faults: Vec::new(),
             binding_patches: BindingPatchLog::new(),
             active_edit_runs: Vec::new(),
-            pending: Rc::new(RefCell::new(PendingChanges::default())),
+            pending,
+            pending_deps_dirty,
             refresh_round: 0,
             visible_writes: 0,
             pending_row_purges: BTreeSet::new(),
@@ -761,11 +771,7 @@ impl State {
             outgoing_staging_owners: Vec::new(),
             subtree_structure: element_ref::SubtreeStructureState::default(),
             refresh_errors: Vec::new(),
-            todo_store: None,
             store_readers,
-            next_todo_key: 1,
-            rowset_cache: [None, None, None],
-            store_counters: Counters::default(),
             binding_evaluations: 0,
             memo_recomputes: 0,
             diagnostics: Vec::new(),
@@ -1752,41 +1758,90 @@ impl State {
         self.store_readers.insert(store, reader);
     }
 
-    /// 若内置 Todo Store 已惰性初始化，返回其 [`StoreId`]；未触及过时零分配返回 `None`。
-    #[inline]
-    pub(crate) fn todo_store_id(&self) -> Option<StoreId> {
-        self.todo_store.as_ref().map(|store| store.id())
-    }
-
-    /// 若内置 Todo Store 已惰性初始化，返回其只读借用；未触及过时不触发分配。
-    #[inline]
-    pub(crate) fn todo_store_ref(&self) -> Option<&zenui_core::model::Store<TodoRow>> {
-        self.todo_store.as_deref()
-    }
-
-    /// 惰性构造内置 Todo Store 并登记其读取器，供 [`crate::store::Store`] 首次访问时使用。
-    pub(crate) fn ensure_todo_store(&mut self) -> &zenui_core::model::Store<TodoRow> {
-        if self.todo_store.is_none() {
-            let store = zenui_core::model::Store::new(crate::store::todo_schema());
-            self.store_readers
-                .insert(store.id(), StoreReader::of(store.clone()));
-            self.todo_store = Some(Box::new(store));
+    /// 把 `pending` 中尚未同步的 Store 净变化推进到响应式依赖图（投影、过滤与精确字段），
+    /// 保证处理器内写后即读 `memo` 与 flush step 0 共享同一幂等同步路径且不重复推进版本。
+    pub(crate) fn apply_pending_store_deps(&mut self) {
+        if !self.pending_deps_dirty.get() {
+            return;
         }
-        self.todo_store.as_deref().expect("todo store initialized")
+        let pending = Rc::clone(&self.pending);
+        let entries: Vec<(StoreId, ChangeSet)> = {
+            let mut pending = pending.borrow_mut();
+            let start = pending.applied_deps.min(pending.log.len());
+            let entries = pending.log[start..]
+                .iter()
+                .filter(|entry| !entry.changes.is_empty())
+                .map(|entry| (entry.store, entry.changes.clone()))
+                .collect();
+            pending.applied_deps = pending.log.len();
+            pending.deps_dirty.set(false);
+            entries
+        };
+        let runtime = self.id;
+        for (store, changes) in entries {
+            if let Some(proj_id) = self.reactive.projections.lookup(store) {
+                self.bump_compact(CompactDep::projection(proj_id));
+            }
+            if !changes.inserted.is_empty() || !changes.removed.is_empty() || changes.order {
+                let filter_ids: Vec<u32> = self.reactive.filters.ids_for_store(store).to_vec();
+                for fid in filter_ids {
+                    self.bump_compact(CompactDep::filter(fid));
+                }
+            } else {
+                let mut filter_ids: Vec<u32> = Vec::new();
+                for filter in &changes.membership {
+                    if let Some(fid) = self.reactive.filters.lookup(store, *filter) {
+                        filter_ids.push(fid);
+                    }
+                }
+                for fid in filter_ids {
+                    self.bump_compact(CompactDep::filter(fid));
+                }
+            }
+            for (row, field) in &changes.fields {
+                let key = crate::node::FieldKey::new(runtime, store, Some(*row), *field);
+                self.bump_field_if_observed(key);
+            }
+            let store_idx = store.index();
+            for row in &changes.removed {
+                let observed: Vec<u32> = self.reactive.fields.observed_ids_for_row(*row).to_vec();
+                for fid in observed {
+                    let matches_store = self
+                        .reactive
+                        .fields
+                        .get(fid)
+                        .is_some_and(|e| e.key.store == store_idx);
+                    if matches_store {
+                        self.bump_compact(CompactDep::field(fid));
+                    }
+                }
+            }
+        }
     }
 
-    /// 回收已释放 Store 的读取器条目。
+    /// 回收已释放 Store 的读取器条目与无订阅过滤依赖槽位。
     ///
     /// `Field` 句柄按 `StoreId` 读取；Store 的最后一个句柄释放后，条目不再
     /// 命中任何行，保留它只会让映射随 Store churn 增长。读取器只持弱引用，
-    /// 这里按存活探测剔除。
+    /// 这里按存活探测剔除，并同步回收已无订阅者的过滤依赖槽。
     ///
     /// 回收会改变已释放 Store 的读取分类：条目存在时未知字段返回
     /// [`ModelFieldRead::UnknownField`]，回收后同一句柄返回
     /// [`ModelFieldRead::MissingRow`]。两者都是“读不到值”的 typed fault；
     /// 已释放 Store 的句柄不具备可观察的 schema，因此不承诺区分。
     pub(crate) fn prune_store_readers(&mut self) {
-        self.store_readers.retain(|_, reader| reader.is_live());
+        let mut dead_stores = Vec::new();
+        self.store_readers.retain(|&store, reader| {
+            if reader.is_live() {
+                true
+            } else {
+                dead_stores.push(store);
+                false
+            }
+        });
+        for store in dead_stores {
+            self.reactive.filters.prune_store(store);
+        }
     }
 
     /// 按 StoreId 读取字段；未登记 Store 视为行不存在，未注册字段单独报告。

@@ -256,13 +256,18 @@ fn a_panicking_show_factory_keeps_the_old_branch_and_releases_the_owner() {
 fn a_panicking_for_factory_keeps_old_rows_and_releases_the_proposed_owner() {
     #[component]
     fn Rows(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        use crate::todo::{TodoFilter, TodoRow, TodoStore};
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
         let item_armed = armed.clone();
+        let seed_store = store.clone();
         view! {
             <view>
                 <button on:click={move || {
-                    let _ = Transaction::new().write(store.insert("A")).finish();
+                    let _ = seed_store.insert("A");
                 }}>"Seed"</button>
                 <button on:click={move || armed.set(false)}>"Disarm"</button>
                 <For each={rows} store={store} key={|row: &TodoRow| row.id}>

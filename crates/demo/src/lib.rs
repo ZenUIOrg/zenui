@@ -15,8 +15,14 @@
 // 与 facade 导出的类型是同一份实现。
 extern crate zenui_runtime as zenui;
 
+pub mod todo_store;
+
 use std::path::{Path, PathBuf};
 
+pub use todo_store::{
+    ACTIVE_FILTER, ALL_FILTER, COMPLETED_FIELD, COMPLETED_FILTER, TITLE_FIELD, TodoFilter, TodoId,
+    TodoRow, TodoStore, todo_schema,
+};
 use zenui::prelude::*;
 use zenui::style::token::ColorToken;
 use zenui_macro::{component, view};
@@ -58,7 +64,7 @@ fn succeed(notice: Signal<String>, task_error: Signal<String>, message: String) 
 /// 文件对话框返回后启动应用所有权 worker；取消与失败都不改变任务列表。
 fn begin_import(
     window: WindowCtx,
-    todos: Store,
+    todos: TodoStore,
     notice: Signal<String>,
     task_error: Signal<String>,
     outcome: FileDialogOutcome,
@@ -76,7 +82,7 @@ fn begin_import(
 /// 选择器与文件拖放共用的导入 worker；任务属于应用，窗口关闭后仍可提交。
 fn start_import(
     window: WindowCtx,
-    todos: Store,
+    todos: TodoStore,
     notice: Signal<String>,
     task_error: Signal<String>,
     paths: Vec<PathBuf>,
@@ -94,11 +100,7 @@ fn start_import(
             }
         };
         let count = titles.len();
-        let mut transaction = Transaction::new();
-        for title in titles {
-            transaction = transaction.write(todos.insert(title));
-        }
-        transaction.finish()?;
+        todos.insert_batch(titles)?;
         succeed(
             notice,
             task_error,
@@ -120,13 +122,8 @@ fn read_titles(fields: impl IntoIterator<Item = Field<String>>) -> Result<Vec<St
 }
 
 /// 按已提交顺序读取全部行；当前过滤只影响呈现，不影响保存内容。
-fn committed_titles(todos: Store) -> Result<Vec<String>, String> {
-    read_titles(
-        todos
-            .keys(Filter::All)
-            .into_iter()
-            .map(|id| todos.title(id)),
-    )
+fn committed_titles(todos: &TodoStore) -> Result<Vec<String>, String> {
+    read_titles(todos.ids().into_iter().map(|row| todos.title(row)))
 }
 
 /// 写入一个 UTF-8 文本文件：每个标题一行，每行以 `\n` 结束。
@@ -159,7 +156,7 @@ fn saved_message(count: usize) -> String {
 
 fn begin_save(
     window: WindowCtx,
-    todos: Store,
+    todos: TodoStore,
     notice: Signal<String>,
     task_error: Signal<String>,
     outcome: FileDialogOutcome,
@@ -182,7 +179,7 @@ fn begin_save(
             return Ok(());
         }
     };
-    let titles = match committed_titles(todos) {
+    let titles = match committed_titles(&todos) {
         Ok(titles) => titles,
         Err(message) => {
             fail(notice, task_error, format!("Save failed: {message}"));
@@ -249,18 +246,18 @@ fn request_dialog(
 }
 
 /// 过滤条件在界面上的标签；主窗口按钮与 Details 摘要共用同一份词表。
-const fn filter_label(filter: Filter) -> &'static str {
+const fn filter_label(filter: TodoFilter) -> &'static str {
     match filter {
-        Filter::All => "All",
-        Filter::Active => "Active",
-        Filter::Completed => "Done",
+        TodoFilter::All => "All",
+        TodoFilter::Active => "Active",
+        TodoFilter::Completed => "Done",
     }
 }
 
 #[component]
 pub fn FilterButton(
-    current: Signal<Filter>,
-    value: Filter,
+    current: Signal<TodoFilter>,
+    value: TodoFilter,
     label: &'static str,
 ) -> MountResult<MountPlan> {
     let selected = memo(move || current.get() == value);
@@ -275,10 +272,10 @@ pub fn FilterButton(
 }
 
 #[component]
-pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
-    let title = todos.title(todo).read_once()?;
+pub fn TodoItem(row: RowId, todos: TodoStore) -> MountResult<MountPlan> {
+    let title = todos.title(row).read_once()?;
     // `checked` 直接绑定字段：行失效时绑定保留最后值并报告 typed fault。
-    let completed = todos.completed(todo);
+    let completed = todos.completed(row);
     let done = memo(move || completed.get().is_ok_and(|done| done));
     let tint = memo(move || {
         if done.get() {
@@ -291,6 +288,9 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
     let complete_label = format!("Complete {title}");
     let edit_label = format!("Edit {title}");
     let delete_label = format!("Delete {title}");
+    let todos_change = todos.clone();
+    let todos_input = todos.clone();
+    let todos_remove = todos;
 
     view! {
         <view role="listitem" class="flex flex-row items-center gap-2">
@@ -300,9 +300,7 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
                 aria:label={once(complete_label)}
                 on:change={move |event: &mut ChangeEvent| {
                     let done = event.proposed();
-                    let _ = Transaction::new()
-                        .write(todos.set_completed(todo, done))
-                        .finish();
+                    let _ = todos_change.set_completed(row, done);
                 }}
             />
             <text style:color={tint}>{once(title.clone())}</text>
@@ -313,14 +311,14 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
                 on:input={move |event: &mut InputEvent| {
                     let value = event.value().to_owned();
                     editing.set(value.clone());
-                    let _ = Transaction::new().write(todos.set_title(todo, value)).finish();
+                    let _ = todos_input.set_title(row, value);
                 }}
             />
             <button
                 class="px-2 py-1 bg-destructive text-primary-foreground rounded-sm"
                 aria:label={once(delete_label)}
                 on:click={move || {
-                    let _ = Transaction::new().write(todos.remove(todo)).finish();
+                    let _ = todos_remove.remove(row);
                 }}
             >"Delete"</button>
         </view>
@@ -329,12 +327,12 @@ pub fn TodoItem(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
 
 /// 应用层共享的 Todo 状态；在窗口挂载前通过 `Runtime::setup` 创建。
 ///
-/// 所有字段都是 Copy handle；窗口关闭只释放窗口 owner，应用状态保留。
-#[derive(Clone, Copy)]
+/// 窗口关闭只释放窗口 owner，应用状态保留。
+#[derive(Clone)]
 pub struct TodoState {
-    pub todos: Store,
+    pub todos: TodoStore,
     pub draft: Signal<String>,
-    pub filter: Signal<Filter>,
+    pub filter: Signal<TodoFilter>,
     /// 最近一次导入、保存或选择文件夹的共享提示；为空时不渲染。
     pub notice: Signal<String>,
     pub task_error: Signal<String>,
@@ -352,12 +350,15 @@ impl TodoState {
         reason = "TodoState is only valid inside Runtime::setup, so it has no Default"
     )]
     pub fn new() -> Self {
-        let todos = Store::new();
-        let filter = signal(Filter::All);
-        let remaining = memo(move || todos.rows(Filter::Active).len());
+        let todos = TodoStore::new();
+        let filter = signal(TodoFilter::All);
+        let todos_rem = todos.clone();
+        let remaining = memo(move || todos_rem.rows(TodoFilter::Active).len());
         let remaining_txt = memo(move || format!("{} remaining", remaining.get()));
-        let no_tasks = memo(move || todos.is_empty(Filter::All));
-        let no_matches = memo(move || !no_tasks.get() && todos.is_empty(filter.get()));
+        let todos_empty = todos.clone();
+        let no_tasks = memo(move || todos_empty.is_empty(TodoFilter::All));
+        let todos_match = todos.clone();
+        let no_matches = memo(move || !no_tasks.get() && todos_match.is_empty(filter.get()));
         let task_error = signal(String::new());
         let notice = signal(String::new());
         let has_error = memo(move || !task_error.get().is_empty());
@@ -392,6 +393,9 @@ pub const CLOSE_CONFIRMATION_WINDOW: &str = "close";
 /// 共用这个入口。
 pub fn open_todo_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowError> {
     let state = runtime.setup(TodoState::new)?;
+    let main_state = state.clone();
+    let details_state = state.clone();
+    let close_state = state;
     runtime.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new(MAIN_WINDOW)
@@ -400,31 +404,34 @@ pub fn open_todo_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowError>
                 .sized(900, 700)
                 .close_policy(ClosePolicy::Confirm),
             move |window| {
+                let state = main_state.clone();
+                let close_draft = state.draft;
+                let close_error = state.task_error;
                 window
                     .on_close(move |event| {
-                        if state.draft.with(String::is_empty) {
-                            report(event.request().allow(), state.task_error);
+                        if close_draft.with(String::is_empty) {
+                            report(event.request().allow(), close_error);
                             CloseOutcome::Allow
                         } else {
-                            report(
-                                window.request_show(CLOSE_CONFIRMATION_WINDOW),
-                                state.task_error,
-                            );
+                            report(window.request_show(CLOSE_CONFIRMATION_WINDOW), close_error);
                             CloseOutcome::Pending
                         }
                     })
                     .map_err(|_| MountError::Component("register the todo close handler"))?;
+                let drop_todos = state.todos.clone();
+                let drop_notice = state.notice;
+                let drop_error = state.task_error;
                 window
                     .on_drop(move |drop| {
                         report(
                             start_import(
                                 window,
-                                state.todos,
-                                state.notice,
-                                state.task_error,
+                                drop_todos.clone(),
+                                drop_notice,
+                                drop_error,
                                 drop.into_paths(),
                             ),
-                            state.task_error,
+                            drop_error,
                         );
                     })
                     .map_err(|_| MountError::Component("register the todo drop handler"))?;
@@ -436,17 +443,21 @@ pub fn open_todo_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowError>
                 .titled("ZenUI Details")
                 .sized(520, 420),
             move |window| {
+                let state = details_state.clone();
+                let drop_todos = state.todos.clone();
+                let drop_notice = state.notice;
+                let drop_error = state.task_error;
                 window
                     .on_drop(move |drop| {
                         report(
                             start_import(
                                 window,
-                                state.todos,
-                                state.notice,
-                                state.task_error,
+                                drop_todos.clone(),
+                                drop_notice,
+                                drop_error,
                                 drop.into_paths(),
                             ),
-                            state.task_error,
+                            drop_error,
                         );
                     })
                     .map_err(|_| MountError::Component("register the details drop handler"))?;
@@ -458,7 +469,10 @@ pub fn open_todo_window(runtime: &mut Runtime) -> Result<WindowCtx, WindowError>
                 .confirmation_for(MAIN_WINDOW)
                 .titled("Discard draft?")
                 .sized(420, 220),
-            move |window| view! { <CloseConfirmation window=window state=state /> },
+            move |window| {
+                let state = close_state.clone();
+                view! { <CloseConfirmation window=window state=state /> }
+            },
         )
     })?;
     runtime.show(MAIN_WINDOW)
@@ -478,75 +492,80 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
         has_error,
         has_notice,
     } = state;
-    let visible = memo(move || todos.rows(filter.get()));
+    let todos_vis = todos.clone();
+    let visible = memo(move || todos_vis.rows(filter.get()));
     let dark = memo(move || {
         window
             .appearance()
             .is_ok_and(|value| value == Appearance::Dark)
     });
 
+    let todos_add = todos.clone();
     let add = move || {
         let title = draft.with(|text| text.trim().to_owned());
         if title.is_empty() {
             return;
         }
-        let result = Transaction::new().write(todos.insert(title)).finish();
-        if result.is_ok() {
+        if todos_add.insert(title).is_ok() {
             draft.set(String::new());
         }
     };
+    let todos_rev = todos.clone();
     let reverse = move || {
         let mut ids: Vec<TodoId> = visible
             .get()
             .ids()
             .iter()
-            .filter_map(|row| todos.key_of(*row))
+            .filter_map(|row| todos_rev.key_of(*row))
             .collect();
         ids.reverse();
-        let _ = Transaction::new().write(todos.reorder(&ids)).finish();
+        let _ = todos_rev.reorder(&ids);
     };
+    let todos_clear = todos.clone();
+    let todos_sample = todos.clone();
     let load_sample = move || {
+        let todos_done = todos_sample.clone();
         let result = (|| -> Result<(), TaskError> {
             let task = window
                 .app_task_scope()
                 .spawn(|_| vec![String::from("Imported A"), String::from("Imported B")])?;
             task.on_done(move |titles| {
-                let mut transaction = Transaction::new();
-                for title in titles {
-                    transaction = transaction.write(todos.insert(title));
-                }
-                transaction.finish()?;
+                todos_done.insert_batch(titles)?;
                 Ok(())
             })
         })();
         report(result, task_error);
     };
+    let todos_import = todos.clone();
     let import_file = move || {
         let options = FileDialogOptions::open_files()
             .titled("Import tasks")
             .filter("Text files", ["txt"]);
+        let todos_cb = todos_import.clone();
         request_dialog(
             window,
             options,
             notice,
             task_error,
             "Import failed",
-            move |outcome| begin_import(window, todos, notice, task_error, outcome),
+            move |outcome| begin_import(window, todos_cb, notice, task_error, outcome),
         );
     };
+    let todos_save = todos.clone();
     let save_tasks = move || {
         let options = FileDialogOptions::save_file()
             .titled("Save tasks")
             .filter("Text files", ["txt"])
             .with_suggested_name("tasks.txt")
             .with_default_extension("txt");
+        let todos_cb = todos_save.clone();
         request_dialog(
             window,
             options,
             notice,
             task_error,
             "Save failed",
-            move |outcome| begin_save(window, todos, notice, task_error, outcome),
+            move |outcome| begin_save(window, todos_cb, notice, task_error, outcome),
         );
     };
     let choose_folder = move || {
@@ -563,6 +582,8 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
             },
         );
     };
+    let todos_for = todos.clone();
+    let todos_item = todos;
 
     view! {
         <view role="main" class="flex flex-col p-4 gap-2">
@@ -589,24 +610,24 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
             <view role="group" aria:label="Filter" class="flex flex-row items-center gap-2">
                 <FilterButton
                     current={filter}
-                    value={Filter::All}
-                    label={filter_label(Filter::All)}
+                    value={TodoFilter::All}
+                    label={filter_label(TodoFilter::All)}
                 />
                 <FilterButton
                     current={filter}
-                    value={Filter::Active}
-                    label={filter_label(Filter::Active)}
+                    value={TodoFilter::Active}
+                    label={filter_label(TodoFilter::Active)}
                 />
                 <FilterButton
                     current={filter}
-                    value={Filter::Completed}
-                    label={filter_label(Filter::Completed)}
+                    value={TodoFilter::Completed}
+                    label={filter_label(TodoFilter::Completed)}
                 />
             </view>
             <view role="toolbar" class="flex flex-row items-center gap-3 flex-wrap">
                 <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || reverse()}>"Reverse"</button>
                 <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || {
-                    let _ = Transaction::new().write(todos.clear_completed()).finish();
+                    let _ = todos_clear.clear_completed();
                 }}>"Clear done"</button>
                 <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || load_sample()}>"Load sample"</button>
                 <button class="px-[10px] py-[4px] rounded-sm bg-muted hover:bg-muted-hover active:bg-muted-pressed" on:click={move || import_file()}>"Import file"</button>
@@ -641,11 +662,15 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
                 <text>"Nothing matches"</text>
             </Show>
             <view class="flex flex-col gap-0">
-                <For each={visible} store={todos} key={|row: &TodoRow| row.id} row-height={em(2.5)}>
-                    {move |row: RowView<TodoRow>| view! {
-                        <view style:height={once(em(2.5))}>
-                            <TodoItem todo={row.key()} todos={todos} />
-                        </view>
+                <For each={visible} store={todos_for} key={|row: &TodoRow| row.id} row-height={em(2.5)}>
+                    {move |row: RowView<TodoRow>| {
+                        let todos = todos_item.clone();
+                        let row_id = row.id();
+                        view! {
+                            <view style:height={once(em(2.5))}>
+                                <TodoItem row={row_id} todos={todos} />
+                            </view>
+                        }
                     }}
                 </For>
             </view>
@@ -658,8 +683,8 @@ pub fn TodoApp(window: WindowCtx, state: TodoState) -> MountResult<MountPlan> {
 /// 与 `TodoItem` 一样在挂载时读取行字段；失效读取沿 `?` 传播，不以空串
 /// 伪装成功。剩余数量、过滤结果与行集合仍由 Memo 实时刷新。
 #[component]
-fn TodoDetailRow(todo: TodoId, todos: Store) -> MountResult<MountPlan> {
-    let title = todos.title(todo).read_once()?;
+fn TodoDetailRow(row: RowId, todos: TodoStore) -> MountResult<MountPlan> {
+    let title = todos.title(row).read_once()?;
 
     view! {
         <view role="listitem" class="flex flex-row items-center gap-3" style:height={once(em(2.5))}>
@@ -686,9 +711,12 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
         has_notice,
         ..
     } = state;
-    let visible = memo(move || todos.rows(filter.get()));
+    let todos_vis = todos.clone();
+    let visible = memo(move || todos_vis.rows(filter.get()));
     let filter_text = memo(move || filter_label(filter.get()).to_owned());
     let note = signal(String::new());
+    let todos_for = todos.clone();
+    let todos_item = todos;
 
     view! {
         <view role="main" class="flex flex-col p-4 gap-3">
@@ -701,9 +729,13 @@ pub fn TodoDetails(window: WindowCtx, state: TodoState) -> MountResult<MountPlan
                 on:input={move |event: &mut InputEvent| note.set(event.value().to_owned())}
             />
             <view role="list" aria:label="Details rows" class="flex flex-col gap-0">
-                <For each={visible} store={todos} key={|row: &TodoRow| row.id} row-height={em(2.5)}>
-                    {move |row: RowView<TodoRow>| view! {
-                        <TodoDetailRow todo={row.key()} todos={todos} />
+                <For each={visible} store={todos_for} key={|row: &TodoRow| row.id} row-height={em(2.5)}>
+                    {move |row: RowView<TodoRow>| {
+                        let todos = todos_item.clone();
+                        let row_id = row.id();
+                        view! {
+                            <TodoDetailRow row={row_id} todos={todos} />
+                        }
                     }}
                 </For>
             </view>
@@ -809,15 +841,14 @@ mod tests {
 
     #[component]
     fn StaleProbe(state: TodoState, result: StaleRead) -> MountResult<MountPlan> {
+        let todos = state.todos;
         let make_stale = move || {
-            let _ = Transaction::new()
-                .write(state.todos.insert("gone"))
-                .finish();
-            let Some(id) = state.todos.keys(Filter::All).into_iter().next() else {
+            let Ok((_id, row)) = todos.insert("gone") else {
                 return;
             };
-            let _ = Transaction::new().write(state.todos.remove(id)).finish();
-            *result.borrow_mut() = Some(read_titles([state.todos.title(id)]));
+            let field = todos.title(row);
+            let _ = todos.remove(row);
+            *result.borrow_mut() = Some(read_titles([field]));
         };
 
         view! { <button on:click={move || make_stale()}>"Make stale"</button> }
@@ -889,7 +920,8 @@ mod tests {
         let slot = result.clone();
         app.open_window("main", move |_| {
             let slot = slot.clone();
-            view! { <StaleProbe state={state} result={slot} /> }
+            let st = state.clone();
+            view! { <StaleProbe state={st} result={slot} /> }
         })
         .expect("open the main window");
         app.click_text("Make stale").expect("make the row stale");

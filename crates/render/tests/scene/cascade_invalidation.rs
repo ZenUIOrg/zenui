@@ -4,6 +4,7 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui_demo::{TodoFilter, TodoRow, TodoStore};
 use zenui_render::{
     HoverConvergence, HoverConvergenceKey, InteractionPaths, Point, Scene, SceneCache, SceneEnv,
     Viewport,
@@ -104,18 +105,18 @@ fn path_to_root(snapshot: &PresentationSnapshot, target: Option<NodeId>) -> Vec<
 fn surface_1k_leaf_hover_resolves_constant_styles_and_zero_relayout() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let seed_store = store.clone();
         view! {
             <view class="flex flex-col">
                 <button
                     aria:label="seed"
                     on:click={move || {
-                        let mut tx = Transaction::new();
-                        for i in 0..1_000 {
-                            tx = tx.write(store.insert(format!("item-{i}")));
-                        }
-                        let _ = tx.finish();
+                        let _ = seed_store.insert_batch((0..1_000).map(|i| format!("item-{i}")));
                     }}
                 >"Seed"</button>
                 <For each={rows} store={store} key={|row: &TodoRow| row.id}>
@@ -194,25 +195,27 @@ fn surface_1k_leaf_hover_resolves_constant_styles_and_zero_relayout() {
 fn surface_1k_group_peer_and_has_invalidate_only_affected_cluster() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let seed_store = store.clone();
+        let row_store = store.clone();
         view! {
             <view class="flex flex-col">
                 <button
                     aria:label="seed"
                     on:click={move || {
-                        let mut tx = Transaction::new();
-                        for i in 0..200 {
-                            tx = tx.write(store.insert(format!("grp-{i}")));
-                        }
-                        let _ = tx.finish();
+                        let _ = seed_store.insert_batch((0..200).map(|i| format!("grp-{i}")));
                     }}
                 >"Seed"</button>
                 <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                     {move |row: RowView<TodoRow>| {
-                        let id = row.key();
+                        let id = row.id();
                         let name = row.get().title.clone();
-                        let checked = store.completed(id);
+                        let checked = row_store.completed(id);
+                        let toggle_store = row_store.clone();
                         view! {
                             <view
                                 aria:label={once(format!("{name}-root"))}
@@ -223,9 +226,7 @@ fn surface_1k_group_peer_and_has_invalidate_only_affected_cluster() {
                                     class="peer"
                                     checked={checked}
                                     on:change={move |done: bool| {
-                                        let _ = Transaction::new()
-                                            .write(store.set_completed(id, done))
-                                            .finish();
+                                        let _ = toggle_store.set_completed(id, done);
                                     }}
                                 />
                                 <view
@@ -367,18 +368,18 @@ fn StructuralChainSurface() -> MountResult<MountPlan> {
             background-color: #333333;
         }
     }
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for i in 0..500 {
-                        tx = tx.write(store.insert(format!("b-{i}")));
-                    }
-                    let _ = tx.finish();
+                    let _ = seed_store.insert_batch((0..500).map(|i| format!("b-{i}")));
                 }}
             >"Seed"</button>
             <view class="chain-a" aria:label="ChainA">
@@ -436,8 +437,12 @@ fn structural_reverse_deps_and_shared_scope_pruning_on_large_tree() {
 fn ancestor_hover_color_propagates_and_prunes_explicit_override_subtree() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let seed_store = store.clone();
         view! {
             <view
                 aria:label="HoverParent"
@@ -446,11 +451,7 @@ fn ancestor_hover_color_propagates_and_prunes_explicit_override_subtree() {
                 <button
                     aria:label="seed"
                     on:click={move || {
-                        let mut tx = Transaction::new();
-                        for i in 0..80 {
-                            tx = tx.write(store.insert(format!("ov-{i}")));
-                        }
-                        let _ = tx.finish();
+                        let _ = seed_store.insert_batch((0..80).map(|i| format!("ov-{i}")));
                     }}
                 >"Seed"</button>
                 <text aria:label="InheritedText">"Follows parent"</text>
@@ -522,8 +523,12 @@ fn ancestor_hover_color_propagates_and_prunes_explicit_override_subtree() {
 fn parent_non_inherited_explicit_inherit_propagates_without_over_invalidating_siblings() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let seed_store = store.clone();
         view! {
             <view
                 aria:label="BgParent"
@@ -532,11 +537,7 @@ fn parent_non_inherited_explicit_inherit_propagates_without_over_invalidating_si
                 <button
                     aria:label="seed"
                     on:click={move || {
-                        let mut tx = Transaction::new();
-                        for i in 0..80 {
-                            tx = tx.write(store.insert(format!("sib-{i}")));
-                        }
-                        let _ = tx.finish();
+                        let _ = seed_store.insert_batch((0..80).map(|i| format!("sib-{i}")));
                     }}
                 >"Seed"</button>
                 <view
@@ -587,8 +588,12 @@ fn parent_non_inherited_explicit_inherit_propagates_without_over_invalidating_si
 fn non_topology_delta_dynamic_class_and_data_attr_incremental_cascade() {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let seed_store = store.clone();
         let dyn_cls = signal("w-[60px] h-[20px] bg-[#111111]".to_owned());
         let state = signal("idle".to_owned());
         view! {
@@ -596,11 +601,7 @@ fn non_topology_delta_dynamic_class_and_data_attr_incremental_cascade() {
                 <button
                     aria:label="seed"
                     on:click={move || {
-                        let mut tx = Transaction::new();
-                        for i in 0..300 {
-                            tx = tx.write(store.insert(format!("n-{i}")));
-                        }
-                        let _ = tx.finish();
+                        let _ = seed_store.insert_batch((0..300).map(|i| format!("n-{i}")));
                     }}
                 >"Seed"</button>
                 <button
@@ -692,26 +693,28 @@ fn non_topology_delta_dynamic_class_and_data_attr_incremental_cascade() {
 #[test]
 fn windowed_for_logical_sibling_positions_and_gap_isolation_in_scene() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("store");
+    let store = app.setup(TodoStore::new).expect("store");
     let window = app
         .open_window("list", move |_| {
-            let rows = memo(move || store.rows(Filter::All));
+            let rows = {
+                let store = store.clone();
+                memo(move || store.rows(TodoFilter::All))
+            };
+            let seed_store = store.clone();
+            let store_a = store.clone();
+            let store_b = store.clone();
             view! {
                 <view class="flex flex-col">
                     <button
                         aria:label="seed"
                         on:click={move || {
-                            let mut tx = Transaction::new();
-                            for i in 0..100 {
-                                tx = tx.write(store.insert(format!("row-{i}")));
-                            }
-                            let _ = tx.finish();
+                            let _ = seed_store.insert_batch((0..100).map(|i| format!("row-{i}")));
                         }}
                     >"Seed"</button>
                     <view class="gap-0">
                         <For
                             each={rows}
-                            store={store}
+                            store={store_a}
                             key={|row: &TodoRow| row.id}
                             row-height={px(20.0)}
                         >
@@ -730,7 +733,7 @@ fn windowed_for_logical_sibling_positions_and_gap_isolation_in_scene() {
                         <checkbox aria:label="BeforeBand" class="peer" checked={once(true)} />
                         <For
                             each={rows}
-                            store={store}
+                            store={store_b}
                             key={|row: &TodoRow| row.id}
                             row-height={px(20.0)}
                         >
@@ -1292,7 +1295,7 @@ fn structural_self_reentry_css_and_tailwind_group_has_hover_matches_fresh_oracle
 }
 
 #[component]
-fn WindowedGhostAndOfTypeFixture(store: Store) -> MountResult<MountPlan> {
+fn WindowedGhostAndOfTypeFixture(store: TodoStore) -> MountResult<MountPlan> {
     css! {
         .row { background-color: #101010; color: #111111; }
         .row:first-child { background-color: #11aa11; }
@@ -1310,67 +1313,68 @@ fn WindowedGhostAndOfTypeFixture(store: Store) -> MountResult<MountPlan> {
         button.row:first-of-type { color: #aa00aa; }
         button.row:last-of-type { color: #0000aa; }
     }
-    let rows = signal(store.rows(Filter::All));
+    let rows = signal(store.rows(TodoFilter::All));
     let saved_a = signal(None::<RowSet>);
     let saved_b = signal(None::<RowSet>);
     let hide_zero = signal(false);
     let mixed_tags = signal(false);
     let visible = memo(move || rows.get());
+    let seed100_store = store.clone();
+    let freeze_store = store.clone();
+    let s1_store = store.clone();
+    let s2_store = store.clone();
+    let s3_store = store.clone();
+    let s10_store = store.clone();
+    let use10_store = store.clone();
     view! {
         <view class="flex flex-col">
             <button
                 aria:label="seed100"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for i in 0..100 {
-                        tx = tx.write(store.insert(format!("{i}")));
-                    }
-                    let _ = tx.finish();
+                    let _ = seed100_store.insert_batch((0..100).map(|i| format!("{i}")));
                 }}
             >"seed100"</button>
             <button
                 aria:label="freeze_ghosts"
                 on:click={move || {
-                    let frozen = store.rows(Filter::All);
+                    let frozen = freeze_store.rows(TodoFilter::All);
                     rows.set(frozen);
-                    let keys = store.keys(Filter::All);
-                    let _ = Transaction::new()
-                        .write(store.remove(keys[55]))
-                        .write(store.remove(keys[95]))
-                        .finish();
+                    let ids = freeze_store.ids();
+                    let _ = freeze_store.row_store().transaction(|tx| {
+                        tx.remove(ids[55])?;
+                        tx.remove(ids[95])?;
+                        Ok::<_, zenui::model::StoreError>(())
+                    });
                 }}
             >"freeze_ghosts"</button>
             <button
                 aria:label="shift_step1"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for key in store.keys(Filter::All) {
-                        tx = tx.write(store.remove(key));
-                    }
-                    tx = tx
-                        .write(store.insert("g0"))
-                        .write(store.insert("1"))
-                        .write(store.insert("2"));
-                    let _ = tx.finish();
+                    let ids = s1_store.ids();
+                    let _ = s1_store.row_store().transaction(|tx| {
+                        for id in ids {
+                            tx.remove(id)?;
+                        }
+                        Ok::<_, zenui::model::StoreError>(())
+                    });
+                    let _ = s1_store.insert_batch(["g0".to_owned(), "1".to_owned(), "2".to_owned()]);
                 }}
             >"shift1"</button>
             <button
                 aria:label="shift_step2"
                 on:click={move || {
-                    saved_a.set(Some(store.rows(Filter::All)));
-                    let g0 = store.keys(Filter::All)[0];
-                    let _ = Transaction::new()
-                        .write(store.remove(g0))
-                        .write(store.insert("g3"))
-                        .finish();
+                    saved_a.set(Some(s2_store.rows(TodoFilter::All)));
+                    let g0 = s2_store.ids()[0];
+                    let _ = s2_store.remove(g0);
+                    let _ = s2_store.insert("g3");
                 }}
             >"shift2"</button>
             <button
                 aria:label="shift_step3"
                 on:click={move || {
-                    saved_b.set(Some(store.rows(Filter::All)));
-                    let g3 = *store.keys(Filter::All).last().unwrap();
-                    let _ = Transaction::new().write(store.remove(g3)).finish();
+                    saved_b.set(Some(s3_store.rows(TodoFilter::All)));
+                    let g3 = *s3_store.ids().last().unwrap();
+                    let _ = s3_store.remove(g3);
                     if let Some(a) = saved_a.get() {
                         rows.set(a);
                     }
@@ -1387,14 +1391,14 @@ fn WindowedGhostAndOfTypeFixture(store: Store) -> MountResult<MountPlan> {
             <button
                 aria:label="seed10"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for key in store.keys(Filter::All) {
-                        tx = tx.write(store.remove(key));
-                    }
-                    for i in 0..10 {
-                        tx = tx.write(store.insert(format!("{i}")));
-                    }
-                    let _ = tx.finish();
+                    let ids = s10_store.ids();
+                    let _ = s10_store.row_store().transaction(|tx| {
+                        for id in ids {
+                            tx.remove(id)?;
+                        }
+                        Ok::<_, zenui::model::StoreError>(())
+                    });
+                    let _ = s10_store.insert_batch((0..10).map(|i| format!("{i}")));
                 }}
             >"seed10"</button>
             <button
@@ -1402,7 +1406,7 @@ fn WindowedGhostAndOfTypeFixture(store: Store) -> MountResult<MountPlan> {
                 on:click={move || {
                     hide_zero.set(true);
                     mixed_tags.set(false);
-                    rows.set(store.rows(Filter::All));
+                    rows.set(use10_store.rows(TodoFilter::All));
                 }}
             >"use_10_var"</button>
             <button
@@ -1463,9 +1467,10 @@ fn WindowedGhostAndOfTypeFixture(store: Store) -> MountResult<MountPlan> {
 #[test]
 fn windowed_for_ghost_rows_shifted_indices_variable_rows_and_honest_of_type() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("store");
+    let store = app.setup(TodoStore::new).expect("store");
     let window = app
         .open_window("ghost-for", move |_| {
+            let store = store.clone();
             view! { <WindowedGhostAndOfTypeFixture store={store} /> }
         })
         .expect("open windowed ghost fixture");
@@ -1725,7 +1730,7 @@ fn windowed_for_ghost_rows_shifted_indices_variable_rows_and_honest_of_type() {
 }
 
 #[component]
-fn DirectNestedWindowedForFixture(store: Store) -> MountResult<MountPlan> {
+fn DirectNestedWindowedForFixture(store: TodoStore) -> MountResult<MountPlan> {
     css! {
         .after { opacity: 1.0; background-color: #101010; color: #111111; }
         .after:first-child { opacity: 0.5; }
@@ -1737,37 +1742,45 @@ fn DirectNestedWindowedForFixture(store: Store) -> MountResult<MountPlan> {
         .i19 + .after { opacity: 0.25; }
         .i19 ~ .after { opacity: 0.25; }
     }
-    let outer = memo(move || store.rows(Filter::Active));
-    let inner = memo(move || store.rows(Filter::Completed));
+    let outer = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::Active))
+    };
+    let inner = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::Completed))
+    };
+    let outer_seed = store.clone();
+    let inner_seed = store.clone();
+    let inner_for_store = store.clone();
     view! {
         <view class="flex flex-col">
             <button
                 aria:label="seed_outer"
                 on:click={move || {
-                    let _ = Transaction::new().write(store.insert("outer-0")).finish();
+                    let _ = outer_seed.insert("outer-0");
                 }}
             >"seed_outer"</button>
             <button
                 aria:label="seed_inner_100"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for i in 0..100 {
-                        tx = tx.write(store.insert(format!("inner-{i}")));
-                    }
-                    let _ = tx.finish();
-                    let mut tx2 = Transaction::new();
-                    for key in store.keys(Filter::Active) {
-                        if store.title(key).get().ok().as_deref() != Some("outer-0") {
-                            tx2 = tx2.write(store.set_completed(key, true));
+                    let inserted = inner_seed
+                        .insert_batch((0..100).map(|i| format!("inner-{i}")))
+                        .unwrap_or_default();
+                    let _ = inner_seed.row_store().transaction(|tx| {
+                        for (_id, row) in inserted {
+                            tx.update(row, |item| item.completed = true)?;
                         }
-                    }
-                    let _ = tx2.finish();
+                        Ok::<_, zenui::model::StoreError>(())
+                    });
                 }}
             >"seed_inner_100"</button>
             <view class="gap-0">
                 <For each={outer} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
-                    {move |_row: RowView<TodoRow>| view! {
-                        <For each={inner} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                    {move |_row: RowView<TodoRow>| {
+                        let inner_store = inner_for_store.clone();
+                        view! {
+                        <For each={inner} store={inner_store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                             {move |inner_row: RowView<TodoRow>| {
                                 let title = inner_row.get().title.clone();
                                 let cls = if title == "inner-19" {
@@ -1781,7 +1794,7 @@ fn DirectNestedWindowedForFixture(store: Store) -> MountResult<MountPlan> {
                             }}
                         </For>
                         <view aria:label="AfterNested" class="after h-[20px]" />
-                    }}
+                    }}}
                 </For>
             </view>
         </view>
@@ -1791,9 +1804,10 @@ fn DirectNestedWindowedForFixture(store: Store) -> MountResult<MountPlan> {
 #[test]
 fn directly_nested_windowed_for_marks_inner_spacers_synthetic_and_preserves_logical_positions() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("store");
+    let store = app.setup(TodoStore::new).expect("store");
     let window = app
         .open_window("direct-nested-for", move |_| {
+            let store = store.clone();
             view! { <DirectNestedWindowedForFixture store={store} /> }
         })
         .expect("open nested fixture");
@@ -2529,16 +2543,22 @@ fn windowed_for_empty_transitions_invalidate_non_has_structural_dependents() {
             .list:empty + .banner { background-color: #00aa44; }
             .banner { background-color: #111111; }
         }
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let add_store = store.clone();
+        let clear_store = store.clone();
         view! {
             <view>
                 <button aria:label="add" on:click={move || -> Result<(), WriteError> {
-                    Transaction::new().write(store.insert("item-1")).finish()
+                    add_store.insert("item-1")?;
+                    Ok(())
                 }}>"Add"</button>
                 <button aria:label="clear" on:click={move || -> Result<(), WriteError> {
-                    if let Some(first) = store.keys(Filter::All).into_iter().next() {
-                        Transaction::new().write(store.remove(first)).finish()?;
+                    if let Some(first) = clear_store.ids().into_iter().next() {
+                        clear_store.remove(first)?;
                     }
                     Ok(())
                 }}>"Clear"</button>

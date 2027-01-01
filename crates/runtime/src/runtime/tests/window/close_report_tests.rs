@@ -28,7 +28,7 @@ fn declare_channel_windows(app: &mut Runtime, state: Rc<RefCell<State>>) {
                                 phase: Phase::Event,
                             });
                             state.write_error = Some(WriteError::Context {
-                                operation: "Transaction::finish",
+                                operation: "RowStore::insert",
                                 phase: Phase::Event,
                             });
                         }
@@ -74,7 +74,7 @@ fn a_panicking_close_handler_reports_pre_taken_channels_in_order() {
                 phase: Phase::Event,
             }),
             TurnError::Reactive(ReactiveError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Event,
             })),
         ],
@@ -112,7 +112,7 @@ fn CloseResidualSeedHost(seed: Signal<bool>) -> MountResult<MountPlan> {
                 phase: Phase::Memo,
             });
             state.write_error = Some(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Memo,
             });
         }
@@ -197,7 +197,7 @@ fn close_panic_residual_channels_precede_the_drain_group() {
                 phase: Phase::Memo,
             }),
             TurnError::Reactive(ReactiveError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Memo,
             })),
             TurnError::FactoryFailed(MountError::Component("seed boom")),
@@ -237,7 +237,7 @@ fn a_close_panic_inside_an_outer_turn_folds_the_residual_write() {
                 phase: Phase::Event,
             }),
             TurnError::Reactive(ReactiveError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Event,
             })),
         ],

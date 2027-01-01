@@ -14,18 +14,17 @@ use zenui_runtime::RuntimeDiagnostic;
 use zenui_runtime::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 /// 共享 Store 的 Seed 按钮。
 #[component]
-fn Seeder(rows: Store) -> MountResult<MountPlan> {
+fn Seeder(rows: TodoStore) -> MountResult<MountPlan> {
     view! {
         <button
             aria:label="Seed"
             on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..1_001 {
-                    transaction = transaction.write(rows.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                rows.insert_batch((0..1_001).map(|index| format!("r{index}")))?;
+                Ok(())
             }}
         >"Seed"</button>
     }
@@ -33,8 +32,11 @@ fn Seeder(rows: Store) -> MountResult<MountPlan> {
 
 /// 共享 Store 上的非窗口化 `For`；挂载 1001 行时超过告警阈值。
 #[component]
-fn FullList(rows: Store) -> MountResult<MountPlan> {
-    let set = memo(move || rows.rows(Filter::All));
+fn FullList(rows: TodoStore) -> MountResult<MountPlan> {
+    let set = {
+        let rows = rows.clone();
+        memo(move || rows.rows(TodoFilter::All))
+    };
     view! {
         <For each={set} store={rows} key={|row: &TodoRow| row.id}>
             {move |row: RowView<TodoRow>| view! {
@@ -54,12 +56,16 @@ fn PanickingCleanup() -> MountResult<MountPlan> {
 #[test]
 fn a_show_mounts_diagnostics_under_the_shown_window() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let rows = app.setup(Store::new).expect("application setup");
+    let rows = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
+        let main_rows = rows.clone();
         catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let rows = main_rows.clone();
             view! { <Seeder rows={rows} /> }
         })?;
+        let details_rows = rows.clone();
         catalog.window(WindowSpec::new("details"), move |_| {
+            let rows = details_rows.clone();
             view! { <FullList rows={rows} /> }
         })?;
         Ok(())
@@ -90,15 +96,21 @@ fn a_show_mounts_diagnostics_under_the_shown_window() {
 #[test]
 fn distinct_for_nodes_keep_distinct_non_windowed_diagnostics() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let rows = app.setup(Store::new).expect("application setup");
+    let rows = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
+        let main_rows = rows.clone();
         catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let rows = main_rows.clone();
             view! { <Seeder rows={rows} /> }
         })?;
+        let first_rows = rows.clone();
         catalog.window(WindowSpec::new("first"), move |_| {
+            let rows = first_rows.clone();
             view! { <FullList rows={rows} /> }
         })?;
+        let second_rows = rows.clone();
         catalog.window(WindowSpec::new("second"), move |_| {
+            let rows = second_rows.clone();
             view! { <FullList rows={rows} /> }
         })?;
         Ok(())
@@ -130,19 +142,23 @@ fn distinct_for_nodes_keep_distinct_non_windowed_diagnostics() {
 
 /// 点击后启动任务；continuation 在交付批次里向共享 Store 插入 1001 行。
 #[component]
-fn DeliveringRows(window: WindowCtx, rows: Store) -> MountResult<MountPlan> {
-    let set = memo(move || rows.rows(Filter::All));
+fn DeliveringRows(window: WindowCtx, rows: TodoStore) -> MountResult<MountPlan> {
+    let set = {
+        let rows = rows.clone();
+        memo(move || rows.rows(TodoFilter::All))
+    };
+    let task_rows = rows.clone();
     let scope = window.task_scope();
     view! {
         <view>
             <button aria:label="Seed later" on:click={move || {
+                let task_rows = task_rows.clone();
                 let _ = scope.spawn(|_| ()).and_then(|task| {
                     task.on_done(move |_| {
-                        let mut transaction = Transaction::new();
-                        for index in 0..1_001 {
-                            transaction = transaction.write(rows.insert(format!("r{index}")));
-                        }
-                        transaction.finish().map_err(MountError::from)
+                        task_rows
+                            .insert_batch((0..1_001).map(|index| format!("r{index}")))
+                            .map(|_| ())
+                            .map_err(MountError::from)
                     })
                 });
             }}>"Seed later"</button>
@@ -158,9 +174,10 @@ fn DeliveringRows(window: WindowCtx, rows: Store) -> MountResult<MountPlan> {
 #[test]
 fn a_delivery_batch_diagnostic_drains_without_a_window() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let rows = app.setup(Store::new).expect("application setup");
+    let rows = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |window| {
+            let rows = rows.clone();
             view! { <DeliveringRows window={window} rows={rows} /> }
         })
     })
@@ -236,12 +253,16 @@ fn identical_cleanup_panics_keep_their_window_attributions() {
 #[test]
 fn take_with_windows_and_the_refresh_report_share_the_queue_exactly_once() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let rows = app.setup(Store::new).expect("application setup");
+    let rows = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
+        let main_rows = rows.clone();
         catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let rows = main_rows.clone();
             view! { <Seeder rows={rows} /> }
         })?;
+        let details_rows = rows.clone();
         catalog.window(WindowSpec::new("details"), move |_| {
+            let rows = details_rows.clone();
             view! { <FullList rows={rows} /> }
         })?;
         Ok(())

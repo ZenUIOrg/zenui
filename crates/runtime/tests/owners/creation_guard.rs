@@ -492,14 +492,17 @@ fn close_cleanup_write_fault_is_a_typed_window_error_and_is_consumed() {
 
 #[test]
 fn close_cleanup_transaction_write_is_a_typed_window_error_and_is_consumed() {
+    use crate::todo::TodoStore;
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
+    let window_store = store.clone();
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let cleanup_store = window_store.clone();
             on_cleanup(move || {
-                // cleanup 里的 Store 事务在 disposing 阶段被拒绝；typed
+                // cleanup 里的 Store 写入在 disposing 阶段被拒绝；typed
                 // WriteError 走 Mount(Write) 而不是泛化的关闭失败。
-                let _ = Transaction::new().write(store.insert("draft")).finish();
+                let _ = cleanup_store.insert("draft");
             });
             view! { <view /> }
         })?;
@@ -509,7 +512,7 @@ fn close_cleanup_transaction_write_is_a_typed_window_error_and_is_consumed() {
     .expect("declare the windows");
     let main = app.show("main").expect("show the main window");
     app.show("other").expect("show the surviving window");
-    let commits = app.counters().commits;
+    let before_rev = store.row_store().data_revision();
 
     let error = app
         .close_window(main)
@@ -517,15 +520,15 @@ fn close_cleanup_transaction_write_is_a_typed_window_error_and_is_consumed() {
     assert_eq!(
         error,
         WindowError::Mount(MountError::Write(WriteError::Context {
-            operation: "Transaction::finish",
+            operation: "RowStore::insert",
             phase: Phase::Idle,
         })),
         "the cleanup write error keeps its typed origin"
     );
     assert_eq!(
-        app.counters().commits,
-        commits,
-        "the rejected cleanup transaction commits no batch"
+        store.row_store().data_revision(),
+        before_rev,
+        "the rejected cleanup write commits no batch"
     );
     app.refresh()
         .expect("the write error is consumed by the close entry");
@@ -698,16 +701,15 @@ fn a_memo_that_creates_and_writes_illegally_reports_both_errors() {
     );
 }
 
-/// 同一个 memo 在 Memo 阶段提交 Todo 事务并隐式创建 Signal：写入错误是
+/// 同一个 memo 在 Memo 阶段提交 RowStore 写入并隐式创建 Signal：写入错误是
 /// flush 的入口错误（Write），创建拒绝是同一轮已取走的暂存项。
 #[component]
-fn ConcurrentTransactionAndCreation() -> MountResult<MountPlan> {
-    let store = Store::new();
+fn ConcurrentTransactionAndCreation(store: crate::todo::TodoStore) -> MountResult<MountPlan> {
     let trigger = signal(0_i32);
     let derived = memo(move || {
         let value = trigger.get();
         if value > 0 {
-            let _ = Transaction::new().write(store.insert("ghost")).finish();
+            let _ = store.insert("ghost");
             let _rejected = signal(value);
         }
         value
@@ -724,9 +726,16 @@ fn ConcurrentTransactionAndCreation() -> MountResult<MountPlan> {
 
 #[test]
 fn a_memo_transaction_and_creation_report_the_write_first_then_creation() {
+    use crate::todo::TodoStore;
+    let store = TodoStore::new();
+    let mount_store = store.clone();
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.mount(|| view! { <ConcurrentTransactionAndCreation /> })
-        .expect("mount");
+    app.mount(move || {
+        let store = mount_store.clone();
+        view! { <ConcurrentTransactionAndCreation store={store} /> }
+    })
+    .expect("mount");
+    let before_rev = store.row_store().data_revision();
     let report = app
         .click_label("advance")
         .expect("the conflicting flush is contained");
@@ -734,7 +743,7 @@ fn a_memo_transaction_and_creation_report_the_write_first_then_creation() {
         report.errors(),
         [
             TurnError::Reactive(ReactiveError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Memo,
             })),
             TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
@@ -742,9 +751,9 @@ fn a_memo_transaction_and_creation_report_the_write_first_then_creation() {
         "Write outranks Creation and the deferred creation is not dropped"
     );
     assert_eq!(
-        app.counters().commits,
-        0,
-        "the rejected memo transaction commits no batch"
+        store.row_store().data_revision(),
+        before_rev,
+        "the rejected memo write commits no batch"
     );
     let next = app.click_label("noop").expect("the runtime stays usable");
     assert!(
@@ -757,19 +766,20 @@ fn a_memo_transaction_and_creation_report_the_write_first_then_creation() {
     );
 }
 
-/// 同一个 memo 记录 Context fault、Todo 写入错误与隐式创建拒绝：入口按
+/// 同一个 memo 记录 Context fault、RowStore 写入错误与隐式创建拒绝：入口按
 /// Context 返回主错误，其余两类按 Context → Write → Creation 的顺序暂存，
 /// 全部进入本轮报告。
 #[component]
 fn ConcurrentContextWriteAndCreation() -> MountResult<MountPlan> {
-    let store = Store::new();
+    use crate::todo::TodoStore;
+    let store = TodoStore::new();
     let trigger = signal(0_i32);
     let sink = signal(0_i32);
     let derived = memo(move || {
         let value = trigger.get();
         if value > 0 {
             sink.set(value);
-            let _ = Transaction::new().write(store.insert("ghost")).finish();
+            let _ = store.insert("ghost");
             let _rejected = signal(value);
         }
         value
@@ -800,7 +810,7 @@ fn a_memo_context_fault_defers_the_write_and_creation_in_order() {
                 phase: Phase::Memo,
             }),
             TurnError::Reactive(ReactiveError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Memo,
             })),
             TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
@@ -1774,16 +1784,19 @@ fn a_close_handler_write_fault_is_a_typed_window_error_and_is_consumed() {
 
 #[test]
 fn a_close_handler_transaction_write_is_a_typed_window_error_and_is_consumed() {
+    use crate::todo::TodoStore;
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
+    let window_store = store.clone();
     app.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new("main")
                 .primary()
                 .close_policy(ClosePolicy::Confirm),
             move |window| {
+                let memo_store = window_store.clone();
                 let lazy = memo(move || {
-                    let _ = Transaction::new().write(store.insert("ghost")).finish();
+                    let _ = memo_store.insert("ghost");
                     1_i32
                 });
                 window
@@ -1807,7 +1820,7 @@ fn a_close_handler_transaction_write_is_a_typed_window_error_and_is_consumed() {
     })
     .expect("declare the windows");
     let main = app.show("main").expect("show the primary window");
-    let commits = app.counters().commits;
+    let before_rev = store.row_store().data_revision();
 
     let error = app
         .request_close(main)
@@ -1815,7 +1828,7 @@ fn a_close_handler_transaction_write_is_a_typed_window_error_and_is_consumed() {
     assert_eq!(
         error,
         WindowError::Mount(MountError::Write(WriteError::Context {
-            operation: "Transaction::finish",
+            operation: "RowStore::insert",
             phase: Phase::Memo,
         })),
         "a close-handler write error keeps its typed origin"
@@ -1825,9 +1838,9 @@ fn a_close_handler_transaction_write_is_a_typed_window_error_and_is_consumed() {
         "the aborted epoch keeps the window open"
     );
     assert_eq!(
-        app.counters().commits,
-        commits,
-        "the rejected close-handler transaction commits no batch"
+        store.row_store().data_revision(),
+        before_rev,
+        "the rejected close-handler write commits no batch"
     );
     app.refresh()
         .expect("the close-handler write error is consumed");
@@ -2303,19 +2316,23 @@ fn a_failed_mount_preserves_errors_deferred_by_an_earlier_public_refresh() {
 
 #[test]
 fn setup_rejects_store_transactions_as_a_typed_phase_error() {
+    use crate::todo::TodoStore;
     let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .setup(|| {
-            let store = Store::new();
-            // 忽略返回值也要让 setup 失败：写入错误由 turn/setup 边界取走。
-            let _ = Transaction::new().write(store.insert("draft")).finish();
+            let store = TodoStore::new();
+            let guard = signal(0_u32);
+            // 只读作用域内即使忽略返回值也要让 setup 失败：写入错误由 setup 边界取走。
+            guard.with(|_| {
+                let _ = store.insert("draft");
+            });
             1_i32
         })
-        .expect_err("setup is not a Store write phase");
+        .expect_err("a read-only scope inside setup rejects RowStore writes");
     assert_eq!(
         error,
         MountError::Write(WriteError::Context {
-            operation: "Transaction::finish",
+            operation: "RowStore::insert",
             phase: Phase::Setup,
         })
     );

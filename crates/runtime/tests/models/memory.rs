@@ -9,43 +9,45 @@
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 #[component]
-fn List(store: Store, rows: usize) -> MountResult<MountPlan> {
-    let filter = signal(Filter::All);
-    let visible = memo(move || store.rows(filter.get()));
+fn List(store: TodoStore, rows: usize) -> MountResult<MountPlan> {
+    let filter = signal(TodoFilter::All);
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(filter.get()))
+    };
+    let seed_store = store.clone();
+    let mutate_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..rows {
-                        transaction = transaction.write(store.insert(format!("row {index:05}")));
-                    }
-                    let _ = transaction.finish();
+                    let _ = seed_store.insert_batch((0..rows).map(|index| format!("row {index:05}")));
                 }}
             >"Seed"</button>
             <button
                 aria:label="filter"
                 on:click={move || {
-                    filter.set(if filter.get() == Filter::All {
-                        Filter::Active
+                    filter.set(if filter.get() == TodoFilter::All {
+                        TodoFilter::Active
                     } else {
-                        Filter::All
+                        TodoFilter::All
                     });
                 }}
             >"Filter"</button>
             <button
                 aria:label="mutate"
                 on:click={move || {
-                    let keys = store.keys(Filter::All);
-                    let mut transaction = Transaction::new();
-                    if let Some(first) = keys.first() {
-                        transaction = transaction.write(store.remove(*first));
+                    let ids = mutate_store.ids();
+                    if let Some(first) = ids.first().copied() {
+                        let _ = mutate_store.remove(first);
                     }
-                    transaction = transaction.write(store.insert("churn"));
-                    let _ = transaction.finish();
+                    let _ = mutate_store.insert("churn");
                 }}
             >"Mutate"</button>
             <view>
@@ -56,8 +58,8 @@ fn List(store: Store, rows: usize) -> MountResult<MountPlan> {
                     row-height={px(20.0)}
                 >
                     {move |row: RowView<TodoRow>| {
-                        let id = row.key();
-                        let completed = store.completed(id);
+                        let row_id = row.id();
+                        let completed = row_store.completed(row_id);
                         view! {
                             <view>
                                 <text>{once(row.get().title.clone())}</text>
@@ -76,12 +78,12 @@ fn List(store: Store, rows: usize) -> MountResult<MountPlan> {
 
 fn fixture(rows: usize) -> (Runtime, WindowCtx) {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     let window = app
-        .open_window(
-            "main",
-            move |_| view! { <List store={store} rows={rows} /> },
-        )
+        .open_window("main", move |_| {
+            let store = store.clone();
+            view! { <List store={store} rows={rows} /> }
+        })
         .expect("open the list window");
     app.click_label("seed").expect("seed the rows");
     (app, window)
@@ -140,19 +142,20 @@ fn mounted_nodes_follow_the_window_while_the_rowset_follows_the_total() {
 
 /// 与 [`List`] 相同的 10k 行窗口化列表，放在固定高度的滚动容器里。
 #[component]
-fn NestedList(store: Store, rows: usize) -> MountResult<MountPlan> {
-    let visible = memo(move || store.rows(Filter::All));
+fn NestedList(store: TodoStore, rows: usize) -> MountResult<MountPlan> {
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..rows {
-                        transaction = transaction.write(store.insert(format!("row {index:05}")));
-                    }
-                    let _ = transaction.finish();
+                    let _ = seed_store.insert_batch((0..rows).map(|index| format!("row {index:05}")));
                 }}
             >"Seed"</button>
             <view
@@ -168,8 +171,8 @@ fn NestedList(store: Store, rows: usize) -> MountResult<MountPlan> {
                         row-height={px(20.0)}
                     >
                         {move |row: RowView<TodoRow>| {
-                            let id = row.key();
-                            let completed = store.completed(id);
+                            let row_id = row.id();
+                            let completed = row_store.completed(row_id);
                             view! {
                                 <view>
                                     <text>{once(row.get().title.clone())}</text>
@@ -189,12 +192,12 @@ fn NestedList(store: Store, rows: usize) -> MountResult<MountPlan> {
 
 fn nested_fixture(rows: usize) -> (Runtime, WindowCtx) {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     let window = app
-        .open_window(
-            "main",
-            move |_| view! { <NestedList store={store} rows={rows} /> },
-        )
+        .open_window("main", move |_| {
+            let store = store.clone();
+            view! { <NestedList store={store} rows={rows} /> }
+        })
         .expect("open the nested list window");
     app.click_label("seed").expect("seed the rows");
     (app, window)
@@ -337,12 +340,16 @@ fn reactive_slots_recycle_and_release_owned_value_bytes() {
 #[test]
 fn two_windows_share_one_rowset_projection() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
+        let main_store = store.clone();
         catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let store = main_store.clone();
             view! { <List store={store} rows={200usize} /> }
         })?;
+        let side_store = store.clone();
         catalog.window(WindowSpec::new("side"), move |_| {
+            let store = side_store.clone();
             view! { <List store={store} rows={200usize} /> }
         })?;
         Ok(())
@@ -585,53 +592,65 @@ fn memo_dependency_arena_replaces_lists_without_growing_storage() {
 // - 反复 churn 不增长 Signal/Memo 槽数组。
 
 #[component]
-fn PerRowResources(store: Store) -> MountResult<MountPlan> {
+fn PerRowResources(store: TodoStore) -> MountResult<MountPlan> {
     let open = signal(true);
-    let rows = memo(move || store.rows(Filter::All));
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let update_store = store.clone();
+    let show_store = store.clone();
     view! {
         <view>
             <button aria:label="seed per-row" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100u32 {
-                    transaction = transaction.write(store.insert(format!("note {index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100u32).map(|index| format!("note {index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <button aria:label="update per-row" on:click={move || -> Result<(), WriteError> {
-                let ids = store.keys(Filter::All);
-                Transaction::new()
-                    .write(store.set_title(ids[10], "updated"))
-                    .finish()
+                let ids = update_store.ids();
+                update_store.set_title(ids[10], "updated")?;
+                Ok(())
             }}>"Update"</button>
             <button aria:label="unmount per-row" on:click={move || open.set(false)}>"Unmount"</button>
             <button aria:label="remount per-row" on:click={move || open.set(true)}>"Remount"</button>
             <Show when={open}>
-                <view class="gap-0">
-                    <For
-                        each={rows}
-                        store={store}
-                        key={|row: &TodoRow| row.id}
-                        row-height={px(20.0)}
-                    >
-                        {move |row: RowView<TodoRow>| {
-                            let id = row.key();
-                            let title = store.title(id);
-                            let local = signal(row.get().title.clone());
-                            let derived = memo(move || format!("[{}]", local.get()));
-                            view! {
-                                <view style:height={once(px(20.0))}>
-                                    <text aria:label={once(format!("row {}", id.raw()))}>{derived}</text>
-                                    <text aria:label={once(format!("field {}", id.raw()))}>{title}</text>
-                                    <text-input
-                                        aria:label={once(format!("edit {}", id.raw()))}
-                                        value={local}
-                                        on:input={move |value: String| local.set(value)}
-                                    />
-                                </view>
-                            }
-                        }}
-                    </For>
-                </view>
+                {{
+                    let show_store = show_store.clone();
+                    ChildrenFactory::from(move || {
+                        let for_store = show_store.clone();
+                        let row_store = show_store.clone();
+                        view! {
+                            <view class="gap-0">
+                                <For
+                                    each={rows}
+                                    store={for_store}
+                                    key={|row: &TodoRow| row.id}
+                                    row-height={px(20.0)}
+                                >
+                                    {move |row: RowView<TodoRow>| {
+                                        let id = row.key();
+                                        let row_id = row.id();
+                                        let title = row_store.title(row_id);
+                                        let local = signal(row.get().title.clone());
+                                        let derived = memo(move || format!("[{}]", local.get()));
+                                        view! {
+                                            <view style:height={once(px(20.0))}>
+                                                <text aria:label={once(format!("row {}", id.raw()))}>{derived}</text>
+                                                <text aria:label={once(format!("field {}", id.raw()))}>{title}</text>
+                                                <text-input
+                                                    aria:label={once(format!("edit {}", id.raw()))}
+                                                    value={local}
+                                                    on:input={move |value: String| local.set(value)}
+                                                />
+                                            </view>
+                                        }
+                                    }}
+                                </For>
+                            </view>
+                        }
+                    })
+                }}
             </Show>
         </view>
     }
@@ -640,9 +659,10 @@ fn PerRowResources(store: Store) -> MountResult<MountPlan> {
 #[test]
 fn per_row_signals_and_memos_follow_the_mounted_row_window() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let store = store.clone();
             view! { <PerRowResources store={store} /> }
         })
     })

@@ -17,14 +17,16 @@
 #![allow(unused_braces)]
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use zenui_core::PanicInfo;
-use zenui_core::catch_panic;
+use zenui_core::model::{
+    FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder, StoreError, TransactionError,
+};
+use zenui_core::{Filter, PanicInfo, catch_panic};
 use zenui_macro::view;
 use zenui_presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode, SnapshotValue};
 use zenui_runtime::prelude::*;
@@ -689,8 +691,168 @@ fn try_random_op(rng: &mut Rng, model: &Model) -> Option<Op> {
 // 被测视图与按参考状态重挂载的参考视图。
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+struct OracleRow {
+    id: u64,
+    title: String,
+    completed: bool,
+}
+
+impl Row for OracleRow {
+    type Key = u64;
+    fn key(&self) -> u64 {
+        self.id
+    }
+}
+
+const ORACLE_TITLE: FieldId = FieldId::new(0);
+const ORACLE_COMPLETED: FieldId = FieldId::new(1);
+const ORACLE_ALL: FilterId = FilterId::new(0);
+const ORACLE_ACTIVE: FilterId = FilterId::new(1);
+const ORACLE_DONE: FilterId = FilterId::new(2);
+
+struct OracleAll;
+impl FilterSpec<OracleRow> for OracleAll {
+    fn id(&self) -> FilterId {
+        ORACLE_ALL
+    }
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+    fn matches(&self, _row: &OracleRow) -> bool {
+        true
+    }
+}
+
+struct OracleActive;
+impl FilterSpec<OracleRow> for OracleActive {
+    fn id(&self) -> FilterId {
+        ORACLE_ACTIVE
+    }
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[ORACLE_COMPLETED]
+    }
+    fn matches(&self, row: &OracleRow) -> bool {
+        !row.completed
+    }
+}
+
+struct OracleCompleted;
+impl FilterSpec<OracleRow> for OracleCompleted {
+    fn id(&self) -> FilterId {
+        ORACLE_DONE
+    }
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[ORACLE_COMPLETED]
+    }
+    fn matches(&self, row: &OracleRow) -> bool {
+        row.completed
+    }
+}
+
+#[derive(Clone)]
+struct OracleStore {
+    inner: RowStore<OracleRow>,
+    next_id: Rc<Cell<u64>>,
+}
+
+impl OracleStore {
+    fn new() -> Self {
+        let schema = SchemaBuilder::new()
+            .field(FieldDef::comparing(ORACLE_TITLE, |r: &OracleRow| &r.title))
+            .field(FieldDef::comparing(ORACLE_COMPLETED, |r: &OracleRow| {
+                &r.completed
+            }))
+            .filter(OracleAll)
+            .filter(OracleActive)
+            .filter(OracleCompleted)
+            .build()
+            .expect("oracle schema");
+        Self {
+            inner: RowStore::new(schema),
+            next_id: Rc::new(Cell::new(1)),
+        }
+    }
+
+    const fn filter_id(filter: Filter) -> FilterId {
+        match filter {
+            Filter::All => ORACLE_ALL,
+            Filter::Active => ORACLE_ACTIVE,
+            Filter::Completed => ORACLE_DONE,
+        }
+    }
+
+    fn rows(&self, filter: Filter) -> RowSet {
+        self.inner
+            .watch_rows(Self::filter_id(filter))
+            .expect("oracle filter")
+    }
+
+    fn completed(&self, row: RowId) -> Field<bool> {
+        self.inner.field(row, ORACLE_COMPLETED)
+    }
+
+    fn insert(&self, title: String) {
+        let id = self.next_id.get();
+        if self
+            .inner
+            .insert(OracleRow {
+                id,
+                title,
+                completed: false,
+            })
+            .is_ok()
+        {
+            self.next_id.set(id + 1);
+        }
+    }
+
+    fn seed(&self, rows: &[(String, bool)]) {
+        let start = self.next_id.get();
+        let res = self.inner.transaction(|tx| {
+            let mut next = start;
+            for (title, completed) in rows {
+                let id = next;
+                next += 1;
+                tx.insert(OracleRow {
+                    id,
+                    title: title.clone(),
+                    completed: *completed,
+                })?;
+            }
+            Ok::<_, StoreError>(next)
+        });
+        match res {
+            Ok((next, _)) => self.next_id.set(next),
+            Err(TransactionError::Aborted(_) | TransactionError::Store(_)) => {}
+        }
+    }
+
+    fn reverse_all(&self) {
+        let mut ids = self.inner.ids();
+        ids.reverse();
+        let _ = self.inner.reorder(&ids);
+    }
+
+    fn set_completed(&self, row: RowId, done: bool) {
+        let _ = self.inner.update(row, |r| r.completed = done);
+    }
+
+    fn remove(&self, row: RowId) {
+        let _ = self.inner.remove(row);
+    }
+}
+
+impl ForStore for OracleStore {
+    type Row = OracleRow;
+
+    fn for_source(&self, rows: impl Into<Read<RowSet>>) -> ForSource<OracleRow> {
+        ForSource::new(self.inner.clone(), rows)
+    }
+}
+
 /// 应用级共享状态；所有窗口渲染同一份句柄。
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AppSignals {
     counter: Signal<i64>,
     draft: Signal<String>,
@@ -698,7 +860,7 @@ struct AppSignals {
     checked: Signal<bool>,
     filter: Signal<Filter>,
     seq: Signal<u64>,
-    store: Store,
+    store: OracleStore,
 }
 
 impl AppSignals {
@@ -710,7 +872,7 @@ impl AppSignals {
             checked: signal(false),
             filter: signal(Filter::All),
             seq: signal(0),
-            store: Store::new(),
+            store: OracleStore::new(),
         }
     }
 
@@ -722,61 +884,48 @@ impl AppSignals {
             checked: signal(model.checked),
             filter: signal(model.filter),
             seq: signal(model.next_row),
-            store: Store::new(),
+            store: OracleStore::new(),
         }
     }
-}
-
-/// 把参考状态机的行灌入参考运行时的 Store。
-///
-/// 事务只在 Event 阶段执行，所以参考界面挂载后通过 `seed` 按钮触发一次。
-/// 先插入全部行取得业务键，再按原始顺序设置完成标记；过滤条件不参与。
-fn seed_rows(store: Store, rows: &[(String, bool)]) {
-    let mut transaction = Transaction::new();
-    for (title, _) in rows {
-        transaction = transaction.write(store.insert(title.clone()));
-    }
-    let _ = transaction.finish();
-    let keys = store.keys(Filter::All);
-    let mut transaction = Transaction::new();
-    for ((_, completed), key) in rows.iter().zip(keys) {
-        if *completed {
-            transaction = transaction.write(store.set_completed(key, true));
-        }
-    }
-    let _ = transaction.finish();
 }
 
 fn oracle_view(signals: AppSignals, seed: Rc<Vec<(String, bool)>>) -> MountResult<MountPlan> {
-    let label = memo(move || format!("count={}", signals.counter.get()));
-    let detail = memo(move || format!("{}/{}", label.get(), signals.draft.get()));
+    let counter = signals.counter;
+    let draft = signals.draft;
+    let shown = signals.shown;
+    let checked = signals.checked;
+    let filter = signals.filter;
+    let seq = signals.seq;
+    let store = signals.store;
+
+    let label = memo(move || format!("count={}", counter.get()));
+    let detail = memo(move || format!("{}/{}", label.get(), draft.get()));
     let tint = memo(move || {
-        if signals.checked.get() {
+        if checked.get() {
             Color::Token(ColorToken::MutedForeground)
         } else {
             Color::Token(ColorToken::Foreground)
         }
     });
-    let bar_height = memo(move || {
-        if signals.shown.get() {
-            px(4.0)
-        } else {
-            px(8.0)
-        }
-    });
+    let bar_height = memo(move || if shown.get() { px(4.0) } else { px(8.0) });
     let fade = memo(move || {
-        if signals.counter.get() % 2 == 0 {
+        if counter.get() % 2 == 0 {
             Opacity::percent(100)
         } else {
             Opacity::percent(60)
         }
     });
-    let shown_branch = memo(move || signals.shown.get());
-    let all_pressed = memo(move || signals.filter.get() == Filter::All);
-    let active_pressed = memo(move || signals.filter.get() == Filter::Active);
-    let done_pressed = memo(move || signals.filter.get() == Filter::Completed);
+    let shown_branch = memo(move || shown.get());
+    let all_pressed = memo(move || filter.get() == Filter::All);
+    let active_pressed = memo(move || filter.get() == Filter::Active);
+    let done_pressed = memo(move || filter.get() == Filter::Completed);
     // For 的行集读源；Store 句柄通过 `store` 属性提供行数据。
-    let visible = memo(move || signals.store.rows(signals.filter.get()));
+    let store_vis = store.clone();
+    let visible = memo(move || store_vis.rows(filter.get()));
+    let store_add = store.clone();
+    let store_reorder = store.clone();
+    let store_seed = store.clone();
+    let store_item = store.clone();
 
     view! {
         <view>
@@ -789,70 +938,64 @@ fn oracle_view(signals: AppSignals, seed: Rc<Vec<(String, bool)>>) -> MountResul
             />
             <text-input
                 aria:label="draft"
-                value={signals.draft}
-                on:input={move |next: String| signals.draft.set(next)}
+                value={draft}
+                on:input={move |next: String| draft.set(next)}
             />
             <checkbox
                 aria:label="check"
-                checked={signals.checked}
-                on:change={move |next: bool| signals.checked.set(next)}
+                checked={checked}
+                on:change={move |next: bool| checked.set(next)}
             />
             <button
                 aria:label="inc"
-                on:click={move || signals.counter.set(signals.counter.get() + 1)}
+                on:click={move || counter.set(counter.get() + 1)}
             >"Inc"</button>
             <button
                 aria:label="show"
-                on:click={move || signals.shown.set(!signals.shown.get())}
+                on:click={move || shown.set(!shown.get())}
             >"Show"</button>
             <button
                 aria:label="reset"
                 on:click={move || {
-                    signals.counter.set(0);
-                    signals.draft.set(String::new());
-                    signals.shown.set(true);
+                    counter.set(0);
+                    draft.set(String::new());
+                    shown.set(true);
                 }}
             >"Reset"</button>
             <button
                 aria:label="add"
                 on:click={move || {
-                    let next = signals.seq.get();
-                    signals.seq.set(next + 1);
-                    let _ = Transaction::new()
-                        .write(signals.store.insert(format!("row {next}")))
-                        .finish();
+                    let next = seq.get();
+                    seq.set(next + 1);
+                    store_add.insert(format!("row {next}"));
                 }}
             >"Add"</button>
             <button
                 aria:label="reorder"
                 on:click={move || {
-                    let mut keys = signals.store.keys(Filter::All);
-                    keys.reverse();
-                    let _ = Transaction::new()
-                        .write(signals.store.reorder(&keys))
-                        .finish();
+                    store_reorder.reverse_all();
                 }}
             >"Reorder"</button>
             <button
                 aria:label="filter-all"
                 aria:pressed={all_pressed}
-                on:click={move || signals.filter.set(Filter::All)}
+                on:click={move || filter.set(Filter::All)}
             >"All"</button>
             <button
                 aria:label="filter-active"
                 aria:pressed={active_pressed}
-                on:click={move || signals.filter.set(Filter::Active)}
+                on:click={move || filter.set(Filter::Active)}
             >"Active"</button>
             <button
                 aria:label="filter-done"
                 aria:pressed={done_pressed}
-                on:click={move || signals.filter.set(Filter::Completed)}
+                on:click={move || filter.set(Filter::Completed)}
             >"Done"</button>
             // 增量窗口携带空的 seed 列表，从不点击；参考运行时点击一次，
             // 把参考状态的行灌入自己的 Store。
             <button
                 aria:label="seed"
-                on:click={move || seed_rows(signals.store, &seed)}
+                on:click={move || store_seed.seed(&seed)}
             >"Seed"</button>
             <Show
                 when={shown_branch}
@@ -863,18 +1006,20 @@ fn oracle_view(signals: AppSignals, seed: Rc<Vec<(String, bool)>>) -> MountResul
             <view role="list">
                 <For
                     each={visible}
-                    store={signals.store}
-                    key={|row: &TodoRow| row.id}
+                    store={store}
+                    key={|row: &OracleRow| row.id}
                     // 零行高让 spacer 高度不随总数变化：行带元数据必须自己
                     // 参与可观察变化，否则 total_rows 的变化会被漏掉。
                     row-height={px(0.0)}
                 >
-                    {move |row: RowView<TodoRow>| {
-                        let id = row.key();
+                    {move |row: RowView<OracleRow>| {
+                        let id = row.id();
                         let title = row.get().title.clone();
                         let done_label = format!("done {title}");
                         let remove_label = format!("remove {title}");
-                        let completed = signals.store.completed(id);
+                        let completed = store_item.completed(id);
+                        let store_change = store_item.clone();
+                        let store_remove = store_item.clone();
                         view! {
                             <view role="listitem">
                                 <text>{once(title.clone())}</text>
@@ -882,17 +1027,13 @@ fn oracle_view(signals: AppSignals, seed: Rc<Vec<(String, bool)>>) -> MountResul
                                     aria:label={once(done_label)}
                                     checked={completed}
                                     on:change={move |done: bool| {
-                                        let _ = Transaction::new()
-                                            .write(signals.store.set_completed(id, done))
-                                            .finish();
+                                        store_change.set_completed(id, done);
                                     }}
                                 />
                                 <button
                                     aria:label={once(remove_label)}
                                     on:click={move || {
-                                        let _ = Transaction::new()
-                                            .write(signals.store.remove(id))
-                                            .finish();
+                                        store_remove.remove(id);
                                     }}
                                 >"Remove"</button>
                             </view>
@@ -909,14 +1050,16 @@ fn mount_incremental() -> (Runtime, [WindowCtx; 2]) {
     let signals = app
         .setup(AppSignals::fresh)
         .expect("application setup for the oracle");
+    let main_signals = signals.clone();
+    let side_signals = signals;
     app.declare_windows(move |catalog| {
         let seed_main: Rc<Vec<(String, bool)>> = Rc::new(Vec::new());
         let seed_side = seed_main.clone();
         catalog.window(WindowSpec::new("main").primary(), move |_| {
-            oracle_view(signals, seed_main.clone())
+            oracle_view(main_signals.clone(), seed_main.clone())
         })?;
         catalog.window(WindowSpec::new("side"), move |_| {
-            oracle_view(signals, seed_side.clone())
+            oracle_view(side_signals.clone(), seed_side.clone())
         })?;
         Ok(())
     })
@@ -944,7 +1087,7 @@ fn reference_snapshot(model: &Model) -> Result<PresentationSnapshot, String> {
     );
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("ref").primary(), move |_| {
-            oracle_view(signals, seed.clone())
+            oracle_view(signals.clone(), seed.clone())
         })?;
         Ok(())
     })

@@ -832,7 +832,8 @@ pub struct BindingSlot<T> {
 }
 
 /// 基础槽头（`T = ()`）的固定预算；`last_epoch` 的 8 B 增量见上。
-const _: () = assert!(std::mem::size_of::<BindingSlot<()>>() == 72);
+/// 移除 `FieldKey::todo` 后槽头由 72 B 缩减至 56 B。
+const _: () = assert!(std::mem::size_of::<BindingSlot<()>>() == 56);
 
 impl<T> BindingSlot<T> {
     fn new(

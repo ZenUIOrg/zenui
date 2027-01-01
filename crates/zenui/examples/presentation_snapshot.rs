@@ -7,42 +7,50 @@
 )]
 
 use zenui::prelude::*;
+use zenui_demo::{TodoFilter, TodoRow, TodoStore};
 
 #[component]
 fn Demo() -> MountResult<MountPlan> {
-    let todos = Store::new();
+    let todos = TodoStore::new();
     let draft = signal(String::new());
-    let rows = memo(move || todos.rows(Filter::All));
-    let empty = memo(move || todos.is_empty(Filter::All));
+    let todos_rows = todos.clone();
+    let rows = memo(move || todos_rows.rows(TodoFilter::All));
+    let todos_empty = todos.clone();
+    let empty = memo(move || todos_empty.is_empty(TodoFilter::All));
 
-    let add = move || {
+    let todos_add_submit = todos.clone();
+    let todos_add_click = todos.clone();
+    let add_with = move |store: &TodoStore| {
         let title = draft.with(|text| text.trim().to_owned());
         if title.is_empty() {
             return;
         }
-        let _ = Transaction::new().write(todos.insert(title)).finish();
+        let _ = store.insert(title);
         draft.set(String::new());
     };
+    let todos_for = todos.clone();
+    let todos_item = todos;
 
     view! {
         <view role="main">
-            <form aria:label="Add task" on:submit={move |_event: &mut SubmitEvent| add()}>
+            <form aria:label="Add task" on:submit={move |_event: &mut SubmitEvent| add_with(&todos_add_submit)}>
                 <text-input
                     value={draft}
                     aria:label="Draft"
                     on:input={move |value: String| draft.set(value)}
                 />
-                <button on:click={move || add()}>"Add"</button>
+                <button on:click={move || add_with(&todos_add_click)}>"Add"</button>
             </form>
             <Show when={empty}>
                 <text>"Nothing here yet"</text>
             </Show>
-            <For each={rows} store={todos} key={|row: &TodoRow| row.id}>
+            <For each={rows} store={todos_for} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
                     let todo = row.key();
+                    let title = todos_item.title(row.id()).read_once()?;
                     view! {
                         <text aria:label={once(format!("row {}", todo.raw()))}>
-                            {once(todos.title(todo).read_once()?)}
+                            {once(title)}
                         </text>
                     }
                 }}

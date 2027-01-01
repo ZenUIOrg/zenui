@@ -12,6 +12,8 @@ use zenui_macro::{component, view};
 use zenui_runtime::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 fn mount(root: impl FnOnce() -> MountResult<MountPlan> + 'static) -> Runtime {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(root).expect("mount");
@@ -35,76 +37,78 @@ fn report_runs(app: &mut Runtime) -> String {
 /// 公开 runtime 直接观察。
 #[component]
 fn QuarantineHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
-    let a_key = signal(None::<TodoId>);
-    let b_key = signal(None::<TodoId>);
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let a_key = signal(None::<RowId>);
+    let b_key = signal(None::<RowId>);
     let runs = Rc::new(Cell::new(0u32));
     let report = signal(String::from("runs 0"));
     let report_runs = Rc::clone(&runs);
+    let seed_store = store.clone();
+    let del_a_store = store.clone();
+    let del_both_store = store.clone();
+    let break_store = store.clone();
+    let rename_store = store.clone();
+    let heal_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish()?;
-                let keys = store.keys(Filter::All);
-                a_key.set(Some(keys[0]));
-                b_key.set(Some(keys[1]));
+                let inserted = seed_store.insert_batch(["A".to_owned(), "B".to_owned()])?;
+                a_key.set(Some(inserted[0].1));
+                b_key.set(Some(inserted[1].1));
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="delete-a" on:click={move || -> Result<(), WriteError> {
                 if let Some(key) = a_key.get() {
-                    Transaction::new().write(store.remove(key)).finish()?;
+                    del_a_store.remove(key)?;
                 }
                 Ok(())
             }}>"DeleteA"</button>
             <button aria:label="delete-both" on:click={move || -> Result<(), WriteError> {
                 // 两个独立事务：PendingChanges 必须累计到 flush 结束。
                 if let Some(key) = a_key.get() {
-                    Transaction::new().write(store.remove(key)).finish()?;
+                    del_both_store.remove(key)?;
                 }
                 if let Some(key) = b_key.get() {
-                    Transaction::new().write(store.remove(key)).finish()?;
+                    del_both_store.remove(key)?;
                 }
                 Ok(())
             }}>"DeleteBoth"</button>
             <button aria:label="break" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
                 if let Some(key) = a_key.get() {
-                    transaction = transaction.write(store.remove(key));
+                    break_store.remove(key)?;
                 }
                 // "fresh" 会先成功挂载，"boom" 随后失败：拟议窗口必须把已经
                 // 挂载成功的 fresh 行与资源一并回滚。
-                transaction
-                    .write(store.insert("fresh"))
-                    .write(store.insert("boom"))
-                    .finish()
+                break_store.insert_batch(["fresh".to_owned(), "boom".to_owned()])?;
+                Ok(())
             }}>"Break"</button>
             <button aria:label="rename-b" on:click={move || -> Result<(), WriteError> {
                 if let Some(key) = b_key.get() {
-                    Transaction::new().write(store.set_title(key, "B2")).finish()?;
+                    rename_store.set_title(key, "B2")?;
                 }
                 Ok(())
             }}>"RenameB"</button>
             <button aria:label="heal" on:click={move || -> Result<(), WriteError> {
-                let broken: Vec<TodoId> = store
-                    .keys(Filter::All)
+                let broken: Vec<RowId> = heal_store
+                    .ids()
                     .into_iter()
-                    .filter(|key| {
+                    .filter(|row| {
                         matches!(
-                            store.title(*key).read_once().ok().as_deref(),
+                            heal_store.title(*row).read_once().ok().as_deref(),
                             Some("boom" | "fresh")
                         )
                     })
                     .collect();
-                let mut transaction = Transaction::new();
-                for key in broken {
-                    transaction = transaction.write(store.remove(key));
+                for row in broken {
+                    heal_store.remove(row)?;
                 }
-                transaction.finish()
+                Ok(())
             }}>"Heal"</button>
             <button aria:label="report" on:click={move || {
                 report.set(format!("runs {}", report_runs.get()));
@@ -112,14 +116,15 @@ fn QuarantineHost() -> MountResult<MountPlan> {
             <text>{report}</text>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
-                    let id = row.key();
+                    let id = row.id();
                     let title = row.get().title.clone();
                     let counter = Rc::clone(&runs);
+                    let memo_store = row_store.clone();
                     let label = memo(move || {
                         counter.set(counter.get() + 1);
-                        match store.title(id).get() {
+                        match memo_store.title(id).get() {
                             Ok(title) => format!("memo {title}"),
-                            Err(FieldError::Missing(_)) => String::from("memo gone"),
+                            Err(FieldError::MissingRow(_)) => String::from("memo gone"),
                             Err(other) => panic!("unexpected field error: {other}"),
                         }
                     });
@@ -240,23 +245,25 @@ fn pending_changes_accumulate_every_commit_until_the_flush_completes() {
 /// quarantine。
 #[component]
 fn SettlementCommitHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let disable = signal(false);
     let disabled = memo(move || disable.get());
-    let x_key = signal(None::<TodoId>);
+    let x_key = signal(None::<RowId>);
     let runs = Rc::new(Cell::new(0u32));
     let report = signal(String::from("runs 0"));
     let report_runs = Rc::clone(&runs);
+    let seed_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("X"))
-                    .finish()?;
-                x_key.set(store.keys(Filter::All).get(1).copied());
+                let inserted = seed_store.insert_batch(["A".to_owned(), "X".to_owned()])?;
+                x_key.set(Some(inserted[1].1));
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="disable" on:click={move || disable.set(true)}>"Disable"</button>
@@ -266,15 +273,17 @@ fn SettlementCommitHost() -> MountResult<MountPlan> {
             <text>{report}</text>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
-                    let id = row.key();
+                    let id = row.id();
                     let title = row.get().title.clone();
                     let is_a = title == "A";
                     let counter = Rc::clone(&runs);
+                    let memo_store = row_store.clone();
+                    let blur_store = row_store.clone();
                     let label = memo(move || {
                         counter.set(counter.get() + 1);
-                        match store.title(id).get() {
+                        match memo_store.title(id).get() {
                             Ok(title) => format!("memo {title}"),
-                            Err(FieldError::Missing(_)) => String::from("memo gone"),
+                            Err(FieldError::MissingRow(_)) => String::from("memo gone"),
                             Err(other) => panic!("unexpected field error: {other}"),
                         }
                     });
@@ -285,11 +294,10 @@ fn SettlementCommitHost() -> MountResult<MountPlan> {
                             disabled={row_disabled}
                             on:blur={move |_event: BlurEvent| {
                                 if let Some(key) = x_key.get()
-                                    && store.row_id(key).is_some()
+                                    && blur_store.row_store().get(key).is_some()
                                 {
-                                    Transaction::new()
-                                        .write(store.remove(key))
-                                        .finish()
+                                    blur_store
+                                        .remove(key)
                                         .expect("delete X from the settlement blur");
                                 }
                             }}
@@ -364,16 +372,21 @@ fn show_mounts_the_branch_with_the_value_written_in_the_same_turn() {
 
 #[component]
 fn SameTurnForHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let label = signal(String::from("before"));
     let shown = memo(move || format!("shown {}", label.get()));
+    let go_store = store.clone();
 
     view! {
         <view>
             <button aria:label="go" on:click={move || -> Result<(), WriteError> {
                 label.set(String::from("after"));
-                Transaction::new().write(store.insert("A")).finish()
+                go_store.insert("A")?;
+                Ok(())
             }}>"Go"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |_row: RowView<TodoRow>| view! { <text>{shown}</text> }}
@@ -398,33 +411,38 @@ fn for_mounts_rows_with_the_value_written_in_the_same_turn() {
 /// 组件级 memo 只被隔离行上的绑定消费时也不能结算；行 memo 的上游依赖同理。
 #[component]
 fn DeepQuarantineHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
-    let a_key = signal(None::<TodoId>);
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let a_key = signal(None::<RowId>);
     let outer_runs = Rc::new(Cell::new(0u32));
     let inner_runs = Rc::new(Cell::new(0u32));
     let label_runs = Rc::new(Cell::new(0u32));
     let report = signal(String::from("runs 0 0 0"));
 
     let outer_count = Rc::clone(&outer_runs);
+    let outer_store = store.clone();
     let outer = memo(move || {
         outer_count.set(outer_count.get() + 1);
         match a_key.get() {
-            Some(key) => match store.title(key).get() {
+            Some(key) => match outer_store.title(key).get() {
                 Ok(title) => format!("outer {title}"),
-                Err(FieldError::Missing(_)) => String::from("outer gone"),
+                Err(FieldError::MissingRow(_)) => String::from("outer gone"),
                 Err(other) => panic!("unexpected field error: {other}"),
             },
             None => String::from("outer idle"),
         }
     });
     let inner_count = Rc::clone(&inner_runs);
+    let inner_store = store.clone();
     let inner = memo(move || {
         inner_count.set(inner_count.get() + 1);
         match a_key.get() {
-            Some(key) => match store.title(key).get() {
+            Some(key) => match inner_store.title(key).get() {
                 Ok(title) => format!("inner {title}"),
-                Err(FieldError::Missing(_)) => String::from("inner gone"),
+                Err(FieldError::MissingRow(_)) => String::from("inner gone"),
                 Err(other) => panic!("unexpected field error: {other}"),
             },
             None => String::from("inner idle"),
@@ -434,17 +452,19 @@ fn DeepQuarantineHost() -> MountResult<MountPlan> {
     let outer_report = Rc::clone(&outer_runs);
     let inner_report = Rc::clone(&inner_runs);
     let label_report = Rc::clone(&label_runs);
+    let seed_store = store.clone();
+    let del_store = store.clone();
 
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("A")).finish()?;
-                a_key.set(store.keys(Filter::All).first().copied());
+                let (_todo, row) = seed_store.insert("A")?;
+                a_key.set(Some(row));
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="delete-a" on:click={move || -> Result<(), WriteError> {
                 if let Some(key) = a_key.get() {
-                    Transaction::new().write(store.remove(key)).finish()?;
+                    del_store.remove(key)?;
                 }
                 Ok(())
             }}>"DeleteA"</button>
@@ -490,26 +510,29 @@ fn quarantine_prunes_row_bindings_and_their_upstream_memos() {
 /// 过滤移出：行仍存活但离开投影，也必须在本轮 memo 求值前进入隔离。
 #[component]
 fn FilterLeaveHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::Active));
-    let a_key = signal(None::<TodoId>);
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::Active))
+    };
+    let a_key = signal(None::<RowId>);
     let runs = Rc::new(Cell::new(0u32));
     let report = signal(String::from("runs 0"));
     let report_runs = Rc::clone(&runs);
+    let seed_store = store.clone();
+    let complete_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish()?;
-                a_key.set(store.keys(Filter::All).first().copied());
+                let inserted = seed_store.insert_batch(["A".to_owned(), "B".to_owned()])?;
+                a_key.set(Some(inserted[0].1));
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="complete-a" on:click={move || -> Result<(), WriteError> {
                 if let Some(key) = a_key.get() {
-                    Transaction::new().write(store.set_completed(key, true)).finish()?;
+                    complete_store.set_completed(key, true)?;
                 }
                 Ok(())
             }}>"CompleteA"</button>
@@ -519,13 +542,14 @@ fn FilterLeaveHost() -> MountResult<MountPlan> {
             <text>{report}</text>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
-                    let id = row.key();
+                    let id = row.id();
                     let counter = Rc::clone(&runs);
+                    let memo_store = row_store.clone();
                     let label = memo(move || {
                         counter.set(counter.get() + 1);
-                        match store.completed(id).get() {
+                        match memo_store.completed(id).get() {
                             Ok(done) => format!("done {done}"),
-                            Err(FieldError::Missing(_)) => String::from("gone"),
+                            Err(FieldError::MissingRow(_)) => String::from("gone"),
                             Err(other) => panic!("unexpected field error: {other}"),
                         }
                     });
@@ -1064,30 +1088,36 @@ fn a_commit_from_inside_the_structural_pass_is_rejected() {
 /// `src/runtime.rs` 的 `field_attempt_tests` 直接注入提交日志的单元用例固定。
 #[component]
 fn TodoRetryQuarantineHost(armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
-    let key = signal(None::<TodoId>);
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let key = signal(None::<RowId>);
     let tick = signal(0u32);
     let runs = Rc::new(Cell::new(0u32));
     let report = signal(String::from("runs 0"));
     let report_runs = Rc::clone(&runs);
     let row_runs = Rc::clone(&runs);
     let factory_armed = Rc::clone(&armed);
+    let seed_store = store.clone();
+    let break_store = store.clone();
 
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("A")).finish()?;
-                key.set(store.keys(Filter::All).first().copied());
+                let (_todo, row) = seed_store.insert("A")?;
+                key.set(Some(row));
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="break" on:click={move || -> Result<(), WriteError> {
                 if let Some(id) = key.get() {
-                    Transaction::new().write(store.remove(id)).finish()?;
+                    break_store.remove(id)?;
                 }
                 // fresh 行的 factory 只在结构阶段运行：插入与删除必须同 turn。
                 armed.set(true);
-                Transaction::new().write(store.insert("boom")).finish()
+                break_store.insert("boom")?;
+                Ok(())
             }}>"Break"</button>
             <button aria:label="retry" on:click={move || tick.set(tick.get() + 1)}>"Retry"</button>
             <button aria:label="report" on:click={move || {

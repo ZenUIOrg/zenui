@@ -76,10 +76,7 @@ pub use signal::{
     Memo, MemoCompute, Once, ReactiveValue, Signal, memo, memo_in, on_cleanup, once, signal,
     signal_in,
 };
-pub use store::{
-    Field, FieldError, RowField, RowStoreField, Store, TodoId, TodoRow, Transaction, WriteError,
-    WriteOp,
-};
+pub use store::{Field, FieldError, RowField, RowStoreField, RowStoreQuery, WriteError};
 pub use task::{DeliveryReport, Task, TaskError, TaskScope, TaskStatus, TaskToken};
 pub use tray::{TrayError, TraySpec};
 pub use window::{
@@ -136,20 +133,20 @@ pub mod prelude {
         Once, Owner, Phase, Point, PointerButtons, PointerEvent, PointerEventKind, PointerInput,
         PointerSettings, PointerType, PreparedDeadlines, ReactiveError, ReactiveValue, Read,
         ReadFault, ReadValue, Rect, RefreshReport, ResetEvent, ResizeEvent, RowField,
-        RowStoreField, RowView, RowWindow, Runtime, RuntimeClock, ScheduleQuery, ScrollEvent,
-        ScrollRequest, ScrollRequestKind, SelectionChangeEvent, SessionCtx, SessionError,
-        SessionPolicy, SetSelector, ShortcutError, ShortcutKey, Signal, StorageReport, Store,
-        Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken, TextKeyHint,
-        TextMenuCommand, TextPressHint, TodoId, TodoRow, Transaction, TrayError, TraySpec,
-        TurnBudget, TurnError, TurnOutcome, TurnReport, WheelDelta, WheelEvent, WheelInput,
-        WindowCatalog, WindowCtx, WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget,
-        WriteError, WriteOp, bitset_selector, element_ref, element_ref_in, hash_set_selector,
-        key_selector, memo, memo_in, mount_cx, on_cleanup, once, set_selector, signal, signal_in,
+        RowStoreField, RowStoreQuery, RowView, RowWindow, Runtime, RuntimeClock, ScheduleQuery,
+        ScrollEvent, ScrollRequest, ScrollRequestKind, SelectionChangeEvent, SessionCtx,
+        SessionError, SessionPolicy, SetSelector, ShortcutError, ShortcutKey, Signal,
+        StorageReport, Submenu, SubmitEvent, Task, TaskError, TaskScope, TaskStatus, TaskToken,
+        TextKeyHint, TextMenuCommand, TextPressHint, TrayError, TraySpec, TurnBudget, TurnError,
+        TurnOutcome, TurnReport, WheelDelta, WheelEvent, WheelInput, WindowCatalog, WindowCtx,
+        WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget, WriteError, bitset_selector,
+        element_ref, element_ref_in, hash_set_selector, key_selector, memo, memo_in, mount_cx,
+        on_cleanup, once, set_selector, signal, signal_in,
     };
     #[cfg(test)]
     pub use crate::{component, view};
+    pub use zenui_core::PanicInfo;
     pub use zenui_core::model::{Row, RowId, RowKey, RowSet, Store as RowStore};
-    pub use zenui_core::{Filter, PanicInfo};
     pub use zenui_presentation::{
         Appearance, NodeId, NodeStatus, PresentationDelta, PresentationKey, PresentationSnapshot,
         PresentationUpdate, SnapshotAction, SnapshotActions, SnapshotAttr, SnapshotElement,

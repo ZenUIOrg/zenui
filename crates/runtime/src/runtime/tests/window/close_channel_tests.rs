@@ -12,7 +12,7 @@ fn seed_stale_channels(app: &Runtime) {
         phase: Phase::Memo,
     });
     state.write_error = Some(WriteError::Context {
-        operation: "Transaction::finish",
+        operation: "RowStore::insert",
         phase: Phase::Memo,
     });
     state.creation_error = Some(CreationError::NoOwner {

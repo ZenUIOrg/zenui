@@ -1,11 +1,12 @@
 #![allow(unused_braces)]
 
 use crate::prelude::*;
+use crate::runtime::tests::todo_fixture::{TodoFilter, TodoRow, TodoStore};
 use crate::runtime::*;
 
 /// 一行一个组件、一个元素与一个 click handler：覆盖元素、组件与事件槽位。
 #[component]
-fn RecycledRow(id: TodoId, store: Store) -> MountResult<MountPlan> {
+fn RecycledRow(id: RowId, store: TodoStore) -> MountResult<MountPlan> {
     let title = store.title(id).read_once()?;
     let label = format!("Row {title}");
     view! {
@@ -16,22 +17,28 @@ fn RecycledRow(id: TodoId, store: Store) -> MountResult<MountPlan> {
 }
 
 #[component]
-fn RecycledList(store: Store) -> MountResult<MountPlan> {
-    let rows = memo(move || store.rows(Filter::All));
-    let seed = move || {
-        let mut transaction = Transaction::new();
-        for index in 0..200 {
-            transaction = transaction.write(store.insert(format!("r{index}")));
-        }
-        transaction.finish().expect("seed the rows");
+fn RecycledList(store: TodoStore) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
     };
+    let seed_store = store.clone();
+    let seed = move || {
+        seed_store
+            .insert_batch((0..200).map(|index| format!("r{index}")))
+            .expect("seed the rows");
+    };
+    let row_store = store.clone();
     view! {
         <view role="main">
             <button aria:label="Seed" on:click={move || seed()}>"Seed"</button>
             <view class="gap-0">
                 <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
-                    {move |row: RowView<TodoRow>| view! {
-                        <RecycledRow id={row.key()} store={store} />
+                    {move |row: RowView<TodoRow>| {
+                        let store = row_store.clone();
+                        view! {
+                            <RecycledRow id={row.id()} store={store} />
+                        }
                     }}
                 </For>
             </view>
@@ -41,11 +48,14 @@ fn RecycledList(store: Store) -> MountResult<MountPlan> {
 
 fn fixture() -> (Runtime, WindowCtx, u64) {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new("main").primary().sized(900, 700),
-            move |_| view! { <RecycledList store={store} /> },
+            move |_| {
+                let store = store.clone();
+                view! { <RecycledList store={store} /> }
+            },
         )
     })
     .expect("declare the window");

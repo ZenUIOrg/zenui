@@ -7,6 +7,7 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui_demo::{TodoFilter, TodoRow, TodoStore};
 use zenui_render::{InteractionPaths, Scene, SceneEnv, ScrollOffset, Viewport};
 
 const ROWS: usize = 10_000;
@@ -14,16 +15,17 @@ const ROW_HEIGHT: f32 = 20.0;
 const LIST_HEIGHT: f32 = 320.0;
 
 #[component]
-fn ProbeList(store: Store) -> MountResult<MountPlan> {
-    let visible = memo(move || store.rows(Filter::All));
+fn ProbeList(store: TodoStore) -> MountResult<MountPlan> {
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || {
-                let mut transaction = Transaction::new();
-                for index in 0..ROWS {
-                    transaction = transaction.write(store.insert(format!("row {index:05}")));
-                }
-                let _ = transaction.finish();
+                let _ = seed_store.insert_batch((0..ROWS).map(|index| format!("row {index:05}")));
             }}>"Seed"</button>
             <view
                 aria:label="outer"
@@ -43,7 +45,7 @@ fn ProbeList(store: Store) -> MountResult<MountPlan> {
                             row-height={px(ROW_HEIGHT)}
                         >
                             {move |row: RowView<TodoRow>| {
-                                let title = store.title(row.key()).read_once()?;
+                                let title = row_store.title(row.id()).read_once()?;
                                 view! {
                                     <view style:height={once(px(ROW_HEIGHT))}>
                                         <text>{once(title)}</text>
@@ -62,9 +64,12 @@ fn ProbeList(store: Store) -> MountResult<MountPlan> {
 
 fn main() {
     let mut app = Runtime::new();
-    let store = app.setup(Store::new).expect("the probe store");
+    let store = app.setup(TodoStore::new).expect("the probe store");
     let window = app
-        .open_window("probe", move |_| view! { <ProbeList store={store} /> })
+        .open_window("probe", move |_| {
+            let store = store.clone();
+            view! { <ProbeList store={store} /> }
+        })
         .expect("open the probe window");
     app.click_label("seed").expect("seed ten thousand rows");
     let snapshot = app.presentation_of(window).expect("the published snapshot");

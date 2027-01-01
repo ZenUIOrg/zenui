@@ -1,7 +1,6 @@
 use std::fmt;
 use std::rc::Rc;
 
-use zenui_core::RowKey;
 use zenui_core::model::{FieldId, RowId, RowSet, StoreId};
 
 use crate::{AttrValue, FieldError};
@@ -65,9 +64,7 @@ pub struct SourceRef {
 /// 行字段的来源身份。
 ///
 /// 身份是 `StoreId + RowId + FieldId`，RowId 自带代际：删除后以同一业务键
-/// 重建行会产生新的 RowId，旧句柄读不到新行。`todo` 由 Todo Store 的行
-/// 身份推导，只用于行删除后保留 `FieldError::Missing` 诊断；非 Todo Store
-/// 恒为 `None`，同一存活行经 `Store` 或行视图得到的键因此相同。
+/// 重建行会产生新的 RowId，旧句柄读不到新行。
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct FieldKey {
@@ -75,23 +72,15 @@ pub struct FieldKey {
     pub store: StoreId,
     pub row: Option<RowId>,
     pub field: FieldId,
-    pub todo: Option<RowKey>,
 }
 
 impl FieldKey {
-    pub const fn new(
-        runtime: u32,
-        store: StoreId,
-        row: Option<RowId>,
-        field: FieldId,
-        todo: Option<RowKey>,
-    ) -> Self {
+    pub const fn new(runtime: u32, store: StoreId, row: Option<RowId>, field: FieldId) -> Self {
         Self {
             runtime,
             store,
             row,
             field,
-            todo,
         }
     }
 }

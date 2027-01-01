@@ -15,36 +15,44 @@ use zenui_runtime::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilde
 use zenui_runtime::prelude::*;
 use zenui_runtime::view::PlanNode;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 // ---- staging 作用域覆盖 factory 返回计划中的延迟用户代码 ----
 
 #[component]
 fn NestedRowFactoryHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
     let probe = signal(0_u32);
+    let seed_store = store.clone();
+    let grow_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("c")).finish()
+                grow_store.insert("c")?;
+                Ok(())
             }}>"grow"</button>
             <button aria:label="probe" on:click={move || probe.set(probe.get() + 1)}>"probe"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
                     // 行 factory 本身不写；写入发生在 mount_plan 执行
                     // Children 闭包时，也就是工厂检查点之后。
+                    let child_store = row_store.clone();
                     let children = Children::from(move || {
                         if armed.get() {
-                            let first = store.keys(Filter::All)[0];
-                            let _ = Transaction::new().write(store.remove(first)).finish();
+                            let first = child_store.ids()[0];
+                            let _ = child_store.remove(first);
                         }
                         view! { <text>{once(row.key().raw().to_string())}</text> }
                     });
@@ -101,28 +109,29 @@ fn a_nested_children_factory_write_in_a_for_row_is_rejected_before_publication()
 
 #[component]
 fn NestedShowFactoryHost() -> MountResult<MountPlan> {
-    let store = Store::new();
+    let store = TodoStore::new();
     let open = signal(false);
     let armed = signal(false);
+    let branch_store = store.clone();
     let branch: ChildrenFactory = ChildrenFactory::from(move || {
         // Show 分支 factory 返回可重复调用的 `ChildrenFactory` 节点；写入
         // 同样发生在 mount_plan 展开时，即分支 factory 返回之后。
+        let child_store = branch_store.clone();
         let children: ChildrenFactory = ChildrenFactory::from(move || {
             if armed.get() {
-                let first = store.keys(Filter::All)[0];
-                let _ = Transaction::new().write(store.remove(first)).finish();
+                let first = child_store.ids()[0];
+                let _ = child_store.remove(first);
             }
             view! { <text>"branch"</text> }
         });
         Ok(MountPlan::new(vec![PlanNode::Factory(children)]))
     });
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
@@ -182,36 +191,42 @@ fn ShowSlot(when: Memo<bool>, branch: ChildrenFactory) -> MountResult<MountPlan>
 }
 
 #[component]
-fn IgnoredSetupWriter(store: Store, armed: Signal<bool>) -> MountResult<MountPlan> {
+fn IgnoredSetupWriter(store: TodoStore, armed: Signal<bool>) -> MountResult<MountPlan> {
     if armed.get() {
         // 被忽略的写入拒绝：不能等下一次无关 flush 才补报。
-        let _ = Transaction::new().write(store.insert("nested")).finish();
+        let _ = store.insert("nested");
     }
     view! { <text>"nested"</text> }
 }
 
 #[component]
 fn SetupWriteRowHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
     let probe = signal(0_u32);
+    let seed_store = store.clone();
+    let grow_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("c")).finish()
+                grow_store.insert("c")?;
+                Ok(())
             }}>"grow"</button>
             <button aria:label="probe" on:click={move || probe.set(probe.get() + 1)}>"probe"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    let store = row_store.clone();
                     view! {
                         <view>
                             <IgnoredSetupWriter store={store} armed={armed} />
@@ -239,7 +254,7 @@ fn a_nested_component_setup_write_in_a_for_row_is_a_structure_write() {
     assert_eq!(
         report.errors(),
         [TurnError::StructureWriteRejected],
-        "an ignored Transaction::finish from nested setup during staging is a structure write"
+        "an ignored RowStore write from nested setup during staging is a structure write"
     );
     assert_eq!(app.for_items().len(), 2, "the fresh row is not published");
     assert!(
@@ -268,20 +283,21 @@ fn a_nested_component_setup_write_in_a_for_row_is_a_structure_write() {
 }
 
 #[component]
-fn PropagatingSetupWriter(store: Store, armed: Signal<bool>) -> MountResult<MountPlan> {
+fn PropagatingSetupWriter(store: TodoStore, armed: Signal<bool>) -> MountResult<MountPlan> {
     if armed.get() {
         // `?` 传播的写入错误仍必须按结构写入报告，而不是 Reactive(Write)。
-        Transaction::new().write(store.insert("nested")).finish()?;
+        store.insert("nested").map_err(WriteError::from)?;
     }
     view! { <text>"branch-nested"</text> }
 }
 
 #[component]
 fn SetupWriteShowHost() -> MountResult<MountPlan> {
-    let store = Store::new();
+    let store = TodoStore::new();
     let open = signal(false);
     let armed = signal(false);
     let branch: ChildrenFactory = ChildrenFactory::from(move || {
+        let store = store.clone();
         view! { <PropagatingSetupWriter store={store} armed={armed} /> }
     });
     view! {
@@ -456,25 +472,31 @@ fn ResidualWindowBomb(message: &'static str) -> MountResult<MountPlan> {
 /// 错误（2）。同树的 Show factory 在同一次刷新里失败。
 #[component]
 fn ResidualRowTree(
-    store: Store,
+    store: TodoStore,
     mode: u8,
     open: Signal<bool>,
     message: &'static str,
 ) -> MountResult<MountPlan> {
-    let rows = memo(move || store.rows(Filter::All));
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let when = memo(move || open.get());
     let sink = signal(0_i32);
+    let open_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button
                 aria:label="open"
                 on:click={move || {
                     open.set(true);
-                    let _ = Transaction::new().write(store.insert("lazy")).finish();
+                    let _ = open_store.insert("lazy");
                 }}
             >"Open"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |_row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    let memo_store = row_store.clone();
                     let probe = memo(move || {
                         match mode {
                             1 => {
@@ -484,10 +506,8 @@ fn ResidualRowTree(
                                 let _rejected = signal(1_u32);
                             }
                             _ => {
-                                // Memo 阶段的 Todo 事务被拒绝，记录 Write 错误。
-                                let _ = Transaction::new()
-                                    .write(store.insert("ghost"))
-                                    .finish();
+                                // Memo 阶段的 RowStore 写入被拒绝，记录 Write 错误。
+                                let _ = memo_store.insert("ghost");
                             }
                         }
                         String::from("lazy")
@@ -511,15 +531,19 @@ fn ResidualRowTree(
 fn a_public_turn_reports_every_failing_trees_residual_channels_in_tree_order() {
     let mut app = Runtime::with_clock(FakeClock::new());
     let (store, open) = app
-        .setup(|| (Store::new(), signal(false)))
+        .setup(|| (TodoStore::new(), signal(false)))
         .expect("application setup");
     app.declare_windows(move |catalog| {
+        let left_store = store.clone();
+        let right_store = store.clone();
         catalog.window(WindowSpec::new("left").primary(), move |_| {
+            let store = left_store.clone();
             view! {
                 <ResidualRowTree store={store} mode={1_u8} open={open} message="left boom" />
             }
         })?;
         catalog.window(WindowSpec::new("right"), move |_| {
+            let store = right_store.clone();
             view! {
                 <ResidualRowTree store={store} mode={2_u8} open={open} message="right boom" />
             }
@@ -543,7 +567,7 @@ fn a_public_turn_reports_every_failing_trees_residual_channels_in_tree_order() {
             }),
             TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
             TurnError::Reactive(ReactiveError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Memo,
             })),
             TurnError::FactoryFailed(MountError::Component("right boom")),
@@ -941,18 +965,25 @@ fn a_key_selector_write_does_not_leak_a_structure_marker_between_public_refreshe
 
 #[component]
 fn ForMountPlanErrorHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
+    let seed_store = store.clone();
+    let grow_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("a")).finish()
+                seed_store.insert("a")?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("b")).finish()
+                grow_store.insert("b")?;
+                Ok(())
             }}>"grow"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
@@ -1083,18 +1114,25 @@ fn NestedPlanError(armed: Signal<bool>) -> MountResult<MountPlan> {
 
 #[component]
 fn ComponentMountPlanErrorHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
+    let seed_store = store.clone();
+    let grow_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("a")).finish()
+                seed_store.insert("a")?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("b")).finish()
+                grow_store.insert("b")?;
+                Ok(())
             }}>"grow"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
@@ -1245,17 +1283,18 @@ fn an_input_handler_panic_keeps_the_first_flush_failure_and_the_other_trees() {
 
 #[component]
 fn WindowedMemoFault() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(true);
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
@@ -1342,22 +1381,27 @@ fn a_row_window_turn_reports_its_binding_faults() {
 
 #[component]
 fn ReadOnlyTransactionRowHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
     let gate = signal(0_u32);
+    let seed_store = store.clone();
+    let grow_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("c")).finish()
+                grow_store.insert("c")?;
+                Ok(())
             }}>"grow"</button>
             <button aria:label="probe" on:click={move || gate.set(gate.get() + 1)}>"probe"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
@@ -1366,9 +1410,9 @@ fn ReadOnlyTransactionRowHost() -> MountResult<MountPlan> {
                     // 写入时机限制，不能让被拒绝的写入以事后 Context/Write
                     // 错误出现并放过已经构造好的新行。
                     if armed.get() && row.get().title == "c" {
-                        let first = store.keys(Filter::All)[0];
+                        let first = row_store.ids()[0];
                         gate.with(|_| {
-                            let _ = Transaction::new().write(store.remove(first)).finish();
+                            let _ = row_store.remove(first);
                         });
                     }
                     view! { <text>{once(row.key().raw().to_string())}</text> }
@@ -1439,23 +1483,27 @@ fn a_read_only_transaction_write_in_a_for_row_factory_is_a_structure_write() {
 
 #[component]
 fn ReadOnlySignalRowHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
     let gate = signal(0_u32);
     let gate_text = memo(move || format!("gate={}", gate.get()));
+    let seed_store = store.clone();
+    let grow_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("c")).finish()
+                grow_store.insert("c")?;
+                Ok(())
             }}>"grow"</button>
             <button aria:label="probe" on:click={move || gate.set(gate.get() + 1)}>"probe"</button>
             <text aria:label="gate">{gate_text}</text>
@@ -1530,21 +1578,24 @@ fn a_read_only_signal_write_in_a_for_row_factory_is_a_structure_write() {
 
 #[component]
 fn ConsecutiveWindowedMemoFault() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
+    let seed_store = store.clone();
+    let store_a = store.clone();
+    let store_b = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+            <For each={rows} store={store_a} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
                     let index = row.get().title[1..].parse::<usize>().unwrap_or(0);
                     let when = memo(move || {
@@ -1562,7 +1613,7 @@ fn ConsecutiveWindowedMemoFault() -> MountResult<MountPlan> {
                     }
                 }}
             </For>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+            <For each={rows} store={store_b} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
                     let index = row.get().title[1..].parse::<usize>().unwrap_or(0);
                     let when = memo(move || {

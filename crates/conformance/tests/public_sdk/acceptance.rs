@@ -9,7 +9,48 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use zenui::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder, StoreError};
 use zenui::prelude::*;
+
+#[derive(Clone, Debug)]
+struct Item {
+    id: u64,
+    title: String,
+}
+
+impl Row for Item {
+    type Key = u64;
+
+    fn key(&self) -> u64 {
+        self.id
+    }
+}
+
+const ITEM_TITLE: FieldId = FieldId::new(0);
+const ALL_ITEMS: FilterId = FilterId::new(0);
+
+struct AllItems;
+impl FilterSpec<Item> for AllItems {
+    fn id(&self) -> FilterId {
+        ALL_ITEMS
+    }
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+    fn matches(&self, _row: &Item) -> bool {
+        true
+    }
+}
+
+fn new_item_store() -> RowStore<Item> {
+    RowStore::new(
+        SchemaBuilder::new()
+            .field(FieldDef::comparing(ITEM_TITLE, |row: &Item| &row.title))
+            .filter(AllItems)
+            .build()
+            .expect("item schema"),
+    )
+}
 
 fn mount(root: impl FnOnce() -> MountResult<MountPlan> + 'static) -> Runtime {
     let mut app = Runtime::with_clock(FakeClock::new());
@@ -82,17 +123,21 @@ fn show_and_children_factories_stay_deferred_and_repeatable() {
 fn illegal_context_writes_fail_before_state_changes_and_recover() {
     #[component]
     fn Probe() -> MountResult<MountPlan> {
-        let store = Store::new();
+        let store = new_item_store();
         let value = signal(0);
         let shown = memo(move || format!("v={}", value.get()));
-        let row_count = memo(move || store.rows(Filter::All).len());
+        let store_count = store.clone();
+        let row_count = memo(move || store_count.watch_rows(ALL_ITEMS).expect("all").len());
         let rows = memo(move || format!("n={}", row_count.get()));
         let bad_signal = memo(move || {
             value.set(99);
             0
         });
         let bad_model = memo(move || {
-            let _ = Transaction::new().write(store.insert("ghost")).finish();
+            let _ = store.insert(Item {
+                id: 1,
+                title: String::from("ghost"),
+            });
             0
         });
 
@@ -140,7 +185,7 @@ fn illegal_context_writes_fail_before_state_changes_and_recover() {
         report.errors(),
         [TurnError::Reactive(ReactiveError::Write(
             WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 ..
             }
         ))]
@@ -158,28 +203,30 @@ fn illegal_context_writes_fail_before_state_changes_and_recover() {
 fn duplicate_for_keys_fail_before_publication() {
     #[component]
     fn BadList() -> MountResult<MountPlan> {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = new_item_store();
+        let store_rows = store.clone();
+        let rows = memo(move || store_rows.watch_rows(ALL_ITEMS).expect("all"));
+        let store_seed = store.clone();
         let first = Cell::new(None);
 
         view! {
             <view>
                 <button on:click={move || {
-                    let _ = Transaction::new().write(store.insert("A")).finish();
-                    let _ = Transaction::new().write(store.insert("B")).finish();
+                    let _ = store_seed.insert(Item { id: 1, title: String::from("A") });
+                    let _ = store_seed.insert(Item { id: 2, title: String::from("B") });
                 }}>"Seed"</button>
                 <For
                     each={rows}
                     store={store}
-                    key={move |row: &TodoRow| {
+                    key={move |row: &Item| {
                         if first.get().is_none() {
                             first.set(Some(row.id));
                         }
                         first.get().expect("a first key")
                     }}
                 >
-                    {move |row: RowView<TodoRow>| view! {
-                        <text>{once(row.key().raw().to_string())}</text>
+                    {move |row: RowView<Item>| view! {
+                        <text>{once(row.key().to_string())}</text>
                     }}
                 </For>
             </view>
@@ -267,22 +314,34 @@ fn a_handle_cannot_cross_runtimes() {
 }
 
 #[test]
-fn a_store_cannot_write_across_runtimes() {
+fn a_field_handle_cannot_read_across_runtimes() {
     #[component]
-    fn LeakStore(slot: Rc<RefCell<Option<Store>>>) -> MountResult<MountPlan> {
-        *slot.borrow_mut() = Some(Store::new());
+    fn LeakField(
+        store: RowStore<Item>,
+        row_id: RowId,
+        slot: Rc<RefCell<Option<Field<String>>>>,
+    ) -> MountResult<MountPlan> {
+        *slot.borrow_mut() = Some(store.field::<String>(row_id, ITEM_TITLE));
         view! { <text>"leak"</text> }
     }
 
+    let store = new_item_store();
+    let (row_id, _) = store
+        .insert(Item {
+            id: 1,
+            title: String::from("x"),
+        })
+        .expect("seed");
     let slot = Rc::new(RefCell::new(None));
     let mut first = Runtime::with_clock(FakeClock::new());
     first
         .mount({
             let slot = slot.clone();
-            move || view! { <LeakStore slot={slot} /> }
+            let store = store.clone();
+            move || view! { <LeakField store={store} row_id={row_id} slot={slot} /> }
         })
         .expect("first runtime");
-    let leaked = slot.borrow().expect("a store handle");
+    let leaked = slot.borrow().expect("a field handle");
 
     let mut second = Runtime::with_clock(FakeClock::new());
     second
@@ -290,7 +349,7 @@ fn a_store_cannot_write_across_runtimes() {
             view! {
                 <view>
                     <button on:click={move || {
-                        let _ = Transaction::new().write(leaked.insert("x")).finish();
+                        let _ = leaked.get();
                     }}>"Touch"</button>
                 </view>
             }
@@ -298,7 +357,7 @@ fn a_store_cannot_write_across_runtimes() {
         .expect("second runtime");
     let report = second
         .click_text("Touch")
-        .expect("the click turn contains the foreign write");
+        .expect("the click turn contains the foreign field read");
     assert!(matches!(
         report.errors(),
         [TurnError::HandlerPanicked(panic)] if panic.message().contains("another ZenUI Runtime")
@@ -309,41 +368,46 @@ fn a_store_cannot_write_across_runtimes() {
 fn stale_field_and_write_errors_are_reported() {
     #[component]
     fn StaleProbe() -> MountResult<MountPlan> {
-        let store = Store::new();
-        let last = Rc::new(Cell::new(None::<TodoId>));
+        let store = new_item_store();
+        let last = Rc::new(Cell::new(None::<RowId>));
         let shown = signal(String::from("none"));
         let item_last = last.clone();
         let delete_last = last.clone();
         let probe_last = last.clone();
         let again_last = last.clone();
-        let rows = memo(move || store.rows(Filter::All));
+        let store_rows = store.clone();
+        let rows = memo(move || store_rows.watch_rows(ALL_ITEMS).expect("all"));
+        let store_seed = store.clone();
+        let store_del = store.clone();
+        let store_probe = store.clone();
+        let store_again = store.clone();
 
         view! {
             <view>
                 <button on:click={move || {
-                    let _ = Transaction::new().write(store.insert("A")).finish();
+                    let _ = store_seed.insert(Item { id: 1, title: String::from("A") });
                 }}>"Seed"</button>
                 <button on:click={move || {
                     if let Some(id) = delete_last.get() {
-                        let _ = Transaction::new().write(store.remove(id)).finish();
+                        let _ = store_del.remove(id);
                     }
                 }}>"Delete"</button>
                 <button on:click={move || {
                     if let Some(id) = probe_last.get() {
-                        shown.set(format!("{:?}", store.title(id).get()));
+                        shown.set(format!("{:?}", store_probe.field::<String>(id, ITEM_TITLE).get()));
                     }
                 }}>"Probe"</button>
-                <button on:click={move || {
+                <button on:click={move || -> Result<(), StoreError> {
                     if let Some(id) = again_last.get() {
-                        let _ = Transaction::new().write(store.remove(id)).finish();
+                        store_again.remove(id)?;
                     }
+                    Ok(())
                 }}>"DeleteAgain"</button>
                 <text>{shown}</text>
-                <For each={rows} store={store} key={|row: &TodoRow| row.id}>
-                    {move |row: RowView<TodoRow>| {
-                        let id = row.key();
-                        item_last.set(Some(id));
-                        view! { <text>{once(id.raw().to_string())}</text> }
+                <For each={rows} store={store} key={|row: &Item| row.id}>
+                    {move |row: RowView<Item>| {
+                        item_last.set(Some(row.id()));
+                        view! { <text>{once(row.key().to_string())}</text> }
                     }}
                 </For>
             </view>
@@ -355,19 +419,19 @@ fn stale_field_and_write_errors_are_reported() {
     app.click_text("Delete").expect("delete");
     app.click_text("Probe").expect("probe");
     assert!(
-        app.texts().iter().any(|text| text.contains("Missing")),
-        "a removed field reads as an invalid handle"
+        app.texts().iter().any(|text| text.contains("MissingRow")),
+        "a removed field reads as MissingRow: {:?}",
+        app.texts()
     );
 
     let report = app
         .click_text("DeleteAgain")
         .expect("a stale write is contained in the turn report");
-    assert!(matches!(
-        report.errors(),
-        [TurnError::Reactive(ReactiveError::Write(
-            WriteError::Missing(_)
-        ))]
-    ));
+    assert!(
+        matches!(report.errors(), [TurnError::HandlerFailed(err)] if err.message().contains("not live")),
+        "expected HandlerFailed(not live), got {:?}",
+        report.errors()
+    );
 }
 
 #[test]

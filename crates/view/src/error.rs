@@ -1,7 +1,7 @@
 use std::fmt;
 
 use zenui_core::model::{FieldId, RowId, StoreError, StoreId};
-use zenui_core::{Fatal, PanicInfo, RowKey, ValueError};
+use zenui_core::{Fatal, PanicInfo, ValueError};
 
 use crate::{HandlerError, ReadFault};
 
@@ -25,8 +25,7 @@ pub enum MountError {
         /// 拒绝发生时所在的 runtime 阶段。
         phase: Phase,
     },
-    /// 行字段读取失败；[`FieldError`] 区分已删除行、缺失业务键与未注册
-    /// 字段。
+    /// 行字段读取失败；[`FieldError`] 区分已删除行与未注册字段。
     Field(FieldError),
     /// 绑定读取失败；turn 报告里写作 `TurnError::FieldFault`，Delivery 批次
     /// 报告里保留同一 typed [`ReadFault`]。
@@ -339,10 +338,7 @@ impl std::error::Error for CreationError {}
 /// 行字段读取失败的 typed 原因。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldError {
-    /// Todo accessor 记录的业务键已不存在；键以 [`RowKey`] 保留，
-    /// 与旧 `TodoId` 的 `raw()` 值相同。
-    Missing(RowKey),
-    /// 通用行身份已删除或代际失效。
+    /// 行身份已删除或代际失效。
     MissingRow(RowId),
     /// 该 Store 的 schema 未注册这个字段。
     UnknownField {
@@ -356,7 +352,6 @@ pub enum FieldError {
 impl fmt::Display for FieldError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Missing(id) => write!(f, "row {} is no longer live", id.raw()),
             Self::MissingRow(row) => write!(f, "row {row:?} is no longer live"),
             Self::UnknownField { store, field } => {
                 write!(f, "store {store:?} has no field {}", field.index())
@@ -375,8 +370,6 @@ pub enum WriteError {
     Fatal(Fatal),
     /// 提交前可拒绝的值错误：无效句柄、模型拒绝、阶段违规或调用方中止。
     Rejected(ValueError),
-    /// Todo accessor 记录的业务键已不存在；键以 [`RowKey`] 保留。
-    Missing(RowKey),
     /// 通用行 Store 拒绝的写事务（重复键、键变更、非法顺序等）。
     Model(StoreError),
     /// 当前阶段禁止写入。
@@ -393,7 +386,6 @@ impl fmt::Display for WriteError {
         match self {
             Self::Fatal(error) => write!(f, "{error}"),
             Self::Rejected(error) => write!(f, "{error}"),
-            Self::Missing(id) => write!(f, "row {} is no longer live", id.raw()),
             Self::Model(error) => write!(f, "{error}"),
             Self::Context { operation, phase } => {
                 write!(f, "{operation} is not allowed during {phase:?}")
@@ -413,5 +405,11 @@ impl From<Fatal> for WriteError {
 impl From<ValueError> for WriteError {
     fn from(error: ValueError) -> Self {
         Self::Rejected(error)
+    }
+}
+
+impl From<StoreError> for WriteError {
+    fn from(error: StoreError) -> Self {
+        Self::Model(error)
     }
 }

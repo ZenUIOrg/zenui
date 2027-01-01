@@ -1645,11 +1645,19 @@ fn a_failed_compose_start_does_not_leave_a_phantom_preedit_reveal() {
 
 #[component]
 fn CompositionValueProbe() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All).len().to_string());
+    use crate::todo::{TodoFilter, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All).len().to_string())
+    };
     let draft = signal(String::new());
     let end_draft = signal(String::new());
     let cancel_draft = signal(String::new());
+    let update_store = store.clone();
+    let start_store = store.clone();
+    let end_store = store.clone();
+    let cancel_store = store.clone();
     view! {
         <view>
             <text aria:label="value-rows">{rows}</text>
@@ -1660,7 +1668,10 @@ fn CompositionValueProbe() -> MountResult<MountPlan> {
                 on:compositionstart={move |_event: CompositionEvent| -> Result<(), HandlerError> {
                     Err(HandlerError::new("composition start refused"))
                 }}
-                on:compositionupdate={move |_event: CompositionEvent| store.insert("row")}
+                on:compositionupdate={move |_event: CompositionEvent| -> Result<(), WriteError> {
+                    update_store.insert("row")?;
+                    Ok(())
+                }}
             />
             <text-input
                 aria:label="value-end"
@@ -1680,15 +1691,24 @@ fn CompositionValueProbe() -> MountResult<MountPlan> {
             />
             <text-input
                 aria:label="value-start-write"
-                on:compositionstart={move |_event: CompositionEvent| store.insert("start-row")}
+                on:compositionstart={move |_event: CompositionEvent| -> Result<(), WriteError> {
+                    start_store.insert("start-row")?;
+                    Ok(())
+                }}
             />
             <text-input
                 aria:label="value-end-write"
-                on:compositionend={move |_event: CompositionEvent| store.insert("end-row")}
+                on:compositionend={move |_event: CompositionEvent| -> Result<(), WriteError> {
+                    end_store.insert("end-row")?;
+                    Ok(())
+                }}
             />
             <text-input
                 aria:label="value-cancel-write"
-                on:compositioncancel={move |_event: CompositionEvent| store.insert("cancel-row")}
+                on:compositioncancel={move |_event: CompositionEvent| -> Result<(), WriteError> {
+                    cancel_store.insert("cancel-row")?;
+                    Ok(())
+                }}
             />
             <text-input
                 aria:label="value-update-refuse"

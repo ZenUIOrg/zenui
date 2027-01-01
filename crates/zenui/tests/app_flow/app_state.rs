@@ -158,10 +158,11 @@ fn application_state_survives_window_close_and_reopen() {
 fn todo_store_draft_and_filter_belong_to_the_application() {
     let mut app = Runtime::with_clock(FakeClock::new());
     let state = app.setup(TodoState::new).expect("application setup");
-    let first = state;
+    let first = state.clone();
     let window = app
         .open_window("main", move |window| {
-            view! { <TodoApp window={window} state={first} /> }
+            let st = first.clone();
+            view! { <TodoApp window={window} state={st} /> }
         })
         .expect("open window");
     app.input("What needs to be done?", "Alpha").expect("draft");
@@ -176,7 +177,8 @@ fn todo_store_draft_and_filter_belong_to_the_application() {
 
     let second = state;
     app.open_window("main", move |window| {
-        view! { <TodoApp window={window} state={second} /> }
+        let st = second.clone();
+        view! { <TodoApp window={window} state={st} /> }
     })
     .expect("reopen window");
     let snapshot = app.presentation().expect("snapshot");

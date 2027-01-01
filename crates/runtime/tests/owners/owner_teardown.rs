@@ -712,8 +712,9 @@ fn a_panicking_for_factory_capture_is_contained_on_close() {
         .open_window("main", {
             let armed = Rc::clone(&armed);
             move |_| {
-                let store = Store::new();
-                let rows = store.rows(Filter::All);
+                use crate::todo::{TodoFilter, TodoRow, TodoStore};
+                let store = TodoStore::new();
+                let rows = store.rows(TodoFilter::All);
                 let bomb = PanicOnDrop::new(&armed, "for factory boom");
                 view! {
                     <view>

@@ -56,13 +56,7 @@ impl State {
         let pending = Rc::clone(&self.pending);
         let mut pending = pending.borrow_mut();
         let current_turn = pending.turn;
-        let todo_store = self.todo_store_id();
         for (store, _changes, updated, entry_turn, in_flush) in pending.entries_mut() {
-            if Some(store) == todo_store {
-                // Todo 的别名尝试在 `finish_transaction` 中同步记录。
-                updated.clear();
-                continue;
-            }
             if entry_turn == current_turn && !in_flush {
                 self.note_row_write_attempts(store, updated);
             }

@@ -1,20 +1,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use zenui_core::Filter;
-
 use crate::runtime::State;
+use crate::store::WriteError;
 
 /// 运行时阶段定义位于 `zenui-view`；这里只保持 `crate::context::Phase` 路径。
 pub use zenui_view::Phase;
-
-pub(crate) const fn filter_slot(filter: Filter) -> u8 {
-    match filter {
-        Filter::All => 0,
-        Filter::Active => 1,
-        Filter::Completed => 2,
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ContextFault {
@@ -26,12 +17,18 @@ thread_local! {
     static CURRENT: RefCell<Vec<Rc<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 通用行 Store 的模型写入门：结构 staging 与刷新期绑定阶段拒绝提交。
+/// 通用行 Store 的模型写入门：结构 staging、刷新期绑定、只读作用域、cleanup 与
+/// `Phase::Memo`/`Phase::Idle` 均在提交前拒绝写入。
 ///
-/// 判定与 `Signal::set` 共用 [`State::note_rejected_write`]，因此两个写入口
-/// 的规则、只读例外与 cleanup 例外完全一致；拒绝记录进入当前最内层的拟议
-/// 结构作用域。门只在最外层线程上下文安装一次，闭包读取 `CURRENT` 而不是
-/// 捕获 State，避免与 State 形成循环引用。
+/// - 结构 staging（`Show`/`For` factory、分支预刷新及其中嵌套组件 setup）与刷新期
+///   `Phase::Binding` 与 `Signal::set` 共用 [`State::note_rejected_write`]，由
+///   `StructureWriteRejected` 表达；
+/// - 只读作用域（`Signal::with`/`Memo::with`）、cleanup（`disposing > 0`）与
+///   `Phase::Memo`/`Phase::Idle` 记录首条 typed [`WriteError::Context`] 到 turn/setup
+///   边界，确保即使调用方忽略返回 `Result` 也不会静默跳过契约检查；
+/// - 未安装 runtime、事件/交付阶段（`Phase::Event`/`Delivery`）以及顶层非 staging、
+///   非只读、非 cleanup 的 `Phase::Setup`（例如挂载初始数据填充与 `DataGrid` 初始排序）
+///   允许提交。
 fn model_write_gate() -> zenui_core::model::WriteGate {
     Rc::new(|operation| {
         let state = CURRENT.with(|current| current.borrow().last().cloned());
@@ -39,9 +36,22 @@ fn model_write_gate() -> zenui_core::model::WriteGate {
             return false;
         };
         let Ok(mut state) = state.try_borrow_mut() else {
-            return false;
+            return true;
         };
-        state.note_rejected_write(operation)
+        if state.note_rejected_write(operation) {
+            return true;
+        }
+        if state.read_only > 0
+            || state.disposing > 0
+            || !matches!(state.phase, Phase::Event | Phase::Delivery | Phase::Setup)
+        {
+            let phase = state.phase;
+            state
+                .write_error
+                .get_or_insert(WriteError::Context { operation, phase });
+            return true;
+        }
+        false
     })
 }
 

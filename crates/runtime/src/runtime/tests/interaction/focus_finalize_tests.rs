@@ -66,7 +66,7 @@ fn a_refreshed_focus_turn_folds_every_residual_channel() {
                 phase: Phase::Memo,
             });
             state.write_error = Some(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Memo,
             });
             state.creation_error = Some(CreationError::NoOwner { phase: Phase::Memo });
@@ -93,7 +93,7 @@ fn a_refreshed_focus_turn_folds_every_residual_channel() {
                 phase: Phase::Memo,
             }),
             TurnError::Reactive(ReactiveError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Memo,
             })),
             TurnError::Creation(CreationError::NoOwner { phase: Phase::Memo }),

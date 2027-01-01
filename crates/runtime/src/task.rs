@@ -138,8 +138,8 @@ impl TaskScope {
     /// # use zenui_runtime as zenui;
     /// use zenui::prelude::*;
     ///
-    /// fn capture_store(scope: TaskScope, todos: Store) {
-    ///     let _ = scope.spawn(move || todos.is_empty(Filter::All));
+    /// fn capture_store<R: Row + 'static>(scope: TaskScope, rows: RowStore<R>) {
+    ///     let _ = scope.spawn(move || rows.len());
     /// }
     /// ```
     ///
@@ -570,9 +570,8 @@ mod tests {
     use crate::FakeClock;
     use crate::file_dialog::{FileDialogOutcome, FileDialogRequestError};
     use crate::menu::CommandSource;
-    use crate::prelude::Filter;
     use crate::runtime::Runtime;
-    use crate::store::{Store, Transaction};
+    use crate::runtime::tests::todo_fixture::{TodoFilter, TodoStore};
     use crate::{RowStore, RowStoreField};
     use zenui_core::model::{FieldDef, FieldId, Row, SchemaBuilder};
 
@@ -606,21 +605,15 @@ mod tests {
     #[test]
     fn a_windowless_delivery_batch_purges_deleted_rows() {
         let mut app = Runtime::with_clock(FakeClock::new());
-        let store = app.setup(Store::new).expect("application setup");
+        let store = app.setup(TodoStore::new).expect("application setup");
+        let seed_store = store.clone();
         app.on_app_command("seed", move |_| {
-            Transaction::new()
-                .write(store.insert("row"))
-                .finish()
-                .expect("seed the row");
+            seed_store.insert("row").expect("seed the row");
         })
         .expect("register the seed command");
+        let clear_store = store.clone();
         app.on_app_command("clear", move |_| {
-            let ids = store.keys(Filter::All);
-            let mut transaction = Transaction::new();
-            for id in ids {
-                transaction = transaction.write(store.remove(id));
-            }
-            transaction.finish().expect("delete the rows");
+            clear_store.remove_all().expect("delete the rows");
         })
         .expect("register the clear command");
 
@@ -637,13 +630,10 @@ mod tests {
         app.dispatch_app_command("seed", CommandSource::Tray, None)
             .expect("seed again without a window");
         let task = app.spawn_task(app.task_scope(), |_| ()).expect("spawn");
+        let task_store = store.clone();
         app.task_done(task, move |()| {
-            let ids = store.keys(Filter::All);
-            let mut transaction = Transaction::new();
-            for id in ids {
-                transaction = transaction.write(store.remove(id));
-            }
-            transaction.finish().expect("delete the rows");
+            let _ = task_store.keys(TodoFilter::All);
+            task_store.remove_all().expect("delete the rows");
             Ok(())
         })
         .expect("register the delete continuation");
@@ -670,20 +660,19 @@ mod tests {
     #[test]
     fn a_windowless_delivery_batch_discards_the_observed_commit_log() {
         let mut app = Runtime::with_clock(FakeClock::new());
-        let (store, row) = app
-            .setup(|| {
-                let store = task_note_store();
-                let row = store
-                    .insert(TaskNote {
-                        key: 1,
-                        text: String::from("alpha"),
-                    })
-                    .expect("insert the note")
-                    .0;
-                let _observer = store.field::<String>(row, TASK_TEXT);
-                (store, row)
+        let store = task_note_store();
+        let row = store
+            .insert(TaskNote {
+                key: 1,
+                text: String::from("alpha"),
             })
-            .expect("application setup");
+            .expect("insert the note")
+            .0;
+        let setup_store = store.clone();
+        app.setup(move || {
+            let _observer = setup_store.field::<String>(row, TASK_TEXT);
+        })
+        .expect("application setup");
         store
             .update(row, |note| note.text = note.text.clone())
             .expect("equal write");

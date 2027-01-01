@@ -2,6 +2,7 @@
 //! `float`/`clear`、`order`、命名网格区域/网格线、`font-family` 文本资产校验、CSS 默认值与 preflight。
 
 use zenui::prelude::*;
+use zenui_demo::{TodoFilter, TodoRow, TodoStore};
 use zenui_render::{
     AnchorVisibility, Cursor, FontAsset, InteractionPaths, Point, Scene, SceneCache, SceneEnv,
     SceneError, ScrollOffset, TextAssets, Viewport, accessibility,
@@ -1459,18 +1460,18 @@ fn s02_container_query_cycle_and_overlay_reject_through_ancestor_utilities() {
 fn s02_overflow_x_clip_does_not_bind_windowed_for_and_keeps_clip_scroll_parity() {
     let mut rt = Runtime::new();
     rt.mount(|| {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let seed_store = store.clone();
         view! {
             <view class="overflow-x-clip" style="width: 200px; height: 40px">
                 <button
                     aria:label="seed"
                     on:click={move || {
-                        let mut tx = Transaction::new();
-                        for i in 0..5 {
-                            tx = tx.write(store.insert(format!("Row {i}")));
-                        }
-                        let _ = tx.finish();
+                        let _ = seed_store.insert_batch((0..5).map(|i| format!("Row {i}")));
                     }}
                 >"Seed"</button>
                 <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(30.0)}>

@@ -4,32 +4,43 @@ use zenui_macro::{component, view};
 use zenui_runtime::RuntimeDiagnostic;
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoId, TodoRow, TodoStore};
+
 /// 一个窗口化列表夹具：固定 20 点行高的 `For`，每行一个带标签按钮。
 ///
 /// 行集通过 Seed / Swap / Reverse 按钮在事件阶段修改；测试只通过公开的
 /// runtime/窗口接口观察挂载窗口、Node 身份与焦点。
 #[component]
-fn WindowedList(store: Store) -> MountResult<MountPlan> {
-    let rows = memo(move || store.rows(Filter::All));
-    let seed = move || {
-        let mut transaction = Transaction::new();
-        for index in 0..100 {
-            transaction = transaction.write(store.insert(format!("r{index}")));
-        }
-        let _ = transaction.finish();
+fn WindowedList(store: TodoStore) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
     };
-    let swap = move || {
-        let mut ids: Vec<TodoId> = store.keys(Filter::All);
-        if ids.len() >= 2 {
-            ids.swap(0, 1);
-            let _ = Transaction::new().write(store.reorder(&ids)).finish();
+    let seed = {
+        let store = store.clone();
+        move || {
+            let _ = store.insert_batch((0..100).map(|index| format!("r{index}")));
         }
     };
-    let reverse = move || {
-        let ids: Vec<TodoId> = store.keys(Filter::All);
-        let reversed: Vec<TodoId> = ids.into_iter().rev().collect();
-        let _ = Transaction::new().write(store.reorder(&reversed)).finish();
+    let swap = {
+        let store = store.clone();
+        move || {
+            let mut ids: Vec<TodoId> = store.keys(TodoFilter::All);
+            if ids.len() >= 2 {
+                ids.swap(0, 1);
+                let _ = store.reorder(&ids);
+            }
+        }
     };
+    let reverse = {
+        let store = store.clone();
+        move || {
+            let ids: Vec<TodoId> = store.keys(TodoFilter::All);
+            let reversed: Vec<TodoId> = ids.into_iter().rev().collect();
+            let _ = store.reorder(&reversed);
+        }
+    };
+    let row_store = store.clone();
 
     view! {
         <view role="main">
@@ -40,8 +51,7 @@ fn WindowedList(store: Store) -> MountResult<MountPlan> {
             <view class="gap-0">
                 <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                     {move |row: RowView<TodoRow>| {
-                        let id = row.key();
-                        let title = store.title(id).read_once()?;
+                        let title = row_store.title(row.id()).read_once()?;
                         let label = format!("Row {title}");
                         view! {
                             <view style:height={once(px(20.0))}>
@@ -57,11 +67,12 @@ fn WindowedList(store: Store) -> MountResult<MountPlan> {
 
 fn fixture() -> (Runtime, WindowCtx) {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new("main").primary().sized(900, 700),
             move |_| {
+                let store = store.clone();
                 view! { <WindowedList store={store} /> }
             },
         )
@@ -90,16 +101,17 @@ fn label_order(app: &Runtime, window: WindowCtx, wanted: &[&str]) -> Vec<String>
 
 #[component]
 fn NonWindowedList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..1_001 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..1_001).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| view! {
@@ -429,17 +441,19 @@ fn reorder_keeps_an_in_window_focused_row_and_drops_one_that_leaves() {
 /// 行带所属容器是最近的垂直裁剪祖先：普通视图与 `Show` 透传，不改变归属。
 #[component]
 fn NestedWindowedList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let visible = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let show_store = store.clone();
     let open = signal(true);
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <view
                 aria:label="outer"
@@ -448,16 +462,24 @@ fn NestedWindowedList() -> MountResult<MountPlan> {
             >
                 <view aria:label="content" class="gap-0">
                     <Show when={open}>
-                        <For
-                            each={visible}
-                            store={store}
-                            key={|row: &TodoRow| row.id}
-                            row-height={px(20.0)}
-                        >
-                            {move |row: RowView<TodoRow>| view! {
-                                <text>{once(format!("Row {}", row.key().raw()))}</text>
-                            }}
-                        </For>
+                        {{
+                            let show_store = show_store.clone();
+                            ChildrenFactory::from(move || {
+                                let for_store = show_store.clone();
+                                view! {
+                                    <For
+                                        each={visible}
+                                        store={for_store}
+                                        key={|row: &TodoRow| row.id}
+                                        row-height={px(20.0)}
+                                    >
+                                        {move |row: RowView<TodoRow>| view! {
+                                            <text>{once(format!("Row {}", row.key().raw()))}</text>
+                                        }}
+                                    </For>
+                                }
+                            })
+                        }}
                     </Show>
                 </view>
             </view>
@@ -538,18 +560,18 @@ fn a_windowed_for_without_a_clipping_ancestor_belongs_to_the_window_root() {
 }
 
 #[component]
-fn WindowedDirectRowSiblingPeer(store: Store) -> MountResult<MountPlan> {
-    let rows = memo(move || store.rows(Filter::All));
+fn WindowedDirectRowSiblingPeer(store: TodoStore) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view class="gap-0">
             <button
                 aria:label="Seed"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for i in 0..40 {
-                        tx = tx.write(store.insert(format!("r{i}")));
-                    }
-                    let _ = tx.finish();
+                    let _ = seed_store.insert_batch((0..40).map(|i| format!("r{i}")));
                 }}
             >"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
@@ -562,7 +584,7 @@ fn WindowedDirectRowSiblingPeer(store: Store) -> MountResult<MountPlan> {
 }
 
 #[component]
-fn WindowedInternalPeerAndSharedCss(store: Store) -> MountResult<MountPlan> {
+fn WindowedInternalPeerAndSharedCss(store: TodoStore) -> MountResult<MountPlan> {
     css! {
         .inner-a:hover + .inner-b, .row-shell {
             opacity: 0.5;
@@ -571,17 +593,17 @@ fn WindowedInternalPeerAndSharedCss(store: Store) -> MountResult<MountPlan> {
             height: 20px;
         }
     }
-    let rows = memo(move || store.rows(Filter::All));
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view class="gap-0">
             <button
                 aria:label="Seed"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for i in 0..40 {
-                        tx = tx.write(store.insert(format!("r{i}")));
-                    }
-                    let _ = tx.finish();
+                    let _ = seed_store.insert_batch((0..40).map(|i| format!("r{i}")));
                 }}
             >"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
@@ -600,9 +622,10 @@ fn WindowedInternalPeerAndSharedCss(store: Store) -> MountResult<MountPlan> {
 fn windowed_for_direct_row_root_sibling_relation_emits_diagnostic_once_and_skips_internal_peer() {
     // 1. 直接行根声明 peer-hover（兄弟关系选择器）时，首次窗口化挂载恰好报告 1 条诊断，滚动不重复。
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("store");
+    let store = app.setup(TodoStore::new).expect("store");
     let window = app
         .open_window("main", move |_| {
+            let store = store.clone();
             view! { <WindowedDirectRowSiblingPeer store={store} /> }
         })
         .expect("open");
@@ -635,9 +658,10 @@ fn windowed_for_direct_row_root_sibling_relation_emits_diagnostic_once_and_skips
 
     // 2. 行内部子节点使用 peer 或组件作用域 css! 对内部子节点声明 `+` 兄弟规则时，零误报。
     let mut clean_app = Runtime::with_clock(FakeClock::new());
-    let clean_store = clean_app.setup(Store::new).expect("clean store");
+    let clean_store = clean_app.setup(TodoStore::new).expect("clean store");
     let _w2 = clean_app
         .open_window("clean", move |_| {
+            let clean_store = clean_store.clone();
             view! { <WindowedInternalPeerAndSharedCss store={clean_store} /> }
         })
         .expect("open clean");
@@ -652,23 +676,23 @@ fn windowed_for_direct_row_root_sibling_relation_emits_diagnostic_once_and_skips
 }
 
 #[component]
-fn WindowedSemanticAttrRowRootSibling(store: Store) -> MountResult<MountPlan> {
+fn WindowedSemanticAttrRowRootSibling(store: TodoStore) -> MountResult<MountPlan> {
     css! {
         [data-state="open"] + [data-state="open"] {
             opacity: 0.5;
         }
     }
-    let rows = memo(move || store.rows(Filter::All));
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view class="gap-0">
             <button
                 aria:label="Seed"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for i in 0..20 {
-                        tx = tx.write(store.insert(format!("s{i}")));
-                    }
-                    let _ = tx.finish();
+                    let _ = seed_store.insert_batch((0..20).map(|i| format!("s{i}")));
                 }}
             >"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
@@ -681,29 +705,39 @@ fn WindowedSemanticAttrRowRootSibling(store: Store) -> MountResult<MountPlan> {
 }
 
 #[component]
-fn WindowedTransparentNestedForSibling(store: Store, inner_store: Store) -> MountResult<MountPlan> {
-    let rows = memo(move || store.rows(Filter::All));
-    let inner_rows = memo(move || inner_store.rows(Filter::All));
+fn WindowedTransparentNestedForSibling(
+    store: TodoStore,
+    inner_store: TodoStore,
+) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let inner_rows = {
+        let inner_store = inner_store.clone();
+        memo(move || inner_store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let seed_inner = inner_store.clone();
     view! {
         <view class="gap-0">
             <button
                 aria:label="Seed"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    tx = tx.write(inner_store.insert("item"));
-                    for i in 0..20 {
-                        tx = tx.write(store.insert(format!("n{i}")));
-                    }
-                    let _ = tx.finish();
+                    let _ = seed_inner.insert("item");
+                    let _ = seed_store.insert_batch((0..20).map(|i| format!("n{i}")));
                 }}
             >"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
-                {move |_row: RowView<TodoRow>| view! {
-                    <For each={inner_rows} store={inner_store} key={|r: &TodoRow| r.id}>
-                        {move |_inner: RowView<TodoRow>| view! {
-                            <view class="peer peer-hover:bg-[#ff0000] h-[20px]" />
-                        }}
-                    </For>
+                {move |_row: RowView<TodoRow>| {
+                    let inner_store = inner_store.clone();
+                    view! {
+                        <For each={inner_rows} store={inner_store} key={|r: &TodoRow| r.id}>
+                            {move |_inner: RowView<TodoRow>| view! {
+                                <view class="peer peer-hover:bg-[#ff0000] h-[20px]" />
+                            }}
+                        </For>
+                    }
                 }}
             </For>
         </view>
@@ -713,9 +747,10 @@ fn WindowedTransparentNestedForSibling(store: Store, inner_store: Store) -> Moun
 #[test]
 fn windowed_for_sibling_diagnostic_covers_semantic_attrs_and_transparent_nested_for() {
     let mut sem_app = Runtime::with_clock(FakeClock::new());
-    let sem_store = sem_app.setup(Store::new).expect("sem store");
+    let sem_store = sem_app.setup(TodoStore::new).expect("sem store");
     let _w1 = sem_app
         .open_window("sem", move |_| {
+            let sem_store = sem_store.clone();
             view! { <WindowedSemanticAttrRowRootSibling store={sem_store} /> }
         })
         .expect("open sem");
@@ -732,10 +767,12 @@ fn windowed_for_sibling_diagnostic_covers_semantic_attrs_and_transparent_nested_
 
     let mut nested_app = Runtime::with_clock(FakeClock::new());
     let (nested_store, inner_store) = nested_app
-        .setup(|| (Store::new(), Store::new()))
+        .setup(|| (TodoStore::new(), TodoStore::new()))
         .expect("stores");
     let _w2 = nested_app
         .open_window("nested", move |_| {
+            let nested_store = nested_store.clone();
+            let inner_store = inner_store.clone();
             view! {
                 <WindowedTransparentNestedForSibling
                     store={nested_store}

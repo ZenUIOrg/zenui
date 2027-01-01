@@ -47,14 +47,15 @@ struct SlotWithoutEpoch<T> {
 
 #[test]
 fn binding_slots_record_the_accepted_skip_evaluation_budget() {
-    // 跳过求值的源代数固定多占 8 B；不同值类型下都不触发额外的
-    // 对齐填充，说明它是唯一的有意增量。
+    // 移除 `FieldKey` 里的 Todo 业务键后，`ReadSlot` 降为 4 B 对齐且
+    // `BindingSlot<()>` 由 72 B 缩减至 56 B；`source_epoch: u64` 对
+    // 零/1B 载荷槽位引入 4 B 对齐填充（总增幅 12 B），对 4B/8B 载荷（`f32`/`String`）为 8 B。
     fn delta<T>() -> usize {
         std::mem::size_of::<BindingSlot<T>>() - std::mem::size_of::<SlotWithoutEpoch<T>>()
     }
-    assert_eq!(std::mem::size_of::<BindingSlot<()>>(), 72);
-    assert_eq!(delta::<()>(), 8);
-    assert_eq!(delta::<bool>(), 8);
+    assert_eq!(std::mem::size_of::<BindingSlot<()>>(), 56);
+    assert_eq!(delta::<()>(), 12);
+    assert_eq!(delta::<bool>(), 12);
     assert_eq!(delta::<f32>(), 8);
     assert_eq!(delta::<String>(), 8);
 }

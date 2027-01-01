@@ -686,7 +686,10 @@ fn scroll_pattern_changes_only_the_presentation_offset() {
 
     let before_snapshot = host.presentation(MAIN).expect("snapshot").clone();
     let builds = host.runtime.presentation_builds();
-    let counters = host.runtime.counters();
+    let counters = (
+        host.runtime.binding_evaluations(),
+        host.runtime.memo_recomputes(),
+    );
     let revision = host.runtime.presentation_revision();
     let before_tree = host.accessibility_tree(MAIN).expect("tree");
     let before_node = before_tree.node(node).expect("field node");
@@ -704,7 +707,10 @@ fn scroll_pattern_changes_only_the_presentation_offset() {
         "UIA scrolling reuses the committed snapshot"
     );
     assert_eq!(
-        host.runtime.counters(),
+        (
+            host.runtime.binding_evaluations(),
+            host.runtime.memo_recomputes(),
+        ),
         counters,
         "UIA scrolling leaves runtime counters flat"
     );
@@ -772,7 +778,10 @@ fn scroll_pattern_rejects_zero_maximum_hidden_and_disabled_targets() {
     closing.resize(MAIN, 320, 100).expect("shrink the window");
     closing.render().expect("render the small window");
     let builds = closing.runtime.presentation_builds();
-    let counters = closing.runtime.counters();
+    let counters = (
+        closing.runtime.binding_evaluations(),
+        closing.runtime.memo_recomputes(),
+    );
     let revision = closing.runtime.presentation_revision();
     with_main(&mut closing, |host, window| {
         window.close_requested = true;
@@ -788,7 +797,13 @@ fn scroll_pattern_rejects_zero_maximum_hidden_and_disabled_targets() {
     });
     assert_eq!(closing.scene(MAIN).expect("scene").scroll_offset(), 0);
     assert_eq!(closing.runtime.presentation_builds(), builds);
-    assert_eq!(closing.runtime.counters(), counters);
+    assert_eq!(
+        (
+            closing.runtime.binding_evaluations(),
+            closing.runtime.memo_recomputes(),
+        ),
+        counters
+    );
     assert_eq!(closing.runtime.presentation_revision(), revision);
 }
 
@@ -1772,23 +1787,20 @@ fn accessibility_action_turn_errors_surface_as_diagnostics() {
 
 #[component]
 fn UiaScrollHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let grow_store = store.clone();
     view! {
         <view role="main">
             <button aria:label="Seed" on:click={move || {
-                let mut transaction = Transaction::new();
-                for index in 0..10 {
-                    transaction = transaction.write(store.insert(format!("seed {index}")));
-                }
-                let _ = transaction.finish();
+                let _ = seed_store.insert_batch((0..10).map(|index| format!("seed {index}")));
             }}>"Seed"</button>
             <button aria:label="Grow" on:click={move || {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("grown {index}")));
-                }
-                let _ = transaction.finish();
+                let _ = grow_store.insert_batch((0..40).map(|index| format!("grown {index}")));
             }}>"Grow"</button>
             <view class="gap-0">
                 <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
@@ -4122,16 +4134,17 @@ fn uia_structure_selection_expand_and_scroll_item_actions_round_trip() {
 /// 窗口化表格探针：表头行 + 1000 行数据，只挂载滚动窗口内的行。
 #[component]
 fn UiaVirtualTableProbe() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view role="main">
             <button aria:label="Seed" on:click={move || {
-                let mut transaction = Transaction::new();
-                for index in 0..1_000 {
-                    transaction = transaction.write(store.insert(format!("event {index:04}")));
-                }
-                let _ = transaction.finish();
+                let _ = seed_store.insert_batch((0..1_000).map(|index| format!("event {index:04}")));
             }}>"Seed"</button>
             <view role="table" aria:label="Log">
                 <view role="row" aria:label="Log header">
@@ -4151,7 +4164,7 @@ fn UiaVirtualTableProbe() -> MountResult<MountPlan> {
                             row-height={px(20.0)}
                         >
                             {move |row: RowView<TodoRow>| {
-                                let title = store.title(row.key()).read_once()?;
+                                let title = row_store.title(row.id()).read_once()?;
                                 let row_label = format!("{title} row");
                                 let name_label = format!("{title} name");
                                 let time_label = format!("{title} time");

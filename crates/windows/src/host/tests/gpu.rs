@@ -1191,16 +1191,17 @@ fn a_rendered_change_rebuilds_and_presents() {
 /// 一个带行工厂计数器的窗口化列表；测试据此区分纯场景构建与结构 turn。
 #[component]
 fn HostScrollingRows(runs: &'static AtomicUsize) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |_row: RowView<TodoRow>| {
@@ -1216,20 +1217,21 @@ fn HostScrollingRows(runs: &'static AtomicUsize) -> MountResult<MountPlan> {
 /// 行带已经失效，宿主必须重建并重试，而不是把滚动变成错误。
 #[component]
 fn BlurClosesList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let visible = signal(true);
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <Show when={visible}>
-                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                <For each={rows} store={store.clone()} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                     {move |row: RowView<TodoRow>| view! {
                         <button
                             aria:label={once(format!("row {}", row.key().raw()))}
@@ -1292,20 +1294,23 @@ fn a_blur_that_unmounts_the_list_retries_the_stale_row_window_batch() {
 /// 两个窗口化列表：第一个在 Show 里，行的 blur 关闭它；第二个继续存在。
 #[component]
 fn BlurHidesFirstList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let first_visible = signal(true);
+    let seed_store = store.clone();
+    let first_store = store.clone();
+    let second_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <Show when={first_visible}>
-                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                <For each={rows} store={first_store.clone()} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                     {move |row: RowView<TodoRow>| view! {
                         <button
                             aria:label={once(format!("first {}", row.key().raw()))}
@@ -1314,7 +1319,7 @@ fn BlurHidesFirstList() -> MountResult<MountPlan> {
                     }}
                 </For>
             </Show>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+            <For each={rows} store={second_store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| view! {
                     <text>{once(format!("second {}", row.key().raw()))}</text>
                 }}
@@ -1384,16 +1389,17 @@ fn a_blur_that_removes_one_band_retries_the_surviving_band() {
 /// 行工厂在 armed 时拒绝任何新挂载的行。
 #[component]
 fn HostFailingRows(armed: &'static AtomicBool) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |_row: RowView<TodoRow>| {

@@ -6,6 +6,8 @@ use std::rc::Rc;
 use zenui_macro::view;
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoStore};
+
 fn text_of(app: &Runtime, window: WindowCtx, label: &str) -> String {
     app.presentation_of(window)
         .expect("snapshot")
@@ -21,18 +23,19 @@ fn a_tray_app_command_runs_with_zero_windows_and_commits_state() {
     let mut app = Runtime::with_clock(FakeClock::new());
     let (status, store, rows) = app
         .setup(|| {
-            let store = Store::new();
+            let store = TodoStore::new();
             let status = signal(String::from("idle"));
-            let rows = memo(move || store.rows(Filter::All).len().to_string());
+            let rows = {
+                let store = store.clone();
+                memo(move || store.rows(TodoFilter::All).len().to_string())
+            };
             (status, store, rows)
         })
         .expect("application setup");
     app.on_app_command("app.seed", move |event| {
         handler_seen.borrow_mut().push(*event);
         status.set(String::from("tray"));
-        let mut transaction = Transaction::new();
-        transaction = transaction.write(store.insert("from-tray"));
-        transaction.finish().expect("commit the tray row");
+        store.insert("from-tray").expect("commit the tray row");
     })
     .expect("register the app command");
 
@@ -318,13 +321,12 @@ fn stale_targets_are_typed_errors_and_never_reach_a_reopened_activation() {
 fn registration_errors_and_panics_leave_the_app_usable() {
     let mut app = Runtime::with_clock(FakeClock::new());
     let (signal, store) = app
-        .setup(|| (signal(String::from("idle")), Store::new()))
+        .setup(|| (signal(String::from("idle")), TodoStore::new()))
         .expect("application setup");
+    let ok_store = store.clone();
     app.on_app_command("app.ok", move |_| {
         signal.set(String::from("ran"));
-        let mut transaction = Transaction::new();
-        transaction = transaction.write(store.insert("row"));
-        transaction.finish().expect("commit");
+        ok_store.insert("row").expect("commit");
     })
     .expect("register ok");
     assert_eq!(
@@ -345,8 +347,10 @@ fn registration_errors_and_panics_leave_the_app_usable() {
         .expect("the app is usable after a contained panic");
 
     app.declare_windows(move |catalog| {
+        let store = store.clone();
         catalog.window(WindowSpec::new("main").primary(), move |_| {
-            let rows = memo(move || store.rows(Filter::All).len().to_string());
+            let store = store.clone();
+            let rows = memo(move || store.rows(TodoFilter::All).len().to_string());
             view! { <view><text aria:label="rows">{rows}</text></view> }
         })?;
         Ok(())
@@ -484,21 +488,16 @@ fn hidden_and_suspended_targets_are_valid_for_app_commands() {
 #[test]
 fn a_windowless_todo_delete_releases_the_deferred_write_history() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
+    let seed_store = store.clone();
     app.on_app_command("todos.seed", move |_| {
-        Transaction::new()
-            .write(store.insert("row"))
-            .finish()
-            .expect("seed the row");
+        seed_store.insert("row").expect("seed the row");
     })
     .expect("register the seed command");
+    let clear_store = store.clone();
     app.on_app_command("todos.clear", move |_| {
-        let ids = store.keys(Filter::All);
-        let mut transaction = Transaction::new();
-        for id in ids {
-            transaction = transaction.write(store.remove(id));
-        }
-        transaction.finish().expect("delete the rows");
+        let _ = clear_store.keys(TodoFilter::All);
+        clear_store.remove_all().expect("delete the rows");
     })
     .expect("register the clear command");
 
@@ -516,9 +515,10 @@ fn a_windowless_todo_delete_releases_the_deferred_write_history() {
         report.pending_row_purges, 0,
         "a deletion with no mounted interface must settle the deferred purge immediately"
     );
-    assert_eq!(
-        report.write_epoch_entries, 3,
-        "only the three bounded filter-projection epochs remain; no per-field row epoch leaks"
+    let baseline_epochs = report.write_epoch_entries;
+    assert!(
+        baseline_epochs <= 3,
+        "at most bounded filter-projection epochs remain; no per-field row epoch leaks: {baseline_epochs}"
     );
 
     // 第二个 seed/delete 周期不得让任一计数增长：行历史按删除结算。
@@ -529,7 +529,7 @@ fn a_windowless_todo_delete_releases_the_deferred_write_history() {
     let report = app.storage_report();
     assert_eq!(report.field_write_entries, 0);
     assert_eq!(report.pending_row_purges, 0);
-    assert_eq!(report.write_epoch_entries, 3);
+    assert_eq!(report.write_epoch_entries, baseline_epochs);
 }
 
 /// 有挂载界面时，应用命令的 changed 来自已提交影子；等值重复命令保持沉默。

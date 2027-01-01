@@ -12,65 +12,166 @@
 
 #![allow(unused_braces)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use zenui::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder, StoreError};
 use zenui::prelude::*;
 
 const GOLDEN: &str = include_str!("golden/todolist_public.trace");
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListFilter {
+    All,
+    Active,
+}
+
+#[derive(Clone, Debug)]
+struct TaskRow {
+    id: u64,
+    title: String,
+    completed: bool,
+}
+
+impl Row for TaskRow {
+    type Key = u64;
+
+    fn key(&self) -> u64 {
+        self.id
+    }
+}
+
+const TITLE_FIELD: FieldId = FieldId::new(0);
+const COMPLETED_FIELD: FieldId = FieldId::new(1);
+const ALL_FILTER: FilterId = FilterId::new(0);
+const ACTIVE_FILTER: FilterId = FilterId::new(1);
+
+struct AllTasks;
+impl FilterSpec<TaskRow> for AllTasks {
+    fn id(&self) -> FilterId {
+        ALL_FILTER
+    }
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+    fn matches(&self, _row: &TaskRow) -> bool {
+        true
+    }
+}
+
+struct ActiveTasks;
+impl FilterSpec<TaskRow> for ActiveTasks {
+    fn id(&self) -> FilterId {
+        ACTIVE_FILTER
+    }
+    fn watched_fields(&self) -> &'static [FieldId] {
+        &[COMPLETED_FIELD]
+    }
+    fn matches(&self, row: &TaskRow) -> bool {
+        !row.completed
+    }
+}
+
 #[component]
 fn GoldenTodo() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let filter = signal(Filter::All);
-    let rows = memo(move || store.rows(filter.get()));
-    let remaining = memo(move || format!("{} remaining", store.rows(Filter::Active).len()));
-    let ids: Rc<RefCell<Vec<TodoId>>> = Rc::new(RefCell::new(Vec::new()));
+    let schema = SchemaBuilder::new()
+        .field(FieldDef::comparing(TITLE_FIELD, |r: &TaskRow| &r.title))
+        .field(FieldDef::comparing(COMPLETED_FIELD, |r: &TaskRow| {
+            &r.completed
+        }))
+        .filter(AllTasks)
+        .filter(ActiveTasks)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let next_id = Rc::new(Cell::new(1u64));
+    let filter = signal(ListFilter::All);
+    let store_rows = store.clone();
+    let rows = memo(move || {
+        let fid = match filter.get() {
+            ListFilter::All => ALL_FILTER,
+            ListFilter::Active => ACTIVE_FILTER,
+        };
+        store_rows.watch_rows(fid).expect("filter")
+    });
+    let store_rem = store.clone();
+    let remaining = memo(move || {
+        format!(
+            "{} remaining",
+            store_rem.watch_rows(ACTIVE_FILTER).expect("active").len()
+        )
+    });
+    let ids: Rc<RefCell<Vec<RowId>>> = Rc::new(RefCell::new(Vec::new()));
 
     let seed_ids = ids.clone();
     let toggle_ids = ids.clone();
     let delete_ids = ids.clone();
     let reorder_ids = ids.clone();
+    let store_seed = store.clone();
+    let next_seed = next_id.clone();
+    let store_toggle = store.clone();
+    let store_reorder = store.clone();
+    let store_delete = store.clone();
+    let store_clear = store.clone();
+    let store_insert_d = store.clone();
 
     view! {
         <view>
             <text>{remaining}</text>
             <button on:click={move || {
-                let _ = Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .write(store.insert("C"))
-                    .finish();
-                *seed_ids.borrow_mut() = store.keys(Filter::All);
+                let _ = store_seed.transaction(|tx| {
+                    for title in ["A", "B", "C"] {
+                        let id = next_seed.get();
+                        next_seed.set(id + 1);
+                        tx.insert(TaskRow {
+                            id,
+                            title: String::from(title),
+                            completed: false,
+                        })?;
+                    }
+                    Ok::<_, StoreError>(())
+                });
+                *seed_ids.borrow_mut() = store_seed.ids();
             }}>"Seed"</button>
             <button on:click={move || {
                 if let Some(&id) = toggle_ids.borrow().get(1) {
-                    let _ = Transaction::new().write(store.set_completed(id, true)).finish();
+                    let _ = store_toggle.update(id, |r| r.completed = true);
                 }
             }}>"Toggle B"</button>
-            <button on:click={move || filter.set(Filter::Active)}>"Filter Active"</button>
-            <button on:click={move || filter.set(Filter::All)}>"Filter All"</button>
+            <button on:click={move || filter.set(ListFilter::Active)}>"Filter Active"</button>
+            <button on:click={move || filter.set(ListFilter::All)}>"Filter All"</button>
             <button on:click={move || {
                 let ids = reorder_ids.borrow();
                 if ids.len() == 3 {
-                    let _ = Transaction::new()
-                        .write(store.reorder(&[ids[2], ids[0], ids[1]]))
-                        .finish();
+                    let _ = store_reorder.reorder(&[ids[2], ids[0], ids[1]]);
                 }
             }}>"Reorder"</button>
             <button on:click={move || {
                 if let Some(&id) = delete_ids.borrow().first() {
-                    let _ = Transaction::new().write(store.remove(id)).finish();
+                    let _ = store_delete.remove(id);
                 }
             }}>"Delete A"</button>
             <button on:click={move || {
-                let _ = Transaction::new().write(store.clear_completed()).finish();
+                let _ = store_clear.transaction(|tx| {
+                    for row in tx.ids() {
+                        if tx.get(row).is_some_and(|r| r.completed) {
+                            tx.remove(row)?;
+                        }
+                    }
+                    Ok::<_, StoreError>(())
+                });
             }}>"Clear Done"</button>
             <button on:click={move || {
-                let _ = Transaction::new().write(store.insert("D")).finish();
+                let id = next_id.get();
+                next_id.set(id + 1);
+                let _ = store_insert_d.insert(TaskRow {
+                    id,
+                    title: String::from("D"),
+                    completed: false,
+                });
             }}>"Insert D"</button>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
-                {move |row: RowView<TodoRow>| {
+            <For each={rows} store={store} key={|row: &TaskRow| row.id}>
+                {move |row: RowView<TaskRow>| {
                     // 行标签在挂载时取一次快照，只有行集与 `remaining` 随提交更新；
                     // trace 因此同时记录行窗口（rows）与剩余计数。
                     let snapshot = row.get();

@@ -2386,9 +2386,10 @@ fn a_panicking_close_handler_reports_the_first_flush_failure() {
 /// 按固定顺序进入报告。
 #[test]
 fn a_panicking_close_handler_reports_handler_channels_and_budget() {
+    use crate::todo::TodoStore;
     let mut app = Runtime::with_clock(FakeClock::new());
     let (draft, other, store) = app
-        .setup(|| (signal(0_u32), signal(0_u32), Store::new()))
+        .setup(|| (signal(0_u32), signal(0_u32), TodoStore::new()))
         .expect("setup the channel signals and store");
     app.declare_windows(move |catalog| {
         catalog.window(
@@ -2396,12 +2397,13 @@ fn a_panicking_close_handler_reports_handler_channels_and_budget() {
                 .primary()
                 .close_policy(ClosePolicy::Confirm),
             move |window| {
+                let close_store = store.clone();
                 window
                     .on_close(move |_| {
                         let _rejected = signal(1_u32);
                         draft.with(|_value| {
                             other.set(2_u32);
-                            let _ = Transaction::new().write(store.insert("row")).finish();
+                            let _ = close_store.insert("row");
                         });
                         for _ in 0..80 {
                             let _ = window.request_show("confirm");
@@ -2439,7 +2441,7 @@ fn a_panicking_close_handler_reports_handler_channels_and_budget() {
                 phase: Phase::Event,
             }),
             TurnError::Reactive(ReactiveError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Event,
             })),
             TurnError::BudgetExceeded(TurnBudget::DEFAULT),

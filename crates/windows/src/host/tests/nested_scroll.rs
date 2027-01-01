@@ -1082,21 +1082,24 @@ fn closing_and_reopening_starts_container_offsets_at_zero() {
 /// 滚动容器固定 320 点高，`gap-0` 内容视图保持 spacer 的声明高度；滚动
 /// 只改变容器偏移，行夹具与业务行集不变。
 #[component]
-fn VirtualizedNestedRows(store: Store) -> MountResult<MountPlan> {
-    let visible = memo(move || store.rows(Filter::All));
+fn VirtualizedNestedRows(store: TodoStore) -> MountResult<MountPlan> {
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let reverse_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..10_000 {
-                    transaction = transaction.write(store.insert(format!("row {index:05}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..10_000).map(|index| format!("row {index:05}")))?;
+                Ok(())
             }}>"Seed"</button>
             <button aria:label="reverse" on:click={move || {
-                let ids: Vec<TodoId> = store.keys(Filter::All);
+                let ids: Vec<TodoId> = reverse_store.keys(TodoFilter::All);
                 let reversed: Vec<TodoId> = ids.into_iter().rev().collect();
-                let _ = Transaction::new().write(store.reorder(&reversed)).finish();
+                let _ = reverse_store.reorder(&reversed);
             }}>"Reverse"</button>
             <view
                 aria:label="list"
@@ -1111,7 +1114,7 @@ fn VirtualizedNestedRows(store: Store) -> MountResult<MountPlan> {
                         row-height={px(24.0)}
                     >
                         {move |row: RowView<TodoRow>| {
-                            let title = store.title(row.key()).read_once()?;
+                            let title = row_store.title(row.id()).read_once()?;
                             view! {
                                 <button
                                     aria:label={once(format!("row {title}"))}
@@ -1128,10 +1131,11 @@ fn VirtualizedNestedRows(store: Store) -> MountResult<MountPlan> {
 
 fn nested_virtual_host() -> Host {
     let mut runtime = Runtime::new();
-    let store = runtime.setup(Store::new).expect("the row store");
+    let store = runtime.setup(TodoStore::new).expect("the row store");
     runtime
         .declare_windows(move |catalog| {
             catalog.window(WindowSpec::new(MAIN).primary().sized(480, 360), move |_| {
+                let store = store.clone();
                 view! { <VirtualizedNestedRows store={store} /> }
             })?;
             Ok(())

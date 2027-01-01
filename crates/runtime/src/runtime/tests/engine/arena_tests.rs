@@ -2,11 +2,12 @@
 
 use crate::node::NodeError;
 use crate::prelude::*;
+use crate::runtime::tests::todo_fixture::{TodoFilter, TodoRow, TodoStore};
 use crate::runtime::*;
 
 /// 覆盖 For 行：每个行组件拥有元素与文本节点。
 #[component]
-fn ArenaRow(id: TodoId, store: Store) -> MountResult<MountPlan> {
+fn ArenaRow(id: RowId, store: TodoStore) -> MountResult<MountPlan> {
     let title = store.title(id).read_once()?;
     let label = format!("Row {title}");
     view! {
@@ -36,23 +37,29 @@ fn ArenaShow() -> MountResult<MountPlan> {
 
 /// 覆盖元素、文本、组件、Show 与 For 五种节点。
 #[component]
-fn ArenaList(store: Store) -> MountResult<MountPlan> {
-    let rows = memo(move || store.rows(Filter::All));
-    let seed = move || {
-        let mut transaction = Transaction::new();
-        for index in 0..2 {
-            transaction = transaction.write(store.insert(format!("r{index}")));
-        }
-        transaction.finish().expect("seed the rows");
+fn ArenaList(store: TodoStore) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
     };
+    let seed_store = store.clone();
+    let seed = move || {
+        seed_store
+            .insert_batch((0..2).map(|index| format!("r{index}")))
+            .expect("seed the rows");
+    };
+    let row_store = store.clone();
     view! {
         <view role="main">
             <button aria:label="Seed" on:click={move || seed()}>"Seed"</button>
             <text>"plain"</text>
             <ArenaShow />
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
-                {move |row: RowView<TodoRow>| view! {
-                    <ArenaRow id={row.key()} store={store} />
+                {move |row: RowView<TodoRow>| {
+                    let store = row_store.clone();
+                    view! {
+                        <ArenaRow id={row.id()} store={store} />
+                    }
                 }}
             </For>
         </view>
@@ -61,9 +68,10 @@ fn ArenaList(store: Store) -> MountResult<MountPlan> {
 
 fn fixture() -> (Runtime, WindowCtx) {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let store = store.clone();
             view! { <ArenaList store={store} /> }
         })
     })

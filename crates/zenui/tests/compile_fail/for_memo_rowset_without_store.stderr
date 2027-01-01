@@ -1,68 +1,68 @@
 warning: unnecessary braces around function argument
- --> tests/compile_fail/for_memo_rowset_without_store.rs:5:19
-  |
-5 |         <For each={rows} key={|row: &TodoRow| row.id}>
-  |                   ^    ^
-  |
-  = note: `#[warn(unused_braces)]` (part of `#[warn(unused)]`) on by default
+  --> tests/compile_fail/for_memo_rowset_without_store.rs:18:19
+   |
+18 |         <For each={rows} key={|row: &Item| row.id}>
+   |                   ^    ^
+   |
+   = note: `#[warn(unused_braces)]` (part of `#[warn(unused)]`) on by default
 help: remove these braces
-  |
-5 -         <For each={rows} key={|row: &TodoRow| row.id}>
-5 +         <For each=rows key={|row: &TodoRow| row.id}>
-  |
+   |
+18 -         <For each={rows} key={|row: &Item| row.id}>
+18 +         <For each=rows key={|row: &Item| row.id}>
+   |
 
 warning: unnecessary braces around function argument
- --> tests/compile_fail/for_memo_rowset_without_store.rs:5:30
-  |
-5 |         <For each={rows} key={|row: &TodoRow| row.id}>
-  |                              ^                      ^
-  |
+  --> tests/compile_fail/for_memo_rowset_without_store.rs:18:30
+   |
+18 |         <For each={rows} key={|row: &Item| row.id}>
+   |                              ^                   ^
+   |
 help: remove these braces
-  |
-5 -         <For each={rows} key={|row: &TodoRow| row.id}>
-5 +         <For each={rows} key=|row: &TodoRow| row.id>
-  |
+   |
+18 -         <For each={rows} key={|row: &Item| row.id}>
+18 +         <For each={rows} key=|row: &Item| row.id>
+   |
 
 warning: unnecessary braces around function argument
- --> tests/compile_fail/for_memo_rowset_without_store.rs:6:13
-  |
-6 |             {|_row: RowView<TodoRow>| view! { <text>"row"</text> }}
-  |             ^                                                     ^
-  |
+  --> tests/compile_fail/for_memo_rowset_without_store.rs:19:13
+   |
+19 |             {|_row: RowView<Item>| view! { <text>"row"</text> }}
+   |             ^                                                  ^
+   |
 help: remove these braces
-  |
-6 -             {|_row: RowView<TodoRow>| view! { <text>"row"</text> }}
-6 +             |_row: RowView<TodoRow>| view! { <text>"row"</text> }
-  |
+   |
+19 -             {|_row: RowView<Item>| view! { <text>"row"</text> }}
+19 +             |_row: RowView<Item>| view! { <text>"row"</text> }
+   |
 
 error[E0277]: `For` needs a store to resolve row data
- --> tests/compile_fail/for_memo_rowset_without_store.rs:5:19
-  |
-4 | /     view! {
-5 | |         <For each={rows} key={|row: &TodoRow| row.id}>
-  | |                   ^----^
-  | |                   ||
-  | |                   |this tail expression is of type `Memo<RowSet>`
-  | |                   this row source has no Store handle
-6 | |             {|_row: RowView<TodoRow>| view! { <text>"row"</text> }}
-7 | |         </For>
-8 | |     }
-  | |_____- required by a bound introduced by this call
-  |
-  = help: the trait `IntoForSource` is not implemented for `zenui::Memo<zenui::prelude::RowSet>`
-  = note: pass the `store` attribute alongside `each`, or use a `Rows` source that carries its Store
+  --> tests/compile_fail/for_memo_rowset_without_store.rs:18:19
+   |
+17 | /     view! {
+18 | |         <For each={rows} key={|row: &Item| row.id}>
+   | |                   ^----^
+   | |                   ||
+   | |                   |this tail expression is of type `Memo<RowSet>`
+   | |                   this row source has no Store handle
+19 | |             {|_row: RowView<Item>| view! { <text>"row"</text> }}
+20 | |         </For>
+21 | |     }
+   | |_____- required by a bound introduced by this call
+   |
+   = help: the trait `IntoForSource` is not implemented for `zenui::Memo<zenui::prelude::RowSet>`
+   = note: pass the `store` attribute alongside `each`, or use a `Rows` source that carries its Store
 help: the following other types implement trait `IntoForSource`
- --> $WORKSPACE/crates/view/src/plan.rs
-  |
-  | impl<R: Row> IntoForSource for ForSource<R> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ForSource<R>`
+  --> $WORKSPACE/crates/view/src/plan.rs
+   |
+   | impl<R: Row> IntoForSource for ForSource<R> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ForSource<R>`
 ...
-  | impl<R: Row, F: FilterSpec<R>> IntoForSource for Rows<R, F> {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `zenui::model::Rows<R, F>`
+   | impl<R: Row, F: FilterSpec<R>> IntoForSource for Rows<R, F> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `zenui::model::Rows<R, F>`
 note: required by a bound in `zenui::view::for_each`
- --> $WORKSPACE/crates/view/src/plan.rs
-  |
-  | pub fn for_each<R: Row, K: RowKey>(
-  |        -------- required by a bound in this function
-  |     source: impl IntoForSource<Row = R>,
-  |                  ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `for_each`
+  --> $WORKSPACE/crates/view/src/plan.rs
+   |
+   | pub fn for_each<R: Row, K: RowKey>(
+   |        -------- required by a bound in this function
+   |     source: impl IntoForSource<Row = R>,
+   |                  ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `for_each`

@@ -572,14 +572,6 @@ impl Runtime {
         self.state.borrow().unmounts
     }
 
-    /// Todo Store 的累计计数快照。
-    ///
-    /// runtime 只填充行集查询/缓存/行访问、提交与模型写入这些字段，其余
-    /// 字段保持 0。性能门禁按 turn 取前后差值，而不是清零后重测。
-    pub fn counters(&self) -> Counters {
-        self.state.borrow().store_counters
-    }
-
     /// 当前 live 数据的内存报告；UI/For 持久内存与共享 `RowSet` 分开计。
     ///
     /// 诊断与内存门禁使用；见 [`MemoryReport`] 的计费边界。报告只观察，

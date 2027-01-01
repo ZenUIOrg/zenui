@@ -6,16 +6,17 @@ use super::*;
 /// 1001 行未声明 `row-height` 的 `For`；点击 Seed 后超过告警阈值。
 #[component]
 fn PublicNonWindowedList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..1_001 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..1_001).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| view! {
@@ -125,16 +126,17 @@ fn a_cleanup_panic_reaches_the_public_sink() {
 /// 使用 `&mut BlurEvent`：按值兼容适配器会执行 `HandlerOutcome`，但 payload 副本无法控制完整事件。
 #[component]
 fn PublicBlurFailureList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| view! {
@@ -247,20 +249,21 @@ fn PublicBlurSentinel(slot: Rc<RefCell<Option<Signal<i32>>>>) -> MountResult<Mou
 /// 窗口化行的 blur 写入已释放的 sentinel：flush 变成 typed Context fault。
 #[component]
 fn PublicBlurFaultList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let open = signal(true);
     let slot: Rc<RefCell<Option<Signal<i32>>>> = Rc::new(RefCell::new(None));
     let sentinel_child = Rc::clone(&slot);
     let sentinel_blur = Rc::clone(&slot);
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <button
                 aria:label="Drop sentinel"
@@ -396,16 +399,17 @@ fn a_row_window_blur_flush_fault_reaches_the_public_sink_and_the_loop_survives()
 /// 推荐的拼写。
 #[component]
 fn PublicBlurPanicList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..100 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..100).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| view! {

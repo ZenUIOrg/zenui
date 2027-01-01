@@ -159,11 +159,18 @@ pub const WORKLOADS: &[Workload] = &[
     },
 ];
 
+use crate::bench_store::{BenchFilter, BenchRow, BenchStore};
+
 #[component]
-fn BenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
+fn BenchWindow(store: BenchStore, rows: usize) -> MountResult<MountPlan> {
     let draft = signal(String::new());
-    let filter = signal(Filter::All);
-    let visible = memo(move || store.rows(filter.get()));
+    let filter = signal(BenchFilter::All);
+    let store_vis = store.clone();
+    let visible = memo(move || store_vis.rows(filter.get()));
+    let store_seed = store.clone();
+    let store_noop = store.clone();
+    let store_mut = store.clone();
+    let store_item = store.clone();
 
     view! {
         <view>
@@ -175,38 +182,28 @@ fn BenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..rows {
-                        transaction = transaction.write(store.insert(format!("row {index:05}")));
-                    }
-                    let _ = transaction.finish();
+                    store_seed.insert_batch((0..rows).map(|index| format!("row {index:05}")));
                 }}
             >"Seed"</button>
             <button
                 aria:label="noop"
                 on:click={move || {
-                    let _ = Transaction::new().finish();
+                    store_noop.noop();
                 }}
             >"Noop"</button>
             <button
                 aria:label="mutate"
                 on:click={move || {
-                    let keys = store.keys(Filter::All);
-                    let mut transaction = Transaction::new();
-                    if let Some(first) = keys.first() {
-                        transaction = transaction.write(store.remove(*first));
-                    }
-                    transaction = transaction.write(store.insert("churn"));
-                    let _ = transaction.finish();
+                    store_mut.mutate_first_and_insert("churn");
                 }}
             >"Mutate"</button>
             <button
                 aria:label="filter"
                 on:click={move || {
-                    filter.set(if filter.get() == Filter::All {
-                        Filter::Active
+                    filter.set(if filter.get() == BenchFilter::All {
+                        BenchFilter::Active
                     } else {
-                        Filter::All
+                        BenchFilter::All
                     });
                 }}
             >"Filter"</button>
@@ -214,12 +211,13 @@ fn BenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
                 <For
                     each={visible}
                     store={store}
-                    key={|row: &TodoRow| row.id}
+                    key={|row: &BenchRow| row.id}
                     row-height={px(ROW_HEIGHT_PX)}
                 >
-                    {move |row: RowView<TodoRow>| {
-                        let id = row.key();
-                        let completed = store.completed(id);
+                    {move |row: RowView<BenchRow>| {
+                        let id = row.id();
+                        let completed = store_item.completed(id);
+                        let store_cb = store_item.clone();
                         view! {
                             <view>
                                 <text>{once(row.get().title.clone())}</text>
@@ -227,9 +225,7 @@ fn BenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
                                     aria:label={once(format!("done {}", row.get().title))}
                                     checked={completed}
                                     on:change={move |done: bool| {
-                                        let _ = Transaction::new()
-                                            .write(store.set_completed(id, done))
-                                            .finish();
+                                        store_cb.set_completed(id, done);
                                     }}
                                 />
                             </view>
@@ -246,19 +242,18 @@ fn BenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
 /// 行带所属容器是列表本身；`gap-0` 内容视图保持两段 spacer 的声明高度，
 /// 因此内容范围恒为 `10k × 行高`，与挂载窗口无关。
 #[component]
-fn NestedBenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
-    let visible = memo(move || store.rows(Filter::All));
+fn NestedBenchWindow(store: BenchStore, rows: usize) -> MountResult<MountPlan> {
+    let store_vis = store.clone();
+    let visible = memo(move || store_vis.rows(BenchFilter::All));
+    let store_seed = store.clone();
+    let store_item = store.clone();
 
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..rows {
-                        transaction = transaction.write(store.insert(format!("row {index:05}")));
-                    }
-                    let _ = transaction.finish();
+                    store_seed.insert_batch((0..rows).map(|index| format!("row {index:05}")));
                 }}
             >"Seed"</button>
             <view
@@ -270,11 +265,11 @@ fn NestedBenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
                     <For
                         each={visible}
                         store={store}
-                        key={|row: &TodoRow| row.id}
+                        key={|row: &BenchRow| row.id}
                         row-height={px(ROW_HEIGHT_PX)}
                     >
-                        {move |row: RowView<TodoRow>| {
-                            let completed = store.completed(row.key());
+                        {move |row: RowView<BenchRow>| {
+                            let completed = store_item.completed(row.id());
                             view! {
                                 <view style:height={once(px(ROW_HEIGHT_PX))}>
                                     <text>{once(row.get().title.clone())}</text>
@@ -290,27 +285,25 @@ fn NestedBenchWindow(store: Store, rows: usize) -> MountResult<MountPlan> {
 }
 
 #[component]
-fn DirectRows(store: Store, rows: usize, shared: Signal<String>) -> MountResult<MountPlan> {
-    let visible = memo(move || store.rows(Filter::All));
+fn DirectRows(store: BenchStore, rows: usize, shared: Signal<String>) -> MountResult<MountPlan> {
+    let store_vis = store.clone();
+    let visible = memo(move || store_vis.rows(BenchFilter::All));
+    let store_seed = store.clone();
 
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..rows {
-                        transaction = transaction.write(store.insert(format!("row {index:05}")));
-                    }
-                    let _ = transaction.finish();
+                    store_seed.insert_batch((0..rows).map(|index| format!("row {index:05}")));
                 }}
             >"Seed"</button>
             <button
                 aria:label="equal"
                 on:click={move || shared.set(shared.get())}
             >"Equal"</button>
-            <For each={visible} store={store} key={|row: &TodoRow| row.id} row-height={px(ROW_HEIGHT_PX)}>
-                {move |_row: RowView<TodoRow>| {
+            <For each={visible} store={store} key={|row: &BenchRow| row.id} row-height={px(ROW_HEIGHT_PX)}>
+                {move |_row: RowView<BenchRow>| {
                     let value = shared;
                     view! { <view><text>{value}</text></view> }
                 }}
@@ -376,11 +369,12 @@ fn MultiPane(detail: Signal<u64>, show_detail: bool) -> MountResult<MountPlan> {
 fn single(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
     let mut app = Runtime::new();
     let store = app
-        .setup(Store::new)
+        .setup(BenchStore::new)
         .map_err(|error| fail(error.to_string()))?;
     let window = app
         .open_window("main", move |_| {
-            view! { <BenchWindow store={store} rows={rows} /> }
+            let s = store.clone();
+            view! { <BenchWindow store={s} rows={rows} /> }
         })
         .map_err(|error| fail(error.to_string()))?;
     app.click_label("seed")
@@ -391,11 +385,12 @@ fn single(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
 fn nested(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
     let mut app = Runtime::new();
     let store = app
-        .setup(Store::new)
+        .setup(BenchStore::new)
         .map_err(|error| fail(error.to_string()))?;
     let window = app
         .open_window("main", move |_| {
-            view! { <NestedBenchWindow store={store} rows={rows} /> }
+            let s = store.clone();
+            view! { <NestedBenchWindow store={s} rows={rows} /> }
         })
         .map_err(|error| fail(error.to_string()))?;
     app.click_label("seed")
@@ -406,11 +401,12 @@ fn nested(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
 fn direct(rows: usize) -> PerfResult<(Runtime, WindowCtx)> {
     let mut app = Runtime::new();
     let (store, shared) = app
-        .setup(|| (Store::new(), signal(String::from("shared"))))
+        .setup(|| (BenchStore::new(), signal(String::from("shared"))))
         .map_err(|error| fail(error.to_string()))?;
     let window = app
         .open_window("main", move |_| {
-            view! { <DirectRows store={store} rows={rows} shared={shared} /> }
+            let s = store.clone();
+            view! { <DirectRows store={s} rows={rows} shared={shared} /> }
         })
         .map_err(|error| fail(error.to_string()))?;
     app.click_label("seed")
@@ -1398,25 +1394,24 @@ fn hover_1k() -> PerfResult<Measurement> {
     const GROUPS: usize = 200;
     let mut app = Runtime::new();
     let store = app
-        .setup(Store::new)
+        .setup(BenchStore::new)
         .map_err(|error| fail(error.to_string()))?;
     let window = app
         .open_window("main", move |_| {
-            let visible = memo(move || store.rows(Filter::All));
+            let store_vis = store.clone();
+            let visible = memo(move || store_vis.rows(BenchFilter::All));
+            let store_seed = store.clone();
+            let store_for = store.clone();
             view! {
                 <view class="flex flex-col">
                     <button
                         aria:label="seed"
                         on:click={move || {
-                            let mut tx = Transaction::new();
-                            for index in 0..GROUPS {
-                                tx = tx.write(store.insert(format!("g-{index}")));
-                            }
-                            let _ = tx.finish();
+                            store_seed.insert_batch((0..GROUPS).map(|index| format!("g-{index}")));
                         }}
                     >"Seed"</button>
-                    <For each={visible} store={store} key={|row: &TodoRow| row.id}>
-                        {move |row: RowView<TodoRow>| {
+                    <For each={visible} store={store_for} key={|row: &BenchRow| row.id}>
+                        {move |row: RowView<BenchRow>| {
                             let name = row.get().title.clone();
                             view! {
                                 <view
@@ -1505,12 +1500,18 @@ fn resize_60f() -> PerfResult<Measurement> {
 
     let mut app = Runtime::new();
     let (nav_store, card_store) = app
-        .setup(|| (Store::new(), Store::new()))
+        .setup(|| (BenchStore::new(), BenchStore::new()))
         .map_err(|error| fail(error.to_string()))?;
     let window = app
         .open_window("main", move |_| {
-            let nav_rows = memo(move || nav_store.rows(Filter::All));
-            let card_rows = memo(move || card_store.rows(Filter::All));
+            let nav_vis = nav_store.clone();
+            let nav_rows = memo(move || nav_vis.rows(BenchFilter::All));
+            let card_vis = card_store.clone();
+            let card_rows = memo(move || card_vis.rows(BenchFilter::All));
+            let nav_seed = nav_store.clone();
+            let card_seed = card_store.clone();
+            let nav_for = nav_store.clone();
+            let card_for = card_store.clone();
             view! {
                 <view class="flex flex-row w-full h-full bg-[#101010] text-[#e5e5e5]">
                     <view class="w-[220px] shrink-0 flex flex-col gap-1 p-3 bg-[#181818]">
@@ -1518,20 +1519,12 @@ fn resize_60f() -> PerfResult<Measurement> {
                             aria:label="seed"
                             class="h-[28px] px-2 rounded bg-[#242424]"
                             on:click={move || {
-                                let mut nav_tx = Transaction::new();
-                                for index in 0..NAV_ITEMS {
-                                    nav_tx = nav_tx.write(nav_store.insert(format!("Section {index:02}")));
-                                }
-                                let _ = nav_tx.finish();
-                                let mut card_tx = Transaction::new();
-                                for index in 0..CARDS {
-                                    card_tx = card_tx.write(card_store.insert(format!("Action {index:02}")));
-                                }
-                                let _ = card_tx.finish();
+                                nav_seed.insert_batch((0..NAV_ITEMS).map(|index| format!("Section {index:02}")));
+                                card_seed.insert_batch((0..CARDS).map(|index| format!("Action {index:02}")));
                             }}
                         >"Seed"</button>
-                        <For each={nav_rows} store={nav_store} key={|row: &TodoRow| row.id}>
-                            {move |row: RowView<TodoRow>| {
+                        <For each={nav_rows} store={nav_for} key={|row: &BenchRow| row.id}>
+                            {move |row: RowView<BenchRow>| {
                                 let label = row.get().title.clone();
                                 view! {
                                     <view class="h-[24px] px-2 rounded flex flex-row items-center bg-[#202020]">
@@ -1556,8 +1549,8 @@ fn resize_60f() -> PerfResult<Measurement> {
                             </text>
                         </view>
                         <view class="flex flex-row flex-wrap gap-2">
-                            <For each={card_rows} store={card_store} key={|row: &TodoRow| row.id}>
-                                {move |row: RowView<TodoRow>| {
+                            <For each={card_rows} store={card_for} key={|row: &BenchRow| row.id}>
+                                {move |row: RowView<BenchRow>| {
                                     let title = row.get().title.clone();
                                     view! {
                                         <view class="w-[120px] h-[52px] p-2 rounded border border-[#333333] bg-[#1e1e1e] flex flex-col justify-between">
@@ -1628,11 +1621,14 @@ fn spinner_tier1c_60f() -> PerfResult<Measurement> {
 
     let mut app = Runtime::new();
     let store = app
-        .setup(Store::new)
+        .setup(BenchStore::new)
         .map_err(|error| fail(error.to_string()))?;
     let window = app
         .open_window("main", move |_| {
-            let rows = memo(move || store.rows(Filter::All));
+            let store_vis = store.clone();
+            let rows = memo(move || store_vis.rows(BenchFilter::All));
+            let store_seed = store.clone();
+            let store_for = store.clone();
             view! {
                 <view class="flex flex-col gap-3 p-4 w-full h-full bg-[#101010] text-[#e5e5e5]">
                     <view class="flex flex-row items-center gap-2">
@@ -1640,11 +1636,7 @@ fn spinner_tier1c_60f() -> PerfResult<Measurement> {
                             aria:label="seed"
                             class="h-[32px] px-3 rounded-md bg-[#2563eb] text-[#ffffff] flex flex-row items-center gap-2"
                             on:click={move || {
-                                let mut tx = Transaction::new();
-                                for index in 0..BUTTONS {
-                                    tx = tx.write(store.insert(format!("Action {index:02}")));
-                                }
-                                let _ = tx.finish();
+                                store_seed.insert_batch((0..BUTTONS).map(|index| format!("Action {index:02}")));
                             }}
                         >
                             <icon name="loader-2" class="w-4 h-4 animate-spin" />
@@ -1652,8 +1644,8 @@ fn spinner_tier1c_60f() -> PerfResult<Measurement> {
                         </button>
                     </view>
                     <view class="flex flex-row flex-wrap gap-2">
-                        <For each={rows} store={store} key={|row: &TodoRow| row.id}>
-                            {move |row: RowView<TodoRow>| {
+                        <For each={rows} store={store_for} key={|row: &BenchRow| row.id}>
+                            {move |row: RowView<BenchRow>| {
                                 let label = row.get().title.clone();
                                 view! {
                                     <view class="h-[32px] px-3 rounded-md border border-[#333333] bg-[#1e1e1e] flex flex-row items-center gap-1.5">

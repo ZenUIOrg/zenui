@@ -10,31 +10,38 @@ use std::rc::Rc;
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 #[component]
 fn StagingWriteHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
+    let seed_store = store.clone();
+    let grow_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <button aria:label="grow" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("c")).finish()
+                grow_store.insert("c")?;
+                Ok(())
             }}>"grow"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| -> MountResult<MountPlan> {
                     if armed.get() {
                         // 结构 staging 的 factory 只能读；写入被写入门拒绝，且
                         // 被忽略的返回值不能在 turn 收尾时悄悄补报。
-                        let first = store.keys(Filter::All)[0];
-                        let _ = Transaction::new().write(store.remove(first)).finish();
+                        let first = row_store.ids()[0];
+                        let _ = row_store.remove(first);
                     }
                     view! { <text>{once(row.key().raw().to_string())}</text> }
                 }}
@@ -88,12 +95,12 @@ fn a_for_factory_write_is_rejected_as_a_structure_write_and_keeps_the_tree() {
 
 #[component]
 fn ShowWriteHost() -> MountResult<MountPlan> {
-    let store = Store::new();
+    let store = TodoStore::new();
     let open = signal(false);
     let branch: ChildrenFactory = ChildrenFactory::from(move || {
         // Show 分支 factory 与行 factory 同属结构 staging：写入被拒绝，
         // 拟议分支不提交。
-        let _ = Transaction::new().write(store.insert("ghost")).finish();
+        let _ = store.insert("ghost");
         view! { <text>"branch"</text> }
     });
     view! {
@@ -197,7 +204,7 @@ fn every_failing_tree_in_one_flush_is_reported() {
 }
 
 #[component]
-fn FieldBinding(store: Store, id: TodoId) -> MountResult<MountPlan> {
+fn FieldBinding(store: TodoStore, id: RowId) -> MountResult<MountPlan> {
     view! {
         <view aria:label="bound"><text>{store.title(id)}</text></view>
     }
@@ -205,28 +212,32 @@ fn FieldBinding(store: Store, id: TodoId) -> MountResult<MountPlan> {
 
 #[component]
 fn KeydownDeleteHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let target: Signal<Option<TodoId>> = signal(None);
+    let store = TodoStore::new();
+    let target: Signal<Option<RowId>> = signal(None);
     let ready = signal(false);
+    let seed_store = store.clone();
+    let del_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("row")).finish()?;
-                let id = store
-                    .keys(Filter::All)
-                    .into_iter()
-                    .next()
-                    .expect("the inserted row");
+                let (_key, id) = seed_store.insert("row")?;
                 target.set(Some(id));
                 Ok(())
             }}>"seed"</button>
             <button aria:label="bind" on:click={move || ready.set(true)}>"bind"</button>
             <button aria:label="delete" on:click={move || -> Result<(), WriteError> {
                 let id = target.get().expect("seeded");
-                Transaction::new().write(store.remove(id)).finish()
+                del_store.remove(id)?;
+                Ok(())
             }}>"delete"</button>
             <Show when={ready}>
-                <FieldBinding store={store} id={target.get().expect("seeded")} />
+                {{
+                    let store = store.clone();
+                    ChildrenFactory::from(move || {
+                        let store = store.clone();
+                        view! { <FieldBinding store={store} id={target.get().expect("seeded")} /> }
+                    })
+                }}
             </Show>
         </view>
     }

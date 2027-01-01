@@ -7,6 +7,7 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui_demo::{TodoFilter, TodoRow, TodoStore};
 use zenui_render::{Direction, InteractionPaths, Scene, SceneEnv, ScrollOffset, Viewport};
 
 const ROW_HEIGHT: f32 = 20.0;
@@ -18,17 +19,18 @@ const ROWS: usize = 10_000;
 /// 外层容器有自己的填充内容，因此内外两个偏移互不相干：行带必须跟随
 /// 内层列表，而不是外层或窗口根。
 #[component]
-fn NestedVirtualList(store: Store, rows: usize) -> MountResult<MountPlan> {
-    let visible = memo(move || store.rows(Filter::All));
+fn NestedVirtualList(store: TodoStore, rows: usize) -> MountResult<MountPlan> {
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let list_height = signal(px(LIST_HEIGHT));
+    let seed_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view role="main">
             <button aria:label="seed" on:click={move || {
-                let mut transaction = Transaction::new();
-                for index in 0..rows {
-                    transaction = transaction.write(store.insert(format!("row {index:05}")));
-                }
-                let _ = transaction.finish();
+                let _ = seed_store.insert_batch((0..rows).map(|index| format!("row {index:05}")));
             }}>"Seed"</button>
             <button aria:label="grow" on:click={move || list_height.set(px(LIST_HEIGHT * 2.0))}>"Grow"</button>
             <view
@@ -49,7 +51,7 @@ fn NestedVirtualList(store: Store, rows: usize) -> MountResult<MountPlan> {
                         row-height={px(ROW_HEIGHT)}
                     >
                         {move |row: RowView<TodoRow>| {
-                            let title = store.title(row.key()).read_once()?;
+                            let title = row_store.title(row.id()).read_once()?;
                             view! {
                                 <view style:height={once(px(ROW_HEIGHT))}>
                                     <text>{once(title)}</text>
@@ -68,16 +70,17 @@ fn NestedVirtualList(store: Store, rows: usize) -> MountResult<MountPlan> {
 
 /// 一个裁剪但不接受用户滚动的容器；它的 padding box 仍是行带视口。
 #[component]
-fn ClippedVirtualList(store: Store, rows: usize) -> MountResult<MountPlan> {
-    let visible = memo(move || store.rows(Filter::All));
+fn ClippedVirtualList(store: TodoStore, rows: usize) -> MountResult<MountPlan> {
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view role="main">
             <button aria:label="seed" on:click={move || {
-                let mut transaction = Transaction::new();
-                for index in 0..rows {
-                    transaction = transaction.write(store.insert(format!("row {index:05}")));
-                }
-                let _ = transaction.finish();
+                let _ = seed_store.insert_batch((0..rows).map(|index| format!("row {index:05}")));
             }}>"Seed"</button>
             <view
                 aria:label="clip"
@@ -92,7 +95,7 @@ fn ClippedVirtualList(store: Store, rows: usize) -> MountResult<MountPlan> {
                     row-height={px(ROW_HEIGHT)}
                 >
                     {move |row: RowView<TodoRow>| {
-                        let title = store.title(row.key()).read_once()?;
+                        let title = row_store.title(row.id()).read_once()?;
                         view! {
                             <view style:height={once(px(ROW_HEIGHT))}>
                                 <text>{once(title)}</text>
@@ -108,9 +111,10 @@ fn ClippedVirtualList(store: Store, rows: usize) -> MountResult<MountPlan> {
 
 fn nested_app(rows: usize) -> (Runtime, WindowCtx) {
     let mut app = Runtime::new();
-    let store = app.setup(Store::new).expect("the fixture store");
+    let store = app.setup(TodoStore::new).expect("the fixture store");
     let window = app
         .open_window("main", move |_| {
+            let store = store.clone();
             view! { <NestedVirtualList store={store} rows={rows} /> }
         })
         .expect("open the nested window");
@@ -120,9 +124,10 @@ fn nested_app(rows: usize) -> (Runtime, WindowCtx) {
 
 fn clipped_app(rows: usize) -> (Runtime, WindowCtx) {
     let mut app = Runtime::new();
-    let store = app.setup(Store::new).expect("the fixture store");
+    let store = app.setup(TodoStore::new).expect("the fixture store");
     let window = app
         .open_window("main", move |_| {
+            let store = store.clone();
             view! { <ClippedVirtualList store={store} rows={rows} /> }
         })
         .expect("open the clipped window");

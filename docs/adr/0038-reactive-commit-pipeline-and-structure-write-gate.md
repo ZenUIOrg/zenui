@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
+superseded_by: [0104]
 ---
 
 # 响应式提交管线与结构写入门

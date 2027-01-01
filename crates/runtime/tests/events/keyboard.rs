@@ -2463,23 +2463,25 @@ fn a_keydown_in_one_window_reports_a_deferred_publish_in_another() {
 /// 失败 turn 不运行结构阶段。下一次兄弟 keydown 的收尾重算行集：已挂载
 /// 窗口不变，但总行数与底部 spacer 高度变化，行带是已提交呈现的一部分。
 #[component]
-fn WindowedGrowFault(store: Store, armed: Rc<Cell<bool>>) -> MountResult<MountPlan> {
+fn WindowedGrowFault(
+    store: crate::todo::TodoStore,
+    armed: Rc<Cell<bool>>,
+) -> MountResult<MountPlan> {
+    use crate::todo::{TodoFilter, TodoRow};
     // 直接以 Signal<RowSet> 为行集来源：写入命中 For 的结构消费者（本 turn
     // 记入写入证据），收尾重试本身不经过 memo 跳，只由结构指纹报告。
-    let rows = signal(store.rows(Filter::All));
+    let rows = signal(store.rows(TodoFilter::All));
     let sink = signal(0_i32);
     let lazy = memo(move || {
         sink.set(1);
         1_i32
     });
+    let seed_store = store.clone();
     let seed = move || {
-        let mut transaction = Transaction::new();
-        for index in 0..30 {
-            transaction = transaction.write(store.insert(format!("r{index}")));
-        }
-        let _ = transaction.finish();
-        rows.set(store.rows(Filter::All));
+        let _ = seed_store.insert_batch((0..30).map(|index| format!("r{index}")));
+        rows.set(seed_store.rows(TodoFilter::All));
     };
+    let fault_store = store.clone();
     view! {
         <view>
             <button aria:label="grow-seed" on:click={move || seed()}>"Seed"</button>
@@ -2487,12 +2489,8 @@ fn WindowedGrowFault(store: Store, armed: Rc<Cell<bool>>) -> MountResult<MountPl
                 aria:label="grow-fault"
                 on:keydown={move |_event: &mut KeyEvent| {
                     if armed.get() {
-                        let mut transaction = Transaction::new();
-                        for index in 0..5 {
-                            transaction = transaction.write(store.insert(format!("n{index}")));
-                        }
-                        let _ = transaction.finish();
-                        rows.set(store.rows(Filter::All));
+                        let _ = fault_store.insert_batch((0..5).map(|index| format!("n{index}")));
+                        rows.set(fault_store.rows(TodoFilter::All));
                         let _ = lazy.get();
                     }
                 }}
@@ -2515,16 +2513,19 @@ fn WindowedGrowFault(store: Store, armed: Rc<Cell<bool>>) -> MountResult<MountPl
 
 #[test]
 fn a_sibling_routed_keydown_reports_a_windowed_for_band_change() {
+    use crate::todo::TodoStore;
     let armed = Rc::new(Cell::new(true));
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows({
         let armed = armed.clone();
         move |catalog| {
+            let store = store.clone();
             catalog.window(WindowSpec::new("main").primary(), {
                 let armed = armed.clone();
                 move |_| {
                     let armed = armed.clone();
+                    let store = store.clone();
                     view! { <WindowedGrowFault store={store} armed={armed} /> }
                 }
             })?;

@@ -12,6 +12,8 @@ use std::rc::Rc;
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 #[component]
 fn Editor(
     label: String,
@@ -33,39 +35,42 @@ fn Editor(
 
 #[component]
 fn SiblingFors(rows: usize, focus: Rc<Cell<u32>>, blur: Rc<Cell<u32>>) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let active = memo(move || store.rows(Filter::Active));
-    let completed = memo(move || store.rows(Filter::Completed));
+    let store = TodoStore::new();
+    let active = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::Active))
+    };
+    let completed = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::Completed))
+    };
     let active_focus = focus.clone();
     let active_blur = blur.clone();
     let completed_focus = focus;
     let completed_blur = blur;
+    let seed_store = store.clone();
+    let move_store = store.clone();
+    let active_store = store.clone();
+    let completed_store = store.clone();
 
     view! {
         <view>
             <view
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..rows {
-                        transaction = transaction.write(store.insert(format!("row {index}")));
-                    }
-                    let _ = transaction.finish();
+                    let _ = seed_store.insert_batch((0..rows).map(|index| format!("row {index}")));
                 }}
             >"Seed"</view>
             <view
                 aria:label="move"
                 on:click={move || {
-                    let keys = store.keys(Filter::All);
-                    let mut transaction = Transaction::new();
-                    if let Some(first) = keys.first() {
-                        transaction = transaction.write(store.set_completed(*first, true));
+                    if let Some(first) = move_store.ids().first().copied() {
+                        let _ = move_store.set_completed(first, true);
                     }
-                    let _ = transaction.finish();
                 }}
             >"Move"</view>
             <view>
-                <For each={active} store={store} key={|row: &TodoRow| row.id}>
+                <For each={active} store={active_store} key={|row: &TodoRow| row.id}>
                     {move |row: RowView<TodoRow>| {
                         let title = row.get().title.clone();
                         let focus = active_focus.clone();
@@ -82,7 +87,7 @@ fn SiblingFors(rows: usize, focus: Rc<Cell<u32>>, blur: Rc<Cell<u32>>) -> MountR
                 </For>
             </view>
             <view>
-                <For each={completed} store={store} key={|row: &TodoRow| row.id}>
+                <For each={completed} store={completed_store} key={|row: &TodoRow| row.id}>
                     {move |row: RowView<TodoRow>| {
                         let title = row.get().title.clone();
                         let focus = completed_focus.clone();
@@ -182,42 +187,48 @@ fn a_fresh_mount_in_the_only_freed_slot_does_not_receive_focus() {
 
 #[component]
 fn WindowedPair(focus: Rc<Cell<u32>>, blur: Rc<Cell<u32>>) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let active = memo(move || store.rows(Filter::Active));
-    let completed = memo(move || store.rows(Filter::Completed));
+    let store = TodoStore::new();
+    let active = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::Active))
+    };
+    let completed = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::Completed))
+    };
     let active_focus = focus.clone();
     let active_blur = blur.clone();
     let completed_focus = focus;
     let completed_blur = blur;
+    let seed_store = store.clone();
+    let complete_store = store.clone();
+    let active_store = store.clone();
+    let completed_store = store.clone();
 
     view! {
         <view>
             <view
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..4 {
-                        transaction =
-                            transaction.write(store.insert(format!("row {index}")));
-                    }
-                    let _ = transaction.finish();
+                    let _ = seed_store.insert_batch((0..4).map(|index| format!("row {index}")));
                 }}
             >"Seed"</view>
             <view
                 aria:label="complete"
                 on:click={move || {
-                    let keys = store.keys(Filter::All);
-                    let mut transaction = Transaction::new();
-                    for key in keys.iter().take(2) {
-                        transaction = transaction.write(store.set_completed(*key, true));
-                    }
-                    let _ = transaction.finish();
+                    let ids = complete_store.ids();
+                    let _ = complete_store.row_store().transaction(|tx| {
+                        for row in ids.iter().take(2) {
+                            tx.update(*row, |item| item.completed = true)?;
+                        }
+                        Ok::<_, zenui_runtime::model::StoreError>(())
+                    });
                 }}
             >"Complete"</view>
             <view class="gap-0">
                 <For
                     each={active}
-                    store={store}
+                    store={active_store}
                     key={|row: &TodoRow| row.id}
                     row-height={px(20.0)}
                 >
@@ -241,7 +252,7 @@ fn WindowedPair(focus: Rc<Cell<u32>>, blur: Rc<Cell<u32>>) -> MountResult<MountP
             <view class="gap-0">
                 <For
                     each={completed}
-                    store={store}
+                    store={completed_store}
                     key={|row: &TodoRow| row.id}
                     row-height={px(20.0)}
                 >

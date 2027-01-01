@@ -5,6 +5,9 @@
 
 extern crate zenui_runtime as zenui;
 
+#[path = "../common/todo.rs"]
+mod todo;
+
 mod acceptance;
 mod change_tracking;
 mod cycle_recovery;
