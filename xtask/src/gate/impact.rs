@@ -443,6 +443,10 @@ mod tests {
         let tc_report = compute_impact(&ws, vec!["rust-toolchain.toml".to_owned()]);
         assert!(tc_report.full_workspace);
         assert!(tc_report.touches_template);
+
+        let lock_report = compute_impact(&ws, vec!["Cargo.lock".to_owned()]);
+        assert!(lock_report.full_workspace);
+        assert!(lock_report.touches_template);
     }
 
     #[test]

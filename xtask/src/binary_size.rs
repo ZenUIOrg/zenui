@@ -94,6 +94,8 @@ pub struct PeInfo {
 pub struct LldMapSummary {
     pub top_crates: Vec<CrateSize>,
     pub forbidden_symbol_hits: Vec<String>,
+    pub parsed_chunks: usize,
+    pub parsed_symbols: usize,
 }
 
 /// 单个 profile 下一次构建产出的可执行文件体积摘要。
@@ -528,9 +530,12 @@ fn build_and_measure(
 
     let lldmap = if emit_lldmap {
         if map_path.is_file() {
-            let text = fs::read_to_string(&map_path)
+            let raw = fs::read(&map_path)
                 .map_err(|err| format!("读取 /lldmap {} 失败：{err}", map_path.display()))?;
-            parse_lldmap(&text, forbid_symbols)
+            let text = String::from_utf8_lossy(&raw);
+            let parsed = parse_lldmap(&text, forbid_symbols);
+            validate_lldmap_for_symbol_gate(profile, &map_path, &parsed, forbid_symbols)?;
+            parsed
         } else if !forbid_symbols.is_empty() {
             return Err(format!(
                 "[{profile}] 启用了禁用符号校验，但链接器未产出 `/lldmap` 文件 {}",
@@ -815,6 +820,8 @@ pub fn parse_lldmap(text: &str, forbid_symbols: &[String]) -> LldMapSummary {
     let mut current_section = String::new();
     let mut per_crate: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     let mut hits = BTreeSet::new();
+    let mut parsed_chunks = 0usize;
+    let mut parsed_symbols = 0usize;
 
     struct PendingChunk {
         addr: String,
@@ -824,19 +831,21 @@ pub fn parse_lldmap(text: &str, forbid_symbols: &[String]) -> LldMapSummary {
         symbol_crate: Option<String>,
     }
 
-    let flush_pending =
-        |pending: &mut Option<PendingChunk>, per_crate: &mut BTreeMap<String, (u64, u64, u64)>| {
-            if let Some(chunk) = pending.take() {
-                let bucket = chunk.symbol_crate.unwrap_or(chunk.fallback_crate);
-                let entry = per_crate.entry(bucket).or_insert((0, 0, 0));
-                if chunk.section == ".text" {
-                    entry.0 = entry.0.saturating_add(chunk.size);
-                } else if chunk.section == ".rdata" {
-                    entry.1 = entry.1.saturating_add(chunk.size);
-                }
-                entry.2 = entry.2.saturating_add(chunk.size);
+    let flush_pending = |pending: &mut Option<PendingChunk>,
+                         per_crate: &mut BTreeMap<String, (u64, u64, u64)>,
+                         parsed_chunks: &mut usize| {
+        if let Some(chunk) = pending.take() {
+            *parsed_chunks = parsed_chunks.saturating_add(1);
+            let bucket = chunk.symbol_crate.unwrap_or(chunk.fallback_crate);
+            let entry = per_crate.entry(bucket).or_insert((0, 0, 0));
+            if chunk.section == ".text" {
+                entry.0 = entry.0.saturating_add(chunk.size);
+            } else if chunk.section == ".rdata" {
+                entry.1 = entry.1.saturating_add(chunk.size);
             }
-        };
+            entry.2 = entry.2.saturating_add(chunk.size);
+        }
+    };
 
     let mut pending: Option<PendingChunk> = None;
 
@@ -849,12 +858,15 @@ pub fn parse_lldmap(text: &str, forbid_symbols: &[String]) -> LldMapSummary {
         };
         let leading_spaces = tail.bytes().take_while(|&b| b == b' ').count();
         if leading_spaces == 0 {
-            flush_pending(&mut pending, &mut per_crate);
+            flush_pending(&mut pending, &mut per_crate, &mut parsed_chunks);
             current_section = tail.trim().to_owned();
             continue;
         }
         if leading_spaces >= 16 {
             let symbol = tail.trim();
+            if !symbol.is_empty() {
+                parsed_symbols = parsed_symbols.saturating_add(1);
+            }
             if !forbid_symbols.is_empty() && !symbol.is_empty() {
                 for needle in forbid_symbols {
                     if symbol.contains(needle.as_str()) {
@@ -871,7 +883,7 @@ pub fn parse_lldmap(text: &str, forbid_symbols: &[String]) -> LldMapSummary {
             }
             continue;
         }
-        flush_pending(&mut pending, &mut per_crate);
+        flush_pending(&mut pending, &mut per_crate, &mut parsed_chunks);
         if size == 0 {
             continue;
         }
@@ -884,7 +896,7 @@ pub fn parse_lldmap(text: &str, forbid_symbols: &[String]) -> LldMapSummary {
             symbol_crate: None,
         });
     }
-    flush_pending(&mut pending, &mut per_crate);
+    flush_pending(&mut pending, &mut per_crate, &mut parsed_chunks);
 
     let mut top_crates: Vec<CrateSize> = per_crate
         .into_iter()
@@ -907,7 +919,27 @@ pub fn parse_lldmap(text: &str, forbid_symbols: &[String]) -> LldMapSummary {
     LldMapSummary {
         top_crates,
         forbidden_symbol_hits: hits.into_iter().collect(),
+        parsed_chunks,
+        parsed_symbols,
     }
+}
+
+/// 当启用了禁用符号校验时，拒绝空/截断或列格式不兼容的 `/lldmap` 静默放行。
+fn validate_lldmap_for_symbol_gate(
+    profile: &str,
+    map_path: &Path,
+    summary: &LldMapSummary,
+    forbid_symbols: &[String],
+) -> Result<(), String> {
+    if !forbid_symbols.is_empty() && (summary.parsed_chunks == 0 || summary.parsed_symbols == 0) {
+        return Err(format!(
+            "[{profile}] /lldmap {} 解析覆盖为空（输入节={}，符号={}），疑似文件截断或格式不兼容；禁用符号门禁拒绝放行",
+            map_path.display(),
+            summary.parsed_chunks,
+            summary.parsed_symbols
+        ));
+    }
+    Ok(())
 }
 
 /// 从 demangled Rust 符号提取根 crate 名（如 `zenui_style::...` 或 `<zenui_render::... as ...>`）。
@@ -986,8 +1018,7 @@ pub fn check_budget(
     let mut violations = Vec::new();
     for report in reports {
         if !budget.forbidden_dlls.is_empty()
-            && report.subsystem.is_none()
-            && report.sections.is_empty()
+            && (report.subsystem.is_none() || report.sections.is_empty())
         {
             violations.push(format!(
                 "[{}] 无法解析 PE 头，无法执行 forbidden_dlls 校验",
@@ -1176,17 +1207,42 @@ mod tests {
     #[test]
     fn extracts_single_bin_from_dual_lib_and_bin_metadata() {
         let meta = serde_json::json!({
-            "packages": [{
-                "name": "minimal-app",
-                "manifest_path": "templates/minimal-app/Cargo.toml",
-                "targets": [
-                    { "name": "minimal_app", "kind": ["lib"] },
-                    { "name": "minimal-app", "kind": ["bin"] }
-                ]
-            }]
+            "packages": [
+                {
+                    "name": "minimal-app",
+                    "manifest_path": "templates/minimal-app/Cargo.toml",
+                    "targets": [
+                        { "name": "minimal_app", "kind": ["lib"] },
+                        { "name": "minimal-app", "kind": ["bin"] }
+                    ]
+                },
+                {
+                    "name": "lib-only",
+                    "manifest_path": "crates/lib-only/Cargo.toml",
+                    "targets": [{ "name": "lib_only", "kind": ["lib"] }]
+                }
+            ]
         });
         assert_eq!(
-            extract_single_bin_from_metadata(&meta, None, None).expect("single bin"),
+            extract_single_bin_from_metadata(
+                &meta,
+                Some(Path::new("templates/minimal-app/Cargo.toml")),
+                None
+            )
+            .expect("member bin"),
+            "minimal-app"
+        );
+        assert!(
+            extract_single_bin_from_metadata(
+                &meta,
+                Some(Path::new("crates/lib-only/Cargo.toml")),
+                None
+            )
+            .is_err(),
+            "lib-only member manifest must not fall through to sibling workspace bin"
+        );
+        assert_eq!(
+            extract_single_bin_from_metadata(&meta, None, None).expect("virtual root single bin"),
             "minimal-app"
         );
     }
@@ -1259,8 +1315,50 @@ Address  Size     Align Out     In      Symbol
         assert_eq!(summary.top_crates[1].text_bytes, 0x40);
         assert_eq!(summary.top_crates[2].crate_name, "kernel32.lib");
         assert_eq!(summary.top_crates[2].text_bytes, 0x20);
+        assert_eq!(summary.parsed_chunks, 4);
+        assert_eq!(summary.parsed_symbols, 1);
         assert_eq!(summary.forbidden_symbol_hits.len(), 1);
         assert!(summary.forbidden_symbol_hits[0].contains("CapabilityMatrix"));
+        assert!(
+            validate_lldmap_for_symbol_gate(
+                "release",
+                Path::new("ok.map"),
+                &summary,
+                &["CapabilityMatrix".to_owned()],
+            )
+            .is_ok()
+        );
+
+        let empty_map = parse_lldmap(
+            "Address  Size     Align Out     In      Symbol\n",
+            &["CapabilityMatrix".to_owned()],
+        );
+        assert_eq!(empty_map.parsed_chunks, 0);
+        assert_eq!(empty_map.parsed_symbols, 0);
+        let err = validate_lldmap_for_symbol_gate(
+            "release",
+            Path::new("empty.map"),
+            &empty_map,
+            &["CapabilityMatrix".to_owned()],
+        )
+        .expect_err("header-only lldmap must fail closed for symbol gate");
+        assert!(err.contains("解析覆盖为空"));
+
+        let chunks_without_symbols = parse_lldmap(
+            "00001000 00001000  4096 .text\n00001000 00000100    16         foo.obj:(.text)\n",
+            &["CapabilityMatrix".to_owned()],
+        );
+        assert_eq!(chunks_without_symbols.parsed_chunks, 1);
+        assert_eq!(chunks_without_symbols.parsed_symbols, 0);
+        assert!(
+            validate_lldmap_for_symbol_gate(
+                "release",
+                Path::new("nosym.map"),
+                &chunks_without_symbols,
+                &["CapabilityMatrix".to_owned()],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1326,13 +1424,24 @@ Address  Size     Align Out     In      Symbol
             subsystem: None,
             sections: Vec::new(),
             imports: Vec::new(),
-            ..small_ok
+            ..small_ok.clone()
         };
         assert!(
             check_budget(&budget, Some("minimal"), &[non_pe])
                 .iter()
                 .any(|v| v.contains("无法解析 PE 头")),
             "missing PE header must fail closed for forbidden_dlls"
+        );
+        let truncated_opt_hdr = BinarySizeReport {
+            subsystem: None,
+            imports: Vec::new(),
+            ..small_ok
+        };
+        assert!(
+            check_budget(&budget, Some("minimal"), &[truncated_opt_hdr])
+                .iter()
+                .any(|v| v.contains("无法解析 PE 头")),
+            "missing PE subsystem must fail closed even when sections are present"
         );
     }
 

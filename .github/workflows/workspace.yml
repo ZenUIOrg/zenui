@@ -47,6 +47,7 @@ jobs:
               - 'registry/**'
               - 'templates/**'
               - 'budgets/**'
+              - '.cargo/**'
               - '.github/workflows/**'
               - '.github/actions/**'
               - '.github/scripts/**'
