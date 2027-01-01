@@ -579,11 +579,15 @@ impl ValuePoolId {
                 value,
                 raw,
                 author_raw,
+                #[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
                 has_var_or_attr,
+                #[cfg(not(any(feature = "blob-encode", all(test, feature = "runtime-css"))))]
+                    has_var_or_attr: _,
             } => PoolEntrySnapshot::Custom {
                 value,
                 raw: raw.as_str(),
                 author_raw: author_raw.as_str(),
+                #[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
                 has_var_or_attr: *has_var_or_attr,
             },
         }
@@ -601,6 +605,7 @@ pub(crate) enum PoolEntrySnapshot<'a> {
         value: &'a CssValue,
         raw: &'a str,
         author_raw: &'a str,
+        #[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
         has_var_or_attr: bool,
     },
 }
@@ -1310,6 +1315,7 @@ impl StagedBlobPoolEntry {
         })
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn is_custom(&self) -> bool {
         matches!(self.entry, PoolEntry::Custom { .. })
     }
@@ -1328,6 +1334,7 @@ impl StagedBlobPoolEntry {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn has_var_or_attr(&self) -> bool {
         match &self.entry {
             PoolEntry::Css {
@@ -1339,10 +1346,12 @@ impl StagedBlobPoolEntry {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn css_value(&self) -> &CssValue {
         self.entry.css_value()
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn raw_var_text(&self) -> Option<&str> {
         match &self.entry {
             PoolEntry::Css { raw, .. } => raw.as_deref(),
@@ -1350,6 +1359,7 @@ impl StagedBlobPoolEntry {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn author_raw_text(&self) -> Option<&str> {
         match &self.entry {
             PoolEntry::Css { .. } => None,

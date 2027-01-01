@@ -784,7 +784,7 @@ mod tests {
         CapabilityMatrix, CompiledSheet, ComputedStyle, Environment, Facts, Inherited, NodeFacts,
         ReducedMotionPref, Resolve, StyleLayers,
     };
-    use zenui_css_value_parse::value::CssValue;
+    use zenui_css_ir::value::CssValue;
 
     #[test]
     fn easing_function_sampling_covers_bezier_steps_and_css_easing_2_linear() {

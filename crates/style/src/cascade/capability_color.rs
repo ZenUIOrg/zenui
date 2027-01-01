@@ -1,6 +1,6 @@
 //! S01 能力矩阵的 CSS Color 4/5 静态、动态 `var()` 与相对颜色通道校验。
 
-use zenui_css_value_parse::value::{
+use zenui_css_ir::value::{
     ColorChannelSlot, CssColor, CssValue, ListSeparator, check_color_legacy_comma_nfa,
     check_color_mix_nfa, check_color_space_nfa, check_relative_color_math_fn,
 };
@@ -502,7 +502,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
 }
 
 fn is_color_value_depth(v: &CssValue, depth: usize) -> bool {
-    if depth > zenui_css_value_parse::value::MAX_VALUE_DEPTH {
+    if depth > zenui_css_ir::value::MAX_VALUE_DEPTH {
         return false;
     }
     let check_opt_alpha = |a: Option<&CssValue>| a.is_none_or(is_color_num_pct_channel);
@@ -519,11 +519,39 @@ fn is_color_value_depth(v: &CssValue, depth: usize) -> bool {
                 && is_color_num_pct_channel(b)
                 && check_opt_alpha(alpha.as_deref())
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
-            is_color_angle_num_channel(h)
-                && is_color_num_pct_channel(s)
-                && is_color_num_pct_channel(l)
-                && check_opt_alpha(alpha.as_deref())
+        CssValue::Color(CssColor::Hsl {
+            h,
+            s,
+            l,
+            alpha,
+            legacy_comma,
+        }) => {
+            let h_ok = if *legacy_comma {
+                as_ident_lower(h).as_deref() != Some("none") && is_color_angle_num_channel(h)
+            } else {
+                is_color_angle_num_channel(h)
+            };
+            let sl_ok = |ch: &CssValue| {
+                if *legacy_comma {
+                    matches!(ch, CssValue::Percentage(p) if p.is_finite())
+                        || matches!(
+                            ch,
+                            CssValue::Calc(e)
+                                if is_finite_calc_expected(e, CalcExpected::Percentage)
+                        )
+                        || matches!(ch, CssValue::Var { .. })
+                } else {
+                    is_color_num_pct_channel(ch)
+                }
+            };
+            let a_ok = alpha.as_deref().is_none_or(|a| {
+                if *legacy_comma {
+                    as_ident_lower(a).as_deref() != Some("none") && is_color_num_pct_channel(a)
+                } else {
+                    is_color_num_pct_channel(a)
+                }
+            });
+            h_ok && sl_ok(s) && sl_ok(l) && a_ok
         }
         CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
             is_color_num_pct_channel(l)

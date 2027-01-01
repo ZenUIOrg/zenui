@@ -1,8 +1,8 @@
 // 框架内置默认样式表与内建回退 `@keyframes` 的唯一 CSS 源文本。
 //
-// 本文件同时被 `crates/render/build.rs`（以 `CapabilityMatrix::CURRENT` 编译并编码为
-// `$OUT_DIR/*.zcs1`，供运行期零解析水合）与单元测试（核对预编译载荷与现场解析等价）包含，
-// 保证零离线二进制漂移且运行期不链接 `zenui-css-parse`。
+// 本文件同时被 `crates/render/build.rs`（以 `CapabilityMatrix::CURRENT` 编译并生成
+// `$OUT_DIR/*.rs` `StaticSheet`（`ZCT1`）静态表，供运行期零解析水合）与单元测试（核对预编译表与现场解析等价）包含，
+// 保证零离线漂移且运行期不链接 `zenui-css-parse`。
 
 /// `Origin::Base`：UA 默认与 Tailwind preflight 子集（ADR-0075）。
 pub(crate) const PREFLIGHT_BASE_CSS: &str = "\

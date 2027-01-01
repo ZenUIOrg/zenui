@@ -273,7 +273,7 @@ fn check_target_tree(tree_stdout: &str, violations: &mut Vec<String>) {
             && reported.insert(format!("crate:{name}"))
         {
             violations.push(format!(
-                "最小 consumer 的目标侧依赖树包含 {name}；默认静态应用不得链接完整解析器或运行期 Tailwind 编译器"
+                "最小 consumer 的目标侧依赖树包含 {name}；默认静态应用不得链接 CSS 样式表解析器或运行期 Tailwind 编译器"
             ));
         }
         if name == "zenui-style" {

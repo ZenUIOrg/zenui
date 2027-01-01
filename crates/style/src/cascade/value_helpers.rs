@@ -10,6 +10,8 @@ use zenui_css_value_parse::value::{
 
 use super::color_spaces::color_space_css_name;
 use super::property::StandardProperty;
+pub(crate) use super::property_syntax::truncate_diag_text;
+pub(crate) use super::resolve_var::escape_css_string_literal;
 
 enum ValOrCalc<'a> {
     Val(&'a CssValue),

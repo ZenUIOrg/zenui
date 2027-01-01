@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::*;
 use crate::cascade::calc_eval::{CalcContext, EvalQty, eval_css_qty};

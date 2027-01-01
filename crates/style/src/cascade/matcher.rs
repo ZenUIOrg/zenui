@@ -5,7 +5,7 @@
 
 use std::sync::OnceLock;
 
-use zenui_css_value_parse::selector::{
+use zenui_css_ir::selector::{
     ComplexSelector, CompoundSelector, PseudoClass, PseudoElement, SelectorList, SimpleSelector,
     TextDirection,
 };

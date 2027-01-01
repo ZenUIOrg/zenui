@@ -11,7 +11,7 @@ use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use super::InlineDecl;
 #[cfg(feature = "runtime-css")]
@@ -21,6 +21,14 @@ use super::sheet::LoweredSheetBuilder;
 use super::sheet::{
     CompiledSheet, MAX_INTERNED_CLASS_SHEETS, MAX_INTERNED_COMPILED_SHEETS, SheetInternError,
     SheetParseError,
+};
+#[cfg(feature = "runtime-css")]
+use super::sheet_intern_pools::{
+    BlobKey, BlobReservationGuard, BorrowedBlobKey, InternedBlobKey, compiled_blob_class_sheet_pool,
+};
+use super::sheet_intern_pools::{
+    BorrowedStaticKey, InFlightCompile, InternedStaticKey, StaticReservationGuard, StaticSheetKey,
+    compiled_static_class_sheet_pool,
 };
 
 /// 供 `view!` 宏展开静态已下沉 `class="..."` 使用的单条下沉规则静态描述。
@@ -76,10 +84,11 @@ pub struct Sheet {
 enum SheetSource {
     /// 全局规范空样式表哨兵（[`Sheet::EMPTY`] 专用，跨 crate 按规范身份等价）。
     Empty,
-    /// `css!` 作用域表：保留编译期 `const` hooks，可选携带已校验 CSS 原文或编译期二进制载荷与懒水合槽。
+    /// `css!` 作用域表：保留编译期 `const` hooks，可选携带已校验 CSS 原文、编译期二进制载荷或静态 IR 与懒水合槽。
     Scope {
         css: Option<&'static str>,
         blob: Option<&'static [u8]>,
+        static_sheet: Option<&'static super::static_ir::StaticSheet>,
         compiled: Option<&'static OnceLock<CompiledSheet>>,
     },
     /// 仅携带规范化 token 列表的 class 表（兼容旧 token-only 路径）。
@@ -105,10 +114,16 @@ impl fmt::Debug for SheetSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("Empty"),
-            Self::Scope { css, blob, .. } => f
+            Self::Scope {
+                css,
+                blob,
+                static_sheet,
+                ..
+            } => f
                 .debug_struct("Scope")
                 .field("has_css", &css.is_some())
                 .field("has_blob", &blob.is_some())
+                .field("has_static", &static_sheet.is_some())
                 .finish(),
             Self::ClassTokens(tokens) => f.debug_tuple("ClassTokens").field(tokens).finish(),
             Self::CompiledClass { tokens, .. } => f
@@ -156,6 +171,7 @@ impl Sheet {
             source: SheetSource::Scope {
                 css: None,
                 blob: None,
+                static_sheet: None,
                 compiled: None,
             },
             hooks,
@@ -176,6 +192,7 @@ impl Sheet {
             source: SheetSource::Scope {
                 css: Some(css),
                 blob: None,
+                static_sheet: None,
                 compiled: Some(compiled),
             },
             hooks,
@@ -187,6 +204,7 @@ impl Sheet {
     /// 宏展开期已由 `CompiledSheet::parse_css`（[`super::CapabilityMatrix::CURRENT`]）完成校验与编码；
     /// 运行期首次访问时强制要求 `checked_current == true` 并按 `SelectorCheckMode::Strict` 经
     /// Phase 1 单源门禁核验后原子水合并缓存于 `compiled` 槽中。
+    #[cfg(feature = "runtime-css")]
     pub const fn scope_compiled_blob(
         hooks: &'static [&'static str],
         blob: &'static [u8],
@@ -196,6 +214,27 @@ impl Sheet {
             source: SheetSource::Scope {
                 css: None,
                 blob: Some(blob),
+                static_sheet: None,
+                compiled: Some(compiled),
+            },
+            hooks,
+        }
+    }
+
+    /// 携带编译期类型化静态 IR（[`super::static_ir::StaticSheet`]）与懒水合槽的 `css!` 作用域表。
+    ///
+    /// 运行期首次访问时零解析按 `SelectorCheckMode::Strict` 水合并缓存于 `compiled` 槽中。
+    #[doc(hidden)]
+    pub const fn scope_static_sheet(
+        hooks: &'static [&'static str],
+        static_sheet: &'static super::static_ir::StaticSheet,
+        compiled: &'static OnceLock<CompiledSheet>,
+    ) -> Self {
+        Self {
+            source: SheetSource::Scope {
+                css: None,
+                blob: None,
+                static_sheet: Some(static_sheet),
                 compiled: Some(compiled),
             },
             hooks,
@@ -564,6 +603,7 @@ impl Sheet {
     /// - 不同载荷字节即使携带相同 token 集合也绝不互相覆盖，且绝不污染确定性 Tailwind 下沉池；
     /// - 首次命中经 Phase 1 `CapabilityMatrix::CURRENT` 单源门禁核验后原子水合，失败返回专用的
     ///   无效载荷哨兵（不会伪装成池容量满载）。
+    #[cfg(feature = "runtime-css")]
     pub fn interned_compiled_blob(
         tokens: &'static [&'static str],
         blob: &'static [u8],
@@ -675,6 +715,119 @@ impl Sheet {
         sheet
     }
 
+    /// 供 `view!` / `recipe!` 宏展开编译期类型化静态 IR（[`super::static_ir::StaticSheet`]）
+    /// 使用的按规范化 token 与静态表内容去重驻留入口（零样式表解析器 `zenui-css-parse`）。
+    #[doc(hidden)]
+    pub fn interned_static_sheet(
+        tokens: &'static [&'static str],
+        static_sheet: &'static super::static_ir::StaticSheet,
+    ) -> &'static Sheet {
+        let mut stack_buf = [""; 32];
+        let mut heap_buf: Vec<&str> = Vec::new();
+        let canonical: &[&str] = if tokens.len() <= stack_buf.len() {
+            let n = tokens.len();
+            stack_buf[..n].copy_from_slice(tokens);
+            let slice = &mut stack_buf[..n];
+            slice.sort_unstable();
+            let dedup_len = dedup_sorted_str_slice(slice);
+            &stack_buf[..dedup_len]
+        } else {
+            heap_buf.extend_from_slice(tokens);
+            heap_buf.sort_unstable();
+            heap_buf.dedup();
+            heap_buf.as_slice()
+        };
+        let lookup_wrapped = BorrowedStaticKey(canonical, static_sheet);
+        let lookup_key: &dyn StaticSheetKey = &lookup_wrapped;
+        let pool = compiled_static_class_sheet_pool();
+        {
+            let state = pool.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&sheet) = state.entries.get(lookup_key) {
+                return sheet;
+            }
+        }
+        let current_thread = std::thread::current().id();
+        let flight_key = (
+            canonical
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>(),
+            static_sheet,
+        );
+        let mut reservation = loop {
+            let wait_flight = {
+                let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
+                if let Some(&sheet) = state.entries.get(lookup_key) {
+                    return sheet;
+                }
+                if let Some(flight) = state.in_flight.get(&flight_key) {
+                    if flight.owner == current_thread {
+                        return &Self::CLASS_POOL_OVERFLOW;
+                    }
+                    Some(Arc::clone(flight))
+                } else {
+                    if state.entries.len().saturating_add(state.reserved)
+                        >= MAX_INTERNED_CLASS_SHEETS
+                    {
+                        return &Self::CLASS_POOL_OVERFLOW;
+                    }
+                    state.reserved += 1;
+                    let flight = Arc::new(InFlightCompile::new(current_thread));
+                    state
+                        .in_flight
+                        .insert(flight_key.clone(), Arc::clone(&flight));
+                    break StaticReservationGuard {
+                        pool,
+                        key: flight_key,
+                        flight,
+                        active: true,
+                    };
+                }
+            };
+            if let Some(flight) = wait_flight {
+                flight.wait();
+            }
+        };
+
+        let Ok(compiled) = super::static_ir_hydrate::hydrate_static_sheet(
+            static_sheet,
+            super::capability::SelectorCheckMode::Lowered,
+        ) else {
+            return &Self::INVALID_COMPILED_BLOB;
+        };
+
+        let sheet = {
+            let mut state = pool.write().unwrap_or_else(PoisonError::into_inner);
+            reservation.active = false;
+            state.reserved = state.reserved.saturating_sub(1);
+            state.in_flight.remove(&reservation.key);
+            if let Some(&existing) = state.entries.get(lookup_key) {
+                existing
+            } else {
+                let leaked_strs: Vec<&'static str> = canonical
+                    .iter()
+                    .map(|s| Box::leak((*s).to_owned().into_boxed_str()) as &'static str)
+                    .collect();
+                let leaked_tokens: &'static [&'static str] =
+                    Box::leak(leaked_strs.into_boxed_slice());
+                let leaked_compiled: &'static CompiledSheet = Box::leak(Box::new(compiled));
+                let static_ref: &'static Sheet = Box::leak(Box::new(Self {
+                    source: SheetSource::CompiledClass {
+                        tokens: leaked_tokens,
+                        sheet: leaked_compiled,
+                    },
+                    hooks: &[],
+                }));
+                state
+                    .entries
+                    .insert(InternedStaticKey(leaked_tokens, static_sheet), static_ref);
+                static_ref
+            }
+        };
+        reservation.flight.finish();
+        sheet
+    }
+
     /// 将一张已编译样式表驻留到有界池中，供 [`super::ComposeInput`] 以 [`SheetRef`] 持有。
     ///
     /// 每次调用均在静态有界池中分配一个新槽位而不按内容去重；调用方应对同一份
@@ -719,6 +872,21 @@ impl Sheet {
                 Ok(Some(sheet))
             }
             SheetSource::Scope {
+                static_sheet: Some(ir),
+                compiled: Some(slot),
+                ..
+            } => {
+                if let Some(sheet) = slot.get() {
+                    return Ok(Some(sheet));
+                }
+                let decoded = super::static_ir_hydrate::hydrate_static_sheet(
+                    ir,
+                    super::capability::SelectorCheckMode::Strict,
+                )?;
+                Ok(Some(slot.get_or_init(|| decoded)))
+            }
+            #[cfg(feature = "runtime-css")]
+            SheetSource::Scope {
                 blob: Some(blob),
                 compiled: Some(slot),
                 ..
@@ -733,6 +901,10 @@ impl Sheet {
                 )?;
                 Ok(Some(slot.get_or_init(|| decoded)))
             }
+            #[cfg(not(feature = "runtime-css"))]
+            SheetSource::Scope { blob: Some(_), .. } => Err(SheetParseError::UnsupportedInput(
+                "decoding legacy `ZCS1` scope blobs requires the `runtime-css` feature",
+            )),
             #[cfg(feature = "runtime-css")]
             SheetSource::Scope {
                 css: Some(css),
@@ -812,6 +984,11 @@ impl Sheet {
                 }
                 | SheetSource::Scope {
                     blob: Some(_),
+                    compiled: Some(_),
+                    ..
+                }
+                | SheetSource::Scope {
+                    static_sheet: Some(_),
                     compiled: Some(_),
                     ..
                 }
@@ -947,35 +1124,6 @@ fn dedup_sorted_str_slice(slice: &mut [&str]) -> usize {
     write
 }
 
-struct InFlightCompile {
-    owner: std::thread::ThreadId,
-    done: Mutex<bool>,
-    cvar: Condvar,
-}
-
-impl InFlightCompile {
-    fn new(owner: std::thread::ThreadId) -> Self {
-        Self {
-            owner,
-            done: Mutex::new(false),
-            cvar: Condvar::new(),
-        }
-    }
-
-    fn wait(&self) {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*done {
-            done = self.cvar.wait(done).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    fn finish(&self) {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        *done = true;
-        self.cvar.notify_all();
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct ClassSheetPool {
     entries: HashMap<InternedTokens, &'static Sheet>,
@@ -1012,113 +1160,6 @@ impl Drop for PoolReservationGuard<'_> {
             self.flight.finish();
         }
     }
-}
-
-trait BlobKey {
-    fn tokens(&self) -> &[&str];
-    fn blob(&self) -> &[u8];
-}
-
-struct BorrowedBlobKey<'a>(&'a [&'a str], &'a [u8]);
-
-impl BlobKey for BorrowedBlobKey<'_> {
-    #[inline]
-    fn tokens(&self) -> &[&str] {
-        self.0
-    }
-    #[inline]
-    fn blob(&self) -> &[u8] {
-        self.1
-    }
-}
-
-#[derive(Clone, Copy)]
-struct InternedBlobKey(&'static [&'static str], &'static [u8]);
-
-impl BlobKey for InternedBlobKey {
-    #[inline]
-    fn tokens(&self) -> &[&str] {
-        self.0
-    }
-    #[inline]
-    fn blob(&self) -> &[u8] {
-        self.1
-    }
-}
-
-impl<'a> Borrow<dyn BlobKey + 'a> for InternedBlobKey {
-    #[inline]
-    fn borrow(&self) -> &(dyn BlobKey + 'a) {
-        self
-    }
-}
-
-impl PartialEq for dyn BlobKey + '_ {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.tokens() == other.tokens()
-            && (std::ptr::eq(self.blob(), other.blob()) || self.blob() == other.blob())
-    }
-}
-
-impl Eq for dyn BlobKey + '_ {}
-
-impl Hash for dyn BlobKey + '_ {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.tokens().hash(state);
-        self.blob().hash(state);
-    }
-}
-
-impl PartialEq for InternedBlobKey {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && (std::ptr::eq(self.1, other.1) || self.1 == other.1)
-    }
-}
-
-impl Eq for InternedBlobKey {}
-
-impl Hash for InternedBlobKey {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-        self.1.hash(state);
-    }
-}
-
-#[derive(Default)]
-struct CompiledBlobClassPool {
-    entries: HashMap<InternedBlobKey, &'static Sheet>,
-    in_flight: HashMap<(Vec<String>, &'static [u8]), Arc<InFlightCompile>>,
-    reserved: usize,
-}
-
-struct BlobReservationGuard<'a> {
-    pool: &'a RwLock<CompiledBlobClassPool>,
-    key: (Vec<String>, &'static [u8]),
-    flight: Arc<InFlightCompile>,
-    active: bool,
-}
-
-impl Drop for BlobReservationGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            {
-                let mut state = self.pool.write().unwrap_or_else(PoisonError::into_inner);
-                state.reserved = state.reserved.saturating_sub(1);
-                state.in_flight.remove(&self.key);
-            }
-            self.flight.finish();
-        }
-    }
-}
-
-static COMPILED_BLOB_CLASS_SHEETS: OnceLock<RwLock<CompiledBlobClassPool>> = OnceLock::new();
-
-fn compiled_blob_class_sheet_pool() -> &'static RwLock<CompiledBlobClassPool> {
-    COMPILED_BLOB_CLASS_SHEETS.get_or_init(|| RwLock::new(CompiledBlobClassPool::default()))
 }
 
 static LOWERED_CLASS_SHEETS: OnceLock<RwLock<ClassSheetPool>> = OnceLock::new();

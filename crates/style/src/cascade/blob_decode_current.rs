@@ -1,9 +1,9 @@
 //! Phase 1 `ZCS1`/`ZCI1` 的 `CURRENT` 单源门禁核验与 `required_caps` 重算（拆离自 `blob_decode.rs`）。
 //!
-//! 在未启用 `runtime-css` 的静态运行期二进制中：
-//! - 任何携带 `RuleCondition::Supports(_)`（含 `SupportsCondition::Selector`）的载荷直接返回
-//!   [`SheetParseError::UnsupportedInput`]，绝不返回 `Ok(false)` 导致 `not selector(...)` 翻转；
-//! - 全部声明与关键帧的 `required_caps: u32` 在 Phase 1 无锁重算并强制与头部核对一致，杜绝伪造。
+//! 本模块随 `blob_decode` 受 `runtime-css` 门控编译：
+//! - 全部 `checked_current` 载荷在触碰全局池前完成 `CURRENT` 准入与 `@supports` 活性核验；
+//! - 全部声明、`@property` 初始值、`@keyframes` 与 `theme_defaults` 的 `required_caps: u32`
+//!   在 Phase 1 瞬时词法预算保护下无锁重算并强制与头部核对一致，杜绝伪造与瞬时峰值越界。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ use super::super::caps::{
     CapPredicate, CapabilityFlags, css_value_contains_dashed_border_style,
     css_value_contains_gradient, css_value_contains_grid_display,
     required_caps_for_property_initial_value, required_caps_for_standard_parts,
-    required_caps_for_standard_with,
+    required_caps_for_standard_with, required_caps_for_theme_default,
 };
 use super::super::property::StandardProperty;
 use super::super::property_syntax::check_registered_property_parts_for_current;
@@ -43,12 +43,8 @@ pub(super) struct CurrentValidationCache<'a> {
     custom_pool_checked: Vec<bool>,
     serialized_pool_raw: HashMap<usize, String>,
     std_pool_checked: HashSet<(usize, StandardProperty, RuleTargetContext)>,
-    #[cfg(feature = "runtime-css")]
     supports_decl: HashMap<(&'a str, &'a str), bool>,
-    #[cfg(feature = "runtime-css")]
     supports_sel: HashMap<&'a str, bool>,
-    #[cfg(not(feature = "runtime-css"))]
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 impl<'a> CurrentValidationCache<'a> {
@@ -58,42 +54,27 @@ impl<'a> CurrentValidationCache<'a> {
             custom_pool_checked: vec![false; pool_len],
             serialized_pool_raw: HashMap::new(),
             std_pool_checked: HashSet::new(),
-            #[cfg(feature = "runtime-css")]
             supports_decl: HashMap::new(),
-            #[cfg(feature = "runtime-css")]
             supports_sel: HashMap::new(),
-            #[cfg(not(feature = "runtime-css"))]
-            _marker: std::marker::PhantomData,
         })
     }
 
     pub(super) fn check_supports_syntax_and_active(
         &mut self,
-        #[cfg_attr(not(feature = "runtime-css"), allow(unused_variables))] r: &mut BlobReader<'_>,
+        r: &mut BlobReader<'_>,
         conditions: &'a [Arc<RuleCondition>],
     ) -> Result<bool, SheetParseError> {
-        #[cfg_attr(not(feature = "runtime-css"), allow(unused_mut))]
         let mut active = true;
         for cond in conditions {
             if let RuleCondition::Supports(sup) = cond.as_ref() {
-                #[cfg(feature = "runtime-css")]
-                {
-                    CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
-                    if !CapabilityMatrix::CURRENT.evaluate_supports_current_cached(
-                        r,
-                        sup,
-                        &mut self.supports_decl,
-                        &mut self.supports_sel,
-                    )? {
-                        active = false;
-                    }
-                }
-                #[cfg(not(feature = "runtime-css"))]
-                {
-                    let _ = sup;
-                    return Err(SheetParseError::UnsupportedInput(
-                        "`@supports` conditions in compiled style blobs require the `runtime-css` feature",
-                    ));
+                CapabilityMatrix::CURRENT.check_rule_condition(cond.as_ref())?;
+                if !CapabilityMatrix::CURRENT.evaluate_supports_current_cached(
+                    r,
+                    sup,
+                    &mut self.supports_decl,
+                    &mut self.supports_sel,
+                )? {
+                    active = false;
                 }
             }
         }
@@ -200,6 +181,7 @@ pub(super) fn compute_staged_sheet_required_caps(
     staged_rules: &[StagedRule],
     staged_props: &[StagedPropertyRule],
     staged_kfs: &[StagedKeyframes],
+    staged_defaults: &[(usize, Arc<str>)],
     pool_entries: &[StagedBlobPoolEntry],
 ) -> Result<CapabilityFlags, SheetParseError> {
     let mut cache = PoolCapsCache::new(r, pool_entries.len())?;
@@ -216,6 +198,9 @@ pub(super) fn compute_staged_sheet_required_caps(
         }
     }
     for sp in staged_props {
+        if let Some(iv) = sp.initial_value.as_deref() {
+            r.check_css_tokenize_transient(iv, true, 3)?;
+        }
         caps = caps.union(required_caps_for_property_initial_value(
             sp.initial_value.as_deref(),
         ));
@@ -224,6 +209,10 @@ pub(super) fn compute_staged_sheet_required_caps(
         for &decl in &sr.decls {
             caps = caps.union(cache.decl_caps(decl, pool_entries));
         }
+    }
+    for (_, raw) in staged_defaults {
+        r.check_css_tokenize_transient(raw, false, 1)?;
+        caps = caps.union(required_caps_for_theme_default(raw));
     }
     Ok(caps)
 }
@@ -353,6 +342,7 @@ pub(super) fn validate_staged_sheet_for_current(
     staged_kfs: &[StagedKeyframes],
     staged_props: &[StagedPropertyRule],
     staged_rules: &[StagedRule],
+    staged_defaults: &[(usize, Arc<str>)],
     custom_names: &[&str],
     pool_entries: &[StagedBlobPoolEntry],
     pool_ref_counts: &[u8],
@@ -440,6 +430,10 @@ pub(super) fn validate_staged_sheet_for_current(
                 &mut cache,
             )?;
         }
+    }
+    for (p_idx, raw) in staged_defaults {
+        r.check_css_tokenize_transient(raw, false, 1)?;
+        check_custom_decl_raw_for_current(custom_names[*p_idx], Some(raw))?;
     }
     Ok(())
 }

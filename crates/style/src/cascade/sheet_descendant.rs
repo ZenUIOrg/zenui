@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zenui_css_value_parse::selector::{
+use zenui_css_ir::selector::{
     AttrMatcher, Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass,
     PseudoElement, RelativeSelector, SelectorList, SimpleSelector,
 };
@@ -1167,7 +1167,7 @@ pub(crate) struct FinalizedSheetMeta {
 
 fn selector_list_pseudo_mask(list: &SelectorList) -> super::types::PseudoElementMask {
     use super::types::{CascadePseudoElement, PseudoElementMask};
-    use zenui_css_value_parse::selector::PseudoElement;
+    use zenui_css_ir::selector::PseudoElement;
     let mut mask = PseudoElementMask::NONE;
     for complex in &list.selectors {
         if let Some(pe) = complex.subject().pseudo_element.as_ref() {
@@ -1263,7 +1263,7 @@ pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> FinalizedSh
     finalize_compiled_rules_inner(rules, false)
 }
 
-/// 复用 Phase 1 已预算构造的后代目标标记与剪枝视图完成表级汇总（供 `blob_decode` Phase 2 调用）。
+/// 复用 Phase 1 已预算构造的后代目标标记与剪枝视图完成表级汇总（供静态 IR 与 `blob_decode` Phase 2 调用）。
 pub(crate) fn finalize_compiled_rules_with_precomputed_filters(
     rules: &mut [CompiledRule],
 ) -> FinalizedSheetMeta {

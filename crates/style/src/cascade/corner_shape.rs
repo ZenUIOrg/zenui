@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use zenui_css_value_parse::value::CssValue;
+use zenui_css_ir::value::CssValue;
 
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty};
 use super::capability::CapabilityError;

@@ -7,7 +7,7 @@
 //! 简写（`font`、`white-space`、`text-wrap`）直接复用真源展开器并逐项复核目标长手，
 //! 杜绝简写与长手之间的影子校验分叉。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{

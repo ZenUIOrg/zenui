@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_clamp_f64,
@@ -25,10 +25,10 @@ use super::resolve_current_color_compound::{
     CompiledColorSlot, CompiledGradientLayer, CompiledGradientStop, CompiledImageLayer,
     CompiledImageSetOption,
 };
-use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_strict;
 use super::types::{DeferredMathNode, FixedPercent, FixedPx, LengthPercentage, MathLengthId};
+use super::value_helpers::escape_css_string_literal;
 
 pub(crate) fn eval_single_image_fn(
     value: &CssValue,

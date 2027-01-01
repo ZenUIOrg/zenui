@@ -4,7 +4,7 @@
 //! 闭默认（fail-closed）值文法校验，确保不会有 S01 渲染器无法表达的简写分量、多值列表、
 //! 枚举外关键字或类型错误值绕过解析期门禁。
 
-use zenui_css_value_parse::value::{CssValue, CssWideKeyword, ListSeparator};
+use zenui_css_ir::value::{CssValue, CssWideKeyword, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 pub(super) use super::capability_calc::{
@@ -65,8 +65,8 @@ pub(super) fn unsupported_impl(
     reason: &'static str,
     suggestion: &'static str,
 ) -> CapabilityError {
-    let prop_diag = super::property_syntax::truncate_diag_text(prop_name, 128);
-    let val_diag = super::property_syntax::truncate_diag_text(raw_value, 128);
+    let prop_diag = super::value_helpers::truncate_diag_text(prop_name, 128);
+    let val_diag = super::value_helpers::truncate_diag_text(raw_value, 128);
     CapabilityError::new(
         format!("{prop_diag}: {val_diag}"),
         CapabilityStatus::Unsupported { reason, suggestion },

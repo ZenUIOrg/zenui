@@ -5,7 +5,7 @@
 //! - `mix-blend-mode` 放行 16 种标准 `<blend-mode>` 与 `plus-lighter`，显式拒绝 `plus-darker`；
 //! - `background-blend-mode` 放行逗号分隔的 16 种标准 `<blend-mode>`，拒绝 `plus-lighter` / `plus-darker`。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{

@@ -1,6 +1,6 @@
 //! S01 能力矩阵的绘制（边框、背景、阴影、2D 变换与网格）校验。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
+use zenui_css_ir::value::{CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{CalcExpected, check_calc_type, is_valid_calc_integer};

@@ -37,6 +37,7 @@ use zenui_css_value_parse::value::CssValue;
 
 #[cfg(feature = "runtime-css")]
 use super::capability_conditions::check_property_rule;
+#[cfg(feature = "runtime-css")]
 use super::capability_conditions::check_rule_condition;
 use super::capability_props::{
     check_full_cascade_property_and_value, full_cascade_property_status, standard_property_status,
@@ -978,6 +979,7 @@ impl CapabilityMatrix {
     }
 
     /// 按指定 [`SelectorCheckMode`] 校验选择器列表。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_selector_list_with_mode(
         self,
         list: &SelectorList,
@@ -991,6 +993,7 @@ impl CapabilityMatrix {
     /// # Errors
     ///
     /// 当条件超出当前能力矩阵允许范围时返回 [`CapabilityError`]。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_rule_condition(self, cond: &RuleCondition) -> Result<(), CapabilityError> {
         if matches!(self.profile, CapabilityProfile::FullCascade) {
             return Ok(());
@@ -1225,6 +1228,7 @@ impl RuleTargetContext {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 pub(super) fn layer_unsupported_error() -> CapabilityError {
     CapabilityError::new(
         "@layer",

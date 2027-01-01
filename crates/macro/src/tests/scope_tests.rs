@@ -22,9 +22,9 @@ fn css_blocks_are_hoisted_into_a_scope_sheet_and_injected_into_every_view() {
     let tokens = expanded.to_string();
     assert!(
         tokens.contains(
-            "Sheet :: scope_compiled_blob (& [\"card\" , \"footer\"] , __ZENUI_SCOPE_BLOB , & __ZENUI_SCOPE_CACHE"
+            "Sheet :: scope_static_sheet (& [\"card\" , \"footer\"] , & __ZENUI_SCOPE_STATIC , & __ZENUI_SCOPE_CACHE"
         ),
-        "两个块合成一张表，hook 按首次出现去重且发射 ZCS1 编译载荷：{tokens}"
+        "两个块合成一张表，hook 按首次出现去重且发射 StaticSheet 静态 IR：{tokens}"
     );
     let scope_sheet = decode_first_sheet_blob(&expanded);
     assert_eq!(scope_sheet.hooks(), &["card", "footer"]);
@@ -245,7 +245,7 @@ fn hooks_get_const_assertions_and_markers_stay_out_of_them() {
     );
     assert!(
         tokens.contains(
-            "Sheet :: interned_compiled_blob (& [\"card\" , \"group\" , \"peer/sidebar\" , \"flex\"]"
+            "Sheet :: interned_static_sheet (& [\"card\" , \"group\" , \"peer/sidebar\" , \"flex\"]"
         ),
         "{tokens}"
     );
@@ -271,7 +271,7 @@ fn an_unscoped_view_keeps_the_vocabulary_diagnostic_and_accepts_markers() {
     let tokens = expanded.to_string();
     assert!(
         tokens
-            .contains("Sheet :: interned_compiled_blob (& [\"group\" , \"peer/named\" , \"flex\"]"),
+            .contains("Sheet :: interned_static_sheet (& [\"group\" , \"peer/named\" , \"flex\"]"),
         "{tokens}"
     );
     assert!(
@@ -297,7 +297,7 @@ fn roots_of_one_template_reference_the_same_scope_and_interned_token_sheets() {
     assert_eq!(tokens.matches("& SHEET").count(), 2, "{tokens}");
     assert_eq!(
         tokens
-            .matches("Sheet :: interned_compiled_blob (& [\"card\"]")
+            .matches("Sheet :: interned_static_sheet (& [\"card\"]")
             .count(),
         2,
         "{tokens}"
@@ -1062,7 +1062,7 @@ fn raw_style_attribute_lowers_and_rejects_mixed_typed_style_or_deferred_features
     let tokens = expanded.to_string();
     assert!(tokens.contains("with_inline_decls_result"), "{tokens}");
     assert!(
-        tokens.contains("InlineDecl :: from_compiled_blob_cached"),
+        tokens.contains("InlineDecl :: from_static_decls_cached"),
         "{tokens}"
     );
     let inline_decls = decode_first_inline_blob(&expanded);
@@ -1159,7 +1159,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
         .expect("Tailwind 4.3.5 arbitrary values lower");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_compiled_blob"),
+        tokens.contains("Sheet :: interned_static_sheet"),
         "{tokens}"
     );
     let arb_sheet = decode_first_sheet_blob(&expanded);
@@ -1170,7 +1170,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     assert!(
         s09_class
             .to_string()
-            .contains("Sheet :: interned_compiled_blob"),
+            .contains("Sheet :: interned_static_sheet"),
         "{s09_class}"
     );
 
@@ -1180,7 +1180,7 @@ fn tailwind_arbitrary_values_lower_and_s03_utilities_reject_honestly() {
     assert!(
         contain_class
             .to_string()
-            .contains("Sheet :: interned_compiled_blob"),
+            .contains("Sheet :: interned_static_sheet"),
         "{contain_class}"
     );
 
@@ -1311,7 +1311,7 @@ fn new_foundation_macro_features_lower_cleanly() {
     let r = expand_recipe(quote! { "flex w-fit items-center animate-in fade-in-0" })
         .expect("recipe! lowers");
     assert!(
-        r.to_string().contains("Sheet :: interned_compiled_blob"),
+        r.to_string().contains("Sheet :: interned_static_sheet"),
         "{r}"
     );
     let r_empty = expand_recipe(quote! { "" }).expect("empty recipe! lowers");

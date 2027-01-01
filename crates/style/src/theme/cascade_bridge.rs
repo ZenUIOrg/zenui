@@ -1,14 +1,22 @@
 //! [`Theme`] 到级联引擎 [`ThemeVars`] 的永久主题桥。
 //!
-//! 将 ZenUI 全部语义颜色 token（`ColorToken`）映射为标准 `--color-<slug>` 自定义属性，
-//! 并写入与 Tailwind 4.3.5 一致的公共基础变量（`--spacing`、`--animate-spin`、
-//! `--animate-pulse`、`--default-transition-duration`、`--default-transition-timing-function`），
-//! 使 `bg-primary`、`bg-primary/50`、`style="color: var(--color-card-foreground)"` 与
-//! `Theme::light()`/`dark()`/`high_contrast()`/自定义覆盖保持单一真值源。
+//! 将 ZenUI 全部语义颜色 token（`ColorToken`）映射为标准 `--color-<slug>` 与短别名 `--<slug>`，
+//! 并写入单旋钮派生 `--radius` / `--radius-*` / `--radius-control`、`--focus-ring-width` /
+//! `--ring-width-focus`、定点 `--spacing`、`--animate-*`、`--default-transition-*`、显式覆写的设计令牌
+//! 与开放 `--*` 自定义变量；全部内建条目直接写入类型化 [`zenui_css_ir::value::CssValue`] 与预归约值，
+//! 零运行期字符串复解析。
 
 use std::sync::{Arc, OnceLock};
 
+use zenui_css_ir::value::{CalcExpr, CssValue, ListSeparator, Unit};
+
 use crate::cascade::ThemeVars;
+use crate::cascade::theme_palette::{
+    SLOT_FOCUS_RING_WIDTH, SLOT_RADIUS, SLOT_RADIUS_LG, ThemeVarMask, TypedThemeEntry,
+    animate_accordion_css_value, animate_caret_blink_css_value, animate_pulse_css_value,
+    animate_spin_css_value, cubic_bezier_floats_to_css_value, cubic_bezier_to_css_value,
+    radius_to_calc_expr, radius_to_css_value, rgba_to_css_value, spacing_unit_to_css_value,
+};
 use crate::token::{
     ColorToken, FontSizeToken, FontWeightToken, LetterSpacingToken, LineHeightToken,
     MotionDurationToken, MotionEasingToken, RadiusToken, RadiusValue, ShadowToken, SpacingToken,
@@ -268,8 +276,8 @@ impl Theme {
     /// 将本主题的语义色、变量驱动皮肤基元、显式覆盖的设计令牌与开放 `--*` 变量写入已有 [`ThemeVars`]（覆盖同名变量）。
     ///
     /// - 全部已填值的 [`ColorToken`] 写入 `--color-<slug>` 与短别名 `--<slug>`；
-    /// - 无条件发射单旋钮 `--radius`、派生 `--radius-*`（未被 `Theme::set` 单独钉死的档位经 `calc(var(--radius) * ...)` 派生）、
-    ///   `--radius-control` 与 `--focus-ring-width`/`--ring-width-focus`；
+    /// - 只要对应圆角 token 有值即发射单旋钮 `--radius`、派生 `--radius-*`（未被 `Theme::set` 单独钉死的档位经 `calc(var(--radius) * ...)` 派生）
+    ///   与 `--radius-control`（不受 `is_custom_or_modified` 门控），并无条件发射 `--focus-ring-width`/`--ring-width-focus`；
     /// - 其余非颜色令牌（字号、字重、行高、字距、阴影、步进间距 `space.1`、标准过渡时长与缓动）仅在自定义主题或相对内建默认值显式修改时投影，
     ///   避免未修改内建主题覆盖 Tailwind 4.3.5 默认档位；最后按确定性顺序写入 [`Theme::custom_vars`]。
     pub fn apply_to_cascade_theme_vars(&self, vars: &mut ThemeVars) {
@@ -284,49 +292,112 @@ impl Theme {
         };
 
         if let Some(unit) = self.spacing_unit() {
-            let _ = vars.insert("--spacing", unit.to_css_value());
+            let raw = unit.to_css_value();
+            let val = spacing_unit_to_css_value(unit);
+            let _ = vars.insert_typed("--spacing", raw.clone(), TypedThemeEntry::literal(raw, val));
         } else if is_custom_or_modified(TokenId::Spacing(SpacingToken::Step1))
             && let Ok(pts) = self.spacing(SpacingToken::Step1)
         {
-            let _ = vars.insert("--spacing", format!("{pts}px"));
+            let raw = format!("{pts}px");
+            let val = CssValue::Dimension {
+                value: f64::from(pts),
+                unit: Unit::Px,
+            };
+            let _ = vars.insert_typed("--spacing", raw.clone(), TypedThemeEntry::literal(raw, val));
         } else {
-            let _ = vars.insert("--spacing", "0.25rem");
+            let val = CssValue::Dimension {
+                value: 0.25,
+                unit: Unit::Rem,
+            };
+            let _ = vars.insert_typed(
+                "--spacing",
+                "0.25rem",
+                TypedThemeEntry::literal("0.25rem", val),
+            );
         }
-        let _ = vars.insert("--animate-spin", "spin 1s linear infinite");
-        let _ = vars.insert(
+        let _ = vars.insert_typed(
+            "--animate-spin",
+            "spin 1s linear infinite",
+            TypedThemeEntry::literal("spin 1s linear infinite", animate_spin_css_value()),
+        );
+        let _ = vars.insert_typed(
             "--animate-pulse",
             "pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
+            TypedThemeEntry::literal(
+                "pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
+                animate_pulse_css_value(),
+            ),
         );
-        let _ = vars.insert("--animate-accordion-down", "accordion-down 0.2s ease-out");
-        let _ = vars.insert("--animate-accordion-up", "accordion-up 0.2s ease-out");
-        let _ = vars.insert(
+        let _ = vars.insert_typed(
+            "--animate-accordion-down",
+            "accordion-down 0.2s ease-out",
+            TypedThemeEntry::literal(
+                "accordion-down 0.2s ease-out",
+                animate_accordion_css_value("accordion-down"),
+            ),
+        );
+        let _ = vars.insert_typed(
+            "--animate-accordion-up",
+            "accordion-up 0.2s ease-out",
+            TypedThemeEntry::literal(
+                "accordion-up 0.2s ease-out",
+                animate_accordion_css_value("accordion-up"),
+            ),
+        );
+        let _ = vars.insert_typed(
             "--animate-caret-blink",
             "caret-blink 1.25s ease-out infinite",
+            TypedThemeEntry::literal(
+                "caret-blink 1.25s ease-out infinite",
+                animate_caret_blink_css_value(),
+            ),
         );
         if is_custom_or_modified(TokenId::MotionDuration(MotionDurationToken::Normal))
             && let Ok(ms) = self.motion_duration(MotionDurationToken::Normal)
         {
-            let _ = vars.insert("--default-transition-duration", format!("{ms}ms"));
+            let raw = format!("{ms}ms");
+            let val = CssValue::Dimension {
+                value: f64::from(ms),
+                unit: Unit::Ms,
+            };
+            let _ = vars.insert_typed(
+                "--default-transition-duration",
+                raw.clone(),
+                TypedThemeEntry::literal(raw, val),
+            );
         } else {
-            let _ = vars.insert("--default-transition-duration", "150ms");
+            let val = CssValue::Dimension {
+                value: 150.0,
+                unit: Unit::Ms,
+            };
+            let _ = vars.insert_typed(
+                "--default-transition-duration",
+                "150ms",
+                TypedThemeEntry::literal("150ms", val),
+            );
         }
         if is_custom_or_modified(TokenId::MotionEasing(MotionEasingToken::Standard))
             && let Ok(b) = self.motion_easing(MotionEasingToken::Standard)
         {
-            let _ = vars.insert(
+            let raw = format!(
+                "cubic-bezier({}, {}, {}, {})",
+                f64::from(b.x1()) / 1000.0,
+                f64::from(b.y1()) / 1000.0,
+                f64::from(b.x2()) / 1000.0,
+                f64::from(b.y2()) / 1000.0,
+            );
+            let val = cubic_bezier_to_css_value(b);
+            let _ = vars.insert_typed(
                 "--default-transition-timing-function",
-                format!(
-                    "cubic-bezier({}, {}, {}, {})",
-                    f64::from(b.x1()) / 1000.0,
-                    f64::from(b.y1()) / 1000.0,
-                    f64::from(b.x2()) / 1000.0,
-                    f64::from(b.y2()) / 1000.0,
-                ),
+                raw.clone(),
+                TypedThemeEntry::literal(raw, val),
             );
         } else {
-            let _ = vars.insert(
+            let val = cubic_bezier_floats_to_css_value(0.4, 0.0, 0.2, 1.0);
+            let _ = vars.insert_typed(
                 "--default-transition-timing-function",
                 "cubic-bezier(0.4, 0, 0.2, 1)",
+                TypedThemeEntry::literal("cubic-bezier(0.4, 0, 0.2, 1)", val),
             );
         }
         for &(token, var_name) in ZENUI_COLOR_TOKENS {
@@ -335,9 +406,15 @@ impl Theme {
                 .map(|slug| format!("--{slug}"));
             if let Ok(rgba) = self.color(token) {
                 let css = format_rgba_css(rgba);
-                let _ = vars.insert(var_name, css.clone());
+                let val = rgba_to_css_value(rgba);
+                let _ = vars.insert_typed(
+                    var_name,
+                    css.clone(),
+                    TypedThemeEntry::literal(css.clone(), val.clone()),
+                );
                 if let Some(short) = short_name {
-                    let _ = vars.insert(&short, css);
+                    let _ =
+                        vars.insert_typed(&short, css.clone(), TypedThemeEntry::literal(css, val));
                 }
             } else {
                 // 不完整自定义主题缺少该语义色时显式登记缺失名，由级联在无作者覆写/回退消费时报错，
@@ -348,79 +425,143 @@ impl Theme {
                 }
             }
         }
-        // 无条件发射 `--radius`（shadcn 基线 10px = 0.625rem）与全部 `--radius-*` 派生档位：
-        // 未被显式覆写的档位经 `calc(var(--radius) * {0.6..2.6})` 派生，使 Rust `Theme::with_radius`
-        // 与作者 CSS `:root { --radius: ... }` 均可单旋钮联动全套圆角档位。
+        // 只要对应圆角 token 有值即发射 `--radius` 与全部 `--radius-*` 派生档位：
+        // 未被显式覆写的档位经 `calc(var(--radius) * {0.6..2.6})` 派生，同时预归约出无 `var()` 值供 O(1) 快路径复用。
         let format_radius = |val: RadiusValue| -> String {
             match val {
                 RadiusValue::Points(pts) => format!("{pts}px"),
                 RadiusValue::Full => "calc(infinity * 1px)".to_owned(),
             }
         };
-        let has_base_radius = if let Ok(val) = self.radius(RadiusToken::Large) {
-            let _ = vars.insert("--radius", format_radius(val));
-            true
-        } else {
-            false
-        };
-        if let Ok(val) = self.radius(RadiusToken::None) {
-            let _ = vars.insert("--radius-none", format_radius(val));
+        let base_radius = self.radius(RadiusToken::Large).ok();
+        let base_radius_raw = base_radius.map(format_radius);
+        if let (Some(val), Some(raw)) = (base_radius, base_radius_raw.as_ref()) {
+            let _ = vars.insert_typed(
+                "--radius",
+                raw.clone(),
+                TypedThemeEntry::literal(raw.clone(), radius_to_css_value(val)),
+            );
         }
-        for (token, var_name, derived_expr) in [
+        if let Ok(val) = self.radius(RadiusToken::None) {
+            let raw = format_radius(val);
+            let _ = vars.insert_typed(
+                "--radius-none",
+                raw.clone(),
+                TypedThemeEntry::literal(raw, radius_to_css_value(val)),
+            );
+        }
+        let dep_radius = ThemeVarMask::from_slot(SLOT_RADIUS);
+        for (token, var_name, derived_expr, factor_opt) in [
             (
                 RadiusToken::Small,
                 "--radius-sm",
                 "calc(var(--radius) * 0.6)",
+                Some((0.6_f64, "0.6")),
             ),
             (
                 RadiusToken::Medium,
                 "--radius-md",
                 "calc(var(--radius) * 0.8)",
+                Some((0.8_f64, "0.8")),
             ),
-            (RadiusToken::Large, "--radius-lg", "var(--radius)"),
+            (RadiusToken::Large, "--radius-lg", "var(--radius)", None),
             (
                 RadiusToken::XLarge,
                 "--radius-xl",
                 "calc(var(--radius) * 1.4)",
+                Some((1.4_f64, "1.4")),
             ),
             (
                 RadiusToken::TwoXLarge,
                 "--radius-2xl",
                 "calc(var(--radius) * 1.8)",
+                Some((1.8_f64, "1.8")),
             ),
             (
                 RadiusToken::ThreeXLarge,
                 "--radius-3xl",
                 "calc(var(--radius) * 2.2)",
+                Some((2.2_f64, "2.2")),
             ),
             (
                 RadiusToken::FourXLarge,
                 "--radius-4xl",
                 "calc(var(--radius) * 2.6)",
+                Some((2.6_f64, "2.6")),
             ),
         ] {
             if token != RadiusToken::Large
                 && self.is_derived_radius_overridden(token)
                 && let Ok(val) = self.radius(token)
             {
-                let _ = vars.insert(var_name, format_radius(val));
-            } else if has_base_radius {
-                let _ = vars.insert(var_name, derived_expr);
+                let raw = format_radius(val);
+                let _ = vars.insert_typed(
+                    var_name,
+                    raw.clone(),
+                    TypedThemeEntry::literal(raw, radius_to_css_value(val)),
+                );
+            } else if let (Some(base_val), Some(base_raw)) = (base_radius, base_radius_raw.as_ref())
+            {
+                let (reduced_raw, reduced_value) = if let Some((f, f_str)) = factor_opt {
+                    let red_raw = format!("calc({base_raw} * {f_str})");
+                    let red_val = CssValue::Calc(CalcExpr::Mul(
+                        Box::new(radius_to_calc_expr(base_val)),
+                        Box::new(CalcExpr::Number(f)),
+                    ));
+                    (red_raw, red_val)
+                } else {
+                    (base_raw.clone(), radius_to_css_value(base_val))
+                };
+                let _ = vars.insert_typed(
+                    var_name,
+                    derived_expr,
+                    TypedThemeEntry::derived(reduced_raw, reduced_value, dep_radius),
+                );
             }
         }
         if let Ok(val) = self.radius(RadiusToken::Full) {
-            let _ = vars.insert("--radius-full", format_radius(val));
+            let raw = format_radius(val);
+            let _ = vars.insert_typed(
+                "--radius-full",
+                raw.clone(),
+                TypedThemeEntry::literal(raw, radius_to_css_value(val)),
+            );
         }
         if let Some(ctrl_rad) = self.control_radius() {
-            let _ = vars.insert("--radius-control", format_radius(ctrl_rad));
-        } else if has_base_radius {
-            let _ = vars.insert("--radius-control", "var(--radius-lg)");
+            let raw = format_radius(ctrl_rad);
+            let _ = vars.insert_typed(
+                "--radius-control",
+                raw.clone(),
+                TypedThemeEntry::literal(raw, radius_to_css_value(ctrl_rad)),
+            );
+        } else if let (Some(base_val), Some(base_raw)) = (base_radius, base_radius_raw.as_ref()) {
+            let deps = dep_radius.union(ThemeVarMask::from_slot(SLOT_RADIUS_LG));
+            let _ = vars.insert_typed(
+                "--radius-control",
+                "var(--radius-lg)",
+                TypedThemeEntry::derived(base_raw.clone(), radius_to_css_value(base_val), deps),
+            );
         }
-        let _ = vars.insert(
+        let ring_px = self.focus_ring_width();
+        let ring_raw = format!("{ring_px}px");
+        let ring_val = CssValue::Dimension {
+            value: f64::from(ring_px),
+            unit: Unit::Px,
+        };
+        let _ = vars.insert_typed(
             "--focus-ring-width",
-            format!("{}px", self.focus_ring_width()),
+            ring_raw.clone(),
+            TypedThemeEntry::literal(ring_raw.clone(), ring_val.clone()),
         );
-        let _ = vars.insert("--ring-width-focus", "var(--focus-ring-width)");
+        let _ = vars.insert_typed(
+            "--ring-width-focus",
+            "var(--focus-ring-width)",
+            TypedThemeEntry::derived(
+                ring_raw,
+                ring_val,
+                ThemeVarMask::from_slot(SLOT_FOCUS_RING_WIDTH),
+            ),
+        );
         for (token, var_name) in [
             (FontSizeToken::XSmall, "--text-xs"),
             (FontSizeToken::Small, "--text-sm"),
@@ -432,7 +573,13 @@ impl Theme {
             if is_custom_or_modified(TokenId::FontSize(token))
                 && let Ok(pts) = self.font_size(token)
             {
-                let _ = vars.insert(var_name, format!("{pts}px"));
+                let raw = format!("{pts}px");
+                let val = CssValue::Dimension {
+                    value: f64::from(pts),
+                    unit: Unit::Px,
+                };
+                let _ =
+                    vars.insert_typed(var_name, raw.clone(), TypedThemeEntry::literal(raw, val));
             }
         }
         for (token, var_name) in [
@@ -444,7 +591,10 @@ impl Theme {
             if is_custom_or_modified(TokenId::FontWeight(token))
                 && let Ok(weight) = self.font_weight(token)
             {
-                let _ = vars.insert(var_name, format!("{weight}"));
+                let raw = format!("{weight}");
+                let val = CssValue::Number(f64::from(weight));
+                let _ =
+                    vars.insert_typed(var_name, raw.clone(), TypedThemeEntry::literal(raw, val));
             }
         }
         for (token, var_name) in [
@@ -456,7 +606,11 @@ impl Theme {
             if is_custom_or_modified(TokenId::LineHeight(token))
                 && let Ok(lh) = self.line_height(token)
             {
-                let _ = vars.insert(var_name, format!("{}", f64::from(lh.fixed()) / 64.0));
+                let num = f64::from(lh.fixed()) / 64.0;
+                let raw = format!("{num}");
+                let val = CssValue::Number(num);
+                let _ =
+                    vars.insert_typed(var_name, raw.clone(), TypedThemeEntry::literal(raw, val));
             }
         }
         for (token, var_name) in [
@@ -467,7 +621,14 @@ impl Theme {
             if is_custom_or_modified(TokenId::LetterSpacing(token))
                 && let Ok(ls) = self.letter_spacing(token)
             {
-                let _ = vars.insert(var_name, format!("{}em", f64::from(ls.fixed()) / 64.0));
+                let num = f64::from(ls.fixed()) / 64.0;
+                let raw = format!("{num}em");
+                let val = CssValue::Dimension {
+                    value: num,
+                    unit: Unit::Em,
+                };
+                let _ =
+                    vars.insert_typed(var_name, raw.clone(), TypedThemeEntry::literal(raw, val));
             }
         }
         for (token, var_name) in [
@@ -478,20 +639,50 @@ impl Theme {
             if is_custom_or_modified(TokenId::Shadow(token))
                 && let Ok(s) = self.shadow(token)
             {
-                let color_css = match self.color(s.color()) {
-                    Ok(rgba) => format_rgba_css(rgba),
-                    Err(_) => format!("var({})", color_token_css_var(s.color())),
+                let px_dim = |v: i32| CssValue::Dimension {
+                    value: f64::from(v),
+                    unit: Unit::Px,
                 };
-                let _ = vars.insert(
-                    var_name,
-                    format!(
-                        "{}px {}px {}px {}px {color_css}",
-                        s.offset_x(),
-                        s.offset_y(),
-                        s.blur(),
-                        s.spread(),
-                    ),
-                );
+                match self.color(s.color()) {
+                    Ok(rgba) => {
+                        let color_css = format_rgba_css(rgba);
+                        let raw = format!(
+                            "{}px {}px {}px {}px {color_css}",
+                            s.offset_x(),
+                            s.offset_y(),
+                            s.blur(),
+                            s.spread(),
+                        );
+                        let val = CssValue::List {
+                            separator: ListSeparator::Space,
+                            items: vec![
+                                px_dim(s.offset_x()),
+                                px_dim(s.offset_y()),
+                                px_dim(s.blur()),
+                                px_dim(s.spread()),
+                                rgba_to_css_value(rgba),
+                            ],
+                        };
+                        let _ = vars.insert_typed(
+                            var_name,
+                            raw.clone(),
+                            TypedThemeEntry::literal(raw, val),
+                        );
+                    }
+                    Err(_) => {
+                        let _ = vars.insert(
+                            var_name,
+                            format!(
+                                "{}px {}px {}px {}px var({})",
+                                s.offset_x(),
+                                s.offset_y(),
+                                s.blur(),
+                                s.spread(),
+                                color_token_css_var(s.color()),
+                            ),
+                        );
+                    }
+                }
             }
         }
         for (name, val) in self.custom_vars() {

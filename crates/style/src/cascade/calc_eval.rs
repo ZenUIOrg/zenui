@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssValue, Unit};
+use zenui_css_ir::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::calc_eval_ops::{
     EXP_DEG, EXP_ZERO, HINT_PX, add_qty, combine_deferred_final_args, div_qty, eval_atan2_deferred,

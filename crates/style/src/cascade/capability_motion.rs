@@ -1,6 +1,6 @@
 //! S06 能力矩阵的动效（`transition*` 与 `animation*`）值与简写分量校验。
 
-use zenui_css_value_parse::value::{CssColor, CssValue, ListSeparator, Unit};
+use zenui_css_ir::value::{CssColor, CssValue, ListSeparator, Unit};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{is_finite_calc_number, is_finite_calc_time};

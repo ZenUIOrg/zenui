@@ -423,8 +423,13 @@ pub(crate) fn rewrite_component_body(
     }
     let name = format_ident!("{SCOPE_CONST}");
     let cache_name = format_ident!("{SCOPE_CONST}_CACHE");
-    let blob_name = format_ident!("{SCOPE_CONST}_BLOB");
-    let blob_lit = syn::LitByteStr::new(&compiled.blob, proc_macro2::Span::call_site());
+    let static_name = format_ident!("{SCOPE_CONST}_STATIC");
+    let ir_expr: TokenStream = compiled
+        .static_sheet_expr
+        .as_deref()
+        .expect("non-empty css! blocks must emit StaticSheet IR")
+        .parse()
+        .expect("valid StaticSheet Rust tokens");
     Ok(quote! {
         // 只有函数体里的 `view!` 引用这张表；表是组件级的 static：函数体里每个
         // `view!` 根引用的是同一张表。宏生成的 static 不触发 dead_code，
@@ -435,12 +440,15 @@ pub(crate) fn rewrite_component_body(
             ::std::sync::OnceLock::new();
         #[doc(hidden)]
         #[allow(dead_code)]
-        const #blob_name: &[u8] = #blob_lit;
+        const #static_name: #root::style::cascade::static_ir::StaticSheet = {
+            use #root::style::cascade::static_ir as __z;
+            #ir_expr
+        };
         #[doc(hidden)]
         static #name: #root::style::cascade::Sheet =
-            #root::style::cascade::Sheet::scope_compiled_blob(
+            #root::style::cascade::Sheet::scope_static_sheet(
                 &[#(#hooks),*],
-                #blob_name,
+                &#static_name,
                 &#cache_name,
             );
     })

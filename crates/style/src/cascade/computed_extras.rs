@@ -647,6 +647,10 @@ pub(crate) struct PropagationState {
     pub(crate) container_attrs: Option<Arc<BTreeMap<String, String>>>,
     /// 本节点是否在 `CapabilityMatrix::CURRENT` 下求值（指示 `Inherited::from_parent` 跳过 Tier-B 样式容器快照）。
     pub(crate) is_current_profile: bool,
+    /// 来源纯主题快表缓存单调标识（`0` 表示无纯主题快表基线）。
+    pub(crate) theme_cache_id: u64,
+    /// 自 `:root` 起已被作者覆写的内置主题变量 192-bit 掩码。
+    pub(crate) overridden_theme_vars: super::theme_palette::ThemeVarMask,
 }
 
 impl ComputedStyle {

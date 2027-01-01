@@ -4,7 +4,7 @@
 //! `100px`，仍保留规范化 `calc-size(<basis>, <expr>)` 文本并通过 `computed_text_overrides`
 //! 参与 `ComputedStyle::Eq`、`inherit` 与 `ResolveTrace::computed_value`。
 
-use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssValue, Unit};
+use zenui_css_ir::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::calc_eval::{CalcContext, EvalQty, eval_calc_expr};
 use super::math_canonical::{CanonMathNode, MAX_CANON_MATH_DEPTH};

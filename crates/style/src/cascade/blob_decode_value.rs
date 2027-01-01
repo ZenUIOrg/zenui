@@ -4,12 +4,9 @@
 //! 连续 `List` 嵌套形态与单个 `calc()` 段的深度/运算符预算（`MAX_SINGLE_CALC_DEPTH` / `MAX_SINGLE_CALC_OPS`），
 //! 并在每次帧压栈与字符串/集合分配前向 [`BlobReader::charge_bytes`] 记账。
 
-use zenui_css_value_parse::at_rule::render_tokens_raw;
-use zenui_css_value_parse::lexer::tokenize;
 use zenui_css_value_parse::value::{
     CalcExpr, CalcMathArg, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod,
     ListSeparator, SystemColor, Unit, lookup_named_color, named_color_by_index, parse_hex_color,
-    parse_value_tokens, validate_declaration_value_tokens,
 };
 
 use super::super::blob_codec::{
@@ -19,6 +16,7 @@ use super::super::blob_codec::{
     u8_to_hue_method, u8_to_list_sep,
 };
 use super::super::property::PropertyId;
+use super::super::raw_ast_verify::{validate_attr_raw_tokens, validate_var_fallback_raw};
 use super::super::sheet::SheetParseError;
 use super::super::value::{DeclInternError, MAX_INTERNED_VALUE_BYTES};
 use super::{bad, opt_str_at};
@@ -42,36 +40,6 @@ fn read_unit(
     } else {
         tag_to_fixed_unit(tag).ok_or_else(|| bad("invalid Unit tag in compiled style blob"))
     }
-}
-
-fn validate_var_fallback_raw(
-    r: &BlobReader<'_>,
-    fb_raw: &str,
-    fb: &CssValue,
-) -> Result<(), SheetParseError> {
-    if fb_raw.len() > MAX_INTERNED_VALUE_BYTES {
-        return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
-    }
-    r.check_css_tokenize_transient(fb_raw, true, 3)?;
-    let tokens = tokenize(fb_raw)
-        .map_err(|_| bad("invalid var() fallback_raw syntax in compiled style blob"))?;
-    validate_declaration_value_tokens(&tokens, 0, true)
-        .map_err(|_| bad("invalid var() fallback_raw syntax in compiled style blob"))?;
-    if render_tokens_raw(&tokens) != fb_raw {
-        return Err(bad(
-            "non-canonical var() fallback_raw text in compiled style blob",
-        ));
-    }
-    let matches = match parse_value_tokens(&tokens) {
-        Ok(parsed) => parsed == *fb,
-        Err(_) => matches!(fb, CssValue::RawTokens(raw_s) if raw_s == fb_raw),
-    };
-    if !matches {
-        return Err(bad(
-            "var() fallback_raw disagrees with decoded fallback AST in compiled style blob",
-        ));
-    }
-    Ok(())
 }
 
 fn validate_var_name(name: &str) -> Result<(), SheetParseError> {
@@ -471,22 +439,7 @@ pub(super) fn read_css_value(
                                     // 回退原文将在弹出对应 Var 帧时由 `validate_var_fallback_raw` 统一核验。
                                 }
                                 Some(ValueFrame::Function { name, .. }) if name == "attr" => {
-                                    r.check_css_tokenize_transient(raw_s, false, 2)?;
-                                    let tokens = tokenize(raw_s).map_err(|_| {
-                                        bad("invalid attr() RawTokens syntax in compiled style blob")
-                                    })?;
-                                    validate_declaration_value_tokens(&tokens, 0, true).map_err(
-                                        |_| {
-                                            bad(
-                                                "invalid attr() RawTokens syntax in compiled style blob",
-                                            )
-                                        },
-                                    )?;
-                                    if render_tokens_raw(&tokens) != raw_s {
-                                        return Err(bad(
-                                            "non-canonical attr() RawTokens text in compiled style blob",
-                                        ));
-                                    }
+                                    validate_attr_raw_tokens(r, raw_s)?;
                                 }
                                 _ => {
                                     return Err(bad(

@@ -2,16 +2,16 @@
 //!
 //! `@property` 语法解析与注册校验已统一沉入 [`super::property_syntax`]。
 
-use zenui_css_value_parse::at_rule::{
+use zenui_css_ir::at_rule::{
     ContainerFeature, MediaCondition, MediaFeature, MediaType, SupportsCondition,
 };
-use zenui_css_value_parse::parser::RuleCondition;
+use zenui_css_ir::parser::RuleCondition;
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::is_static_length_value;
 #[cfg(feature = "runtime-css")]
 pub(super) use super::property_syntax::check_property_rule;
-use super::property_syntax::truncate_diag_text;
+use super::value_helpers::truncate_diag_text;
 
 pub(super) fn check_rule_condition(cond: &RuleCondition) -> Result<(), CapabilityError> {
     match cond {

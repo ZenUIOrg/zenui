@@ -1,6 +1,6 @@
 //! `background`、`background-position` 与 `font` 简写展开及二维 `<position>` 轴向归一化。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::calc_eval::EvalQty;
 use super::property::StandardProperty;
@@ -322,7 +322,7 @@ fn parse_single_background_layer(
     if items.is_empty() {
         return None;
     }
-    let mut color = CssValue::Color(zenui_css_value_parse::value::CssColor::Named {
+    let mut color = CssValue::Color(zenui_css_ir::value::CssColor::Named {
         name: "transparent",
         rgba: [0, 0, 0, 0],
         raw: None,
@@ -598,10 +598,10 @@ fn is_oblique_angle_token(v: &CssValue) -> bool {
             if value.is_finite()
                 && matches!(
                     unit,
-                    zenui_css_value_parse::value::Unit::Deg
-                        | zenui_css_value_parse::value::Unit::Rad
-                        | zenui_css_value_parse::value::Unit::Turn
-                        | zenui_css_value_parse::value::Unit::Grad
+                    zenui_css_ir::value::Unit::Deg
+                        | zenui_css_ir::value::Unit::Rad
+                        | zenui_css_ir::value::Unit::Turn
+                        | zenui_css_ir::value::Unit::Grad
                 ) =>
         {
             true
@@ -655,7 +655,7 @@ pub(crate) fn expand_font_shorthand(value: &CssValue) -> Option<Vec<(StandardPro
                     P::FontSize,
                     CssValue::Dimension {
                         value: px,
-                        unit: zenui_css_value_parse::value::Unit::Px,
+                        unit: zenui_css_ir::value::Unit::Px,
                     },
                 ),
                 (P::LineHeight, CssValue::Ident("normal".to_owned())),

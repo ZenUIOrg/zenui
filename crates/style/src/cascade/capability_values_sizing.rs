@@ -1,6 +1,6 @@
 //! S01/S02 能力矩阵的尺寸、弹性、网格模板、对齐简写与字体/配色校验。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{

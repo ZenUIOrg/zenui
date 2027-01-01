@@ -5,10 +5,10 @@
 //! 与 `@supports` 和预级联过滤保持同一事实源。
 
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
+use zenui_css_ir::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::parser::{ParsedRule, ParsedSheet};
-use zenui_css_value_parse::value::CssValue;
+use zenui_css_ir::parser::{ParsedRule, ParsedSheet};
+use zenui_css_ir::value::CssValue;
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::decl_validate::is_valid_full_cascade_decl;

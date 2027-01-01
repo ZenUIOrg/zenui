@@ -20,9 +20,11 @@
 pub mod animate;
 mod animate_complex;
 mod animate_keyframes;
+#[cfg(any(feature = "runtime-css", feature = "blob-encode"))]
 mod blob_codec;
+#[cfg(feature = "runtime-css")]
 mod blob_decode;
-#[cfg(any(feature = "blob-encode", test))]
+#[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
 mod blob_encode;
 mod calc_eval;
 mod calc_eval_ops;
@@ -76,6 +78,7 @@ pub mod motion_ir;
 pub mod property;
 mod property_syntax;
 mod property_syntax_traits;
+mod raw_ast_verify;
 mod relation;
 pub mod resolve;
 mod resolve_apply;
@@ -101,13 +104,24 @@ mod scroll_types;
 pub mod sheet;
 mod sheet_descendant;
 mod sheet_intern;
+mod sheet_intern_pools;
 mod shorthand;
 mod shorthand_bg_font;
 mod shorthand_expand;
 mod shorthand_grid_flex;
 mod slab;
 mod sort_util;
+#[doc(hidden)]
+pub mod static_ir;
+#[cfg(any(feature = "blob-encode", test))]
+mod static_ir_emit;
+#[cfg(any(feature = "blob-encode", test))]
+mod static_ir_emit_fmt;
+mod static_ir_hydrate;
+mod static_ir_hydrate_conds;
+mod static_ir_hydrate_nodes;
 mod text_types;
+pub(crate) mod theme_palette;
 mod typed_inline;
 pub mod types;
 pub mod value;
@@ -117,8 +131,9 @@ mod viewport_deps;
 mod written;
 
 pub use animate::AnimateInput;
+#[cfg(feature = "runtime-css")]
 pub use blob_decode::{decode_compiled_sheet, decode_inline_decls};
-#[cfg(any(feature = "blob-encode", test))]
+#[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
 pub use blob_encode::{encode_compiled_sheet, encode_inline_decls};
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
 pub use caps::CapabilityFlags;
@@ -172,6 +187,12 @@ pub use sheet::{
 };
 #[cfg(feature = "runtime-css")]
 pub use sheet::{LoweredSheetBuilder, LoweredSheetChecker, SheetBuilder};
+#[cfg(any(feature = "blob-encode", test))]
+#[doc(hidden)]
+pub use static_ir_emit::{
+    OwnedStaticInlineDecls, OwnedStaticSheet, build_static_inline, build_static_sheet,
+    emit_static_inline_rust, emit_static_sheet_rust,
+};
 pub use text_types::{
     FontFeatureSettingsId, FontVariationSettingsId, MAX_INTERNED_FONT_SETTINGS,
     MAX_INTERNED_FONT_SETTINGS_ENTRIES, MAX_INTERNED_TEXT_OVERFLOW_BYTES,
@@ -397,7 +418,15 @@ impl Parse {
             ParseInput::ScopeText(_) => Err(SheetParseError::UnsupportedInput(
                 "parsing CSS stylesheets requires the `runtime-css` feature",
             )),
-            ParseInput::StyleText(inline) => sheet::parse_inline_as_scope_sheet(inline, matrix),
+            ParseInput::StyleText(inline) => {
+                #[cfg(not(feature = "runtime-css"))]
+                if matrix.profile() != CapabilityProfile::Current {
+                    return Err(SheetParseError::UnsupportedInput(
+                        "parsing FULL_CASCADE inline style sheets requires the `runtime-css` feature",
+                    ));
+                }
+                sheet::parse_inline_as_scope_sheet(inline, matrix)
+            }
             ParseInput::ClassTokens(_) => Err(SheetParseError::UnsupportedInput(
                 "class tokens must be lowered by zenui-tailwind before entering zenui-style",
             )),
@@ -449,6 +478,13 @@ impl InlineDecl {
         Self {
             decl,
             checked_current,
+        }
+    }
+
+    pub(crate) const fn from_checked_current_decl(decl: Decl) -> Self {
+        Self {
+            decl,
+            checked_current: true,
         }
     }
 
@@ -557,6 +593,7 @@ impl InlineDecl {
     /// # Errors
     ///
     /// 载荷格式/ABI 校验失败、缺失 `checked_current` 标志、未通过 `CURRENT` 门禁或全局驻留池满时返回 [`SheetParseError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn from_compiled_blob_cached(
         cache: &'static OnceLock<Box<[Self]>>,
         blob: &'static [u8],
@@ -565,6 +602,24 @@ impl InlineDecl {
             return Ok(decls);
         }
         let decoded = blob_decode::decode_inline_decls_checked(blob, true)?.into_boxed_slice();
+        Ok(cache.get_or_init(|| decoded))
+    }
+
+    /// 供 `view!` 宏静态 `style="…"` 字面量使用的类型化静态 IR（[`static_ir::StaticInlineDecls`]）
+    /// 零解析懒水合入口：首次成功时原子水合并驻留于调用点静态 [`OnceLock`]，后续零锁借用，错误不污染缓存。
+    ///
+    /// # Errors
+    ///
+    /// 静态 IR 结构校验、能力核验或全局驻留池满时返回 [`SheetParseError`]。
+    #[doc(hidden)]
+    pub fn from_static_decls_cached(
+        cache: &'static OnceLock<Box<[Self]>>,
+        inline: &'static static_ir::StaticInlineDecls,
+    ) -> Result<&'static [Self], SheetParseError> {
+        if let Some(decls) = cache.get() {
+            return Ok(decls);
+        }
+        let decoded = static_ir_hydrate::hydrate_static_inline_decls(inline)?.into_boxed_slice();
         Ok(cache.get_or_init(|| decoded))
     }
 
@@ -1711,6 +1766,10 @@ mod phase1_pr4_oracle_tests;
 mod phase1_pr4_tests;
 #[cfg(test)]
 mod phase2_gate_tests;
+#[cfg(test)]
+mod phase3b_parity_tests;
+#[cfg(test)]
+mod phase3b_tests;
 #[cfg(all(test, feature = "runtime-css"))]
 mod resolve_attr_color_vendor_tests;
 #[cfg(all(test, feature = "runtime-css"))]

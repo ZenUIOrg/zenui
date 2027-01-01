@@ -7,13 +7,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zenui_css_value_parse::at_rule::{
-    ContainerCondition, ContainerFeature, ContainerQuery, RangeOp,
-};
+use zenui_css_ir::at_rule::{ContainerCondition, ContainerFeature, ContainerQuery, RangeOp};
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::at_rule::{StyleCondition, StyleFeature};
-use zenui_css_value_parse::parser::RuleCondition;
-use zenui_css_value_parse::value::CssValue;
+use zenui_css_ir::at_rule::{StyleCondition, StyleFeature};
+use zenui_css_ir::parser::RuleCondition;
+use zenui_css_ir::value::CssValue;
 
 use super::calc_eval::computed_line_height_px;
 use super::capability::CapabilityProfile;
@@ -89,7 +87,7 @@ fn non_container_condition_active(
         #[cfg(feature = "runtime-css")]
         RuleCondition::Supports(sup) => Some(eval_supports_condition(sup, env.capability)),
         #[cfg(not(feature = "runtime-css"))]
-        RuleCondition::Supports(_) => Some(true),
+        RuleCondition::Supports(_) => Some(false),
         RuleCondition::StartingStyle => Some(
             facts
                 .subject()
@@ -1299,7 +1297,7 @@ pub(super) fn eval_aspect_ratio_value(
             denominator,
         } => (censor_non_neg(*numerator)?, censor_non_neg(*denominator)?),
         CssValue::List {
-            separator: zenui_css_value_parse::value::ListSeparator::Space,
+            separator: zenui_css_ir::value::ListSeparator::Space,
             items,
         } => match items.as_slice() {
             [a, CssValue::Delim('/'), b] => (eval_part(a)?, eval_part(b)?),

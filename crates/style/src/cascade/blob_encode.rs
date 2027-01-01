@@ -172,8 +172,12 @@ pub fn encode_compiled_sheet(sheet: &CompiledSheet) -> Vec<u8> {
     }
 
     // Final assembly: Header + StringTable + CustomProps + PoolValues + Body
-    let required_caps =
-        required_caps_for_sheet_parts(&data.rules, &data.properties, &data.keyframes);
+    let required_caps = required_caps_for_sheet_parts(
+        &data.rules,
+        &data.properties,
+        &data.keyframes,
+        &data.theme_defaults,
+    );
     let mut out = BlobWriter::new();
     out.write_bytes(&MAGIC_SHEET);
     out.write_u32(BLOB_ABI_HASH);

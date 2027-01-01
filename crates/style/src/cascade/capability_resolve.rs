@@ -155,6 +155,9 @@ fn check_compiled_sheet_for_current_with_memo(
             check_compiled_decl_for_current_memoized(decl, target_ctx, memo)?;
         }
     }
+    for (id, raw) in sheet.data.theme_defaults.iter() {
+        check_custom_decl_raw_for_current(id.as_str(), Some(raw))?;
+    }
     Ok(())
 }
 

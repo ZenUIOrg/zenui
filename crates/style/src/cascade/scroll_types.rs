@@ -1,6 +1,6 @@
 //! 滚动吸附、滚动条槽位与滚动行为的紧凑类型化计算值 IR（零堆分配、确定性 `Copy + Eq + Hash`）。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{

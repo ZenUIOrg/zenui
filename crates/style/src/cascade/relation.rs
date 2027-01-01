@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
 use super::slab::ChunkedSlab;
 
-use zenui_css_value_parse::selector::{
+use zenui_css_ir::selector::{
     AttrCaseSensitivity, AttrMatcher, AttrNamespace, ComplexSelector, CompoundSelector,
     ElementSelector, PseudoClass, SimpleSelector,
 };

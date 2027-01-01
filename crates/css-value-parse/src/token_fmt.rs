@@ -1,42 +1,7 @@
 //! CSS 记号流安全序列化与标识符 CSSOM 转义。
 
-use zenui_css_ir::lexer::{CssToken, SpannedToken};
-
-/// 按 CSSOM 规则转义单个 CSS 标识符，供序列化与 `@supports` 复解析安全往返。
-pub fn escape_css_ident(ident: &str) -> String {
-    let mut out = String::with_capacity(ident.len());
-    write_css_ident(&mut out, ident, true);
-    out
-}
-
-fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
-    use std::fmt::Write as _;
-    let first_is_dash = ident.starts_with('-');
-    if escape_leading_digit && ident == "-" {
-        out.push_str("\\-");
-        return;
-    }
-    for (idx, ch) in ident.chars().enumerate() {
-        if ch == '\0' {
-            out.push('\u{FFFD}');
-            continue;
-        }
-        if matches!(ch, '\x01'..='\x1F' | '\x7F')
-            || (escape_leading_digit
-                && ch.is_ascii_digit()
-                && (idx == 0 || (idx == 1 && first_is_dash)))
-        {
-            let _ = write!(out, "\\{:x} ", ch as u32);
-            continue;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
-            out.push(ch);
-        } else {
-            out.push('\\');
-            out.push(ch);
-        }
-    }
-}
+pub use zenui_css_ir::lexer::escape_css_ident;
+use zenui_css_ir::lexer::{CssToken, SpannedToken, write_css_ident};
 
 /// 按 CSS Syntax Level 3 记号序列化规范判断两个相邻词法记号直接拼接时是否必须插入 `/**/` 分隔。
 pub fn needs_comment_separator(prev: &CssToken, next: &CssToken) -> bool {

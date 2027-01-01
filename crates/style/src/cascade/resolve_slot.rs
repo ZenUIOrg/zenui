@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, feature = "cssom-trace"))]
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssColor, CssValue, CssWideKeyword};
+use zenui_css_ir::value::{CssColor, CssValue, CssWideKeyword};
 
 use super::calc_eval::CalcContext;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};

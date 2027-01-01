@@ -7,18 +7,18 @@
 //! - `FULL_CASCADE @supports` 与预级联过滤共用 [`is_valid_full_cascade_decl`]，并支持 CSS Conditional 5
 //!   `font-tech(...)` / `font-format(...)`。
 
-use zenui_css_value_parse::at_rule::{
-    MediaCondition, MediaFeature, MediaQuery, MediaQueryList, MediaType,
-};
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::at_rule::{SupportsCondition, escape_css_ident};
+use zenui_css_ir::at_rule::SupportsCondition;
+use zenui_css_ir::at_rule::{MediaCondition, MediaFeature, MediaQuery, MediaQueryList, MediaType};
+#[cfg(feature = "runtime-css")]
+use zenui_css_ir::lexer::escape_css_ident;
+use zenui_css_ir::value::{CssValue, Unit};
 #[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::parser::{
     parse_inline_style_full_cascade, parse_inline_style_full_cascade_strict,
 };
 #[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::value::validate_declaration_value_str;
-use zenui_css_value_parse::value::{CssValue, Unit};
 
 use super::calc_eval::{CalcContext, css_saturate_i32, eval_css_qty, eval_length_px};
 #[cfg(feature = "runtime-css")]

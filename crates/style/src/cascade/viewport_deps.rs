@@ -12,12 +12,13 @@
 //! 对外仅暴露 [`ViewportUseFlags`] 与 [`EvaluatedViewportMedia`]（纯 Tier-1 数值类型，不泄露 `zenui-css` AST）。
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
 
-use zenui_css_value_parse::at_rule::{MediaFeature, MediaQueryList};
-use zenui_css_value_parse::parser::{LayerOrderDecl, RuleCondition};
-use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
+use zenui_css_ir::at_rule::{MediaFeature, MediaQueryList};
+use zenui_css_ir::parser::{LayerOrderDecl, RuleCondition};
+use zenui_css_ir::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
 
 use super::facts::Environment;
 use super::matcher_media_supports::{
@@ -418,6 +419,10 @@ struct MediaDepsBuilder {
     has_aspect_ratio_media: bool,
     affects_doc_rules: bool,
     affects_keyframes: bool,
+    /// 按 `Arc<RuleCondition>` 指针地址去重：同一表内被多条规则/`@property`/`@keyframes`
+    /// 共享的 `@media` 条件仅遍历并采集一次，阻断共享高扇出条件触发 O(rules × features) 克隆放大。
+    /// 提取全程所有 `Arc<RuleCondition>` 均由入参切片保活，不存在地址复用 ABA。
+    seen_media: HashMap<usize, bool>,
 }
 
 impl MediaDepsBuilder {
@@ -462,7 +467,15 @@ impl MediaDepsBuilder {
         let mut any_vp = false;
         for cond in conditions {
             if let RuleCondition::Media(list) = cond.as_ref() {
-                any_vp |= self.record_media_query_list(list);
+                let key = Arc::as_ptr(cond) as usize;
+                let has_vp = if let Some(&cached) = self.seen_media.get(&key) {
+                    cached
+                } else {
+                    let computed = self.record_media_query_list(list);
+                    self.seen_media.insert(key, computed);
+                    computed
+                };
+                any_vp |= has_vp;
             }
         }
         if any_vp {

@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::calc_eval::CalcContext;
 use super::computed::{ComputedStyle, ObjectPositionVal};

@@ -35,6 +35,7 @@ pub(crate) use super::resolve_var::{
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::shorthand::serialize_css_value_raw;
+use super::theme_palette::theme_var_slot_from_name;
 use super::types::ColorSchemePref;
 use super::value::Value;
 
@@ -145,16 +146,33 @@ impl<'a> CustomResolver<'a> {
             && sheet_theme_defaults
                 .keys()
                 .all(|id| env.theme_vars.get(*id).is_some());
-        let (delta_base, delta_from_inherited) =
-            if fast_inherited_only || fast_root_theme_only || text_scale_active {
-                (None, false)
-            } else if !facts.is_root() && inherited.from_parent {
-                (inherited.custom_props.as_ref(), true)
-            } else if facts.is_root() && env.theme_vars.is_pure_literal() {
-                (env.theme_vars.root_custom_props(), false)
-            } else {
-                (None, false)
-            };
+        let root_overrides_derived_dep = if facts.is_root() {
+            let dep_mask = env.theme_vars.derived_dep_mask();
+            !dep_mask.is_empty()
+                && raw_custom
+                    .keys()
+                    .chain(prop_defs.keys())
+                    .chain(sheet_theme_defaults.keys())
+                    .chain(ephemeral_custom_props.keys())
+                    .any(|id| {
+                        theme_var_slot_from_name(id.as_str()).is_some_and(|s| dep_mask.contains(s))
+                    })
+        } else {
+            false
+        };
+        let (delta_base, delta_from_inherited) = if fast_inherited_only
+            || fast_root_theme_only
+            || text_scale_active
+        {
+            (None, false)
+        } else if !facts.is_root() && inherited.from_parent {
+            (inherited.custom_props.as_ref(), true)
+        } else if facts.is_root() && !root_overrides_derived_dep && env.theme_vars.is_pure_literal()
+        {
+            (env.theme_vars.root_custom_props(), false)
+        } else {
+            (None, false)
+        };
         let total_state_bytes = if let Some(base) = delta_base {
             base.values.values().fold(0usize, |acc, v| match v {
                 CustomPropValue::Valid(s) => acc.saturating_add(s.len()),

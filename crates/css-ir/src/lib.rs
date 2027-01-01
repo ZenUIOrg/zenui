@@ -9,6 +9,10 @@
 mod at_rule_iter;
 mod named_colors;
 mod selector_iter;
+#[doc(hidden)]
+pub mod value_calc_type;
+mod value_color_nfa;
+mod value_color_rel_ast;
 mod value_iter;
 
 pub mod at_rule;

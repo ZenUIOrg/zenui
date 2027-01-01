@@ -3,10 +3,7 @@
 use crate::lexer::{CssToken, DelimKind, ParseError, SpannedToken, step_delim, tokenize};
 pub use zenui_css_ir::value::*;
 
-pub use crate::value_color::{
-    ColorChannelSlot, check_color_legacy_comma_nfa, check_color_mix_nfa, check_color_space_nfa,
-    check_relative_color_math_fn,
-};
+pub use crate::value_color::check_relative_color_math_fn;
 pub(crate) use crate::value_subst::{
     parse_attr_depth, parse_var_depth, tokens_contain_var_or_attr,
 };

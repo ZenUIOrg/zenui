@@ -3,10 +3,11 @@
 //! 编码于 `ZCS1` / `ZCI1` 格式版本 3 的头部（`required_caps: u32`），并在解码 Phase 1
 //! 按同一套规则重新计算并强制核对一致，杜绝伪造 `required_caps = 0` 绕过渲染器能力门禁。
 
+use std::sync::Arc;
+
 use zenui_css_value_parse::value::{CssValue, ListSeparator};
 
-use super::property::{PropertyId, StandardProperty};
-#[cfg(any(feature = "runtime-css", feature = "blob-encode", test))]
+use super::property::{CustomPropId, PropertyId, StandardProperty};
 use super::sheet::{CompiledRule, KeyframesDef};
 use super::value::{Decl, Value, css_value_contains_attr};
 
@@ -417,12 +418,21 @@ pub(crate) fn required_caps_for_decl(decl: Decl) -> CapabilityFlags {
     }
 }
 
-/// 计算整张已编译样式表（规则、`@property` 初始值与 `@keyframes`）所需的可选引擎能力掩码。
-#[cfg(any(feature = "runtime-css", feature = "blob-encode", test))]
+/// 按主题默认值原文计算可选引擎能力掩码（检测 `theme_defaults` 中携带的 `attr(...)` 引用）。
+pub(crate) fn required_caps_for_theme_default(raw: &str) -> CapabilityFlags {
+    if super::resolve_var::has_real_attr_token(raw) {
+        CapabilityFlags::CSS_ATTR
+    } else {
+        CapabilityFlags::NONE
+    }
+}
+
+/// 计算整张已编译样式表（规则、`@property` 初始值、`@keyframes` 与主题默认值）所需的可选引擎能力掩码。
 pub(crate) fn required_caps_for_sheet_parts(
     rules: &[CompiledRule],
     properties: &[super::sheet::CompiledPropertyRule],
     keyframes: &[KeyframesDef],
+    theme_defaults: &[(CustomPropId, Arc<str>)],
 ) -> CapabilityFlags {
     let mut caps = if keyframes.is_empty() {
         CapabilityFlags::NONE
@@ -445,6 +455,9 @@ pub(crate) fn required_caps_for_sheet_parts(
         for &decl in rule.decls.iter() {
             caps = caps.union(required_caps_for_decl(decl));
         }
+    }
+    for (_, raw) in theme_defaults {
+        caps = caps.union(required_caps_for_theme_default(raw));
     }
     caps
 }

@@ -49,11 +49,12 @@ pub(crate) use zenui_css_value_parse::property_syntax::{
 #[path = "property_syntax_facts.rs"]
 mod facts;
 
+pub(super) use facts::ascii_lower_stack;
+pub(crate) use facts::truncate_diag_text;
 use facts::{
     RawInitFacts, SyntaxComponentRef, SyntaxDataTypeRef, summarize_public_syntax_for_diag,
     visit_public_syntax_components,
 };
-pub(super) use facts::{ascii_lower_stack, truncate_diag_text};
 pub(crate) use facts::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
     contains_root_font_relative_unit, is_strict_integer_raw,
@@ -867,6 +868,7 @@ fn is_valid_full_cascade_parsed_property(
 
 /// 零克隆校验已解析的 `FULL_CASCADE` `@property` 语法树与初始值是否满足 CSS Properties & Values Level 1 规范
 /// （供二进制载荷 `FULL_CASCADE` 路径复用同一单源校验）。
+#[cfg(feature = "runtime-css")]
 pub(super) fn is_valid_full_cascade_property_parts(
     syntax: &PropertySyntax,
     initial_value: Option<&str>,

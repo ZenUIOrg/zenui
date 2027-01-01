@@ -8,7 +8,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
-use zenui_css_value_parse::value::CssValue;
+use zenui_css_ir::value::CssValue;
 
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::color_spaces::ExactColor;

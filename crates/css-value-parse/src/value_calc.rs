@@ -5,7 +5,7 @@ use crate::value::{
     CalcConst, CalcExpr, CalcMathArg, CssValue, MAX_CALC_OPS, MAX_VALUE_DEPTH, Unit,
     parse_var_depth, split_top_level_commas, take_paren_slice, trim_ws,
 };
-use crate::value_calc_type::{CalcDimType, expr_contains_var, infer_calc_dim_type};
+use zenui_css_ir::value_calc_type::{CalcDimType, expr_contains_var, infer_calc_dim_type};
 
 /// 单次可变参数学函数（`min()`/`max()`/`hypot()`）允许的最大参数个数，防止超大 AST 放大内存与栈深度。
 pub(crate) const MAX_MATH_FN_ARGS: usize = 64;
