@@ -47,9 +47,12 @@ impl ImpactReport {
                     || p.starts_with("crates/style/")
                     || p.starts_with("crates/tailwind/")
             });
-        let touches_shaders = changed_files.iter().any(|p| is_shader_path(p));
-        let touches_render_codegen = changed_files.iter().any(|p| is_render_codegen_path(p));
-        let touches_template = changed_files.iter().any(|p| is_template_trigger_path(p));
+        let touches_shaders =
+            changed_files.is_empty() || changed_files.iter().any(|p| is_shader_path(p));
+        let touches_render_codegen =
+            changed_files.is_empty() || changed_files.iter().any(|p| is_render_codegen_path(p));
+        let touches_template =
+            changed_files.is_empty() || changed_files.iter().any(|p| is_template_trigger_path(p));
         let touches_docs_or_public_api = changed_files.is_empty()
             || changed_files
                 .iter()
@@ -314,6 +317,9 @@ fn is_shader_path(path: &str) -> bool {
 /// `zenui-style` 静态 IR 发射器或 `xtask` codegen 入口变动时触发 `generate-render --check`。
 fn is_render_codegen_path(path: &str) -> bool {
     path.starts_with("crates/style/")
+        || path.starts_with("crates/css-ir/")
+        || path.starts_with("crates/css-value-parse/")
+        || path.starts_with("crates/css-parse/")
         || matches!(
             path,
             "crates/render/data/lucide.tsv"

@@ -18,7 +18,7 @@ supersedes: [0103]
 ## 决策
 
 1. **默认预设收敛与 13 项原子内容特性（部分修订 ADR-0103）**：
-   - 新增 `infinite-canvas` 与 `hyphenation-en` 两项原子内容特性（合计 13 项原子内容特性，均默认不在 `minimal` 中开启；`standard` 包含 `hyphenation-en` 与既有 10 项，`full` 在 `standard` 之上开启 `optical-material`、`infinite-canvas` 与 `complex-scripts`）。
+   - 新增 `infinite-canvas` 与 `hyphenation-en` 两项原子内容特性（合计 13 项原子内容特性，均默认不在 `minimal` 中开启；`standard` 包含 `hyphenation-en` 与既有 10 项，`full` 在 `standard` 之上开启 `optical-material` 与 `complex-scripts`，而 `infinite-canvas` 保持按需显式启用）。
    - 将 `optical-material` 从默认预设中移出改为按需 / `full` 启用：`zenui-render` 调整为 `default = ["standard", "gpu", "system-fonts"]`，`zenui-windows` 调整为 `default = ["standard"]`（Windows 上由 `zenui-windows` 转发 `zenui-render/gpu`）。
    - 将 `border_dash_*`（`dashed-borders`）、`clip_path`（`effects`）、`infinite_canvas` 及 `canvas_cull` AOT 着色器（`infinite-canvas`）与内置英文 Liang 断词表（`hyphenation-en`）纳入精确编译门控；关闭 `hyphenation-en` 时自定义 `HyphenationProvider` 与软连字符 `\u{00AD}` 仍按 CSS Text 3 正常工作。
 
@@ -38,7 +38,7 @@ supersedes: [0103]
 ## 后果
 
 - 最小应用与无头测试宿主彻底消除生产 `glifo`、`png`、`miniz_oxide@0.8.9`、`slotmap` 与 `crates/render/build.rs` 编译期串行开销；默认桌面应用不再无条件链接未使用的 `optical-material` 着色器与管线。
-- 需要 `optical-material` 或 `infinite-canvas` 的应用显式开启对应原子 feature 或 `full` 预设即可，CI 与 `xtask gate` 独立验证 `--features optical-material,infinite-canvas` 回归。
+- 需要 `optical-material` 的应用显式开启对应原子 feature 或 `full` 预设即可；需要 `infinite-canvas` 的应用按需开启 `infinite-canvas` 原子 feature；CI 与 `xtask gate` 独立验证 `--features optical-material,infinite-canvas` 回归。
 - 本 ADR 局部修订 [ADR-0103](0103-engine-content-presets-and-two-layer-fail-closed.md) 中默认启用 `optical-material`、`bitmap-glyphs` 依赖 `png`/`glifo/png` 以及 11 项原子特性的条款；三档预设与 Layer-1/Layer-2 闭默认能力握手契约保持不变。
 
 ## 考虑过的选项

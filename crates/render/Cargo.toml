@@ -52,9 +52,9 @@ optical-material = []
 # 无限画布 GPU 计算剔除（`canvas_cull.wgsl`）与 100k 空间网格索引；默认关闭，按需启用。
 infinite-canvas = []
 slug-text = []
-# CBDT/CBLC/sbix 位图字形以 PNG 存储；经 `zune-png` 单一 inflate 栈解码，关闭时完全移除，
+# CBDT/CBLC/sbix 位图字形以 PNG 存储；经 `zune-png` / `zune-inflate` 单一 inflate 栈解码并校验，关闭时完全移除，
 # 位图字形按契约退化为单色轮廓或确定性替换标记。
-bitmap-glyphs = ["dep:zune-png"]
+bitmap-glyphs = ["dep:zune-png", "dep:zune-inflate"]
 builtin-icons = []
 # 内置英文 Knuth-Liang 自动断词表（`hyphens: auto`）；关闭时仍完整支持手动软连字符与外部 `HyphenationProvider`。
 hyphenation-en = []
@@ -79,6 +79,7 @@ vello_common.workspace = true
 zenui-gpu = { workspace = true, optional = true }
 zenui-presentation.workspace = true
 zenui-style = { workspace = true, features = ["enforce-render-caps"] }
+zune-inflate = { workspace = true, optional = true }
 zune-png = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]

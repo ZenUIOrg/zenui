@@ -88,6 +88,7 @@ skrifa = "=0.49.0"
 parley = { version = "=0.13.0", default-features = false, features = ["std"] }
 parley_engine = "=0.13.0"
 zune-png = { version = "=0.5.4", default-features = false, features = ["std"] }
+zune-inflate = { version = "=0.2.56", default-features = false, features = ["zlib", "std"] }
 pollster = "=0.4.0"
 # 默认不含 `grid`/`detailed_layout_info`（由 `zenui-render/css-grid` 按需启用），且关闭
 # `taffy_tree`（移除 `slotmap`）、`flexbox_balance` 与 `content_size`，使 `minimal` 零多余布局代码。

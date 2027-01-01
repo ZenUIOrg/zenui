@@ -520,4 +520,18 @@ mod tests {
         );
         assert!(verify_css_generated_header("x.rs", &tampered_body, &sha).is_err());
     }
+
+    #[test]
+    fn aot_shaders_module_matches_catalog_and_manifest_byte_for_byte() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let catalog = shaders_manifest::load_catalog(root).expect("load catalog");
+        let manifest = shaders_manifest::load_manifest(root, &catalog).expect("load manifest");
+        let expected = shaders_manifest::generate_aot_rust_module(&catalog, &manifest)
+            .expect("generate aot_shaders.rs");
+        let disk = files::read(&root.join(&catalog.rust_module)).expect("read aot_shaders.rs");
+        assert_eq!(normalize_lf(&disk), expected);
+        assert_ne!(format!("{expected}// hand edit\n"), expected);
+    }
 }

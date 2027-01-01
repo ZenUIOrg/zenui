@@ -1706,6 +1706,7 @@ dependencies = [
  "zenui-gpu",
  "zenui-presentation",
  "zenui-style",
+ "zune-inflate",
  "zune-png",
 ]
 

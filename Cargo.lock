@@ -1856,6 +1856,7 @@ dependencies = [
  "zenui-style",
  "zenui-tailwind",
  "zenui-test-support",
+ "zune-inflate",
  "zune-png",
 ]
 
