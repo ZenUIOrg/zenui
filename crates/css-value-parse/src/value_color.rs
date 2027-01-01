@@ -5,9 +5,9 @@ use crate::value::{
     CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, HueInterpolationMethod, ListSeparator,
     Unit, parse_component_depth, parse_space_list_depth, split_top_level_commas,
 };
-use crate::value_calc_type::{CalcDimType, infer_calc_dim_type};
-pub use crate::value_color_rel::check_relative_color_math_fn;
 use crate::value_color_rel::{parse_relative_color_generic, starts_with_var_call};
+pub use zenui_css_ir::value::check_relative_color_math_fn;
+use zenui_css_ir::value_calc_type::{CalcDimType, infer_calc_dim_type};
 
 fn is_calc_percentage_or_dynamic(expr: &CalcExpr) -> bool {
     match infer_calc_dim_type(expr) {

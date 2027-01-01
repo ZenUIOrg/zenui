@@ -2,15 +2,19 @@
 //!
 //! 复用于静态编译生成的 [`StaticSheet`] / [`StaticInlineDecls`] 以及编译期自检的拥有所有权视图：
 //! - 全程零 `zenui-css-value-parse` 调用、零调用栈递归；
-//! - 显式执行后序无环校验、DAG 展开节点总量与嵌套深度预算、[`standard_property_status`] `CURRENT` 白名单、
-//!   单源 [`check_selector_list_with_mode`] 选择器门禁与 O(N+M) 缓存式 `required_caps` 复算；
+//! - 显式执行先计费后分配预算、全表引用性检查（零未引用全局池写入）、`CURRENT` `@property` 单源校验、
+//!   关键帧/规则资源上限、[`standard_property_status`] 白名单、单源 [`check_selector_list_with_mode`]
+//!   选择器门禁与 O(N+M) 缓存式 `required_caps` 复算；
 //! - Phase 2 复用固定锁序三池原子提交（`PROP_INTERNER -> VALUE_POOL -> RELATION_POOL`），
 //!   任一失败保证全局池零写入。
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use zenui_css_ir::at_rule::ContainerQueryList;
+use zenui_css_ir::at_rule::{
+    ContainerQueryList, MAX_KEYFRAME_DECLS_PER_RULE, MAX_KEYFRAME_OFFSETS_PER_STOP,
+    MAX_KEYFRAME_STOPS, MAX_PARSED_RULES_PER_SHEET,
+};
 use zenui_css_ir::parser::RuleCondition;
 use zenui_css_ir::selector::{PseudoClass, SelectorList, SimpleSelector};
 use zenui_css_ir::value::{CssValue, named_color_by_index};
@@ -30,9 +34,10 @@ use super::caps::{
 };
 use super::deps::StagedRelationCompounds;
 use super::property::{CustomPropId, MAX_INTERNED_NAME_BYTES, PropertyId};
+use super::property_syntax::check_registered_property_ast_for_current;
 use super::sheet::{
     CompiledPropertyRule, CompiledRule, CompiledSheet, CompiledSheetData, KeyframeStopDef,
-    KeyframesDef, RegisteredProperty, SheetParseError, next_sheet_identity_id,
+    KeyframesDef, PropertySyntax, RegisteredProperty, SheetParseError, next_sheet_identity_id,
 };
 use super::sheet_descendant::finalize_compiled_rules;
 use super::static_ir::{
@@ -41,15 +46,19 @@ use super::static_ir::{
     StaticPropId, StaticPropRule, StaticRule, StaticSelNode, StaticSheet, StaticSyntaxNode,
     StaticThemeDefault, StaticVal,
 };
+use super::static_ir_hydrate_conds::{
+    HydratedContainer, HydratedMedia, HydratedSel, hydrate_container_nodes, hydrate_media_nodes,
+    hydrate_selectors, hydrate_syntax_nodes,
+};
 use super::static_ir_hydrate_nodes::{
-    HydratedContainer, HydratedMedia, HydratedSel, bad_static, charge_tree_nodes,
-    hydrate_container_nodes, hydrate_media_nodes, hydrate_selectors, hydrate_syntax_nodes,
-    hydrate_values_and_calcs, opt_str_at, str_at, u32_slice,
+    HydrateBudget, MAX_HYDRATED_TREE_NODES, bad_static, hydrate_values_and_calcs, opt_str_at,
+    str_at, u32_slice,
 };
 use super::value::{
     CompactColor, Decl, DeclInternError, F32Bits, MAX_INTERNED_VALUE_BYTES, NamedColorId,
-    StagedBlobPoolEntry, Value, css_value_contains_attr,
+    StagedBlobPoolEntry, Value, css_value_contains_attr, css_value_contains_var,
 };
+use super::value_helpers::{has_attr_in_raw, has_var_in_raw};
 use super::viewport_deps::extract_sheet_viewport_media_deps;
 
 /// 借用视图，使 `&StaticSheet` 与编译期拥有所有权的 `OwnedStaticSheet` 共享单一水合实现。
@@ -156,6 +165,8 @@ struct PreparedStaticTables<'a> {
     pool_raw_str: Vec<Option<&'a str>>,
     pool_author_str: Vec<Option<&'a str>>,
     vals: Vec<CssValue>,
+    val_sizes: Vec<usize>,
+    val_has_raw: Vec<bool>,
 }
 
 fn is_canonical_scope_selector(selector: &SelectorList) -> bool {
@@ -183,14 +194,21 @@ fn prepare_static_common<'a>(
     val_nodes: &[StaticVal],
     pool_entries_ir: &[StaticPoolEntry],
     custom_props_ir: &[u32],
-    budget: &mut usize,
+    budget: &mut HydrateBudget,
 ) -> Result<PreparedStaticTables<'a>, SheetParseError> {
+    if custom_props_ir.len() > MAX_HYDRATED_TREE_NODES
+        || pool_entries_ir.len() > MAX_HYDRATED_TREE_NODES
+    {
+        return Err(bad_static("static IR pool/custom table exceeds budget"));
+    }
     let mut custom_names = Vec::with_capacity(custom_props_ir.len());
     for &sidx in custom_props_ir {
         let name = str_at(strings, sidx)?;
         if !PropertyId::is_valid_custom_name(name) || name.len() > MAX_INTERNED_NAME_BYTES {
             return Err(bad_static("invalid custom property name in static IR"));
         }
+        budget.charge_nodes(1)?;
+        budget.charge_bytes(name.len())?;
         custom_names.push(name);
     }
     let super::static_ir_hydrate_nodes::HydratedValues {
@@ -209,21 +227,39 @@ fn prepare_static_common<'a>(
         match entry {
             StaticPoolEntry::Css { val, raw } => {
                 let vi = val as usize;
-                let css_val = vals
-                    .get(vi)
-                    .cloned()
-                    .ok_or_else(|| bad_static("pool val index out of bounds in static IR"))?;
-                charge_tree_nodes(budget, val_sizes[vi])?;
+                let Some(val_ref) = vals.get(vi) else {
+                    return Err(bad_static("pool val index out of bounds in static IR"));
+                };
+                let raw_opt = opt_str_at(strings, raw)?;
+                if let Some(r) = raw_opt {
+                    if r.len() > MAX_INTERNED_VALUE_BYTES {
+                        return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+                    }
+                    // 阻断伪造 `raw` 与 `val` 的 `attr()` / `var()` 分叉（防止绕过 `required_caps` 与 runtime 路径不一致）。
+                    if has_attr_in_raw(r) != css_value_contains_attr(val_ref)
+                        || has_var_in_raw(r) != css_value_contains_var(val_ref)
+                    {
+                        return Err(bad_static(
+                            "StaticPoolEntry::Css raw disagrees with AST var()/attr() presence",
+                        ));
+                    }
+                    #[cfg(feature = "runtime-css")]
+                    if zenui_css_value_parse::value::parse_value(r).ok().as_ref() != Some(val_ref) {
+                        return Err(bad_static(
+                            "StaticPoolEntry::Css raw disagrees with parsed CssValue AST",
+                        ));
+                    }
+                    check_custom_decl_raw_for_current("static-pool-css-raw", Some(r))?;
+                    budget.charge_bytes(r.len())?;
+                }
+                budget.charge_nodes(val_sizes[vi])?;
+                let css_val = val_ref.clone();
                 let kind = match css_val {
                     CssValue::Ident(_) => PoolValKind::Ident,
                     CssValue::Var { .. } => PoolValKind::Var,
                     CssValue::Calc(_) => PoolValKind::Calc,
                     _ => PoolValKind::Other,
                 };
-                let raw_opt = opt_str_at(strings, raw)?;
-                if raw_opt.is_some_and(|r| r.len() > MAX_INTERNED_VALUE_BYTES) {
-                    return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
-                }
                 pool_entries.push(StagedBlobPoolEntry::prepare_css(css_val, raw_opt)?);
                 pool_is_custom.push(false);
                 pool_has_raw_tokens.push(val_has_raw[vi]);
@@ -234,13 +270,26 @@ fn prepare_static_common<'a>(
             }
             StaticPoolEntry::Custom { val, raw, author } => {
                 let vi = val as usize;
-                let css_val = vals
-                    .get(vi)
-                    .cloned()
-                    .ok_or_else(|| bad_static("custom pool val index out of bounds"))?;
-                charge_tree_nodes(budget, val_sizes[vi])?;
+                let Some(val_ref) = vals.get(vi) else {
+                    return Err(bad_static("custom pool val index out of bounds"));
+                };
                 let raw_s = str_at(strings, raw)?;
                 let author_s = str_at(strings, author)?;
+                if raw_s.len() > MAX_INTERNED_VALUE_BYTES
+                    || author_s.len() > MAX_INTERNED_VALUE_BYTES
+                {
+                    return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+                }
+                if has_attr_in_raw(raw_s) != css_value_contains_attr(val_ref)
+                    || has_attr_in_raw(author_s) != has_attr_in_raw(raw_s)
+                {
+                    return Err(bad_static(
+                        "StaticPoolEntry::Custom raw/author disagrees with AST attr() presence",
+                    ));
+                }
+                budget.charge_bytes(raw_s.len().saturating_add(author_s.len()))?;
+                budget.charge_nodes(val_sizes[vi])?;
+                let css_val = val_ref.clone();
                 pool_entries.push(StagedBlobPoolEntry::prepare_custom(
                     css_val, raw_s, author_s,
                 )?);
@@ -263,6 +312,8 @@ fn prepare_static_common<'a>(
         pool_raw_str,
         pool_author_str,
         vals,
+        val_sizes,
+        val_has_raw,
     })
 }
 
@@ -347,6 +398,22 @@ fn validate_static_decl(
         }
     }
     Ok(())
+}
+
+fn mark_decl_refs(decl: StaticDecl, used_custom: &mut [bool], used_pool: &mut [bool]) {
+    if let StaticPropId::Custom(cidx) = decl.prop {
+        used_custom[cidx as usize] = true;
+    }
+    match decl.val {
+        StaticDeclVal::Ident(pi)
+        | StaticDeclVal::Var(pi)
+        | StaticDeclVal::Calc(pi)
+        | StaticDeclVal::Complex(pi)
+        | StaticDeclVal::CustomRaw(pi) => {
+            used_pool[pi as usize] = true;
+        }
+        _ => {}
+    }
 }
 
 /// 单源 ADR-0086 Tier-A（`CURRENT`）声明校验（按 `(pool_idx, prop, target_ctx)` 记忆化，严格 O(N + M)）。
@@ -606,7 +673,19 @@ pub(super) fn hydrate_static_sheet_view(
     if (sheet.required_caps & !CapabilityFlags::ALL_KNOWN_MASK) != 0 {
         return Err(bad_static("unknown capability flag bits in StaticSheet"));
     }
-    let mut budget = 0usize;
+    if sheet.rules.len() > MAX_PARSED_RULES_PER_SHEET
+        || sheet.properties.len() > MAX_PARSED_RULES_PER_SHEET
+        || sheet.keyframes.len() > MAX_PARSED_RULES_PER_SHEET
+        || sheet.hooks.len() > MAX_HYDRATED_TREE_NODES
+        || sheet.theme_defaults.len() > MAX_HYDRATED_TREE_NODES
+        || sheet.conditions.len() > MAX_HYDRATED_TREE_NODES
+    {
+        return Err(bad_static(
+            "StaticSheet top-level section exceeds resource cap",
+        ));
+    }
+
+    let mut budget = HydrateBudget::default();
     let prepared = prepare_static_common(
         sheet.strings,
         sheet.f64s,
@@ -622,82 +701,95 @@ pub(super) fn hydrate_static_sheet_view(
         validate_static_decl(decl, &prepared)?;
     }
 
-    let sels = hydrate_selectors(sheet.strings, sheet.u32s, sheet.sel_nodes, &mut budget)?;
-    let medias = hydrate_media_nodes(
+    let (sels, sel_sizes) =
+        hydrate_selectors(sheet.strings, sheet.u32s, sheet.sel_nodes, &mut budget)?;
+    let (medias, media_sizes) = hydrate_media_nodes(
         sheet.strings,
         sheet.u32s,
         &prepared.vals,
+        &prepared.val_sizes,
         sheet.media_nodes,
         &mut budget,
     )?;
-    let containers = hydrate_container_nodes(
+    let (containers, container_sizes) = hydrate_container_nodes(
         sheet.strings,
         sheet.u32s,
         &prepared.vals,
+        &prepared.val_sizes,
         sheet.container_nodes,
         &mut budget,
     )?;
-    let syntaxes =
+    let (syntaxes, syntax_sizes) =
         hydrate_syntax_nodes(sheet.strings, sheet.u32s, sheet.syntax_nodes, &mut budget)?;
 
     let mut cond_arcs: Vec<Arc<RuleCondition>> = Vec::with_capacity(sheet.conditions.len());
     for &c in sheet.conditions {
         let rc = match c {
             StaticCond::Media(mi) => {
-                let Some(HydratedMedia::List(list)) = medias.get(mi as usize) else {
+                let idx = mi as usize;
+                let Some(HydratedMedia::List(list)) = medias.get(idx) else {
                     return Err(bad_static("invalid media condition index in StaticSheet"));
                 };
+                budget.charge_nodes(media_sizes[idx])?;
                 RuleCondition::Media(list.clone())
             }
             StaticCond::Container(ci) => {
-                let Some(HydratedContainer::Query(q)) = containers.get(ci as usize) else {
+                let idx = ci as usize;
+                let Some(HydratedContainer::Query(q)) = containers.get(idx) else {
                     return Err(bad_static("invalid container query index in StaticSheet"));
                 };
+                budget.charge_nodes(container_sizes[idx])?;
                 RuleCondition::Container(ContainerQueryList {
                     queries: vec![q.clone()],
                 })
             }
-            StaticCond::StartingStyle => RuleCondition::StartingStyle,
+            StaticCond::StartingStyle => {
+                budget.charge_nodes(1)?;
+                RuleCondition::StartingStyle
+            }
         };
         check_rule_condition(&rc)?;
         cond_arcs.push(Arc::new(rc));
     }
 
-    let slice_conds =
-        |start: u32, len: u32| -> Result<Arc<[Arc<RuleCondition>]>, SheetParseError> {
-            let s = start as usize;
-            let e = s
-                .checked_add(len as usize)
-                .ok_or_else(|| bad_static("condition slice overflow"))?;
-            let slice = cond_arcs
-                .get(s..e)
-                .ok_or_else(|| bad_static("condition slice out of bounds"))?;
-            Ok(Arc::from(slice))
-        };
-
-    let slice_decl_indices =
-        |start: u32, len: u32| -> Result<std::ops::Range<usize>, SheetParseError> {
-            let s = start as usize;
-            let e = s
-                .checked_add(len as usize)
-                .ok_or_else(|| bad_static("decl slice overflow"))?;
-            if e > sheet.decls.len() {
-                return Err(bad_static("decl slice out of bounds"));
-            }
-            Ok(s..e)
-        };
+    let mut used_custom = vec![false; prepared.custom_names.len()];
+    let mut used_pool = vec![false; prepared.pool_entries.len()];
 
     // Phase 1: 单源选择器/条件/属性门禁 + 关系复合暂存 + 规则/@property/@keyframes/theme_defaults 预检
     let mut current_memo = StaticCurrentMemo::new(sheet.pool_entries.len());
     let mut staged_relations = StagedRelationCompounds::default();
     let mut staged_rules = Vec::with_capacity(sheet.rules.len());
     for rule in sheet.rules {
-        let Some(HydratedSel::List(selector)) = sels.get(rule.sel_list as usize) else {
+        let sel_idx = rule.sel_list as usize;
+        let Some(HydratedSel::List(selector)) = sels.get(sel_idx) else {
             return Err(bad_static("invalid rule selector index in StaticSheet"));
         };
-        let conds = slice_conds(rule.cond_start, rule.cond_len)?;
-        let decl_range = slice_decl_indices(rule.decl_start, rule.decl_len)?;
-        let label = opt_str_at(sheet.strings, rule.label)?.map(str::to_owned);
+        let cs = rule.cond_start as usize;
+        let ce = cs
+            .checked_add(rule.cond_len as usize)
+            .ok_or_else(|| bad_static("condition slice overflow"))?;
+        let cond_slice = cond_arcs
+            .get(cs..ce)
+            .ok_or_else(|| bad_static("condition slice out of bounds"))?;
+        let ds = rule.decl_start as usize;
+        let de = ds
+            .checked_add(rule.decl_len as usize)
+            .ok_or_else(|| bad_static("decl slice overflow"))?;
+        if de > sheet.decls.len() {
+            return Err(bad_static("decl slice out of bounds"));
+        }
+        let label_str = opt_str_at(sheet.strings, rule.label)?;
+        budget.charge_nodes(
+            sel_sizes[sel_idx]
+                .saturating_add(cond_slice.len())
+                .saturating_add(de - ds)
+                .max(1),
+        )?;
+        if let Some(lbl) = label_str {
+            budget.charge_bytes(lbl.len())?;
+        }
+        let conds: Arc<[Arc<RuleCondition>]> = Arc::from(cond_slice);
+        let label = label_str.map(str::to_owned);
         if rule.match_subject_directly {
             if !conds.is_empty() || label.is_some() || !is_canonical_scope_selector(selector) {
                 return Err(bad_static(
@@ -709,7 +801,8 @@ pub(super) fn hydrate_static_sheet_view(
         }
         let target_ctx =
             RuleTargetContext::from_rule(&conds, selector, rule.match_subject_directly);
-        for &sd in &sheet.decls[decl_range.clone()] {
+        for &sd in &sheet.decls[ds..de] {
+            mark_decl_refs(sd, &mut used_custom, &mut used_pool);
             current_memo.check_decl(sd, target_ctx, &prepared)?;
         }
         let prepared_plan =
@@ -717,7 +810,7 @@ pub(super) fn hydrate_static_sheet_view(
         staged_rules.push((
             selector.clone(),
             conds,
-            decl_range,
+            ds..de,
             label,
             rule.match_subject_directly,
             prepared_plan,
@@ -726,50 +819,78 @@ pub(super) fn hydrate_static_sheet_view(
 
     let mut staged_props = Vec::with_capacity(sheet.properties.len());
     for prop in sheet.properties {
-        if (prop.custom_idx as usize) >= prepared.custom_names.len() {
+        let cidx = prop.custom_idx as usize;
+        if cidx >= prepared.custom_names.len() {
             return Err(bad_static("property custom_idx out of bounds"));
         }
-        let syntax = syntaxes
-            .get(prop.syntax as usize)
-            .cloned()
-            .ok_or_else(|| bad_static("property syntax index out of bounds"))?;
-        let initial_raw = opt_str_at(sheet.strings, prop.initial_raw)?.map(str::to_owned);
-        if initial_raw
-            .as_deref()
-            .is_some_and(|v| v.len() > MAX_INTERNED_VALUE_BYTES)
-        {
+        used_custom[cidx] = true;
+        let syn_idx = prop.syntax as usize;
+        let Some(syn_ref) = syntaxes.get(syn_idx) else {
+            return Err(bad_static("property syntax index out of bounds"));
+        };
+        let initial_raw_ref = opt_str_at(sheet.strings, prop.initial_raw)?;
+        if initial_raw_ref.is_some_and(|v| v.len() > MAX_INTERNED_VALUE_BYTES) {
             return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
         }
-        if syntax != super::sheet::PropertySyntax::Universal && initial_raw.is_none() {
-            return Err(bad_static(
-                "non-universal @property requires initial-value in StaticSheet",
-            ));
-        }
-        let initial_val = if prop.initial_val == NONE_U32 {
+        let init_val_ref = if prop.initial_val == NONE_U32 {
             None
         } else {
-            Some(
-                prepared
-                    .vals
-                    .get(prop.initial_val as usize)
-                    .cloned()
-                    .ok_or_else(|| bad_static("property initial_val out of bounds"))?,
-            )
+            let vi = prop.initial_val as usize;
+            let Some(v) = prepared.vals.get(vi) else {
+                return Err(bad_static("property initial_val out of bounds"));
+            };
+            Some((vi, v))
         };
-        let conds = slice_conds(prop.cond_start, prop.cond_len)?;
+        // 阻断 `syntax: "*"` 借 `initial_val == NONE_U32` 隐藏 `attr()` / 渐变以绕过 `required_caps`。
+        if *syn_ref == PropertySyntax::Universal
+            && init_val_ref.is_none()
+            && let Some(raw_init) = initial_raw_ref
+            && (has_attr_in_raw(raw_init) || raw_init.to_ascii_lowercase().contains("gradient("))
+        {
+            return Err(bad_static(
+                "universal @property initial-value with attr()/gradient() requires initial_val AST",
+            ));
+        }
+        let cs = prop.cond_start as usize;
+        let ce = cs
+            .checked_add(prop.cond_len as usize)
+            .ok_or_else(|| bad_static("condition slice overflow"))?;
+        let cond_slice = cond_arcs
+            .get(cs..ce)
+            .ok_or_else(|| bad_static("condition slice out of bounds"))?;
+        check_registered_property_ast_for_current(
+            prepared.custom_names[cidx],
+            syn_ref,
+            initial_raw_ref,
+            init_val_ref.map(|(_, v)| v),
+        )?;
+        let init_nodes = init_val_ref.map_or(0, |(vi, _)| prepared.val_sizes[vi]);
+        budget.charge_nodes(
+            syntax_sizes[syn_idx]
+                .saturating_add(init_nodes)
+                .saturating_add(cond_slice.len())
+                .max(1),
+        )?;
+        if let Some(raw_s) = initial_raw_ref {
+            budget.charge_bytes(raw_s.len())?;
+        }
         staged_props.push((
             prop.custom_idx,
-            syntax,
+            syn_ref.clone(),
             prop.inherits,
-            initial_raw,
-            initial_val,
-            conds,
+            initial_raw_ref.map(str::to_owned),
+            init_val_ref.map(|(_, v)| v.clone()),
+            Arc::from(cond_slice),
         ));
     }
 
     let mut staged_keyframes = Vec::with_capacity(sheet.keyframes.len());
     for kf in sheet.keyframes {
-        let name = str_at(sheet.strings, kf.name)?.to_owned();
+        let name = str_at(sheet.strings, kf.name)?;
+        if name.is_empty() || name.len() > MAX_INTERNED_NAME_BYTES {
+            return Err(bad_static("invalid @keyframes name in StaticSheet"));
+        }
+        budget.charge_bytes(name.len())?;
         let s = kf.stop_start as usize;
         let e = s
             .checked_add(kf.stop_len as usize)
@@ -778,45 +899,103 @@ pub(super) fn hydrate_static_sheet_view(
             .kf_stops
             .get(s..e)
             .ok_or_else(|| bad_static("keyframe stop slice out of bounds"))?;
+        if stops_ir.len() > MAX_KEYFRAME_STOPS {
+            return Err(bad_static(
+                "@keyframes exceeds MAX_KEYFRAME_STOPS in StaticSheet",
+            ));
+        }
+        let cs = kf.cond_start as usize;
+        let ce = cs
+            .checked_add(kf.cond_len as usize)
+            .ok_or_else(|| bad_static("condition slice overflow"))?;
+        let cond_slice = cond_arcs
+            .get(cs..ce)
+            .ok_or_else(|| bad_static("condition slice out of bounds"))?;
+        budget.charge_nodes(stops_ir.len().saturating_add(cond_slice.len()).max(1))?;
+        let mut total_kf_decls = 0usize;
         let mut stops = Vec::with_capacity(stops_ir.len());
         for st in stops_ir {
-            let offs = u32_slice(sheet.u32s, st.off_start, st.off_len)?.to_vec();
-            if offs.is_empty() || offs.iter().any(|&o| o > 1_000_000) {
+            let offs_slice = u32_slice(sheet.u32s, st.off_start, st.off_len)?;
+            if offs_slice.is_empty()
+                || offs_slice.len() > MAX_KEYFRAME_OFFSETS_PER_STOP
+                || offs_slice.iter().any(|&o| o > 1_000_000)
+            {
                 return Err(bad_static("invalid keyframe stop offsets in StaticSheet"));
             }
-            let dr = slice_decl_indices(st.decl_start, st.decl_len)?;
-            for &sd in &sheet.decls[dr.clone()] {
+            let ds = st.decl_start as usize;
+            let de = ds
+                .checked_add(st.decl_len as usize)
+                .ok_or_else(|| bad_static("decl slice overflow"))?;
+            if de > sheet.decls.len() {
+                return Err(bad_static("decl slice out of bounds"));
+            }
+            total_kf_decls = total_kf_decls.saturating_add(de - ds);
+            if total_kf_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+                return Err(bad_static(
+                    "@keyframes exceeds MAX_KEYFRAME_DECLS_PER_RULE in StaticSheet",
+                ));
+            }
+            budget.charge_nodes(offs_slice.len().saturating_add(de - ds))?;
+            budget.charge_bytes(offs_slice.len().saturating_mul(std::mem::size_of::<u32>()))?;
+            for &sd in &sheet.decls[ds..de] {
+                if sd.important {
+                    return Err(bad_static("`!important` is forbidden inside @keyframes"));
+                }
+                mark_decl_refs(sd, &mut used_custom, &mut used_pool);
                 current_memo.check_decl(sd, RuleTargetContext::INLINE, &prepared)?;
             }
-            stops.push((offs, dr));
+            stops.push((offs_slice.to_vec(), ds..de));
         }
-        let conds = slice_conds(kf.cond_start, kf.cond_len)?;
-        staged_keyframes.push((name, stops, conds));
+        staged_keyframes.push((name.to_owned(), stops, Arc::from(cond_slice)));
     }
 
     let mut hooks = Vec::with_capacity(sheet.hooks.len());
     for &h in sheet.hooks {
-        hooks.push(str_at(sheet.strings, h)?.to_owned());
+        let hs = str_at(sheet.strings, h)?;
+        if hs.is_empty() || hs.len() > MAX_INTERNED_NAME_BYTES {
+            return Err(bad_static("invalid hook name in StaticSheet"));
+        }
+        budget.charge_nodes(1)?;
+        budget.charge_bytes(hs.len())?;
+        hooks.push(hs.to_owned());
     }
 
     let mut staged_defaults = Vec::with_capacity(sheet.theme_defaults.len());
     for td in sheet.theme_defaults {
-        if (td.custom_idx as usize) >= prepared.custom_names.len() {
+        let cidx = td.custom_idx as usize;
+        if cidx >= prepared.custom_names.len() {
             return Err(bad_static("theme default custom_idx out of bounds"));
         }
+        used_custom[cidx] = true;
         let raw = str_at(sheet.strings, td.raw)?;
+        if raw.len() > MAX_INTERNED_VALUE_BYTES {
+            return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+        }
+        check_custom_decl_raw_for_current(prepared.custom_names[cidx], Some(raw))?;
         let typed_val = if td.val == NONE_U32 {
             None
         } else {
-            Some(
-                prepared
-                    .vals
-                    .get(td.val as usize)
-                    .cloned()
-                    .ok_or_else(|| bad_static("theme default val index out of bounds"))?,
-            )
+            let vi = td.val as usize;
+            let Some(v) = prepared.vals.get(vi) else {
+                return Err(bad_static("theme default val index out of bounds"));
+            };
+            if prepared.val_has_raw[vi] {
+                return Err(bad_static(
+                    "RawTokens rejected in StaticSheet theme_defaults",
+                ));
+            }
+            budget.charge_nodes(prepared.val_sizes[vi])?;
+            Some(v.clone())
         };
+        budget.charge_nodes(1)?;
+        budget.charge_bytes(raw.len())?;
         staged_defaults.push((td.custom_idx, Arc::<str>::from(raw), typed_val));
+    }
+
+    if used_custom.iter().any(|&u| !u) || used_pool.iter().any(|&u| !u) {
+        return Err(bad_static(
+            "unreferenced custom property or pool entry in StaticSheet",
+        ));
     }
 
     // 预检 required_caps（在任何全局池写入前执行，确保伪造 required_caps 零污染全局池）
@@ -1001,7 +1180,10 @@ pub(super) fn hydrate_static_inline_view(
             "unknown capability flag bits in StaticInlineDecls",
         ));
     }
-    let mut budget = 0usize;
+    if inline.decls.len() > MAX_HYDRATED_TREE_NODES {
+        return Err(bad_static("StaticInlineDecls decl count exceeds budget"));
+    }
+    let mut budget = HydrateBudget::default();
     let prepared = prepare_static_common(
         inline.strings,
         inline.f64s,
@@ -1013,17 +1195,26 @@ pub(super) fn hydrate_static_inline_view(
         &mut budget,
     )?;
 
+    let mut used_custom = vec![false; prepared.custom_names.len()];
+    let mut used_pool = vec![false; prepared.pool_entries.len()];
     let mut current_memo = StaticCurrentMemo::new(inline.pool_entries.len());
     let mut caps_cache = StaticPoolCapsCache::new(inline.pool_entries.len());
     let mut actual_caps = CapabilityFlags::NONE;
     for &sd in inline.decls {
+        budget.charge_nodes(1)?;
         validate_static_decl(sd, &prepared)?;
+        mark_decl_refs(sd, &mut used_custom, &mut used_pool);
         current_memo.check_decl(sd, RuleTargetContext::INLINE, &prepared)?;
         actual_caps = actual_caps.union(required_caps_for_static_decl(
             sd,
             inline.pool_entries,
             &prepared.vals,
             &mut caps_cache,
+        ));
+    }
+    if used_custom.iter().any(|&u| !u) || used_pool.iter().any(|&u| !u) {
+        return Err(bad_static(
+            "unreferenced custom property or pool entry in StaticInlineDecls",
         ));
     }
     if inline.required_caps != actual_caps.bits() {

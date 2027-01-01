@@ -523,7 +523,6 @@ impl ValuePoolId {
     }
 
     /// 无锁借用保留原始引号边界的自定义属性作者原文（零分配）。
-    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn author_custom_text_ref(self) -> Option<&'static str> {
         match self.entry() {
@@ -706,13 +705,11 @@ impl Value {
     }
 
     /// 若本值是含 `var()` 的驻留声明值或自定义属性值，取回记号保真文本以支持记号级 `var()` 代换。
-    #[cfg(feature = "runtime-css")]
     pub(crate) fn raw_var_text(self) -> Option<String> {
         self.raw_var_text_ref().map(str::to_owned)
     }
 
     /// 无锁借用自定义属性保留原始引号边界的作者原文（零堆分配）。
-    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn author_custom_text_ref(self) -> Option<&'static str> {
         match self {
@@ -722,7 +719,6 @@ impl Value {
     }
 
     /// 若本值是自定义属性值，取回保留原始引号边界的作者原文（供 `CustomResolver` 遵循 CSS Custom Properties 1）。
-    #[cfg(feature = "runtime-css")]
     pub(crate) fn author_custom_text(self) -> Option<String> {
         self.author_custom_text_ref().map(str::to_owned)
     }

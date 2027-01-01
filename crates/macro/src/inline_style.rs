@@ -56,7 +56,7 @@ pub(crate) fn emit_inline_decls_blob(
     }
 }
 
-/// 原始 `style="..."` 的展开结果（校验后的 `ZCI1` 载荷零解析水合构造表达式）。
+/// 原始 `style="..."` 的展开结果（校验后的 `StaticInlineDecls` 静态 IR 零解析水合构造表达式）。
 pub(crate) fn lower_raw_style(
     attribute: &rstml::node::KeyedAttribute,
     root: &syn::Path,

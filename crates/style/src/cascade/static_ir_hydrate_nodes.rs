@@ -1,34 +1,64 @@
-//! 类型化静态级联 IR（`ZCT1`）各 AST 表（值、`calc`、选择器、`@media`、`@container`、`@property` 语法）迭代水合器。
+//! 类型化静态级联 IR（`ZCT1`）值与 `calc` 联合迭代水合器及公共前置预算器。
 //!
-//! 从 [`super::static_ir_hydrate`] 拆出以控制单文件体积；全部节点水合器共享深度与 DAG 展开预算。
+//! 全部构建器严格执行**先计费后分配**：在任何 `Vec::with_capacity` 或子 AST `.clone()` 之前先检查
+//! 累计节点预算（`MAX_HYDRATED_TREE_NODES`）、累计字节预算（`MAX_HYDRATED_BYTES`）与嵌套深度
+//! （`MAX_HYDRATED_DEPTH`），并使用 O(depth) 切片游标栈阻断 DAG 指数放大与宽树误拒。
 
-use zenui_css_ir::at_rule::{
-    ContainerCondition, ContainerFeature, ContainerQuery, MediaCondition, MediaFeature, MediaQuery,
-    MediaQueryList,
-};
-use zenui_css_ir::selector::{
-    AnPlusB, AttrMatcher, AttrNamespace, AttributeSelector, ComplexSelector, CompoundSelector,
-    ElementSelector, MAX_COMBINATOR_CHAIN, PseudoClass, RelativeSelector, SelectorList,
-    SimpleSelector,
-};
 use zenui_css_ir::value::{
-    CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, ListSeparator, Unit,
+    CalcExpr, CalcMathArg, ColorMixStop, CssColor, CssValue, ListSeparator, SystemColor, Unit,
     named_color_by_index,
 };
 
 use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId};
-use super::sheet::{PropertySyntax, SheetParseError};
-use super::static_ir::{
-    NONE_U32, StaticAttrMatcher, StaticCalc, StaticCombinator, StaticContainerNode, StaticElement,
-    StaticHueMethod, StaticMediaNode, StaticMediaType, StaticPseudoElement, StaticSelNode,
-    StaticSyntaxNode, StaticUnit, StaticVal,
-};
+use super::sheet::SheetParseError;
+use super::static_ir::{NONE_U32, StaticCalc, StaticHueMethod, StaticUnit, StaticVal};
 use super::value::DeclInternError;
 
 /// 静态 IR 水合展开的 AST 嵌套深度上限（阻断伪造超深树）。
-const MAX_HYDRATED_DEPTH: u16 = 64;
+pub(super) const MAX_HYDRATED_DEPTH: u16 = 64;
 /// 单张静态样式表/内联批水合展开后的累计 AST 节点预算（阻断 DAG 指数放大炸弹）。
-const MAX_HYDRATED_TREE_NODES: usize = 65_536;
+pub(super) const MAX_HYDRATED_TREE_NODES: usize = 65_536;
+/// 单张静态样式表/内联批水合展开后的累计堆字节预算（对齐 `BlobReader` 的 64 MiB 上限）。
+pub(super) const MAX_HYDRATED_BYTES: usize = 64 * 1024 * 1024;
+
+/// 静态 IR 水合期的节点与字节双维度前置预算器。
+#[derive(Default)]
+pub(super) struct HydrateBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl HydrateBudget {
+    pub(super) fn charge_nodes(&mut self, count: usize) -> Result<(), SheetParseError> {
+        let next = self.nodes.saturating_add(count);
+        if next > MAX_HYDRATED_TREE_NODES {
+            return Err(bad_static("static IR hydrated AST node budget exceeded"));
+        }
+        self.nodes = next;
+        Ok(())
+    }
+
+    pub(super) fn charge_bytes(&mut self, count: usize) -> Result<(), SheetParseError> {
+        let next = self.bytes.saturating_add(count);
+        if next > MAX_HYDRATED_BYTES {
+            return Err(bad_static("static IR hydrated byte budget exceeded"));
+        }
+        self.bytes = next;
+        Ok(())
+    }
+
+    pub(super) fn preview_nodes_fit(&self, extra: usize) -> Result<(), SheetParseError> {
+        if self.nodes.saturating_add(extra) > MAX_HYDRATED_TREE_NODES {
+            return Err(bad_static("static IR hydrated AST node budget exceeded"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn charge_str(&mut self, s: &str) -> Result<String, SheetParseError> {
+        self.charge_bytes(s.len())?;
+        Ok(s.to_owned())
+    }
+}
 
 pub(super) const fn bad_static(msg: &'static str) -> SheetParseError {
     SheetParseError::UnsupportedInput(msg)
@@ -71,16 +101,11 @@ pub(super) fn u32_slice(u32s: &[u32], start: u32, len: u32) -> Result<&[u32], Sh
         .ok_or_else(|| bad_static("static IR u32 slice out of bounds"))
 }
 
-pub(super) fn charge_tree_nodes(budget: &mut usize, count: usize) -> Result<(), SheetParseError> {
-    let next = budget.saturating_add(count);
-    if next > MAX_HYDRATED_TREE_NODES {
-        return Err(bad_static("static IR hydrated AST node budget exceeded"));
-    }
-    *budget = next;
-    Ok(())
-}
-
-fn hydrate_unit(unit: StaticUnit, strings: &[&str]) -> Result<Unit, SheetParseError> {
+fn hydrate_unit(
+    unit: StaticUnit,
+    strings: &[&str],
+    budget: &mut HydrateBudget,
+) -> Result<Unit, SheetParseError> {
     Ok(match unit {
         StaticUnit::Px => Unit::Px,
         StaticUnit::Pt => Unit::Pt,
@@ -116,11 +141,13 @@ fn hydrate_unit(unit: StaticUnit, strings: &[&str]) -> Result<Unit, SheetParseEr
         StaticUnit::Other(idx) => {
             let s = str_at(strings, idx)?;
             if s.is_empty()
+                || s.len() > MAX_INTERNED_NAME_BYTES
                 || s.bytes().any(|b| b.is_ascii_uppercase())
                 || (s.len() <= 16 && !matches!(Unit::from_css(s), Unit::Other(_)))
             {
                 return Err(bad_static("invalid custom unit in static IR"));
             }
+            budget.charge_bytes(s.len())?;
             Unit::Other(s.to_owned())
         }
     })
@@ -132,15 +159,200 @@ pub(super) struct HydratedValues {
     pub(super) has_raw: Vec<bool>,
 }
 
-/// 联合水合平坦后序 `val_nodes` 与 `calc_nodes`（显式 DFS 检环 + 深度上限 + DAG 展开节点预算 + 深层 `RawTokens` 传播）。
+#[derive(Clone, Copy)]
+enum NodeRef {
+    Val(usize),
+    Calc(usize),
+}
+
+enum DfsChildIter<'a> {
+    None,
+    One(Option<NodeRef>),
+    Two([Option<NodeRef>; 2], u8),
+    Three([Option<NodeRef>; 3], u8),
+    ValSlice(&'a [u32], usize),
+    OptValSlice(&'a [u32], usize),
+    CalcSlice(&'a [u32], usize),
+    MathPairs(&'a [u32], usize),
+}
+
+impl DfsChildIter<'_> {
+    fn next_child(
+        &mut self,
+        val_len: usize,
+        calc_len: usize,
+    ) -> Result<Option<NodeRef>, SheetParseError> {
+        match self {
+            Self::None => Ok(None),
+            Self::One(slot) => Ok(slot.take()),
+            Self::Two(arr, pos) => {
+                while (*pos as usize) < 2 {
+                    let item = arr[*pos as usize].take();
+                    *pos += 1;
+                    if item.is_some() {
+                        return Ok(item);
+                    }
+                }
+                Ok(None)
+            }
+            Self::Three(arr, pos) => {
+                while (*pos as usize) < 3 {
+                    let item = arr[*pos as usize].take();
+                    *pos += 1;
+                    if item.is_some() {
+                        return Ok(item);
+                    }
+                }
+                Ok(None)
+            }
+            Self::ValSlice(slice, pos) => {
+                if *pos >= slice.len() {
+                    return Ok(None);
+                }
+                let ci = slice[*pos] as usize;
+                *pos += 1;
+                if ci >= val_len {
+                    return Err(bad_static("static IR val index out of bounds"));
+                }
+                Ok(Some(NodeRef::Val(ci)))
+            }
+            Self::OptValSlice(slice, pos) => {
+                while *pos < slice.len() {
+                    let raw = slice[*pos];
+                    *pos += 1;
+                    if raw != NONE_U32 {
+                        let ci = raw as usize;
+                        if ci >= val_len {
+                            return Err(bad_static("static IR val index out of bounds"));
+                        }
+                        return Ok(Some(NodeRef::Val(ci)));
+                    }
+                }
+                Ok(None)
+            }
+            Self::CalcSlice(slice, pos) => {
+                if *pos >= slice.len() {
+                    return Ok(None);
+                }
+                let ci = slice[*pos] as usize;
+                *pos += 1;
+                if ci >= calc_len {
+                    return Err(bad_static("static IR calc index out of bounds"));
+                }
+                Ok(Some(NodeRef::Calc(ci)))
+            }
+            Self::MathPairs(slice, pos) => {
+                while *pos + 1 < slice.len() {
+                    let tag = slice[*pos];
+                    let payload = slice[*pos + 1];
+                    *pos += 2;
+                    if tag == 0 {
+                        let ci = payload as usize;
+                        if ci >= calc_len {
+                            return Err(bad_static("static IR calc index out of bounds"));
+                        }
+                        return Ok(Some(NodeRef::Calc(ci)));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn children_iter_for<'a>(
+    node: NodeRef,
+    val_nodes: &[StaticVal],
+    calc_nodes: &[StaticCalc],
+    u32s: &'a [u32],
+) -> Result<DfsChildIter<'a>, SheetParseError> {
+    let val_len = val_nodes.len();
+    let calc_len = calc_nodes.len();
+    let check_val = |idx: u32| -> Result<NodeRef, SheetParseError> {
+        let ci = idx as usize;
+        if ci >= val_len {
+            return Err(bad_static("static IR val index out of bounds"));
+        }
+        Ok(NodeRef::Val(ci))
+    };
+    let check_calc = |idx: u32| -> Result<NodeRef, SheetParseError> {
+        let ci = idx as usize;
+        if ci >= calc_len {
+            return Err(bad_static("static IR calc index out of bounds"));
+        }
+        Ok(NodeRef::Calc(ci))
+    };
+    match node {
+        NodeRef::Val(vi) => Ok(match val_nodes[vi] {
+            StaticVal::ColorRgb(s)
+            | StaticVal::ColorHsl(s, _)
+            | StaticVal::ColorOklch(s)
+            | StaticVal::ColorMix(_, _, s) => DfsChildIter::OptValSlice(u32_slice(u32s, s, 4)?, 0),
+            StaticVal::Var(_, fb, _) => {
+                if fb == NONE_U32 {
+                    DfsChildIter::None
+                } else {
+                    DfsChildIter::One(Some(check_val(fb)?))
+                }
+            }
+            StaticVal::Calc(ci) => DfsChildIter::One(Some(check_calc(ci)?)),
+            StaticVal::Func(_, s, len)
+            | StaticVal::SpaceList(s, len)
+            | StaticVal::CommaList(s, len) => DfsChildIter::ValSlice(u32_slice(u32s, s, len)?, 0),
+            StaticVal::Paren(inner) | StaticVal::Bracket(inner) => {
+                DfsChildIter::One(Some(check_val(inner)?))
+            }
+            _ => DfsChildIter::None,
+        }),
+        NodeRef::Calc(ci) => Ok(match calc_nodes[ci] {
+            StaticCalc::Var(_, fb, _) => {
+                if fb == NONE_U32 {
+                    DfsChildIter::None
+                } else {
+                    DfsChildIter::One(Some(check_val(fb)?))
+                }
+            }
+            StaticCalc::Neg(a) => DfsChildIter::One(Some(check_calc(a)?)),
+            StaticCalc::Add(a, b)
+            | StaticCalc::Sub(a, b)
+            | StaticCalc::Mul(a, b)
+            | StaticCalc::Div(a, b) => {
+                DfsChildIter::Two([Some(check_calc(a)?), Some(check_calc(b)?)], 0)
+            }
+            StaticCalc::Min(s, len) | StaticCalc::Max(s, len) => {
+                DfsChildIter::CalcSlice(u32_slice(u32s, s, len)?, 0)
+            }
+            StaticCalc::Clamp(a, b, c) => DfsChildIter::Three(
+                [
+                    Some(check_calc(a)?),
+                    Some(check_calc(b)?),
+                    Some(check_calc(c)?),
+                ],
+                0,
+            ),
+            StaticCalc::MathFn(_, s, len) => {
+                let pair_len = len
+                    .checked_mul(2)
+                    .ok_or_else(|| bad_static("static IR math args overflow"))?;
+                DfsChildIter::MathPairs(u32_slice(u32s, s, pair_len)?, 0)
+            }
+            _ => DfsChildIter::None,
+        }),
+    }
+}
+
+/// 联合水合平坦 `val_nodes` 与 `calc_nodes`（O(depth) 切片游标 DFS 检环 + 深度上限 + 先计费后分配 DAG 预算 + 深层 `RawTokens` 传播）。
 pub(super) fn hydrate_values_and_calcs(
     strings: &[&str],
     f64s: &[f64],
     u32s: &[u32],
     calc_nodes: &[StaticCalc],
     val_nodes: &[StaticVal],
-    budget: &mut usize,
+    budget: &mut HydrateBudget,
 ) -> Result<HydratedValues, SheetParseError> {
+    if val_nodes.len().saturating_add(calc_nodes.len()) > MAX_HYDRATED_TREE_NODES {
+        return Err(bad_static("static IR value/calc table exceeds node budget"));
+    }
     let mut vals: Vec<Option<CssValue>> = vec![None; val_nodes.len()];
     let mut calcs: Vec<Option<CalcExpr>> = vec![None; calc_nodes.len()];
     let mut val_sizes: Vec<usize> = vec![0; val_nodes.len()];
@@ -150,15 +362,9 @@ pub(super) fn hydrate_values_and_calcs(
     let mut val_has_raw: Vec<bool> = vec![false; val_nodes.len()];
     let mut calc_has_raw: Vec<bool> = vec![false; calc_nodes.len()];
 
-    #[derive(Clone, Copy)]
-    enum NodeRef {
-        Val(usize),
-        Calc(usize),
-    }
-
     let mut val_state = vec![0u8; val_nodes.len()];
     let mut calc_state = vec![0u8; calc_nodes.len()];
-    let mut work: Vec<(NodeRef, bool)> = Vec::new();
+    let mut stack: Vec<(NodeRef, DfsChildIter<'_>)> = Vec::new();
 
     for root_kind in 0..2 {
         let count = if root_kind == 0 {
@@ -171,85 +377,43 @@ pub(super) fn hydrate_values_and_calcs(
                 if val_state[i] != 0 {
                     continue;
                 }
+                val_state[i] = 1;
                 NodeRef::Val(i)
             } else {
                 if calc_state[i] != 0 {
                     continue;
                 }
+                calc_state[i] = 1;
                 NodeRef::Calc(i)
             };
-            work.push((root, false));
-            while let Some((node, expanded)) = work.pop() {
-                if work.len() > 2048 {
-                    return Err(bad_static("static IR value nesting exceeds limit"));
-                }
-                match node {
-                    NodeRef::Val(vi) => {
-                        if val_state[vi] == 2 {
-                            continue;
+            let iter = children_iter_for(root, val_nodes, calc_nodes, u32s)?;
+            stack.push((root, iter));
+
+            while let Some((node, iter)) = stack.last_mut() {
+                if let Some(child) = iter.next_child(val_nodes.len(), calc_nodes.len())? {
+                    let st = match child {
+                        NodeRef::Val(ci) => val_state[ci],
+                        NodeRef::Calc(ci) => calc_state[ci],
+                    };
+                    if st == 1 {
+                        return Err(bad_static("cyclic static IR value/calc reference"));
+                    }
+                    if st == 0 {
+                        if stack.len() >= usize::from(MAX_HYDRATED_DEPTH) {
+                            return Err(bad_static("static IR value/calc depth exceeds limit"));
                         }
-                        if !expanded {
-                            if val_state[vi] == 1 {
-                                return Err(bad_static("cyclic static IR value reference"));
-                            }
-                            val_state[vi] = 1;
-                            work.push((NodeRef::Val(vi), true));
-                            let mut push_val = |idx: u32| -> Result<(), SheetParseError> {
-                                let ci = idx as usize;
-                                if ci >= val_nodes.len() {
-                                    return Err(bad_static("static IR val index out of bounds"));
-                                }
-                                if val_state[ci] == 1 {
-                                    return Err(bad_static("cyclic static IR val edge"));
-                                }
-                                if val_state[ci] == 0 {
-                                    work.push((NodeRef::Val(ci), false));
-                                }
-                                Ok(())
-                            };
-                            match val_nodes[vi] {
-                                StaticVal::ColorRgb(s)
-                                | StaticVal::ColorHsl(s, _)
-                                | StaticVal::ColorOklch(s)
-                                | StaticVal::ColorMix(_, _, s) => {
-                                    for &p in u32_slice(u32s, s, 4)? {
-                                        if p != NONE_U32 {
-                                            push_val(p)?;
-                                        }
-                                    }
-                                }
-                                StaticVal::Var(_, fb, _) => {
-                                    if fb != NONE_U32 {
-                                        push_val(fb)?;
-                                    }
-                                }
-                                StaticVal::Calc(ci_u) => {
-                                    let ci = ci_u as usize;
-                                    if ci >= calc_nodes.len() {
-                                        return Err(bad_static(
-                                            "static IR calc index out of bounds",
-                                        ));
-                                    }
-                                    if calc_state[ci] == 1 {
-                                        return Err(bad_static("cyclic static IR calc edge"));
-                                    }
-                                    if calc_state[ci] == 0 {
-                                        work.push((NodeRef::Calc(ci), false));
-                                    }
-                                }
-                                StaticVal::Func(_, s, len)
-                                | StaticVal::SpaceList(s, len)
-                                | StaticVal::CommaList(s, len) => {
-                                    for &p in u32_slice(u32s, s, len)? {
-                                        push_val(p)?;
-                                    }
-                                }
-                                StaticVal::Paren(inner) | StaticVal::Bracket(inner) => {
-                                    push_val(inner)?;
-                                }
-                                _ => {}
-                            }
-                        } else {
+                        match child {
+                            NodeRef::Val(ci) => val_state[ci] = 1,
+                            NodeRef::Calc(ci) => calc_state[ci] = 1,
+                        }
+                        let child_iter = children_iter_for(child, val_nodes, calc_nodes, u32s)?;
+                        stack.push((child, child_iter));
+                    }
+                } else {
+                    let finished = *node;
+                    stack.pop();
+                    match finished {
+                        NodeRef::Val(vi) => {
                             let (built, size, depth, has_raw) = build_one_val(
                                 val_nodes[vi],
                                 strings,
@@ -263,89 +427,15 @@ pub(super) fn hydrate_values_and_calcs(
                                 &calc_depths,
                                 &val_has_raw,
                                 &calc_has_raw,
+                                budget,
                             )?;
-                            if depth > MAX_HYDRATED_DEPTH {
-                                return Err(bad_static("static IR value depth exceeds limit"));
-                            }
-                            charge_tree_nodes(budget, size)?;
                             vals[vi] = Some(built);
                             val_sizes[vi] = size;
                             val_depths[vi] = depth;
                             val_has_raw[vi] = has_raw;
                             val_state[vi] = 2;
                         }
-                    }
-                    NodeRef::Calc(ci) => {
-                        if calc_state[ci] == 2 {
-                            continue;
-                        }
-                        if !expanded {
-                            if calc_state[ci] == 1 {
-                                return Err(bad_static("cyclic static IR calc reference"));
-                            }
-                            calc_state[ci] = 1;
-                            work.push((NodeRef::Calc(ci), true));
-                            let mut push_calc = |idx: u32| -> Result<(), SheetParseError> {
-                                let ni = idx as usize;
-                                if ni >= calc_nodes.len() {
-                                    return Err(bad_static("static IR calc index out of bounds"));
-                                }
-                                if calc_state[ni] == 1 {
-                                    return Err(bad_static("cyclic static IR calc edge"));
-                                }
-                                if calc_state[ni] == 0 {
-                                    work.push((NodeRef::Calc(ni), false));
-                                }
-                                Ok(())
-                            };
-                            match calc_nodes[ci] {
-                                StaticCalc::Var(_, fb, _) => {
-                                    if fb != NONE_U32 {
-                                        let fi = fb as usize;
-                                        if fi >= val_nodes.len() {
-                                            return Err(bad_static(
-                                                "static IR val index out of bounds",
-                                            ));
-                                        }
-                                        if val_state[fi] == 1 {
-                                            return Err(bad_static("cyclic static IR val edge"));
-                                        }
-                                        if val_state[fi] == 0 {
-                                            work.push((NodeRef::Val(fi), false));
-                                        }
-                                    }
-                                }
-                                StaticCalc::Neg(a) => push_calc(a)?,
-                                StaticCalc::Add(a, b)
-                                | StaticCalc::Sub(a, b)
-                                | StaticCalc::Mul(a, b)
-                                | StaticCalc::Div(a, b) => {
-                                    push_calc(a)?;
-                                    push_calc(b)?;
-                                }
-                                StaticCalc::Min(s, len) | StaticCalc::Max(s, len) => {
-                                    for &p in u32_slice(u32s, s, len)? {
-                                        push_calc(p)?;
-                                    }
-                                }
-                                StaticCalc::Clamp(a, b, c) => {
-                                    push_calc(a)?;
-                                    push_calc(b)?;
-                                    push_calc(c)?;
-                                }
-                                StaticCalc::MathFn(_, s, len) => {
-                                    let pair_len = len.checked_mul(2).ok_or_else(|| {
-                                        bad_static("static IR math args overflow")
-                                    })?;
-                                    for chunk in u32_slice(u32s, s, pair_len)?.as_chunks::<2>().0 {
-                                        if chunk[0] == 0 {
-                                            push_calc(chunk[1])?;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        } else {
+                        NodeRef::Calc(ci) => {
                             let (built, size, depth, has_raw) = build_one_calc(
                                 calc_nodes[ci],
                                 strings,
@@ -359,11 +449,8 @@ pub(super) fn hydrate_values_and_calcs(
                                 &calc_depths,
                                 &val_has_raw,
                                 &calc_has_raw,
+                                budget,
                             )?;
-                            if depth > MAX_HYDRATED_DEPTH {
-                                return Err(bad_static("static IR calc depth exceeds limit"));
-                            }
-                            charge_tree_nodes(budget, size)?;
                             calcs[ci] = Some(built);
                             calc_sizes[ci] = size;
                             calc_depths[ci] = depth;
@@ -387,6 +474,37 @@ pub(super) fn hydrate_values_and_calcs(
     })
 }
 
+fn precheck_val_children(
+    ids: &[u32],
+    allow_none: bool,
+    val_sizes: &[usize],
+    val_depths: &[u16],
+    val_has_raw: &[bool],
+    budget: &HydrateBudget,
+) -> Result<(usize, u16, bool), SheetParseError> {
+    let mut size = 1usize;
+    let mut max_depth = 0u16;
+    let mut has_raw = false;
+    for &id in ids {
+        if allow_none && id == NONE_U32 {
+            continue;
+        }
+        let i = id as usize;
+        if i >= val_sizes.len() {
+            return Err(bad_static("missing child val in static IR"));
+        }
+        size = size.saturating_add(val_sizes[i]);
+        budget.preview_nodes_fit(size)?;
+        max_depth = max_depth.max(val_depths[i]);
+        has_raw |= val_has_raw[i];
+    }
+    let depth = max_depth.saturating_add(1);
+    if depth > MAX_HYDRATED_DEPTH {
+        return Err(bad_static("static IR value depth exceeds limit"));
+    }
+    Ok((size, depth, has_raw))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_one_val(
     node: StaticVal,
@@ -401,118 +519,232 @@ fn build_one_val(
     calc_depths: &[u16],
     val_has_raw: &[bool],
     calc_has_raw: &[bool],
+    budget: &mut HydrateBudget,
 ) -> Result<(CssValue, usize, u16, bool), SheetParseError> {
-    let mut size = 1usize;
-    let mut max_child_depth = 0u16;
-    let mut has_raw = false;
-    let mut take_val = |idx: u32| -> Result<CssValue, SheetParseError> {
-        let i = idx as usize;
-        let v = vals
-            .get(i)
+    let clone_val = |idx: u32| -> Result<CssValue, SheetParseError> {
+        vals.get(idx as usize)
             .and_then(|v| v.clone())
-            .ok_or_else(|| bad_static("missing child val in static IR"))?;
-        size = size.saturating_add(val_sizes[i]);
-        max_child_depth = max_child_depth.max(val_depths[i]);
-        has_raw |= val_has_raw[i];
-        Ok(v)
+            .ok_or_else(|| bad_static("missing child val in static IR"))
     };
-    let built = match node {
-        StaticVal::Empty => CssValue::Empty,
-        StaticVal::Wide(kw) => CssValue::Wide(kw.to_css()),
-        StaticVal::Ident(s) => CssValue::Ident(str_at(strings, s)?.to_owned()),
-        StaticVal::Str(s) => CssValue::String(str_at(strings, s)?.to_owned()),
-        StaticVal::Num(fi) => CssValue::Number(f64_at(f64s, fi)?),
-        StaticVal::Pct(fi) => CssValue::Percentage(f64_at(f64s, fi)?),
-        StaticVal::Dim(fi, unit) => CssValue::Dimension {
-            value: f64_at(f64s, fi)?,
-            unit: hydrate_unit(unit, strings)?,
-        },
-        StaticVal::ColorHex(rgba) => CssValue::Color(CssColor::Hex(rgba)),
+
+    match node {
+        StaticVal::Empty => {
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Empty, 1, 1, false))
+        }
+        StaticVal::Wide(kw) => {
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Wide(kw.to_css()), 1, 1, false))
+        }
+        StaticVal::Ident(s) => {
+            let txt = str_at(strings, s)?;
+            if txt.is_empty() {
+                return Err(bad_static("empty Ident in static IR"));
+            }
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Ident(budget.charge_str(txt)?), 1, 1, false))
+        }
+        StaticVal::Str(s) => {
+            let txt = str_at(strings, s)?;
+            budget.charge_nodes(1)?;
+            Ok((CssValue::String(budget.charge_str(txt)?), 1, 1, false))
+        }
+        StaticVal::Num(fi) => {
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Number(f64_at(f64s, fi)?), 1, 1, false))
+        }
+        StaticVal::Pct(fi) => {
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Percentage(f64_at(f64s, fi)?), 1, 1, false))
+        }
+        StaticVal::Dim(fi, unit) => {
+            budget.charge_nodes(1)?;
+            let value = f64_at(f64s, fi)?;
+            let unit = hydrate_unit(unit, strings, budget)?;
+            Ok((CssValue::Dimension { value, unit }, 1, 1, false))
+        }
+        StaticVal::ColorHex(rgba) => {
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Color(CssColor::Hex(rgba)), 1, 1, false))
+        }
         StaticVal::ColorNamed(idx, raw_idx) => {
             let (name, rgba) = named_color_by_index(idx)
                 .ok_or_else(|| bad_static("invalid named color index in static IR"))?;
-            let raw = opt_str_at(strings, raw_idx)?.map(Box::<str>::from);
-            CssValue::Color(CssColor::Named { name, rgba, raw })
+            let raw = match opt_str_at(strings, raw_idx)? {
+                None => None,
+                Some(r) => {
+                    if !r.eq_ignore_ascii_case(name) || r == name {
+                        return Err(bad_static("mismatched ColorNamed raw string in static IR"));
+                    }
+                    budget.charge_bytes(r.len())?;
+                    Some(Box::<str>::from(r))
+                }
+            };
+            budget.charge_nodes(1)?;
+            Ok((
+                CssValue::Color(CssColor::Named { name, rgba, raw }),
+                1,
+                1,
+                false,
+            ))
         }
         StaticVal::ColorCurrent(raw_idx) => {
-            let raw = opt_str_at(strings, raw_idx)?.map(Box::<str>::from);
-            CssValue::Color(CssColor::CurrentColor(raw))
+            let raw = match opt_str_at(strings, raw_idx)? {
+                None => None,
+                Some(r) => {
+                    if !r.eq_ignore_ascii_case("currentcolor") || r == "currentcolor" {
+                        return Err(bad_static(
+                            "mismatched ColorCurrent raw string in static IR",
+                        ));
+                    }
+                    budget.charge_bytes(r.len())?;
+                    Some(Box::<str>::from(r))
+                }
+            };
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Color(CssColor::CurrentColor(raw)), 1, 1, false))
         }
         StaticVal::ColorSystem(sys, raw_idx) => {
-            let raw = opt_str_at(strings, raw_idx)?.map(Box::<str>::from);
-            CssValue::Color(CssColor::System {
-                color: sys.to_css(),
-                raw,
-            })
+            let css_sys = sys.to_css();
+            let raw = match opt_str_at(strings, raw_idx)? {
+                None => None,
+                Some(r) => {
+                    if SystemColor::from_css(r) != Some(css_sys) || r == css_sys.canonical_lower() {
+                        return Err(bad_static("mismatched ColorSystem raw string in static IR"));
+                    }
+                    budget.charge_bytes(r.len())?;
+                    Some(Box::<str>::from(r))
+                }
+            };
+            budget.charge_nodes(1)?;
+            Ok((
+                CssValue::Color(CssColor::System {
+                    color: css_sys,
+                    raw,
+                }),
+                1,
+                1,
+                false,
+            ))
         }
         StaticVal::ColorRgb(s) => {
             let p = u32_slice(u32s, s, 4)?;
-            let r = Box::new(take_val(p[0])?);
-            let g = Box::new(take_val(p[1])?);
-            let b = Box::new(take_val(p[2])?);
+            if p[0] == NONE_U32 || p[1] == NONE_U32 || p[2] == NONE_U32 {
+                return Err(bad_static("missing rgb channel in static IR"));
+            }
+            let (size, depth, has_raw) =
+                precheck_val_children(p, true, val_sizes, val_depths, val_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            let r = Box::new(clone_val(p[0])?);
+            let g = Box::new(clone_val(p[1])?);
+            let b = Box::new(clone_val(p[2])?);
             let alpha = if p[3] == NONE_U32 {
                 None
             } else {
-                Some(Box::new(take_val(p[3])?))
+                Some(Box::new(clone_val(p[3])?))
             };
-            CssValue::Color(CssColor::Rgb { r, g, b, alpha })
+            Ok((
+                CssValue::Color(CssColor::Rgb { r, g, b, alpha }),
+                size,
+                depth,
+                has_raw,
+            ))
         }
         StaticVal::ColorHsl(s, legacy_comma) => {
             let p = u32_slice(u32s, s, 4)?;
-            let h = Box::new(take_val(p[0])?);
-            let sat = Box::new(take_val(p[1])?);
-            let l = Box::new(take_val(p[2])?);
+            if p[0] == NONE_U32 || p[1] == NONE_U32 || p[2] == NONE_U32 {
+                return Err(bad_static("missing hsl channel in static IR"));
+            }
+            let (size, depth, has_raw) =
+                precheck_val_children(p, true, val_sizes, val_depths, val_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            let h = Box::new(clone_val(p[0])?);
+            let sat = Box::new(clone_val(p[1])?);
+            let l = Box::new(clone_val(p[2])?);
             let alpha = if p[3] == NONE_U32 {
                 None
             } else {
-                Some(Box::new(take_val(p[3])?))
+                Some(Box::new(clone_val(p[3])?))
             };
-            CssValue::Color(CssColor::Hsl {
-                h,
-                s: sat,
-                l,
-                alpha,
-                legacy_comma,
-            })
+            Ok((
+                CssValue::Color(CssColor::Hsl {
+                    h,
+                    s: sat,
+                    l,
+                    alpha,
+                    legacy_comma,
+                }),
+                size,
+                depth,
+                has_raw,
+            ))
         }
         StaticVal::ColorOklch(s) => {
             let p = u32_slice(u32s, s, 4)?;
-            let l = Box::new(take_val(p[0])?);
-            let c = Box::new(take_val(p[1])?);
-            let h = Box::new(take_val(p[2])?);
+            if p[0] == NONE_U32 || p[1] == NONE_U32 || p[2] == NONE_U32 {
+                return Err(bad_static("missing oklch channel in static IR"));
+            }
+            let (size, depth, has_raw) =
+                precheck_val_children(p, true, val_sizes, val_depths, val_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            let l = Box::new(clone_val(p[0])?);
+            let c = Box::new(clone_val(p[1])?);
+            let h = Box::new(clone_val(p[2])?);
             let alpha = if p[3] == NONE_U32 {
                 None
             } else {
-                Some(Box::new(take_val(p[3])?))
+                Some(Box::new(clone_val(p[3])?))
             };
-            CssValue::Color(CssColor::Oklch { l, c, h, alpha })
+            Ok((
+                CssValue::Color(CssColor::Oklch { l, c, h, alpha }),
+                size,
+                depth,
+                has_raw,
+            ))
         }
         StaticVal::ColorMix(space, hue_method, s) => {
+            let css_space = space.to_css();
+            if hue_method.is_some() && !css_space.is_polar() {
+                return Err(bad_static(
+                    "ColorMix hue interpolation method requires a polar color space",
+                ));
+            }
             let p = u32_slice(u32s, s, 4)?;
-            let lc = take_val(p[0])?;
+            if p[0] == NONE_U32 || p[2] == NONE_U32 {
+                return Err(bad_static("missing color-mix stop color in static IR"));
+            }
+            let (size, depth, has_raw) =
+                precheck_val_children(p, true, val_sizes, val_depths, val_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            let lc = clone_val(p[0])?;
             let lp = if p[1] == NONE_U32 {
                 None
             } else {
-                Some(take_val(p[1])?)
+                Some(clone_val(p[1])?)
             };
-            let rc = take_val(p[2])?;
+            let rc = clone_val(p[2])?;
             let rp = if p[3] == NONE_U32 {
                 None
             } else {
-                Some(take_val(p[3])?)
+                Some(clone_val(p[3])?)
             };
-            CssValue::Color(CssColor::ColorMix {
-                space: space.to_css(),
-                hue_method: hue_method.map(StaticHueMethod::to_css),
-                left: Box::new(ColorMixStop {
-                    color: lc,
-                    percentage: lp,
+            Ok((
+                CssValue::Color(CssColor::ColorMix {
+                    space: css_space,
+                    hue_method: hue_method.map(StaticHueMethod::to_css),
+                    left: Box::new(ColorMixStop {
+                        color: lc,
+                        percentage: lp,
+                    }),
+                    right: Box::new(ColorMixStop {
+                        color: rc,
+                        percentage: rp,
+                    }),
                 }),
-                right: Box::new(ColorMixStop {
-                    color: rc,
-                    percentage: rp,
-                }),
-            })
+                size,
+                depth,
+                has_raw,
+            ))
         }
         StaticVal::Var(name_idx, fb_idx, fb_raw_idx) => {
             let name = str_at(strings, name_idx)?;
@@ -521,76 +753,166 @@ fn build_one_val(
                     "invalid var() custom property name in static IR",
                 ));
             }
+            let (size, depth, has_raw) = if fb_idx == NONE_U32 {
+                (1, 1, false)
+            } else {
+                precheck_val_children(&[fb_idx], false, val_sizes, val_depths, val_has_raw, budget)?
+            };
+            budget.charge_nodes(size)?;
+            let name_owned = budget.charge_str(name)?;
+            let fallback_raw = match opt_str_at(strings, fb_raw_idx)? {
+                Some(r) => Some(budget.charge_str(r)?),
+                None => None,
+            };
             let fallback = if fb_idx == NONE_U32 {
                 None
             } else {
-                Some(Box::new(take_val(fb_idx)?))
+                Some(Box::new(clone_val(fb_idx)?))
             };
-            CssValue::Var {
-                name: name.to_owned(),
-                fallback,
-                fallback_raw: opt_str_at(strings, fb_raw_idx)?.map(str::to_owned),
-            }
+            Ok((
+                CssValue::Var {
+                    name: name_owned,
+                    fallback,
+                    fallback_raw,
+                },
+                size,
+                depth,
+                has_raw,
+            ))
         }
         StaticVal::Calc(ci_u) => {
             let ci = ci_u as usize;
+            if ci >= calc_sizes.len() {
+                return Err(bad_static("missing calc child in static IR"));
+            }
+            let size = 1usize.saturating_add(calc_sizes[ci]);
+            let depth = calc_depths[ci].saturating_add(1);
+            if depth > MAX_HYDRATED_DEPTH {
+                return Err(bad_static("static IR value depth exceeds limit"));
+            }
+            budget.charge_nodes(size)?;
             let expr = calcs
                 .get(ci)
                 .and_then(|c| c.clone())
                 .ok_or_else(|| bad_static("missing calc child in static IR"))?;
-            size = size.saturating_add(calc_sizes[ci]);
-            max_child_depth = max_child_depth.max(calc_depths[ci]);
-            has_raw |= calc_has_raw[ci];
-            CssValue::Calc(expr)
+            Ok((CssValue::Calc(expr), size, depth, calc_has_raw[ci]))
         }
-        StaticVal::Ratio(n, d) => CssValue::Ratio {
-            numerator: f64_at(f64s, n)?,
-            denominator: f64_at(f64s, d)?,
-        },
+        StaticVal::Ratio(n, d) => {
+            budget.charge_nodes(1)?;
+            Ok((
+                CssValue::Ratio {
+                    numerator: f64_at(f64s, n)?,
+                    denominator: f64_at(f64s, d)?,
+                },
+                1,
+                1,
+                false,
+            ))
+        }
         StaticVal::Func(name_idx, s, len) => {
             let name = str_at(strings, name_idx)?;
+            if name.is_empty() {
+                return Err(bad_static("empty function name in static IR"));
+            }
             let ids = u32_slice(u32s, s, len)?;
+            let (size, depth, has_raw) =
+                precheck_val_children(ids, false, val_sizes, val_depths, val_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            let name_owned = budget.charge_str(name)?;
             let mut args = Vec::with_capacity(ids.len());
             for &id in ids {
-                args.push(take_val(id)?);
+                args.push(clone_val(id)?);
             }
-            CssValue::Function {
-                name: name.to_owned(),
-                args,
-            }
+            Ok((
+                CssValue::Function {
+                    name: name_owned,
+                    args,
+                },
+                size,
+                depth,
+                has_raw,
+            ))
         }
-        StaticVal::SpaceList(s, len) => {
+        StaticVal::SpaceList(s, len) | StaticVal::CommaList(s, len) => {
             let ids = u32_slice(u32s, s, len)?;
+            let (size, depth, has_raw) =
+                precheck_val_children(ids, false, val_sizes, val_depths, val_has_raw, budget)?;
+            budget.charge_nodes(size)?;
             let mut items = Vec::with_capacity(ids.len());
             for &id in ids {
-                items.push(take_val(id)?);
+                items.push(clone_val(id)?);
             }
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            }
+            let separator = if matches!(node, StaticVal::SpaceList(..)) {
+                ListSeparator::Space
+            } else {
+                ListSeparator::Comma
+            };
+            Ok((CssValue::List { separator, items }, size, depth, has_raw))
         }
-        StaticVal::CommaList(s, len) => {
-            let ids = u32_slice(u32s, s, len)?;
-            let mut items = Vec::with_capacity(ids.len());
-            for &id in ids {
-                items.push(take_val(id)?);
-            }
-            CssValue::List {
-                separator: ListSeparator::Comma,
-                items,
-            }
+        StaticVal::Delim(ch) => {
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Delim(ch), 1, 1, false))
         }
-        StaticVal::Delim(ch) => CssValue::Delim(ch),
-        StaticVal::Hash(s) => CssValue::Hash(str_at(strings, s)?.to_owned()),
-        StaticVal::Paren(inner) => CssValue::ParenBlock(Box::new(take_val(inner)?)),
-        StaticVal::Bracket(inner) => CssValue::BracketBlock(Box::new(take_val(inner)?)),
+        StaticVal::Hash(s) => {
+            let txt = str_at(strings, s)?;
+            budget.charge_nodes(1)?;
+            Ok((CssValue::Hash(budget.charge_str(txt)?), 1, 1, false))
+        }
+        StaticVal::Paren(inner) => {
+            let (size, depth, has_raw) =
+                precheck_val_children(&[inner], false, val_sizes, val_depths, val_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            Ok((
+                CssValue::ParenBlock(Box::new(clone_val(inner)?)),
+                size,
+                depth,
+                has_raw,
+            ))
+        }
+        StaticVal::Bracket(inner) => {
+            let (size, depth, has_raw) =
+                precheck_val_children(&[inner], false, val_sizes, val_depths, val_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            Ok((
+                CssValue::BracketBlock(Box::new(clone_val(inner)?)),
+                size,
+                depth,
+                has_raw,
+            ))
+        }
         StaticVal::RawTokens(s) => {
-            has_raw = true;
-            CssValue::RawTokens(str_at(strings, s)?.to_owned())
+            let txt = str_at(strings, s)?;
+            budget.charge_nodes(1)?;
+            Ok((CssValue::RawTokens(budget.charge_str(txt)?), 1, 1, true))
         }
-    };
-    Ok((built, size, max_child_depth.saturating_add(1), has_raw))
+    }
+}
+
+fn precheck_calc_children(
+    ids: &[u32],
+    calc_sizes: &[usize],
+    calc_depths: &[u16],
+    calc_has_raw: &[bool],
+    budget: &HydrateBudget,
+) -> Result<(usize, u16, bool), SheetParseError> {
+    let mut size = 1usize;
+    let mut max_depth = 0u16;
+    let mut has_raw = false;
+    for &id in ids {
+        let i = id as usize;
+        if i >= calc_sizes.len() {
+            return Err(bad_static("missing calc child in static IR"));
+        }
+        size = size.saturating_add(calc_sizes[i]);
+        budget.preview_nodes_fit(size)?;
+        max_depth = max_depth.max(calc_depths[i]);
+        has_raw |= calc_has_raw[i];
+    }
+    let depth = max_depth.saturating_add(1);
+    if depth > MAX_HYDRATED_DEPTH {
+        return Err(bad_static("static IR calc depth exceeds limit"));
+    }
+    Ok((size, depth, has_raw))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -607,773 +929,198 @@ fn build_one_calc(
     calc_depths: &[u16],
     val_has_raw: &[bool],
     calc_has_raw: &[bool],
+    budget: &mut HydrateBudget,
 ) -> Result<(CalcExpr, usize, u16, bool), SheetParseError> {
-    let mut size = 1usize;
-    let mut max_child_depth = 0u16;
-    let mut has_raw = false;
-    let mut take_calc = |idx: u32| -> Result<CalcExpr, SheetParseError> {
-        let i = idx as usize;
-        let c = calcs
-            .get(i)
+    let clone_calc = |idx: u32| -> Result<CalcExpr, SheetParseError> {
+        calcs
+            .get(idx as usize)
             .and_then(|c| c.clone())
-            .ok_or_else(|| bad_static("missing calc child in static IR"))?;
-        size = size.saturating_add(calc_sizes[i]);
-        max_child_depth = max_child_depth.max(calc_depths[i]);
-        has_raw |= calc_has_raw[i];
-        Ok(c)
+            .ok_or_else(|| bad_static("missing calc child in static IR"))
     };
-    let built = match node {
-        StaticCalc::Num(fi) => CalcExpr::Number(f64_at(f64s, fi)?),
-        StaticCalc::Const(c) => CalcExpr::Const(c.to_css()),
-        StaticCalc::Pct(fi) => CalcExpr::Percentage(f64_at(f64s, fi)?),
-        StaticCalc::Dim(fi, unit) => CalcExpr::Dimension {
-            value: f64_at(f64s, fi)?,
-            unit: hydrate_unit(unit, strings)?,
-        },
-        StaticCalc::SizeKeyword => CalcExpr::SizeKeyword,
+    match node {
+        StaticCalc::Num(fi) => {
+            budget.charge_nodes(1)?;
+            Ok((CalcExpr::Number(f64_at(f64s, fi)?), 1, 1, false))
+        }
+        StaticCalc::Const(c) => {
+            budget.charge_nodes(1)?;
+            Ok((CalcExpr::Const(c.to_css()), 1, 1, false))
+        }
+        StaticCalc::Pct(fi) => {
+            budget.charge_nodes(1)?;
+            Ok((CalcExpr::Percentage(f64_at(f64s, fi)?), 1, 1, false))
+        }
+        StaticCalc::Dim(fi, unit) => {
+            budget.charge_nodes(1)?;
+            let value = f64_at(f64s, fi)?;
+            let unit = hydrate_unit(unit, strings, budget)?;
+            Ok((CalcExpr::Dimension { value, unit }, 1, 1, false))
+        }
+        StaticCalc::SizeKeyword => {
+            budget.charge_nodes(1)?;
+            Ok((CalcExpr::SizeKeyword, 1, 1, false))
+        }
         StaticCalc::Var(name_idx, fb_idx, fb_raw_idx) => {
             let name = str_at(strings, name_idx)?;
             if !PropertyId::is_valid_custom_name(name) || name.len() > MAX_INTERNED_NAME_BYTES {
                 return Err(bad_static("invalid calc var() name in static IR"));
             }
+            let (size, depth, has_raw) = if fb_idx == NONE_U32 {
+                (1, 1, false)
+            } else {
+                precheck_val_children(&[fb_idx], false, val_sizes, val_depths, val_has_raw, budget)?
+            };
+            budget.charge_nodes(size)?;
+            budget.charge_bytes(name.len())?;
+            let fb_raw = match opt_str_at(strings, fb_raw_idx)? {
+                Some(r) => {
+                    budget.charge_bytes(r.len())?;
+                    Some(r.to_owned())
+                }
+                None => None,
+            };
             let fallback = if fb_idx == NONE_U32 {
                 None
             } else {
-                let fi = fb_idx as usize;
                 let v = vals
-                    .get(fi)
+                    .get(fb_idx as usize)
                     .and_then(|v| v.clone())
                     .ok_or_else(|| bad_static("missing calc var fallback in static IR"))?;
-                size = size.saturating_add(val_sizes[fi]);
-                max_child_depth = max_child_depth.max(val_depths[fi]);
-                has_raw |= val_has_raw[fi];
                 Some(Box::new(v))
             };
-            CalcExpr::Var {
-                name: name.to_owned(),
-                fallback,
-                fallback_raw: opt_str_at(strings, fb_raw_idx)?.map(str::to_owned),
-            }
+            Ok((
+                CalcExpr::Var {
+                    name: name.to_owned(),
+                    fallback,
+                    fallback_raw: fb_raw,
+                },
+                size,
+                depth,
+                has_raw,
+            ))
         }
-        StaticCalc::Neg(a) => CalcExpr::Neg(Box::new(take_calc(a)?)),
-        StaticCalc::Add(a, b) => CalcExpr::Add(Box::new(take_calc(a)?), Box::new(take_calc(b)?)),
-        StaticCalc::Sub(a, b) => CalcExpr::Sub(Box::new(take_calc(a)?), Box::new(take_calc(b)?)),
-        StaticCalc::Mul(a, b) => CalcExpr::Mul(Box::new(take_calc(a)?), Box::new(take_calc(b)?)),
-        StaticCalc::Div(a, b) => CalcExpr::Div(Box::new(take_calc(a)?), Box::new(take_calc(b)?)),
-        StaticCalc::Min(s, len) => {
+        StaticCalc::Neg(a) => {
+            let (size, depth, has_raw) =
+                precheck_calc_children(&[a], calc_sizes, calc_depths, calc_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            Ok((
+                CalcExpr::Neg(Box::new(clone_calc(a)?)),
+                size,
+                depth,
+                has_raw,
+            ))
+        }
+        StaticCalc::Add(a, b)
+        | StaticCalc::Sub(a, b)
+        | StaticCalc::Mul(a, b)
+        | StaticCalc::Div(a, b) => {
+            let (size, depth, has_raw) =
+                precheck_calc_children(&[a, b], calc_sizes, calc_depths, calc_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            let ca = Box::new(clone_calc(a)?);
+            let cb = Box::new(clone_calc(b)?);
+            let built = match node {
+                StaticCalc::Add(..) => CalcExpr::Add(ca, cb),
+                StaticCalc::Sub(..) => CalcExpr::Sub(ca, cb),
+                StaticCalc::Mul(..) => CalcExpr::Mul(ca, cb),
+                StaticCalc::Div(..) => CalcExpr::Div(ca, cb),
+                _ => unreachable!(),
+            };
+            Ok((built, size, depth, has_raw))
+        }
+        StaticCalc::Min(s, len) | StaticCalc::Max(s, len) => {
             let ids = u32_slice(u32s, s, len)?;
+            let (size, depth, has_raw) =
+                precheck_calc_children(ids, calc_sizes, calc_depths, calc_has_raw, budget)?;
+            budget.charge_nodes(size)?;
             let mut items = Vec::with_capacity(ids.len());
             for &id in ids {
-                items.push(take_calc(id)?);
+                items.push(clone_calc(id)?);
             }
-            CalcExpr::Min(items)
+            let built = if matches!(node, StaticCalc::Min(..)) {
+                CalcExpr::Min(items)
+            } else {
+                CalcExpr::Max(items)
+            };
+            Ok((built, size, depth, has_raw))
         }
-        StaticCalc::Max(s, len) => {
-            let ids = u32_slice(u32s, s, len)?;
-            let mut items = Vec::with_capacity(ids.len());
-            for &id in ids {
-                items.push(take_calc(id)?);
-            }
-            CalcExpr::Max(items)
+        StaticCalc::Clamp(a, b, c) => {
+            let (size, depth, has_raw) =
+                precheck_calc_children(&[a, b, c], calc_sizes, calc_depths, calc_has_raw, budget)?;
+            budget.charge_nodes(size)?;
+            Ok((
+                CalcExpr::Clamp(
+                    Box::new(clone_calc(a)?),
+                    Box::new(clone_calc(b)?),
+                    Box::new(clone_calc(c)?),
+                ),
+                size,
+                depth,
+                has_raw,
+            ))
         }
-        StaticCalc::Clamp(a, b, c) => CalcExpr::Clamp(
-            Box::new(take_calc(a)?),
-            Box::new(take_calc(b)?),
-            Box::new(take_calc(c)?),
-        ),
         StaticCalc::MathFn(name_idx, s, len) => {
             let name = str_at(strings, name_idx)?;
+            if name.is_empty() {
+                return Err(bad_static("empty math fn name in static IR"));
+            }
             let pair_len = len
                 .checked_mul(2)
                 .ok_or_else(|| bad_static("static IR math fn args overflow"))?;
             let raw = u32_slice(u32s, s, pair_len)?;
-            let mut args = Vec::with_capacity(len as usize);
+            let mut size = 1usize;
+            let mut max_depth = 0u16;
+            let mut has_raw = false;
             for chunk in raw.as_chunks::<2>().0 {
                 match chunk[0] {
-                    0 => args.push(CalcMathArg::Expr(take_calc(chunk[1])?)),
-                    1 => args.push(CalcMathArg::Keyword(str_at(strings, chunk[1])?.to_owned())),
+                    0 => {
+                        let i = chunk[1] as usize;
+                        if i >= calc_sizes.len() {
+                            return Err(bad_static("missing calc child in static IR"));
+                        }
+                        size = size.saturating_add(calc_sizes[i]);
+                        budget.preview_nodes_fit(size)?;
+                        max_depth = max_depth.max(calc_depths[i]);
+                        has_raw |= calc_has_raw[i];
+                    }
+                    1 => {
+                        let kw = str_at(strings, chunk[1])?;
+                        if kw.is_empty() {
+                            return Err(bad_static("empty math fn keyword in static IR"));
+                        }
+                        size = size.saturating_add(1);
+                        budget.preview_nodes_fit(size)?;
+                    }
                     _ => return Err(bad_static("invalid math fn arg tag in static IR")),
                 }
             }
-            CalcExpr::MathFn {
-                name: name.to_owned(),
-                args,
+            let depth = max_depth.saturating_add(1);
+            if depth > MAX_HYDRATED_DEPTH {
+                return Err(bad_static("static IR calc depth exceeds limit"));
             }
-        }
-    };
-    Ok((built, size, max_child_depth.saturating_add(1), has_raw))
-}
-
-pub(super) enum HydratedSel {
-    Simple(SimpleSelector),
-    Compound(CompoundSelector),
-    Complex(ComplexSelector),
-    RelSel(RelativeSelector),
-    List(SelectorList),
-}
-
-pub(super) fn hydrate_selectors(
-    strings: &[&str],
-    u32s: &[u32],
-    nodes: &[StaticSelNode],
-    budget: &mut usize,
-) -> Result<Vec<HydratedSel>, SheetParseError> {
-    let mut out: Vec<HydratedSel> = Vec::with_capacity(nodes.len());
-    let mut sizes: Vec<usize> = Vec::with_capacity(nodes.len());
-    let mut depths: Vec<u16> = Vec::with_capacity(nodes.len());
-
-    for (cur_idx, &node) in nodes.iter().enumerate() {
-        let mut size = 1usize;
-        let mut max_depth = 0u16;
-        let built = match node {
-            StaticSelNode::Class(s) => {
-                let name = str_at(strings, s)?;
-                if name.is_empty() {
-                    return Err(bad_static("empty class selector in static IR"));
-                }
-                HydratedSel::Simple(SimpleSelector::Class(name.to_owned()))
-            }
-            StaticSelNode::Id(s) => {
-                let name = str_at(strings, s)?;
-                if name.is_empty() {
-                    return Err(bad_static("empty id selector in static IR"));
-                }
-                HydratedSel::Simple(SimpleSelector::Id(name.to_owned()))
-            }
-            StaticSelNode::Attr {
-                name,
-                matcher,
-                case,
-            } => {
-                let attr_name = str_at(strings, name)?;
-                if attr_name.is_empty() {
-                    return Err(bad_static("empty attribute selector name in static IR"));
-                }
-                let css_matcher = match matcher {
-                    StaticAttrMatcher::Exists => None,
-                    StaticAttrMatcher::Exact(v) => {
-                        Some(AttrMatcher::Exact(str_at(strings, v)?.to_owned()))
+            budget.charge_nodes(size)?;
+            budget.charge_bytes(name.len())?;
+            let mut args = Vec::with_capacity(len as usize);
+            for chunk in raw.as_chunks::<2>().0 {
+                match chunk[0] {
+                    0 => args.push(CalcMathArg::Expr(clone_calc(chunk[1])?)),
+                    1 => {
+                        let kw = str_at(strings, chunk[1])?;
+                        budget.charge_bytes(kw.len())?;
+                        args.push(CalcMathArg::Keyword(kw.to_owned()));
                     }
-                    StaticAttrMatcher::Includes(v) => {
-                        Some(AttrMatcher::Includes(str_at(strings, v)?.to_owned()))
-                    }
-                    StaticAttrMatcher::Prefix(v) => {
-                        Some(AttrMatcher::Prefix(str_at(strings, v)?.to_owned()))
-                    }
-                    StaticAttrMatcher::Suffix(v) => {
-                        Some(AttrMatcher::Suffix(str_at(strings, v)?.to_owned()))
-                    }
-                    StaticAttrMatcher::Substring(v) => {
-                        Some(AttrMatcher::Substring(str_at(strings, v)?.to_owned()))
-                    }
-                };
-                HydratedSel::Simple(SimpleSelector::Attribute(AttributeSelector {
-                    namespace: AttrNamespace::Default,
-                    name: attr_name.to_owned(),
-                    matcher: css_matcher,
-                    case_sensitivity: case.to_css(),
-                }))
-            }
-            StaticSelNode::Pseudo(p) => {
-                HydratedSel::Simple(SimpleSelector::PseudoClass(p.to_css()))
-            }
-            StaticSelNode::NthChild(a, b) => HydratedSel::Simple(SimpleSelector::PseudoClass(
-                PseudoClass::NthChild(AnPlusB { a, b }),
-            )),
-            StaticSelNode::NthLastChild(a, b) => HydratedSel::Simple(SimpleSelector::PseudoClass(
-                PseudoClass::NthLastChild(AnPlusB { a, b }),
-            )),
-            StaticSelNode::NthOfType(a, b) => HydratedSel::Simple(SimpleSelector::PseudoClass(
-                PseudoClass::NthOfType(AnPlusB { a, b }),
-            )),
-            StaticSelNode::NthLastOfType(a, b) => HydratedSel::Simple(SimpleSelector::PseudoClass(
-                PseudoClass::NthLastOfType(AnPlusB { a, b }),
-            )),
-            StaticSelNode::Not(s, len)
-            | StaticSelNode::Is(s, len)
-            | StaticSelNode::Where(s, len) => {
-                let ids = u32_slice(u32s, s, len)?;
-                if ids.is_empty() {
-                    return Err(bad_static("empty functional pseudo-class in static IR"));
-                }
-                let mut list = Vec::with_capacity(ids.len());
-                for &id in ids {
-                    let i = id as usize;
-                    if i >= cur_idx {
-                        return Err(bad_static("non-post-order selector edge in static IR"));
-                    }
-                    let HydratedSel::Complex(c) = &out[i] else {
-                        return Err(bad_static("expected complex selector child in static IR"));
-                    };
-                    size = size.saturating_add(sizes[i]);
-                    max_depth = max_depth.max(depths[i]);
-                    list.push(c.clone());
-                }
-                let pc = match node {
-                    StaticSelNode::Not(..) => PseudoClass::Not(list),
-                    StaticSelNode::Is(..) => PseudoClass::Is(list),
-                    StaticSelNode::Where(..) => PseudoClass::Where(list),
                     _ => unreachable!(),
-                };
-                HydratedSel::Simple(SimpleSelector::PseudoClass(pc))
+                }
             }
-            StaticSelNode::Has(s, len) => {
-                let ids = u32_slice(u32s, s, len)?;
-                if ids.is_empty() {
-                    return Err(bad_static("empty :has() in static IR"));
-                }
-                let mut rels = Vec::with_capacity(ids.len());
-                for &id in ids {
-                    let i = id as usize;
-                    if i >= cur_idx {
-                        return Err(bad_static("non-post-order :has() edge in static IR"));
-                    }
-                    let HydratedSel::RelSel(r) = &out[i] else {
-                        return Err(bad_static("expected RelSel child in static IR"));
-                    };
-                    size = size.saturating_add(sizes[i]);
-                    max_depth = max_depth.max(depths[i]);
-                    rels.push(r.clone());
-                }
-                HydratedSel::Simple(SimpleSelector::PseudoClass(PseudoClass::Has(rels)))
-            }
-            StaticSelNode::Compound {
-                element,
-                simples_start,
-                simples_len,
-                pseudo_element,
-            } => {
-                let ids = u32_slice(u32s, simples_start, simples_len)?;
-                let mut simples = Vec::with_capacity(ids.len());
-                for &id in ids {
-                    let i = id as usize;
-                    if i >= cur_idx {
-                        return Err(bad_static("non-post-order compound edge in static IR"));
-                    }
-                    let HydratedSel::Simple(sim) = &out[i] else {
-                        return Err(bad_static("expected SimpleSelector child in static IR"));
-                    };
-                    size = size.saturating_add(sizes[i]);
-                    max_depth = max_depth.max(depths[i]);
-                    simples.push(sim.clone());
-                }
-                let el = element.map(|e| match e {
-                    StaticElement::Universal => ElementSelector::Universal,
-                    StaticElement::Tag(t) => ElementSelector::Tag(t.as_str().to_owned()),
-                });
-                HydratedSel::Compound(CompoundSelector {
-                    element: el,
-                    simples,
-                    pseudo_element: pseudo_element.map(StaticPseudoElement::to_css),
-                })
-            }
-            StaticSelNode::Complex {
-                head,
-                tail_start,
-                tail_len,
-            } => {
-                if (tail_len as usize) > MAX_COMBINATOR_CHAIN {
-                    return Err(bad_static("combinator chain exceeds CURRENT bound"));
-                }
-                let hi = head as usize;
-                if hi >= cur_idx {
-                    return Err(bad_static("non-post-order complex head in static IR"));
-                }
-                let HydratedSel::Compound(head_comp) = &out[hi] else {
-                    return Err(bad_static("expected CompoundSelector head in static IR"));
-                };
-                size = size.saturating_add(sizes[hi]);
-                max_depth = max_depth.max(depths[hi]);
-                let pair_len = tail_len
-                    .checked_mul(2)
-                    .ok_or_else(|| bad_static("complex tail overflow in static IR"))?;
-                let pairs = u32_slice(u32s, tail_start, pair_len)?;
-                let mut tail = Vec::with_capacity(tail_len as usize);
-                for chunk in pairs.as_chunks::<2>().0 {
-                    let comb = StaticCombinator::from_u32(chunk[0])
-                        .ok_or_else(|| bad_static("invalid combinator tag in static IR"))?
-                        .to_css();
-                    let ci = chunk[1] as usize;
-                    if ci >= cur_idx {
-                        return Err(bad_static("non-post-order complex tail in static IR"));
-                    }
-                    let HydratedSel::Compound(comp) = &out[ci] else {
-                        return Err(bad_static("expected CompoundSelector tail in static IR"));
-                    };
-                    size = size.saturating_add(sizes[ci]);
-                    max_depth = max_depth.max(depths[ci]);
-                    tail.push((comb, comp.clone()));
-                }
-                HydratedSel::Complex(ComplexSelector {
-                    head: head_comp.clone(),
-                    tail,
-                })
-            }
-            StaticSelNode::RelSel { leading, selector } => {
-                if matches!(leading, Some(StaticCombinator::SubsequentSibling)) {
-                    return Err(bad_static(":has(~ ...) rejected in CURRENT static IR"));
-                }
-                let si = selector as usize;
-                if si >= cur_idx {
-                    return Err(bad_static("non-post-order RelSel edge in static IR"));
-                }
-                let HydratedSel::Complex(c) = &out[si] else {
-                    return Err(bad_static("expected ComplexSelector in RelSel"));
-                };
-                size = size.saturating_add(sizes[si]);
-                max_depth = max_depth.max(depths[si]);
-                HydratedSel::RelSel(RelativeSelector {
-                    leading: leading.map(StaticCombinator::to_css),
-                    selector: c.clone(),
-                })
-            }
-            StaticSelNode::List(s, len) => {
-                let ids = u32_slice(u32s, s, len)?;
-                if ids.is_empty() {
-                    return Err(bad_static("empty selector list in static IR"));
-                }
-                let mut selectors = Vec::with_capacity(ids.len());
-                for &id in ids {
-                    let i = id as usize;
-                    if i >= cur_idx {
-                        return Err(bad_static("non-post-order list edge in static IR"));
-                    }
-                    let HydratedSel::Complex(c) = &out[i] else {
-                        return Err(bad_static("expected ComplexSelector in selector list"));
-                    };
-                    size = size.saturating_add(sizes[i]);
-                    max_depth = max_depth.max(depths[i]);
-                    selectors.push(c.clone());
-                }
-                HydratedSel::List(SelectorList { selectors })
-            }
-        };
-        let depth = max_depth.saturating_add(1);
-        if depth > MAX_HYDRATED_DEPTH {
-            return Err(bad_static("static IR selector depth exceeds limit"));
+            Ok((
+                CalcExpr::MathFn {
+                    name: name.to_owned(),
+                    args,
+                },
+                size,
+                depth,
+                has_raw,
+            ))
         }
-        charge_tree_nodes(budget, size)?;
-        out.push(built);
-        sizes.push(size);
-        depths.push(depth);
     }
-    Ok(out)
-}
-
-pub(super) enum HydratedMedia {
-    Cond(MediaCondition, Vec<MediaFeature>),
-    Query(MediaQuery),
-    List(MediaQueryList),
-}
-
-pub(super) fn hydrate_media_nodes(
-    strings: &[&str],
-    u32s: &[u32],
-    vals: &[CssValue],
-    nodes: &[StaticMediaNode],
-    budget: &mut usize,
-) -> Result<Vec<HydratedMedia>, SheetParseError> {
-    let get_val = |idx: u32| -> Result<CssValue, SheetParseError> {
-        let v = vals
-            .get(idx as usize)
-            .cloned()
-            .ok_or_else(|| bad_static("media val index out of bounds in static IR"))?;
-        if !super::capability_calc::is_static_length_value(&v) {
-            return Err(bad_static("@media width/height requires a static length"));
-        }
-        Ok(v)
-    };
-    let mut out: Vec<HydratedMedia> = Vec::with_capacity(nodes.len());
-    let mut sizes: Vec<usize> = Vec::with_capacity(nodes.len());
-    let mut depths: Vec<u16> = Vec::with_capacity(nodes.len());
-
-    for (cur_idx, &node) in nodes.iter().enumerate() {
-        let mut size = 1usize;
-        let mut max_depth = 0u16;
-        let built = match node {
-            StaticMediaNode::Width(op, vi) => {
-                let f = MediaFeature::Width {
-                    op: op.to_css(),
-                    value: get_val(vi)?,
-                };
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::Height(op, vi) => {
-                let f = MediaFeature::Height {
-                    op: op.to_css(),
-                    value: get_val(vi)?,
-                };
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::Orientation(s) => {
-                let v = str_at(strings, s)?;
-                if !v.eq_ignore_ascii_case("portrait") && !v.eq_ignore_ascii_case("landscape") {
-                    return Err(bad_static("invalid @media orientation in static IR"));
-                }
-                let f = MediaFeature::Orientation(v.to_owned());
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::PrefersColorScheme(s) => {
-                let v = str_at(strings, s)?;
-                if !v.eq_ignore_ascii_case("light") && !v.eq_ignore_ascii_case("dark") {
-                    return Err(bad_static("invalid prefers-color-scheme in static IR"));
-                }
-                let f = MediaFeature::PrefersColorScheme(v.to_owned());
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::PrefersReducedMotion(s) => {
-                let v = str_at(strings, s)?;
-                if !v.eq_ignore_ascii_case("no-preference") && !v.eq_ignore_ascii_case("reduce") {
-                    return Err(bad_static("invalid prefers-reduced-motion in static IR"));
-                }
-                let f = MediaFeature::PrefersReducedMotion(v.to_owned());
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::PrefersContrast(s) => {
-                let v = str_at(strings, s)?;
-                if !["no-preference", "more", "less", "custom"]
-                    .iter()
-                    .any(|k| v.eq_ignore_ascii_case(k))
-                {
-                    return Err(bad_static("invalid prefers-contrast in static IR"));
-                }
-                let f = MediaFeature::PrefersContrast(v.to_owned());
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::ForcedColors(s) => {
-                let v = str_at(strings, s)?;
-                if !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("active") {
-                    return Err(bad_static("invalid forced-colors in static IR"));
-                }
-                let f = MediaFeature::ForcedColors(v.to_owned());
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::Pointer(s) | StaticMediaNode::AnyPointer(s) => {
-                let v = str_at(strings, s)?;
-                if !["none", "coarse", "fine"]
-                    .iter()
-                    .any(|k| v.eq_ignore_ascii_case(k))
-                {
-                    return Err(bad_static("invalid pointer media feature in static IR"));
-                }
-                let f = if matches!(node, StaticMediaNode::Pointer(_)) {
-                    MediaFeature::Pointer(v.to_owned())
-                } else {
-                    MediaFeature::AnyPointer(v.to_owned())
-                };
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::Hover(s) | StaticMediaNode::AnyHover(s) => {
-                let v = str_at(strings, s)?;
-                if !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("hover") {
-                    return Err(bad_static("invalid hover media feature in static IR"));
-                }
-                let f = if matches!(node, StaticMediaNode::Hover(_)) {
-                    MediaFeature::Hover(v.to_owned())
-                } else {
-                    MediaFeature::AnyHover(v.to_owned())
-                };
-                HydratedMedia::Cond(MediaCondition::Feature(f.clone()), vec![f])
-            }
-            StaticMediaNode::Not(child) => {
-                let ci = child as usize;
-                if ci >= cur_idx {
-                    return Err(bad_static("non-post-order media Not in static IR"));
-                }
-                let HydratedMedia::Cond(c, feats) = &out[ci] else {
-                    return Err(bad_static("expected media condition in Not"));
-                };
-                size = size.saturating_add(sizes[ci]);
-                max_depth = max_depth.max(depths[ci]);
-                HydratedMedia::Cond(MediaCondition::Not(Box::new(c.clone())), feats.clone())
-            }
-            StaticMediaNode::And(s, len) | StaticMediaNode::Or(s, len) => {
-                let ids = u32_slice(u32s, s, len)?;
-                let mut children = Vec::with_capacity(ids.len());
-                let mut feats = Vec::new();
-                for &id in ids {
-                    let ci = id as usize;
-                    if ci >= cur_idx {
-                        return Err(bad_static("non-post-order media combinator in static IR"));
-                    }
-                    let HydratedMedia::Cond(c, f) = &out[ci] else {
-                        return Err(bad_static("expected media condition in And/Or"));
-                    };
-                    size = size.saturating_add(sizes[ci]);
-                    max_depth = max_depth.max(depths[ci]);
-                    children.push(c.clone());
-                    feats.extend(f.iter().cloned());
-                }
-                let cond = if matches!(node, StaticMediaNode::And(..)) {
-                    MediaCondition::And(children)
-                } else {
-                    MediaCondition::Or(children)
-                };
-                HydratedMedia::Cond(cond, feats)
-            }
-            StaticMediaNode::Query {
-                negated,
-                media_type,
-                condition,
-            } => {
-                let (cond_opt, feats) = if condition == NONE_U32 {
-                    (None, Vec::new())
-                } else {
-                    let ci = condition as usize;
-                    if ci >= cur_idx {
-                        return Err(bad_static("non-post-order media query cond in static IR"));
-                    }
-                    let HydratedMedia::Cond(c, f) = &out[ci] else {
-                        return Err(bad_static("expected media condition in Query"));
-                    };
-                    size = size.saturating_add(sizes[ci]);
-                    max_depth = max_depth.max(depths[ci]);
-                    (Some(c.clone()), f.clone())
-                };
-                if media_type.is_none() && cond_opt.is_none() {
-                    return Err(bad_static("empty media query in static IR"));
-                }
-                HydratedMedia::Query(MediaQuery {
-                    negated,
-                    media_type: media_type.map(StaticMediaType::to_css),
-                    features: feats,
-                    condition: cond_opt,
-                })
-            }
-            StaticMediaNode::List(s, len) => {
-                let ids = u32_slice(u32s, s, len)?;
-                if ids.is_empty() {
-                    return Err(bad_static("empty media query list in static IR"));
-                }
-                let mut queries = Vec::with_capacity(ids.len());
-                for &id in ids {
-                    let qi = id as usize;
-                    if qi >= cur_idx {
-                        return Err(bad_static("non-post-order media list edge in static IR"));
-                    }
-                    let HydratedMedia::Query(q) = &out[qi] else {
-                        return Err(bad_static("expected media Query in List"));
-                    };
-                    size = size.saturating_add(sizes[qi]);
-                    max_depth = max_depth.max(depths[qi]);
-                    queries.push(q.clone());
-                }
-                HydratedMedia::List(MediaQueryList { queries })
-            }
-        };
-        let depth = max_depth.saturating_add(1);
-        if depth > MAX_HYDRATED_DEPTH {
-            return Err(bad_static("static IR media depth exceeds limit"));
-        }
-        charge_tree_nodes(budget, size)?;
-        out.push(built);
-        sizes.push(size);
-        depths.push(depth);
-    }
-    Ok(out)
-}
-
-pub(super) enum HydratedContainer {
-    Cond(ContainerCondition, Vec<ContainerFeature>),
-    Query(ContainerQuery),
-}
-
-pub(super) fn hydrate_container_nodes(
-    strings: &[&str],
-    u32s: &[u32],
-    vals: &[CssValue],
-    nodes: &[StaticContainerNode],
-    budget: &mut usize,
-) -> Result<Vec<HydratedContainer>, SheetParseError> {
-    let get_val = |idx: u32| -> Result<CssValue, SheetParseError> {
-        let v = vals
-            .get(idx as usize)
-            .cloned()
-            .ok_or_else(|| bad_static("container val index out of bounds in static IR"))?;
-        if !super::capability_calc::is_static_length_value(&v) {
-            return Err(bad_static(
-                "@container size condition requires a static length",
-            ));
-        }
-        Ok(v)
-    };
-    let mut out: Vec<HydratedContainer> = Vec::with_capacity(nodes.len());
-    let mut sizes: Vec<usize> = Vec::with_capacity(nodes.len());
-    let mut depths: Vec<u16> = Vec::with_capacity(nodes.len());
-
-    for (cur_idx, &node) in nodes.iter().enumerate() {
-        let mut size = 1usize;
-        let mut max_depth = 0u16;
-        let built = match node {
-            StaticContainerNode::InlineSize(op, vi) => {
-                let f = ContainerFeature::InlineSize {
-                    op: op.to_css(),
-                    value: get_val(vi)?,
-                };
-                HydratedContainer::Cond(ContainerCondition::Feature(f.clone()), vec![f])
-            }
-            StaticContainerNode::BlockSize(op, vi) => {
-                let f = ContainerFeature::BlockSize {
-                    op: op.to_css(),
-                    value: get_val(vi)?,
-                };
-                HydratedContainer::Cond(ContainerCondition::Feature(f.clone()), vec![f])
-            }
-            StaticContainerNode::Not(child) => {
-                let ci = child as usize;
-                if ci >= cur_idx {
-                    return Err(bad_static("non-post-order container Not in static IR"));
-                }
-                let HydratedContainer::Cond(c, f) = &out[ci] else {
-                    return Err(bad_static("expected container cond in Not"));
-                };
-                size = size.saturating_add(sizes[ci]);
-                max_depth = max_depth.max(depths[ci]);
-                HydratedContainer::Cond(ContainerCondition::Not(Box::new(c.clone())), f.clone())
-            }
-            StaticContainerNode::And(s, len) | StaticContainerNode::Or(s, len) => {
-                let ids = u32_slice(u32s, s, len)?;
-                let mut children = Vec::with_capacity(ids.len());
-                let mut feats = Vec::new();
-                for &id in ids {
-                    let ci = id as usize;
-                    if ci >= cur_idx {
-                        return Err(bad_static("non-post-order container comb in static IR"));
-                    }
-                    let HydratedContainer::Cond(c, f) = &out[ci] else {
-                        return Err(bad_static("expected container cond in And/Or"));
-                    };
-                    size = size.saturating_add(sizes[ci]);
-                    max_depth = max_depth.max(depths[ci]);
-                    children.push(c.clone());
-                    feats.extend(f.iter().cloned());
-                }
-                let cond = if matches!(node, StaticContainerNode::And(..)) {
-                    ContainerCondition::And(children)
-                } else {
-                    ContainerCondition::Or(children)
-                };
-                HydratedContainer::Cond(cond, feats)
-            }
-            StaticContainerNode::Query {
-                name,
-                negated,
-                condition,
-            } => {
-                let ci = condition as usize;
-                if ci >= cur_idx {
-                    return Err(bad_static("non-post-order container query cond"));
-                }
-                let HydratedContainer::Cond(c, f) = &out[ci] else {
-                    return Err(bad_static("expected container cond in Query"));
-                };
-                size = size.saturating_add(sizes[ci]);
-                max_depth = max_depth.max(depths[ci]);
-                let cname = opt_str_at(strings, name)?;
-                if let Some(n) = cname
-                    && [
-                        "none",
-                        "and",
-                        "or",
-                        "not",
-                        "default",
-                        "initial",
-                        "inherit",
-                        "unset",
-                        "revert",
-                        "revert-layer",
-                    ]
-                    .iter()
-                    .any(|k| n.eq_ignore_ascii_case(k))
-                {
-                    return Err(bad_static("reserved @container query name in static IR"));
-                }
-                HydratedContainer::Query(ContainerQuery {
-                    name: cname.map(str::to_owned),
-                    negated,
-                    features: f.clone(),
-                    condition: Some(c.clone()),
-                })
-            }
-        };
-        let depth = max_depth.saturating_add(1);
-        if depth > MAX_HYDRATED_DEPTH {
-            return Err(bad_static("static IR container depth exceeds limit"));
-        }
-        charge_tree_nodes(budget, size)?;
-        out.push(built);
-        sizes.push(size);
-        depths.push(depth);
-    }
-    Ok(out)
-}
-
-pub(super) fn hydrate_syntax_nodes(
-    strings: &[&str],
-    u32s: &[u32],
-    nodes: &[StaticSyntaxNode],
-    budget: &mut usize,
-) -> Result<Vec<PropertySyntax>, SheetParseError> {
-    let mut out: Vec<PropertySyntax> = Vec::with_capacity(nodes.len());
-    let mut sizes: Vec<usize> = Vec::with_capacity(nodes.len());
-    let mut depths: Vec<u16> = Vec::with_capacity(nodes.len());
-
-    for (cur_idx, &node) in nodes.iter().enumerate() {
-        let mut size = 1usize;
-        let mut max_depth = 0u16;
-        let built = match node {
-            StaticSyntaxNode::Universal => PropertySyntax::Universal,
-            StaticSyntaxNode::Length => PropertySyntax::Length,
-            StaticSyntaxNode::Percentage => PropertySyntax::Percentage,
-            StaticSyntaxNode::LengthPercentage => PropertySyntax::LengthPercentage,
-            StaticSyntaxNode::Color => PropertySyntax::Color,
-            StaticSyntaxNode::Number => PropertySyntax::Number,
-            StaticSyntaxNode::Integer => PropertySyntax::Integer,
-            StaticSyntaxNode::Angle => PropertySyntax::Angle,
-            StaticSyntaxNode::Time => PropertySyntax::Time,
-            StaticSyntaxNode::Resolution => PropertySyntax::Resolution,
-            StaticSyntaxNode::CustomIdent => PropertySyntax::CustomIdent,
-            StaticSyntaxNode::StringVal => PropertySyntax::StringVal,
-            StaticSyntaxNode::Url => PropertySyntax::Url,
-            StaticSyntaxNode::Image => PropertySyntax::Image,
-            StaticSyntaxNode::TransformFunction => PropertySyntax::TransformFunction,
-            StaticSyntaxNode::TransformList => PropertySyntax::TransformList,
-            StaticSyntaxNode::Ident(s) => PropertySyntax::Ident(str_at(strings, s)?.to_owned()),
-            StaticSyntaxNode::Union(s, len) => {
-                let ids = u32_slice(u32s, s, len)?;
-                let mut items = Vec::with_capacity(ids.len());
-                for &id in ids {
-                    let i = id as usize;
-                    if i >= cur_idx {
-                        return Err(bad_static("non-post-order syntax union in static IR"));
-                    }
-                    size = size.saturating_add(sizes[i]);
-                    max_depth = max_depth.max(depths[i]);
-                    items.push(out[i].clone());
-                }
-                PropertySyntax::Union(items)
-            }
-            StaticSyntaxNode::Multiplier(child, is_comma) => {
-                let i = child as usize;
-                if i >= cur_idx {
-                    return Err(bad_static("non-post-order syntax multiplier in static IR"));
-                }
-                size = size.saturating_add(sizes[i]);
-                max_depth = max_depth.max(depths[i]);
-                PropertySyntax::Multiplier(
-                    Box::new(out[i].clone()),
-                    if is_comma { '#' } else { '+' },
-                )
-            }
-        };
-        let depth = max_depth.saturating_add(1);
-        if depth > MAX_HYDRATED_DEPTH {
-            return Err(bad_static("static IR syntax depth exceeds limit"));
-        }
-        charge_tree_nodes(budget, size)?;
-        out.push(built);
-        sizes.push(size);
-        depths.push(depth);
-    }
-    Ok(out)
 }

@@ -865,13 +865,17 @@ pub(super) fn function_first_arg_numbers_are_integers(raw_value: &str, fn_name: 
 }
 
 #[cfg(not(feature = "runtime-css"))]
-fn scan_static_number_is_non_int(bytes: &[u8], i: usize) -> Option<(usize, bool)> {
+fn scan_static_number_info(bytes: &[u8], i: usize) -> Option<(usize, bool, bool)> {
     let mut j = i;
     if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
         j += 1;
     }
     let start_digits = j;
+    let mut all_zero = true;
     while j < bytes.len() && bytes[j].is_ascii_digit() {
+        if bytes[j] != b'0' {
+            all_zero = false;
+        }
         j += 1;
     }
     let mut non_int = false;
@@ -879,6 +883,9 @@ fn scan_static_number_is_non_int(bytes: &[u8], i: usize) -> Option<(usize, bool)
         non_int = true;
         j += 1;
         while j < bytes.len() && bytes[j].is_ascii_digit() {
+            if bytes[j] != b'0' {
+                all_zero = false;
+            }
             j += 1;
         }
     }
@@ -899,34 +906,72 @@ fn scan_static_number_is_non_int(bytes: &[u8], i: usize) -> Option<(usize, bool)
             j = k;
         }
     }
-    // 紧跟 `%` 或标识符字母为百分比/维度，不作为纯 `<number>` 拒绝。
-    if j < bytes.len() && (bytes[j] == b'%' || bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
-        while j < bytes.len()
-            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
-        {
+    // 紧跟 `%` 或标识符起点为百分比/维度，不作为纯 `<number>` 拒绝。
+    if j < bytes.len() && (bytes[j] == b'%' || super::value_helpers::starts_css_ident(bytes, j)) {
+        if bytes[j] == b'%' {
             j += 1;
+        } else {
+            let mut sink = [0u8; 4];
+            let (next, _) = super::value_helpers::scan_css_ident_decoded(bytes, j, &mut sink);
+            j = next;
         }
-        return Some((j, false));
+        return Some((j, false, false));
     }
-    Some((j, non_int))
+    Some((j, non_int, all_zero))
 }
 
 #[cfg(not(feature = "runtime-css"))]
-fn static_top_level_numbers_are_integers(raw: &str) -> bool {
+fn skip_static_comment(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        let mut j = i + 2;
+        while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+            j += 1;
+        }
+        return Some(if j + 1 < bytes.len() {
+            j + 2
+        } else {
+            bytes.len()
+        });
+    }
+    None
+}
+
+#[cfg(not(feature = "runtime-css"))]
+fn skip_static_quoted(bytes: &[u8], i: usize) -> usize {
+    let q = bytes[i];
+    let mut j = i + 1;
+    while j < bytes.len() && bytes[j] != q {
+        if bytes[j] == b'\\' {
+            j = (j + 2).min(bytes.len());
+        } else if matches!(bytes[j], b'\n' | b'\r' | 0x0C) {
+            break;
+        } else {
+            j += 1;
+        }
+    }
+    if j < bytes.len() && bytes[j] == q {
+        j + 1
+    } else {
+        j
+    }
+}
+
+#[cfg(not(feature = "runtime-css"))]
+pub(super) fn top_level_non_zero_numbers_are_ints_static(
+    raw: &str,
+    allow_zero_float: bool,
+) -> bool {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
     let mut depth = 0usize;
     while i < bytes.len() {
+        if let Some(next) = skip_static_comment(bytes, i) {
+            i = next;
+            continue;
+        }
         match bytes[i] {
             b'"' | b'\'' => {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
+                i = skip_static_quoted(bytes, i);
             }
             b'(' | b'[' | b'{' => {
                 depth += 1;
@@ -936,9 +981,16 @@ fn static_top_level_numbers_are_integers(raw: &str) -> bool {
                 depth = depth.saturating_sub(1);
                 i += 1;
             }
-            b if depth == 0 && (b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')) => {
-                if let Some((next, non_int)) = scan_static_number_is_non_int(bytes, i) {
-                    if non_int {
+            b'#' | b'@' => {
+                i += 1;
+                while i < bytes.len() && super::value_helpers::is_css_ident_continue_byte(bytes[i])
+                {
+                    i += 1;
+                }
+            }
+            _ if depth == 0 && super::value_helpers::starts_css_number(bytes, i) => {
+                if let Some((next, non_int, all_zero)) = scan_static_number_info(bytes, i) {
+                    if non_int && !(allow_zero_float && all_zero) {
                         return false;
                     }
                     i = next;
@@ -946,17 +998,20 @@ fn static_top_level_numbers_are_integers(raw: &str) -> bool {
                     i += 1;
                 }
             }
-            b if b.is_ascii_alphabetic() || b == b'_' => {
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
-                {
-                    i += 1;
-                }
+            _ if super::value_helpers::starts_css_ident(bytes, i) => {
+                let mut sink = [0u8; 4];
+                let (next, _) = super::value_helpers::scan_css_ident_decoded(bytes, i, &mut sink);
+                i = next;
             }
             _ => i += 1,
         }
     }
     true
+}
+
+#[cfg(not(feature = "runtime-css"))]
+fn static_top_level_numbers_are_integers(raw: &str) -> bool {
+    top_level_non_zero_numbers_are_ints_static(raw, false)
 }
 
 #[cfg(not(feature = "runtime-css"))]
@@ -966,16 +1021,13 @@ fn static_function_first_arg_numbers_are_integers(raw: &str, fn_name: &str) -> b
     let mut i = 0usize;
     let mut outer_depth = 0usize;
     while i < bytes.len() {
+        if let Some(next) = skip_static_comment(bytes, i) {
+            i = next;
+            continue;
+        }
         match bytes[i] {
             b'"' | b'\'' => {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
+                i = skip_static_quoted(bytes, i);
             }
             b'(' | b'[' | b'{' => {
                 outer_depth += 1;
@@ -985,52 +1037,66 @@ fn static_function_first_arg_numbers_are_integers(raw: &str, fn_name: &str) -> b
                 outer_depth = outer_depth.saturating_sub(1);
                 i += 1;
             }
-            b if outer_depth == 0 && (b.is_ascii_alphabetic() || b == b'_' || b == b'-') => {
-                let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            b'#' | b'@' => {
+                i += 1;
+                while i < bytes.len() && super::value_helpers::is_css_ident_continue_byte(bytes[i])
                 {
                     i += 1;
                 }
-                if i < bytes.len()
-                    && bytes[i] == b'('
-                    && bytes[start..i].eq_ignore_ascii_case(fn_bytes)
-                {
+            }
+            _ if super::value_helpers::starts_css_number(bytes, i) => {
+                i = super::value_helpers::skip_css_numeric_token(bytes, i);
+            }
+            _ if super::value_helpers::starts_css_ident(bytes, i) => {
+                let mut buf = [0u8; 32];
+                let (next_i, len_opt) =
+                    super::value_helpers::scan_css_ident_decoded(bytes, i, &mut buf);
+                i = next_i;
+                if i < bytes.len() && bytes[i] == b'(' {
+                    let is_target = outer_depth == 0
+                        && len_opt.is_some_and(|n| buf[..n].eq_ignore_ascii_case(fn_bytes));
                     i += 1;
-                    outer_depth = 1;
-                    let mut inner_depth = 0usize;
-                    let mut first_arg_end = i;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b'(' | b'[' | b'{' => {
-                                inner_depth += 1;
-                                outer_depth += 1;
-                                i += 1;
+                    outer_depth += 1;
+                    if is_target {
+                        let arg_start = i;
+                        let mut inner_depth = 0usize;
+                        let mut first_arg_end = bytes.len();
+                        while i < bytes.len() {
+                            if let Some(next) = skip_static_comment(bytes, i) {
+                                i = next;
+                                continue;
                             }
-                            b')' | b']' | b'}' => {
-                                if inner_depth == 0 {
-                                    first_arg_end = i;
+                            match bytes[i] {
+                                b'"' | b'\'' => {
+                                    i = skip_static_quoted(bytes, i);
+                                }
+                                b'(' | b'[' | b'{' => {
+                                    inner_depth += 1;
+                                    outer_depth += 1;
+                                    i += 1;
+                                }
+                                b')' | b']' | b'}' => {
+                                    if inner_depth == 0 {
+                                        first_arg_end = i;
+                                        outer_depth = outer_depth.saturating_sub(1);
+                                        i += 1;
+                                        break;
+                                    }
+                                    inner_depth -= 1;
                                     outer_depth = outer_depth.saturating_sub(1);
+                                    i += 1;
+                                }
+                                b',' if inner_depth == 0 => {
+                                    first_arg_end = i;
                                     i += 1;
                                     break;
                                 }
-                                inner_depth -= 1;
-                                outer_depth = outer_depth.saturating_sub(1);
-                                i += 1;
+                                _ => i += 1,
                             }
-                            b',' if inner_depth == 0 => {
-                                first_arg_end = i;
-                                i += 1;
-                                break;
-                            }
-                            _ => i += 1,
                         }
-                    }
-                    let arg_start = start + fn_bytes.len() + 1;
-                    if first_arg_end >= arg_start
-                        && !static_top_level_numbers_are_integers(&raw[arg_start..first_arg_end])
-                    {
-                        return false;
+                        if !static_top_level_numbers_are_integers(&raw[arg_start..first_arg_end]) {
+                            return false;
+                        }
                     }
                 }
             }

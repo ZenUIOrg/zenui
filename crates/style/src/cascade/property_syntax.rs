@@ -6,14 +6,18 @@
 //! 3. `resolve_custom` 运行期对元素级已注册自定义属性值的全语法校验。
 
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::at_rule::PropertyRule;
+use zenui_css_ir::at_rule::PropertyRule;
+use zenui_css_ir::lexer::escape_css_ident;
+#[cfg(feature = "runtime-css")]
+use zenui_css_ir::property_syntax::CssSyntaxDef;
+use zenui_css_ir::property_syntax::{SyntaxDataType, SyntaxMultiplier};
+use zenui_css_ir::value::{CalcExpr, CalcMathArg, CssColor, CssValue, ListSeparator, Unit};
+#[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::lexer::{CssToken, SpannedToken, tokenize};
-use zenui_css_value_parse::property_syntax::{
-    CssSyntaxDef, parse_syntax_string, parse_syntax_tokens,
-};
-use zenui_css_value_parse::value::{
-    CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value,
-};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::property_syntax::{parse_syntax_string, parse_syntax_tokens};
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::value::parse_value;
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_saturate_i32, eval_css_qty,
@@ -21,10 +25,8 @@ use super::calc_eval::{
 };
 use super::capability::{CapabilityError, CapabilityStatus, cap_hint, cap_reason};
 use super::capability_calc::{
-    CalcExpected, calc_contains_percentage, check_calc_type, is_angle_unit, is_angle_value,
-    is_color_value, is_finite_calc_expected, is_finite_number, is_frequency_unit,
-    is_length_percentage, is_length_value, is_non_negative_length_value, is_number_or_percentage,
-    is_resolution_unit, is_time_unit,
+    CalcExpected, calc_contains_percentage, check_calc_type, is_angle_unit, is_color_value,
+    is_finite_calc_expected, is_frequency_unit, is_resolution_unit, is_time_unit,
 };
 use super::capability_images::{is_full_cascade_image_value, is_image_value, is_url_value};
 use super::capability_values::as_custom_ident_lower;
@@ -35,36 +37,49 @@ use super::resolve_current_color::{
     collapse_light_dark_ast, css_value_contains_current_color,
     format_color_preserving_current_color,
 };
+#[cfg(feature = "runtime-css")]
 use super::resolve_custom::reparse_substituted_value;
 use super::sheet::PropertySyntax;
 #[cfg(feature = "runtime-css")]
 use super::sheet::RegisteredProperty;
 use super::shorthand::serialize_css_value_raw;
 use super::value::{css_value_contains_attr, css_value_contains_var};
+use super::value_helpers::{escape_css_string_literal, trim_css_ws};
 
-pub(crate) use zenui_css_value_parse::property_syntax::{
-    CssSyntaxDef as ParsedPropertySyntax, SyntaxDataType, SyntaxMultiplier,
-};
+#[cfg(feature = "runtime-css")]
+pub(crate) use zenui_css_ir::property_syntax::CssSyntaxDef as ParsedPropertySyntax;
 
 #[path = "property_syntax_facts.rs"]
 mod facts;
 
+pub(super) use facts::truncate_diag_text;
 use facts::{
-    RawInitFacts, SyntaxComponentRef, SyntaxDataTypeRef, summarize_public_syntax_for_diag,
+    RawInitFacts, SyntaxComponentRef, SyntaxDataTypeRef, matches_transform_component_ref,
+    summarize_public_syntax_for_diag, value_contains_transform_kind,
     visit_public_syntax_components,
 };
-pub(super) use facts::{ascii_lower_stack, truncate_diag_text};
+#[cfg(not(feature = "runtime-css"))]
+pub(crate) use facts::{
+    ast_contains_font_relative_unit, ast_contains_lh_unit, ast_contains_light_dark_fn,
+    ast_contains_rlh_unit, ast_contains_root_font_relative_unit,
+};
+#[cfg(feature = "runtime-css")]
 pub(crate) use facts::{
     contains_font_relative_unit, contains_lh_unit, contains_light_dark_fn, contains_rlh_unit,
-    contains_root_font_relative_unit, is_strict_integer_raw,
+    contains_root_font_relative_unit,
+};
+pub(crate) use facts::{
+    is_3d_transform_fn, is_any_transform_fn, is_s01_2d_transform_fn, is_strict_integer_raw,
 };
 
 /// 按 CSS Properties & Values API Level 1 解析 `@property` `syntax` 描述串。
 /// 拒绝 `*` 与其他分支联合、拒绝注释、拒绝非法/保留关键字、拒绝 `<transform-list>+` / `<transform-list>#`。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn parse_property_syntax(raw: &str) -> Option<ParsedPropertySyntax> {
     parse_syntax_string(raw, true)
 }
 
+#[cfg(feature = "runtime-css")]
 fn syntax_def_to_public(parsed: CssSyntaxDef) -> PropertySyntax {
     match parsed {
         ParsedPropertySyntax::Universal => PropertySyntax::Universal,
@@ -106,11 +121,13 @@ fn syntax_def_to_public(parsed: CssSyntaxDef) -> PropertySyntax {
 }
 
 /// 将解析结果转换为对外 [`PropertySyntax`] 表示。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn parse_public_property_syntax(raw: &str) -> Option<PropertySyntax> {
     parse_property_syntax(raw).map(syntax_def_to_public)
 }
 
 /// 从 `attr(... type(<syntax>))` 的已词法化记号流解析受允许的语法定义（禁止 `<url>`；`type(*)` 返回 `Some(None)`）。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn parse_attr_type_syntax_tokens(
     tokens: &[SpannedToken],
 ) -> Option<Option<PropertySyntax>> {
@@ -198,7 +215,7 @@ fn calc_has_relative_length_unit(expr: &CalcExpr) -> bool {
             }
             CalcExpr::MathFn { args, .. } => {
                 for arg in args {
-                    if let zenui_css_value_parse::value::CalcMathArg::Expr(e) = arg {
+                    if let CalcMathArg::Expr(e) = arg {
                         stack.push(e);
                     }
                 }
@@ -218,6 +235,7 @@ pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
         match node {
             CssValue::Wide(_) => return false,
             CssValue::RawTokens(raw) => {
+                #[cfg(feature = "runtime-css")]
                 let ok = tokenize(raw).is_ok_and(|tokens| {
                     tokens.iter().all(|t| match &t.token {
                         CssToken::Function(name) => !matches!(
@@ -232,6 +250,11 @@ pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
                         _ => true,
                     })
                 });
+                #[cfg(not(feature = "runtime-css"))]
+                let ok = {
+                    let _ = raw;
+                    false
+                };
                 if !ok {
                     return false;
                 }
@@ -299,163 +322,64 @@ pub(crate) fn is_computationally_independent(val: &CssValue) -> bool {
     true
 }
 
-fn is_transform_angle_arg(v: &CssValue) -> bool {
-    is_angle_value(v) || matches!(v, CssValue::Number(n) if *n == 0.0)
-}
-
-pub(crate) fn is_s01_2d_transform_fn(v: &CssValue) -> bool {
-    let CssValue::Function { name, args } = v else {
-        return false;
-    };
-    let mut buf = [0u8; 16];
-    let Some(lower) = ascii_lower_stack(name, &mut buf) else {
-        return false;
-    };
-    match lower {
-        "translate" => (1..=2).contains(&args.len()) && args.iter().all(is_length_percentage),
-        "translatex" | "translatey" => args.len() == 1 && is_length_percentage(&args[0]),
-        "scale" => (1..=2).contains(&args.len()) && args.iter().all(is_number_or_percentage),
-        "scalex" | "scaley" => args.len() == 1 && is_number_or_percentage(&args[0]),
-        "rotate" | "rotatez" => args.len() == 1 && is_transform_angle_arg(&args[0]),
-        "skew" => (1..=2).contains(&args.len()) && args.iter().all(is_transform_angle_arg),
-        "skewx" | "skewy" => args.len() == 1 && is_transform_angle_arg(&args[0]),
-        "matrix" => args.len() == 6 && args.iter().all(is_finite_number),
-        _ => false,
-    }
-}
-
-pub(crate) fn is_3d_transform_fn(v: &CssValue) -> bool {
-    let CssValue::Function { name, args } = v else {
-        return false;
-    };
-    let mut buf = [0u8; 16];
-    let Some(lower) = ascii_lower_stack(name, &mut buf) else {
-        return false;
-    };
-    match lower {
-        "translatez" => args.len() == 1 && is_length_value(&args[0]),
-        "translate3d" => {
-            args.len() == 3
-                && is_length_percentage(&args[0])
-                && is_length_percentage(&args[1])
-                && is_length_value(&args[2])
-        }
-        "scalez" => args.len() == 1 && is_number_or_percentage(&args[0]),
-        "scale3d" => args.len() == 3 && args.iter().all(is_number_or_percentage),
-        "rotatex" | "rotatey" => args.len() == 1 && is_transform_angle_arg(&args[0]),
-        "rotate3d" => {
-            args.len() == 4
-                && args[..3].iter().all(is_finite_number)
-                && is_transform_angle_arg(&args[3])
-        }
-        "matrix3d" => args.len() == 16 && args.iter().all(is_finite_number),
-        "perspective" => {
-            args.len() == 1
-                && (matches!(&args[0], CssValue::Ident(s) if s.eq_ignore_ascii_case("none"))
-                    || is_non_negative_length_value(&args[0]))
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn is_any_2d_transform_fn(v: &CssValue) -> bool {
-    is_s01_2d_transform_fn(v)
-}
-
-pub(crate) fn is_any_transform_fn(v: &CssValue) -> bool {
-    is_any_2d_transform_fn(v) || is_3d_transform_fn(v)
-}
-
-fn matches_transform_component_ref(
-    comp: SyntaxComponentRef<'_>,
-    v: &CssValue,
-    pred: fn(&CssValue) -> bool,
-) -> bool {
-    let check_single = |item: &CssValue| match comp.data_type {
-        SyntaxDataTypeRef::TransformFunction => pred(item),
-        SyntaxDataTypeRef::TransformList => match item {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => !items.is_empty() && items.iter().all(pred),
-            other => pred(other),
-        },
-        _ => false,
-    };
-    match comp.multiplier {
-        SyntaxMultiplier::Single => check_single(v),
-        SyntaxMultiplier::Plus => match v {
-            CssValue::List {
-                separator: ListSeparator::Space,
-                items,
-            } => !items.is_empty() && items.iter().all(check_single),
-            CssValue::List {
-                separator: ListSeparator::Comma,
-                ..
-            }
-            | CssValue::Empty => false,
-            other => check_single(other),
-        },
-        SyntaxMultiplier::Hash => match v {
-            CssValue::List {
-                separator: ListSeparator::Comma,
-                items,
-            } => !items.is_empty() && items.iter().all(check_single),
-            CssValue::Empty => false,
-            other => check_single(other),
-        },
-    }
-}
-
-fn value_contains_transform_kind(v: &CssValue, pred: fn(&CssValue) -> bool) -> bool {
-    let mut stack = vec![v];
-    while let Some(node) = stack.pop() {
-        match node {
-            CssValue::List { items, .. } => stack.extend(items.iter()),
-            other => {
-                if pred(other) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// 校验通用语法 `syntax: "*"` 的 `initial-value` 词法合法性（单源复用 `zenui-css` `<declaration-value>` 校验）。
+/// 校验通用语法 `syntax: "*"` 的 `initial-value` 词法合法性（单源复用 `<declaration-value>` 校验）。
 pub(crate) fn is_valid_universal_initial_value(raw_init: &str) -> bool {
-    let Ok(toks) = tokenize(raw_init) else {
-        return false;
-    };
-    if zenui_css_value_parse::value::validate_declaration_value_tokens(&toks, 0, false).is_err() {
-        return false;
-    }
-    let mut non_ws_count = 0usize;
-    let mut single_ident: Option<&str> = None;
-    for tok in &toks {
-        match &tok.token {
-            CssToken::Whitespace => continue,
-            CssToken::Function(f)
-                if f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("if") =>
-            {
-                return false;
-            }
-            CssToken::Ident(ident) if non_ws_count == 0 => {
-                single_ident = Some(ident.as_str());
-            }
-            _ => {}
-        }
-        non_ws_count += 1;
-    }
-    if non_ws_count == 1
-        && let Some(ident) = single_ident
-        && ["initial", "inherit", "unset", "revert", "revert-layer"]
-            .iter()
-            .any(|kw| ident.eq_ignore_ascii_case(kw))
+    #[cfg(feature = "runtime-css")]
     {
-        return false;
+        let Ok(toks) = tokenize(raw_init) else {
+            return false;
+        };
+        if zenui_css_value_parse::value::validate_declaration_value_tokens(&toks, 0, false).is_err()
+        {
+            return false;
+        }
+        let mut non_ws_count = 0usize;
+        let mut single_ident: Option<&str> = None;
+        for tok in &toks {
+            match &tok.token {
+                CssToken::Whitespace => continue,
+                CssToken::Function(f)
+                    if f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("if") =>
+                {
+                    return false;
+                }
+                CssToken::Ident(ident) if non_ws_count == 0 => {
+                    single_ident = Some(ident.as_str());
+                }
+                _ => {}
+            }
+            non_ws_count += 1;
+        }
+        if non_ws_count == 1
+            && let Some(ident) = single_ident
+            && ["initial", "inherit", "unset", "revert", "revert-layer"]
+                .iter()
+                .any(|kw| ident.eq_ignore_ascii_case(kw))
+        {
+            return false;
+        }
+        true
     }
-    true
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        if !super::capability_resolve::is_valid_static_declaration_value(raw_init, false) {
+            return false;
+        }
+        if super::value_helpers::scan_has_css_fn_call(raw_init, "env", false)
+            || super::value_helpers::scan_has_css_fn_call(raw_init, "if", false)
+        {
+            return false;
+        }
+        let facts = RawInitFacts::from_raw(raw_init);
+        if let Some(ident) = facts.single_ident_ref()
+            && ["initial", "inherit", "unset", "revert", "revert-layer"]
+                .iter()
+                .any(|kw| ident.eq_ignore_ascii_case(kw))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 fn matches_single_syntax_type(
@@ -867,6 +791,7 @@ fn is_valid_full_cascade_parsed_property(
 
 /// 零克隆校验已解析的 `FULL_CASCADE` `@property` 语法树与初始值是否满足 CSS Properties & Values Level 1 规范
 /// （供二进制载荷 `FULL_CASCADE` 路径复用同一单源校验）。
+#[cfg(feature = "runtime-css")]
 pub(super) fn is_valid_full_cascade_property_parts(
     syntax: &PropertySyntax,
     initial_value: Option<&str>,
@@ -1040,10 +965,41 @@ pub(super) fn check_registered_property_for_current(
 
 /// 零克隆校验 `CURRENT` 下已解码的 `@property` 语法与初始值（不克隆 `PropertySyntax`，
 /// 仅在错误路径生成 ≤ 128 字节有界诊断摘要，并单次词法化 `initial-value` 避免 Union 退化）。
+#[cfg(feature = "runtime-css")]
 pub(super) fn check_registered_property_parts_for_current(
     name: &str,
     syntax: &PropertySyntax,
     initial_value: Option<&str>,
+) -> Result<(), CapabilityError> {
+    let parsed_val = if *syntax == PropertySyntax::Universal {
+        None
+    } else if let Some(raw_init) = initial_value {
+        let target = format!("@property {name}");
+        Some(parse_value(raw_init).map_err(|_| {
+            let init_diag = truncate_diag_text(raw_init, 128);
+            CapabilityError::new(
+                format!("{target} (initial-value: {init_diag})"),
+                CapabilityStatus::Unsupported {
+                    reason: cap_reason!("malformed `@property initial-value`"),
+                    suggestion: cap_hint!(
+                        "provide a valid CSS value matching the declared `syntax`"
+                    ),
+                },
+            )
+        })?)
+    } else {
+        None
+    };
+    check_registered_property_ast_for_current(name, syntax, initial_value, parsed_val.as_ref())
+}
+
+/// 纯 AST 单源校验 `CURRENT` 下 `@property` 语法与初始值（供 `blob_decode`、`static_ir_hydrate`
+/// 与 `capability_resolve` 共同复用，彻底消除跨模式影子校验）。
+pub(crate) fn check_registered_property_ast_for_current(
+    name: &str,
+    syntax: &PropertySyntax,
+    initial_value: Option<&str>,
+    initial_val_ast: Option<&CssValue>,
 ) -> Result<(), CapabilityError> {
     let target = format!("@property {name}");
     if *syntax == PropertySyntax::Universal {
@@ -1090,17 +1046,17 @@ pub(super) fn check_registered_property_parts_for_current(
             },
         ));
     };
-    let parsed_val = parse_value(raw_init).map_err(|_| {
+    let Some(parsed_val) = initial_val_ast else {
         let init_diag = truncate_diag_text(raw_init, 128);
-        CapabilityError::new(
+        return Err(CapabilityError::new(
             format!("{target} (initial-value: {init_diag})"),
             CapabilityStatus::Unsupported {
                 reason: cap_reason!("malformed `@property initial-value`"),
                 suggestion: cap_hint!("provide a valid CSS value matching the declared `syntax`"),
             },
-        )
-    })?;
-    if !is_computationally_independent(&parsed_val) {
+        ));
+    };
+    if !is_computationally_independent(parsed_val) {
         let init_diag = truncate_diag_text(raw_init, 128);
         return Err(CapabilityError::new(
             format!("{target} (initial-value: {init_diag})"),
@@ -1118,11 +1074,11 @@ pub(super) fn check_registered_property_parts_for_current(
     let mut matches_any_transform = false;
     let Some(matched) = visit_public_syntax_components(syntax, |comp| {
         if !matches_any_transform
-            && matches_transform_component_ref(comp, &parsed_val, is_any_transform_fn)
+            && matches_transform_component_ref(comp, parsed_val, is_any_transform_fn)
         {
             matches_any_transform = true;
         }
-        matches_syntax_component_ref(comp, &parsed_val, &facts, false, false)
+        matches_syntax_component_ref(comp, parsed_val, &facts, false, false)
     }) else {
         let syn_diag = summarize_public_syntax_for_diag(syntax);
         return Err(CapabilityError::new(
@@ -1138,7 +1094,7 @@ pub(super) fn check_registered_property_parts_for_current(
     if !matched {
         let syn_diag = summarize_public_syntax_for_diag(syntax);
         let init_diag = truncate_diag_text(raw_init, 128);
-        if matches_any_transform && value_contains_transform_kind(&parsed_val, is_3d_transform_fn) {
+        if matches_any_transform && value_contains_transform_kind(parsed_val, is_3d_transform_fn) {
             return Err(CapabilityError::new(
                 format!("{target} (syntax: {syn_diag}, initial-value: {init_diag})"),
                 CapabilityStatus::Unsupported {
@@ -1248,8 +1204,27 @@ pub(super) fn check_property_rule(rule: &PropertyRule) -> Result<(), CapabilityE
     )
 }
 
-/// 校验并规范化已注册 `@property` 的运行时计算值（支持 `+`/`#` 乘法器逐项绝对化、`calc(% + em)`
-/// 绝对化与 `<color>` 下 `currentColor` 保留）。
+/// 校验并规范化已注册 `@property` 的运行时计算值（纯 AST 单源，动态/静态共用）。
+pub(crate) fn validate_syntax_value_ast(
+    syntax: &PropertySyntax,
+    val: &CssValue,
+    raw: &str,
+    calc: &CalcContext,
+    color_ctx: &ColorEvalCtx,
+    full_cascade: bool,
+) -> Option<String> {
+    if *syntax == PropertySyntax::Universal {
+        return Some(raw.to_owned());
+    }
+    if css_value_contains_var(val) || css_value_contains_attr(val) {
+        return None;
+    }
+    let facts = RawInitFacts::from_raw(raw);
+    format_validated_syntax_value(syntax, val, raw, &facts, calc, color_ctx, full_cascade)
+}
+
+/// 校验并规范化已注册 `@property` 的运行时计算值（动态解析文本后委托单源 [`validate_syntax_value_ast`]）。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn validate_syntax_value(
     syntax: &PropertySyntax,
     raw: &str,
@@ -1261,11 +1236,7 @@ pub(crate) fn validate_syntax_value(
         return Some(raw.to_owned());
     }
     let val = reparse_substituted_value("--p", raw)?;
-    if css_value_contains_var(&val) || css_value_contains_attr(&val) {
-        return None;
-    }
-    let facts = RawInitFacts::from_raw(raw);
-    format_validated_syntax_value(syntax, &val, raw, &facts, calc, color_ctx, full_cascade)
+    validate_syntax_value_ast(syntax, &val, raw, calc, color_ctx, full_cascade)
 }
 
 fn format_validated_syntax_value(
@@ -1331,7 +1302,7 @@ fn format_validated_syntax_value(
                 };
                 let joiner = if *sep == '#' { ", " } else { " " };
                 if let PropertySyntax::Ident(expected) = inner.as_ref() {
-                    let escaped = zenui_css_value_parse::at_rule::escape_css_ident(expected);
+                    let escaped = escape_css_ident(expected);
                     return Some(vec![escaped.as_str(); items.len()].join(joiner));
                 }
                 let mut formatted = Vec::with_capacity(items.len());
@@ -1455,28 +1426,23 @@ fn format_validated_leaf_syntax(
             };
             Some(format!("{}dppx", format_css_number(clamped)))
         }
-        PropertySyntax::CustomIdent | PropertySyntax::Ident(_) => {
-            Some(super::value::extract_ident_text(val).map_or_else(
-                || zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned(),
-                |s| zenui_css_value_parse::at_rule::escape_css_ident(&s),
-            ))
-        }
+        PropertySyntax::CustomIdent | PropertySyntax::Ident(_) => Some(
+            super::value::extract_ident_text(val)
+                .map_or_else(|| trim_css_ws(raw).to_owned(), |s| escape_css_ident(&s)),
+        ),
         PropertySyntax::StringVal => Some(match val {
-            CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
-            _ => zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned(),
+            CssValue::String(s) => escape_css_string_literal(s),
+            _ => trim_css_ws(raw).to_owned(),
         }),
         PropertySyntax::Url | PropertySyntax::Image => Some(match val {
             CssValue::Function { name, args } if name.eq_ignore_ascii_case("url") => {
                 if let [CssValue::String(u)] = args.as_slice() {
-                    format!(
-                        "url({})",
-                        super::resolve_custom::escape_css_string_literal(u)
-                    )
+                    format!("url({})", escape_css_string_literal(u))
                 } else {
-                    zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned()
+                    trim_css_ws(raw).to_owned()
                 }
             }
-            _ => zenui_css_value_parse::lexer::trim_css_ascii_ws(raw).to_owned(),
+            _ => trim_css_ws(raw).to_owned(),
         }),
         PropertySyntax::Union(_) | PropertySyntax::Multiplier(_, _) => None,
     }

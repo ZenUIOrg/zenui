@@ -423,7 +423,6 @@ pub(super) fn resolve_node_lang(tree: &ElementTree, node_id: NodeId) -> Option<&
 
 /// 从节点事实（`NodeFacts.direction` 或 HTML `dir` 属性）读取书写方向提示；
 /// 当 `walk_ancestors` 为 `true` 时，对树内节点沿祖先链向上查找（与 `:dir()` 语义一致）。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn resolve_facts_direction_hint(
     facts: &Facts,
     walk_ancestors: bool,

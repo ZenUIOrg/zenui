@@ -42,7 +42,7 @@ pub(crate) fn parse_single_property_decls(
 ) -> Result<Vec<Decl>, SheetParseError> {
     #[cfg(not(feature = "runtime-css"))]
     {
-        super::super::static_value_parse::parse_static_single_property(property, value, matrix)
+        parse_static_single_property(property, value, matrix)
     }
     #[cfg(feature = "runtime-css")]
     {
@@ -276,4 +276,213 @@ pub(crate) fn parse_inline_as_scope_sheet(
             descendant_viewport_media: super::super::viewport_deps::ViewportMediaDeps::default(),
         }),
     })
+}
+
+/// 剥离声明末尾至多一个顶层 `!important`（允许 `!` 与 `important` 间存在空白），返回 `(主体文本, important)`。
+#[cfg(not(feature = "runtime-css"))]
+fn strip_static_trailing_important(trimmed: &str) -> (&str, bool) {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 10 && bytes[bytes.len() - 9..].eq_ignore_ascii_case(b"important") {
+        let mut j = bytes.len() - 9;
+        while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        if j > 0 && bytes[j - 1] == b'!' {
+            let head = trimmed[..j - 1].trim_ascii_end();
+            if super::super::static_value_parse::is_safe_static_value_syntax(head) {
+                return (head, true);
+            }
+        }
+    }
+    (trimmed, false)
+}
+
+/// 纯静态模式下的单属性 `property: value` 声明构造（零 `zenui-css-value-parse`）。
+///
+/// 严格 fail-closed：拒绝非法属性名、顶层 `;`、`{`/`}`、未闭合分组、注释与不支持的复杂表达式；
+/// 支持尾部 `!important` 与静态 AST 值解析（对齐 `runtime-css` 语义）。
+#[cfg(not(feature = "runtime-css"))]
+fn parse_static_single_property(
+    property: &str,
+    value: &str,
+    matrix: CapabilityMatrix,
+) -> Result<Vec<Decl>, SheetParseError> {
+    use zenui_css_ir::value::{CssColor, CssValue};
+
+    use super::super::capability::{
+        CapabilityError, CapabilityProfile, CapabilityStatus, RuleTargetContext, cap_hint,
+        cap_reason,
+    };
+    use super::super::capability_resolve::check_standard_decl_parts_for_current;
+    use super::super::decl_validate::is_valid_full_cascade_decl;
+    use super::super::property::{
+        InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
+    };
+    use super::super::static_value_parse::{is_safe_static_value_syntax, parse_static_css_value};
+    use super::super::value::{
+        CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, DeclInternError,
+        F32Bits, NamedColorId, StagedBlobPoolEntry, Value, css_value_contains_attr,
+        css_value_contains_var,
+    };
+    use super::super::value_helpers::needs_raw_lexeme_preservation;
+
+    let trimmed_prop = property.trim();
+    if trimmed_prop.is_empty() || trimmed_prop != property {
+        return Err(SheetParseError::Parse(format!(
+            "invalid CSS property name `{property}`"
+        )));
+    }
+    let prop_bytes = trimmed_prop.as_bytes();
+    let valid_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80;
+    let valid_prop_ident = prop_bytes.iter().all(|&b| valid_ident_byte(b))
+        && !prop_bytes[0].is_ascii_digit()
+        && !(prop_bytes[0] == b'-' && (prop_bytes.len() == 1 || prop_bytes[1].is_ascii_digit()))
+        && trimmed_prop != "--";
+    if !valid_prop_ident {
+        return Err(SheetParseError::Parse(format!(
+            "invalid CSS property name `{property}`"
+        )));
+    }
+
+    let trimmed_full = value.trim();
+    if trimmed_full.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (trimmed, important) = strip_static_trailing_important(trimmed_full);
+    if !is_safe_static_value_syntax(trimmed) {
+        return Err(SheetParseError::Parse(
+            "single-property CSS value contains disallowed syntax or unbalanced delimiters"
+                .to_owned(),
+        ));
+    }
+
+    let is_full = matrix.profile() == CapabilityProfile::FullCascade;
+    if PropertyId::is_valid_custom_name(trimmed_prop) {
+        if trimmed_prop.len() > MAX_INTERNED_NAME_BYTES {
+            return Err(SheetParseError::Intern(DeclInternError::PropertyCapacity(
+                InternCapacityError,
+            )));
+        }
+        if trimmed.is_empty() {
+            let (ids, _, _) = Decl::commit_decoded_blob_tables(&[trimmed_prop], Vec::new(), &[])?;
+            return Ok(vec![Decl::new(
+                PropertyId::Custom(ids[0]),
+                Value::Empty,
+                important,
+            )]);
+        }
+        let ast = parse_static_css_value(trimmed).ok_or(SheetParseError::UnsupportedInput(
+            "complex dynamic custom property value requires the `runtime-css` feature",
+        ))?;
+        if let CssValue::Wide(kw) = ast {
+            let (ids, _, _) = Decl::commit_decoded_blob_tables(&[trimmed_prop], Vec::new(), &[])?;
+            return Ok(vec![Decl::new(
+                PropertyId::Custom(ids[0]),
+                Value::Wide(CascadeWideKeyword::from_css(kw)),
+                important,
+            )]);
+        }
+        let staged = StagedBlobPoolEntry::prepare_custom(ast, trimmed, trimmed)?;
+        let (ids, pool_ids, _) =
+            Decl::commit_decoded_blob_tables(&[trimmed_prop], vec![staged], &[])?;
+        return Ok(vec![Decl::new(
+            PropertyId::Custom(ids[0]),
+            Value::CustomRaw(pool_ids[0]),
+            important,
+        )]);
+    }
+
+    if trimmed.is_empty() {
+        return Err(SheetParseError::Parse(
+            "single-property CSS value contains no value tokens".to_owned(),
+        ));
+    }
+
+    let lower = if trimmed_prop.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(trimmed_prop.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(trimmed_prop)
+    };
+    let Some(std_prop) = StandardProperty::from_css_name(lower.as_ref()) else {
+        if is_full {
+            return Ok(Vec::new());
+        }
+        return Err(SheetParseError::Capability(CapabilityError::new(
+            trimmed_prop,
+            CapabilityStatus::Unsupported {
+                reason: cap_reason!("unknown CSS property"),
+                suggestion: cap_hint!("check the property spelling or use a `--custom` property"),
+            },
+        )));
+    };
+
+    let ast = parse_static_css_value(trimmed).ok_or(SheetParseError::UnsupportedInput(
+        "complex dynamic CSS single-property value requires the `runtime-css` feature",
+    ))?;
+    if is_full {
+        if !is_valid_full_cascade_decl(std_prop, &ast, Some(trimmed)) {
+            return Ok(Vec::new());
+        }
+    } else {
+        check_standard_decl_parts_for_current(
+            std_prop,
+            &ast,
+            Some(trimmed),
+            RuleTargetContext::INLINE,
+        )?;
+    }
+
+    let preserve_raw = needs_raw_lexeme_preservation(std_prop, trimmed);
+    let inline_val = if preserve_raw {
+        None
+    } else {
+        match &ast {
+            CssValue::Empty => Some(Value::Empty),
+            CssValue::Wide(kw) => Some(Value::Wide(CascadeWideKeyword::from_css(*kw))),
+            CssValue::Number(v) if v.is_finite() => F32Bits::from_f64_exact(*v).map(Value::Number),
+            CssValue::Percentage(v) if v.is_finite() => {
+                F32Bits::from_f64_exact(*v).map(Value::Percentage)
+            }
+            CssValue::Dimension { value: v, unit } if v.is_finite() => CompactUnit::from_css(unit)
+                .zip(F32Bits::from_f64_exact(*v))
+                .map(|(u, b)| Value::Dimension(b, u)),
+            CssValue::Color(CssColor::Hex(rgba)) => Some(Value::Color(CompactColor::Srgba(*rgba))),
+            CssValue::Color(CssColor::Named {
+                name, raw: None, ..
+            }) => NamedColorId::from_name(name).map(|id| Value::Color(CompactColor::Named(id))),
+            CssValue::Color(CssColor::CurrentColor(None)) => {
+                Some(Value::Color(CompactColor::CurrentColor))
+            }
+            CssValue::Color(CssColor::System { color, raw: None }) => Some(Value::Color(
+                CompactColor::System(CascadeSystemColor::from_css(*color)),
+            )),
+            _ => None,
+        }
+    };
+    let val = if let Some(v) = inline_val {
+        v
+    } else {
+        let tag_is_var = matches!(ast, CssValue::Var { .. });
+        let tag_is_ident = matches!(ast, CssValue::Ident(_));
+        let tag_is_calc = matches!(ast, CssValue::Calc(_));
+        let raw_opt =
+            (preserve_raw || css_value_contains_var(&ast) || css_value_contains_attr(&ast))
+                .then_some(trimmed);
+        let staged = StagedBlobPoolEntry::prepare_css(ast, raw_opt)?;
+        let (_, pool_ids, _) = Decl::commit_decoded_blob_tables(&[], vec![staged], &[])?;
+        if tag_is_var {
+            Value::Var(pool_ids[0])
+        } else if tag_is_ident {
+            Value::Ident(pool_ids[0])
+        } else if tag_is_calc {
+            Value::Calc(pool_ids[0])
+        } else {
+            Value::Complex(pool_ids[0])
+        }
+    };
+    Ok(vec![Decl::new(
+        PropertyId::Standard(std_prop),
+        val,
+        important,
+    )])
 }

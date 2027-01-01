@@ -3,6 +3,7 @@
 pub use crate::value_color_nfa::{
     ColorChannelSlot, check_color_legacy_comma_nfa, check_color_mix_nfa, check_color_space_nfa,
 };
+pub use crate::value_color_rel_ast::{check_relative_color_math_fn, is_css_math_fn_name};
 
 /// CSS-wide 关键字。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

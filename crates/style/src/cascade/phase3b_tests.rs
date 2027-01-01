@@ -525,11 +525,15 @@ fn static_single_property_and_typed_inline_and_theme_resolve() {
             .is_err(),
         "semicolon smuggling must fail closed"
     );
-    assert!(
+    let imp =
         InlineDecl::parse_single_property("width", "10px !important", CapabilityMatrix::CURRENT)
-            .is_err()
-            || cfg!(feature = "runtime-css"),
-        "static mode rejects `!important` injection"
+            .expect("trailing `!important` matches runtime-css single-property parsing");
+    assert_eq!(imp.len(), 1);
+    assert!(imp[0].decl().important);
+    assert!(
+        InlineDecl::parse_single_property("width", "10px !bogus", CapabilityMatrix::CURRENT)
+            .is_err(),
+        "malformed `!important` must fail closed"
     );
     assert!(
         InlineDecl::parse_single_property("width", "rgb(1, 2", CapabilityMatrix::CURRENT).is_err(),
@@ -604,7 +608,8 @@ fn static_single_property_and_typed_inline_and_theme_resolve() {
     assert!(!is_safe_static_value_syntax("10px; color: red"));
     assert!(parse_static_css_value("12px").is_some());
     assert!(parse_static_css_value("var(--color-primary, #112233)").is_some());
-    assert!(parse_static_css_value("calc(1px + 2px)").is_none());
+    assert!(parse_static_css_value("calc(1px + 2px)").is_some());
+    assert!(parse_static_css_value("calc(1px + )").is_none());
     let fams = parse_static_font_family_items("\"Segoe UI\", Inter, sans-serif");
     assert_eq!(fams.len(), 3);
     assert_eq!(fams[0], ("Segoe UI".to_owned(), true));
@@ -863,7 +868,7 @@ mod parity_with_runtime_css {
         child_res.resolve_all().expect("child resolve");
         let border_val =
             zenui_css_value_parse::value::parse_value("1px solid var(--color-border)").unwrap();
-        let sub_border = child_res
+        let (sub_border, sub_border_raw) = child_res
             .substitute_standard_value(
                 &border_val,
                 super::super::facts::StrictMissing::from_env(&env),
@@ -873,6 +878,7 @@ mod parity_with_runtime_css {
         let expanded = expand_shorthand_after_var_ast(
             StandardProperty::Border,
             sub_border,
+            sub_border_raw.as_deref(),
             CascadeDirection::Ltr,
             CapabilityMatrix::CURRENT,
         )
@@ -937,7 +943,7 @@ mod parity_with_runtime_css {
         );
         assert_eq!(
             custom_vals.get(&id_c),
-            Some(&CustomPropValue::Valid("20px".to_owned()))
+            Some(&CustomPropValue::Valid(" 20px".to_owned()))
         );
         assert!(cyc_res.is_var_missing_or_invalid("--p3b-cyc-a"));
         assert!(!cyc_res.is_var_missing_or_invalid("--p3b-cyc-c"));
@@ -977,7 +983,7 @@ mod parity_with_runtime_css {
             ResolveError::MissingThemeToken { ref name } if name == "--color-nonexistent"
         ));
         let (dir, won, _) = strict_res
-            .resolve_direction_static(&[], &inherited_root, false, &strict_env, false)
+            .resolve_direction_static(&[], &facts_root, &inherited_root, false, &strict_env, false)
             .expect("resolve_direction_static");
         assert_eq!(dir, CascadeDirection::Ltr);
         assert!(!won);

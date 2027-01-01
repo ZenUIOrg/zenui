@@ -1,19 +1,27 @@
-//! CSS Values & Units Level 4 量纲代数类型推导引擎。
+//! CSS Values & Units Level 4 量纲代数类型推导引擎（纯 AST，零词法/解析器依赖）。
 //!
-//! 为 `value_calc`（`round()` 等数学函数参数维度校验）与 `value_color`（颜色通道维度校验）
-//! 提供唯一权威的维度指数向量代数：精确支持多步乘除单位抵消（如 `10px * (1 / 2px)`、
-//! `(10px * 2deg) / (5deg * 4px)`）、百分比归约提示（`percent_hint`）与动态 `var()` 占位。
+//! 为 `zenui-css-value-parse`（`round()` 等数学函数参数维度校验）与 `zenui-css-ir` /
+//! `zenui-style`（相对颜色通道维度校验）提供唯一权威的维度指数向量代数：精确支持多步乘除
+//! 单位抵消（如 `10px * (1 / 2px)`、`(10px * 2deg) / (5deg * 4px)`）、百分比归约提示
+//! （`percent_hint`）与动态 `var()` 占位。
 
 use crate::value::{CalcExpr, CalcMathArg, Unit};
 
 /// CSS Values 4 数学表达式的基础量纲类别（排除 `<flex>`/`fr` 与未知单位）。
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BaseDim {
+pub enum BaseDim {
+    /// `<length>`
     Length = 0,
+    /// `<angle>`
     Angle = 1,
+    /// `<time>`
     Time = 2,
+    /// `<frequency>`
     Frequency = 3,
+    /// `<resolution>`
     Resolution = 4,
+    /// `<percentage>`
     Percent = 5,
 }
 
@@ -26,7 +34,9 @@ impl BaseDim {
         Self::Resolution,
     ];
 
-    pub(crate) fn from_unit(unit: &Unit) -> Option<Self> {
+    /// 将 CSS 数值单位映射到基础量纲类别（`<flex>` 与未知单位返回 `None`）。
+    #[must_use]
+    pub fn from_unit(unit: &Unit) -> Option<Self> {
         match unit {
             Unit::Deg | Unit::Rad | Unit::Turn | Unit::Grad => Some(Self::Angle),
             Unit::S | Unit::Ms => Some(Self::Time),
@@ -45,18 +55,21 @@ impl BaseDim {
 }
 
 /// 静态推导出的维度指数向量及百分比归约状态。
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DimVec {
+pub struct DimVec {
     /// `[Length, Angle, Time, Frequency, Resolution, Percent]` 各基础量纲的带符号指数。
-    pub(crate) exponents: [i16; 6],
+    pub exponents: [i16; 6],
     /// 百分比归约目标（只可能是非 `Percent` 的 5 个基础量纲之一）。
-    pub(crate) percent_hint: Option<BaseDim>,
+    pub percent_hint: Option<BaseDim>,
     /// 表达式子树是否依赖 `<percentage>`（含已归约与未归约，如 `atan2(10%, 5%)`）。
-    pub(crate) uses_percent: bool,
+    pub uses_percent: bool,
 }
 
 impl DimVec {
-    pub(crate) const fn number() -> Self {
+    /// 构造无量纲 `<number>` 向量。
+    #[must_use]
+    pub const fn number() -> Self {
         Self {
             exponents: [0; 6],
             percent_hint: None,
@@ -64,7 +77,9 @@ impl DimVec {
         }
     }
 
-    pub(crate) const fn unit(dim: BaseDim) -> Self {
+    /// 构造单一基础量纲的 `+1` 次幂向量。
+    #[must_use]
+    pub const fn unit(dim: BaseDim) -> Self {
         let mut exponents = [0; 6];
         exponents[dim as usize] = 1;
         Self {
@@ -75,27 +90,32 @@ impl DimVec {
     }
 
     /// 是否为无量纲 `<number>`（全部基础量纲指数均为 0）。
-    pub(crate) const fn is_number(&self) -> bool {
+    #[must_use]
+    pub const fn is_number(&self) -> bool {
         matches!(self.exponents, [0, 0, 0, 0, 0, 0])
     }
 
     /// 是否为纯 `<length>`（仅 `Length` 指数为 `+1`）。
-    pub(crate) const fn is_length(&self) -> bool {
+    #[must_use]
+    pub const fn is_length(&self) -> bool {
         matches!(self.exponents, [1, 0, 0, 0, 0, 0])
     }
 
     /// 是否为纯 `<percentage>`（仅 `Percent` 指数为 `+1`）。
-    pub(crate) const fn is_percentage(&self) -> bool {
+    #[must_use]
+    pub const fn is_percentage(&self) -> bool {
         matches!(self.exponents, [0, 0, 0, 0, 0, 1])
     }
 
     /// 是否为纯 `<angle>`（仅 `Angle` 指数为 `+1`）。
-    pub(crate) const fn is_angle(&self) -> bool {
+    #[must_use]
+    pub const fn is_angle(&self) -> bool {
         matches!(self.exponents, [0, 1, 0, 0, 0, 0])
     }
 
     /// 是否为 CSS Values 4 合法最终类型：无量纲 `<number>` 或单一基础量纲的 `+1` 次幂。
-    pub(crate) fn is_valid_final(&self) -> bool {
+    #[must_use]
+    pub fn is_valid_final(&self) -> bool {
         let mut non_zero = 0u8;
         for &exp in &self.exponents {
             if exp == 0 {
@@ -109,12 +129,10 @@ impl DimVec {
         non_zero <= 1
     }
 
-    /// CSS Values 4 节点分类合法性不变量：`calc` 节点结果类别不包含 `<time-percentage>`、
-    /// `<frequency-percentage>` 或 `<resolution-percentage>`，任何算术节点归约到单一
-    /// `Time`/`Frequency`/`Resolution` 的 `+1` 次幂且携带 `percent_hint` 时（如 `10s + 5%`、
-    /// `10s * ((10px + 20%) / 1px)`）非法；中间复合量纲（如 `10s * 2px + 5% * 3px`）与已抵消为
-    /// 无量纲 `<number>`（如 `10s / 1% + 5`）合法。
-    pub(crate) const fn is_valid_category(&self) -> bool {
+    /// CSS Values 4 节点分类合法性不变量：拒绝 `<time-percentage>`、`<frequency-percentage>`
+    /// 与 `<resolution-percentage>`，同时允许中间复合量纲与抵消后的无量纲 `<number>`。
+    #[must_use]
+    pub const fn is_valid_category(&self) -> bool {
         if self.percent_hint.is_none() {
             return true;
         }
@@ -132,9 +150,10 @@ impl DimVec {
         self
     }
 
-    /// 将未绑定 `percent_hint` 且携带 `%` 的中间复合量纲（如 `20% / 1px`、`20% * 20% / 1px`）
-    /// 归约为唯一合法最终量纲；已是合法最终量纲时原样返回（不提前为纯 `%` 绑定提示）。
-    pub(crate) fn resolve_to_valid_final(self) -> Option<Self> {
+    /// 将未绑定 `percent_hint` 且携带 `%` 的中间复合量纲归约为唯一合法最终量纲；
+    /// 已是合法最终量纲时原样返回。
+    #[must_use]
+    pub fn resolve_to_valid_final(self) -> Option<Self> {
         if self.is_valid_final() {
             return self.is_valid_category().then_some(self);
         }
@@ -164,8 +183,9 @@ impl DimVec {
 }
 
 /// CSS Values 4 数学表达式的量纲类型结果。
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CalcDimType {
+pub enum CalcDimType {
     /// 含 `var()`，最终量纲延后至 resolve 期展开后确定。
     Dynamic,
     /// 静态推导出的精确量纲指数向量。
@@ -173,14 +193,14 @@ pub(crate) enum CalcDimType {
 }
 
 impl CalcDimType {
-    fn resolve_to_valid_final(self) -> Option<Self> {
+    pub(crate) fn resolve_to_valid_final(self) -> Option<Self> {
         match self {
             Self::Dynamic => Some(Self::Dynamic),
             Self::Concrete(v) => v.resolve_to_valid_final().map(Self::Concrete),
         }
     }
 
-    const fn clear_hint_if_number(self) -> Self {
+    pub(crate) const fn clear_hint_if_number(self) -> Self {
         match self {
             Self::Dynamic => Self::Dynamic,
             Self::Concrete(v) => Self::Concrete(v.clear_hint_if_number()),
@@ -189,7 +209,9 @@ impl CalcDimType {
 }
 
 /// 迭代检测数学表达式子树中是否包含 `var()`，用于放行可展开为多实参的动态数学函数调用。
-pub(crate) fn expr_contains_var(expr: &CalcExpr) -> bool {
+#[doc(hidden)]
+#[must_use]
+pub fn expr_contains_var(expr: &CalcExpr) -> bool {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
         match cur {
@@ -248,8 +270,6 @@ fn align_percent_hints(a: DimVec, b: DimVec) -> Option<(DimVec, DimVec)> {
     }
 }
 
-/// 按 CSS Values 4 加法量纲归约充要条件推导唯一百分比提示维度：
-/// 两侧 `%` 指数不同、仅单一非 `%` 基础量纲指数不同，且该量纲与 `%` 指数之和在两侧相等。
 fn synthesize_percent_hint(a: DimVec, b: DimVec) -> Option<BaseDim> {
     let pct = BaseDim::Percent as usize;
     if a.exponents[pct] == b.exponents[pct] {
@@ -272,9 +292,8 @@ fn synthesize_percent_hint(a: DimVec, b: DimVec) -> Option<BaseDim> {
     .then_some(h)
 }
 
-fn add_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
+pub(crate) fn add_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
     match (a, b) {
-        // 含 `var()` 的加减子表达式在变量展开前可能引入逗号或其它量纲，单调向上保留 `Dynamic`。
         (CalcDimType::Dynamic, _) | (_, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
         (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
             let (mut a, mut b) = align_percent_hints(va, vb)?;
@@ -299,9 +318,8 @@ fn add_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
     }
 }
 
-fn mul_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
+pub(crate) fn mul_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
     match (a, b) {
-        // `var()` 可展开为逆量纲比值（如 `1 / 2px`）抵消另一侧量纲，故保留 `Dynamic`。
         (CalcDimType::Dynamic, _) | (_, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
         (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
             let (a, b) = align_percent_hints(va, vb)?;
@@ -323,7 +341,7 @@ fn mul_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
     }
 }
 
-fn div_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
+pub(crate) fn div_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
     match (a, b) {
         (CalcDimType::Dynamic, _) | (_, CalcDimType::Dynamic) => Some(CalcDimType::Dynamic),
         (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
@@ -346,7 +364,7 @@ fn div_types(a: CalcDimType, b: CalcDimType) -> Option<CalcDimType> {
     }
 }
 
-enum InferOp {
+pub(crate) enum InferOp {
     Add,
     Mul,
     Div,
@@ -367,7 +385,7 @@ enum InferFrame<'a> {
     Apply(InferOp),
 }
 
-fn combine_final_results(items: &[CalcDimType]) -> Option<CalcDimType> {
+pub(crate) fn combine_final_results(items: &[CalcDimType]) -> Option<CalcDimType> {
     let mut iter = items.iter().copied();
     let mut acc = iter.next()?.resolve_to_valid_final()?;
     for item in iter {
@@ -377,7 +395,7 @@ fn combine_final_results(items: &[CalcDimType]) -> Option<CalcDimType> {
     Some(acc.clear_hint_if_number())
 }
 
-fn apply_infer_op(op: InferOp, results: &mut Vec<CalcDimType>) -> Option<()> {
+pub(crate) fn apply_infer_op(op: InferOp, results: &mut Vec<CalcDimType>) -> Option<()> {
     let out = match op {
         InferOp::Add => {
             let b = results.pop()?;
@@ -450,19 +468,12 @@ fn apply_infer_op(op: InferOp, results: &mut Vec<CalcDimType>) -> Option<()> {
                 (CalcDimType::Concrete(va), CalcDimType::Concrete(vb)) => {
                     if va.is_valid_final() && vb.is_valid_final() {
                         if va.is_number() && vb.is_number() {
-                            // CSS Values 4 要求 `atan2(Y, X)` 两侧量纲具有一致类型（与 `pow` 和
-                            // 复合量纲分支对齐）：拒绝冲突的 `percent_hint`（如 `Length` vs `Angle`），
-                            // 放行单侧或同源 `percent_hint`（如 `atan2((10px + 20%) / 1px, 2)`）。
                             align_percent_hints(va, vb)?;
                         } else if va.exponents != vb.exponents || va.percent_hint != vb.percent_hint
                         {
-                            // 两个最终非纯数维度按精确分类匹配：禁止跨参数合成提示（如 `atan2(10px, 5%)`、
-                            // `atan2(10px + 5%, 5px)`）；`Time`/`Frequency`/`Resolution` + `%` 已在
-                            // `DimVec::is_valid_category` 处被拒绝。
                             return None;
                         }
                     } else {
-                        // `atan2(Y, X)` 允许任意可约同构的中间复合量纲（如 `10px * 2px`、`1 / 2px`）。
                         add_types(CalcDimType::Concrete(va), CalcDimType::Concrete(vb))?;
                     }
                     CalcDimType::Concrete(DimVec {
@@ -518,8 +529,6 @@ fn apply_infer_op(op: InferOp, results: &mut Vec<CalcDimType>) -> Option<()> {
                 })
             }
         }
-        // CSS Values 4 要求 `sqrt()` / `exp()` 入参严格为无量纲 `<number>`；
-        // 部分浏览器解析器错误放行 `<percentage>` 或 `<length-percentage>`，此处严格遵循规范拒绝。
         InferOp::NumberOnly => match results.pop()? {
             CalcDimType::Dynamic => CalcDimType::Dynamic,
             CalcDimType::Concrete(v) => {
@@ -560,7 +569,6 @@ fn push_math_fn_frames<'a>(
             }
         }
         "round" => match exprs.as_slice() {
-            // 省略步长参数 `B` 时默认 `B = 1`（无量纲 `<number>`）；含 `var()` 的单参可能展开为多参数或数值，保留 `Dynamic`。
             [a] => {
                 work.push(InferFrame::Apply(InferOp::RoundSingle));
                 work.push(InferFrame::Eval(a));
@@ -572,7 +580,6 @@ fn push_math_fn_frames<'a>(
                 work.push(InferFrame::Eval(a));
                 Some(())
             }
-            // 3 参数 `round(var(--strategy), b, c)` 首参为动态舍入策略，结果维度由 `b`/`c` 决定。
             [CalcExpr::Var { .. }, b, c] => {
                 work.push(InferFrame::Apply(InferOp::CombineFinal(2)));
                 work.push(InferFrame::Eval(c));
@@ -686,7 +693,9 @@ fn push_math_fn_frames<'a>(
 }
 
 /// 按 CSS Values 4 量纲代数迭代推导 `CalcExpr` 的维度类型；类型不兼容或含非法单位时返回 `None`。
-pub(crate) fn infer_calc_dim_type(expr: &CalcExpr) -> Option<CalcDimType> {
+#[doc(hidden)]
+#[must_use]
+pub fn infer_calc_dim_type(expr: &CalcExpr) -> Option<CalcDimType> {
     let mut work = vec![InferFrame::Eval(expr)];
     let mut results = Vec::new();
     while let Some(frame) = work.pop() {

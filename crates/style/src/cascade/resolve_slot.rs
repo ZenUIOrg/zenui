@@ -8,10 +8,6 @@ use std::sync::Arc;
 use zenui_css_ir::value::{CssColor, CssValue, CssWideKeyword};
 
 use super::calc_eval::CalcContext;
-#[cfg(not(feature = "runtime-css"))]
-use super::capability::CapabilityProfile;
-#[cfg(not(feature = "runtime-css"))]
-use super::capability_props::standard_property_status;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
@@ -34,9 +30,10 @@ use super::resolve_reset::{copy_property_from_parent, reset_property_to_initial}
 use super::resolve_var_static::StaticCustomResolver;
 use super::sheet::CascadeKey;
 #[cfg(feature = "runtime-css")]
-use super::shorthand::{ExpandedDecl, expand_shorthand_after_var, serialize_css_value_raw};
+use super::shorthand::expand_shorthand_after_var;
 #[cfg(not(feature = "runtime-css"))]
-use super::shorthand::{ExpandedDecl, expand_shorthand_after_var_ast};
+use super::shorthand::expand_shorthand_after_var_ast;
+use super::shorthand::{ExpandedDecl, serialize_css_value_raw};
 use super::types::CascadeDirection;
 use super::value::{css_value_contains_attr, css_value_contains_var};
 use super::written::{PropertyTrace, SlotEvalOutcome};
@@ -253,24 +250,35 @@ pub(super) fn eval_physical_slot(
                     #[cfg(not(feature = "runtime-css"))]
                     {
                         let _ = raw_var_text;
-                        let is_cur = env.capability.profile() == CapabilityProfile::Current;
-                        let check_static_val = |v: &CssValue| -> bool {
+                        let check_static_val = |v: &CssValue, raw_opt: Option<&str>| -> bool {
+                            let raw_owned;
+                            let raw = match raw_opt {
+                                Some(r) => r,
+                                None => {
+                                    raw_owned = serialize_css_value_raw(v);
+                                    raw_owned.as_str()
+                                }
+                            };
                             !prop.is_rejected_in_full_cascade()
-                                && (!is_cur || standard_property_status(prop).is_supported())
                                 && (matches!(v, CssValue::Wide(_))
                                     || (!css_value_contains_var(v)
                                         && !css_value_contains_attr(v)
-                                        && is_valid_physical_longhand(prop, v, None)))
+                                        && is_valid_physical_longhand(prop, v, Some(raw))))
+                                && env
+                                    .capability
+                                    .check_substituted_property_value(prop, v, raw)
+                                    .is_ok()
                         };
                         if let Some(var_id) = *direct_var_id
-                            && let Some((_theme_raw, theme_val)) =
+                            && let Some((theme_raw, theme_val)) =
                                 custom.lookup_direct_theme_var(var_id)
                         {
-                            check_static_val(theme_val).then_some(Cow::Borrowed(theme_val))
+                            check_static_val(theme_val, Some(theme_raw))
+                                .then_some(Cow::Borrowed(theme_val))
                         } else if let CssValue::Var {
                             name,
                             fallback: Some(fb),
-                            ..
+                            fallback_raw,
                         } = value.as_ref()
                             && !matches!(fb.as_ref(), CssValue::RawTokens(_) | CssValue::Empty)
                             && !css_value_contains_var(fb.as_ref())
@@ -278,13 +286,14 @@ pub(super) fn eval_physical_slot(
                             && custom.is_var_missing_or_invalid(name)
                         {
                             let fb_ref = fb.as_ref();
-                            check_static_val(fb_ref).then_some(Cow::Borrowed(fb_ref))
+                            check_static_val(fb_ref, fallback_raw.as_deref())
+                                .then_some(Cow::Borrowed(fb_ref))
                         } else {
                             let strict_missing = StrictMissing::from_env(env);
                             custom
                                 .substitute_standard_value(value.as_ref(), strict_missing)?
-                                .filter(|v| check_static_val(v))
-                                .map(Cow::Owned)
+                                .filter(|(v, raw)| check_static_val(v, raw.as_deref()))
+                                .map(|(v, _)| Cow::Owned(v))
                         }
                     }
                 } else {
@@ -352,10 +361,11 @@ pub(super) fn eval_physical_slot(
                                 let _ = raw_text;
                                 custom
                                     .substitute_standard_value(value.as_ref(), strict_missing)?
-                                    .and_then(|sub| {
+                                    .and_then(|(sub, sub_raw)| {
                                         expand_shorthand_after_var_ast(
                                             *shorthand,
                                             sub,
+                                            sub_raw.as_deref(),
                                             dir,
                                             env.capability,
                                         )

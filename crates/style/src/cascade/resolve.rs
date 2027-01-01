@@ -674,6 +674,7 @@ fn resolve_layers_core_with_scratch(
     #[cfg(not(feature = "runtime-css"))]
     let (resolved_dir, dir_author_won, dir_trace) = custom_state.resolve_direction_static(
         direction_cands,
+        facts,
         inherited,
         inherited.from_parent || parent_style.is_some(),
         env,
@@ -864,10 +865,7 @@ fn resolve_layers_core_with_scratch(
         used_color_scheme,
         calc: base_calc_ctx,
     };
-    #[cfg(feature = "runtime-css")]
     custom_state.finalize_color_scheme_typed(&base_calc_ctx, &color_ctx_scheme)?;
-    #[cfg(not(feature = "runtime-css"))]
-    let _ = &color_ctx_scheme;
 
     // 阶段 5b：求值 `font-size`（仅绝对单位乘 `text_scale`，且 `%` 基数为父级 `font-size`、`lh` 基数为父级 `line-height`；
     // 若 `font-size` 与含字体/行高相对单位的已注册自定义属性构成循环，环上全部属性与 `font-size` 均回退）。
@@ -1042,10 +1040,7 @@ fn resolve_layers_core_with_scratch(
         used_color_scheme,
         calc: post_fs_calc_ctx,
     };
-    #[cfg(feature = "runtime-css")]
     custom_state.finalize_font_rel_typed(&post_fs_calc_ctx, &color_ctx_post_fs)?;
-    #[cfg(not(feature = "runtime-css"))]
-    let _ = &color_ctx_post_fs;
 
     // 阶段 5b½：求值 `line-height`（`em`/`%` 基于自身 `font-size`，`lh` 基于父级 `line-height`；
     // 检测并打断 `line-height` 与含 `lh` 的已注册属性循环）。
@@ -1185,10 +1180,7 @@ fn resolve_layers_core_with_scratch(
         used_color_scheme,
         calc: elem_calc_ctx,
     };
-    #[cfg(feature = "runtime-css")]
     custom_state.finalize_lh_typed(&elem_calc_ctx, &color_ctx_self_color)?;
-    #[cfg(not(feature = "runtime-css"))]
-    let _ = &color_ctx_self_color;
 
     // 阶段 6a：求值 `color`（`forced-color-adjust` 已在阶段 5a 定稿；`none` 继承父级未强制色，
     // `preserve-parent-color` 继承父级已强制色；自身 `currentColor` 及 `color: inherit|unset` 取父级计算色，

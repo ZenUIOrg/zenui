@@ -10,7 +10,6 @@
 mod lexer_tests;
 mod token_fmt;
 mod value_calc;
-mod value_calc_type;
 mod value_color;
 mod value_color_rel;
 mod value_subst;

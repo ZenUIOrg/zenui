@@ -1024,8 +1024,11 @@ impl ThemeVars {
         self.vars.insert(id, val);
         self.typed_entries.remove(&id);
         if let Some(slot) = theme_var_slot_from_name(name) {
-            self.typed_entries
-                .retain(|_, entry| !entry.deps.contains(slot));
+            for entry in self.typed_entries.values_mut() {
+                if entry.deps.contains(slot) {
+                    entry.reduced = None;
+                }
+            }
         }
         self.revert_fallbacks.remove(&id);
         self.missing_required.remove(name);
@@ -1044,6 +1047,13 @@ impl ThemeVars {
             return Err(DeclInternError::UnknownProperty(name.to_owned()));
         };
         self.vars.insert(id, raw.into());
+        if let Some(slot) = theme_var_slot_from_name(name) {
+            for (&other_id, other_entry) in &mut self.typed_entries {
+                if other_id != id && other_entry.deps.contains(slot) {
+                    other_entry.reduced = None;
+                }
+            }
+        }
         self.typed_entries.insert(id, entry);
         self.revert_fallbacks.remove(&id);
         self.missing_required.remove(name);
@@ -1182,12 +1192,14 @@ impl ThemeVars {
         self.vars.get(&id).map(String::as_str)
     }
 
-    /// 读取纯主题快表中的预归约值（对派生变量返回如 `"10px"` / `"calc(10px * 0.6)"`），未命中类型化表时回退原文。
+    /// 读取纯主题快表中的预归约值（对派生变量返回如 `"10px"` / `"calc(10px * 0.6)"`），未命中类型化表或缓存失效时回退原文。
     #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn reduced_get(&self, id: CustomPropId) -> Option<&str> {
-        if let Some(entry) = self.typed_entries.get(&id) {
-            return Some(entry.reduced_raw.as_str());
+        if let Some(entry) = self.typed_entries.get(&id)
+            && let Some((reduced_raw, _)) = entry.reduced_pair()
+        {
+            return Some(reduced_raw);
         }
         self.vars.get(&id).map(String::as_str)
     }
@@ -1209,10 +1221,14 @@ impl ThemeVars {
                 for (&id, raw) in &self.vars {
                     if let Some(typed) = self.typed_entries.get(&id) {
                         derived_dep_mask = derived_dep_mask.union(typed.deps);
-                        total_bytes = total_bytes.saturating_add(typed.reduced_raw.len());
+                        let Some((reduced_raw, _)) = typed.reduced_pair() else {
+                            is_pure = false;
+                            break;
+                        };
+                        total_bytes = total_bytes.saturating_add(reduced_raw.len());
                         if total_bytes > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES
-                            || typed.reduced_raw.len() > super::resolve::MAX_VAR_EXPANDED_BYTES
-                            || typed.reduced_raw.contains('\0')
+                            || reduced_raw.len() > super::resolve::MAX_VAR_EXPANDED_BYTES
+                            || reduced_raw.contains('\0')
                         {
                             is_pure = false;
                             break;
@@ -1259,17 +1275,21 @@ impl ThemeVars {
                     parsed_values.reserve(self.vars.len());
                 }
                 for (&id, raw) in &self.vars {
-                    if let Some(typed) = self.typed_entries.get(&id) {
+                    if let Some(typed) = self.typed_entries.get(&id)
+                        && let Some((reduced_raw, reduced_val)) = typed.reduced_pair()
+                    {
                         map.insert(
                             id,
-                            super::computed::CustomPropValue::Valid(typed.reduced_raw.clone()),
+                            super::computed::CustomPropValue::Valid(reduced_raw.to_owned()),
                         );
                         #[cfg(feature = "runtime-css")]
                         {
                             let slot = OnceLock::new();
-                            let _ = slot.set(Some(typed.reduced_value.clone()));
+                            let _ = slot.set(Some(reduced_val.clone()));
                             parsed_values.insert(id, slot);
                         }
+                        #[cfg(not(feature = "runtime-css"))]
+                        let _ = reduced_val;
                     } else {
                         map.insert(id, super::computed::CustomPropValue::Valid(raw.clone()));
                         #[cfg(feature = "runtime-css")]

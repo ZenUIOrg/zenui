@@ -24,7 +24,7 @@ fn css_blocks_are_hoisted_into_a_scope_sheet_and_injected_into_every_view() {
         tokens.contains(
             "Sheet :: scope_static_sheet (& [\"card\" , \"footer\"] , & __ZENUI_SCOPE_STATIC , & __ZENUI_SCOPE_CACHE"
         ),
-        "两个块合成一张表，hook 按首次出现去重且发射 ZCS1 编译载荷：{tokens}"
+        "两个块合成一张表，hook 按首次出现去重且发射 StaticSheet 静态 IR：{tokens}"
     );
     let scope_sheet = decode_first_sheet_blob(&expanded);
     assert_eq!(scope_sheet.hooks(), &["card", "footer"]);

@@ -69,6 +69,12 @@ fn typed_inline_decl_constructors_match_parse_single_property_across_all_types()
                     parsed.is_ok(),
                     "ok/err mismatch for color matrix={matrix:?} prop={prop} val={col:?}: typed={typed:?} parsed={parsed:?}"
                 );
+                if prop != "width" {
+                    assert!(
+                        typed.is_ok(),
+                        "color constructor must succeed on `{prop}` for {col:?} under {matrix:?}: {typed:?}"
+                    );
+                }
                 if let (Ok(t), Ok(p)) = (typed, parsed) {
                     assert_eq!(
                         t, p,

@@ -1,13 +1,16 @@
 //! 无解析器轻量静态 CSS 值解析器（供纯静态模式下的 `InlineDecl::parse_single_property`、
 //! `Theme::set_custom_var`、临时自定义属性与关键帧颜色插值共用）。
 //!
-//! 仅接受良构、无 `;`/`{`/`}`/未闭合分组/转义注入的简单 CSS 值（标量、单位、颜色、`rgb()`/`rgba()`、
-//! 简单 `var()`、关键字及空格分隔原子列表）；复杂 CSS 语法严格 fail-closed 返回 `None`。
+//! 仅接受良构、无 `;`/`{`/`}`/未闭合分组/转义注入的静态 CSS 值（标量、单位、颜色、
+//! `rgb`/`hsl`/`oklch`/`color-mix`、`calc`/`min`/`max`/`clamp`、`var()`、常用变换/缓动函数、
+//! 关键字及空格/逗号列表）；超范围或畸形语法严格 fail-closed 返回 `None`。
 
 use zenui_css_ir::value::{
-    CssColor, CssValue, CssWideKeyword, ListSeparator, SystemColor, Unit, lookup_named_color_index,
+    CalcConst, CalcExpr, ColorMixStop, ColorSpace, CssColor, CssValue, CssWideKeyword,
+    HueInterpolationMethod, ListSeparator, SystemColor, Unit, lookup_named_color_index,
     named_color_by_index,
 };
+use zenui_css_ir::value_calc_type::infer_calc_dim_type;
 
 use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId};
 use super::value::MAX_INTERNED_VALUE_BYTES;
@@ -28,8 +31,7 @@ pub(crate) fn is_safe_static_value_syntax(raw: &str) -> bool {
                 i += 1;
                 let mut closed = false;
                 while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        // 简单静态路径拒绝字符串内复杂转义，保持 fail-closed。
+                    if bytes[i] == b'\\' || matches!(bytes[i], b'\n' | b'\r' | 0x0C) {
                         return false;
                     }
                     if bytes[i] == quote {
@@ -68,7 +70,7 @@ pub(crate) fn is_safe_static_value_syntax(raw: &str) -> bool {
     stack.is_empty()
 }
 
-/// 将简单 CSS 值文本解析为 [`CssValue`]（支持单值、颜色、`rgb`/`rgba`、`var()` 与空格分隔列表）。
+/// 将静态 CSS 值文本解析为 [`CssValue`]（支持单值、颜色函数、`calc`/`min`/`max`/`clamp`、`var()` 与空格/逗号列表）。
 pub(crate) fn parse_static_css_value(raw: &str) -> Option<CssValue> {
     let trimmed = raw.trim_ascii();
     if trimmed.is_empty() {
@@ -77,16 +79,45 @@ pub(crate) fn parse_static_css_value(raw: &str) -> Option<CssValue> {
     if !is_safe_static_value_syntax(trimmed) {
         return None;
     }
-    let parts = split_top_level_space(trimmed)?;
+    parse_static_value_depth(trimmed, 0)
+}
+
+fn parse_static_value_depth(trimmed: &str, depth: usize) -> Option<CssValue> {
+    if depth > 12 {
+        return None;
+    }
+    if trimmed.is_empty() {
+        return Some(CssValue::Empty);
+    }
+    let comma_parts = split_top_level_commas(trimmed)?;
+    if comma_parts.len() == 1 {
+        return parse_static_space_list(comma_parts[0], depth);
+    }
+    let mut items = Vec::with_capacity(comma_parts.len());
+    for seg in comma_parts {
+        let seg = seg.trim_ascii();
+        if seg.is_empty() {
+            return None;
+        }
+        items.push(parse_static_space_list(seg, depth)?);
+    }
+    Some(CssValue::List {
+        separator: ListSeparator::Comma,
+        items,
+    })
+}
+
+fn parse_static_space_list(input: &str, depth: usize) -> Option<CssValue> {
+    let parts = split_top_level_space(input.trim_ascii())?;
     if parts.is_empty() {
         return Some(CssValue::Empty);
     }
     if parts.len() == 1 {
-        return parse_static_atom(parts[0], 0);
+        return parse_static_atom(parts[0], depth);
     }
     let mut items = Vec::with_capacity(parts.len());
     for part in parts {
-        items.push(parse_static_atom(part, 0)?);
+        items.push(parse_static_atom(part, depth)?);
     }
     Some(CssValue::List {
         separator: ListSeparator::Space,
@@ -94,7 +125,85 @@ pub(crate) fn parse_static_css_value(raw: &str) -> Option<CssValue> {
     })
 }
 
-/// 按顶层空白切分简单 CSS 原子（保留 `rgb(...)` / `var(...)` / 引号串完整）。
+/// 按顶层（括号深度 0、非引号内）逗号切分切片。
+fn split_top_level_commas(input: &str) -> Option<Vec<&str>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+            }
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.checked_sub(1)?,
+            b',' if depth == 0 => {
+                out.push(&input[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    out.push(&input[start..]);
+    Some(out)
+}
+
+/// 按顶层（括号深度 0、非引号内）单个 `/` 切分（超过 1 个 `/` 返回 `None`）。
+fn split_top_level_slash(input: &str) -> Option<(&str, Option<&str>)> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut slash_pos: Option<usize> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+            }
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.checked_sub(1)?,
+            b'/' if depth == 0 => {
+                if slash_pos.is_some() {
+                    return None;
+                }
+                slash_pos = Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    match slash_pos {
+        Some(pos) => Some((
+            input[..pos].trim_ascii(),
+            Some(input[pos + 1..].trim_ascii()),
+        )),
+        None => Some((input.trim_ascii(), None)),
+    }
+}
+
+/// 按顶层空白切分静态 CSS 原子（保留函数调用与引号串完整，拆分独立 `/` 分隔符）。
 fn split_top_level_space(input: &str) -> Option<Vec<&str>> {
     let bytes = input.as_bytes();
     let mut out = Vec::new();
@@ -128,9 +237,12 @@ fn split_top_level_space(input: &str) -> Option<Vec<&str>> {
             b')' | b']' => {
                 depth = depth.checked_sub(1)?;
             }
-            b',' if depth == 0 => {
-                // 逗号列表交由复杂解析器处理（`rgb()` 内部逗号在 `depth > 0` 内保留）。
-                return None;
+            b',' if depth == 0 => return None,
+            b'/' if depth == 0 => {
+                if let Some(s) = start.take() {
+                    out.push(&input[s..i]);
+                }
+                out.push(&input[i..i + 1]);
             }
             b if b.is_ascii_whitespace() && depth == 0 => {
                 if let Some(s) = start.take() {
@@ -155,7 +267,7 @@ fn split_top_level_space(input: &str) -> Option<Vec<&str>> {
 }
 
 fn parse_static_atom(tok: &str, depth: usize) -> Option<CssValue> {
-    if depth > 8 || tok.is_empty() {
+    if depth > 12 || tok.is_empty() {
         return None;
     }
     if tok == "/" {
@@ -176,19 +288,35 @@ fn parse_static_atom(tok: &str, depth: usize) -> Option<CssValue> {
         let rgba = parse_hex_color(hex)?;
         return Some(CssValue::Color(CssColor::Hex(rgba)));
     }
-    // 函数调用：`var(...)`、`rgb(...)`、`rgba(...)`
+    // 函数调用
     if let Some(open) = tok.find('(')
         && tok.ends_with(')')
     {
         let fname = &tok[..open];
-        let inner = tok[open + 1..tok.len() - 1].trim_ascii();
-        if fname.eq_ignore_ascii_case("var") {
-            return parse_static_var(inner, depth + 1);
+        if !is_plain_css_ident(fname) {
+            return None;
         }
-        if fname.eq_ignore_ascii_case("rgb") || fname.eq_ignore_ascii_case("rgba") {
-            return parse_static_rgb(inner, depth + 1);
+        // 确保 `open` 的配对闭括号恰好位于字符串末尾（拒绝 `rgb(1,2,3)rgb(4,5,6)`）。
+        if !paren_matches_end(tok, open) {
+            return None;
         }
-        return None;
+        let raw_inner = &tok[open + 1..tok.len() - 1];
+        let inner = raw_inner.trim_ascii();
+        let lower = fname.to_ascii_lowercase();
+        return match lower.as_str() {
+            "var" => parse_static_var(raw_inner, depth + 1),
+            "rgb" | "rgba" => parse_static_rgb(inner, depth + 1),
+            "hsl" | "hsla" => parse_static_hsl(inner, depth + 1),
+            "oklch" => parse_static_oklch(inner, depth + 1),
+            "color-mix" => parse_static_color_mix(inner, depth + 1),
+            "calc" | "min" | "max" | "clamp" => parse_static_calc_fn(&lower, inner, depth + 1),
+            "url" => parse_static_url_fn(inner),
+            "attr" => parse_static_attr_fn(inner, depth + 1),
+            other if !zenui_css_ir::value::is_css_math_fn_name(other) => {
+                parse_static_generic_fn(other, inner, depth + 1)
+            }
+            _ => None,
+        };
     }
     // CSS-wide 关键字
     if tok.eq_ignore_ascii_case("initial") {
@@ -210,7 +338,8 @@ fn parse_static_atom(tok: &str, depth: usize) -> Option<CssValue> {
     if let Some(v) = parse_static_number_or_dim(tok) {
         return Some(v);
     }
-    // 颜色关键字（`currentColor`、标准命名色、非废弃系统色）
+    // 颜色关键字（保留原始拼写以供 `extract_ident_text` 在 `font: menu` / `transition-property: background` 还原；
+    // 废弃系统色在颜色属性上由 `capability_color::is_color_value` 单源拒绝）
     if tok.eq_ignore_ascii_case("currentcolor") {
         let raw = (tok != "currentcolor").then(|| Box::<str>::from(tok));
         return Some(CssValue::Color(CssColor::CurrentColor(raw)));
@@ -222,17 +351,44 @@ fn parse_static_atom(tok: &str, depth: usize) -> Option<CssValue> {
         return Some(CssValue::Color(CssColor::Named { name, rgba, raw }));
     }
     if let Some(sys) = SystemColor::from_css(tok) {
-        let raw = Some(Box::<str>::from(tok));
-        if sys.is_deprecated_css_name(raw.as_deref()) {
-            return None;
-        }
+        let raw = (tok != sys.canonical_lower()).then(|| Box::<str>::from(tok));
         return Some(CssValue::Color(CssColor::System { color: sys, raw }));
     }
-    // 常规 CSS 标识符（ASCII 字母/数字/`-`/`_`，不能以数字开头）
+    // 常规 CSS 标识符
     if is_plain_css_ident(tok) {
         return Some(CssValue::Ident(tok.to_owned()));
     }
     None
+}
+
+fn paren_matches_end(tok: &str, open: usize) -> bool {
+    let bytes = tok.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return false;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1 == bytes.len();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_plain_css_ident(s: &str) -> bool {
@@ -249,6 +405,42 @@ fn is_plain_css_ident(s: &str) -> bool {
         && bytes
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_supported_other_unit(lower: &str) -> bool {
+    matches!(
+        lower,
+        "cm" | "mm"
+            | "q"
+            | "in"
+            | "pc"
+            | "rex"
+            | "rch"
+            | "rcap"
+            | "ric"
+            | "vmin"
+            | "vmax"
+            | "vb"
+            | "vi"
+            | "svi"
+            | "svb"
+            | "svmin"
+            | "svmax"
+            | "lvi"
+            | "lvb"
+            | "lvmin"
+            | "lvmax"
+            | "dvi"
+            | "dvb"
+            | "dvmin"
+            | "dvmax"
+            | "dpi"
+            | "dpcm"
+            | "dppx"
+            | "x"
+            | "hz"
+            | "khz"
+    )
 }
 
 fn parse_static_number_or_dim(tok: &str) -> Option<CssValue> {
@@ -302,7 +494,7 @@ fn parse_static_number_or_dim(tok: &str) -> Option<CssValue> {
     }
     let lower = suffix.to_ascii_lowercase();
     let unit = Unit::from_css(&lower);
-    if matches!(unit, Unit::Other(_)) {
+    if matches!(unit, Unit::Other(_)) && !is_supported_other_unit(&lower) {
         return None;
     }
     Some(CssValue::Dimension { value: num, unit })
@@ -339,12 +531,15 @@ fn parse_hex_color(hex: &str) -> Option<[u8; 4]> {
 }
 
 fn parse_static_var(inner: &str, depth: usize) -> Option<CssValue> {
-    let (name_raw, fb_opt) = match inner.find(',') {
-        Some(idx) => (
-            inner[..idx].trim_ascii(),
-            Some(inner[idx + 1..].trim_ascii()),
-        ),
-        None => (inner.trim_ascii(), None),
+    let comma_pos = split_top_level_commas(inner)?;
+    let (name_raw, fb_opt) = if comma_pos.len() == 1 {
+        (inner.trim_ascii(), None)
+    } else {
+        let first_len = comma_pos[0].len();
+        (
+            inner[..first_len].trim_ascii(),
+            Some(&inner[first_len + 1..]),
+        )
     };
     if !PropertyId::is_valid_custom_name(name_raw)
         || name_raw.len() > MAX_INTERNED_NAME_BYTES
@@ -356,22 +551,14 @@ fn parse_static_var(inner: &str, depth: usize) -> Option<CssValue> {
     }
     let (fallback, fallback_raw) = match fb_opt {
         None => (None, None),
-        Some("") => (Some(Box::new(CssValue::Empty)), Some(String::new())),
         Some(fb) => {
-            let parts = split_top_level_space(fb)?;
-            let val = if parts.len() == 1 {
-                parse_static_atom(parts[0], depth)?
+            let fb_trimmed = fb.trim_ascii();
+            if fb_trimmed.is_empty() {
+                (Some(Box::new(CssValue::Empty)), Some(fb.to_owned()))
             } else {
-                let mut items = Vec::with_capacity(parts.len());
-                for p in parts {
-                    items.push(parse_static_atom(p, depth)?);
-                }
-                CssValue::List {
-                    separator: ListSeparator::Space,
-                    items,
-                }
-            };
-            (Some(Box::new(val)), Some(fb.to_owned()))
+                let val = parse_static_value_depth(fb_trimmed, depth)?;
+                (Some(Box::new(val)), Some(fb.to_owned()))
+            }
         }
     };
     Some(CssValue::Var {
@@ -381,20 +568,38 @@ fn parse_static_var(inner: &str, depth: usize) -> Option<CssValue> {
     })
 }
 
+fn is_none_ident(v: &CssValue) -> bool {
+    matches!(v, CssValue::Ident(s) if s.eq_ignore_ascii_case("none"))
+}
+
 fn parse_static_rgb(inner: &str, depth: usize) -> Option<CssValue> {
-    if inner.contains(',') {
-        let parts: Vec<&str> = inner.split(',').map(str::trim_ascii).collect();
-        if parts.len() != 3 && parts.len() != 4 {
-            return None;
-        }
-        let r = parse_static_atom(parts[0], depth)?;
-        let g = parse_static_atom(parts[1], depth)?;
-        let b = parse_static_atom(parts[2], depth)?;
+    let parts = split_top_level_commas(inner)?;
+    if parts.len() == 3 || parts.len() == 4 {
+        let r = parse_static_atom(parts[0].trim_ascii(), depth)?;
+        let g = parse_static_atom(parts[1].trim_ascii(), depth)?;
+        let b = parse_static_atom(parts[2].trim_ascii(), depth)?;
         let alpha = if parts.len() == 4 {
-            Some(Box::new(parse_static_atom(parts[3], depth)?))
+            let a = parse_static_atom(parts[3].trim_ascii(), depth)?;
+            if is_none_ident(&a) {
+                return None;
+            }
+            Some(Box::new(a))
         } else {
             None
         };
+        // CSS Color 4 传统逗号语法：禁止 `none`，且 R/G/B 禁止混用数字与百分比。
+        if is_none_ident(&r) || is_none_ident(&g) || is_none_ident(&b) {
+            return None;
+        }
+        let any_num = [&r, &g, &b]
+            .iter()
+            .any(|c| matches!(c, CssValue::Number(_)));
+        let any_pct = [&r, &g, &b]
+            .iter()
+            .any(|c| matches!(c, CssValue::Percentage(_)));
+        if any_num && any_pct {
+            return None;
+        }
         return Some(CssValue::Color(CssColor::Rgb {
             r: Box::new(r),
             g: Box::new(g),
@@ -402,11 +607,11 @@ fn parse_static_rgb(inner: &str, depth: usize) -> Option<CssValue> {
             alpha,
         }));
     }
-    let (rgb_part, alpha_part) = match inner.split_once('/') {
-        Some((l, r)) => (l.trim_ascii(), Some(r.trim_ascii())),
-        None => (inner, None),
-    };
-    let chans: Vec<&str> = rgb_part.split_ascii_whitespace().collect();
+    if parts.len() != 1 {
+        return None;
+    }
+    let (rgb_part, alpha_part) = split_top_level_slash(inner)?;
+    let chans = split_top_level_space(rgb_part)?;
     if chans.len() != 3 {
         return None;
     }
@@ -425,6 +630,552 @@ fn parse_static_rgb(inner: &str, depth: usize) -> Option<CssValue> {
     }))
 }
 
+fn parse_static_hsl(inner: &str, depth: usize) -> Option<CssValue> {
+    let parts = split_top_level_commas(inner)?;
+    if parts.len() == 3 || parts.len() == 4 {
+        let h = parse_static_atom(parts[0].trim_ascii(), depth)?;
+        let s = parse_static_atom(parts[1].trim_ascii(), depth)?;
+        let l = parse_static_atom(parts[2].trim_ascii(), depth)?;
+        let alpha = if parts.len() == 4 {
+            let a = parse_static_atom(parts[3].trim_ascii(), depth)?;
+            if is_none_ident(&a) {
+                return None;
+            }
+            Some(Box::new(a))
+        } else {
+            None
+        };
+        if is_none_ident(&h) || is_none_ident(&s) || is_none_ident(&l) {
+            return None;
+        }
+        return Some(CssValue::Color(CssColor::Hsl {
+            h: Box::new(h),
+            s: Box::new(s),
+            l: Box::new(l),
+            alpha,
+            legacy_comma: true,
+        }));
+    }
+    if parts.len() != 1 {
+        return None;
+    }
+    let (hsl_part, alpha_part) = split_top_level_slash(inner)?;
+    let chans = split_top_level_space(hsl_part)?;
+    if chans.len() != 3 {
+        return None;
+    }
+    let h = parse_static_atom(chans[0], depth)?;
+    let s = parse_static_atom(chans[1], depth)?;
+    let l = parse_static_atom(chans[2], depth)?;
+    let alpha = match alpha_part {
+        Some(a) => Some(Box::new(parse_static_atom(a, depth)?)),
+        None => None,
+    };
+    Some(CssValue::Color(CssColor::Hsl {
+        h: Box::new(h),
+        s: Box::new(s),
+        l: Box::new(l),
+        alpha,
+        legacy_comma: false,
+    }))
+}
+
+fn parse_static_oklch(inner: &str, depth: usize) -> Option<CssValue> {
+    if split_top_level_commas(inner)?.len() != 1 {
+        return None;
+    }
+    let (chans_part, alpha_part) = split_top_level_slash(inner)?;
+    let chans = split_top_level_space(chans_part)?;
+    if chans.len() != 3 {
+        return None;
+    }
+    let l = parse_static_atom(chans[0], depth)?;
+    let c = parse_static_atom(chans[1], depth)?;
+    let h = parse_static_atom(chans[2], depth)?;
+    let alpha = match alpha_part {
+        Some(a) => Some(Box::new(parse_static_atom(a, depth)?)),
+        None => None,
+    };
+    Some(CssValue::Color(CssColor::Oklch {
+        l: Box::new(l),
+        c: Box::new(c),
+        h: Box::new(h),
+        alpha,
+    }))
+}
+
+fn parse_static_color_mix(inner: &str, depth: usize) -> Option<CssValue> {
+    let parts = split_top_level_commas(inner)?;
+    if parts.len() != 3 {
+        return None;
+    }
+    let head = split_top_level_space(parts[0].trim_ascii())?;
+    if head.len() < 2 || !head[0].eq_ignore_ascii_case("in") {
+        return None;
+    }
+    let space = ColorSpace::from_css(head[1])?;
+    let hue_method = match head.len() {
+        2 => None,
+        4 if head[3].eq_ignore_ascii_case("hue") && space.is_polar() => {
+            Some(HueInterpolationMethod::from_css(head[2])?)
+        }
+        _ => return None,
+    };
+    let parse_stop = |seg: &str| -> Option<ColorMixStop> {
+        let items = split_top_level_space(seg.trim_ascii())?;
+        match items.as_slice() {
+            [a] => Some(ColorMixStop {
+                color: parse_static_atom(a, depth)?,
+                percentage: None,
+            }),
+            [a, b] => {
+                let va = parse_static_atom(a, depth)?;
+                let vb = parse_static_atom(b, depth)?;
+                if matches!(vb, CssValue::Percentage(_) | CssValue::Calc(_)) {
+                    Some(ColorMixStop {
+                        color: va,
+                        percentage: Some(vb),
+                    })
+                } else if matches!(va, CssValue::Percentage(_) | CssValue::Calc(_)) {
+                    Some(ColorMixStop {
+                        color: vb,
+                        percentage: Some(va),
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let left = parse_stop(parts[1])?;
+    let right = parse_stop(parts[2])?;
+    Some(CssValue::Color(CssColor::ColorMix {
+        space,
+        hue_method,
+        left: Box::new(left),
+        right: Box::new(right),
+    }))
+}
+
+fn parse_static_url_fn(inner: &str) -> Option<CssValue> {
+    if inner.is_empty() {
+        return Some(CssValue::Function {
+            name: "url".to_owned(),
+            args: vec![CssValue::String(String::new())],
+        });
+    }
+    if (inner.starts_with('"') && inner.ends_with('"')
+        || inner.starts_with('\'') && inner.ends_with('\''))
+        && inner.len() >= 2
+    {
+        let s = &inner[1..inner.len() - 1];
+        if s.contains('\\') || s.contains(inner.as_bytes()[0] as char) {
+            return None;
+        }
+        return Some(CssValue::Function {
+            name: "url".to_owned(),
+            args: vec![CssValue::String(s.to_owned())],
+        });
+    }
+    if inner
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'(' | b')'))
+    {
+        return None;
+    }
+    Some(CssValue::Function {
+        name: "url".to_owned(),
+        args: vec![CssValue::String(inner.to_owned())],
+    })
+}
+
+fn parse_static_attr_fn(inner: &str, depth: usize) -> Option<CssValue> {
+    if depth > 12 || inner.is_empty() {
+        return None;
+    }
+    let parts = split_top_level_commas(inner)?;
+    if parts.is_empty() || parts.len() > 2 {
+        return None;
+    }
+    let hdr_parts = split_top_level_space(parts[0].trim_ascii())?;
+    if hdr_parts.is_empty() || hdr_parts.len() > 2 || !is_plain_css_ident(hdr_parts[0]) {
+        return None;
+    }
+    let name_val = CssValue::Ident(hdr_parts[0].to_owned());
+    let header_val = if hdr_parts.len() == 1 {
+        name_val
+    } else {
+        let ty_tok = hdr_parts[1];
+        let ty_val = if ty_tok == "%" {
+            CssValue::Delim('%')
+        } else if let Some(open) = ty_tok.find('(')
+            && ty_tok.ends_with(')')
+            && ty_tok[..open].eq_ignore_ascii_case("type")
+            && paren_matches_end(ty_tok, open)
+        {
+            let syn_raw = ty_tok[open + 1..ty_tok.len() - 1].trim_ascii();
+            if syn_raw.is_empty() {
+                return None;
+            }
+            let syn_val = parse_static_attr_type_tokens(syn_raw)?;
+            CssValue::Function {
+                name: "type".to_owned(),
+                args: vec![syn_val],
+            }
+        } else if is_plain_css_ident(ty_tok) {
+            CssValue::Ident(ty_tok.to_owned())
+        } else {
+            return None;
+        };
+        CssValue::List {
+            separator: ListSeparator::Space,
+            items: vec![name_val, ty_val],
+        }
+    };
+    let mut args = Vec::with_capacity(parts.len());
+    args.push(header_val);
+    if let Some(fb) = parts.get(1) {
+        let fb_trimmed = fb.trim_ascii();
+        if fb_trimmed.is_empty() {
+            args.push(CssValue::Empty);
+        } else {
+            args.push(parse_static_value_depth(fb_trimmed, depth + 1)?);
+        }
+    }
+    Some(CssValue::Function {
+        name: "attr".to_owned(),
+        args,
+    })
+}
+
+fn parse_static_attr_type_tokens(syn: &str) -> Option<CssValue> {
+    let bytes = syn.as_bytes();
+    let mut items = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'<' | b'>' | b'|' | b'*' | b'+' | b'#') {
+            items.push(CssValue::Delim(b as char));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+        {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        items.push(CssValue::Ident(syn[start..i].to_owned()));
+    }
+    match items.len() {
+        0 => None,
+        1 => items.pop(),
+        _ => Some(CssValue::List {
+            separator: ListSeparator::Space,
+            items,
+        }),
+    }
+}
+
+fn parse_static_generic_fn(lower: &str, inner: &str, depth: usize) -> Option<CssValue> {
+    if inner.is_empty() {
+        return Some(CssValue::Function {
+            name: lower.to_owned(),
+            args: Vec::new(),
+        });
+    }
+    let parts = split_top_level_commas(inner)?;
+    let mut args = Vec::with_capacity(parts.len());
+    for seg in parts {
+        let seg = seg.trim_ascii();
+        if seg.is_empty() {
+            return None;
+        }
+        args.push(parse_static_space_list(seg, depth)?);
+    }
+    Some(CssValue::Function {
+        name: lower.to_owned(),
+        args,
+    })
+}
+
+fn parse_static_calc_fn(lower: &str, inner: &str, depth: usize) -> Option<CssValue> {
+    let expr = parse_static_calc_fn_expr(lower, inner, depth)?;
+    infer_calc_dim_type(&expr)?;
+    Some(CssValue::Calc(expr))
+}
+
+fn parse_static_calc_fn_expr(lower: &str, inner: &str, depth: usize) -> Option<CalcExpr> {
+    if depth > 12 || inner.is_empty() {
+        return None;
+    }
+    match lower {
+        "calc" => {
+            if split_top_level_commas(inner)?.len() != 1 {
+                return None;
+            }
+            parse_static_calc_sum(inner, depth)
+        }
+        "min" | "max" => {
+            let parts = split_top_level_commas(inner)?;
+            if parts.is_empty() {
+                return None;
+            }
+            let mut items = Vec::with_capacity(parts.len());
+            for seg in parts {
+                items.push(parse_static_calc_sum(seg.trim_ascii(), depth)?);
+            }
+            if lower == "min" {
+                Some(CalcExpr::Min(items))
+            } else {
+                Some(CalcExpr::Max(items))
+            }
+        }
+        "clamp" => {
+            let parts = split_top_level_commas(inner)?;
+            if parts.len() != 3 {
+                return None;
+            }
+            Some(CalcExpr::Clamp(
+                Box::new(parse_static_calc_sum(parts[0].trim_ascii(), depth)?),
+                Box::new(parse_static_calc_sum(parts[1].trim_ascii(), depth)?),
+                Box::new(parse_static_calc_sum(parts[2].trim_ascii(), depth)?),
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StaticCalcTok<'a> {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Atom(&'a str),
+}
+
+fn tokenize_static_calc<'a>(input: &'a str) -> Option<Vec<StaticCalcTok<'a>>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'*' => {
+                out.push(StaticCalcTok::Mul);
+                i += 1;
+            }
+            b'/' => {
+                out.push(StaticCalcTok::Div);
+                i += 1;
+            }
+            b'+' | b'-'
+                if i > 0
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1].is_ascii_whitespace() =>
+            {
+                out.push(if bytes[i] == b'+' {
+                    StaticCalcTok::Add
+                } else {
+                    StaticCalcTok::Sub
+                });
+                i += 1;
+            }
+            b'(' => {
+                let start = i;
+                let mut depth = 1usize;
+                i += 1;
+                while i < bytes.len() && depth > 0 {
+                    match bytes[i] {
+                        b'"' | b'\'' => {
+                            let q = bytes[i];
+                            i += 1;
+                            while i < bytes.len() && bytes[i] != q {
+                                i += 1;
+                            }
+                            if i >= bytes.len() {
+                                return None;
+                            }
+                        }
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+                out.push(StaticCalcTok::Atom(&input[start..i]));
+            }
+            _ => {
+                let start = i;
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if depth == 0 && (b.is_ascii_whitespace() || matches!(b, b'*' | b'/' | b')')) {
+                        break;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        let q = b;
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != q {
+                            i += 1;
+                        }
+                        if i >= bytes.len() {
+                            return None;
+                        }
+                    } else if b == b'(' {
+                        depth += 1;
+                    } else if b == b')' {
+                        depth = depth.checked_sub(1)?;
+                    }
+                    i += 1;
+                }
+                if depth != 0 || i == start {
+                    return None;
+                }
+                out.push(StaticCalcTok::Atom(&input[start..i]));
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_static_calc_sum(input: &str, depth: usize) -> Option<CalcExpr> {
+    if depth > 12 {
+        return None;
+    }
+    let toks = tokenize_static_calc(input)?;
+    let mut pos = 0usize;
+    let expr = parse_calc_sum_toks(&toks, &mut pos, depth)?;
+    (pos == toks.len()).then_some(expr)
+}
+
+fn parse_calc_sum_toks(
+    toks: &[StaticCalcTok<'_>],
+    pos: &mut usize,
+    depth: usize,
+) -> Option<CalcExpr> {
+    let mut lhs = parse_calc_prod_toks(toks, pos, depth)?;
+    while let Some(tok) = toks.get(*pos).copied() {
+        match tok {
+            StaticCalcTok::Add => {
+                *pos += 1;
+                let rhs = parse_calc_prod_toks(toks, pos, depth)?;
+                lhs = CalcExpr::Add(Box::new(lhs), Box::new(rhs));
+            }
+            StaticCalcTok::Sub => {
+                *pos += 1;
+                let rhs = parse_calc_prod_toks(toks, pos, depth)?;
+                lhs = CalcExpr::Sub(Box::new(lhs), Box::new(rhs));
+            }
+            _ => break,
+        }
+    }
+    Some(lhs)
+}
+
+fn parse_calc_prod_toks(
+    toks: &[StaticCalcTok<'_>],
+    pos: &mut usize,
+    depth: usize,
+) -> Option<CalcExpr> {
+    let mut lhs = parse_calc_atom_tok(toks, pos, depth)?;
+    while let Some(tok) = toks.get(*pos).copied() {
+        match tok {
+            StaticCalcTok::Mul => {
+                *pos += 1;
+                let rhs = parse_calc_atom_tok(toks, pos, depth)?;
+                lhs = CalcExpr::Mul(Box::new(lhs), Box::new(rhs));
+            }
+            StaticCalcTok::Div => {
+                *pos += 1;
+                let rhs = parse_calc_atom_tok(toks, pos, depth)?;
+                lhs = CalcExpr::Div(Box::new(lhs), Box::new(rhs));
+            }
+            _ => break,
+        }
+    }
+    Some(lhs)
+}
+
+fn parse_calc_atom_tok(
+    toks: &[StaticCalcTok<'_>],
+    pos: &mut usize,
+    depth: usize,
+) -> Option<CalcExpr> {
+    let StaticCalcTok::Atom(raw) = *toks.get(*pos)? else {
+        return None;
+    };
+    *pos += 1;
+    if raw.starts_with('(') && raw.ends_with(')') && raw.len() >= 2 {
+        return parse_static_calc_sum(raw[1..raw.len() - 1].trim_ascii(), depth + 1);
+    }
+    if let Some(open) = raw.find('(')
+        && raw.ends_with(')')
+        && paren_matches_end(raw, open)
+    {
+        let fname = raw[..open].to_ascii_lowercase();
+        let raw_inner = &raw[open + 1..raw.len() - 1];
+        let inner = raw_inner.trim_ascii();
+        if fname == "var" {
+            let parsed_var = parse_static_var(raw_inner, depth + 1)?;
+            let CssValue::Var {
+                ref name,
+                ref fallback,
+                ref fallback_raw,
+            } = parsed_var
+            else {
+                return None;
+            };
+            return Some(CalcExpr::Var {
+                name: name.clone(),
+                fallback: fallback.clone(),
+                fallback_raw: fallback_raw.clone(),
+            });
+        }
+        return parse_static_calc_fn_expr(&fname, inner, depth + 1);
+    }
+    if raw.eq_ignore_ascii_case("pi") {
+        return Some(CalcExpr::Const(CalcConst::Pi));
+    }
+    if raw.eq_ignore_ascii_case("e") {
+        return Some(CalcExpr::Const(CalcConst::E));
+    }
+    if raw.eq_ignore_ascii_case("infinity") {
+        return Some(CalcExpr::Const(CalcConst::Infinity));
+    }
+    if raw.eq_ignore_ascii_case("-infinity") {
+        return Some(CalcExpr::Const(CalcConst::NegInfinity));
+    }
+    if raw.eq_ignore_ascii_case("nan") {
+        return Some(CalcExpr::Const(CalcConst::NaN));
+    }
+    match parse_static_number_or_dim(raw)? {
+        CssValue::Number(v) => Some(CalcExpr::Number(v)),
+        CssValue::Percentage(v) => Some(CalcExpr::Percentage(v)),
+        CssValue::Dimension { value, ref unit } => Some(CalcExpr::Dimension {
+            value,
+            unit: unit.clone(),
+        }),
+        _ => None,
+    }
+}
+
 /// 轻量报价感知逗号切分器，供 `FontFamilyId` 字体族解析脱离 `zenui-css-value-parse`。
 pub(crate) fn parse_static_font_family_items(raw: &str) -> Vec<(String, bool)> {
     let bytes = raw.as_bytes();
@@ -438,7 +1189,7 @@ pub(crate) fn parse_static_font_family_items(raw: &str) -> Vec<(String, bool)> {
             i += 1;
             while i < bytes.len() {
                 if bytes[i] == b'\\' {
-                    i += 2;
+                    i = (i + 2).min(bytes.len());
                     continue;
                 }
                 if bytes[i] == q {
@@ -474,177 +1225,13 @@ pub(crate) fn parse_static_font_family_items(raw: &str) -> Vec<(String, bool)> {
     out
 }
 
-/// 纯静态模式下的单属性 `property: value` 声明构造（零 `zenui-css-value-parse`）。
-///
-/// 严格 fail-closed：拒绝非法属性名、顶层 `;`、`{`/`}`、`!important`、未闭合分组、注释与复杂表达式。
-#[cfg(not(feature = "runtime-css"))]
-pub(crate) fn parse_static_single_property(
-    property: &str,
-    value: &str,
-    matrix: super::capability::CapabilityMatrix,
-) -> Result<Vec<super::value::Decl>, super::sheet::SheetParseError> {
-    use super::capability::{
-        CapabilityError, CapabilityProfile, CapabilityStatus, RuleTargetContext, cap_hint,
-        cap_reason,
-    };
-    use super::capability_resolve::check_standard_decl_parts_for_current;
-    use super::decl_validate::is_valid_full_cascade_decl;
-    use super::property::{InternCapacityError, StandardProperty};
-    use super::sheet::SheetParseError;
-    use super::value::{
-        CascadeSystemColor, CascadeWideKeyword, CompactColor, CompactUnit, Decl, DeclInternError,
-        F32Bits, NamedColorId, StagedBlobPoolEntry, Value,
-    };
-    use super::value_helpers::needs_raw_lexeme_preservation;
-
-    let trimmed_prop = property.trim();
-    if trimmed_prop.is_empty() || trimmed_prop != property {
-        return Err(SheetParseError::Parse(format!(
-            "invalid CSS property name `{property}`"
-        )));
-    }
-    let prop_bytes = trimmed_prop.as_bytes();
-    let valid_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80;
-    let valid_prop_ident = prop_bytes.iter().all(|&b| valid_ident_byte(b))
-        && !prop_bytes[0].is_ascii_digit()
-        && !(prop_bytes[0] == b'-' && (prop_bytes.len() == 1 || prop_bytes[1].is_ascii_digit()))
-        && trimmed_prop != "--";
-    if !valid_prop_ident {
-        return Err(SheetParseError::Parse(format!(
-            "invalid CSS property name `{property}`"
-        )));
-    }
-
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !is_safe_static_value_syntax(trimmed) {
-        return Err(SheetParseError::Parse(
-            "single-property CSS value contains disallowed syntax or unbalanced delimiters"
-                .to_owned(),
-        ));
-    }
-
-    let is_full = matrix.profile() == CapabilityProfile::FullCascade;
-    if PropertyId::is_valid_custom_name(trimmed_prop) {
-        if trimmed_prop.len() > MAX_INTERNED_NAME_BYTES {
-            return Err(SheetParseError::Intern(DeclInternError::PropertyCapacity(
-                InternCapacityError,
-            )));
-        }
-        let ast = parse_static_css_value(trimmed).ok_or(SheetParseError::UnsupportedInput(
-            "complex dynamic custom property value requires the `runtime-css` feature",
-        ))?;
-        if let CssValue::Wide(kw) = ast {
-            let (ids, _, _) = Decl::commit_decoded_blob_tables(&[trimmed_prop], Vec::new(), &[])?;
-            return Ok(vec![Decl::new(
-                PropertyId::Custom(ids[0]),
-                Value::Wide(CascadeWideKeyword::from_css(kw)),
-                false,
-            )]);
-        }
-        let staged = StagedBlobPoolEntry::prepare_custom(ast, trimmed, trimmed)?;
-        let (ids, pool_ids, _) =
-            Decl::commit_decoded_blob_tables(&[trimmed_prop], vec![staged], &[])?;
-        return Ok(vec![Decl::new(
-            PropertyId::Custom(ids[0]),
-            Value::CustomRaw(pool_ids[0]),
-            false,
-        )]);
-    }
-
-    let lower = if trimmed_prop.bytes().any(|b| b.is_ascii_uppercase()) {
-        std::borrow::Cow::Owned(trimmed_prop.to_ascii_lowercase())
-    } else {
-        std::borrow::Cow::Borrowed(trimmed_prop)
-    };
-    let Some(std_prop) = StandardProperty::from_css_name(lower.as_ref()) else {
-        if is_full {
-            return Ok(Vec::new());
-        }
-        return Err(SheetParseError::Capability(CapabilityError::new(
-            trimmed_prop,
-            CapabilityStatus::Unsupported {
-                reason: cap_reason!("unknown CSS property"),
-                suggestion: cap_hint!("check the property spelling or use a `--custom` property"),
-            },
-        )));
-    };
-
-    let ast = parse_static_css_value(trimmed).ok_or(SheetParseError::UnsupportedInput(
-        "complex dynamic CSS single-property value requires the `runtime-css` feature",
-    ))?;
-    if is_full {
-        if !is_valid_full_cascade_decl(std_prop, &ast, Some(trimmed)) {
-            return Ok(Vec::new());
-        }
-    } else {
-        // 单源 ADR-0086 Tier-A（CURRENT）属性与值校验，与 runtime-css 严格等价。
-        check_standard_decl_parts_for_current(
-            std_prop,
-            &ast,
-            Some(trimmed),
-            RuleTargetContext::INLINE,
-        )?;
-    }
-
-    let preserve_raw = needs_raw_lexeme_preservation(std_prop, trimmed);
-    let inline_val = if preserve_raw {
-        None
-    } else {
-        match &ast {
-            CssValue::Empty => Some(Value::Empty),
-            CssValue::Wide(kw) => Some(Value::Wide(CascadeWideKeyword::from_css(*kw))),
-            CssValue::Number(v) if v.is_finite() => F32Bits::from_f64_exact(*v).map(Value::Number),
-            CssValue::Percentage(v) if v.is_finite() => {
-                F32Bits::from_f64_exact(*v).map(Value::Percentage)
-            }
-            CssValue::Dimension { value: v, unit } if v.is_finite() => CompactUnit::from_css(unit)
-                .zip(F32Bits::from_f64_exact(*v))
-                .map(|(u, b)| Value::Dimension(b, u)),
-            CssValue::Color(CssColor::Hex(rgba)) => Some(Value::Color(CompactColor::Srgba(*rgba))),
-            CssValue::Color(CssColor::Named {
-                name, raw: None, ..
-            }) => NamedColorId::from_name(name).map(|id| Value::Color(CompactColor::Named(id))),
-            CssValue::Color(CssColor::CurrentColor(None)) => {
-                Some(Value::Color(CompactColor::CurrentColor))
-            }
-            CssValue::Color(CssColor::System { color, raw: None }) => Some(Value::Color(
-                CompactColor::System(CascadeSystemColor::from_css(*color)),
-            )),
-            _ => None,
-        }
-    };
-    let val = if let Some(v) = inline_val {
-        v
-    } else {
-        let tag_is_var = matches!(ast, CssValue::Var { .. });
-        let tag_is_ident = matches!(ast, CssValue::Ident(_));
-        let raw_opt = (preserve_raw
-            || super::value::css_value_contains_var(&ast)
-            || super::value::css_value_contains_attr(&ast))
-        .then_some(trimmed);
-        let staged = StagedBlobPoolEntry::prepare_css(ast, raw_opt)?;
-        let (_, pool_ids, _) = Decl::commit_decoded_blob_tables(&[], vec![staged], &[])?;
-        if tag_is_var {
-            Value::Var(pool_ids[0])
-        } else if tag_is_ident {
-            Value::Ident(pool_ids[0])
-        } else {
-            Value::Complex(pool_ids[0])
-        }
-    };
-    Ok(vec![Decl::new(PropertyId::Standard(std_prop), val, false)])
-}
-
 /// 迭代提取 `CssValue` AST 中引用的全部 `var(--name)` 自定义属性名（零词法器依赖）。
 #[cfg(not(feature = "runtime-css"))]
 pub(crate) fn collect_var_names_from_css_value(
     root: &CssValue,
     out: &mut std::collections::BTreeSet<String>,
 ) {
-    use zenui_css_ir::value::{CalcExpr, CalcMathArg};
+    use zenui_css_ir::value::CalcMathArg;
     enum Node<'a> {
         Val(&'a CssValue),
         Calc(&'a CalcExpr),

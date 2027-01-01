@@ -1120,20 +1120,28 @@ pub(super) fn slice_to_css_value(slice: &[CssValue]) -> Option<CssValue> {
 
 pub(crate) use super::value_helpers::serialize_css_value_raw;
 
-/// 纯静态模式：在 AST 级 `var()` 代换完成后直接展开简写并校验全部分量合法性（零重新解析）。
+/// 纯静态模式：在 AST 级 `var()` 代换完成后执行单源 `check_substituted_property_value`、
+/// 严格整数词素检查并展开简写（与 `expand_shorthand_after_var` 100% 等价，零重新解析）。
 #[cfg(any(not(feature = "runtime-css"), test))]
 pub(crate) fn expand_shorthand_after_var_ast(
     shorthand: StandardProperty,
     val: CssValue,
+    raw_opt: Option<&str>,
     dir: CascadeDirection,
     capability: super::capability::CapabilityMatrix,
 ) -> Option<Vec<(StandardProperty, CssValue)>> {
-    if capability.profile() == super::capability::CapabilityProfile::Current
-        && !super::capability_props::standard_property_status(shorthand).is_supported()
-    {
-        return None;
-    }
+    let raw_owned;
+    let raw = match raw_opt {
+        Some(r) => r,
+        None => {
+            raw_owned = serialize_css_value_raw(&val);
+            raw_owned.as_str()
+        }
+    };
     if let CssValue::Wide(kw) = val {
+        capability
+            .check_substituted_property_value(shorthand, &val, raw)
+            .ok()?;
         return Some(
             super::shorthand::shorthand_targets_for(shorthand, dir, capability)
                 .into_iter()
@@ -1142,6 +1150,35 @@ pub(crate) fn expand_shorthand_after_var_ast(
         );
     }
     if super::value::css_value_contains_var(&val) || super::value::css_value_contains_attr(&val) {
+        return None;
+    }
+    capability
+        .check_substituted_property_value(shorthand, &val, raw)
+        .ok()?;
+    if shorthand == StandardProperty::Columns
+        && !super::decl_validate_fn::top_level_non_zero_numbers_are_ints(raw, true)
+    {
+        return None;
+    }
+    if matches!(
+        shorthand,
+        StandardProperty::GridColumn | StandardProperty::GridRow | StandardProperty::GridArea
+    ) && !super::decl_validate_fn::top_level_non_zero_numbers_are_ints(raw, false)
+    {
+        return None;
+    }
+    if matches!(
+        shorthand,
+        StandardProperty::GridTemplate | StandardProperty::Grid
+    ) && !super::decl_validate_fn::repeat_counts_have_strict_ints(raw)
+    {
+        return None;
+    }
+    if matches!(
+        shorthand,
+        StandardProperty::Animation | StandardProperty::Transition
+    ) && !super::decl_validate_fn::steps_args_have_strict_ints(raw)
+    {
         return None;
     }
     let expanded = super::shorthand::expand_concrete_shorthand(shorthand, &val, dir)?;

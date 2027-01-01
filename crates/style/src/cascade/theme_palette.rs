@@ -258,14 +258,13 @@ fn short_color_slug_token(slug: &str) -> Option<ColorToken> {
 /// 主题变量的类型化值与预归约缓存条目。
 #[derive(Clone, Debug)]
 pub(crate) struct TypedThemeEntry {
-    /// 原始符号 [`CssValue`]（含 `var(--radius)` 等引用，供 `:root` 覆写依赖变量时动态求值）。
+    /// 原始符号 [`CssValue`]（含 `var(--radius)` 等引用，供 `:root` 或 `ThemeVars::insert`
+    /// 覆写上游依赖变量时动态求值，绝不因上游覆写而被丢弃）。
     #[cfg_attr(feature = "runtime-css", allow(dead_code))]
     pub(crate) symbolic: CssValue,
-    /// `:root` 未覆写依赖变量时，经精确 `var()` 代换后的 CSS 文本（如 `"calc(10px * 0.6)"`、`"10px"`），
-    /// 保证与完整主题层拓扑归约的 CSSOM 文本逐字节一致。
-    pub(crate) reduced_raw: String,
-    /// 对应 `reduced_raw` 的无 `var()` 类型化 [`CssValue`]，供 O(1) 零解析直出。
-    pub(crate) reduced_value: CssValue,
+    /// `:root` 与主题表未覆写上游依赖变量时的预归约 `(CSS文本, 无var() CssValue)` 缓存；
+    /// 一旦上游依赖被 `ThemeVars::insert` / `insert_typed` 改写即置为 `None`，触发动态重算。
+    pub(crate) reduced: Option<(String, CssValue)>,
     /// 影响本条预归约结果的上游主题变量位掩码（不含自身，如 `--radius-sm` 依赖 `SLOT_RADIUS`）。
     pub(crate) deps: ThemeVarMask,
 }
@@ -276,8 +275,7 @@ impl TypedThemeEntry {
         let raw = raw.into();
         Self {
             symbolic: value.clone(),
-            reduced_raw: raw,
-            reduced_value: value,
+            reduced: Some((raw, value)),
             deps: ThemeVarMask::EMPTY,
         }
     }
@@ -291,10 +289,15 @@ impl TypedThemeEntry {
     ) -> Self {
         Self {
             symbolic,
-            reduced_raw,
-            reduced_value,
+            reduced: Some((reduced_raw, reduced_value)),
             deps,
         }
+    }
+
+    /// 读取有效预归约文本与无 `var()` `CssValue`。
+    #[inline]
+    pub(crate) fn reduced_pair(&self) -> Option<(&str, &CssValue)> {
+        self.reduced.as_ref().map(|(r, v)| (r.as_str(), v))
     }
 }
 

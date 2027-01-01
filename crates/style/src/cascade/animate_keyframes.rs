@@ -15,10 +15,6 @@ use super::animate::{
     interpolate_property_into, resync_animated_border_widths, resync_animated_current_color,
 };
 use super::calc_eval::CalcContext;
-#[cfg(not(feature = "runtime-css"))]
-use super::capability::CapabilityProfile;
-#[cfg(not(feature = "runtime-css"))]
-use super::capability_props::standard_property_status;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, CustomPropValue, Inherited, RegisteredProps};
 #[cfg(not(feature = "runtime-css"))]
@@ -346,7 +342,7 @@ impl CompiledKeyframeTimeline {
                                         let _ = raw_var_text;
                                         if has_var_or_attr && css_value_contains_var(value.as_ref())
                                         {
-                                            let Some(sub) =
+                                            let Some((sub, sub_raw)) =
                                                 StaticCustomResolver::substitute_keyframe_ast(
                                                     value.as_ref(),
                                                     base_style,
@@ -355,13 +351,28 @@ impl CompiledKeyframeTimeline {
                                             else {
                                                 continue;
                                             };
-                                            if env.capability.profile()
-                                                == CapabilityProfile::Current
-                                                && !standard_property_status(target).is_supported()
+                                            let raw_owned;
+                                            let raw_check = match sub_raw.as_deref() {
+                                                Some(r) => r,
+                                                None => {
+                                                    raw_owned = serialize_css_value_raw(&sub);
+                                                    raw_owned.as_str()
+                                                }
+                                            };
+                                            if env
+                                                .capability
+                                                .check_substituted_property_value(
+                                                    target, &sub, raw_check,
+                                                )
+                                                .is_err()
                                             {
                                                 continue;
                                             }
-                                            if !is_valid_physical_longhand(target, &sub, None) {
+                                            if !is_valid_physical_longhand(
+                                                target,
+                                                &sub,
+                                                Some(raw_check),
+                                            ) {
                                                 continue;
                                             }
                                             sub
@@ -405,10 +416,11 @@ impl CompiledKeyframeTimeline {
                                                     base_style,
                                                     env,
                                                 )
-                                                .and_then(|sub| {
+                                                .and_then(|(sub, sub_raw)| {
                                                     expand_shorthand_after_var_ast(
                                                         shorthand,
                                                         sub,
+                                                        sub_raw.as_deref(),
                                                         dir,
                                                         env.capability,
                                                     )
@@ -448,12 +460,16 @@ impl CompiledKeyframeTimeline {
                             #[cfg(not(feature = "runtime-css"))]
                             {
                                 let ast = decl.value.to_css_value_cow();
-                                if let Some(sub) = StaticCustomResolver::substitute_keyframe_ast(
-                                    ast.as_ref(),
-                                    base_style,
-                                    env,
-                                ) {
-                                    resolved_custom.insert(cid, serialize_css_value_raw(&sub));
+                                if let Some((sub, sub_raw)) =
+                                    StaticCustomResolver::substitute_keyframe_ast(
+                                        ast.as_ref(),
+                                        base_style,
+                                        env,
+                                    )
+                                {
+                                    let txt =
+                                        sub_raw.unwrap_or_else(|| serialize_css_value_raw(&sub));
+                                    resolved_custom.insert(cid, txt);
                                 }
                             }
                         }

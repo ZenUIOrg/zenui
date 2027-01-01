@@ -921,29 +921,305 @@ pub(crate) fn ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8]) -> Option<&'a st
     std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
-fn has_var_in_raw(raw: &str) -> bool {
+/// 报价、注释、转义与标识符边界感知的 CSS 函数调用扫描器（零堆分配）。
+///
+/// 跳过 `/* ... */` 注释、引号字符串（含反斜杠转义）、数字/维度、哈希与 `@keyword` 记号，
+/// 解码标识符内的简单 CSS 转义（如 `\61 ttr(`），并在 `top_level_only == true` 时仅匹配括号深度 0 的调用。
+#[cfg(not(feature = "runtime-css"))]
+pub(crate) fn scan_has_css_fn_call(raw: &str, fn_name: &str, top_level_only: bool) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // 跳过 `/* ... */` 注释
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() {
+                i + 2
+            } else {
+                bytes.len()
+            };
+            continue;
+        }
+        // 跳过引号字符串（遵守反斜杠转义与未转义换行 bad-string 终止）
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                if c == q {
+                    i += 1;
+                    break;
+                }
+                if matches!(c, b'\n' | b'\r' | 0x0C) {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            b'#' | b'@' => {
+                // `#attr(` / `@attr(` 属于 Hash/AtKeyword 记号而非函数调用，整段跳过后续标识符。
+                i += 1;
+                while i < bytes.len() && is_css_ident_continue_byte(bytes[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        // 跳过数字 / 百分比 / 维度记号（如 `10attr(` 是 Dimension + `(` 而非 `attr(` 函数）
+        if starts_css_number(bytes, i) {
+            i = skip_css_numeric_token(bytes, i);
+            continue;
+        }
+        // CSS 标识符起点（含反斜杠转义）
+        if starts_css_ident(bytes, i) {
+            let mut decoded = [0u8; 32];
+            let (next_i, len_opt) = scan_css_ident_decoded(bytes, i, &mut decoded);
+            i = next_i;
+            if i < bytes.len() && bytes[i] == b'(' {
+                if (!top_level_only || depth == 0)
+                    && let Some(n) = len_opt
+                    && decoded[..n].eq_ignore_ascii_case(fn_name.as_bytes())
+                {
+                    return true;
+                }
+                depth += 1;
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(not(feature = "runtime-css"))]
+#[inline]
+pub(crate) fn is_css_ident_continue_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
+}
+
+#[cfg(not(feature = "runtime-css"))]
+pub(crate) fn starts_css_number(bytes: &[u8], i: usize) -> bool {
+    let b = bytes[i];
+    if b.is_ascii_digit() {
+        return true;
+    }
+    if b == b'.' {
+        return i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+    }
+    if matches!(b, b'+' | b'-') && i + 1 < bytes.len() {
+        let n = bytes[i + 1];
+        return n.is_ascii_digit()
+            || (n == b'.' && i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit());
+    }
+    false
+}
+
+#[cfg(not(feature = "runtime-css"))]
+pub(crate) fn skip_css_numeric_token(bytes: &[u8], mut i: usize) -> usize {
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+        i += 2;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j].is_ascii_digit() {
+            i = j + 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'%' {
+        return i + 1;
+    }
+    if i < bytes.len() && starts_css_ident(bytes, i) {
+        let mut sink = [0u8; 4];
+        let (next, _) = scan_css_ident_decoded(bytes, i, &mut sink);
+        return next;
+    }
+    i
+}
+
+#[cfg(not(feature = "runtime-css"))]
+pub(crate) fn starts_css_ident(bytes: &[u8], i: usize) -> bool {
+    if i >= bytes.len() {
+        return false;
+    }
+    let b = bytes[i];
+    if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 {
+        return true;
+    }
+    if b == b'\\' {
+        return i + 1 < bytes.len() && !matches!(bytes[i + 1], b'\n' | b'\r' | 0x0C);
+    }
+    if b == b'-' && i + 1 < bytes.len() {
+        let n = bytes[i + 1];
+        return n.is_ascii_alphabetic()
+            || n == b'_'
+            || n == b'-'
+            || n >= 0x80
+            || (n == b'\\'
+                && i + 2 < bytes.len()
+                && !matches!(bytes[i + 2], b'\n' | b'\r' | 0x0C));
+    }
+    false
+}
+
+/// 扫描单个 CSS 标识符记号（解码简单反斜杠/十六进制转义至栈缓冲 `out`）。
+/// 返回 `(结束字节偏移, 若解码后全为 ASCII 且长度 <= out.len() 则为 Some(len))`。
+#[cfg(not(feature = "runtime-css"))]
+pub(crate) fn scan_css_ident_decoded(
+    bytes: &[u8],
+    mut i: usize,
+    out: &mut [u8],
+) -> (usize, Option<usize>) {
+    let mut len = 0usize;
+    let mut overflow = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_css_ident_continue_byte(b) {
+            if len < out.len() {
+                out[len] = b;
+                len += 1;
+            } else {
+                overflow = true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() && !matches!(bytes[i + 1], b'\n' | b'\r' | 0x0C) {
+            i += 1;
+            if bytes[i].is_ascii_hexdigit() {
+                let mut val: u32 = 0;
+                let mut digits = 0usize;
+                while i < bytes.len() && digits < 6 && bytes[i].is_ascii_hexdigit() {
+                    let d = match bytes[i] {
+                        b'0'..=b'9' => (bytes[i] - b'0') as u32,
+                        b'a'..=b'f' => (bytes[i] - b'a' + 10) as u32,
+                        b'A'..=b'F' => (bytes[i] - b'A' + 10) as u32,
+                        _ => 0,
+                    };
+                    val = (val << 4) | d;
+                    digits += 1;
+                    i += 1;
+                }
+                // CSS Syntax 3：十六进制转义后可选消费单个空白（含 `\r\n`）。
+                if i < bytes.len() {
+                    if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        i += 2;
+                    } else if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+                        i += 1;
+                    }
+                }
+                if val <= 0x7F && len < out.len() {
+                    out[len] = val as u8;
+                    len += 1;
+                } else {
+                    overflow = true;
+                }
+            } else {
+                let c = bytes[i];
+                if len < out.len() {
+                    out[len] = c;
+                    len += 1;
+                } else {
+                    overflow = true;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    (i, (!overflow).then_some(len))
+}
+
+/// 剥离首尾未转义的 CSS ASCII 空白（动态模式走词法级 `trim_css_ascii_ws`，静态模式保留尾随反斜杠转义空格）。
+pub(crate) fn trim_css_ws(s: &str) -> &str {
+    #[cfg(feature = "runtime-css")]
+    {
+        zenui_css_value_parse::lexer::trim_css_ascii_ws(s)
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        let s = s.trim_ascii_start();
+        let trimmed = s.trim_ascii_end();
+        // 保留形如 `foo\ ` 的转义尾随空格。
+        if trimmed.len() < s.len() {
+            let bs_count = trimmed
+                .as_bytes()
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count();
+            if bs_count % 2 == 1 {
+                return &s[..trimmed.len() + 1];
+            }
+        }
+        trimmed
+    }
+}
+
+pub(crate) fn has_var_in_raw(raw: &str) -> bool {
     #[cfg(feature = "runtime-css")]
     {
         super::resolve_var::has_real_var_token(raw)
     }
     #[cfg(not(feature = "runtime-css"))]
     {
-        raw.as_bytes()
-            .windows(4)
-            .any(|w| w.eq_ignore_ascii_case(b"var("))
+        scan_has_css_fn_call(raw, "var", false)
     }
 }
 
-fn has_attr_in_raw(raw: &str) -> bool {
+pub(crate) fn has_attr_in_raw(raw: &str) -> bool {
     #[cfg(feature = "runtime-css")]
     {
         super::resolve_var::has_real_attr_token(raw)
     }
     #[cfg(not(feature = "runtime-css"))]
     {
-        raw.as_bytes()
-            .windows(5)
-            .any(|w| w.eq_ignore_ascii_case(b"attr("))
+        scan_has_css_fn_call(raw, "attr", false)
     }
 }
 

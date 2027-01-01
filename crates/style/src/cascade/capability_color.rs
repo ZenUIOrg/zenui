@@ -2,10 +2,8 @@
 
 use zenui_css_ir::value::{
     ColorChannelSlot, CssColor, CssValue, ListSeparator, check_color_legacy_comma_nfa,
-    check_color_mix_nfa, check_color_space_nfa,
+    check_color_mix_nfa, check_color_space_nfa, check_relative_color_math_fn,
 };
-#[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::value::check_relative_color_math_fn;
 
 use super::capability_calc::{
     CalcExpected, as_ident_lower, calc_is_const_non_finite, is_angle_unit, is_finite_calc_expected,
@@ -210,14 +208,7 @@ fn is_valid_color_slot_token(
     if let CssValue::Function { name, args } = v
         && let Some(kws) = rel_keywords
     {
-        #[cfg(feature = "runtime-css")]
-        {
-            return check_relative_color_math_fn(name, args, slot, kws);
-        }
-        #[cfg(not(feature = "runtime-css"))]
-        {
-            return check_relative_color_math_fn_static(name, args, kws);
-        }
+        return check_relative_color_math_fn(name, args, slot, kws);
     }
     match slot {
         ColorChannelSlot::NumPct => is_color_num_pct_channel(v),
@@ -528,11 +519,39 @@ fn is_color_value_depth(v: &CssValue, depth: usize) -> bool {
                 && is_color_num_pct_channel(b)
                 && check_opt_alpha(alpha.as_deref())
         }
-        CssValue::Color(CssColor::Hsl { h, s, l, alpha, .. }) => {
-            is_color_angle_num_channel(h)
-                && is_color_num_pct_channel(s)
-                && is_color_num_pct_channel(l)
-                && check_opt_alpha(alpha.as_deref())
+        CssValue::Color(CssColor::Hsl {
+            h,
+            s,
+            l,
+            alpha,
+            legacy_comma,
+        }) => {
+            let h_ok = if *legacy_comma {
+                as_ident_lower(h).as_deref() != Some("none") && is_color_angle_num_channel(h)
+            } else {
+                is_color_angle_num_channel(h)
+            };
+            let sl_ok = |ch: &CssValue| {
+                if *legacy_comma {
+                    matches!(ch, CssValue::Percentage(p) if p.is_finite())
+                        || matches!(
+                            ch,
+                            CssValue::Calc(e)
+                                if is_finite_calc_expected(e, CalcExpected::Percentage)
+                        )
+                        || matches!(ch, CssValue::Var { .. })
+                } else {
+                    is_color_num_pct_channel(ch)
+                }
+            };
+            let a_ok = alpha.as_deref().is_none_or(|a| {
+                if *legacy_comma {
+                    as_ident_lower(a).as_deref() != Some("none") && is_color_num_pct_channel(a)
+                } else {
+                    is_color_num_pct_channel(a)
+                }
+            });
+            h_ok && sl_ok(s) && sl_ok(l) && a_ok
         }
         CssValue::Color(CssColor::Oklch { l, c, h, alpha }) => {
             is_color_num_pct_channel(l)
@@ -648,86 +667,4 @@ fn is_color_value_depth(v: &CssValue, depth: usize) -> bool {
         }
         _ => false,
     }
-}
-
-#[cfg(not(feature = "runtime-css"))]
-fn is_css_math_fn_name_static(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "calc"
-            | "min"
-            | "max"
-            | "clamp"
-            | "round"
-            | "mod"
-            | "rem"
-            | "sin"
-            | "cos"
-            | "tan"
-            | "asin"
-            | "acos"
-            | "atan"
-            | "atan2"
-            | "pow"
-            | "sqrt"
-            | "hypot"
-            | "log"
-            | "exp"
-            | "abs"
-            | "sign"
-    )
-}
-
-#[cfg(not(feature = "runtime-css"))]
-fn check_relative_color_math_fn_static(
-    name: &str,
-    args: &[CssValue],
-    rel_keywords: &[&str],
-) -> bool {
-    if !is_css_math_fn_name_static(name) || args.is_empty() {
-        return false;
-    }
-    let mut stack: Vec<&CssValue> = args.iter().collect();
-    while let Some(v) = stack.pop() {
-        match v {
-            CssValue::Number(n) | CssValue::Percentage(n) => {
-                if !n.is_finite() {
-                    return false;
-                }
-            }
-            CssValue::Dimension { value, unit } => {
-                if !value.is_finite() || !is_angle_unit(unit) {
-                    return false;
-                }
-            }
-            CssValue::Ident(kw) => {
-                let l = kw.to_ascii_lowercase();
-                if !rel_keywords.contains(&l.as_str())
-                    && !matches!(
-                        l.as_str(),
-                        "e" | "pi" | "nearest" | "up" | "down" | "to-zero"
-                    )
-                {
-                    return false;
-                }
-            }
-            CssValue::Delim('+' | '-' | '*' | '/') => {}
-            CssValue::Var { .. } => {}
-            CssValue::Calc(expr) => {
-                if calc_is_const_non_finite(expr) {
-                    return false;
-                }
-            }
-            CssValue::List { items, .. } => stack.extend(items.iter()),
-            CssValue::ParenBlock(inner) => stack.push(inner),
-            CssValue::Function { name, args } => {
-                if !is_css_math_fn_name_static(name) || args.is_empty() {
-                    return false;
-                }
-                stack.extend(args.iter());
-            }
-            _ => return false,
-        }
-    }
-    true
 }

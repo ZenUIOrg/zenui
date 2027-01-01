@@ -76,7 +76,6 @@ mod matcher_tree;
 mod math_canonical;
 pub mod motion_ir;
 pub mod property;
-#[cfg(feature = "runtime-css")]
 mod property_syntax;
 mod property_syntax_traits;
 mod relation;
@@ -108,6 +107,10 @@ mod resolve_theme;
 mod resolve_var;
 #[cfg(any(not(feature = "runtime-css"), test))]
 mod resolve_var_static;
+#[cfg(any(not(feature = "runtime-css"), test))]
+mod resolve_var_static_commit;
+#[cfg(any(not(feature = "runtime-css"), test))]
+mod resolve_var_static_eval;
 mod scroll_types;
 pub mod sheet;
 mod sheet_descendant;
@@ -126,6 +129,7 @@ mod static_ir_emit;
 #[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
 mod static_ir_emit_fmt;
 mod static_ir_hydrate;
+mod static_ir_hydrate_conds;
 mod static_ir_hydrate_nodes;
 #[cfg(any(not(feature = "runtime-css"), test))]
 mod static_value_parse;
@@ -1776,6 +1780,8 @@ mod phase1_pr4_oracle_tests;
 mod phase1_pr4_tests;
 #[cfg(all(test, feature = "runtime-css"))]
 mod phase2_gate_tests;
+#[cfg(test)]
+mod phase3b_parity_tests;
 #[cfg(test)]
 mod phase3b_tests;
 #[cfg(all(test, feature = "runtime-css"))]

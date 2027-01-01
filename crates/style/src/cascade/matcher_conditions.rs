@@ -87,7 +87,7 @@ fn non_container_condition_active(
         #[cfg(feature = "runtime-css")]
         RuleCondition::Supports(sup) => Some(eval_supports_condition(sup, env.capability)),
         #[cfg(not(feature = "runtime-css"))]
-        RuleCondition::Supports(_) => Some(true),
+        RuleCondition::Supports(_) => Some(false),
         RuleCondition::StartingStyle => Some(
             facts
                 .subject()

@@ -1123,10 +1123,7 @@ pub(crate) fn apply_forced_colors(
             false
         });
         #[cfg(not(feature = "runtime-css"))]
-        let has_url = bg_img
-            .as_bytes()
-            .windows(4)
-            .any(|w| w.eq_ignore_ascii_case(b"url("));
+        let has_url = super::value_helpers::scan_has_css_fn_call(bg_img, "url", true);
         if !has_url {
             style.paint.background_image = None;
             style.paint.set_bg_layer(None, |b, v| b.images = v);

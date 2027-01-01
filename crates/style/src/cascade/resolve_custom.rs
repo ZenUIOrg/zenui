@@ -30,8 +30,8 @@ use super::resolve_var::{
     split_var_args, tarjan_cyclic_nodes,
 };
 pub(crate) use super::resolve_var::{
-    escape_css_string_literal, reparse_substituted_value, resolve_direction,
-    substitute_resolved_vars_checked, substitute_resolved_vars_for_font_size,
+    reparse_substituted_value, resolve_direction, substitute_resolved_vars_checked,
+    substitute_resolved_vars_for_font_size,
 };
 use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::shorthand::serialize_css_value_raw;

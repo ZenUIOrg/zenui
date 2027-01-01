@@ -430,8 +430,7 @@ pub(crate) fn steps_args_have_strict_ints(raw: &str) -> bool {
     }
     #[cfg(not(feature = "runtime-css"))]
     {
-        let _ = raw;
-        true
+        super::capability_calc::function_first_arg_numbers_are_integers(raw, "steps")
     }
 }
 
@@ -461,63 +460,7 @@ pub(crate) fn top_level_non_zero_numbers_are_ints(raw: &str, allow_zero_float: b
     }
     #[cfg(not(feature = "runtime-css"))]
     {
-        let mut depth = 0usize;
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth = depth.saturating_sub(1),
-                b if depth == 0 && (b.is_ascii_digit() || b == b'.' || b == b'+' || b == b'-') => {
-                    let start = i;
-                    if matches!(b, b'+' | b'-') {
-                        i += 1;
-                    }
-                    let mut has_digit = false;
-                    let mut has_dot_or_exp = false;
-                    let mut all_zero = true;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b'0' => {
-                                has_digit = true;
-                                i += 1;
-                            }
-                            b'1'..=b'9' => {
-                                has_digit = true;
-                                all_zero = false;
-                                i += 1;
-                            }
-                            b'.' => {
-                                has_dot_or_exp = true;
-                                i += 1;
-                            }
-                            b'e' | b'E' if has_digit => {
-                                has_dot_or_exp = true;
-                                i += 1;
-                                if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-                                    i += 1;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    let is_plain_number = has_digit
-                        && (i >= bytes.len()
-                            || bytes[i].is_ascii_whitespace()
-                            || matches!(bytes[i], b',' | b'/' | b')' | b']'));
-                    if is_plain_number && has_dot_or_exp && !(allow_zero_float && all_zero) {
-                        return false;
-                    }
-                    if i == start {
-                        i += 1;
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        true
+        super::capability_calc::top_level_non_zero_numbers_are_ints_static(raw, allow_zero_float)
     }
 }
 
@@ -722,8 +665,7 @@ pub(super) fn repeat_counts_have_strict_ints(raw: &str) -> bool {
     }
     #[cfg(not(feature = "runtime-css"))]
     {
-        let _ = raw;
-        true
+        super::capability_calc::function_first_arg_numbers_are_integers(raw, "repeat")
     }
 }
 

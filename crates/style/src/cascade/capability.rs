@@ -19,7 +19,6 @@ use zenui_css_ir::selector::SelectorProfile;
 use zenui_css_ir::selector::{
     CompoundSelector, PseudoClass, PseudoElement, SelectorList, SimpleSelector,
 };
-#[cfg(feature = "runtime-css")]
 use zenui_css_ir::value::CssValue;
 #[cfg(feature = "runtime-css")]
 use zenui_css_parse::at_rule::{
@@ -41,7 +40,6 @@ use super::capability_conditions::{check_property_rule, check_rule_condition};
 #[cfg(feature = "runtime-css")]
 use super::capability_props::check_full_cascade_property_and_value;
 use super::capability_props::{full_cascade_property_status, standard_property_status};
-#[cfg(feature = "runtime-css")]
 use super::capability_values::check_property_value;
 use super::property::{PropertyId, StandardProperty};
 
@@ -964,7 +962,6 @@ impl CapabilityMatrix {
     /// `CURRENT` 下校验属性本身处于 S01 `Supported` 集合，且代换后的值满足 S01 值级/简写分量门禁
     /// （其中 `animation` 走 `spin`/`pulse` 代换后白名单），未通过时由调用方按 CSS Variables 1
     /// 判为计算值阶段失效（IACVT）。
-    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_substituted_property_value(
         self,
         prop: StandardProperty,

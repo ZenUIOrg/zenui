@@ -69,7 +69,7 @@ Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；
 facade 的依赖方向与规范路径由以下命令检查：
 
 ```text
-cargo tree -p zenui --edges normal,no-proc-macro   # 目标侧只含 core/style/css-ir/css-value-parse/presentation/view/runtime/ui/behavior/shadcn（不含 css-parse/tailwind）
+cargo tree -p zenui --edges normal,no-proc-macro   # 目标侧只含 core/style/css-ir/presentation/view/runtime/ui/behavior/shadcn（不含 css-value-parse/css-parse/tailwind）
 cargo doc -p zenui --no-deps         # 规范路径即文档入口
 cargo test -p zenui --test compile_fail
 cargo test -p zenui-conformance
