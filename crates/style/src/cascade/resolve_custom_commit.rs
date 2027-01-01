@@ -9,6 +9,7 @@ use zenui_css_value_parse::value::CssValue;
 use super::computed::{ComputedStyle, CustomPropValue, CustomProps, RegisteredProps};
 use super::property::CustomPropId;
 use super::resolve_custom::{CustomResolver, SlotState};
+use super::theme_palette::{ThemeVarMask, theme_var_slot_from_name};
 use super::written::PropertyTrace;
 
 pub(super) enum CustomLookup {
@@ -37,8 +38,8 @@ impl<'a> CustomResolver<'a> {
                 .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
     }
 
-    /// 零分配快路径：当无回退的单一 `var(--token)` 确定直达未修改、无污点的纯字面量 `ThemeVars` 条目时，
-    /// 直接返回其原文切片与预解析 `&CssValue`（跳过词法化、替换写入器与复解析）。
+    /// 零分配快路径：当无回退的单一 `var(--token)` 确定直达未修改、无污点的纯字面量/预归约 `ThemeVars` 条目时，
+    /// 直接返回其归约文本切片与预解析 `&CssValue`（跳过词法化、替换写入器与复解析）。
     #[inline]
     pub(crate) fn lookup_direct_theme_var(
         &self,
@@ -48,11 +49,29 @@ impl<'a> CustomResolver<'a> {
         if for_font_size && self.needs_text_scale_track() {
             return None;
         }
-        let pure_theme_hit = self.fast_root_theme_only
+        let pure_theme_hit = if self.fast_root_theme_only
             || (self.fast_inherited_only && self.inherited_is_pure_theme())
             || (self.delta_base.is_some()
                 && !self.states.contains_key(&id)
-                && (!self.delta_from_inherited || self.inherited_is_pure_theme()));
+                && (!self.delta_from_inherited || self.inherited_is_pure_theme()))
+        {
+            true
+        } else if self.inherited.from_parent
+            && self.inherited.attr_tainted_custom().is_none()
+            && self.inherited.missing_theme_causes().is_none()
+            && let Some(tid) = self.env.theme_vars.theme_cache_id()
+            && self.inherited.inherited_theme_id.0 == tid
+            && !self.states.contains_key(&id)
+            && !self.raw_custom.contains_key(&id)
+            && !self.prop_defs.contains_key(&id)
+            && !self.sheet_theme_defaults.contains_key(&id)
+            && !self.ephemeral_custom_props.contains_key(&id)
+            && let Some(slot) = theme_var_slot_from_name(id.as_str())
+        {
+            !self.inherited.overridden_theme_vars.contains(slot)
+        } else {
+            false
+        };
         if !pure_theme_hit {
             return None;
         }
@@ -137,7 +156,7 @@ impl<'a> CustomResolver<'a> {
             return VarLookup::Missing(name.to_owned());
         };
         if self.fast_root_theme_only {
-            return match self.env.theme_vars.get(id) {
+            return match self.env.theme_vars.reduced_get(id) {
                 Some(raw) => VarLookup::Valid {
                     value: raw.to_owned(),
                     attr_tainted: false,
@@ -225,6 +244,11 @@ impl<'a> CustomResolver<'a> {
             {
                 style.custom = Some(Arc::clone(root_cp));
             }
+            if let Some(tid) = self.env.theme_vars.theme_cache_id() {
+                let ps = style.prop_state_mut();
+                ps.theme_cache_id = tid;
+                ps.overridden_theme_vars = ThemeVarMask::EMPTY;
+            }
             return;
         }
         if self.fast_inherited_only {
@@ -232,6 +256,11 @@ impl<'a> CustomResolver<'a> {
                 && !custom.values.is_empty()
             {
                 style.custom = Some(Arc::clone(custom));
+            }
+            if self.inherited.inherited_theme_id.0 != 0 {
+                let ps = style.prop_state_mut();
+                ps.theme_cache_id = self.inherited.inherited_theme_id.0;
+                ps.overridden_theme_vars = self.inherited.overridden_theme_vars;
             }
             if let Some(unscaled) = self.inherited.font_size_custom_unscaled()
                 && !unscaled.is_empty()
@@ -416,6 +445,26 @@ impl<'a> CustomResolver<'a> {
                     style.cssom_mut().missing_theme_causes = Some(arc);
                 }
             }
+            let base_tid = if self.delta_from_inherited {
+                self.inherited.inherited_theme_id.0
+            } else {
+                self.env.theme_vars.theme_cache_id().unwrap_or(0)
+            };
+            if base_tid != 0 {
+                let mut overridden = if self.delta_from_inherited {
+                    self.inherited.overridden_theme_vars
+                } else {
+                    ThemeVarMask::EMPTY
+                };
+                for &id in self.states.keys() {
+                    if let Some(slot) = theme_var_slot_from_name(id.as_str()) {
+                        overridden.insert(slot);
+                    }
+                }
+                let ps = style.prop_state_mut();
+                ps.theme_cache_id = base_tid;
+                ps.overridden_theme_vars = overridden;
+            }
             return;
         }
         let reuse_inherited_custom = !self.facts.is_root()
@@ -490,6 +539,40 @@ impl<'a> CustomResolver<'a> {
                 _ => Arc::new(missing_map),
             };
             style.cssom_mut().missing_theme_causes = Some(arc);
+        }
+        if self.facts.is_root()
+            && let Some(tid) = self.env.theme_vars.theme_cache_id()
+            && let Some(root_cp) = self.env.theme_vars.root_custom_props()
+        {
+            let mut overridden = ThemeVarMask::EMPTY;
+            for (&id, base_val) in &root_cp.values {
+                if let Some(slot) = theme_var_slot_from_name(id.as_str()) {
+                    let effective = style
+                        .cssom()
+                        .and_then(|c| c.inherited_registered.as_ref())
+                        .and_then(|m| m.get(&id))
+                        .or_else(|| style.custom.as_ref().and_then(|c| c.values.get(&id)));
+                    if effective != Some(base_val) {
+                        overridden.insert(slot);
+                    }
+                }
+            }
+            let ps = style.prop_state_mut();
+            ps.theme_cache_id = tid;
+            ps.overridden_theme_vars = overridden;
+        } else if !self.facts.is_root()
+            && self.inherited.from_parent
+            && self.inherited.inherited_theme_id.0 != 0
+        {
+            let mut overridden = self.inherited.overridden_theme_vars;
+            for &id in self.states.keys().chain(self.prop_defs.keys()) {
+                if let Some(slot) = theme_var_slot_from_name(id.as_str()) {
+                    overridden.insert(slot);
+                }
+            }
+            let ps = style.prop_state_mut();
+            ps.theme_cache_id = self.inherited.inherited_theme_id.0;
+            ps.overridden_theme_vars = overridden;
         }
     }
 }

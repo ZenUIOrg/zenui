@@ -13,15 +13,21 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
-use zenui_css_value_parse::parser::{ParsedDeclaration, parse_inline_style};
-use zenui_css_value_parse::value::{
-    CssColor, CssValue, CssWideKeyword, SystemColor, Unit, canonicalize_raw_tokens,
-    lookup_named_color_index, named_color_by_index,
+#[cfg(feature = "runtime-css")]
+use zenui_css_ir::parser::ParsedDeclaration;
+use zenui_css_ir::value::{
+    CssColor, CssValue, CssWideKeyword, SystemColor, Unit, lookup_named_color_index,
+    named_color_by_index,
 };
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::parser::parse_inline_style;
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::value::canonicalize_raw_tokens;
 
+#[cfg(feature = "runtime-css")]
+use super::property::StandardProperty;
 use super::property::{
     CustomPropId, InternCapacityError, PropInternerBatchGuard, PropertyId, PropertyInternError,
-    StandardProperty,
 };
 use super::slab::ChunkedSlab;
 use super::value_encode::encode_css_value;
@@ -346,7 +352,7 @@ pub enum CompactUnit {
 }
 
 impl CompactUnit {
-    fn from_css(unit: &Unit) -> Option<Self> {
+    pub(crate) fn from_css(unit: &Unit) -> Option<Self> {
         match unit {
             Unit::Px => Some(Self::Px),
             Unit::Pt => Some(Self::Pt),
@@ -444,7 +450,7 @@ impl NamedColorId {
             .unwrap_or([0, 0, 0, 0])
     }
 
-    #[cfg(any(feature = "blob-encode", test))]
+    #[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
     pub(crate) const fn raw_index(self) -> u8 {
         self.0
     }
@@ -517,6 +523,7 @@ impl ValuePoolId {
     }
 
     /// 无锁借用保留原始引号边界的自定义属性作者原文（零分配）。
+    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn author_custom_text_ref(self) -> Option<&'static str> {
         match self.entry() {
@@ -568,7 +575,7 @@ impl ValuePoolId {
     }
 
     /// 只读快照本槽位内容，供 `ZCS1`/`ZCI1` 编译期二进制编码器读取。
-    #[cfg(any(feature = "blob-encode", test))]
+    #[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
     pub(crate) fn snapshot_entry(self) -> PoolEntrySnapshot<'static> {
         match self.entry() {
             PoolEntry::Css { value, raw, .. } => PoolEntrySnapshot::Css {
@@ -591,7 +598,7 @@ impl ValuePoolId {
 }
 
 /// 驻留值池条目的只读快照视图（供编译期二进制编码器使用）。
-#[cfg(any(feature = "blob-encode", test))]
+#[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
 pub(crate) enum PoolEntrySnapshot<'a> {
     Css {
         value: &'a CssValue,
@@ -640,6 +647,7 @@ pub enum Value {
     CustomRaw(ValuePoolId),
 }
 
+#[cfg(feature = "runtime-css")]
 fn is_color_only_property(prop: StandardProperty) -> bool {
     use StandardProperty as P;
     matches!(
@@ -698,11 +706,13 @@ impl Value {
     }
 
     /// 若本值是含 `var()` 的驻留声明值或自定义属性值，取回记号保真文本以支持记号级 `var()` 代换。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn raw_var_text(self) -> Option<String> {
         self.raw_var_text_ref().map(str::to_owned)
     }
 
     /// 无锁借用自定义属性保留原始引号边界的作者原文（零堆分配）。
+    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn author_custom_text_ref(self) -> Option<&'static str> {
         match self {
@@ -712,6 +722,7 @@ impl Value {
     }
 
     /// 若本值是自定义属性值，取回保留原始引号边界的作者原文（供 `CustomResolver` 遵循 CSS Custom Properties 1）。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn author_custom_text(self) -> Option<String> {
         self.author_custom_text_ref().map(str::to_owned)
     }
@@ -735,7 +746,7 @@ impl Value {
         }
     }
 
-    /// 若本值是经 [`Decl::parse_inline`] 驻留的自定义属性值，
+    /// 若本值是经 `Decl::parse_inline` 或静态 IR 驻留的自定义属性值，
     /// 返回其保留记号邻接与空白边界的规范化文本，供 `var()` 代换进 `calc()` 等上下文复解析。
     pub fn raw_custom_text(self) -> Option<String> {
         match self {
@@ -745,6 +756,7 @@ impl Value {
     }
 
     /// 若本值由全局值池承载，返回其稳定句柄编号，供运行期 `CURRENT` 复核按池条目去重。
+    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn pool_id_raw(self) -> Option<u32> {
         match self {
@@ -799,6 +811,7 @@ impl Value {
     }
 
     /// 还原为符号保留的 [`CssValue`]，供 crate 内部 resolve 阶段求值。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn to_css_value(self) -> CssValue {
         self.to_css_value_cow().into_owned()
     }
@@ -816,6 +829,7 @@ pub struct Decl {
 }
 
 /// 原子提交整张样式表声明、自定义属性名与关系复合选择器后的三元组结果。
+#[cfg(feature = "runtime-css")]
 pub(crate) type CommittedSheetBatch = (
     Vec<Decl>,
     Vec<CustomPropId>,
@@ -844,6 +858,7 @@ impl Decl {
     /// # Errors
     ///
     /// 声明语法非法、属性未收录、驻留容量超限或含非法非有限字面量时返回 [`DeclParseError`]。
+    #[cfg(feature = "runtime-css")]
     pub fn parse_inline(input: &str) -> Result<Vec<Self>, DeclParseError> {
         let parsed = parse_inline_style(input).map_err(|e| DeclParseError::Parse(e.to_string()))?;
         let mut prepared = Vec::with_capacity(parsed.len());
@@ -855,6 +870,7 @@ impl Decl {
     }
 
     /// 零副作用预备单条声明（校验属性名、有限性、原始字节与编码键上限），不写入任何全局驻留表。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn prepare_from_parsed(
         decl: &ParsedDeclaration,
     ) -> Result<PreparedDecl, DeclInternError> {
@@ -862,6 +878,7 @@ impl Decl {
     }
 
     /// 零副作用预备单条 `(property, css, raw_value, important)` 声明。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn prepare_from_parts(
         property: &str,
         css: &CssValue,
@@ -873,6 +890,7 @@ impl Decl {
 
     /// 零副作用预备单条声明；`check_global_capacity` 为 `false` 时仅执行确定性字节与键长上限校验，
     /// 不获取全局驻留表锁。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn prepare_from_parts_checked(
         property: &str,
         css: &CssValue,
@@ -911,6 +929,7 @@ impl Decl {
 
     /// 按固定锁序（`PROP_INTERNER -> VALUE_POOL`）原子提交整批已预备声明及额外自定义属性名；
     /// 任一表容量不足时零写入返回 `Err`。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn commit_prepared_batch(
         prepared: Vec<PreparedDecl>,
         extra_custom_props: &[&str],
@@ -927,10 +946,11 @@ impl Decl {
 
     /// 按固定锁序（`PROP_INTERNER -> VALUE_POOL -> RELATION_POOL`）原子提交整批声明、
     /// `@property` 属性名与纯局部关系复合选择器；任一池容量不足时三池均零写入返回 `Err`。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn commit_prepared_sheet_batch(
         prepared: Vec<PreparedDecl>,
         extra_custom_props: &[&str],
-        staged_compounds: &[zenui_css_value_parse::selector::CompoundSelector],
+        staged_compounds: &[zenui_css_ir::selector::CompoundSelector],
     ) -> Result<CommittedSheetBatch, super::sheet::SheetParseError> {
         let needs_prop_lock = !extra_custom_props.is_empty()
             || prepared
@@ -1033,7 +1053,7 @@ impl Decl {
     pub(crate) fn commit_decoded_blob_tables(
         custom_names: &[&str],
         pool_entries: Vec<StagedBlobPoolEntry>,
-        compounds: &[zenui_css_value_parse::selector::CompoundSelector],
+        compounds: &[zenui_css_ir::selector::CompoundSelector],
     ) -> Result<CommittedBlobTables, super::sheet::SheetParseError> {
         let mut prop_guard = (!custom_names.is_empty()).then(PropInternerBatchGuard::lock);
         if let Some(ref guard) = prop_guard {
@@ -1189,6 +1209,7 @@ fn value_pool_write() -> RwLockWriteGuard<'static, ValuePool> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(feature = "runtime-css")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PoolValueTag {
     Ident,
@@ -1198,6 +1219,7 @@ pub(crate) enum PoolValueTag {
     CustomRaw,
 }
 
+#[cfg(feature = "runtime-css")]
 impl PoolValueTag {
     pub(crate) const fn wrap(self, id: ValuePoolId) -> Value {
         match self {
@@ -1295,10 +1317,13 @@ impl StagedBlobPoolEntry {
             canonical_raw.len(),
             author_raw.len()
         );
+        #[cfg(feature = "runtime-css")]
         let has_var_or_attr = css_value_contains_var(&value)
             || css_value_contains_attr(&value)
             || super::resolve_var::has_real_var_or_attr_token(author_raw)
             || super::resolve_var::has_real_var_or_attr_token(canonical_raw);
+        #[cfg(not(feature = "runtime-css"))]
+        let has_var_or_attr = css_value_contains_var(&value) || css_value_contains_attr(&value);
         Ok(Self {
             key,
             entry: PoolEntry::Custom {
@@ -1310,14 +1335,17 @@ impl StagedBlobPoolEntry {
         })
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn is_custom(&self) -> bool {
         matches!(self.entry, PoolEntry::Custom { .. })
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn encoded_key_len(&self) -> usize {
         self.key.len()
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn direct_var_bytes(&self) -> usize {
         match &self.entry {
             PoolEntry::Css {
@@ -1328,6 +1356,7 @@ impl StagedBlobPoolEntry {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn has_var_or_attr(&self) -> bool {
         match &self.entry {
             PoolEntry::Css {
@@ -1339,10 +1368,12 @@ impl StagedBlobPoolEntry {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn css_value(&self) -> &CssValue {
         self.entry.css_value()
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn raw_var_text(&self) -> Option<&str> {
         match &self.entry {
             PoolEntry::Css { raw, .. } => raw.as_deref(),
@@ -1350,6 +1381,7 @@ impl StagedBlobPoolEntry {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn author_raw_text(&self) -> Option<&str> {
         match &self.entry {
             PoolEntry::Css { .. } => None,
@@ -1358,12 +1390,14 @@ impl StagedBlobPoolEntry {
     }
 }
 
+#[cfg(feature = "runtime-css")]
 #[derive(Debug)]
 enum PreparedProp {
     Standard(StandardProperty),
     Custom(String),
 }
 
+#[cfg(feature = "runtime-css")]
 #[derive(Debug)]
 enum PreparedValue {
     Inline(Value),
@@ -1374,6 +1408,7 @@ enum PreparedValue {
     },
 }
 
+#[cfg(feature = "runtime-css")]
 #[derive(Debug)]
 pub(crate) struct PreparedDecl {
     property: PreparedProp,
@@ -1381,6 +1416,7 @@ pub(crate) struct PreparedDecl {
     important: bool,
 }
 
+#[cfg(feature = "runtime-css")]
 impl PreparedValue {
     fn pool_css(
         tag: PoolValueTag,
@@ -1655,6 +1691,7 @@ const fn decimal_digits(mut n: usize) -> usize {
     digits
 }
 
+#[cfg(feature = "runtime-css")]
 fn build_css_value_pool_key(
     value: &CssValue,
     raw_value: Option<&str>,
@@ -1689,6 +1726,7 @@ fn build_css_value_pool_key(
     Ok((key, canon_raw))
 }
 
+#[cfg(feature = "runtime-css")]
 fn build_custom_value_pool_key(
     value: &CssValue,
     raw_value: &str,
@@ -1733,6 +1771,7 @@ fn build_custom_value_pool_key(
 
 /// 零副作用预检单条声明的确定性名称与驻留值字节/编码键上限，确保 `CapabilityMatrix::check_*`
 /// 与 `CompiledSheet::parse_css` / `SheetBuilder::push_lowered_rule` 对超长输入判定一致。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn check_decl_deterministic_intern_limits(
     property: &str,
     std_prop: Option<StandardProperty>,
@@ -1762,6 +1801,7 @@ pub(crate) fn check_decl_deterministic_intern_limits(
         )
 }
 
+#[cfg(feature = "runtime-css")]
 fn preserve_custom_author_raw(raw_value: &str) -> String {
     if raw_value.is_empty() {
         return String::new();
@@ -1774,6 +1814,7 @@ fn preserve_custom_author_raw(raw_value: &str) -> String {
 }
 
 /// 从已词法化的记号流判断自定义属性原文是否仅为单个 CSS 全局关键字记号（忽略首尾空白）。
+#[cfg(feature = "runtime-css")]
 pub(super) fn parse_custom_css_wide_keyword_tokens(
     tokens: &[zenui_css_value_parse::lexer::SpannedToken],
 ) -> Option<CascadeWideKeyword> {
@@ -1803,6 +1844,7 @@ pub(super) fn parse_custom_css_wide_keyword_tokens(
 }
 
 /// 当自定义属性原文仅包含单个 CSS 全局关键字记号（忽略首尾空白与注释）时识别为 [`CascadeWideKeyword`]。
+#[cfg(feature = "runtime-css")]
 pub(super) fn parse_custom_css_wide_keyword(raw: &str) -> Option<CascadeWideKeyword> {
     let tokens = zenui_css_value_parse::lexer::tokenize(raw).ok()?;
     parse_custom_css_wide_keyword_tokens(&tokens)

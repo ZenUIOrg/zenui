@@ -4,7 +4,7 @@
 //! spacer 更新直接构造并按 [`CapabilityMatrix`] 单源门禁校验 [`InlineDecl`]，消除热路径上的
 //! `to_css_value()` 字符串分配、`tokenize()` 与 `parse_inline_style()` 往返开销。
 
-use zenui_css_value_parse::value::{ColorMixStop, ColorSpace, CssColor, CssValue, Unit};
+use zenui_css_ir::value::{ColorMixStop, ColorSpace, CssColor, CssValue, Unit};
 
 use super::InlineDecl;
 use super::capability::{CapabilityMatrix, CapabilityProfile, RuleTargetContext};
@@ -12,7 +12,11 @@ use super::capability_resolve::check_standard_decl_parts_for_current;
 use super::decl_validate::is_valid_full_cascade_decl;
 use super::property::{PropertyId, StandardProperty};
 use super::sheet::SheetParseError;
-use super::value::{CompactColor, CompactUnit, Decl, DeclInternError, F32Bits, Value};
+#[cfg(feature = "runtime-css")]
+use super::value::DeclInternError;
+#[cfg(not(feature = "runtime-css"))]
+use super::value::StagedBlobPoolEntry;
+use super::value::{CompactColor, CompactUnit, Decl, F32Bits, Value};
 use crate::{Color, Length, LengthUnit, Opacity};
 
 fn length_to_css(value: Length) -> (Option<Value>, CssValue) {
@@ -193,23 +197,41 @@ fn finalize_pooled_standard_inline(
             RuleTargetContext::INLINE,
         )?;
     }
-    let parsed = zenui_css_value_parse::parser::ParsedDeclaration {
-        property: std_prop.css_name().to_owned(),
-        raw_value: raw.unwrap_or_default(),
-        value: css_val,
-        important: false,
-    };
-    let prepared = match Decl::prepare_from_parsed(&parsed) {
-        Ok(p) => p,
-        Err(DeclInternError::UnknownProperty(_)) if is_full => return Ok(Vec::new()),
-        Err(e) => return Err(SheetParseError::Intern(e)),
-    };
-    let (decls, _) = Decl::commit_prepared_batch(vec![prepared], &[])?;
     let checked = !is_full;
-    Ok(decls
-        .into_iter()
-        .map(|d| InlineDecl::from_decoded_decl(d, checked))
-        .collect())
+    #[cfg(feature = "runtime-css")]
+    {
+        let parsed = zenui_css_ir::parser::ParsedDeclaration {
+            property: std_prop.css_name().to_owned(),
+            raw_value: raw.unwrap_or_default(),
+            value: css_val,
+            important: false,
+        };
+        let prepared = match Decl::prepare_from_parsed(&parsed) {
+            Ok(p) => p,
+            Err(DeclInternError::UnknownProperty(_)) if is_full => return Ok(Vec::new()),
+            Err(e) => return Err(SheetParseError::Intern(e)),
+        };
+        let (decls, _) = Decl::commit_prepared_batch(vec![prepared], &[])?;
+        Ok(decls
+            .into_iter()
+            .map(|d| InlineDecl::from_decoded_decl(d, checked))
+            .collect())
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        let is_var = matches!(css_val, CssValue::Var { .. });
+        let staged = StagedBlobPoolEntry::prepare_css(css_val, raw_ref)?;
+        let (_, pool_ids, _) = Decl::commit_decoded_blob_tables(&[], vec![staged], &[])?;
+        let val = if is_var {
+            Value::Var(pool_ids[0])
+        } else {
+            Value::Complex(pool_ids[0])
+        };
+        Ok(vec![InlineDecl::from_decoded_decl(
+            Decl::new(PropertyId::Standard(std_prop), val, false),
+            checked,
+        )])
+    }
 }
 
 /// 直接由强类型 [`Opacity`] 构造并校验单属性内联声明（零格式化/零解析快路径）。

@@ -4,7 +4,7 @@
 //! `clip-path` 的 `url()` / `fill-box` / `stroke-box` / `view-box`）与 CSS Shapes 2 `shape()`
 //! 在 [`super::capability::CapabilityMatrix::CURRENT`] 下显式报错，不在 resolve 或渲染期静默折叠。
 
-use zenui_css_value_parse::value::CssValue;
+use zenui_css_ir::value::CssValue;
 
 use super::capability::CapabilityError;
 use super::capability_calc::{

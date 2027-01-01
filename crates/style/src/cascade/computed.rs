@@ -20,8 +20,10 @@ pub use super::computed_bg::{
 };
 pub use super::computed_enums::*;
 pub use super::computed_extras::Effects;
+#[cfg(feature = "runtime-css")]
+pub(crate) use super::computed_extras::ParentSlotMeta;
 pub(crate) use super::computed_extras::{
-    CssomExtras, InitialCurrentColorMask, LegacyJustifyItems, ParentSlotMeta, PropagationState,
+    CssomExtras, InitialCurrentColorMask, LegacyJustifyItems, PropagationState,
 };
 pub use super::computed_mask::{
     MaskBoxVal, MaskClipVal, MaskCompositeVal, MaskLayers, MaskModeVal,
@@ -943,13 +945,17 @@ pub struct Inherited {
     pub(crate) resolved_tree_id: PropagationCarrier<Option<u64>>,
     /// 稀疏继承扩展块（容器查询、精确颜色/字体回溯、`attr()` 污点等；常规元素保持 `None`）。
     pub(crate) rare: Option<Arc<super::computed_extras::InheritedRare>>,
+    /// 祖先链已覆写的内置主题变量 192-bit 位集（1:1 精确追踪全部 145 个内置主题变量，`Copy + Eq`）。
+    pub(crate) overridden_theme_vars: super::theme_palette::ThemeVarMask,
+    /// 来源纯主题快表缓存单调标识（仅用于 O(1) 缓存校验，不参与 [`Inherited`] 结构 `Eq`）。
+    pub(crate) inherited_theme_id: PropagationCarrier<u64>,
     /// 区分真实父元素投影（`Inherited::from_parent`，`true`）与默认根主题继承基线（`Inherited::root`，`false`）。
     pub(crate) from_parent: bool,
     /// 从祖先链继承下来的已写入继承标准属性掩码（供 S01 渲染桥辨别作者/继承声明与默认初值）。
     pub(crate) written_inherited: WrittenProperties,
 }
 
-const _: () = assert!(std::mem::size_of::<Inherited>() <= 384);
+const _: () = assert!(std::mem::size_of::<Inherited>() <= 416);
 
 impl Default for Inherited {
     fn default() -> Self {
@@ -1003,6 +1009,7 @@ impl Inherited {
         self.rare().and_then(|r| r.legacy_justify_items)
     }
 
+    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn font_size_custom_unscaled(&self) -> Option<&Arc<BTreeMap<CustomPropId, String>>> {
         self.rare()
@@ -1044,9 +1051,18 @@ impl Inherited {
             .and_then(|r| r.inherited_current_color_exprs.as_ref())
     }
 
+    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn parent_slot_meta(&self) -> Option<&Arc<ParentSlotMeta>> {
         self.rare().and_then(|r| r.parent_slot_meta.as_ref())
+    }
+
+    #[cfg(any(not(feature = "runtime-css"), test))]
+    #[inline]
+    pub(crate) fn static_custom_ast(
+        &self,
+    ) -> Option<&Arc<BTreeMap<CustomPropId, zenui_css_ir::value::CssValue>>> {
+        self.rare().and_then(|r| r.static_custom_ast.0.as_ref())
     }
 
     #[inline]
@@ -1118,6 +1134,8 @@ impl Inherited {
             resolved_ancestor_root: PropagationCarrier(None),
             resolved_tree_id: PropagationCarrier(None),
             rare: None,
+            overridden_theme_vars: super::theme_palette::ThemeVarMask::EMPTY,
+            inherited_theme_id: PropagationCarrier(0),
             from_parent: false,
             written_inherited: WrittenProperties::EMPTY,
         }
@@ -1213,6 +1231,10 @@ impl Inherited {
             ),
             resolved_tree_id: PropagationCarrier(p_prop.and_then(|p| p.resolved_tree_id)),
             rare,
+            overridden_theme_vars: p_prop.map_or(super::theme_palette::ThemeVarMask::EMPTY, |p| {
+                p.overridden_theme_vars
+            }),
+            inherited_theme_id: PropagationCarrier(p_prop.map_or(0, |p| p.theme_cache_id)),
             from_parent: true,
             written_inherited: parent.written_inherited(),
         }

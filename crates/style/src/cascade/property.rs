@@ -101,6 +101,7 @@ impl CustomPropId {
     }
 
     /// 检查当前驻留表是否可接纳 `name`（不写入驻留表），供两阶段事务性转换使用。
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn check_capacity_for(name: &str) -> Result<(), InternCapacityError> {
         if name.len() > MAX_INTERNED_NAME_BYTES {
             return Err(InternCapacityError);

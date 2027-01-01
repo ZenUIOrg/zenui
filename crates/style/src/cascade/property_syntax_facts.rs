@@ -3,8 +3,6 @@
 //! 供 `property_syntax` 在 `CURRENT` / `FULL_CASCADE` 构表与运行期校验间复用，
 //! 彻底消除多分支 `Union` 的深拷贝、急切 `Debug` 格式化放大与 `O(|Union| × |raw_init|)` 重复分词。
 
-use std::borrow::Cow;
-
 use zenui_css_value_parse::lexer::{CssToken, tokenize};
 #[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::property_syntax::SyntaxDataType;
@@ -327,17 +325,7 @@ pub(super) fn visit_public_syntax_components<'a>(
     if count == 0 { None } else { Some(matched) }
 }
 
-pub(crate) fn truncate_diag_text(s: &str, max_bytes: usize) -> Cow<'_, str> {
-    if s.len() <= max_bytes {
-        Cow::Borrowed(s)
-    } else {
-        let mut end = max_bytes;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        Cow::Owned(format!("{}...", &s[..end]))
-    }
-}
+pub(crate) use super::super::value_helpers::truncate_diag_text;
 
 pub(super) fn summarize_public_syntax_for_diag(syntax: &PropertySyntax) -> String {
     match syntax {
@@ -427,18 +415,4 @@ pub(crate) fn contains_light_dark_fn(raw: &str) -> bool {
 }
 
 /// 判定原始文本是否为单个严格 `<integer>` 记号（拒绝 `1.0`、`1e2` 等非整数词法）。
-pub(crate) fn is_strict_integer_raw(raw: &str) -> bool {
-    let Ok(tokens) = tokenize(raw) else {
-        return false;
-    };
-    let mut non_ws = tokens
-        .iter()
-        .filter(|t| !matches!(t.token, CssToken::Whitespace));
-    let Some(first) = non_ws.next() else {
-        return false;
-    };
-    if non_ws.next().is_some() {
-        return false;
-    }
-    matches!(first.token, CssToken::Number { is_int: true, .. })
-}
+pub(crate) use super::super::value_helpers::is_strict_integer_raw;

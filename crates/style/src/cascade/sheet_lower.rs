@@ -346,6 +346,7 @@ impl SheetBuilder {
                     inherits: staged.prep.inherits,
                     initial_value: staged.prep.initial_value,
                 },
+                initial_value_ast: None,
                 conditions: staged.conditions,
                 layer: staged.layer,
             });
@@ -1040,6 +1041,7 @@ impl LoweredSinkState for SheetBuilder {
             let slot = self.properties.len();
             self.properties.push(CompiledPropertyRule {
                 prop,
+                initial_value_ast: None,
                 conditions: Arc::from([]),
                 layer: None,
             });
@@ -1226,6 +1228,7 @@ impl LoweredStaged {
                     inherits: prep.inherits,
                     initial_value: prep.initial_value,
                 },
+                initial_value_ast: None,
                 conditions: Arc::from([]),
                 layer: None,
             })
@@ -1273,6 +1276,7 @@ impl LoweredStaged {
                 checked_current: self.config.matrix.profile() == CapabilityProfile::Current,
                 required_caps,
                 theme_defaults: Arc::from([]),
+                theme_defaults_ast: Arc::from([]),
                 deps: meta.deps,
                 targets_descendants: meta.targets_descendants,
                 descendant_has_container_queries: meta.descendant_has_container_queries,

@@ -391,7 +391,7 @@ impl PlanNode {
         }
     }
 
-    /// 宏专用：给元素节点附加经 [`InlineDecl::parse_css_cached`] 懒缓存解析的结果；
+    /// 宏专用：给元素节点附加经 `InlineDecl::from_static_decls_cached` 懒水合的结果；
     /// 若运行期全局池耗尽或解析失败，把错误暂存到计划中由 runtime 挂载期转为 `MountError::Style` 而不 panic。
     #[doc(hidden)]
     pub fn with_inline_decls_result(

@@ -610,17 +610,14 @@ impl TreeRelationFacts {
 
 /// 迭代保守判定复合选择器静态事实是否可能命中节点（零调用栈递归，覆盖深层 `FULL_CASCADE` 脱糖 `:is`/`:where`）。
 pub(super) fn compound_static_may_match(
-    root: &zenui_css_value_parse::selector::CompoundSelector,
+    root: &zenui_css_ir::selector::CompoundSelector,
     node: &super::super::facts::NodeFacts,
     class_index: Option<&super::super::facts_index::ClassIndex>,
 ) -> bool {
-    use zenui_css_value_parse::selector::{CompoundSelector, PseudoClass, SimpleSelector};
+    use zenui_css_ir::selector::{CompoundSelector, PseudoClass, SimpleSelector};
     enum Frame<'a> {
         And(&'a CompoundSelector, usize),
-        Or(
-            &'a [zenui_css_value_parse::selector::ComplexSelector],
-            usize,
-        ),
+        Or(&'a [zenui_css_ir::selector::ComplexSelector], usize),
     }
 
     let check_non_recursive = |comp: &CompoundSelector| -> Option<usize> {

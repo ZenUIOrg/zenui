@@ -198,7 +198,7 @@ impl TextOverflowVal {
         match self {
             Self::Clip => "clip".to_owned(),
             Self::Ellipsis => "ellipsis".to_owned(),
-            Self::Custom(id) => super::resolve_custom::escape_css_string_literal(id.as_str()),
+            Self::Custom(id) => super::value_helpers::escape_css_string_literal(id.as_str()),
         }
     }
 }
@@ -291,7 +291,7 @@ fn format_features_css(entries: &[OpenTypeFeature]) -> String {
     let mut parts = Vec::with_capacity(entries.len());
     for feat in entries {
         let tag_str = std::str::from_utf8(&feat.tag).unwrap_or("    ");
-        let quoted = super::resolve_custom::escape_css_string_literal(tag_str);
+        let quoted = super::value_helpers::escape_css_string_literal(tag_str);
         if feat.value == 1 {
             parts.push(quoted);
         } else {
@@ -441,7 +441,7 @@ fn format_variations_css(entries: &[OpenTypeVariation]) -> String {
     let mut parts = Vec::with_capacity(entries.len());
     for var in entries {
         let tag_str = std::str::from_utf8(&var.tag).unwrap_or("    ");
-        let quoted = super::resolve_custom::escape_css_string_literal(tag_str);
+        let quoted = super::value_helpers::escape_css_string_literal(tag_str);
         let num = super::calc_eval::format_css_number(f64::from(var.value()));
         parts.push(format!("{quoted} {num}"));
     }

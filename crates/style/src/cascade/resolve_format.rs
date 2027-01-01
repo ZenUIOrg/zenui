@@ -5,7 +5,7 @@
 //! 确保未显式写入或经 `initial`/`inherit`/`unset` 落盘的属性也能通过
 //! `ResolveTrace::computed_value` 返回与浏览器一致的规范文本。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
+use zenui_css_ir::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{CalcContext, EvalQty, css_clamp_f64, eval_css_qty, format_css_number};
 #[cfg(any(test, feature = "cssom-trace"))]
@@ -1281,7 +1281,7 @@ pub(crate) fn format_grid_line_value(value: &CssValue, ctx: &CalcContext) -> Str
             }
             other => {
                 if let Some(s) = super::value::extract_ident_text(other) {
-                    let escaped = zenui_css_value_parse::at_rule::escape_css_ident(&s);
+                    let escaped = zenui_css_ir::lexer::escape_css_ident(&s);
                     if ident_part.is_none() {
                         ident_part = Some(escaped);
                     } else {

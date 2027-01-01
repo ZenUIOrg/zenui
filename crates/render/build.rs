@@ -1,6 +1,6 @@
 //! 从单源数据表 `data/lucide.tsv` 生成 `BuiltinIcon` 枚举，并在构建期将框架内置
 //! preflight / intrinsic / fallback `@keyframes` 样式表经 `CapabilityMatrix::CURRENT`
-//! 预编译为确定性 `ZCS1` 二进制载荷，使运行期 `zenui-render` 完全不依赖完整 CSS 解析器。
+//! 预编译为确定性类型化静态 IR（`StaticSheet`），使运行期 `zenui-render` 零 CSS 解析器依赖。
 
 use std::collections::BTreeSet;
 use std::env;
@@ -239,16 +239,13 @@ fn compile_builtin_css_blobs(out_dir: &Path) {
     println!("cargo:rerun-if-changed=src/scene/builtin_css_sources.rs");
     let matrix = zenui_style::cascade::CapabilityMatrix::CURRENT;
     for (file_name, css_src) in [
+        ("preflight_base.rs", builtin_css_sources::PREFLIGHT_BASE_CSS),
         (
-            "preflight_base.zcs1",
-            builtin_css_sources::PREFLIGHT_BASE_CSS,
-        ),
-        (
-            "intrinsic_components.zcs1",
+            "intrinsic_components.rs",
             builtin_css_sources::INTRINSIC_COMPONENTS_CSS,
         ),
         (
-            "builtin_fallback_keyframes.zcs1",
+            "builtin_fallback_keyframes.rs",
             builtin_css_sources::BUILTIN_FALLBACK_KEYFRAMES_CSS,
         ),
     ] {
@@ -260,8 +257,11 @@ fn compile_builtin_css_blobs(out_dir: &Path) {
             .unwrap_or_else(|err| {
                 panic!("built-in CSS `{file_name}` must strip @supports under CURRENT: {err}")
             });
-        let blob = zenui_style::cascade::encode_compiled_sheet(&sheet);
-        fs::write(out_dir.join(file_name), blob)
+        let ir_expr = zenui_style::cascade::emit_static_sheet_rust(&sheet)
+            .unwrap_or_else(|err| panic!("emit static IR for `{file_name}`: {err}"));
+        let generated =
+            format!("{{\n    use zenui_style::cascade::static_ir as __z;\n    {ir_expr}\n}}\n");
+        fs::write(out_dir.join(file_name), generated)
             .unwrap_or_else(|err| panic!("write `{file_name}`: {err}"));
     }
 }

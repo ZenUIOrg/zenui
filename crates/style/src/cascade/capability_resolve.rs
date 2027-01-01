@@ -9,13 +9,14 @@
 //! 3. 对允许在解析期进入级联的上下文相关 CSS-wide 关键字（`revert-layer`、`inherit` 及继承属性
 //!    `cursor` 上的 `unset`/`revert`），在 resolve 落定后核验最终计算值是否落入 S01 排除集合。
 
+#[cfg(feature = "runtime-css")]
 use std::collections::HashSet;
 #[cfg(feature = "runtime-css")]
 use std::sync::Arc;
 
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::parser::RuleCondition;
-use zenui_css_value_parse::value::CssWideKeyword;
+use zenui_css_ir::parser::RuleCondition;
+use zenui_css_ir::value::CssWideKeyword;
 
 use super::capability::{
     CapabilityError, CapabilityStatus, RuleTargetContext, check_target_property_constraints,
@@ -25,12 +26,15 @@ use super::capability::{CapabilityMatrix, layer_unsupported_error};
 use super::capability_props::standard_property_status;
 use super::capability_values::check_property_value;
 use super::computed::{ComputedStyle, CursorVal, DisplayVal, Inherited};
-use super::property::{PropertyId, StandardProperty};
+#[cfg(feature = "runtime-css")]
+use super::property::PropertyId;
+use super::property::StandardProperty;
 #[cfg(feature = "runtime-css")]
 use super::property_syntax::check_registered_property_for_current;
 #[cfg(feature = "runtime-css")]
 use super::sheet::{CompiledSheet, StyleLayers};
 use super::shorthand::serialize_css_value_raw;
+#[cfg(feature = "runtime-css")]
 use super::value::Decl;
 
 #[cfg(feature = "runtime-css")]
@@ -54,12 +58,14 @@ pub(super) fn check_supports_syntax_and_active(
 /// `CURRENT` 运行期复核缓存：跨同次 resolve 的未审核样式表与内联声明按
 /// `(ValuePoolId, PropertyId, RuleTargetContext)` 去重，并复用最近一次序列化的无原文池项，
 /// 杜绝多条声明复用同一池条目引发的 `O(N × M)` 重复序列化与重复值树遍历。
+#[cfg(feature = "runtime-css")]
 #[derive(Default)]
 pub(super) struct CurrentDeclMemo {
     checked: HashSet<(u32, PropertyId, u8)>,
     last_raw: Option<(u32, String)>,
 }
 
+#[cfg(feature = "runtime-css")]
 #[inline]
 fn target_ctx_bits(ctx: RuleTargetContext) -> u8 {
     u8::from(ctx.has_dynamic_condition) | (u8::from(ctx.targets_generated_pseudo) << 1)
@@ -159,6 +165,7 @@ fn check_compiled_sheet_for_current_with_memo(
 }
 
 /// 在 `FULL_CASCADE` 档位下校验单条未审核内联声明是否应保留进入级联（非法或拒绝属性静默过滤）。
+#[cfg(feature = "runtime-css")]
 pub(super) fn allows_inline_decl_in_full_cascade(decl: Decl) -> bool {
     let PropertyId::Standard(std_prop) = decl.property else {
         return true;
@@ -178,26 +185,86 @@ pub(super) fn allows_inline_decl_in_full_cascade(decl: Decl) -> bool {
 ///
 /// 始终先判定标准属性是否在 S01 支持集合内，再委托 `check_property_value`；
 /// 绝不对含 `var()`/`attr()` 的未支持/延后属性提前放行。
+#[cfg(not(feature = "runtime-css"))]
+fn is_balanced_custom_raw_value(raw: &str) -> bool {
+    if raw.len() > super::value::MAX_INTERNED_VALUE_BYTES || raw.contains('\0') {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<u8> = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return false;
+                }
+                continue;
+            }
+            b'(' => {
+                if stack.len() >= zenui_css_ir::value::MAX_VALUE_DEPTH {
+                    return false;
+                }
+                stack.push(b')');
+            }
+            b'[' => {
+                if stack.len() >= zenui_css_ir::value::MAX_VALUE_DEPTH {
+                    return false;
+                }
+                stack.push(b']');
+            }
+            b'{' => {
+                if stack.len() >= zenui_css_ir::value::MAX_VALUE_DEPTH {
+                    return false;
+                }
+                stack.push(b'}');
+            }
+            b')' | b']' | b'}' if stack.pop() != Some(bytes[i]) => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    stack.is_empty()
+}
+
 pub(super) fn check_custom_decl_raw_for_current(
     prop_name: &str,
     raw_opt: Option<&str>,
 ) -> Result<(), CapabilityError> {
     if let Some(raw) = raw_opt {
-        zenui_css_value_parse::value::validate_declaration_value_str(raw, false, true).map_err(
-            |_| {
-                CapabilityError::new(
-                    prop_name,
-                    CapabilityStatus::Unsupported {
-                        reason: crate::cascade::capability::cap_reason!(
-                            "malformed `var()` or `attr()` inside custom property value"
-                        ),
-                        suggestion: crate::cascade::capability::cap_hint!(
-                            "ensure every nested `var()` and `attr()` has valid syntax"
-                        ),
-                    },
-                )
-            },
-        )?;
+        #[cfg(feature = "runtime-css")]
+        let invalid =
+            zenui_css_value_parse::value::validate_declaration_value_str(raw, false, true).is_err();
+        #[cfg(not(feature = "runtime-css"))]
+        let invalid = !is_balanced_custom_raw_value(raw);
+        if invalid {
+            return Err(CapabilityError::new(
+                prop_name,
+                CapabilityStatus::Unsupported {
+                    reason: crate::cascade::capability::cap_reason!(
+                        "malformed `var()` or `attr()` inside custom property value"
+                    ),
+                    suggestion: crate::cascade::capability::cap_hint!(
+                        "ensure every nested `var()` and `attr()` has valid syntax"
+                    ),
+                },
+            ));
+        }
     }
     Ok(())
 }
@@ -215,7 +282,7 @@ pub(super) fn check_standard_decl_header_for_current(
 
 pub(super) fn check_standard_decl_parts_for_current(
     std_prop: StandardProperty,
-    css_val: &zenui_css_value_parse::value::CssValue,
+    css_val: &zenui_css_ir::value::CssValue,
     raw_opt: Option<&str>,
     target_ctx: RuleTargetContext,
 ) -> Result<(), CapabilityError> {
@@ -231,6 +298,7 @@ pub(super) fn check_standard_decl_parts_for_current(
     check_property_value(std_prop, css_val, raw)
 }
 
+#[cfg(feature = "runtime-css")]
 pub(super) fn check_compiled_decl_for_current_memoized(
     decl: Decl,
     target_ctx: RuleTargetContext,

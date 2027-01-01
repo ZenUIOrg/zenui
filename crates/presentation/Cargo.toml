@@ -12,5 +12,8 @@ description = "Data-only presentation contract shared by the ZenUI runtime and r
 [dependencies]
 zenui-style.workspace = true
 
+[dev-dependencies]
+zenui-style = { workspace = true, features = ["runtime-css"] }
+
 [lints]
 workspace = true

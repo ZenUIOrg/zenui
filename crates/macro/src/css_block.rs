@@ -9,7 +9,7 @@ use proc_macro2::{Delimiter as PmDelimiter, LineColumn, Spacing, Span, TokenStre
 use syn::spanned::Spanned;
 use zenui_css::lexer::{MacroToken, tokens_to_css};
 use zenui_css::syntax::Delimiter as CssDelimiter;
-use zenui_style::cascade::{CapabilityMatrix, CompiledSheet, encode_compiled_sheet};
+use zenui_style::cascade::{CapabilityMatrix, CompiledSheet, build_static_sheet};
 
 /// `#[component]` 内全部 `css!` 块的编译期汇总结果。
 pub(crate) struct CompiledCssBlocks {
@@ -18,11 +18,11 @@ pub(crate) struct CompiledCssBlocks {
     /// 合并后的规范化 CSS 原文（供单测核对词法重建保真性）。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) css: String,
-    /// 供 `Sheet::scope_compiled_blob` 携带的 `ZCS1` 编译期二进制载荷（运行期零解析水合）。
-    pub(crate) blob: Vec<u8>,
+    /// 供 `Sheet::scope_static_sheet` 携带的类型化静态 IR 表达式（运行期零解析水合）。
+    pub(crate) static_sheet_expr: Option<String>,
 }
 
-/// 校验全部 `css!` 块并提取去重 hook、规范化 CSS 原文与 `ZCS1` 编译期载荷。
+/// 校验全部 `css!` 块并提取去重 hook、规范化 CSS 原文与类型化静态 IR 表达式。
 pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledCssBlocks> {
     let mut hooks: Vec<String> = Vec::new();
     let mut parts: Vec<String> = Vec::with_capacity(blocks.len());
@@ -42,9 +42,9 @@ pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledC
         last_sheet = Some(sheet);
     }
     let css = parts.join("\n");
-    // 多个 `css!` 块合并后会以单一 `ZCS1` 载荷进入 `Sheet::scope_compiled_blob`；
-    // 编译期整体解析一次并编码，运行期零 CSS 词法/语法解析。
-    let blob = if parts.len() > 1 {
+    // 多个 `css!` 块合并后会以单一 `StaticSheet` 进入 `Sheet::scope_static_sheet`；
+    // 编译期整体解析一次并降级为类型化静态 IR，运行期零 CSS 词法/语法/值解析。
+    let static_sheet_expr = if parts.len() > 1 {
         let span = blocks[0].span();
         let combined =
             CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).map_err(|err| {
@@ -53,17 +53,38 @@ pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledC
         let stripped = combined.without_supports_conditions().map_err(|err| {
             syn::Error::new(span, format!("invalid combined `css!` blocks: {err}"))
         })?;
-        encode_compiled_sheet(&stripped)
+        let owned = build_static_sheet(&stripped).map_err(|err| {
+            syn::Error::new(span, format!("invalid combined `css!` blocks: {err}"))
+        })?;
+        #[cfg(test)]
+        crate::tests::record_emitted_sheet(
+            owned
+                .hydrate(true)
+                .expect("emitted combined css! StaticSheet must hydrate cleanly"),
+        );
+        Some(owned.to_rust_expr())
     } else if let Some(sheet) = last_sheet {
         let span = blocks[0].span();
         let stripped = sheet
             .without_supports_conditions()
             .map_err(|err| syn::Error::new(span, format!("invalid `css!` block: {err}")))?;
-        encode_compiled_sheet(&stripped)
+        let owned = build_static_sheet(&stripped)
+            .map_err(|err| syn::Error::new(span, format!("invalid `css!` block: {err}")))?;
+        #[cfg(test)]
+        crate::tests::record_emitted_sheet(
+            owned
+                .hydrate(true)
+                .expect("emitted css! StaticSheet must hydrate cleanly"),
+        );
+        Some(owned.to_rust_expr())
     } else {
-        Vec::new()
+        None
     };
-    Ok(CompiledCssBlocks { hooks, css, blob })
+    Ok(CompiledCssBlocks {
+        hooks,
+        css,
+        static_sheet_expr,
+    })
 }
 
 #[derive(Clone, Copy)]

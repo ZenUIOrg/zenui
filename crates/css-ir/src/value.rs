@@ -1,5 +1,9 @@
 //! 符号保留的 CSS 值语法 AST、单位、颜色空间与命名色查找表。
 
+pub use crate::value_color_nfa::{
+    ColorChannelSlot, check_color_legacy_comma_nfa, check_color_mix_nfa, check_color_space_nfa,
+};
+
 /// CSS-wide 关键字。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CssWideKeyword {

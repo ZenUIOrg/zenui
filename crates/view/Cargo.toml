@@ -14,5 +14,8 @@ zenui-core.workspace = true
 zenui-presentation.workspace = true
 zenui-style.workspace = true
 
+[dev-dependencies]
+zenui-style = { workspace = true, features = ["runtime-css"] }
+
 [lints]
 workspace = true

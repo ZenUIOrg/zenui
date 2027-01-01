@@ -6,7 +6,7 @@
 //! - 不含代换函数的静态字面量必须满足属性文法，否则在构表期被静默丢弃（不遮蔽低优先级合法声明），
 //!   同时使 `@supports (<prop>: <val>)` 求值为 `false`。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{CalcContext, EvalQty, eval_css_qty};
 use super::capability_calc::{
@@ -26,7 +26,6 @@ use super::decl_validate_fn::{
 };
 use super::facts::SystemColorPalette;
 use super::property::StandardProperty;
-use super::property_syntax::is_strict_integer_raw;
 use super::resolve_apply_bg::parse_background_box_layer;
 use super::resolve_apply_eval::{
     eval_align_for_prop, eval_font_variant_numeric, eval_text_decoration_line,
@@ -37,6 +36,7 @@ use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::shorthand_grid_flex::{is_animation_range_name, parse_and_format_grid_template_areas};
 use super::text_types::{MAX_INTERNED_FONT_SETTINGS_ENTRIES, MAX_INTERNED_TEXT_OVERFLOW_BYTES};
 use super::types::{CascadeDirection, ColorRgba, ColorSchemePref};
+use super::value_helpers::is_strict_integer_raw;
 
 pub(super) fn dummy_calc_ctx() -> CalcContext {
     CalcContext {
@@ -87,11 +87,17 @@ pub(crate) fn is_valid_full_cascade_decl(
     if matches!(value, CssValue::Wide(_)) {
         return true;
     }
-    if contains_malformed_var_fn(value)
-        || raw_value.is_some_and(|r| {
-            zenui_css_value_parse::value::validate_declaration_value_str(r, false, true).is_err()
-        })
-    {
+    if contains_malformed_var_fn(value) {
+        return false;
+    }
+    #[cfg(feature = "runtime-css")]
+    if raw_value.is_some_and(|r| {
+        zenui_css_value_parse::value::validate_declaration_value_str(r, false, true).is_err()
+    }) {
+        return false;
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    if raw_value.is_some_and(|r| !super::static_value_parse::is_safe_static_value_syntax(r)) {
         return false;
     }
     if value_has_substitution(value) {

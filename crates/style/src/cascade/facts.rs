@@ -6,17 +6,19 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "runtime-css")]
+use zenui_css_ir::parser::ParsedRule;
+#[cfg(feature = "runtime-css")]
+use zenui_css_ir::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
+#[cfg(feature = "runtime-css")]
+use zenui_css_ir::value::CssValue;
+#[cfg(feature = "runtime-css")]
+use zenui_css_ir::value::CssWideKeyword;
+#[cfg(feature = "runtime-css")]
 use zenui_css_parse::parser::parse_stylesheet;
-#[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::parser::ParsedRule;
-#[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::selector::{PseudoClass, SelectorList, SelectorProfile, SimpleSelector};
-use zenui_css_value_parse::value::CssValue;
-#[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::value::CssWideKeyword;
 
 #[cfg(feature = "runtime-css")]
 use super::Importance;
@@ -24,10 +26,12 @@ use super::capability::{CapabilityError, CapabilityMatrix};
 use super::deps::TreeRelationFacts;
 use super::facts_index::TreeIndex;
 use super::property::{CustomPropId, PropertyId};
+#[cfg(feature = "runtime-css")]
 use super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
 #[cfg(feature = "runtime-css")]
 use super::sheet::LayerRankTable;
 use super::sheet::SheetParseError;
+use super::theme_palette::{ThemeVarMask, TypedThemeEntry, theme_var_slot_from_name};
 use super::types::{
     CascadeDirection, CascadeMediaType, CascadePseudoElement, ColorRgba, ColorSchemePref,
     ContrastPref, FixedFactor, FixedPx, ForcedColorsPref, HoverPref, PointerPref,
@@ -896,11 +900,15 @@ impl SystemColorPalette {
 }
 
 /// 根主题自定义属性表（有序 `BTreeMap`，确定性遍历）。
-///
+static NEXT_THEME_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug)]
 struct CompiledThemeCache {
+    theme_id: u64,
     is_pure_literal: bool,
+    derived_dep_mask: ThemeVarMask,
     root_custom_props: Option<Arc<super::computed::CustomProps>>,
+    #[cfg(feature = "runtime-css")]
     parsed_values: HashMap<CustomPropId, OnceLock<Option<CssValue>>>,
 }
 
@@ -911,6 +919,8 @@ struct CompiledThemeCache {
 #[derive(Debug, Default)]
 pub struct ThemeVars {
     vars: BTreeMap<CustomPropId, String>,
+    /// 内建 `Theme` 投影写入的类型化条目与预归约值（避免运行期对 `"rgb(...)"`/`"calc(...)"` 重复词法化与复解析）。
+    typed_entries: HashMap<CustomPropId, TypedThemeEntry>,
     revert_fallbacks: BTreeMap<CustomPropId, Vec<String>>,
     /// 不完整自定义主题缺失的必选语义令牌名（`--color-*`）；完整主题为空，热路径零开销。
     missing_required: BTreeSet<String>,
@@ -922,6 +932,7 @@ impl Clone for ThemeVars {
     fn clone(&self) -> Self {
         Self {
             vars: self.vars.clone(),
+            typed_entries: self.typed_entries.clone(),
             revert_fallbacks: self.revert_fallbacks.clone(),
             missing_required: self.missing_required.clone(),
             compiled: OnceLock::new(),
@@ -1006,12 +1017,43 @@ impl ThemeVars {
         let PropertyId::Custom(id) = PropertyId::try_from_css_name(name)? else {
             return Err(DeclInternError::UnknownProperty(name.to_owned()));
         };
+        #[cfg(feature = "runtime-css")]
         let val = zenui_css_value_parse::parser::recover_declaration_value_eof(&value.into());
+        #[cfg(not(feature = "runtime-css"))]
+        let val = value.into();
         self.vars.insert(id, val);
+        self.typed_entries.remove(&id);
+        if let Some(slot) = theme_var_slot_from_name(name) {
+            self.typed_entries
+                .retain(|_, entry| !entry.deps.contains(slot));
+        }
         self.revert_fallbacks.remove(&id);
         self.missing_required.remove(name);
         let _ = self.compiled.take();
         Ok(())
+    }
+
+    /// 供内建 [`crate::theme::Theme`] 投影直接写入已校验且类型化的主题变量（零 EOF 词法恢复与零运行期复解析）。
+    pub(crate) fn insert_typed(
+        &mut self,
+        name: &str,
+        raw: impl Into<String>,
+        entry: TypedThemeEntry,
+    ) -> Result<(), DeclInternError> {
+        let PropertyId::Custom(id) = PropertyId::try_from_css_name(name)? else {
+            return Err(DeclInternError::UnknownProperty(name.to_owned()));
+        };
+        self.vars.insert(id, raw.into());
+        self.typed_entries.insert(id, entry);
+        self.revert_fallbacks.remove(&id);
+        self.missing_required.remove(name);
+        let _ = self.compiled.take();
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn typed_entry(&self, id: CustomPropId) -> Option<&TypedThemeEntry> {
+        self.typed_entries.get(&id)
     }
 
     /// 标记一条由不完整主题显式缺失的语义自定义属性名（若表内已存在有效值则忽略）。
@@ -1140,62 +1182,142 @@ impl ThemeVars {
         self.vars.get(&id).map(String::as_str)
     }
 
+    /// 读取纯主题快表中的预归约值（对派生变量返回如 `"10px"` / `"calc(10px * 0.6)"`），未命中类型化表时回退原文。
+    #[cfg(feature = "runtime-css")]
+    #[inline]
+    pub(crate) fn reduced_get(&self, id: CustomPropId) -> Option<&str> {
+        if let Some(entry) = self.typed_entries.get(&id) {
+            return Some(entry.reduced_raw.as_str());
+        }
+        self.vars.get(&id).map(String::as_str)
+    }
+
+    /// 迭代全部类型化主题条目（供纯静态模式在 `:root` 覆写依赖变量时动态重算派生变量）。
+    #[cfg(any(not(feature = "runtime-css"), test))]
+    pub(crate) fn iter_typed_entries(
+        &self,
+    ) -> impl Iterator<Item = (CustomPropId, &super::theme_palette::TypedThemeEntry)> {
+        self.typed_entries.iter().map(|(&id, entry)| (id, entry))
+    }
+
     fn compiled_cache(&self) -> &CompiledThemeCache {
         self.compiled.get_or_init(|| {
             let mut is_pure = self.revert_fallbacks.is_empty() && self.missing_required.is_empty();
             let mut total_bytes = 0usize;
+            let mut derived_dep_mask = ThemeVarMask::EMPTY;
             if is_pure {
-                for raw in self.vars.values() {
-                    total_bytes = total_bytes.saturating_add(raw.len());
-                    if total_bytes > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES
-                        || raw.len() > super::resolve::MAX_VAR_EXPANDED_BYTES
-                        || raw.contains('\0')
-                        || has_real_var_or_attr_token(raw)
-                        || parse_single_wide_keyword(raw).is_some()
-                        || zenui_css_value_parse::value::validate_declaration_value_str(
-                            raw, false, true,
-                        )
-                        .is_err()
-                    {
-                        is_pure = false;
-                        break;
+                for (&id, raw) in &self.vars {
+                    if let Some(typed) = self.typed_entries.get(&id) {
+                        derived_dep_mask = derived_dep_mask.union(typed.deps);
+                        total_bytes = total_bytes.saturating_add(typed.reduced_raw.len());
+                        if total_bytes > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES
+                            || typed.reduced_raw.len() > super::resolve::MAX_VAR_EXPANDED_BYTES
+                            || typed.reduced_raw.contains('\0')
+                        {
+                            is_pure = false;
+                            break;
+                        }
+                    } else {
+                        total_bytes = total_bytes.saturating_add(raw.len());
+                        #[cfg(feature = "runtime-css")]
+                        let invalid_raw = has_real_var_or_attr_token(raw)
+                            || parse_single_wide_keyword(raw).is_some()
+                            || zenui_css_value_parse::value::validate_declaration_value_str(
+                                raw, false, true,
+                            )
+                            .is_err();
+                        #[cfg(not(feature = "runtime-css"))]
+                        let invalid_raw = {
+                            let lower = raw.trim_ascii().to_ascii_lowercase();
+                            lower.contains("var(")
+                                || lower.contains("attr(")
+                                || matches!(
+                                    lower.as_str(),
+                                    "initial" | "inherit" | "unset" | "revert" | "revert-layer"
+                                )
+                                || !super::static_value_parse::is_safe_static_value_syntax(raw)
+                        };
+                        if total_bytes > super::resolve::MAX_ELEMENT_CUSTOM_PROP_BYTES
+                            || raw.len() > super::resolve::MAX_VAR_EXPANDED_BYTES
+                            || raw.contains('\0')
+                            || invalid_raw
+                        {
+                            is_pure = false;
+                            break;
+                        }
                     }
                 }
             }
-            let (root_custom_props, parsed_values) = if is_pure {
+            let mut theme_id = 0u64;
+            let mut root_custom_props = None;
+            #[cfg(feature = "runtime-css")]
+            let mut parsed_values = HashMap::new();
+            if is_pure {
                 let mut map = BTreeMap::new();
-                let mut parsed = HashMap::with_capacity(self.vars.len());
-                for (&id, raw) in &self.vars {
-                    map.insert(id, super::computed::CustomPropValue::Valid(raw.clone()));
-                    parsed.insert(id, OnceLock::new());
+                #[cfg(feature = "runtime-css")]
+                {
+                    parsed_values.reserve(self.vars.len());
                 }
-                let arc = (!map.is_empty())
+                for (&id, raw) in &self.vars {
+                    if let Some(typed) = self.typed_entries.get(&id) {
+                        map.insert(
+                            id,
+                            super::computed::CustomPropValue::Valid(typed.reduced_raw.clone()),
+                        );
+                        #[cfg(feature = "runtime-css")]
+                        {
+                            let slot = OnceLock::new();
+                            let _ = slot.set(Some(typed.reduced_value.clone()));
+                            parsed_values.insert(id, slot);
+                        }
+                    } else {
+                        map.insert(id, super::computed::CustomPropValue::Valid(raw.clone()));
+                        #[cfg(feature = "runtime-css")]
+                        parsed_values.insert(id, OnceLock::new());
+                    }
+                }
+                root_custom_props = (!map.is_empty())
                     .then(|| Arc::new(super::computed::CustomProps { values: map }));
-                (arc, parsed)
-            } else {
-                (None, HashMap::new())
-            };
+                theme_id = NEXT_THEME_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+            }
             CompiledThemeCache {
+                theme_id,
                 is_pure_literal: is_pure,
+                derived_dep_mask,
                 root_custom_props,
+                #[cfg(feature = "runtime-css")]
                 parsed_values,
             }
         })
     }
 
-    /// 主题表内全部条目是否均为已校验、无 `var()`/`attr()` 且在元素字节预算内的纯字面量。
+    /// 主题表内全部条目是否均为已校验（或预归约）、无剩余 `var()`/`attr()` 且在元素字节预算内的快路径主题。
     #[inline]
     pub(crate) fn is_pure_literal(&self) -> bool {
         self.compiled_cache().is_pure_literal
     }
 
-    /// 当主题表为纯字面量时，返回预构建的 `:root` 共享 `Arc<CustomProps>`（空表返回 `None`）。
+    /// 返回纯主题快表缓存的唯一单调实例标识（非纯快表返回 `None`）。
+    #[inline]
+    pub(crate) fn theme_cache_id(&self) -> Option<u64> {
+        let cache = self.compiled_cache();
+        (cache.is_pure_literal && cache.theme_id != 0).then_some(cache.theme_id)
+    }
+
+    /// 返回预归约派生变量（如 `--radius-*`、`--ring-width-focus`）所依赖的上游主题变量槽位掩码。
+    #[inline]
+    pub(crate) fn derived_dep_mask(&self) -> ThemeVarMask {
+        self.compiled_cache().derived_dep_mask
+    }
+
+    /// 当主题表为纯字面量/预归约快表时，返回预构建的 `:root` 共享 `Arc<CustomProps>`（空表返回 `None`）。
     #[inline]
     pub(crate) fn root_custom_props(&self) -> Option<&Arc<super::computed::CustomProps>> {
         self.compiled_cache().root_custom_props.as_ref()
     }
 
-    /// 对纯字面量主题变量执行一次惰性 `CssValue` 解析并缓存，后续所有元素与窗口零词法化、零分配直接借用。
+    /// 对纯字面量或预归约主题变量返回其精确归约文本与预解析 `&CssValue`，零词法化、零分配直接借用。
+    #[cfg(feature = "runtime-css")]
     #[inline]
     pub(crate) fn cached_parsed_value(
         &self,
@@ -1205,13 +1327,18 @@ impl ThemeVars {
         if !cache.is_pure_literal {
             return None;
         }
-        let raw = self.vars.get(&id)?.as_str();
+        let raw = cache
+            .root_custom_props
+            .as_ref()
+            .and_then(|cp| cp.values.get(&id))
+            .and_then(|v| v.as_valid())?;
         let slot = cache.parsed_values.get(&id)?;
         let parsed =
             slot.get_or_init(|| super::resolve_var::reparse_substituted_value("color", raw));
         Some((raw, parsed.as_ref()))
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn revert_layer_fallback(&self, id: CustomPropId, depth: usize) -> Option<&str> {
         self.revert_fallbacks
             .get(&id)
@@ -1366,6 +1493,7 @@ pub(crate) struct StrictMissing<'a> {
 }
 
 impl<'a> StrictMissing<'a> {
+    #[cfg(feature = "runtime-css")]
     pub(crate) const DISABLED: Self = Self {
         all: false,
         theme_vars: None,
@@ -1381,6 +1509,7 @@ impl<'a> StrictMissing<'a> {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn when(self, active: bool) -> Self {
         if active { self } else { Self::DISABLED }
     }

@@ -1,6 +1,6 @@
 //! 复合 CSS 简写属性（border/outline/flex/background/font/transition/animation 等）展开与记号序列化。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
+use zenui_css_ir::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{EvalQty, eval_css_qty};
 use super::capability_calc::{calc_contains_percentage, is_full_cascade_length_unit};
@@ -53,8 +53,8 @@ pub(super) fn is_color_val(v: &CssValue) -> bool {
         CssValue::Color(_) => true,
         CssValue::Ident(s) => {
             s.eq_ignore_ascii_case("currentcolor")
-                || zenui_css_value_parse::value::lookup_named_color_index(s).is_some()
-                || zenui_css_value_parse::value::SystemColor::from_css(s).is_some()
+                || zenui_css_ir::value::lookup_named_color_index(s).is_some()
+                || zenui_css_ir::value::SystemColor::from_css(s).is_some()
         }
         CssValue::Function { name, .. } => matches!(
             name.to_ascii_lowercase().as_str(),
@@ -198,7 +198,7 @@ pub(crate) fn expand_border_shorthand(
     let w = width.unwrap_or_else(|| CssValue::Ident("medium".to_owned()));
     let s = style.unwrap_or_else(|| CssValue::Ident("none".to_owned()));
     let c = color.unwrap_or(CssValue::Color(
-        zenui_css_value_parse::value::CssColor::CurrentColor(None),
+        zenui_css_ir::value::CssColor::CurrentColor(None),
     ));
 
     let targets = shorthand_targets(prop, dir);
@@ -250,7 +250,7 @@ pub(crate) fn expand_outline_shorthand(
         (
             P::OutlineColor,
             color.unwrap_or(CssValue::Color(
-                zenui_css_value_parse::value::CssColor::CurrentColor(None),
+                zenui_css_ir::value::CssColor::CurrentColor(None),
             )),
         ),
     ])
@@ -392,7 +392,7 @@ pub(crate) fn expand_text_decoration(
     let mut seen_color = false;
     let mut seen_thickness = false;
     let mut style = CssValue::Ident("solid".to_owned());
-    let mut color = CssValue::Color(zenui_css_value_parse::value::CssColor::CurrentColor(None));
+    let mut color = CssValue::Color(zenui_css_ir::value::CssColor::CurrentColor(None));
     let mut thickness = CssValue::Ident("auto".to_owned());
 
     for item in items {
@@ -1119,3 +1119,37 @@ pub(super) fn slice_to_css_value(slice: &[CssValue]) -> Option<CssValue> {
 }
 
 pub(crate) use super::value_helpers::serialize_css_value_raw;
+
+/// 纯静态模式：在 AST 级 `var()` 代换完成后直接展开简写并校验全部分量合法性（零重新解析）。
+#[cfg(any(not(feature = "runtime-css"), test))]
+pub(crate) fn expand_shorthand_after_var_ast(
+    shorthand: StandardProperty,
+    val: CssValue,
+    dir: CascadeDirection,
+    capability: super::capability::CapabilityMatrix,
+) -> Option<Vec<(StandardProperty, CssValue)>> {
+    if capability.profile() == super::capability::CapabilityProfile::Current
+        && !super::capability_props::standard_property_status(shorthand).is_supported()
+    {
+        return None;
+    }
+    if let CssValue::Wide(kw) = val {
+        return Some(
+            super::shorthand::shorthand_targets_for(shorthand, dir, capability)
+                .into_iter()
+                .map(|t| (t, CssValue::Wide(kw)))
+                .collect(),
+        );
+    }
+    if super::value::css_value_contains_var(&val) || super::value::css_value_contains_attr(&val) {
+        return None;
+    }
+    let expanded = super::shorthand::expand_concrete_shorthand(shorthand, &val, dir)?;
+    if !expanded
+        .iter()
+        .all(|(lh, sub)| super::decl_validate::is_valid_shorthand_component(*lh, sub))
+    {
+        return None;
+    }
+    Some(expanded)
+}

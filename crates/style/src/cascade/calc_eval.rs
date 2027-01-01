@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssValue, Unit};
+use zenui_css_ir::value::{CalcExpr, CalcMathArg, CssValue, Unit};
 
 use super::calc_eval_ops::{
     EXP_DEG, EXP_ZERO, HINT_PX, add_qty, combine_deferred_final_args, div_qty, eval_atan2_deferred,
@@ -15,9 +15,10 @@ use super::calc_eval_ops::{
     scalar_compound_to_deferred, sub_qty,
 };
 use super::computed::{ComputedLineHeight, LineHeightExact};
+#[cfg(feature = "runtime-css")]
+use super::types::FixedMs;
 use super::types::{
-    DeferredMathNode, FixedMs, FixedPercent, FixedPx, LengthPercentage, MathF64, MathLengthId,
-    RoundStrategy,
+    DeferredMathNode, FixedPercent, FixedPx, LengthPercentage, MathF64, MathLengthId, RoundStrategy,
 };
 
 /// 计算元素当前用于 `lh` / `rlh` 单位换算的行高像素值（无字形度量时 `normal` 按 CSS Values 4 回退 `1.2em`）。
@@ -458,6 +459,7 @@ impl EvalQty {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn to_deg(&self) -> Option<f64> {
         match *self {
             Self::Deg(d) => Some(d),
@@ -465,6 +467,7 @@ impl EvalQty {
         }
     }
 
+    #[cfg(feature = "runtime-css")]
     pub(crate) fn to_ms(&self) -> Option<FixedMs> {
         match *self {
             Self::Ms(ms) => Some(FixedMs::from_f64_ms(ms)),

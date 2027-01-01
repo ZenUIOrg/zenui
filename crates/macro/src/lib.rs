@@ -8,7 +8,7 @@
 //! `extern crate … as zenui` 别名。宏不依赖 runtime、view、render、host 或
 //! facade，也不在展开期执行用户代码；语法错误经 `syn::Error` 变成编译错误。
 //! 展开产物里带进程级状态的地方只有 `zenui-style` 的驻留表调用
-//! （`Sheet::interned_compiled_blob` / `Sheet::interned_class_tokens`）、
+//! （`Sheet::interned_static_sheet` / `Sheet::interned_class_tokens`）、
 //! `#[component]` 声明的组件级作用域表与懒编译缓存 `static`，以及 `view!` / `recipe!`
 //! 调用点为静态类、内联样式与块级样式表生成的 `OnceLock` 缓存 `static`。
 
@@ -292,6 +292,8 @@ impl Parse for RecipeInput {
 }
 
 fn expand_recipe(input: TokenStream) -> syn::Result<TokenStream> {
+    #[cfg(test)]
+    tests::clear_recorded_ir();
     let RecipeInput { root, span, text } = syn::parse2(input)?;
     let found = style::tokens_with_offsets(&text);
     let tokens: Vec<String> = found.iter().map(|(_, t)| (*t).to_owned()).collect();
@@ -304,6 +306,8 @@ fn expand_recipe(input: TokenStream) -> syn::Result<TokenStream> {
 }
 
 fn expand(input: TokenStream) -> syn::Result<TokenStream> {
+    #[cfg(test)]
+    tests::clear_recorded_ir();
     let ViewInput { root, scope, nodes } = syn::parse2(input)?;
     // 模板 token 流里嵌套的 `view!`（属性闭包、行 factory、子节点块）与外层
     // 模板属于同一个组件作用域与 `root`；它们在 token 层拿到同一张表。
@@ -1146,6 +1150,8 @@ fn children_plan(
 }
 
 fn expand_component(attribute: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    #[cfg(test)]
+    tests::clear_recorded_ir();
     let ComponentOptions { root } = syn::parse2(attribute)?;
     let mut function: ItemFn = syn::parse2(item)?;
     if let ReturnType::Type(_, ty) = &function.sig.output

@@ -578,6 +578,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
                 inherits: sp.inherits,
                 initial_value: sp.initial_value,
             },
+            initial_value_ast: None,
             conditions: sp.conditions,
             layer: sp.layer,
         })
@@ -630,6 +631,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
             checked_current,
             required_caps: header_caps,
             theme_defaults,
+            theme_defaults_ast: Arc::from([]),
             deps: meta.deps,
             targets_descendants: meta.targets_descendants,
             descendant_has_container_queries: meta.descendant_has_container_queries,

@@ -102,7 +102,7 @@ impl PartContext {
         self
     }
 
-    /// 追加经 [`InlineDecl::parse_css_cached`] 缓存解析的 `style="..."` 声明结果；
+    /// 追加经 `InlineDecl::from_static_decls_cached` 懒水合的 `style="..."` 声明结果；
     /// 失败时暂存错误由 runtime 在挂载期统一报告为 `MountError::Style`。
     #[doc(hidden)]
     #[must_use]

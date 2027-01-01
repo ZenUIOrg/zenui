@@ -1,9 +1,11 @@
 //! S01 能力矩阵的 CSS Color 4/5 静态、动态 `var()` 与相对颜色通道校验。
 
-use zenui_css_value_parse::value::{
+use zenui_css_ir::value::{
     ColorChannelSlot, CssColor, CssValue, ListSeparator, check_color_legacy_comma_nfa,
-    check_color_mix_nfa, check_color_space_nfa, check_relative_color_math_fn,
+    check_color_mix_nfa, check_color_space_nfa,
 };
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::value::check_relative_color_math_fn;
 
 use super::capability_calc::{
     CalcExpected, as_ident_lower, calc_is_const_non_finite, is_angle_unit, is_finite_calc_expected,
@@ -208,7 +210,14 @@ fn is_valid_color_slot_token(
     if let CssValue::Function { name, args } = v
         && let Some(kws) = rel_keywords
     {
-        return check_relative_color_math_fn(name, args, slot, kws);
+        #[cfg(feature = "runtime-css")]
+        {
+            return check_relative_color_math_fn(name, args, slot, kws);
+        }
+        #[cfg(not(feature = "runtime-css"))]
+        {
+            return check_relative_color_math_fn_static(name, args, kws);
+        }
     }
     match slot {
         ColorChannelSlot::NumPct => is_color_num_pct_channel(v),
@@ -502,7 +511,7 @@ pub(super) fn is_color_value(v: &CssValue) -> bool {
 }
 
 fn is_color_value_depth(v: &CssValue, depth: usize) -> bool {
-    if depth > zenui_css_value_parse::value::MAX_VALUE_DEPTH {
+    if depth > zenui_css_ir::value::MAX_VALUE_DEPTH {
         return false;
     }
     let check_opt_alpha = |a: Option<&CssValue>| a.is_none_or(is_color_num_pct_channel);
@@ -639,4 +648,86 @@ fn is_color_value_depth(v: &CssValue, depth: usize) -> bool {
         }
         _ => false,
     }
+}
+
+#[cfg(not(feature = "runtime-css"))]
+fn is_css_math_fn_name_static(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "calc"
+            | "min"
+            | "max"
+            | "clamp"
+            | "round"
+            | "mod"
+            | "rem"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "pow"
+            | "sqrt"
+            | "hypot"
+            | "log"
+            | "exp"
+            | "abs"
+            | "sign"
+    )
+}
+
+#[cfg(not(feature = "runtime-css"))]
+fn check_relative_color_math_fn_static(
+    name: &str,
+    args: &[CssValue],
+    rel_keywords: &[&str],
+) -> bool {
+    if !is_css_math_fn_name_static(name) || args.is_empty() {
+        return false;
+    }
+    let mut stack: Vec<&CssValue> = args.iter().collect();
+    while let Some(v) = stack.pop() {
+        match v {
+            CssValue::Number(n) | CssValue::Percentage(n) => {
+                if !n.is_finite() {
+                    return false;
+                }
+            }
+            CssValue::Dimension { value, unit } => {
+                if !value.is_finite() || !is_angle_unit(unit) {
+                    return false;
+                }
+            }
+            CssValue::Ident(kw) => {
+                let l = kw.to_ascii_lowercase();
+                if !rel_keywords.contains(&l.as_str())
+                    && !matches!(
+                        l.as_str(),
+                        "e" | "pi" | "nearest" | "up" | "down" | "to-zero"
+                    )
+                {
+                    return false;
+                }
+            }
+            CssValue::Delim('+' | '-' | '*' | '/') => {}
+            CssValue::Var { .. } => {}
+            CssValue::Calc(expr) => {
+                if calc_is_const_non_finite(expr) {
+                    return false;
+                }
+            }
+            CssValue::List { items, .. } => stack.extend(items.iter()),
+            CssValue::ParenBlock(inner) => stack.push(inner),
+            CssValue::Function { name, args } => {
+                if !is_css_math_fn_name_static(name) || args.is_empty() {
+                    return false;
+                }
+                stack.extend(args.iter());
+            }
+            _ => return false,
+        }
+    }
+    true
 }

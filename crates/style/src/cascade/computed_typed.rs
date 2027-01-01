@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
+use zenui_css_ir::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{CalcContext, EvalQty, eval_angle_deg_f64, eval_css_qty, eval_length_px};
 use super::resolve_apply_eval::eval_integer;

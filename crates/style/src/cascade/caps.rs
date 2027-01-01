@@ -3,10 +3,10 @@
 //! 编码于 `ZCS1` / `ZCI1` 格式版本 3 的头部（`required_caps: u32`），并在解码 Phase 1
 //! 按同一套规则重新计算并强制核对一致，杜绝伪造 `required_caps = 0` 绕过渲染器能力门禁。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::property::{PropertyId, StandardProperty};
-#[cfg(any(feature = "runtime-css", feature = "blob-encode", test))]
+#[cfg(any(feature = "runtime-css", feature = "blob-encode"))]
 use super::sheet::{CompiledRule, KeyframesDef};
 use super::value::{Decl, Value, css_value_contains_attr};
 
@@ -371,7 +371,25 @@ pub(crate) fn required_caps_for_standard_parts(
     })
 }
 
+/// 基于预解析 AST 计算 `@property` 的 `initial-value` 声明携带的可选引擎能力掩码（零解析单源实现）。
+pub(crate) fn required_caps_for_property_initial_value_ast(
+    val: Option<&CssValue>,
+) -> CapabilityFlags {
+    let Some(val) = val else {
+        return CapabilityFlags::NONE;
+    };
+    let mut bits = 0u32;
+    if css_value_contains_attr(val) {
+        bits |= CapabilityFlags::CSS_ATTR.0;
+    }
+    if css_value_contains_gradient(val) {
+        bits |= CapabilityFlags::GRADIENTS.0;
+    }
+    CapabilityFlags(bits)
+}
+
 /// 计算 `@property` 的 `initial-value` 声明携带的可选引擎能力掩码（如 `<image>` 渐变初始值）。
+#[cfg(any(feature = "runtime-css", feature = "blob-encode"))]
 pub(crate) fn required_caps_for_property_initial_value(
     initial_value: Option<&str>,
 ) -> CapabilityFlags {
@@ -381,14 +399,7 @@ pub(crate) fn required_caps_for_property_initial_value(
     let Ok(val) = zenui_css_value_parse::value::parse_value(raw) else {
         return CapabilityFlags::NONE;
     };
-    let mut bits = 0u32;
-    if css_value_contains_attr(&val) {
-        bits |= CapabilityFlags::CSS_ATTR.0;
-    }
-    if css_value_contains_gradient(&val) {
-        bits |= CapabilityFlags::GRADIENTS.0;
-    }
-    CapabilityFlags(bits)
+    required_caps_for_property_initial_value_ast(Some(&val))
 }
 
 /// 按自定义属性值计算可选引擎能力掩码（检测自定义属性中的 `attr(...)` 引用）。
@@ -418,7 +429,7 @@ pub(crate) fn required_caps_for_decl(decl: Decl) -> CapabilityFlags {
 }
 
 /// 计算整张已编译样式表（规则、`@property` 初始值与 `@keyframes`）所需的可选引擎能力掩码。
-#[cfg(any(feature = "runtime-css", feature = "blob-encode", test))]
+#[cfg(any(feature = "runtime-css", feature = "blob-encode"))]
 pub(crate) fn required_caps_for_sheet_parts(
     rules: &[CompiledRule],
     properties: &[super::sheet::CompiledPropertyRule],
@@ -437,9 +448,16 @@ pub(crate) fn required_caps_for_sheet_parts(
         }
     }
     for prop in properties {
-        caps = caps.union(required_caps_for_property_initial_value(
-            prop.prop.initial_value.as_deref(),
-        ));
+        if let Some(ast) = prop.initial_value_ast.as_deref() {
+            caps = caps.union(required_caps_for_property_initial_value_ast(Some(ast)));
+        } else {
+            #[cfg(any(feature = "runtime-css", feature = "blob-encode"))]
+            {
+                caps = caps.union(required_caps_for_property_initial_value(
+                    prop.prop.initial_value.as_deref(),
+                ));
+            }
+        }
     }
     for rule in rules {
         for &decl in rule.decls.iter() {

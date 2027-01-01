@@ -3,19 +3,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::computed_typed::{GridTemplateAreaRect, GridTemplateAreasVal};
 
 use super::decl_validate_fn::{is_track_size, is_valid_line_names_block};
 use super::property::StandardProperty;
-use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::space_items;
 use super::shorthand_bg_font::{
     is_any_repeat_kw, is_bg_image_item, is_bg_position_item, is_bg_size_item,
     is_single_axis_repeat_kw, normalize_position_strict, wrap_comma_layers,
 };
 use super::shorthand_expand::{is_length_or_pct_val, slice_to_css_value};
+use super::value_helpers::escape_css_string_literal;
 
 fn kw(v: &CssValue, allowed: &[&str]) -> bool {
     matches!(v, CssValue::Ident(s) if allowed.iter().any(|k| s.eq_ignore_ascii_case(k)))

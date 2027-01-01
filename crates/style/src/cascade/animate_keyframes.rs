@@ -6,35 +6,48 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use zenui_css_ir::value::{CssValue, CssWideKeyword};
+#[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::lexer::{CssToken, tokenize};
-use zenui_css_value_parse::value::{CssValue, CssWideKeyword};
 
 use super::animate::{
     AnimCategoryFlags, AnimatableProp, anim_category, calc_context_for_style, copy_property_value,
     interpolate_property_into, resync_animated_border_widths, resync_animated_current_color,
 };
 use super::calc_eval::CalcContext;
+#[cfg(not(feature = "runtime-css"))]
+use super::capability::CapabilityProfile;
+#[cfg(not(feature = "runtime-css"))]
+use super::capability_props::standard_property_status;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, CustomPropValue, Inherited, RegisteredProps};
+#[cfg(not(feature = "runtime-css"))]
+use super::decl_validate::is_valid_physical_longhand;
 use super::facts::{Environment, Facts};
 use super::motion_ir::{
     AnimationDirectionVal, AnimationFillModeVal, AnimationIterationCountVal, AnimationPlayStateVal,
     EasingFunction, ResolvedAnimationLayer, eval_easing_function_single,
 };
 use super::property::{CustomPropId, PropertyId, StandardProperty};
+#[cfg(feature = "runtime-css")]
 use super::resolve::{MAX_SUBST_STEPS, MAX_VAR_DEPTH, MAX_VAR_EXPANDED_BYTES};
 use super::resolve_apply::apply_standard_longhand;
 use super::resolve_reset::{
     compute_used_color_scheme, effective_system_colors, reset_property_to_initial,
 };
+#[cfg(feature = "runtime-css")]
 use super::resolve_var::{
     TokenSafeWriter, find_matching_paren, has_real_var_token, reparse_substituted_value,
     split_var_args,
 };
+#[cfg(not(feature = "runtime-css"))]
+use super::resolve_var_static::StaticCustomResolver;
 use super::sheet::KeyframesDef;
-use super::shorthand::{
-    ExpandedDecl, expand_shorthand_after_var, expand_to_physical, serialize_css_value_raw,
-};
+#[cfg(feature = "runtime-css")]
+use super::shorthand::expand_shorthand_after_var;
+#[cfg(not(feature = "runtime-css"))]
+use super::shorthand::expand_shorthand_after_var_ast;
+use super::shorthand::{ExpandedDecl, expand_to_physical, serialize_css_value_raw};
 use super::types::FixedPx;
 use super::value::{Decl, css_value_contains_var};
 use super::written::WrittenProperties;
@@ -124,6 +137,7 @@ const fn is_non_animatable_keyframe_prop(prop: StandardProperty) -> bool {
     )
 }
 
+#[cfg(feature = "runtime-css")]
 fn lookup_custom_var<'a>(
     name: &str,
     base_style: &'a ComputedStyle,
@@ -136,9 +150,10 @@ fn lookup_custom_var<'a>(
     if let Some(val) = base_style.custom.as_deref().and_then(|c| c.values.get(&id)) {
         return val.as_valid();
     }
-    env.theme_vars.get(id)
+    env.theme_vars.reduced_get(id)
 }
 
+#[cfg(feature = "runtime-css")]
 fn substitute_keyframe_vars_inner(
     input: &str,
     base_style: &ComputedStyle,
@@ -197,6 +212,7 @@ fn substitute_keyframe_vars_inner(
     Some(writer.into_string())
 }
 
+#[cfg(feature = "runtime-css")]
 fn substitute_keyframe_vars(
     input: &str,
     base_style: &ComputedStyle,
@@ -290,6 +306,7 @@ impl CompiledKeyframeTimeline {
                                     has_var_or_attr,
                                     ..
                                 } => {
+                                    #[cfg(feature = "runtime-css")]
                                     let effective = if has_var_or_attr
                                         && css_value_contains_var(value.as_ref())
                                     {
@@ -324,33 +341,82 @@ impl CompiledKeyframeTimeline {
                                     } else {
                                         value.into_owned()
                                     };
+                                    #[cfg(not(feature = "runtime-css"))]
+                                    let effective = {
+                                        let _ = raw_var_text;
+                                        if has_var_or_attr && css_value_contains_var(value.as_ref())
+                                        {
+                                            let Some(sub) =
+                                                StaticCustomResolver::substitute_keyframe_ast(
+                                                    value.as_ref(),
+                                                    base_style,
+                                                    env,
+                                                )
+                                            else {
+                                                continue;
+                                            };
+                                            if env.capability.profile()
+                                                == CapabilityProfile::Current
+                                                && !standard_property_status(target).is_supported()
+                                            {
+                                                continue;
+                                            }
+                                            if !is_valid_physical_longhand(target, &sub, None) {
+                                                continue;
+                                            }
+                                            sub
+                                        } else {
+                                            value.into_owned()
+                                        }
+                                    };
                                     resolved_standard.insert(target, effective);
                                 }
                                 ExpandedDecl::PendingShorthand {
                                     target,
                                     shorthand,
                                     raw_text,
+                                    #[cfg(any(not(feature = "runtime-css"), test))]
+                                    value,
                                 } => {
-                                    let idx = if let Some(pos) =
-                                        pending_shorthand_cache.iter().position(|(sh, raw, _)| {
-                                            *sh == shorthand && *raw == raw_text
-                                        }) {
-                                        pos
-                                    } else {
-                                        let computed =
-                                            substitute_keyframe_vars(&raw_text, base_style, env)
+                                    let idx =
+                                        if let Some(pos) = pending_shorthand_cache.iter().position(
+                                            |(sh, raw, _)| *sh == shorthand && *raw == raw_text,
+                                        ) {
+                                            pos
+                                        } else {
+                                            #[cfg(feature = "runtime-css")]
+                                            let computed = {
+                                                #[cfg(test)]
+                                                let _ = value;
+                                                substitute_keyframe_vars(&raw_text, base_style, env)
+                                                    .and_then(|sub| {
+                                                        expand_shorthand_after_var(
+                                                            shorthand,
+                                                            &sub,
+                                                            dir,
+                                                            env.capability,
+                                                        )
+                                                    })
+                                            };
+                                            #[cfg(not(feature = "runtime-css"))]
+                                            let computed =
+                                                StaticCustomResolver::substitute_keyframe_ast(
+                                                    value.as_ref(),
+                                                    base_style,
+                                                    env,
+                                                )
                                                 .and_then(|sub| {
-                                                    expand_shorthand_after_var(
+                                                    expand_shorthand_after_var_ast(
                                                         shorthand,
-                                                        &sub,
+                                                        sub,
                                                         dir,
                                                         env.capability,
                                                     )
                                                 });
-                                        pending_shorthand_cache
-                                            .push((shorthand, raw_text, computed));
-                                        pending_shorthand_cache.len() - 1
-                                    };
+                                            pending_shorthand_cache
+                                                .push((shorthand, raw_text, computed));
+                                            pending_shorthand_cache.len() - 1
+                                        };
                                     if let Some(list) = &pending_shorthand_cache[idx].2 {
                                         for (t, v) in list {
                                             if *t == target {
@@ -368,11 +434,27 @@ impl CompiledKeyframeTimeline {
                             .as_deref()
                             .is_some_and(|s| s.values.contains_key(&cid))
                         {
-                            let raw_css = decl.value.raw_var_text().unwrap_or_else(|| {
-                                serialize_css_value_raw(&decl.value.to_css_value())
-                            });
-                            if let Some(sub) = substitute_keyframe_vars(&raw_css, base_style, env) {
-                                resolved_custom.insert(cid, sub);
+                            #[cfg(feature = "runtime-css")]
+                            {
+                                let raw_css = decl.value.raw_var_text().unwrap_or_else(|| {
+                                    serialize_css_value_raw(&decl.value.to_css_value())
+                                });
+                                if let Some(sub) =
+                                    substitute_keyframe_vars(&raw_css, base_style, env)
+                                {
+                                    resolved_custom.insert(cid, sub);
+                                }
+                            }
+                            #[cfg(not(feature = "runtime-css"))]
+                            {
+                                let ast = decl.value.to_css_value_cow();
+                                if let Some(sub) = StaticCustomResolver::substitute_keyframe_ast(
+                                    ast.as_ref(),
+                                    base_style,
+                                    env,
+                                ) {
+                                    resolved_custom.insert(cid, serialize_css_value_raw(&sub));
+                                }
                             }
                         }
                     }

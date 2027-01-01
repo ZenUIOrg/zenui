@@ -757,25 +757,7 @@ pub(crate) fn try_escape_css_string_literal_bounded(s: &str, max_bytes: usize) -
     Some(out)
 }
 
-/// 转义任意文本为合法 CSS 双引号字符串字面量（按 CSSOM 字符串序列化转义全部 ASCII 控制字符、`\`、`"` 与 `\0`）。
-pub(crate) fn escape_css_string_literal(s: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\0' => out.push_str("\\fffd "),
-            '\x01'..='\x1F' | '\x7F' => {
-                let _ = write!(out, "\\{:x} ", ch as u32);
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
+pub(crate) use super::value_helpers::escape_css_string_literal;
 
 pub(crate) fn find_matching_paren(tokens: &[SpannedToken], func_idx: usize) -> Option<usize> {
     let mut depth = 1usize;

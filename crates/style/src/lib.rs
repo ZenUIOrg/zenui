@@ -9,8 +9,9 @@
 //! 自定义主题契约，动态 `style:*` 属性通过 [`Color`]、[`Length`] 与 [`Opacity`]
 //! 序列化为标准 CSS 声明注入级联管线。
 //!
-//! 本 crate 是 Tier 1 公共面，默认仅依赖 `zenui-css-ir` 与 `zenui-css-value-parse`
-//! （完整样式表解析器 `zenui-css-parse` 受默认关闭的 `runtime-css` 特性门控）；不含布局与绘制。
+//! 本 crate 是 Tier 1 公共面，默认仅依赖 `zenui-css-ir`（运行期值/样式表解析器
+//! `zenui-css-value-parse` / `zenui-css-parse` 分别受默认关闭的 `blob-encode` 与
+//! `runtime-css` 特性门控）；不含布局与绘制。
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

@@ -1,6 +1,6 @@
 //! S01 `CURRENT` 能力矩阵的迭代选择器结构校验（零调用栈递归，覆盖 `Strict`/`Lowered`/`StrictWithNesting`）。
 
-use zenui_css_value_parse::selector::{
+use zenui_css_ir::selector::{
     AttrCaseSensitivity, AttrMatcher, AttrNamespace, Combinator, ComplexSelector, CompoundSelector,
     ElementSelector, MAX_COMBINATOR_CHAIN, PseudoClass, PseudoElement, SelectorList,
     SimpleSelector, TextDirection, ZENUI_ELEMENTS,

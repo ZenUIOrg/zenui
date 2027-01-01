@@ -5,21 +5,24 @@
 //! 与 `@supports` 和预级联过滤保持同一事实源。
 
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
+use zenui_css_ir::at_rule::{MAX_KEYFRAME_DECLS_PER_RULE, MAX_PARSED_RULES_PER_SHEET};
 #[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::parser::{ParsedRule, ParsedSheet};
-use zenui_css_value_parse::value::CssValue;
+use zenui_css_ir::parser::{ParsedRule, ParsedSheet};
+#[cfg(feature = "runtime-css")]
+use zenui_css_ir::value::CssValue;
 
-use super::capability::{CapabilityError, CapabilityStatus};
+#[cfg(feature = "runtime-css")]
+use super::capability::CapabilityError;
+use super::capability::CapabilityStatus;
+#[cfg(feature = "runtime-css")]
 use super::decl_validate::is_valid_full_cascade_decl;
 #[cfg(feature = "runtime-css")]
 use super::deps::StagedRelationCompounds;
+use super::property::StandardProperty;
 #[cfg(feature = "runtime-css")]
-use super::property::MAX_INTERNED_NAME_BYTES;
-use super::property::{PropertyId, StandardProperty};
+use super::property::{MAX_INTERNED_NAME_BYTES, PropertyId};
 #[cfg(feature = "runtime-css")]
-use super::value::MAX_INTERNED_VALUE_BYTES;
-use super::value::check_decl_deterministic_intern_limits;
+use super::value::{MAX_INTERNED_VALUE_BYTES, check_decl_deterministic_intern_limits};
 
 /// 标准属性在 `FULL_CASCADE` 档位下的静态准入状态。
 pub(crate) const fn full_cascade_property_status(prop: StandardProperty) -> CapabilityStatus {
@@ -37,6 +40,7 @@ pub(crate) const fn full_cascade_property_status(prop: StandardProperty) -> Capa
 }
 
 /// 在 `FULL_CASCADE` 档位下校验单条声明的属性存在性、遗留前缀拒绝与值文法（与 `@supports` 及预级联同源）。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn check_full_cascade_property_and_value(
     property: &str,
     value: &CssValue,

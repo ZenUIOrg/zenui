@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator, Unit};
+use zenui_css_ir::value::{CssValue, ListSeparator, Unit};
 
 use super::calc_eval::{
     CalcContext, EvalQty, clamp_css_angle_deg, clamp_css_percent, css_clamp_f64,
@@ -25,13 +25,13 @@ use super::resolve_current_color::CurrentColorTemplate;
 use super::resolve_current_color_compound::{
     CompiledCompoundKind, CompiledCompoundTemplate, CompiledContentItem,
 };
-use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::shorthand_bg_font::normalize_position_1_or_2;
 use super::types::{
     DeferredMathNode, FixedDeg, FixedFactor, FixedMs, FixedPx, LengthPercentage,
     LengthPercentageOrAuto, MathF64, MathLengthId, SizeValue,
 };
+use super::value_helpers::escape_css_string_literal;
 
 pub(crate) fn effects_mut(style: &mut ComputedStyle) -> &mut Effects {
     Arc::make_mut(
@@ -1282,7 +1282,7 @@ fn format_counter_fn(name: &str, args: &[CssValue]) -> String {
                 if super::resolve_apply_fx::is_predefined_list_style_keyword(&lower) {
                     parts.push(lower);
                 } else {
-                    parts.push(zenui_css_value_parse::at_rule::escape_css_ident(&s));
+                    parts.push(zenui_css_ir::lexer::escape_css_ident(&s));
                 }
                 continue;
             }
@@ -1403,7 +1403,7 @@ pub(crate) fn format_will_change(value: &CssValue) -> String {
                 if matches!(lower.as_str(), "auto" | "scroll-position" | "contents") {
                     return lower;
                 }
-                return zenui_css_value_parse::at_rule::escape_css_ident(&s);
+                return zenui_css_ir::lexer::escape_css_ident(&s);
             }
             serialize_css_value_raw(item)
         })
@@ -1430,7 +1430,7 @@ pub(crate) fn format_transition_property(value: &CssValue) -> String {
                 {
                     return lower;
                 }
-                return zenui_css_value_parse::at_rule::escape_css_ident(&s);
+                return zenui_css_ir::lexer::escape_css_ident(&s);
             }
             serialize_css_value_raw(item)
         })
@@ -1463,14 +1463,14 @@ pub(crate) fn format_animation_name(value: &CssValue) -> String {
             // 仅保留关键字（`none` / CSS 全局关键字 / `default`，ASCII 大小写无关）维持原大小写引号串。
             CssValue::String(s) => {
                 if is_reserved_keyframes_name_keyword(s) {
-                    super::resolve_custom::escape_css_string_literal(s)
+                    super::value_helpers::escape_css_string_literal(s)
                 } else {
-                    zenui_css_value_parse::at_rule::escape_css_ident(s)
+                    zenui_css_ir::lexer::escape_css_ident(s)
                 }
             }
             other => match super::value::extract_ident_text(other) {
                 Some(s) if s.eq_ignore_ascii_case("none") => "none".to_owned(),
-                Some(s) => zenui_css_value_parse::at_rule::escape_css_ident(&s),
+                Some(s) => zenui_css_ir::lexer::escape_css_ident(&s),
                 None => serialize_css_value_raw(other),
             },
         })

@@ -5,16 +5,14 @@
 //! - `data:*` 接受任意合法小写连字符/下划线后缀（如 `data:state="open"`、`data:row-id={sig}`），
 //!   展开为 `attr("data-<suffix>", ...)`；
 //! - 静态 `class="..."` 统一经 [`DesignSystem::zenui`] 校验并生成
-//!   [`Sheet::interned_compiled_blob`] 调用，全部进入唯一 CSS 级联引擎。
+//!   [`Sheet::interned_static_sheet`] 调用，全部进入唯一 CSS 级联引擎。
 
 use std::cell::RefCell;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::spanned::Spanned;
-use zenui_style::cascade::{
-    CapabilityMatrix, InlineDecl, encode_compiled_sheet, encode_inline_decls,
-};
+use zenui_style::cascade::{CapabilityMatrix, InlineDecl, build_static_inline, build_static_sheet};
 use zenui_tailwind::is_builtin_marker_class;
 use zenui_tailwind::lower::LowerError;
 use zenui_tailwind::utility::DesignSystem;
@@ -25,23 +23,34 @@ thread_local! {
     static MACRO_DESIGN_SYSTEM: RefCell<DesignSystem> = RefCell::new(DesignSystem::zenui());
 }
 
-/// 将编译期已校验的 `InlineDecl` 切片编码为 `ZCI1` 载荷并展开为零解析 `OnceLock` 懒水合表达式。
+/// 将编译期已校验的 `InlineDecl` 切片构造为类型化静态 IR（`StaticInlineDecls`）并展开为零解析 `OnceLock` 懒水合表达式。
 pub(crate) fn emit_inline_decls_blob(
     parsed: &[InlineDecl],
     root: &syn::Path,
     span: Span,
 ) -> TokenStream {
-    let blob = encode_inline_decls(parsed);
-    let blob_lit = syn::LitByteStr::new(&blob, span);
+    let owned =
+        build_static_inline(parsed).expect("CURRENT InlineDecls must lower into StaticInlineDecls");
+    #[cfg(test)]
+    crate::tests::record_emitted_inline(
+        owned
+            .hydrate()
+            .expect("emitted StaticInlineDecls must hydrate cleanly"),
+    );
+    let ir_expr: TokenStream = owned
+        .to_rust_expr()
+        .parse()
+        .expect("valid StaticInlineDecls Rust tokens");
     quote_spanned! {span=>
         {
+            use #root::style::cascade::static_ir as __z;
             static __ZENUI_INLINE_STYLE: ::std::sync::OnceLock<
                 ::std::boxed::Box<[#root::style::cascade::InlineDecl]>,
             > = ::std::sync::OnceLock::new();
-            const __ZENUI_INLINE_BLOB: &[u8] = #blob_lit;
-            #root::style::cascade::InlineDecl::from_compiled_blob_cached(
+            const __ZENUI_STATIC_INLINE: __z::StaticInlineDecls = #ir_expr;
+            #root::style::cascade::InlineDecl::from_static_decls_cached(
                 &__ZENUI_INLINE_STYLE,
-                __ZENUI_INLINE_BLOB,
+                &__ZENUI_STATIC_INLINE,
             )
         }
     }
@@ -107,7 +116,7 @@ fn is_valid_data_suffix(suffix: &str) -> bool {
 
 /// Tailwind 4.3.5 静态 `class="..."` 下沉结果。
 pub(crate) struct TailwindClassLowering {
-    /// 生成 `&'static Sheet` 的表达式（`Sheet::interned_compiled_blob(...)`）。
+    /// 生成 `&'static Sheet` 的表达式（`Sheet::interned_static_sheet(...)`）。
     pub(crate) sheet_expr: TokenStream,
     /// 需经组件 `css!` 作用域 `const` 断言核对的非工具类 hook。
     pub(crate) hooks: Vec<String>,
@@ -163,18 +172,29 @@ pub(crate) fn lower_tailwind_class_sheet(
         .sheet
         .without_supports_conditions()
         .map_err(|err| syn::Error::new(span, format!("invalid lowered class sheet: {err}")))?;
-    let blob = encode_compiled_sheet(&stripped);
-    let blob_lit = syn::LitByteStr::new(&blob, span);
+    let owned = build_static_sheet(&stripped)
+        .map_err(|err| syn::Error::new(span, format!("invalid lowered class sheet: {err}")))?;
+    #[cfg(test)]
+    crate::tests::record_emitted_sheet(
+        owned
+            .hydrate(false)
+            .expect("emitted lowered StaticSheet must hydrate cleanly"),
+    );
+    let ir_expr: TokenStream = owned
+        .to_rust_expr()
+        .parse()
+        .expect("valid StaticSheet Rust tokens");
     let sheet_expr = quote! {
         {
+            use #root::style::cascade::static_ir as __z;
             static __ZENUI_CLASS_SHEET: ::std::sync::OnceLock<
                 &'static #root::style::cascade::Sheet,
             > = ::std::sync::OnceLock::new();
-            const __ZENUI_SHEET_BLOB: &[u8] = #blob_lit;
+            const __ZENUI_STATIC_SHEET: __z::StaticSheet = #ir_expr;
             *__ZENUI_CLASS_SHEET.get_or_init(|| {
-                #root::style::cascade::Sheet::interned_compiled_blob(
+                #root::style::cascade::Sheet::interned_static_sheet(
                     &[#(#tokens),*],
-                    __ZENUI_SHEET_BLOB,
+                    &__ZENUI_STATIC_SHEET,
                 )
             })
         }

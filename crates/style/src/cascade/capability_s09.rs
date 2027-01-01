@@ -7,7 +7,7 @@
 //! - `mask-position` 严格对齐 CSS Masking 1 与 `FULL_CASCADE` 的 1/2/4 记号 `<position>` 规则；
 //! - `mask-origin` / `mask-clip` / `mask-composite` / `mask-mode` / `mask` 简写全量校验。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{

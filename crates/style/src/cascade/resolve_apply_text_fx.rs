@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_non_neg_unbounded, eval_css_qty, eval_length_px,
@@ -371,7 +371,7 @@ pub(crate) fn apply_typography_and_effects(
                 AppliedOutcome {
                     color: None,
                     css_text: if need_text {
-                        super::resolve_custom::escape_css_string_literal(s)
+                        super::value_helpers::escape_css_string_literal(s)
                     } else {
                         String::new()
                     },
@@ -1048,7 +1048,7 @@ pub(crate) fn apply_typography_and_effects(
                 return Ok(None);
             }
             let txt = match value {
-                CssValue::String(s) => super::resolve_custom::escape_css_string_literal(s),
+                CssValue::String(s) => super::value_helpers::escape_css_string_literal(s),
                 other => {
                     if let Some(sym) = super::resolve_apply_fx::format_canonical_symbols_fn(other) {
                         sym
@@ -1057,7 +1057,7 @@ pub(crate) fn apply_typography_and_effects(
                         if is_predefined_list_style_keyword(&lower) {
                             lower
                         } else {
-                            zenui_css_value_parse::at_rule::escape_css_ident(&s)
+                            zenui_css_ir::lexer::escape_css_ident(&s)
                         }
                     } else {
                         serialize_css_value_raw(other)
@@ -1256,7 +1256,7 @@ pub(crate) fn apply_typography_and_effects(
                     ) else {
                         return Ok(None);
                     };
-                    names.push(zenui_css_value_parse::at_rule::escape_css_ident(&name));
+                    names.push(zenui_css_ir::lexer::escape_css_ident(&name));
                 }
                 let txt = names.join(" ");
                 style.props.container_name = Some(Arc::from(txt.as_str()));

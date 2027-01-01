@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::calc_eval::{
     CalcContext, EvalQty, css_clamp_f64, eval_angle_deg_f64, eval_css_qty, eval_length_px,
@@ -19,9 +19,9 @@ use super::resolve_current_color_compound::{
     CompiledBoxShadowLayer, CompiledColorSlot, CompiledCompoundKind, CompiledCompoundTemplate,
     CompiledFilterItem, CompiledTextShadowLayer,
 };
-use super::resolve_custom::escape_css_string_literal;
 use super::shorthand::serialize_css_value_raw;
 use super::types::{FixedDeg, FixedFactor, FixedPx, LengthPercentage};
+use super::value_helpers::escape_css_string_literal;
 
 pub(crate) type EvaluatedFilterList = (
     String,
@@ -516,10 +516,12 @@ pub(crate) fn extract_font_family_name(item: &CssValue) -> String {
             if let Some(s) = super::value::extract_ident_text(other) {
                 s.into_owned()
             } else {
-                zenui_css_value_parse::lexer::trim_css_ascii_ws(&serialize_css_value_raw(other))
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .to_owned()
+                let serialized = serialize_css_value_raw(other);
+                #[cfg(feature = "runtime-css")]
+                let trimmed = zenui_css_value_parse::lexer::trim_css_ascii_ws(&serialized);
+                #[cfg(not(feature = "runtime-css"))]
+                let trimmed = serialized.trim_ascii();
+                trimmed.trim_matches('"').trim_matches('\'').to_owned()
             }
         }
     }

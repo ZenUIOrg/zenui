@@ -1,42 +1,58 @@
+use std::cell::RefCell;
+
 use super::*;
 use quote::quote;
 
 mod scope_tests;
 
-pub(crate) fn extract_blob_bytes(stream: &TokenStream, magic: &[u8; 4]) -> Option<Vec<u8>> {
-    for tree in stream.clone() {
-        match tree {
-            proc_macro2::TokenTree::Literal(lit) => {
-                if let Ok(bs) = syn::parse2::<syn::LitByteStr>(quote! { #lit }) {
-                    let bytes = bs.value();
-                    if bytes.starts_with(magic) {
-                        return Some(bytes);
-                    }
-                }
-            }
-            proc_macro2::TokenTree::Group(g) => {
-                if let Some(found) = extract_blob_bytes(&g.stream(), magic) {
-                    return Some(found);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+thread_local! {
+    static RECORDED_SHEETS: RefCell<Vec<zenui_style::cascade::CompiledSheet>> =
+        const { RefCell::new(Vec::new()) };
+    static RECORDED_INLINES: RefCell<Vec<Vec<zenui_style::cascade::InlineDecl>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn clear_recorded_ir() {
+    RECORDED_SHEETS.with(|s| s.borrow_mut().clear());
+    RECORDED_INLINES.with(|i| i.borrow_mut().clear());
+}
+
+pub(crate) fn record_emitted_sheet(sheet: zenui_style::cascade::CompiledSheet) {
+    RECORDED_SHEETS.with(|s| s.borrow_mut().push(sheet));
+}
+
+pub(crate) fn record_emitted_inline(decls: Vec<zenui_style::cascade::InlineDecl>) {
+    RECORDED_INLINES.with(|i| i.borrow_mut().push(decls));
 }
 
 pub(crate) fn decode_first_sheet_blob(stream: &TokenStream) -> zenui_style::cascade::CompiledSheet {
-    let bytes = extract_blob_bytes(stream, b"ZCS1")
-        .unwrap_or_else(|| panic!("expected ZCS1 compiled sheet blob in tokens: {stream}"));
-    zenui_style::cascade::decode_compiled_sheet(&bytes).expect("decode emitted ZCS1 blob")
+    let text = stream.to_string();
+    assert!(
+        text.contains("__z :: StaticSheet"),
+        "expected StaticSheet IR in tokens: {text}"
+    );
+    RECORDED_SHEETS.with(|s| {
+        s.borrow()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| panic!("expected recorded StaticSheet for tokens: {text}"))
+    })
 }
 
 pub(crate) fn decode_first_inline_blob(
     stream: &TokenStream,
 ) -> Vec<zenui_style::cascade::InlineDecl> {
-    let bytes = extract_blob_bytes(stream, b"ZCI1")
-        .unwrap_or_else(|| panic!("expected ZCI1 compiled inline blob in tokens: {stream}"));
-    zenui_style::cascade::decode_inline_decls(&bytes).expect("decode emitted ZCI1 blob")
+    let text = stream.to_string();
+    assert!(
+        text.contains("__z :: StaticInlineDecls"),
+        "expected StaticInlineDecls IR in tokens: {text}"
+    );
+    RECORDED_INLINES.with(|i| {
+        i.borrow()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| panic!("expected recorded StaticInlineDecls for tokens: {text}"))
+    })
 }
 
 #[test]
@@ -389,7 +405,7 @@ fn style_literals_validate_css_and_reject_non_string_literals() {
             .contains("with_inline_decls_result")
             && ok_css_height
                 .to_string()
-                .contains("from_compiled_blob_cached"),
+                .contains("from_static_decls_cached"),
         "{ok_css_height}"
     );
 
@@ -409,7 +425,7 @@ fn style_literals_validate_css_and_reject_non_string_literals() {
             .contains("with_inline_decls_result")
             && ok_css_color
                 .to_string()
-                .contains("from_compiled_blob_cached"),
+                .contains("from_static_decls_cached"),
         "{ok_css_color}"
     );
 
@@ -458,7 +474,7 @@ fn stacking_and_outline_classes_lower_through_tailwind_4() {
     .expect("Tailwind 4.3.5 stacking and outline classes lower");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_compiled_blob"),
+        tokens.contains("Sheet :: interned_static_sheet"),
         "{tokens}"
     );
     let sheet = decode_first_sheet_blob(&expanded);
@@ -512,7 +528,7 @@ fn stacked_and_data_variant_classes_lower_through_tailwind_4() {
     .expect("stacked dark:hover and data-* conditions lower through Tailwind 4.3.5");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_compiled_blob"),
+        tokens.contains("Sheet :: interned_static_sheet"),
         "{tokens}"
     );
     let sheet = decode_first_sheet_blob(&expanded);
@@ -563,7 +579,7 @@ fn colons_inside_brackets_do_not_stack() {
         .expect("Tailwind 4.3.5 arbitrary property with bracketed data variant lowers");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_compiled_blob"),
+        tokens.contains("Sheet :: interned_static_sheet"),
         "{tokens}"
     );
     let sheet = decode_first_sheet_blob(&expanded);
@@ -603,7 +619,7 @@ fn text_layout_classes_lower_through_tailwind_4() {
     .expect("text layout classes lower");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_compiled_blob"),
+        tokens.contains("Sheet :: interned_static_sheet"),
         "{tokens}"
     );
     let sheet = decode_first_sheet_blob(&expanded);
@@ -668,7 +684,7 @@ fn bad_outline_steps_report_their_diagnostic() {
     assert!(
         expanded
             .to_string()
-            .contains("Sheet :: interned_compiled_blob"),
+            .contains("Sheet :: interned_static_sheet"),
         "{expanded}"
     );
     let error = expand(quote! { <view class="outline-radius-huge" /> }).unwrap_err();
@@ -708,7 +724,7 @@ fn an_explicit_view_root_rewrites_generated_paths() {
         "{tokens}"
     );
     assert!(
-        tokens.contains(":: zenui_runtime :: style :: cascade :: Sheet :: interned_compiled_blob"),
+        tokens.contains(":: zenui_runtime :: style :: cascade :: Sheet :: interned_static_sheet"),
         "{tokens}"
     );
     assert!(
@@ -853,7 +869,7 @@ fn a_component_class_lowers_to_a_static_sheet() {
         .expect("a component class literal expands");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_compiled_blob"),
+        tokens.contains("Sheet :: interned_static_sheet"),
         "{tokens}"
     );
     assert!(tokens.contains(". class ("), "{tokens}");
@@ -924,7 +940,7 @@ fn open_data_conditions_lower_through_tailwind_4() {
         .expect("Tailwind 4.3.5 accepts arbitrary data-[...] variants");
     let tokens = expanded.to_string();
     assert!(
-        tokens.contains("Sheet :: interned_compiled_blob"),
+        tokens.contains("Sheet :: interned_static_sheet"),
         "{tokens}"
     );
     let sheet = decode_first_sheet_blob(&expanded);

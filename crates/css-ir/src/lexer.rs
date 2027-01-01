@@ -168,3 +168,41 @@ pub enum DelimKind {
     /// `{...}` 花括号分组。
     Brace,
 }
+
+/// 按 CSSOM 规则转义单个 CSS 标识符，供序列化与 `@supports` 复解析安全往返。
+pub fn escape_css_ident(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len());
+    write_css_ident(&mut out, ident, true);
+    out
+}
+
+/// 将转义后的 CSS 标识符写入目标字符串缓冲。
+#[doc(hidden)]
+pub fn write_css_ident(out: &mut String, ident: &str, escape_leading_digit: bool) {
+    use std::fmt::Write as _;
+    let first_is_dash = ident.starts_with('-');
+    if escape_leading_digit && ident == "-" {
+        out.push_str("\\-");
+        return;
+    }
+    for (idx, ch) in ident.chars().enumerate() {
+        if ch == '\0' {
+            out.push('\u{FFFD}');
+            continue;
+        }
+        if matches!(ch, '\x01'..='\x1F' | '\x7F')
+            || (escape_leading_digit
+                && ch.is_ascii_digit()
+                && (idx == 0 || (idx == 1 && first_is_dash)))
+        {
+            let _ = write!(out, "\\{:x} ", ch as u32);
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || !ch.is_ascii() {
+            out.push(ch);
+        } else {
+            out.push('\\');
+            out.push(ch);
+        }
+    }
+}

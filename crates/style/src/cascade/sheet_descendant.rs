@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zenui_css_value_parse::selector::{
+use zenui_css_ir::selector::{
     AttrMatcher, Combinator, ComplexSelector, CompoundSelector, ElementSelector, PseudoClass,
     PseudoElement, RelativeSelector, SelectorList, SimpleSelector,
 };
@@ -1167,7 +1167,7 @@ pub(crate) struct FinalizedSheetMeta {
 
 fn selector_list_pseudo_mask(list: &SelectorList) -> super::types::PseudoElementMask {
     use super::types::{CascadePseudoElement, PseudoElementMask};
-    use zenui_css_value_parse::selector::PseudoElement;
+    use zenui_css_ir::selector::PseudoElement;
     let mut mask = PseudoElementMask::NONE;
     for complex in &list.selectors {
         if let Some(pe) = complex.subject().pseudo_element.as_ref() {
@@ -1258,12 +1258,12 @@ pub(crate) fn build_rule_descendant_filter_budgeted<E>(
 
 /// 统一为已排序规则分配稠密序号，并单源计算表级关系依赖、后代目标标记、按分支剪枝视图、
 /// 后代 `@container` 合取标记与伪元素 4 位掩码。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn finalize_compiled_rules(rules: &mut [CompiledRule]) -> FinalizedSheetMeta {
     finalize_compiled_rules_inner(rules, false)
 }
 
 /// 复用 Phase 1 已预算构造的后代目标标记与剪枝视图完成表级汇总（供 `blob_decode` Phase 2 调用）。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn finalize_compiled_rules_with_precomputed_filters(
     rules: &mut [CompiledRule],
 ) -> FinalizedSheetMeta {

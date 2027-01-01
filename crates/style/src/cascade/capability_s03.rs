@@ -1,6 +1,6 @@
 //! S03 能力矩阵的新增绘制原语、渐变背景、2D 变换原点/参考盒、伪元素内容与排版绘制属性校验。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::capability::CapabilityError;
 use super::capability_calc::{
@@ -643,10 +643,10 @@ pub(super) fn check_s03_font_style(
     {
         if let CssValue::Dimension { value: v, unit } = ang {
             let deg = match unit {
-                zenui_css_value_parse::value::Unit::Deg => *v,
-                zenui_css_value_parse::value::Unit::Rad => *v * (180.0 / std::f64::consts::PI),
-                zenui_css_value_parse::value::Unit::Turn => *v * 360.0,
-                zenui_css_value_parse::value::Unit::Grad => *v * 0.9,
+                zenui_css_ir::value::Unit::Deg => *v,
+                zenui_css_ir::value::Unit::Rad => *v * (180.0 / std::f64::consts::PI),
+                zenui_css_ir::value::Unit::Turn => *v * 360.0,
+                zenui_css_ir::value::Unit::Grad => *v * 0.9,
                 _ => f64::NAN,
             };
             if !(-90.0..=90.0).contains(&deg) {

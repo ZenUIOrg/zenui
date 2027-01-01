@@ -3,10 +3,11 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use zenui_css_value_parse::lexer::{CssToken, tokenize};
-use zenui_css_value_parse::value::{
+use zenui_css_ir::value::{
     CalcConst, CalcExpr, CalcMathArg, CssColor, CssValue, CssWideKeyword, ListSeparator,
 };
+#[cfg(feature = "runtime-css")]
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
 
 use super::color_spaces::color_space_css_name;
 use super::property::StandardProperty;
@@ -126,7 +127,7 @@ pub(crate) fn css_value_contains_var(val: &CssValue) -> bool {
                 CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
                     stack.push(ValOrCalc::Val(inner));
                 }
-                CssValue::RawTokens(raw) if super::resolve_var::has_real_var_token(raw) => {
+                CssValue::RawTokens(raw) if has_var_in_raw(raw) => {
                     return true;
                 }
                 _ => {}
@@ -185,10 +186,7 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
                     fallback_raw,
                     ..
                 } => {
-                    if fallback_raw
-                        .as_deref()
-                        .is_some_and(super::resolve_var::has_real_attr_token)
-                    {
+                    if fallback_raw.as_deref().is_some_and(has_attr_in_raw) {
                         return true;
                     }
                     if let Some(fb) = fallback {
@@ -205,7 +203,7 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
                 CssValue::ParenBlock(inner) | CssValue::BracketBlock(inner) => {
                     stack.push(ValOrCalc::Val(inner));
                 }
-                CssValue::RawTokens(raw) if super::resolve_var::has_real_attr_token(raw) => {
+                CssValue::RawTokens(raw) if has_attr_in_raw(raw) => {
                     return true;
                 }
                 _ => {}
@@ -216,10 +214,7 @@ pub(crate) fn css_value_contains_attr(val: &CssValue) -> bool {
                     fallback_raw,
                     ..
                 } => {
-                    if fallback_raw
-                        .as_deref()
-                        .is_some_and(super::resolve_var::has_real_attr_token)
-                    {
+                    if fallback_raw.as_deref().is_some_and(has_attr_in_raw) {
                         return true;
                     }
                     if let Some(fb) = fallback {
@@ -291,7 +286,7 @@ enum FmtItem<'a> {
 
 fn push_color_mix_stop<'a>(
     stack: &mut Vec<FmtItem<'a>>,
-    stop: &'a zenui_css_value_parse::value::ColorMixStop,
+    stop: &'a zenui_css_ir::value::ColorMixStop,
 ) {
     if let Some(p) = &stop.percentage {
         stack.push(FmtItem::Val(p));
@@ -716,12 +711,16 @@ fn run_fmt_stack(mut stack: Vec<FmtItem<'_>>, out: &mut BoundedFmtBuf) -> bool {
                         out.push_str(color_space_css_name(*space));
                         if let Some(m) = hue_method {
                             out.push_str(match m {
-                                zenui_css_value_parse::value::HueInterpolationMethod::Shorter => " shorter hue",
-                                zenui_css_value_parse::value::HueInterpolationMethod::Longer => " longer hue",
-                                zenui_css_value_parse::value::HueInterpolationMethod::Increasing => {
+                                zenui_css_ir::value::HueInterpolationMethod::Shorter => {
+                                    " shorter hue"
+                                }
+                                zenui_css_ir::value::HueInterpolationMethod::Longer => {
+                                    " longer hue"
+                                }
+                                zenui_css_ir::value::HueInterpolationMethod::Increasing => {
                                     " increasing hue"
                                 }
-                                zenui_css_value_parse::value::HueInterpolationMethod::Decreasing => {
+                                zenui_css_ir::value::HueInterpolationMethod::Decreasing => {
                                     " decreasing hue"
                                 }
                             });
@@ -891,6 +890,102 @@ pub(crate) const fn is_integer_sensitive_property(prop: StandardProperty) -> boo
     )
 }
 
+/// 转义任意文本为合法 CSS 双引号字符串字面量（按 CSSOM 字符串序列化转义全部 ASCII 控制字符、`\`、`"` 与 `\0`）。
+pub(crate) fn escape_css_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\0' => out.push_str("\\fffd "),
+            '\x01'..='\x1F' | '\x7F' => {
+                let _ = write!(out, "\\{:x} ", ch as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// 栈上小缓冲 ASCII 小写折叠（零堆分配；超出缓冲长度返回 `None`）。
+pub(crate) fn ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > buf.len() || !bytes.is_ascii() {
+        return None;
+    }
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
+fn has_var_in_raw(raw: &str) -> bool {
+    #[cfg(feature = "runtime-css")]
+    {
+        super::resolve_var::has_real_var_token(raw)
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        raw.as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"var("))
+    }
+}
+
+fn has_attr_in_raw(raw: &str) -> bool {
+    #[cfg(feature = "runtime-css")]
+    {
+        super::resolve_var::has_real_attr_token(raw)
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        raw.as_bytes()
+            .windows(5)
+            .any(|w| w.eq_ignore_ascii_case(b"attr("))
+    }
+}
+
+/// 判定原始文本是否为单个严格 `<integer>` 记号（拒绝 `1.0`、`1e2` 等非整数词法）。
+pub(crate) fn is_strict_integer_raw(raw: &str) -> bool {
+    #[cfg(feature = "runtime-css")]
+    {
+        let Ok(tokens) = tokenize(raw) else {
+            return false;
+        };
+        let mut non_ws = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, CssToken::Whitespace));
+        let Some(first) = non_ws.next() else {
+            return false;
+        };
+        if non_ws.next().is_some() {
+            return false;
+        }
+        matches!(first.token, CssToken::Number { is_int: true, .. })
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        let s = raw.trim_ascii();
+        let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+/// 将诊断文本按 UTF-8 字符边界截断至 `max_bytes` 字节内。
+pub(crate) fn truncate_diag_text(s: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if s.len() <= max_bytes {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        std::borrow::Cow::Owned(format!("{}...", &s[..end]))
+    }
+}
+
 /// 判断标准属性是否对原始 `<integer>` 词法敏感且当前原文包含非整数数字记号（如 `2.0`、`1e2`）。
 ///
 /// 正常整数与普通属性命中字节快路径零分词开销；仅当上述 21 个严格整数敏感属性出现非整数数字词素时
@@ -900,9 +995,17 @@ pub(crate) fn needs_raw_lexeme_preservation(prop: StandardProperty, raw: &str) -
     {
         return false;
     }
-    tokenize(raw).is_ok_and(|tokens| {
-        tokens
-            .iter()
-            .any(|t| matches!(t.token, CssToken::Number { is_int: false, .. }))
-    })
+    #[cfg(feature = "runtime-css")]
+    {
+        tokenize(raw).is_ok_and(|tokens| {
+            tokens
+                .iter()
+                .any(|t| matches!(t.token, CssToken::Number { is_int: false, .. }))
+        })
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        // 静态模式下保守对整数敏感属性中包含 `.`/`e`/`E` 的原文保留词素。
+        true
+    }
 }

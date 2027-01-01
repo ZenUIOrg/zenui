@@ -5,9 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, feature = "cssom-trace"))]
 use std::sync::Arc;
 
-use zenui_css_value_parse::value::{CssColor, CssValue, CssWideKeyword};
+use zenui_css_ir::value::{CssColor, CssValue, CssWideKeyword};
 
 use super::calc_eval::CalcContext;
+#[cfg(not(feature = "runtime-css"))]
+use super::capability::CapabilityProfile;
+#[cfg(not(feature = "runtime-css"))]
+use super::capability_props::standard_property_status;
 use super::color_eval::{ColorEvalCtx, EvaluatedColor};
 use super::computed::{ComputedStyle, Inherited};
 use super::decl_validate::is_valid_physical_longhand;
@@ -16,7 +20,9 @@ use super::property::StandardProperty;
 use super::resolve::PhysicalCandidate;
 use super::resolve_apply::apply_standard_longhand;
 use super::resolve_apply_eval::eval_font_size_opt_text;
+#[cfg(feature = "runtime-css")]
 use super::resolve_attr::has_attr_tainted_url;
+#[cfg(feature = "runtime-css")]
 use super::resolve_custom::{
     CustomResolver, reparse_substituted_value, substitute_resolved_vars_checked,
     substitute_resolved_vars_for_font_size,
@@ -24,8 +30,13 @@ use super::resolve_custom::{
 #[cfg(any(test, feature = "cssom-trace"))]
 use super::resolve_format::{format_computed_property_default, format_computed_property_typed};
 use super::resolve_reset::{copy_property_from_parent, reset_property_to_initial};
+#[cfg(not(feature = "runtime-css"))]
+use super::resolve_var_static::StaticCustomResolver;
 use super::sheet::CascadeKey;
+#[cfg(feature = "runtime-css")]
 use super::shorthand::{ExpandedDecl, expand_shorthand_after_var, serialize_css_value_raw};
+#[cfg(not(feature = "runtime-css"))]
+use super::shorthand::{ExpandedDecl, expand_shorthand_after_var_ast};
 use super::types::CascadeDirection;
 use super::value::{css_value_contains_attr, css_value_contains_var};
 use super::written::{PropertyTrace, SlotEvalOutcome};
@@ -37,12 +48,17 @@ pub(super) type PendingShorthandCache = BTreeMap<
     Option<BTreeMap<StandardProperty, CssValue>>,
 >;
 
+#[cfg(feature = "runtime-css")]
+type ActiveCustomResolver<'a> = CustomResolver<'a>;
+#[cfg(not(feature = "runtime-css"))]
+type ActiveCustomResolver<'a> = StaticCustomResolver<'a>;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_physical_slot(
     prop: StandardProperty,
     cands: &[PhysicalCandidate],
     style: &mut ComputedStyle,
-    custom: &CustomResolver<'_>,
+    custom: &ActiveCustomResolver<'_>,
     calc_ctx: &CalcContext,
     color_ctx: &ColorEvalCtx,
     facts: &Facts,
@@ -130,95 +146,145 @@ pub(super) fn eval_physical_slot(
                 ..
             } => {
                 if *has_var_or_attr {
-                    if let Some(var_id) = *direct_var_id
-                        && let Some((theme_raw, parsed_opt)) = custom
-                            .lookup_direct_theme_var(var_id, prop == StandardProperty::FontSize)
+                    #[cfg(feature = "runtime-css")]
                     {
-                        parsed_opt
-                            .filter(|v| {
-                                !prop.is_rejected_in_full_cascade()
-                                    && (matches!(v, CssValue::Wide(_))
-                                        || (!css_value_contains_var(v)
-                                            && !css_value_contains_attr(v)
-                                            && is_valid_physical_longhand(
-                                                prop,
-                                                v,
-                                                Some(theme_raw),
-                                            )))
-                                    && env
-                                        .capability
-                                        .check_substituted_property_value(prop, v, theme_raw)
-                                        .is_ok()
-                            })
-                            .map(Cow::Borrowed)
-                    } else if let CssValue::Var {
-                        name,
-                        fallback: Some(fb),
-                        fallback_raw: Some(fb_raw),
-                    } = value.as_ref()
-                        && !matches!(fb.as_ref(), CssValue::RawTokens(_) | CssValue::Empty)
-                        && !fb_raw.contains('!')
-                        && !css_value_contains_var(fb.as_ref())
-                        && !css_value_contains_attr(fb.as_ref())
-                        && custom
-                            .is_var_missing_or_invalid(name, prop == StandardProperty::FontSize)
-                    {
-                        let fb_ref = fb.as_ref();
-                        let fb_valid = !prop.is_rejected_in_full_cascade()
-                            && (matches!(fb_ref, CssValue::Wide(_))
-                                || is_valid_physical_longhand(prop, fb_ref, Some(fb_raw.as_str())))
-                            && env
-                                .capability
-                                .check_substituted_property_value(prop, fb_ref, fb_raw.as_str())
-                                .is_ok();
-                        fb_valid.then_some(Cow::Borrowed(fb_ref))
-                    } else {
-                        let raw_owned;
-                        let raw = match raw_var_text.as_deref() {
-                            Some(r) => r,
-                            None => {
-                                raw_owned = serialize_css_value_raw(value.as_ref());
-                                raw_owned.as_str()
-                            }
-                        };
-                        let strict_missing = StrictMissing::from_env(env);
-                        let substituted = if prop == StandardProperty::FontSize {
-                            substitute_resolved_vars_for_font_size(
-                                raw,
-                                custom,
-                                facts,
-                                strict_missing,
-                                0,
-                            )?
+                        if let Some(var_id) = *direct_var_id
+                            && let Some((theme_raw, parsed_opt)) = custom
+                                .lookup_direct_theme_var(var_id, prop == StandardProperty::FontSize)
+                        {
+                            parsed_opt
+                                .filter(|v| {
+                                    !prop.is_rejected_in_full_cascade()
+                                        && (matches!(v, CssValue::Wide(_))
+                                            || (!css_value_contains_var(v)
+                                                && !css_value_contains_attr(v)
+                                                && is_valid_physical_longhand(
+                                                    prop,
+                                                    v,
+                                                    Some(theme_raw),
+                                                )))
+                                        && env
+                                            .capability
+                                            .check_substituted_property_value(prop, v, theme_raw)
+                                            .is_ok()
+                                })
+                                .map(Cow::Borrowed)
+                        } else if let CssValue::Var {
+                            name,
+                            fallback: Some(fb),
+                            fallback_raw: Some(fb_raw),
+                        } = value.as_ref()
+                            && !matches!(fb.as_ref(), CssValue::RawTokens(_) | CssValue::Empty)
+                            && !fb_raw.contains('!')
+                            && !css_value_contains_var(fb.as_ref())
+                            && !css_value_contains_attr(fb.as_ref())
+                            && custom
+                                .is_var_missing_or_invalid(name, prop == StandardProperty::FontSize)
+                        {
+                            let fb_ref = fb.as_ref();
+                            let fb_valid = !prop.is_rejected_in_full_cascade()
+                                && (matches!(fb_ref, CssValue::Wide(_))
+                                    || is_valid_physical_longhand(
+                                        prop,
+                                        fb_ref,
+                                        Some(fb_raw.as_str()),
+                                    ))
+                                && env
+                                    .capability
+                                    .check_substituted_property_value(prop, fb_ref, fb_raw.as_str())
+                                    .is_ok();
+                            fb_valid.then_some(Cow::Borrowed(fb_ref))
                         } else {
-                            substitute_resolved_vars_checked(raw, custom, facts, strict_missing, 0)?
-                        };
-                        match substituted {
-                            Some(sub)
-                                if sub.tainted_spans.is_empty()
-                                    || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
-                            {
-                                reparse_substituted_value(prop.css_name(), &sub.text)
-                                    .filter(|v| {
-                                        !prop.is_rejected_in_full_cascade()
-                                            && (matches!(v, CssValue::Wide(_))
-                                                || (!css_value_contains_var(v)
-                                                    && !css_value_contains_attr(v)
-                                                    && is_valid_physical_longhand(
-                                                        prop,
-                                                        v,
-                                                        Some(&sub.text),
-                                                    )))
-                                            && env
-                                                .capability
-                                                .check_substituted_property_value(
-                                                    prop, v, &sub.text,
-                                                )
-                                                .is_ok()
-                                    })
-                                    .map(Cow::Owned)
+                            let raw_owned;
+                            let raw = match raw_var_text.as_deref() {
+                                Some(r) => r,
+                                None => {
+                                    raw_owned = serialize_css_value_raw(value.as_ref());
+                                    raw_owned.as_str()
+                                }
+                            };
+                            let strict_missing = StrictMissing::from_env(env);
+                            let substituted = if prop == StandardProperty::FontSize {
+                                substitute_resolved_vars_for_font_size(
+                                    raw,
+                                    custom,
+                                    facts,
+                                    strict_missing,
+                                    0,
+                                )?
+                            } else {
+                                substitute_resolved_vars_checked(
+                                    raw,
+                                    custom,
+                                    facts,
+                                    strict_missing,
+                                    0,
+                                )?
+                            };
+                            match substituted {
+                                Some(sub)
+                                    if sub.tainted_spans.is_empty()
+                                        || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
+                                {
+                                    reparse_substituted_value(prop.css_name(), &sub.text)
+                                        .filter(|v| {
+                                            !prop.is_rejected_in_full_cascade()
+                                                && (matches!(v, CssValue::Wide(_))
+                                                    || (!css_value_contains_var(v)
+                                                        && !css_value_contains_attr(v)
+                                                        && is_valid_physical_longhand(
+                                                            prop,
+                                                            v,
+                                                            Some(&sub.text),
+                                                        )))
+                                                && env
+                                                    .capability
+                                                    .check_substituted_property_value(
+                                                        prop, v, &sub.text,
+                                                    )
+                                                    .is_ok()
+                                        })
+                                        .map(Cow::Owned)
+                                }
+                                _ => None,
                             }
-                            _ => None,
+                        }
+                    }
+                    #[cfg(not(feature = "runtime-css"))]
+                    {
+                        let _ = raw_var_text;
+                        let is_cur = env.capability.profile() == CapabilityProfile::Current;
+                        let check_static_val = |v: &CssValue| -> bool {
+                            !prop.is_rejected_in_full_cascade()
+                                && (!is_cur || standard_property_status(prop).is_supported())
+                                && (matches!(v, CssValue::Wide(_))
+                                    || (!css_value_contains_var(v)
+                                        && !css_value_contains_attr(v)
+                                        && is_valid_physical_longhand(prop, v, None)))
+                        };
+                        if let Some(var_id) = *direct_var_id
+                            && let Some((_theme_raw, theme_val)) =
+                                custom.lookup_direct_theme_var(var_id)
+                        {
+                            check_static_val(theme_val).then_some(Cow::Borrowed(theme_val))
+                        } else if let CssValue::Var {
+                            name,
+                            fallback: Some(fb),
+                            ..
+                        } = value.as_ref()
+                            && !matches!(fb.as_ref(), CssValue::RawTokens(_) | CssValue::Empty)
+                            && !css_value_contains_var(fb.as_ref())
+                            && !css_value_contains_attr(fb.as_ref())
+                            && custom.is_var_missing_or_invalid(name)
+                        {
+                            let fb_ref = fb.as_ref();
+                            check_static_val(fb_ref).then_some(Cow::Borrowed(fb_ref))
+                        } else {
+                            let strict_missing = StrictMissing::from_env(env);
+                            custom
+                                .substitute_standard_value(value.as_ref(), strict_missing)?
+                                .filter(|v| check_static_val(v))
+                                .map(Cow::Owned)
                         }
                     }
                 } else {
@@ -228,6 +294,8 @@ pub(super) fn eval_physical_slot(
             ExpandedDecl::PendingShorthand {
                 shorthand,
                 raw_text,
+                #[cfg(any(not(feature = "runtime-css"), test))]
+                value,
                 ..
             } => {
                 if cyclic_shorthand_keys.contains(&cand.key) {
@@ -239,37 +307,60 @@ pub(super) fn eval_physical_slot(
                         std::collections::btree_map::Entry::Occupied(occ) => occ.into_mut(),
                         std::collections::btree_map::Entry::Vacant(vac) => {
                             let strict_missing = StrictMissing::from_env(env);
-                            let substituted = if is_font_size {
-                                substitute_resolved_vars_for_font_size(
-                                    raw_text,
-                                    custom,
-                                    facts,
-                                    strict_missing,
-                                    0,
-                                )?
-                            } else {
-                                substitute_resolved_vars_checked(
-                                    raw_text,
-                                    custom,
-                                    facts,
-                                    strict_missing,
-                                    0,
-                                )?
-                            };
-                            let entry = match substituted {
-                                Some(sub)
-                                    if sub.tainted_spans.is_empty()
-                                        || !has_attr_tainted_url(&sub.text, &sub.tainted_spans) =>
-                                {
-                                    expand_shorthand_after_var(
-                                        *shorthand,
-                                        &sub.text,
-                                        dir,
-                                        env.capability,
-                                    )
-                                    .map(|pairs| pairs.into_iter().collect::<BTreeMap<_, _>>())
+                            #[cfg(feature = "runtime-css")]
+                            let entry = {
+                                #[cfg(test)]
+                                let _ = value;
+                                let substituted = if is_font_size {
+                                    substitute_resolved_vars_for_font_size(
+                                        raw_text,
+                                        custom,
+                                        facts,
+                                        strict_missing,
+                                        0,
+                                    )?
+                                } else {
+                                    substitute_resolved_vars_checked(
+                                        raw_text,
+                                        custom,
+                                        facts,
+                                        strict_missing,
+                                        0,
+                                    )?
+                                };
+                                match substituted {
+                                    Some(sub)
+                                        if sub.tainted_spans.is_empty()
+                                            || !has_attr_tainted_url(
+                                                &sub.text,
+                                                &sub.tainted_spans,
+                                            ) =>
+                                    {
+                                        expand_shorthand_after_var(
+                                            *shorthand,
+                                            &sub.text,
+                                            dir,
+                                            env.capability,
+                                        )
+                                        .map(|pairs| pairs.into_iter().collect::<BTreeMap<_, _>>())
+                                    }
+                                    _ => None,
                                 }
-                                _ => None,
+                            };
+                            #[cfg(not(feature = "runtime-css"))]
+                            let entry = {
+                                let _ = raw_text;
+                                custom
+                                    .substitute_standard_value(value.as_ref(), strict_missing)?
+                                    .and_then(|sub| {
+                                        expand_shorthand_after_var_ast(
+                                            *shorthand,
+                                            sub,
+                                            dir,
+                                            env.capability,
+                                        )
+                                    })
+                                    .map(|pairs| pairs.into_iter().collect::<BTreeMap<_, _>>())
                             };
                             vac.insert(entry)
                         }

@@ -14,25 +14,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "runtime-css")]
+use zenui_css_ir::at_rule::PropertyRule;
+use zenui_css_ir::parser::{LayerOrderDecl, RuleCondition};
+#[cfg(feature = "runtime-css")]
+use zenui_css_ir::selector::SelectorProfile;
+use zenui_css_ir::selector::{SelectorList, Specificity};
+#[cfg(feature = "runtime-css")]
 use zenui_css_parse::parser::parse_stylesheet;
-#[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::at_rule::PropertyRule;
-use zenui_css_value_parse::parser::{
-    LayerOrderDecl, RuleCondition, parse_inline_style, parse_inline_style_full_cascade,
-};
-#[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::selector::SelectorProfile;
-use zenui_css_value_parse::selector::{
-    ComplexSelector, CompoundSelector, PseudoClass, SelectorList, SimpleSelector, Specificity,
-};
-use zenui_css_value_parse::value::validate_declaration_value_str;
 
-use super::capability::{CapabilityError, CapabilityMatrix, CapabilityProfile};
+use super::capability::CapabilityError;
+#[cfg(feature = "runtime-css")]
+use super::capability::{CapabilityMatrix, CapabilityProfile};
+use super::caps::CapabilityFlags;
 #[cfg(feature = "runtime-css")]
 use super::caps::required_caps_for_sheet_parts;
-use super::caps::{CapabilityFlags, required_caps_for_decl};
 use super::computed::Inherited;
-use super::decl_validate::is_valid_full_cascade_decl;
 #[cfg(feature = "runtime-css")]
 use super::deps::StagedRelationCompounds;
 use super::deps::{
@@ -41,12 +37,9 @@ use super::deps::{
 use super::facts::{Environment, Facts, NodeFacts};
 use super::matcher::{conditions_active_with_deps, match_selector_list_with_plan};
 use super::matcher_conditions::{conditions_active_without_container, document_conditions_active};
-use super::property::{
-    CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId, StandardProperty,
-};
+use super::property::{CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId};
 #[cfg(feature = "runtime-css")]
-use super::property_syntax::is_valid_full_cascade_property_rule;
-use super::property_syntax::parse_public_property_syntax;
+use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
 #[cfg(feature = "runtime-css")]
 use super::relation::CompoundId;
 use super::relation::RelationCapacityError;
@@ -63,6 +56,13 @@ pub use super::sheet_intern::{
     Sheet, SheetRef, StaticLoweredKeyframeStop, StaticLoweredKeyframes, StaticLoweredProperty,
     StaticLoweredRule, StyleLayers,
 };
+
+#[path = "sheet_inline.rs"]
+mod sheet_inline;
+
+pub(crate) use sheet_inline::parse_single_property_decls;
+#[cfg(feature = "runtime-css")]
+pub(crate) use sheet_inline::{parse_inline_as_scope_sheet, parse_inline_decls};
 
 #[cfg(feature = "runtime-css")]
 #[path = "sheet_lower.rs"]
@@ -291,7 +291,32 @@ pub enum PropertySyntax {
 impl PropertySyntax {
     /// 解析 `@property` 的 `syntax` 描述串（不含外层引号）。
     pub fn parse(raw: &str) -> Option<Self> {
-        parse_public_property_syntax(raw)
+        #[cfg(feature = "runtime-css")]
+        {
+            parse_public_property_syntax(raw)
+        }
+        #[cfg(not(feature = "runtime-css"))]
+        {
+            match raw.trim_ascii() {
+                "*" => Some(Self::Universal),
+                "<length>" => Some(Self::Length),
+                "<percentage>" => Some(Self::Percentage),
+                "<length-percentage>" => Some(Self::LengthPercentage),
+                "<color>" => Some(Self::Color),
+                "<number>" => Some(Self::Number),
+                "<integer>" => Some(Self::Integer),
+                "<angle>" => Some(Self::Angle),
+                "<time>" => Some(Self::Time),
+                "<resolution>" => Some(Self::Resolution),
+                "<custom-ident>" => Some(Self::CustomIdent),
+                "<string>" => Some(Self::StringVal),
+                "<url>" => Some(Self::Url),
+                "<image>" => Some(Self::Image),
+                "<transform-function>" => Some(Self::TransformFunction),
+                "<transform-list>" => Some(Self::TransformList),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -353,6 +378,9 @@ const _: () = assert!(std::mem::size_of::<CompiledRule>() <= 160);
 #[derive(Clone, Debug)]
 pub(crate) struct CompiledPropertyRule {
     pub(crate) prop: RegisteredProperty,
+    /// 编译期静态 IR 预解析的 `initial-value` AST（供纯静态模式零解析求值）。
+    #[allow(dead_code)]
+    pub(crate) initial_value_ast: Option<Arc<zenui_css_ir::value::CssValue>>,
     pub(crate) conditions: Arc<[Arc<RuleCondition>]>,
     pub(crate) layer: Option<Arc<str>>,
 }
@@ -456,6 +484,12 @@ pub(crate) struct OriginLayerTable {
     offsets: [u32; 3],
     inline_logical_layer: u32,
 }
+
+pub(crate) type RankedPropDef = (
+    (u32, usize, usize),
+    RegisteredProperty,
+    Option<Arc<zenui_css_ir::value::CssValue>>,
+);
 
 impl OriginLayerTable {
     const EMPTY: Self = Self {
@@ -567,7 +601,7 @@ impl OriginLayerTable {
         origin: Origin,
         sheets: &[&CompiledSheet],
         env: &Environment,
-        prop_defs: &mut BTreeMap<CustomPropId, ((u32, usize, usize), RegisteredProperty)>,
+        prop_defs: &mut BTreeMap<CustomPropId, RankedPropDef>,
     ) {
         for (sheet_idx, sheet) in sheets.iter().enumerate() {
             for (prop_idx, prop_rule) in sheet.data.properties.iter().enumerate() {
@@ -581,9 +615,16 @@ impl OriginLayerTable {
                     let rank = (logical_layer, sheet_idx, prop_idx);
                     let replace = prop_defs
                         .get(&prop_rule.prop.name)
-                        .is_none_or(|(prev, _)| rank >= *prev);
+                        .is_none_or(|(prev, _, _)| rank >= *prev);
                     if replace {
-                        prop_defs.insert(prop_rule.prop.name, (rank, prop_rule.prop.clone()));
+                        prop_defs.insert(
+                            prop_rule.prop.name,
+                            (
+                                rank,
+                                prop_rule.prop.clone(),
+                                prop_rule.initial_value_ast.clone(),
+                            ),
+                        );
                     }
                 }
             }
@@ -844,6 +885,9 @@ pub(crate) struct CompiledSheetData {
     /// 前端附加的最低优先级主题默认值（如 Tailwind `@theme default` 调色板与间距变量）；
     /// 优先级低于作者规则、祖先继承与 `Environment.theme_vars`。
     pub(crate) theme_defaults: Arc<[(CustomPropId, Arc<str>)]>,
+    /// 编译期静态 IR 预解析的 `@theme default` 值 AST（按 `CustomPropId` 升序排列，供纯静态模式零解析求值）。
+    #[allow(dead_code)]
+    pub(crate) theme_defaults_ast: Arc<[(CustomPropId, Arc<zenui_css_ir::value::CssValue>)]>,
     /// 本表全部规则合并后的关系与状态依赖摘要。
     pub(crate) deps: RelationDeps,
     /// 是否包含针对后代/子元素的组合符规则（如 `space-x-*`、`space-y-*`、`*:*`、`**:*`），
@@ -886,6 +930,7 @@ impl CompiledSheet {
                 checked_current: true,
                 required_caps: CapabilityFlags::NONE,
                 theme_defaults: Arc::from([]),
+                theme_defaults_ast: Arc::from([]),
                 deps: RelationDeps::default(),
                 targets_descendants: false,
                 descendant_has_container_queries: false,
@@ -1122,6 +1167,7 @@ impl CompiledSheet {
                 checked_current: shared.checked_current,
                 required_caps: shared.required_caps,
                 theme_defaults: Arc::clone(&shared.theme_defaults),
+                theme_defaults_ast: Arc::clone(&shared.theme_defaults_ast),
                 deps: shared.deps.clone(),
                 targets_descendants: shared.targets_descendants,
                 descendant_has_container_queries: shared.descendant_has_container_queries,
@@ -1143,8 +1189,17 @@ impl CompiledSheet {
         let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for rule in &self.data.rules {
             for decl in rule.decls.iter() {
+                #[cfg(feature = "runtime-css")]
                 if let Some(raw) = decl.value.raw_var_text() {
                     collect_var_names_from_text(&raw, &mut names);
+                }
+                #[cfg(not(feature = "runtime-css"))]
+                if decl.value.has_var_or_attr() {
+                    let val = decl.value.to_css_value_cow();
+                    super::static_value_parse::collect_var_names_from_css_value(
+                        val.as_ref(),
+                        &mut names,
+                    );
                 }
             }
         }
@@ -1222,6 +1277,7 @@ impl CompiledSheet {
             .iter()
             .map(|p| CompiledPropertyRule {
                 prop: p.prop.clone(),
+                initial_value_ast: p.initial_value_ast.clone(),
                 conditions: strip_slice(&p.conditions),
                 layer: p.layer.clone(),
             })
@@ -1241,6 +1297,7 @@ impl CompiledSheet {
                 checked_current: s.checked_current,
                 required_caps: s.required_caps,
                 theme_defaults: Arc::clone(&s.theme_defaults),
+                theme_defaults_ast: Arc::clone(&s.theme_defaults_ast),
                 deps: s.deps.clone(),
                 targets_descendants: s.targets_descendants,
                 descendant_has_container_queries: s.descendant_has_container_queries,
@@ -1250,6 +1307,23 @@ impl CompiledSheet {
                 descendant_viewport_media: s.descendant_viewport_media.clone(),
             }),
         })
+    }
+
+    /// 从编译期生成的静态级联 IR（[`super::static_ir::StaticSheet`]）零解析水合 [`CompiledSheet`]。
+    ///
+    /// 供 `crates/render` 内置默认表与构建脚本生成的静态样式表使用，严格按 `Strict` 选择器模式校验。
+    ///
+    /// # Errors
+    ///
+    /// 静态 IR 结构校验、能力核验或全局池容量不足时返回 [`SheetParseError`]。
+    #[doc(hidden)]
+    pub fn from_static_sheet(
+        sheet: &super::static_ir::StaticSheet,
+    ) -> Result<Self, SheetParseError> {
+        super::static_ir_hydrate::hydrate_static_sheet(
+            sheet,
+            super::capability::SelectorCheckMode::Strict,
+        )
     }
 
     /// 将本表驻留到有界全局表池并返回一个可放进 [`super::ComposeInput`] 的 `&'static Sheet`。
@@ -1285,250 +1359,6 @@ impl CompiledSheet {
     pub fn declares_hook(&self, name: &str) -> bool {
         self.data.hooks.iter().any(|h| h == name)
     }
-}
-
-/// 按能力矩阵解析单条 `property: value` CSS 属性声明（供 `style:<prop>` 与 `style:--<var>` 共用）。
-///
-/// 在拼接交由内联解析器之前，先以 CSS 词法器校验属性名无语法注入，并拒绝值文本在
-/// 顶层（括号/方括号/花括号深度为 0）包含 `;`，随后再断言原始解析结果恰好产生一条同名声明，
-/// 从源头杜绝分号偷渡第二条 CSS 声明。空/纯空白值返回空列表（表示不发射/移除该声明）。
-pub(crate) fn parse_single_property_decls(
-    property: &str,
-    value: &str,
-    matrix: CapabilityMatrix,
-) -> Result<Vec<Decl>, SheetParseError> {
-    let trimmed_prop = property.trim();
-    if trimmed_prop.is_empty() || trimmed_prop != property {
-        return Err(SheetParseError::Parse(format!(
-            "invalid CSS property name `{property}`"
-        )));
-    }
-    let prop_tokens = zenui_css_value_parse::lexer::tokenize(trimmed_prop)
-        .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-    if prop_tokens.len() != 1
-        || !matches!(
-            prop_tokens[0].token,
-            zenui_css_value_parse::lexer::CssToken::Ident(_)
-        )
-    {
-        return Err(SheetParseError::Parse(format!(
-            "invalid CSS property name `{property}`"
-        )));
-    }
-
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let value_tokens = zenui_css_value_parse::lexer::tokenize(trimmed)
-        .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-    let mut delims: Vec<u8> = Vec::new();
-    let mut has_significant = false;
-    for spanned in &value_tokens {
-        match &spanned.token {
-            zenui_css_value_parse::lexer::CssToken::Whitespace => {}
-            zenui_css_value_parse::lexer::CssToken::Function(_)
-            | zenui_css_value_parse::lexer::CssToken::LeftParen => {
-                has_significant = true;
-                delims.push(b')');
-            }
-            zenui_css_value_parse::lexer::CssToken::LeftBracket => {
-                has_significant = true;
-                delims.push(b']');
-            }
-            zenui_css_value_parse::lexer::CssToken::LeftBrace => {
-                has_significant = true;
-                delims.push(b'}');
-            }
-            zenui_css_value_parse::lexer::CssToken::RightParen => {
-                has_significant = true;
-                if delims.pop() != Some(b')') {
-                    return Err(SheetParseError::Parse(
-                        "unbalanced closing delimiter in single-property CSS value".to_owned(),
-                    ));
-                }
-            }
-            zenui_css_value_parse::lexer::CssToken::RightBracket => {
-                has_significant = true;
-                if delims.pop() != Some(b']') {
-                    return Err(SheetParseError::Parse(
-                        "unbalanced closing delimiter in single-property CSS value".to_owned(),
-                    ));
-                }
-            }
-            zenui_css_value_parse::lexer::CssToken::RightBrace => {
-                has_significant = true;
-                if delims.pop() != Some(b'}') {
-                    return Err(SheetParseError::Parse(
-                        "unbalanced closing delimiter in single-property CSS value".to_owned(),
-                    ));
-                }
-            }
-            zenui_css_value_parse::lexer::CssToken::Semicolon if delims.is_empty() => {
-                return Err(SheetParseError::Parse(
-                    "single-property CSS value must not contain top-level `;`".to_owned(),
-                ));
-            }
-            _ => {
-                has_significant = true;
-            }
-        }
-    }
-    if !delims.is_empty() {
-        return Err(SheetParseError::Parse(
-            "unclosed delimiter in single-property CSS value".to_owned(),
-        ));
-    }
-    if !has_significant {
-        return Err(SheetParseError::Parse(
-            "single-property CSS value contains no value tokens".to_owned(),
-        ));
-    }
-
-    let css = format!("{trimmed_prop}: {trimmed}");
-    let is_full = matrix.profile() == CapabilityProfile::FullCascade;
-    let parsed = if is_full {
-        parse_inline_style_full_cascade(&css)
-    } else {
-        parse_inline_style(&css)
-    }
-    .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-    if parsed.len() != 1 || !parsed[0].property.eq_ignore_ascii_case(trimmed_prop) {
-        return Err(SheetParseError::Parse(format!(
-            "single-property CSS value for `{trimmed_prop}` must produce exactly one declaration"
-        )));
-    }
-    let decl = &parsed[0];
-    let mut prepared = Vec::with_capacity(1);
-    if is_full {
-        if PropertyId::is_valid_custom_name(&decl.property) {
-            if validate_declaration_value_str(&decl.raw_value, false, true).is_err() {
-                return Ok(Vec::new());
-            }
-        } else if let Some(std_prop) =
-            StandardProperty::from_css_name(&decl.property.to_ascii_lowercase())
-            && !is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
-        {
-            return Ok(Vec::new());
-        }
-        match Decl::prepare_from_parsed(decl) {
-            Ok(p) => prepared.push(p),
-            Err(DeclInternError::UnknownProperty(_)) => return Ok(Vec::new()),
-            Err(e) => return Err(SheetParseError::Intern(e)),
-        }
-    } else {
-        matrix.check_inline_declaration(decl)?;
-        prepared.push(Decl::prepare_from_parsed(decl)?);
-    }
-    let (decls, _) = Decl::commit_prepared_batch(prepared, &[])?;
-    Ok(decls)
-}
-
-/// 按能力矩阵解析并过滤内联 CSS 声明串，供 [`InlineDecl::parse_css`] 与
-/// `Parse::run(ParseInput::StyleText(..))` 共用，保证两条内联入口语义完全一致。
-pub(crate) fn parse_inline_decls(
-    inline: &str,
-    matrix: CapabilityMatrix,
-) -> Result<Vec<Decl>, SheetParseError> {
-    let is_full = matrix.profile() == CapabilityProfile::FullCascade;
-    let parsed = if is_full {
-        parse_inline_style_full_cascade(inline)
-    } else {
-        parse_inline_style(inline)
-    }
-    .map_err(|e| SheetParseError::Parse(e.to_string()))?;
-    let mut prepared = Vec::with_capacity(parsed.len());
-    for decl in &parsed {
-        if is_full {
-            if PropertyId::is_valid_custom_name(&decl.property) {
-                if validate_declaration_value_str(&decl.raw_value, false, true).is_err() {
-                    continue;
-                }
-            } else if let Some(std_prop) =
-                StandardProperty::from_css_name(&decl.property.to_ascii_lowercase())
-                && !is_valid_full_cascade_decl(std_prop, &decl.value, Some(&decl.raw_value))
-            {
-                continue;
-            }
-            match Decl::prepare_from_parsed(decl) {
-                Ok(p) => prepared.push(p),
-                Err(DeclInternError::UnknownProperty(_)) => {}
-                Err(e) => return Err(SheetParseError::Intern(e)),
-            }
-        } else {
-            matrix.check_inline_declaration(decl)?;
-            prepared.push(Decl::prepare_from_parsed(decl)?);
-        }
-    }
-    let (decls, _) = Decl::commit_prepared_batch(prepared, &[])?;
-    Ok(decls)
-}
-
-/// 直接将内联 `style` 声明列表解析为单条 `:scope` 规则的 [`CompiledSheet`]，
-/// 杜绝字符串拼接导致的 `}` 规则逃逸注入。
-pub(crate) fn parse_inline_as_scope_sheet(
-    inline: &str,
-    matrix: CapabilityMatrix,
-) -> Result<CompiledSheet, SheetParseError> {
-    #[cfg(not(feature = "runtime-css"))]
-    if matrix.profile() == CapabilityProfile::FullCascade {
-        return Err(SheetParseError::UnsupportedInput(
-            "FullCascade inline style parsing requires the `runtime-css` feature",
-        ));
-    }
-    let decls = parse_inline_decls(inline, matrix)?;
-    let mut required_caps = CapabilityFlags::NONE;
-    for &decl in &decls {
-        required_caps = required_caps.union(required_caps_for_decl(decl));
-    }
-    let mut rules = Vec::new();
-    if !decls.is_empty() {
-        let selector = SelectorList {
-            selectors: vec![ComplexSelector {
-                head: CompoundSelector {
-                    element: None,
-                    simples: vec![SimpleSelector::PseudoClass(PseudoClass::Scope)],
-                    pseudo_element: None,
-                },
-                tail: Vec::new(),
-            }],
-        };
-        rules.push(CompiledRule {
-            selector,
-            conditions: Arc::from([]),
-            decls: Arc::from(decls),
-            rule_order: 0,
-            layer: None,
-            label: None,
-            match_subject_directly: true,
-            targets_descendants: false,
-            descendant_filter: None,
-            plan: RuleRelationPlan::default(),
-        });
-    }
-    Ok(CompiledSheet {
-        data: Arc::new(CompiledSheetData {
-            identity_id: next_sheet_identity_id(),
-            rules,
-            properties: Vec::new(),
-            keyframes: Vec::new(),
-            keyframe_conditions: Vec::new(),
-            keyframe_layers: Vec::new(),
-            hooks: Vec::new(),
-            layer_order: Vec::new(),
-            checked_current: matrix.profile() == CapabilityProfile::Current,
-            required_caps,
-            theme_defaults: Arc::from([]),
-            deps: RelationDeps::default(),
-            targets_descendants: false,
-            descendant_has_container_queries: false,
-            pseudo_element_mask: super::types::PseudoElementMask::NONE,
-            descendant_pseudo_element_mask: super::types::PseudoElementMask::NONE,
-            self_viewport_media: super::viewport_deps::ViewportMediaDeps::default(),
-            descendant_viewport_media: super::viewport_deps::ViewportMediaDeps::default(),
-        }),
-    })
 }
 
 #[cfg(feature = "runtime-css")]
@@ -1691,6 +1521,7 @@ impl SheetBuilder {
                 checked_current: self.matrix.profile() == CapabilityProfile::Current,
                 required_caps,
                 theme_defaults: Arc::from([]),
+                theme_defaults_ast: Arc::from([]),
                 deps: meta.deps,
                 targets_descendants: meta.targets_descendants,
                 descendant_has_container_queries: meta.descendant_has_container_queries,
@@ -1899,6 +1730,7 @@ fn prepare_property_rule(
 }
 
 /// 经统一 CSS 词法器从声明文本提取全部顶层与嵌套 `var(--name ...)` 的解码后自定义属性名。
+#[cfg(feature = "runtime-css")]
 pub(crate) fn collect_var_names_from_text(raw: &str, out: &mut std::collections::BTreeSet<String>) {
     let Ok(tokens) = zenui_css_value_parse::lexer::tokenize(raw) else {
         return;

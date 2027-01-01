@@ -510,30 +510,46 @@ const DEFAULT_FONT_SANS_ITEMS: &[FontFamilyItem] = &[
 ];
 
 fn parse_font_family_items_fallback(raw: &str) -> Vec<OwnedFontFamilyItem> {
-    let Ok(val) = zenui_css_value_parse::value::parse_value(raw) else {
-        return Vec::new();
-    };
-    let items = match &val {
-        zenui_css_value_parse::value::CssValue::List {
-            separator: zenui_css_value_parse::value::ListSeparator::Comma,
-            items,
-        } => items.as_slice(),
-        other => std::slice::from_ref(other),
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let name = super::resolve_apply_fx::extract_font_family_name(item);
-        if name.is_empty() {
-            continue;
+    #[cfg(feature = "runtime-css")]
+    {
+        let Ok(val) = zenui_css_value_parse::value::parse_value(raw) else {
+            return Vec::new();
+        };
+        let items = match &val {
+            zenui_css_ir::value::CssValue::List {
+                separator: zenui_css_ir::value::ListSeparator::Comma,
+                items,
+            } => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let name = super::resolve_apply_fx::extract_font_family_name(item);
+            if name.is_empty() {
+                continue;
+            }
+            let is_quoted = matches!(item, zenui_css_ir::value::CssValue::String(_));
+            if !is_quoted && let Some(generic) = GenericFontFamily::from_css_keyword(&name) {
+                out.push(OwnedFontFamilyItem::Generic(generic));
+            } else {
+                out.push(OwnedFontFamilyItem::Named(name));
+            }
         }
-        let is_quoted = matches!(item, zenui_css_value_parse::value::CssValue::String(_));
-        if !is_quoted && let Some(generic) = GenericFontFamily::from_css_keyword(&name) {
-            out.push(OwnedFontFamilyItem::Generic(generic));
-        } else {
-            out.push(OwnedFontFamilyItem::Named(name));
-        }
+        out
     }
-    out
+    #[cfg(not(feature = "runtime-css"))]
+    {
+        super::static_value_parse::parse_static_font_family_items(raw)
+            .into_iter()
+            .map(|(name, is_quoted)| {
+                if !is_quoted && let Some(generic) = GenericFontFamily::from_css_keyword(&name) {
+                    OwnedFontFamilyItem::Generic(generic)
+                } else {
+                    OwnedFontFamilyItem::Named(name)
+                }
+            })
+            .collect()
+    }
 }
 
 fn font_family_items_match(stored: &[FontFamilyItem], cand: &[OwnedFontFamilyItem]) -> bool {

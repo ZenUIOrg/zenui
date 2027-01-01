@@ -6,7 +6,7 @@
 //! - [`WillChangeFlags`] 以单字节紧凑位集记录 CSS Will Change 1 与 Filter Effects 2
 //!   定义的层叠上下文、固定定位包含块、Backdrop Root 与增量合成提示，避免渲染期重复解析文本。
 
-use zenui_css_value_parse::value::{CssValue, ListSeparator};
+use zenui_css_ir::value::{CssValue, ListSeparator};
 
 use super::capability::{CapabilityError, CapabilityStatus};
 use super::capability_calc::{as_ident_lower, space_items};

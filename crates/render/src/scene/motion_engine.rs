@@ -1263,14 +1263,16 @@ fn lookup_keyframe_with_builtins<'a>(
         .flatten()
 }
 
-const BUILTIN_FALLBACK_KEYFRAMES_ZCS1: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/builtin_fallback_keyframes.zcs1"));
+const BUILTIN_FALLBACK_KEYFRAMES_STATIC: zenui_style::cascade::static_ir::StaticSheet =
+    include!(concat!(env!("OUT_DIR"), "/builtin_fallback_keyframes.rs"));
 
 fn builtin_fallback_keyframes() -> &'static BTreeMap<String, KeyframesDef> {
     static FALLBACK: OnceLock<BTreeMap<String, KeyframesDef>> = OnceLock::new();
     FALLBACK.get_or_init(|| {
-        let sheet = zenui_style::cascade::decode_compiled_sheet(BUILTIN_FALLBACK_KEYFRAMES_ZCS1)
-            .expect("precompiled builtin fallback keyframes ZCS1 blob must hydrate cleanly");
+        let sheet = zenui_style::cascade::CompiledSheet::from_static_sheet(
+            &BUILTIN_FALLBACK_KEYFRAMES_STATIC,
+        )
+        .expect("precompiled builtin fallback keyframes StaticSheet must hydrate cleanly");
         let mut map = BTreeMap::new();
         for kf in sheet.keyframes() {
             map.insert(kf.name.clone(), kf.clone());

@@ -9,6 +9,7 @@
 mod at_rule_iter;
 mod named_colors;
 mod selector_iter;
+mod value_color_nfa;
 mod value_iter;
 
 pub mod at_rule;

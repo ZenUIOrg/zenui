@@ -15,9 +15,9 @@ use std::cell::Cell;
 use std::ops::{BitOr, BitOrAssign};
 use std::sync::Arc;
 
-use zenui_css_value_parse::at_rule::{MediaFeature, MediaQueryList};
-use zenui_css_value_parse::parser::{LayerOrderDecl, RuleCondition};
-use zenui_css_value_parse::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
+use zenui_css_ir::at_rule::{MediaFeature, MediaQueryList};
+use zenui_css_ir::parser::{LayerOrderDecl, RuleCondition};
+use zenui_css_ir::value::{CalcExpr, CalcMathArg, CssColor, CssValue, Unit};
 
 use super::facts::Environment;
 use super::matcher_media_supports::{

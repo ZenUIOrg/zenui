@@ -6,18 +6,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::lexer::{CssToken, tokenize};
+#[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::parser::parse_inline_style;
 
+#[cfg(feature = "runtime-css")]
 use super::calc_eval::{CalcContext, computed_line_height_px};
-use super::color_eval::{ColorEvalCtx, EvaluatedColor, eval_css_color};
+use super::color_eval::EvaluatedColor;
+#[cfg(feature = "runtime-css")]
+use super::color_eval::{ColorEvalCtx, eval_css_color};
 use super::color_spaces::ExactColor;
 use super::computed::{ComputedStyle, Effects, GridTracks, Inherited, OverflowVal};
 use super::facts::{Environment, SystemColorPalette};
 use super::property::StandardProperty;
 use super::resolve::PropertyTrace;
+#[cfg(feature = "runtime-css")]
+use super::types::MathF64;
 use super::types::{
-    CascadeDirection, ColorSchemePref, FixedPx, ForcedColorAdjust, ForcedColorsPref, MathF64,
+    CascadeDirection, ColorSchemePref, FixedPx, ForcedColorAdjust, ForcedColorsPref,
 };
 use super::value::CascadeSystemColor;
 
@@ -33,6 +40,7 @@ pub(crate) fn compute_used_color_scheme(
     let mut has_dark = false;
     // 带反斜杠转义时走 CSS 词法器解码单个 `<custom-ident>`，避免 `a\ dark` 或 `light\20 dark`
     // 按空白切分后误判为独立的 `light` / `dark` 关键字。
+    #[cfg(feature = "runtime-css")]
     if raw.contains('\\') {
         if let Ok(tokens) = tokenize(raw) {
             for tok in tokens {
@@ -46,6 +54,16 @@ pub(crate) fn compute_used_color_scheme(
             }
         }
     } else {
+        for tok in raw.split_ascii_whitespace() {
+            if tok.eq_ignore_ascii_case("light") {
+                has_light = true;
+            } else if tok.eq_ignore_ascii_case("dark") {
+                has_dark = true;
+            }
+        }
+    }
+    #[cfg(not(feature = "runtime-css"))]
+    {
         for tok in raw.split_ascii_whitespace() {
             if tok.eq_ignore_ascii_case("light") {
                 has_light = true;
@@ -99,6 +117,9 @@ pub(crate) fn evaluated_color_from_parts(
     if let Some(sys) = sys {
         return EvaluatedColor::System(sys, rgba);
     }
+    #[cfg(not(feature = "runtime-css"))]
+    let _ = (css, inherited, env, used_color_scheme);
+    #[cfg(feature = "runtime-css")]
     if let Some(css) = css
         && let Ok(parsed) = parse_inline_style(&format!("color: {css}"))
         && let Some(decl) = parsed.first()
@@ -1082,6 +1103,7 @@ pub(crate) fn apply_forced_colors(
 
     // `background-image` 在强制配色下（仅当顶层列表包含 `url()` 图层时保留，嵌套函数如 `image-set(url(...))` 置为 `none`）。
     if let Some(ref bg_img) = style.paint.background_image {
+        #[cfg(feature = "runtime-css")]
         let has_url = tokenize(bg_img).is_ok_and(|toks| {
             let mut depth = 0usize;
             for t in &toks {
@@ -1100,6 +1122,11 @@ pub(crate) fn apply_forced_colors(
             }
             false
         });
+        #[cfg(not(feature = "runtime-css"))]
+        let has_url = bg_img
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"url("));
         if !has_url {
             style.paint.background_image = None;
             style.paint.set_bg_layer(None, |b, v| b.images = v);
