@@ -324,6 +324,7 @@ impl SceneElement {
     }
 
     /// 存活 `<overlay>` 根的放置框架、解析放置与最终测量上限快照；非 overlay 元素为 `None`。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(super) const fn overlay_ghost_state(&self) -> Option<OverlayGhostState> {
         self.overlay_ghost_state
     }

@@ -20,7 +20,9 @@ use zenui_css_parse::parser::parse_stylesheet;
 #[cfg(feature = "runtime-css")]
 use super::super::Importance;
 use super::super::property::{CustomPropId, PropertyId};
-use super::super::resolve_var::{has_real_var_or_attr_token, parse_single_wide_keyword};
+use super::super::resolve_var::{
+    has_real_attr_token, has_real_var_or_attr_token, parse_single_wide_keyword,
+};
 #[cfg(feature = "runtime-css")]
 use super::super::sheet::LayerRankTable;
 use super::super::theme_palette::{ThemeVarMask, TypedThemeEntry, theme_var_slot_from_name};
@@ -33,6 +35,7 @@ static NEXT_THEME_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 struct CompiledThemeCache {
     theme_id: u64,
     is_pure_literal: bool,
+    has_attr: bool,
     derived_dep_mask: ThemeVarMask,
     root_custom_props: Option<Arc<super::super::computed::CustomProps>>,
     parsed_values: HashMap<CustomPropId, OnceLock<Option<CssValue>>>,
@@ -390,9 +393,16 @@ impl ThemeVars {
                     .then(|| Arc::new(super::super::computed::CustomProps { values: map }));
                 theme_id = NEXT_THEME_CACHE_ID.fetch_add(1, Ordering::Relaxed);
             }
+            let has_attr = !is_pure
+                && (self.vars.values().any(|raw| has_real_attr_token(raw))
+                    || self
+                        .revert_fallbacks
+                        .values()
+                        .any(|chain| chain.iter().any(|raw| has_real_attr_token(raw))));
             CompiledThemeCache {
                 theme_id,
                 is_pure_literal: is_pure,
+                has_attr,
                 derived_dep_mask,
                 root_custom_props,
                 parsed_values,
@@ -404,6 +414,16 @@ impl ThemeVars {
     #[inline]
     pub(crate) fn is_pure_literal(&self) -> bool {
         self.compiled_cache().is_pure_literal
+    }
+
+    /// 返回主题变量表中引用的可选渲染引擎能力位掩码（检测主题自定义属性中的 `attr(...)`）。
+    #[inline]
+    pub fn required_caps(&self) -> super::super::caps::CapabilityFlags {
+        if self.compiled_cache().has_attr {
+            super::super::caps::CapabilityFlags::CSS_ATTR
+        } else {
+            super::super::caps::CapabilityFlags::NONE
+        }
     }
 
     /// 返回纯主题快表缓存的唯一单调实例标识（非纯快表返回 `None`）。

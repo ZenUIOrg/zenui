@@ -10,11 +10,38 @@ rust-version.workspace = true
 description = "Win32 host with a DX12 surface for ZenUI presentation snapshots"
 
 [features]
-default = []
+default = ["standard", "optical-material"]
+# 引擎内容预设（均保持 `zenui-render/system-fonts` 关闭以维持零静态 `dwrite.dll` 导入）。
+minimal = ["zenui-render/minimal"]
+standard = [
+    "css-grid",
+    "gradients",
+    "dashed-borders",
+    "motion",
+    "shadows",
+    "effects",
+    "css-attr",
+    "slug-text",
+    "bitmap-glyphs",
+    "builtin-icons",
+]
+full = ["standard", "optical-material", "complex-scripts"]
+# 原子内容能力转发开关。
+css-grid = ["zenui-render/css-grid"]
+gradients = ["zenui-render/gradients"]
+dashed-borders = ["zenui-render/dashed-borders"]
+motion = ["zenui-render/motion"]
+shadows = ["zenui-render/shadows"]
+effects = ["gradients", "zenui-render/effects"]
+css-attr = ["zenui-render/css-attr"]
+optical-material = ["zenui-render/optical-material"]
+slug-text = ["zenui-render/slug-text"]
+bitmap-glyphs = ["zenui-render/bitmap-glyphs"]
+builtin-icons = ["zenui-render/builtin-icons"]
 # 转发 `zenui-render/complex-scripts` 复杂文字整形与内置词典分词能力（默认关闭）。
 complex-scripts = ["zenui-render/complex-scripts"]
 # 转发 `zenui-render/shadow-blur-gl10` 纯 GL10 阴影回退着色器（默认关闭，仅用于等价测试）。
-shadow-blur-gl10 = ["zenui-render/shadow-blur-gl10"]
+shadow-blur-gl10 = ["shadows", "zenui-render/shadow-blur-gl10"]
 
 [dependencies]
 # 文本资产类型跨平台转发；模板在非 Windows 上也要能加载并校验资产。

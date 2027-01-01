@@ -53,6 +53,7 @@ use super::{RenderPalette, resolve_color};
 
 /// 单条有序前景 SDF 原语索引（指向规划器复用的 `quads_arena` / `sprites_arena` / `images_arena` / `slugs_arena`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "slug-text"), allow(dead_code))]
 pub(super) enum ForegroundPrim {
     Quad(usize),
     Sprite(usize),
@@ -1098,6 +1099,7 @@ fn try_build_element_sdf_foreground_inner(
                         }
                         0.0_f32
                     }
+                    #[cfg(feature = "dashed-borders")]
                     BorderStyleVal::Dashed => {
                         if (phys_w_x - phys_w_y).abs() > 1e-4
                             || !super::sdf_backdrop::can_lower_sdf_dashed_ring(

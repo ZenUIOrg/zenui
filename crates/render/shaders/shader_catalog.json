@@ -15,6 +15,7 @@
     },
     {
       "name": "sdf_quad_dashed",
+      "feature": "dashed-borders",
       "parts": ["sdf_common.wgsl", "sdf_quad_dashed.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_quad" },
@@ -33,6 +34,7 @@
     },
     {
       "name": "sdf_shadow_ring",
+      "feature": "shadows",
       "parts": ["sdf_common.wgsl", "sdf_shadow_ring.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_shadow" },
@@ -42,6 +44,7 @@
     },
     {
       "name": "sdf_shadow_blur_lut",
+      "feature": "shadows",
       "parts": ["sdf_common.wgsl", "sdf_shadow_blur_lut_hook.wgsl", "sdf_shadow_blur.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_shadow" },
@@ -53,6 +56,7 @@
     },
     {
       "name": "sdf_shadow_blur_gl10",
+      "feature": "shadows",
       "windows_feature": "shadow-blur-gl10",
       "parts": ["sdf_common.wgsl", "sdf_shadow_blur_gl10_hook.wgsl", "sdf_shadow_blur.wgsl"],
       "entry_points": [
@@ -63,6 +67,7 @@
     },
     {
       "name": "sdf_shadow_sharp_offset",
+      "feature": "shadows",
       "parts": ["sdf_common.wgsl", "sdf_shadow_sharp_offset.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_shadow" },
@@ -129,6 +134,7 @@
     },
     {
       "name": "slug_text",
+      "feature": "slug-text",
       "parts": ["sdf_common.wgsl", "slug_text.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_slug_text" },
@@ -178,6 +184,7 @@
     },
     {
       "name": "filter_color",
+      "feature": "effects",
       "parts": ["filter.wgsl", "filter_color.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_main" },
@@ -187,6 +194,7 @@
     },
     {
       "name": "filter_blur",
+      "any_features": ["effects", "shadows"],
       "parts": ["filter.wgsl", "filter_blur.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_main" },
@@ -198,6 +206,7 @@
     },
     {
       "name": "filter_scale",
+      "any_features": ["effects", "shadows"],
       "parts": ["filter.wgsl", "filter_scale.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_main" },
@@ -209,6 +218,7 @@
     },
     {
       "name": "filter_drop_shadow",
+      "feature": "effects",
       "parts": ["filter.wgsl", "filter_drop_shadow.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_main" },
@@ -220,6 +230,7 @@
     },
     {
       "name": "mask_composite",
+      "feature": "effects",
       "parts": ["filter.wgsl", "mask_composite.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_main" },
@@ -229,6 +240,7 @@
     },
     {
       "name": "mask_apply",
+      "feature": "effects",
       "parts": ["filter.wgsl", "mask_apply.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_main" },
@@ -238,6 +250,7 @@
     },
     {
       "name": "mask_affine_sample",
+      "feature": "effects",
       "parts": ["filter.wgsl", "mask_affine_sample.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_main" },
@@ -258,6 +271,7 @@
     },
     {
       "name": "optical_material",
+      "feature": "optical-material",
       "parts": ["filter.wgsl", "optical_material.wgsl"],
       "entry_points": [
         { "stage": "vertex", "name": "vs_main" },

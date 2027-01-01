@@ -10,9 +10,11 @@
 //! 注册项优先于内建名称，因此同一个名称可以整体替换内建字形。场景在构建期解析名称，
 //! 未知名称是显式错误，不回退到占位图形。
 
+#[cfg(feature = "builtin-icons")]
 mod builtin;
 mod svg;
 
+#[cfg(feature = "builtin-icons")]
 pub use builtin::BuiltinIcon;
 pub use svg::SvgPathError;
 
@@ -414,9 +416,16 @@ impl IconRegistry {
     /// 返回 `None` 表示名称既未登记也不是内建图标；调用方应把它报告为
     /// 未知图标，而不是回退到默认字形。
     pub fn resolve(&self, name: &str) -> Option<IconShape> {
-        self.get(name)
-            .cloned()
-            .or_else(|| BuiltinIcon::from_name(name).map(BuiltinIcon::shape))
+        #[cfg(feature = "builtin-icons")]
+        {
+            self.get(name)
+                .cloned()
+                .or_else(|| BuiltinIcon::from_name(name).map(BuiltinIcon::shape))
+        }
+        #[cfg(not(feature = "builtin-icons"))]
+        {
+            self.get(name).cloned()
+        }
     }
 
     /// 已登记的自定义图标名称，按登记顺序。

@@ -103,7 +103,8 @@
 | [0099](0099-reactive-engine-v2-push-pull-tarjan-scc-and-soa-arenas.md) | 响应式内核 2.0：6 态 Push-Pull、Tarjan 原子 SCC 与安全 SoA 存储 | accepted | 2026-12-27 | supersedes [0036](0036-user-closure-panic-containment.md), [0037](0037-data-positions-read-sources-and-once.md) |
 | [0100](0100-scrollbar-drag-fast-path-and-pointer-consumption.md) | 滚动条 thumb 拖动输入快路径、客户区 `WM_POINTER*` 消费与流式批处理预算 | accepted | 2026-12-28 | supersedes [0010](0010-scroll-is-presentation-state.md) |
 | [0101](0101-text-caret-hittest-and-multiclick-semantics.md) | 文本光标指标、垂直优先命中与多击选段契约 | accepted | 2026-12-30 | supersedes [0051](0051-text-editor-model.md) |
-| [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) | 默认关闭按需重型特性、分级发布 Profile 与 D3D12 阴影 LUT 默认化 | accepted | 2026-12-31 | supersedes [0020](0020-application-segmentation-data.md), [0076](0076-authoring-surfaces-and-css-text.md) |
+| [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) | 默认关闭按需重型特性、分级发布 Profile 与 D3D12 阴影 LUT 默认化 | superseded-in-part | 2026-12-31 | supersedes [0020](0020-application-segmentation-data.md), [0076](0076-authoring-surfaces-and-css-text.md); superseded by [0103](0103-engine-content-presets-and-two-layer-fail-closed.md) |
+| [0103](0103-engine-content-presets-and-two-layer-fail-closed.md) | 引擎内容分级预设、原子能力门控与双层闭默认握手 | accepted | 2027-01-01 | supersedes [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

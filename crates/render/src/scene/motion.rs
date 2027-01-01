@@ -754,6 +754,7 @@ impl super::SceneCache {
 }
 
 /// 将退出幽灵微场景的完整展示列表与属性树以 `inert` 独立效果组嫁接到主场景末尾。
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 pub(super) fn graft_mini_scene_as_exit(
     scene: &mut Scene,
     root: NodeId,

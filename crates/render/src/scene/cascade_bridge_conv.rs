@@ -1,23 +1,33 @@
 //! 级联计算值到 Taffy 布局类型与场景绘制类型的纯值转换辅助。
 
 use taffy::prelude::{
-    AlignContent, AlignItems, AlignSelf as TaffyAlignSelf, Dimension, FromFr, FromLength,
-    GridPlacement, JustifyContent, JustifyItems, JustifySelf, LengthPercentage as TaffyLP,
-    LengthPercentageAuto as TaffyLPA, MaxTrackSizingFunction, MinTrackSizingFunction, TaffyAuto,
+    AlignContent, AlignItems, AlignSelf as TaffyAlignSelf, Dimension, JustifyContent, JustifyItems,
+    JustifySelf, LengthPercentage as TaffyLP, LengthPercentageAuto as TaffyLPA, TaffyAuto,
+};
+#[cfg(feature = "css-grid")]
+use taffy::prelude::{
+    FromFr, FromLength, GridPlacement, MaxTrackSizingFunction, MinTrackSizingFunction,
     TaffyMaxContent, TaffyMinContent, TrackSizingFunction,
 };
 use taffy::style::{
-    BoxSizing as TaffyBoxSizing, Clear as TaffyClear, Float as TaffyFloat, GridTemplateArea,
-    GridTemplateAreas, GridTemplateComponent, GridTemplateRepetition, Overflow as TaffyOverflow,
+    BoxSizing as TaffyBoxSizing, Clear as TaffyClear, Float as TaffyFloat,
+    Overflow as TaffyOverflow,
+};
+#[cfg(feature = "css-grid")]
+use taffy::style::{
+    GridTemplateArea, GridTemplateAreas, GridTemplateComponent, GridTemplateRepetition,
     RepetitionCount,
 };
 use zenui_style::cascade::{
     AlignVal, BorderStyleVal, BoxSizingVal, CascadeDirection, ClearVal, ComputedLineHeight,
-    CursorVal, FloatVal, FontStyleVal, GridLineNameList, GridLinePlacement, GridRepeatCount,
-    GridTemplateAreasVal, GridTrackBreadth, GridTrackEntry, GridTrackSize, LengthPercentage,
-    LengthPercentageOrAuto, OverflowVal, OverflowWrapVal, ResolveOutput, SizeValue, SpacingVal,
-    StandardProperty, TextDecorationLineFlags, TextWrapModeVal, Transform2dOp, WebkitBoxOrientVal,
-    WordBreakVal,
+    CursorVal, FloatVal, FontStyleVal, LengthPercentage, LengthPercentageOrAuto, OverflowVal,
+    OverflowWrapVal, ResolveOutput, SizeValue, SpacingVal, StandardProperty,
+    TextDecorationLineFlags, TextWrapModeVal, Transform2dOp, WebkitBoxOrientVal, WordBreakVal,
+};
+#[cfg(feature = "css-grid")]
+use zenui_style::cascade::{
+    GridLineNameList, GridLinePlacement, GridRepeatCount, GridTemplateAreasVal, GridTrackBreadth,
+    GridTrackEntry, GridTrackSize,
 };
 use zenui_style::{
     BorderStyle, Color, Cursor, ImageAlignX, ImageAlignY, LetterSpacing, Overflow, OverflowWrap,
@@ -320,6 +330,7 @@ pub(super) fn justify_content_to_taffy(
     }
 }
 
+#[cfg(feature = "css-grid")]
 pub(super) fn grid_entry_to_taffy(
     entry: &GridTrackEntry,
     calcs: &mut CalcArena,
@@ -352,6 +363,7 @@ pub(super) fn grid_entry_to_taffy(
     }
 }
 
+#[cfg(feature = "css-grid")]
 pub(super) fn grid_track_size_to_taffy(
     size: GridTrackSize,
     calcs: &mut CalcArena,
@@ -392,6 +404,7 @@ pub(super) fn grid_track_size_to_taffy(
     }
 }
 
+#[cfg(feature = "css-grid")]
 fn min_breadth_to_taffy(b: GridTrackBreadth, calcs: &mut CalcArena) -> MinTrackSizingFunction {
     match b {
         GridTrackBreadth::Px(px) => MinTrackSizingFunction::from_length(px.to_f32_px()),
@@ -411,6 +424,7 @@ fn min_breadth_to_taffy(b: GridTrackBreadth, calcs: &mut CalcArena) -> MinTrackS
     }
 }
 
+#[cfg(feature = "css-grid")]
 fn max_breadth_to_taffy(b: GridTrackBreadth, calcs: &mut CalcArena) -> MaxTrackSizingFunction {
     match b {
         GridTrackBreadth::Px(px) => MaxTrackSizingFunction::from_length(px.to_f32_px()),
@@ -431,6 +445,7 @@ fn max_breadth_to_taffy(b: GridTrackBreadth, calcs: &mut CalcArena) -> MaxTrackS
     }
 }
 
+#[cfg(feature = "css-grid")]
 pub(super) fn grid_line_names_to_taffy(names: &GridLineNameList) -> Vec<Vec<String>> {
     if names.is_empty() {
         return Vec::new();
@@ -441,6 +456,7 @@ pub(super) fn grid_line_names_to_taffy(names: &GridLineNameList) -> Vec<Vec<Stri
         .collect()
 }
 
+#[cfg(feature = "css-grid")]
 pub(super) fn grid_areas_to_taffy(areas: &GridTemplateAreasVal) -> GridTemplateAreas<String> {
     GridTemplateAreas {
         areas: areas
@@ -459,6 +475,7 @@ pub(super) fn grid_areas_to_taffy(areas: &GridTemplateAreasVal) -> GridTemplateA
     }
 }
 
+#[cfg(feature = "css-grid")]
 pub(super) fn grid_line_to_taffy(line: &GridLinePlacement) -> GridPlacement<String> {
     match line {
         GridLinePlacement::Auto => GridPlacement::Auto,

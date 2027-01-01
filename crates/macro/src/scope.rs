@@ -430,7 +430,13 @@ pub(crate) fn rewrite_component_body(
         .expect("non-empty css! blocks must emit StaticSheet IR")
         .parse()
         .expect("valid StaticSheet Rust tokens");
+    let cap_assert = crate::inline_style::emit_target_caps_assert(
+        root,
+        compiled.required_caps,
+        blocks[0].span(),
+    );
     Ok(quote! {
+        #cap_assert
         // 只有函数体里的 `view!` 引用这张表；表是组件级的 static：函数体里每个
         // `view!` 根引用的是同一张表。宏生成的 static 不触发 dead_code，
         // `pass/css_without_view.rs` 在 `#![deny(dead_code)]` 下钉住这一点。

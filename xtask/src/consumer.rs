@@ -193,7 +193,7 @@ fn run(workspace: &Workspace, base: &Path) -> Result<Vec<String>, Vec<String>> {
 
     if violations.is_empty() {
         Ok(vec![
-            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-metal / zenui-vulkan / zenui-render / zenui-host / zenui-windows；目标侧不含 zenui-css-parse / zenui-css / zenui-tailwind 且 zenui-style 未开启 runtime-css / cssom-trace / blob-encode"
+            "最小 consumer：只直接依赖 zenui；依赖树不含 zenui-gpu / zenui-dx12 / zenui-metal / zenui-vulkan / zenui-render / zenui-host / zenui-windows；目标侧不含 zenui-css-parse / zenui-css / zenui-tailwind 且 zenui-style 未开启 runtime-css / cssom-trace / blob-encode / enforce-render-caps"
                 .to_owned(),
         ])
     } else {
@@ -286,8 +286,10 @@ fn check_target_tree(tree_stdout: &str, violations: &mut Vec<String>) {
                     .split(|c: char| c == ',' || c.is_ascii_whitespace())
                     .filter(|f| !f.is_empty())
                 {
-                    if matches!(feat, "runtime-css" | "cssom-trace" | "blob-encode")
-                        && reported.insert(format!("style-feat:{feat}"))
+                    if matches!(
+                        feat,
+                        "runtime-css" | "cssom-trace" | "blob-encode" | "enforce-render-caps"
+                    ) && reported.insert(format!("style-feat:{feat}"))
                     {
                         violations.push(format!(
                             "最小 consumer 的目标侧 zenui-style 不得开启 `{feat}` feature"
@@ -373,7 +375,7 @@ zenui-css-value-parse v0.1.0 (E:\\code\\[work]\\crates\\css-value-parse) []
         let sample = "\
 zenui-minimal-consumer v0.0.0 []
 zenui v0.1.0 [default,dynamic-class]
-zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [blob-encode, cssom-trace runtime-css] (*)
+zenui-style v0.1.0 (E:\\code\\[work]\\crates\\style) [blob-encode, cssom-trace runtime-css, enforce-render-caps] (*)
 zenui-css-parse v0.1.0 []
 zenui-css v0.1.0 []
 zenui-tailwind v0.1.0 []
@@ -387,6 +389,7 @@ zenui-tailwind v0.1.0 []
             "`runtime-css`",
             "`cssom-trace`",
             "`blob-encode`",
+            "`enforce-render-caps`",
         ] {
             assert!(
                 violations.iter().any(|m| m.contains(needle)),

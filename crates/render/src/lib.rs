@@ -57,14 +57,19 @@ pub use gpu::infinite_canvas::{
 };
 pub use gpu::{
     EarlyZPolicy, EarlyZStats, ExternalSurfaceDraw, GpuContext, GpuRenderer, HighContrastColors,
-    KawaseLevelPlan, MAX_EARLY_Z_OCCLUDERS, MAX_KAWASE_LEVELS, OpticalMaterialSpec,
-    OutputPassParams, PersistentTarget, PhaseLockedLevel, RenderError, RenderPalette,
-    RenderTargetConfig, build_phase_locked_pyramid, early_z_depth_for_rank, kawase_level_plan,
-    optical_safe_gutter_px, rasterize_compositor_icon_bgra,
+    MAX_EARLY_Z_OCCLUDERS, OutputPassParams, PersistentTarget, RenderError, RenderPalette,
+    RenderTargetConfig, early_z_depth_for_rank, rasterize_compositor_icon_bgra,
 };
+#[cfg(feature = "optical-material")]
+pub use gpu::{
+    KawaseLevelPlan, MAX_KAWASE_LEVELS, OpticalMaterialSpec, PhaseLockedLevel,
+    build_phase_locked_pyramid, kawase_level_plan, optical_safe_gutter_px,
+};
+#[cfg(feature = "builtin-icons")]
+pub use icon::BuiltinIcon;
 pub use icon::{
-    BuiltinIcon, ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry,
-    IconShape, SvgPathError,
+    ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry, IconShape,
+    SvgPathError,
 };
 pub use image::{
     ImageAlphaMode, ImageAsset, ImageColorSpace, ImageElement, ImageError, ImageFormat,

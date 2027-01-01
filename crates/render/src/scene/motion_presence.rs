@@ -241,7 +241,7 @@ impl MotionPresence {
         env: &SceneEnv,
         cascade_env: &Environment,
         animations_enabled: bool,
-    ) {
+    ) -> Result<(), SceneError> {
         self.entered.clear();
         self.exited.clear();
         self.rescued_reentries.clear();
@@ -358,7 +358,7 @@ impl MotionPresence {
                 env,
                 cascade_env,
                 engine,
-            ) {
+            )? {
                 self.retire_ghost(engine, id, &[], &subtree_keys);
                 continue;
             }
@@ -418,6 +418,7 @@ impl MotionPresence {
         for (id, covered, keys) in aborted {
             self.retire_ghost(engine, id, &covered, &keys);
         }
+        Ok(())
     }
 
     /// 帧末保留活跃的退出 Presence 节点不可变快照、父级继承上下文与场景坐标，
@@ -866,11 +867,11 @@ fn dry_run_ghost_has_finite_exit(
     env: &SceneEnv,
     cascade_env: &Environment,
     engine: &MotionEngine,
-) -> bool {
+) -> Result<bool, SceneError> {
     let empty_paths = InteractionPaths::default();
     let mut cascade = RetainedCascadeTree::build(exit_snapshot, env, &empty_paths, cascade_env);
     if !cascade.is_active() {
-        return false;
+        return Ok(false);
     }
     if detached || root_parent_computed.is_some() {
         cascade.mark_detached_subtree(root_sibling_position);
@@ -901,6 +902,16 @@ fn dry_run_ghost_has_finite_exit(
             } else {
                 &[]
             };
+        let ancestor_comps = cascade.ancestor_components(el.key());
+        let ancestor_utils = cascade.ancestor_utilities(el.key());
+        super::cascade_bridge::verify_render_capabilities(
+            el.id(),
+            el.style_set(),
+            ancestor_comps,
+            ancestor_utils,
+            el.inline_decls(),
+            cascade_env.theme_vars.required_caps(),
+        )?;
         let mut input = zenui_style::cascade::ResolveInput::new(
             el.style_set(),
             &facts,
@@ -912,19 +923,24 @@ fn dry_run_ghost_has_finite_exit(
             Some(super::defaults::preflight_base_sheet()),
             Some(super::defaults::intrinsic_components_sheet()),
         )
-        .with_ancestor_components(cascade.ancestor_components(el.key()))
-        .with_ancestor_utilities(cascade.ancestor_utilities(el.key()))
+        .with_ancestor_components(ancestor_comps)
+        .with_ancestor_utilities(ancestor_utils)
         .with_ephemeral_custom_props(ephemeral_slice);
         if let Some(p) = parent_c {
             input = input.with_parent_style(p);
         }
-        let Ok(out) = zenui_style::cascade::Resolve::run_with_extra_inline_and_deps(
+        let out = match zenui_style::cascade::Resolve::run_with_extra_inline_and_deps(
             input,
             el.inline_decls(),
             None,
-        ) else {
-            continue;
+        ) {
+            Ok(out) => out,
+            Err(err @ zenui_style::cascade::ResolveError::UnsupportedRenderCapability { .. }) => {
+                return Err(super::cascade_bridge::map_resolve_error(el.id(), err));
+            }
+            Err(_) => continue,
         };
+        super::cascade_bridge::verify_computed_style_capabilities(el.id(), &out.style)?;
         let exit_style = Arc::new(out.style);
         let keyframes = cascade.collect_active_keyframes(el, cascade_env);
         let from_style = engine
@@ -932,11 +948,11 @@ fn dry_run_ghost_has_finite_exit(
             .map(Arc::as_ref)
             .unwrap_or(exit_style.as_ref());
         if engine.dry_run_has_finite_exit(from_style, &exit_style, &keyframes) {
-            return true;
+            return Ok(true);
         }
         computed_by_key.insert(el.key(), exit_style);
     }
-    false
+    Ok(false)
 }
 
 #[cfg(test)]

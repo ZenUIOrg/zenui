@@ -53,6 +53,7 @@ pub(super) struct OverlayMeasureCaps {
 /// 退出幽灵在首个可见帧锁存的原点补偿（普通流/浮层与 `position: fixed` 逐轴静态补偿严格隔离，
 /// 避免 `@keyframes`/`allow-discrete` 在退出中途切换 `auto` 或 `position` 时产生跨轴或跨模式串扰）。
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 pub(super) struct GhostAnchorShift {
     pub(super) flow: Option<Point>,
     pub(super) fixed_static_x: Option<f32>,
@@ -61,6 +62,7 @@ pub(super) struct GhostAnchorShift {
 
 /// 存活期 `<overlay>` 根的框架、解析放置与最终测量上限快照，供退出幽灵复现存活态几何与变换原点。
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 pub(super) struct OverlayGhostState {
     pub(super) is_window_frame: bool,
     pub(super) placement: ResolvedPlacement,
@@ -989,6 +991,7 @@ pub(super) fn emit_row_bands(
 }
 
 /// 为 S06 Presence `inert` 退出幽灵微场景发射独立的 `DisplayList` 与属性树。
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_ghost_scene(
     layout: &mut RetainedLayout,

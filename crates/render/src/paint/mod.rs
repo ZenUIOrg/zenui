@@ -8,30 +8,43 @@
 mod blend;
 mod border;
 mod clip_stack;
+#[cfg(feature = "gradients")]
 mod gradient;
+#[cfg(feature = "gradients")]
 mod gradient_avg;
+#[cfg(feature = "gradients")]
 mod gradient_bands;
+#[cfg(feature = "gradients")]
 mod gradient_build;
+#[cfg(feature = "gradients")]
 mod gradient_overlay;
+#[cfg(feature = "gradients")]
 mod gradient_project;
+#[cfg(feature = "gradients")]
 mod gradient_radial;
+#[cfg(feature = "gradients")]
 mod gradient_stops;
+#[cfg(feature = "gradients")]
 mod gradient_subdiv;
+#[cfg(feature = "effects")]
 mod mask;
 mod partial;
 mod records;
 mod scale;
 mod scrollbar;
+#[cfg(feature = "shadows")]
 mod shadow;
 mod shape;
 mod sink;
 pub(crate) mod superellipse;
 mod text_effects;
 
+#[cfg(feature = "effects")]
 pub(crate) use mask::encode_mask_layer_offscreen;
+#[cfg(feature = "effects")]
+pub(crate) use partial::encode_span_range;
 pub(crate) use partial::{
-    PartialEncodePlan, encode_partial, encode_span_range, plan_partial_encode,
-    plan_partial_encode_for_phys_rects,
+    PartialEncodePlan, encode_partial, plan_partial_encode, plan_partial_encode_for_phys_rects,
 };
 pub use partial::{planned_encode_ops, planned_encode_ops_for_target};
 pub use records::{PaintCache, PaintStats};
@@ -62,20 +75,25 @@ use crate::scene::{
 };
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
+#[cfg(not(feature = "shadows"))]
+use self::blend::FilterBlurCtx;
+#[cfg(feature = "shadows")]
 use self::blend::{FilterBlurCtx, clamp_filter_blur_sigma};
 pub(crate) use self::blend::{ResolvedFilterSlot, resolve_bg_box, resolve_bg_box_checked};
 pub(crate) use self::border::{effective_border_widths, outline_outer_corners};
 use self::clip_stack::{ActiveClipStack, RawClipKind};
-pub(crate) use self::gradient::MAX_FRAME_BG_TILES;
+/// 单帧全部背景/蒙版图层累计允许展开的最大平铺瓦片预算，防止恶意超大盒或极细周期触发 CPU/GPU DoS。
+pub(crate) const MAX_FRAME_BG_TILES: usize = 65_536;
 pub(crate) use self::records::PaintFrame;
 use self::scale::PaintScale;
 use self::scrollbar::RADIUS;
 pub(crate) use self::shape::{CornerRadii, build_rounded_rect_path};
 use self::sink::PaintExternalImage;
 pub(crate) use self::text_effects::disjoint_rect_union;
+#[cfg(feature = "shadows")]
+use self::text_effects::{TextShadowMask, paint_text_shadows};
 use self::text_effects::{
-    TextShadowMask, build_cutout_path, build_union_path, paint_text_decorations_and_selection,
-    paint_text_shadows,
+    build_cutout_path, build_union_path, paint_text_decorations_and_selection,
 };
 
 /// 后台失活窗口下聚焦输入的柔化选区底色（中性灰、低对比度，不反转字色）。
@@ -169,6 +187,7 @@ pub(crate) fn encode(
 }
 
 /// 将单个活跃 CSS `filter` 效果组的内部内容光栅化到离屏图集 slot 中（跳过祖先裁剪与本组 `clip-path`/`opacity`/`mix-blend-mode`）。
+#[cfg(feature = "effects")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_filtered_span_offscreen(
     frame: &PaintFrame,
@@ -549,7 +568,7 @@ pub(super) fn encode_item(
                 max_filter_dims,
             );
             let visible_local_clip = match offscreen_slot_clip {
-                Some(slot_rect) => mask::inverse_map_rect_affine(item_transform, slot_rect),
+                Some(slot_rect) => inverse_map_rect_affine(item_transform, slot_rect),
                 None => {
                     local_visible_clip_from_components(world.components(), clip_node.world_aabb)
                 }
@@ -654,6 +673,7 @@ fn self_overflow_clip_kind(
 }
 
 /// 供 `gradient.rs`（`background-clip: text`）直接压入元素自身内边距盒裁剪，返回压入层数。
+#[cfg(feature = "gradients")]
 pub(super) fn push_self_overflow_clip(
     target: &mut impl PaintSink,
     rect: KurboRect,
@@ -707,6 +727,7 @@ fn paint_item(
 
     if draw_backdrop {
         // 1. 外阴影（位于背景与 backdrop-filter 之下，边框盒内挖空）
+        #[cfg(feature = "shadows")]
         shadow::paint_outer_shadows(
             target,
             rect,
@@ -717,8 +738,11 @@ fn paint_item(
             clip_stack,
             item_transform,
         );
+        #[cfg(not(feature = "shadows"))]
+        let _ = blur_ctx;
 
         // 1b. CSS `backdrop-filter`（位于外阴影之后、自身背景之前，裁剪至圆角边框盒）
+        #[cfg(feature = "effects")]
         if let Some(bd_slot) = backdrop_slot {
             mask::paint_backdrop_slot(
                 target,
@@ -729,42 +753,63 @@ fn paint_item(
                 bd_slot,
             );
         }
+        #[cfg(not(feature = "effects"))]
+        let _ = (backdrop_slot, base_transform);
 
         // 2. 背景底色与多图层渐变
         let bg_color = resolve_background_color(element, style, palette);
-        let text_mask_bounds = logical_rect(element.bounds);
-        gradient::paint_background_layers(
-            target,
-            rect,
-            border_widths,
-            element.padding,
-            corners,
-            bg_color,
-            style,
-            visuals,
-            visible_local_clip,
-            paint_scale,
-            item_transform,
-            !element.text.is_empty(),
-            text_mask_bounds,
-            tile_budget,
-            |mask_scene| {
-                mask_scene.set_paint(AlphaColor::<Srgb>::WHITE);
-                for run in element.text.iter() {
-                    glyphs_offset(
-                        mask_scene,
-                        run,
-                        0.0,
-                        0.0,
-                        glyph_fallbacks,
-                        glyph_scale,
-                        item_transform,
-                    );
-                }
-            },
-        );
+        #[cfg(feature = "gradients")]
+        {
+            let text_mask_bounds = logical_rect(element.bounds);
+            gradient::paint_background_layers(
+                target,
+                rect,
+                border_widths,
+                element.padding,
+                corners,
+                bg_color,
+                style,
+                visuals,
+                visible_local_clip,
+                paint_scale,
+                item_transform,
+                !element.text.is_empty(),
+                text_mask_bounds,
+                tile_budget,
+                |mask_scene| {
+                    mask_scene.set_paint(AlphaColor::<Srgb>::WHITE);
+                    for run in element.text.iter() {
+                        glyphs_offset(
+                            mask_scene,
+                            run,
+                            0.0,
+                            0.0,
+                            glyph_fallbacks,
+                            glyph_scale,
+                            item_transform,
+                        );
+                    }
+                },
+            );
+        }
+        #[cfg(not(feature = "gradients"))]
+        {
+            let _ = tile_budget;
+            paint_solid_background_only(
+                target,
+                rect,
+                border_widths,
+                element.padding,
+                corners,
+                bg_color,
+                visuals,
+                paint_scale,
+                item_transform,
+            );
+        }
 
         // 3. `inset` 内阴影（位于背景之上、边框之下，裁剪至 padding box）
+        #[cfg(feature = "shadows")]
         shadow::paint_inset_shadows(
             target,
             rect,
@@ -981,40 +1026,26 @@ fn paint_item(
 
         // 8. 文本阴影与字形 run（支持 `background-clip: text`、`::placeholder` 与 `::selection` 覆写）
         if !element.text.is_empty() {
-            let active_shadows = if let Some(ph) = placeholder_override
-                && ph.text_shadows_explicit
+            #[cfg(feature = "shadows")]
             {
-                ph.text_shadows.as_deref()
-            } else {
-                visuals.and_then(|v| v.text_shadows.as_deref())
-            };
-            let sel_shadow_override = active_sel.is_some_and(|s| s.text_shadows_explicit);
-            let base_shadow_mask = if sel_shadow_override {
-                TextShadowMask::Exclude(&selection_rects, logical_rect(element.bounds))
-            } else {
-                TextShadowMask::All
-            };
-            paint_text_shadows(
-                target,
-                &element.text,
-                active_shadows,
-                base_shadow_mask,
-                visible_local_clip,
-                blur_ctx,
-                clip_stack,
-                item_transform,
-                glyph_fallbacks,
-                glyph_scale,
-            );
-            if let Some(sel_shadows) = active_sel
-                .filter(|s| s.text_shadows_explicit)
-                .and_then(|s| s.text_shadows.as_deref())
-            {
+                let active_shadows = if let Some(ph) = placeholder_override
+                    && ph.text_shadows_explicit
+                {
+                    ph.text_shadows.as_deref()
+                } else {
+                    visuals.and_then(|v| v.text_shadows.as_deref())
+                };
+                let sel_shadow_override = active_sel.is_some_and(|s| s.text_shadows_explicit);
+                let base_shadow_mask = if sel_shadow_override {
+                    TextShadowMask::Exclude(&selection_rects, logical_rect(element.bounds))
+                } else {
+                    TextShadowMask::All
+                };
                 paint_text_shadows(
                     target,
                     &element.text,
-                    Some(sel_shadows),
-                    TextShadowMask::Include(&selection_rects),
+                    active_shadows,
+                    base_shadow_mask,
                     visible_local_clip,
                     blur_ctx,
                     clip_stack,
@@ -1022,6 +1053,23 @@ fn paint_item(
                     glyph_fallbacks,
                     glyph_scale,
                 );
+                if let Some(sel_shadows) = active_sel
+                    .filter(|s| s.text_shadows_explicit)
+                    .and_then(|s| s.text_shadows.as_deref())
+                {
+                    paint_text_shadows(
+                        target,
+                        &element.text,
+                        Some(sel_shadows),
+                        TextShadowMask::Include(&selection_rects),
+                        visible_local_clip,
+                        blur_ctx,
+                        clip_stack,
+                        item_transform,
+                        glyph_fallbacks,
+                        glyph_scale,
+                    );
+                }
             }
             let selection_fg = active_sel.and_then(|s| s.color);
             let sel_cutout = selection_fg.and_then(|_| {
@@ -1541,9 +1589,89 @@ pub(super) fn logical_rect(rect: Rect) -> KurboRect {
     )
 }
 
+/// 将离屏 slot 矩形经 `item_transform.inverse()` 映射回元素本地空间，用于避免渐变瓦片被视口提前裁掉。
+pub(super) fn inverse_map_rect_affine(
+    item_transform: Affine,
+    rect: KurboRect,
+) -> Option<KurboRect> {
+    let inv = item_transform.inverse();
+    if !inv.is_finite() {
+        return None;
+    }
+    let corners = [
+        inv * KurboPoint::new(rect.x0, rect.y0),
+        inv * KurboPoint::new(rect.x1, rect.y0),
+        inv * KurboPoint::new(rect.x0, rect.y1),
+        inv * KurboPoint::new(rect.x1, rect.y1),
+    ];
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for p in corners {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    (x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
+        .then(|| KurboRect::new(x0, y0, x1, y1))
+}
+
 /// RGBA 字节到 vello 颜色；清屏与绘制共享同一份转换。
 pub(crate) fn color(rgba: [u8; 4]) -> AlphaColor<Srgb> {
     AlphaColor::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+#[cfg(not(feature = "gradients"))]
+#[allow(clippy::too_many_arguments)]
+fn paint_solid_background_only(
+    target: &mut impl PaintSink,
+    border_rect: KurboRect,
+    border_widths: [f32; 4],
+    padding_widths: [f32; 4],
+    corners: CornerRadii,
+    bg_color: Option<[u8; 4]>,
+    visuals: Option<&PaintVisuals>,
+    paint_scale: PaintScale,
+    item_transform: Affine,
+) {
+    if !paint_scale.is_invertible() || !item_transform.inverse().is_finite() {
+        return;
+    }
+    let Some(rgba) = bg_color else {
+        return;
+    };
+    if rgba[3] == 0 {
+        return;
+    }
+    let bottom_clip = visuals.map_or(zenui_style::cascade::BackgroundBoxVal::BorderBox, |v| {
+        v.bg_clip
+    });
+    let (clip_rect, clip_corners, clamped) = resolve_bg_box_checked(
+        border_rect,
+        border_widths,
+        padding_widths,
+        corners,
+        bottom_clip,
+    );
+    if clip_rect.width() <= 0.0 || clip_rect.height() <= 0.0 {
+        return;
+    }
+    if clamped {
+        let outer_path = build_rounded_rect_path(border_rect, corners);
+        target.push_clip_path(&outer_path);
+    }
+    target.set_paint(color(rgba));
+    if clip_corners.is_zero() {
+        target.fill_rect(&clip_rect);
+    } else {
+        let path = build_rounded_rect_path(clip_rect, clip_corners);
+        target.fill_path(&path);
+    }
+    if clamped {
+        target.pop_clip();
+    }
 }
 
 #[cfg(test)]

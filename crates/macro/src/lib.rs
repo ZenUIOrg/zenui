@@ -481,12 +481,17 @@ fn lower_intrinsic(
                 style_names.push(key.clone());
                 match lower_general_css_style(prop_name, attribute, root)? {
                     LoweredCssStyle::StaticBlob(None) => {}
-                    LoweredCssStyle::StaticBlob(Some(expr)) if css_styles.is_empty() => {
+                    LoweredCssStyle::StaticBlob(Some((expr, _))) if css_styles.is_empty() => {
                         leading_static_style_blobs.push(expr);
                     }
-                    LoweredCssStyle::StaticBlob(Some(_)) => {
+                    LoweredCssStyle::StaticBlob(Some((_, required_caps))) => {
                         let lit = literal_string(attribute).expect("static blob came from literal");
-                        css_styles.push((prop_name.to_owned(), quote! { #lit }));
+                        let cap_assert = inline_style::emit_target_caps_assert(
+                            root,
+                            required_caps,
+                            attribute.span(),
+                        );
+                        css_styles.push((prop_name.to_owned(), quote! { { #cap_assert #lit } }));
                     }
                     LoweredCssStyle::DynamicExpr(val) => {
                         css_styles.push((prop_name.to_owned(), val));
@@ -632,8 +637,8 @@ fn intrinsic_tokens(intrinsic: Intrinsic, root: &syn::Path) -> TokenStream {
 }
 
 enum LoweredCssStyle {
-    /// 编译期已校验并生成 `StaticInlineDecls`（`ZCT1`）常量的静态字面量（空/纯空白为 `None`）。
-    StaticBlob(Option<TokenStream>),
+    /// 编译期已校验并生成 `StaticInlineDecls`（`ZCT1`）常量的静态字面量与能力掩码（空/纯空白为 `None`）。
+    StaticBlob(Option<(TokenStream, u32)>),
     /// 运行期类型化或响应式表达式。
     DynamicExpr(TokenStream),
 }
@@ -901,7 +906,7 @@ fn lower_component(
             }
             style_names.push(key_text.clone());
             match lower_general_css_style(prop_name, attribute, root)? {
-                LoweredCssStyle::StaticBlob(Some(inline_expr)) => {
+                LoweredCssStyle::StaticBlob(Some((inline_expr, _))) => {
                     override_ops.push(quote_spanned! {attribute.span()=>
                         .inline_decls_result(#inline_expr)
                     });

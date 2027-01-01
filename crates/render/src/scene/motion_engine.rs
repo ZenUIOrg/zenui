@@ -8,7 +8,9 @@
 //! - 支持事务性 [`MotionEngine::checkpoint`] / [`MotionEngine::restore`]，确保悬停布局两遍收敛仅提交终遍状态。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "motion")]
+use std::sync::OnceLock;
 
 use zenui_presentation::NodeId;
 use zenui_style::cascade::animate::{
@@ -1244,10 +1246,16 @@ fn matches_transition_property(
 }
 
 /// 判定给定关键帧定义是否为 Tailwind 内置主题默认 `@keyframes`（`spin`/`ping`/`pulse`/`bounce`）。
+#[cfg(feature = "motion")]
 pub(super) fn is_builtin_tailwind_keyframe(def: &KeyframesDef) -> bool {
     builtin_fallback_keyframes()
         .get(&def.name)
         .is_some_and(|builtin| builtin == def)
+}
+
+#[cfg(not(feature = "motion"))]
+pub(super) fn is_builtin_tailwind_keyframe(_def: &KeyframesDef) -> bool {
+    false
 }
 
 /// 优先查找当前元素可见样式层解析出的 `@keyframes`，缺失时仅对 S01 旧通道内建 `spin`/`pulse` 回退。
@@ -1258,14 +1266,24 @@ fn lookup_keyframe_with_builtins<'a>(
     if let Some(kf) = keyframes.get(name) {
         return Some(kf);
     }
-    matches!(name, "spin" | "pulse")
-        .then(|| builtin_fallback_keyframes().get(name))
-        .flatten()
+    #[cfg(feature = "motion")]
+    {
+        matches!(name, "spin" | "pulse")
+            .then(|| builtin_fallback_keyframes().get(name))
+            .flatten()
+    }
+    #[cfg(not(feature = "motion"))]
+    {
+        let _ = name;
+        None
+    }
 }
 
+#[cfg(feature = "motion")]
 const BUILTIN_FALLBACK_KEYFRAMES_STATIC: zenui_style::cascade::static_ir::StaticSheet =
     include!(concat!(env!("OUT_DIR"), "/builtin_fallback_keyframes.rs"));
 
+#[cfg(feature = "motion")]
 fn builtin_fallback_keyframes() -> &'static BTreeMap<String, KeyframesDef> {
     static FALLBACK: OnceLock<BTreeMap<String, KeyframesDef>> = OnceLock::new();
     FALLBACK.get_or_init(|| {
@@ -1281,7 +1299,7 @@ fn builtin_fallback_keyframes() -> &'static BTreeMap<String, KeyframesDef> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "motion"))]
 mod builtin_keyframes_parity_tests {
     use super::*;
     use zenui_style::cascade::{CapabilityMatrix, CompiledSheet};

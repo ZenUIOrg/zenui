@@ -955,6 +955,7 @@ impl EffectNode {
     /// 该节点是否为非 Backdrop Root、需独立隔离 GPU 图层（含 `mix-blend-mode` 后代）且
     /// 子树包含穿透 `backdrop-filter` 的层叠上下文（如 `isolation: isolate`、`transform`、
     /// `z-index`、`<overlay>`）。
+    #[cfg(feature = "effects")]
     pub(crate) fn is_isolated_backdrop_passthrough(&self) -> bool {
         self.parent.is_some()
             && !self.is_backdrop_root

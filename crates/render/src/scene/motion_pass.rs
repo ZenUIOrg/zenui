@@ -195,7 +195,7 @@ pub(super) fn apply_pre_layout_motion(
             env,
             &cascade_env,
             animations_enabled,
-        );
+        )?;
     } else {
         motion.engine.begin_frame();
     }
@@ -350,16 +350,17 @@ fn run_motion_pass_core(
                         cascade_env,
                         true,
                         &[("data-starting-style", ""), ("data-entering", "")],
-                    );
+                    )?;
                     if has_entering_dep
-                        && let Some(entering_style) = layout.cascade.resolve_with_presence_override(
-                            el.key(),
-                            el,
-                            parent_target_ref,
-                            cascade_env,
-                            false,
-                            &[("data-entering", "")],
-                        )
+                        && let Some(entering_style) =
+                            layout.cascade.resolve_with_presence_override(
+                                el.key(),
+                                el,
+                                parent_target_ref,
+                                cascade_env,
+                                false,
+                                &[("data-entering", "")],
+                            )?
                     {
                         let has_kf = entering_style
                             .effects
@@ -382,7 +383,7 @@ fn run_motion_pass_core(
                         cascade_env,
                         false,
                         &[("data-entering", "")],
-                    )
+                    )?
                 {
                     let has_kf = entering_style
                         .effects

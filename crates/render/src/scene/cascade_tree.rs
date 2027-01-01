@@ -87,6 +87,7 @@ struct KeyframeCacheKey {
 }
 
 impl KeyframeCacheKey {
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     fn new(
         key: PresentationKey,
         style_set: zenui_style::cascade::StyleSet,
@@ -436,6 +437,7 @@ impl RetainedCascadeTree {
     }
 
     /// 查询节点卸载前生效的逻辑兄弟序号（供退出幽灵保留 `:nth-child`/`:first-child` 语义）。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(super) fn sibling_position(&self, key: PresentationKey) -> Option<LogicalSiblingPosition> {
         self.key_to_node
             .get(&key)
@@ -534,6 +536,7 @@ impl RetainedCascadeTree {
     }
 
     /// O(1) 检查该元素是否订阅 `[data-entering]` 状态属性。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(super) fn has_entering_attr_dep(&self, key: PresentationKey) -> bool {
         self.key_to_node
             .get(&key)
@@ -543,6 +546,7 @@ impl RetainedCascadeTree {
 
     /// 在当前元素可见的全部样式层内按 CSS Cascade 5 层序与条件收集生效的 `@keyframes` 表
     /// （稳态按元素键、样式集与媒体环境指纹 O(1) 缓存复用，零逐帧克隆）。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(super) fn collect_active_keyframes(
         &self,
         element: &SnapshotElement,
@@ -621,6 +625,7 @@ impl RetainedCascadeTree {
 
     /// 临时为指定节点叠加 Presence 瞬态（`STARTING_STYLE` 伪类位与合成 `data-*` 属性）求值计算样式，
     /// 随即无损恢复 `NodeFacts` 并保持 `TreeIndex` 完整。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(super) fn resolve_with_presence_override(
         &mut self,
         key: PresentationKey,
@@ -629,9 +634,13 @@ impl RetainedCascadeTree {
         cascade_env: &Environment,
         starting_style: bool,
         inject_attrs: &[(&str, &str)],
-    ) -> Option<Arc<ComputedStyle>> {
-        let &nid = self.key_to_node.get(&key)?;
-        let saved = self.tree.node(nid)?.clone();
+    ) -> Result<Option<Arc<ComputedStyle>>, crate::SceneError> {
+        let Some(&nid) = self.key_to_node.get(&key) else {
+            return Ok(None);
+        };
+        let Some(saved) = self.tree.node(nid).cloned() else {
+            return Ok(None);
+        };
         let mut patched = saved.clone();
         if starting_style {
             patched.states = patched.states.union(PseudoStateFlags::STARTING_STYLE);
@@ -648,8 +657,20 @@ impl RetainedCascadeTree {
             cascade_env,
             &mut ignored,
         );
-        let resolved = (|| {
-            let facts = self.facts_for(key)?;
+        let resolved: Result<Option<Arc<ComputedStyle>>, crate::SceneError> = (|| {
+            let Some(facts) = self.facts_for(key) else {
+                return Ok(None);
+            };
+            let ancestor_comps = self.ancestor_components(key);
+            let ancestor_utils = self.ancestor_utilities(key);
+            super::cascade_bridge::verify_render_capabilities(
+                element.id(),
+                element.style_set(),
+                ancestor_comps,
+                ancestor_utils,
+                element.inline_decls(),
+                cascade_env.theme_vars.required_caps(),
+            )?;
             let inherited = match parent_computed {
                 Some(parent) => Inherited::from_parent(parent),
                 None => Inherited::root(cascade_env),
@@ -673,15 +694,25 @@ impl RetainedCascadeTree {
                 Some(super::defaults::preflight_base_sheet()),
                 Some(super::defaults::intrinsic_components_sheet()),
             )
-            .with_ancestor_components(self.ancestor_components(key))
-            .with_ancestor_utilities(self.ancestor_utilities(key))
+            .with_ancestor_components(ancestor_comps)
+            .with_ancestor_utilities(ancestor_utils)
             .with_ephemeral_custom_props(ephemeral_slice);
             if let Some(parent) = parent_computed {
                 input = input.with_parent_style(parent);
             }
-            Resolve::run_with_extra_inline_and_deps(input, element.inline_decls(), None)
-                .ok()
-                .map(|out| Arc::new(out.style))
+            match Resolve::run_with_extra_inline_and_deps(input, element.inline_decls(), None) {
+                Ok(out) => {
+                    super::cascade_bridge::verify_computed_style_capabilities(
+                        element.id(),
+                        &out.style,
+                    )?;
+                    Ok(Some(Arc::new(out.style)))
+                }
+                Err(
+                    err @ zenui_style::cascade::ResolveError::UnsupportedRenderCapability { .. },
+                ) => Err(super::cascade_bridge::map_resolve_error(element.id(), err)),
+                Err(_) => Ok(None),
+            }
         })();
         Arc::make_mut(&mut self.tree).update_node_facts_in_place(
             nid,

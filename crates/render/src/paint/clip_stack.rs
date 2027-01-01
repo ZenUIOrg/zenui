@@ -7,17 +7,22 @@
 //!    （及可选局部附加裁剪 `extra_clip`，如外阴影 `EvenOdd` 挖空路径）烘焙进**单个**非滤镜
 //!    `push_clip_layer`，清空 `raw_clips` 后再压入滤镜层；退出滤镜层后依次弹出并原样恢复 `raw_clips`。
 
-use vello_common::kurbo::{Affine, BezPath, Rect as KurboRect, Shape};
+#[cfg(feature = "shadows")]
+use vello_common::kurbo::Shape;
+use vello_common::kurbo::{Affine, BezPath, Rect as KurboRect};
 use vello_common::peniko::Fill;
 
 use crate::layout::geometry::Rect;
 use crate::scene::{ClipId, ClipShape, ClipTree, EffectId, TransformTree};
 
 use super::shape::build_rounded_rect_path;
-use super::sink::{PaintFilter, PaintSink};
+#[cfg(feature = "shadows")]
+use super::sink::PaintFilter;
+use super::sink::PaintSink;
 
 /// 压入 [`PaintSink`] 裁剪栈的单条 `raw_clips` 记录（用于退出滤镜屏障后原样恢复）。
 #[derive(Clone)]
+#[cfg_attr(not(feature = "shadows"), allow(dead_code))]
 pub(crate) struct PushedRawClip {
     pub(crate) clip_id: ClipId,
     pub(crate) transform: Affine,
@@ -32,6 +37,7 @@ pub(crate) enum RawClipKind {
 }
 
 impl RawClipKind {
+    #[cfg(feature = "shadows")]
     pub(crate) fn to_path(&self) -> BezPath {
         match self {
             Self::Rect(r) => r.to_path(0.1),
@@ -41,6 +47,7 @@ impl RawClipKind {
 }
 
 /// 局部附加裁剪（如外阴影 `EvenOdd` 边框挖空路径或内阴影圆角内盒路径）。
+#[cfg_attr(not(feature = "shadows"), allow(dead_code))]
 pub(crate) struct ExtraClip<'a> {
     pub(crate) transform: Affine,
     pub(crate) path: &'a BezPath,
@@ -48,6 +55,7 @@ pub(crate) struct ExtraClip<'a> {
 }
 
 /// 供 `ActiveClipStack` 区分底层固定裁剪与元素临时裁剪的哨兵句柄。
+#[cfg(feature = "effects")]
 const PINNED_CLIP_ID: ClipId = ClipId(u32::MAX - 1);
 const EPHEMERAL_CLIP_ID: ClipId = ClipId(u32::MAX);
 
@@ -81,6 +89,7 @@ impl ActiveClipStack {
 
     /// 压入跨越 [`Self::clear`] 保持生效的底层固定矩形裁剪（供离屏滤镜图集 slot 隔离边界使用，
     /// 并完整纳入 [`Self::with_filter_layer`] 的 N 层裁剪屏障烘焙与恢复流程，杜绝模糊阴影跨区渗色或预模糊裁切）。
+    #[cfg(feature = "effects")]
     pub(crate) fn push_pinned_rect(&mut self, target: &mut impl PaintSink, rect: KurboRect) {
         debug_assert_eq!(self.pushed.len(), self.pinned_count);
         let shape = RawClipKind::Rect(rect);
@@ -97,6 +106,7 @@ impl ActiveClipStack {
     }
 
     /// 弹出 [`Self::push_pinned_rect`] 压入的底层固定裁剪（须在清空普通裁剪后成对调用）。
+    #[cfg(feature = "effects")]
     pub(crate) fn pop_pinned(&mut self, target: &mut impl PaintSink) {
         debug_assert!(self.pinned_count > 0);
         debug_assert_eq!(self.pushed.len(), self.pinned_count);
@@ -107,6 +117,7 @@ impl ActiveClipStack {
     }
 
     /// 登记需要跳过的祖先裁剪链（包含 `stop_clip` 直至 `ClipId::ROOT`），用于离屏滤镜 pass。
+    #[cfg(feature = "effects")]
     pub(crate) fn ignore_clip_ancestors(&mut self, clips: &ClipTree, mut stop_clip: ClipId) {
         while stop_clip != ClipId::ROOT {
             self.ignored_clips.push(stop_clip);
@@ -236,6 +247,7 @@ impl ActiveClipStack {
     /// - 当存在 `extra` 或 `self.pushed` 非空时：用 1 个 `Regular` `push_clip_layer` 将全部
     ///   `N` 层 `raw_clips`（及 `extra`）精确交集成 `LayerClip`，弹出全部 `N` 层 `raw_clips`
     ///   使滤镜层内部以空 `raw_clips` 运行，执行 `draw_inside_filter` 后逆序弹出并原样恢复 `raw_clips`。
+    #[cfg(feature = "shadows")]
     pub(crate) fn with_filter_layer<S: PaintSink, E>(
         &self,
         target: &mut S,

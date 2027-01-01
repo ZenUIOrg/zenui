@@ -38,8 +38,8 @@ use zenui_gpu::{
 use super::PlatformDevice;
 use super::aot_shaders;
 use super::clip_mask::{ClipMaskSlot, GPU_STRIP_ATTRS, GPU_STRIP_STRIDE};
+use super::half_float::f32_to_f16_bits;
 use super::sdf_image::external_uv_and_clamp;
-use super::spandrel_lut::f32_to_f16_bits;
 use crate::paint::PaintTextureRegion;
 
 /// `GpuStrip` 精确实例字节步幅（24 字节，与 ADR-0096 契约严格锁定）。
@@ -57,6 +57,7 @@ const MAX_GRAD_LUT_TEX_WIDTH: u32 = 4096;
 /// 画刷种类（占 `GpuStrip::paint_idx_and_kind` 高 4 位）。
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "shadows"), allow(dead_code))]
 pub(crate) enum StripPaintKind {
     SolidInline = 0,
     SolidF32 = 1,
@@ -487,6 +488,7 @@ impl SparseStripBatch {
     }
 
     /// 编码解析等径圆角模糊阴影画刷（支持外阴影与 `inset` 内阴影，可任意裁切与变换）。
+    #[cfg_attr(not(feature = "shadows"), allow(dead_code))]
     pub(crate) fn encode_blurred_rounded_rect(
         &mut self,
         rect: KurboRect,

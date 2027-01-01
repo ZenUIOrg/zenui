@@ -370,10 +370,17 @@ fn build_paint_order(
             .and_then(|node| layout.meta.get(&node))
             .and_then(|meta| meta.style.as_ref())
             .is_some_and(|s| {
-                matches!(
-                    s.display,
-                    taffy::prelude::Display::Flex | taffy::prelude::Display::Grid
-                )
+                #[cfg(feature = "css-grid")]
+                {
+                    matches!(
+                        s.display,
+                        taffy::prelude::Display::Flex | taffy::prelude::Display::Grid
+                    )
+                }
+                #[cfg(not(feature = "css-grid"))]
+                {
+                    matches!(s.display, taffy::prelude::Display::Flex)
+                }
             });
         if !reorderable {
             for child in element.children() {

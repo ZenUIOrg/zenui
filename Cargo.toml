@@ -87,7 +87,18 @@ parley = { version = "=0.13.0", default-features = false, features = ["std"] }
 parley_engine = "=0.13.0"
 png = "=0.18.1"
 pollster = "=0.4.0"
-taffy = "=0.15.1"
+# 默认不含 `grid`，由 `zenui-render/css-grid` 按需启用，使 `minimal` 预设零 Taffy Grid 代码体积。
+taffy = { version = "=0.15.1", default-features = false, features = [
+    "std",
+    "taffy_tree",
+    "flexbox",
+    "flexbox_balance",
+    "block_layout",
+    "float_layout",
+    "calc",
+    "content_size",
+    "detailed_layout_info",
+] }
 # 探针只使用 CPU 光栅与 glyph run；默认的 png feature 保持关闭。生产
 # 文本路径通过 glifo 的 png feature 解码 CBDT/CBLC 位图字形（见 zenui-render）。
 vello_common = { version = "=0.4.0", default-features = false, features = [

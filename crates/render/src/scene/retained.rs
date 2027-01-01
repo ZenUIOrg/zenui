@@ -232,6 +232,7 @@ pub(super) struct RetainedLayout {
     /// 非 overlay 退出幽灵合成根的父容器内容宽度；常规主场景与 overlay 幽灵为 `None`。
     pub(super) ghost_root_width: Option<f32>,
     /// 非 overlay 退出幽灵卸载前最近 `establishes_fixed_cb` 祖先快照；无此类祖先时为 `None`。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(super) ghost_fixed_cb: Option<GhostFixedCb>,
     /// 本帧样式刷新脏节点集合（供 O(K) 增量动效与 Tier 1A/1B 增量发射直接消费）。
     pub(super) last_style_dirty_nodes: Vec<TaffyNodeId>,
@@ -1317,6 +1318,7 @@ impl RetainedLayout {
     }
 
     /// 清空全部 L2 目标布局缓存（页面与独立浮层）。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(super) fn clear_target_layout_cache(&mut self) {
         self.target_layout_rects.clear();
         self.target_bases.clear();

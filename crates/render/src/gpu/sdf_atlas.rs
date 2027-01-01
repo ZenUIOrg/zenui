@@ -34,9 +34,9 @@ use super::atlas_pool::{
     ATLAS_DIM_F32, AtlasPageKind, MAX_TILE_DIM, SharedAtlasSamplers, ShelfLruAtlasPool,
 };
 use super::color_glyph::{
-    BitmapGlyphOutcome, ColrRasterOutcome, rasterize_lcd_spatial_tile, rasterize_tofu_mask_tile,
-    try_decode_bitmap_glyph, try_rasterize_colr_glyph,
+    BitmapGlyphOutcome, ColrRasterOutcome, try_decode_bitmap_glyph, try_rasterize_colr_glyph,
 };
+use super::glyph_outline::{rasterize_lcd_spatial_tile, rasterize_tofu_mask_tile};
 use crate::icon::{IconElement, IconShape};
 
 #[path = "sdf_atlas_icon.rs"]
@@ -1077,7 +1077,7 @@ impl SdfMaskAtlas {
             size_bits: norm_size.to_bits(),
             coords,
         });
-        super::color_glyph::extract_monochrome_outline_raw(
+        super::glyph_outline::extract_monochrome_outline_raw(
             font,
             glyph_id,
             norm_size,

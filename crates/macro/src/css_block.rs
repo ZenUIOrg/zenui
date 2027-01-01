@@ -20,6 +20,8 @@ pub(crate) struct CompiledCssBlocks {
     pub(crate) css: String,
     /// 供 `Sheet::scope_static_sheet` 携带的类型化静态 IR 表达式（运行期零解析水合）。
     pub(crate) static_sheet_expr: Option<String>,
+    /// 本组 `css!` 块依赖的可选渲染引擎能力位掩码（供应用 crate 发射 Layer-1 `const` 断言）。
+    pub(crate) required_caps: u32,
 }
 
 /// 校验全部 `css!` 块并提取去重 hook、规范化 CSS 原文与类型化静态 IR 表达式。
@@ -44,7 +46,7 @@ pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledC
     let css = parts.join("\n");
     // 多个 `css!` 块合并后会以单一 `StaticSheet` 进入 `Sheet::scope_static_sheet`；
     // 编译期整体解析一次并降级为类型化静态 IR，运行期零 CSS 词法/语法/值解析。
-    let static_sheet_expr = if parts.len() > 1 {
+    let (static_sheet_expr, required_caps) = if parts.len() > 1 {
         let span = blocks[0].span();
         let combined =
             CompiledSheet::parse_css(&css, CapabilityMatrix::CURRENT).map_err(|err| {
@@ -62,7 +64,7 @@ pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledC
                 .hydrate(true)
                 .expect("emitted combined css! StaticSheet must hydrate cleanly"),
         );
-        Some(owned.to_rust_expr())
+        (Some(owned.to_rust_expr()), owned.required_caps())
     } else if let Some(sheet) = last_sheet {
         let span = blocks[0].span();
         let stripped = sheet
@@ -76,14 +78,15 @@ pub(crate) fn compile_css_blocks(blocks: &[syn::Macro]) -> syn::Result<CompiledC
                 .hydrate(true)
                 .expect("emitted css! StaticSheet must hydrate cleanly"),
         );
-        Some(owned.to_rust_expr())
+        (Some(owned.to_rust_expr()), owned.required_caps())
     } else {
-        None
+        (None, 0)
     };
     Ok(CompiledCssBlocks {
         hooks,
         css,
         static_sheet_expr,
+        required_caps,
     })
 }
 

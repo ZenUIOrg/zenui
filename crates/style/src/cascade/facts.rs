@@ -1030,6 +1030,11 @@ impl<'a> StrictMissing<'a> {
         }
     }
 
+    #[cfg(any(
+        not(feature = "enforce-render-caps"),
+        feature = "render-cap-css-attr",
+        feature = "runtime-css"
+    ))]
     pub(crate) fn when(self, active: bool) -> Self {
         if active { self } else { Self::DISABLED }
     }
@@ -1067,6 +1072,13 @@ pub enum ResolveError {
     Capability(CapabilityError),
     /// 延迟编译的作用域样式表（`Sheet::scope_css`）在解析或能力校验阶段失败。
     SheetCompile(SheetParseError),
+    /// 样式求值触及当前目标渲染器未编入的可选能力（例如关闭 `css-attr` 时求值 `attr()`）。
+    UnsupportedRenderCapability {
+        /// 缺失能力的可读描述。
+        capability: &'static str,
+        /// 需要启用的 Cargo feature 名。
+        feature: &'static str,
+    },
 }
 
 impl From<CapabilityError> for ResolveError {
@@ -1099,6 +1111,13 @@ impl fmt::Display for ResolveError {
             Self::InternCapacity(msg) => write!(f, "{msg}"),
             Self::Capability(err) => write!(f, "{err}"),
             Self::SheetCompile(err) => write!(f, "{err}"),
+            Self::UnsupportedRenderCapability {
+                capability,
+                feature,
+            } => write!(
+                f,
+                "style evaluation requires `{capability}` which is disabled in this build; enable feature `{feature}`"
+            ),
         }
     }
 }

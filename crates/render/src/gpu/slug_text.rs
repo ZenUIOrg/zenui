@@ -430,7 +430,7 @@ impl SlugGlyphCache {
         }
 
         let mut no_hint_cache = Vec::new();
-        let extracted = super::color_glyph::extract_monochrome_outline_raw::<()>(
+        let extracted = super::glyph_outline::extract_monochrome_outline_raw::<()>(
             font,
             glyph_id,
             SLUG_OUTLINE_UNITS,

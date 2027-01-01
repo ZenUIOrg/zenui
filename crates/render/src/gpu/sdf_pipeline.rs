@@ -58,6 +58,7 @@ use super::sdf_quad_affine::{AFFINE_QUAD_STRIDE, AffineQuadInstance, pack_affine
 use super::slug_text::{
     SLUG_STRIDE, SlugGlyphInstance, create_slug_bind_group_layout, pack_slug_instance,
 };
+#[cfg(feature = "shadows")]
 use super::spandrel_lut::{SPANDREL_LUT_UV_DIM, SpandrelLutGpu};
 
 /// 圆角矩形渲染管线分流类别（未出现虚线边框时永不编译虚线特化 PSO）。
@@ -420,8 +421,11 @@ pub(super) struct SdfPipelines {
     atlas_bgl: BindSlotLayoutId,
     slug_bgl: BindSlotLayoutId,
     layer_bgl: BindSlotLayoutId,
+    #[cfg(feature = "shadows")]
     use_spandrel_lut: bool,
+    #[cfg(feature = "shadows")]
     spandrel_bgl: Option<BindSlotLayoutId>,
+    #[cfg(feature = "shadows")]
     spandrel_lut: Option<SpandrelLutGpu>,
     quad_pipeline: Option<RenderPipelineId>,
     quad_dashed_pipeline: Option<RenderPipelineId>,
@@ -483,7 +487,10 @@ impl Drop for SdfPipelines {
             self.device.destroy_render_pipeline(p);
         }
         // 子资源（3D LUT 绑定组/采样器/视图/纹理）必须在父 `spandrel_bgl` 之前销毁。
-        self.spandrel_lut = None;
+        #[cfg(feature = "shadows")]
+        {
+            self.spandrel_lut = None;
+        }
         self.device.destroy_bind_group(self.viewport_bg);
         self.device.destroy_buffer(self.viewport_buffer);
         self.device.destroy_buffer(self.clip_chain_buffer);
@@ -505,6 +512,7 @@ impl Drop for SdfPipelines {
         self.device.destroy_bind_slot_layout(self.atlas_bgl);
         self.device.destroy_bind_slot_layout(self.slug_bgl);
         self.device.destroy_bind_slot_layout(self.layer_bgl);
+        #[cfg(feature = "shadows")]
         if let Some(bgl) = self.spandrel_bgl {
             self.device.destroy_bind_slot_layout(bgl);
         }
@@ -513,21 +521,27 @@ impl Drop for SdfPipelines {
 
 impl SdfPipelines {
     pub(super) fn new(device: &PlatformDevice, format: TextureFormat) -> Self {
-        let caps = device.capabilities();
-        let use_spandrel_lut =
-            caps.r16_float_linear_filtering && caps.max_texture_dimension_3d >= SPANDREL_LUT_UV_DIM;
-        #[cfg(all(target_os = "windows", not(feature = "shadow-blur-gl10")))]
-        assert!(
-            use_spandrel_lut,
-            "Windows D3D12 Tier-2 must support R16Float 3D linear filtering for Spandrel LUT; enable `shadow-blur-gl10` for pure GL10 fallback"
-        );
+        #[cfg(feature = "shadows")]
+        let use_spandrel_lut = {
+            let caps = device.capabilities();
+            let supported = caps.r16_float_linear_filtering
+                && caps.max_texture_dimension_3d >= SPANDREL_LUT_UV_DIM;
+            #[cfg(all(target_os = "windows", not(feature = "shadow-blur-gl10")))]
+            assert!(
+                supported,
+                "Windows D3D12 Tier-2 must support R16Float 3D linear filtering for Spandrel LUT; enable `shadow-blur-gl10` for pure GL10 fallback"
+            );
+            supported
+        };
+        #[cfg(not(feature = "shadows"))]
+        let use_spandrel_lut = false;
         Self::new_with_spandrel_mode(device, format, use_spandrel_lut)
     }
 
     pub(super) fn new_with_spandrel_mode(
         device: &PlatformDevice,
         format: TextureFormat,
-        use_spandrel_lut: bool,
+        #[allow(unused_variables)] use_spandrel_lut: bool,
     ) -> Self {
         let vp_bgl = create_viewport_bgl(device);
         let dummy_clip_mask = DummyWhiteMask::new(device);
@@ -595,8 +609,11 @@ impl SdfPipelines {
             atlas_bgl,
             slug_bgl,
             layer_bgl,
+            #[cfg(feature = "shadows")]
             use_spandrel_lut,
+            #[cfg(feature = "shadows")]
             spandrel_bgl: None,
+            #[cfg(feature = "shadows")]
             spandrel_lut: None,
             quad_pipeline: None,
             quad_dashed_pipeline: None,
@@ -710,6 +727,7 @@ impl SdfPipelines {
         self.layer_bgl
     }
 
+    #[cfg(feature = "shadows")]
     pub(super) fn ensure_spandrel_lut(&mut self) -> Option<BindSlotLayoutId> {
         let bgl = self.use_spandrel_lut.then(|| {
             *self
@@ -721,11 +739,22 @@ impl SdfPipelines {
         Some(bgl)
     }
 
+    #[cfg(not(feature = "shadows"))]
+    pub(super) fn ensure_spandrel_lut(&mut self) -> Option<BindSlotLayoutId> {
+        None
+    }
+
+    #[cfg(feature = "shadows")]
     pub(super) fn spandrel_lut_bg(&self) -> Option<BindGroupId> {
         self.spandrel_lut.as_ref().map(|lut| lut.bind_group())
     }
 
-    #[cfg(all(test, windows, not(feature = "shadow-blur-gl10")))]
+    #[cfg(not(feature = "shadows"))]
+    pub(super) fn spandrel_lut_bg(&self) -> Option<BindGroupId> {
+        None
+    }
+
+    #[cfg(all(test, windows, feature = "shadows", not(feature = "shadow-blur-gl10")))]
     pub(super) const fn use_spandrel_lut(&self) -> bool {
         self.use_spandrel_lut
     }
@@ -1318,6 +1347,7 @@ impl SdfPipelines {
                         recorder.set_pipeline(pipe);
                         active_pipe = pipe_id;
                     }
+                    #[cfg(feature = "shadows")]
                     if *kind == ShadowKind::Blur && self.use_spandrel_lut {
                         let bg = self
                             .spandrel_lut

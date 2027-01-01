@@ -55,8 +55,7 @@ use super::gradient_subdiv::{
     tiny_conic_phase_err,
 };
 
-/// 亚像素单轴投影与重复周期 Nyquist 阈值（物理像素）。
-pub(super) const SUBPIXEL_REPEAT_THRESHOLD: f64 = 0.5;
+pub(super) use super::scale::SUBPIXEL_REPEAT_THRESHOLD;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LinearAxis {
