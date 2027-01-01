@@ -262,11 +262,99 @@ fn expected_png_raw_bytes(
     }
 }
 
+/// 校验 zlib 流（RFC 1950 头、禁用 `FDICT`、无界外堆放大的流式解压长度上限及 Adler-32 校验和）。
+///
+/// 原因：`zune_inflate::DeflateDecoder::set_limit` 在纯字面量 Huffman 块中不检查上限，
+/// 需先通过固定有界缓冲的 [`zune_inflate::StreamingDecoder`] 以 O(1) 内存证实解压字节数
+/// 严格满足 `<= max_out`（及可选精确值 `exact_out`），再以 `DeflateDecoder` 复核边界 Adler-32。
+#[cfg(feature = "bitmap-glyphs")]
+fn verify_bounded_zlib_stream(
+    zlib_bytes: &[u8],
+    max_out: usize,
+    exact_out: Option<usize>,
+) -> Option<()> {
+    use zune_inflate::{DecodeStatus, DeflateDecoder, DeflateOptions, StreamingDecoder};
+
+    if zlib_bytes.len() < 6 {
+        return None;
+    }
+    let cmf = zlib_bytes[0];
+    let flg = zlib_bytes[1];
+    // 校验 CM=8 (DEFLATE)、CINFO<=7 (<= 32 KiB 窗口)、FDICT=0（PNG 禁止预设字典）与 FCHECK。
+    if (cmf & 0x0F) != 8
+        || (cmf >> 4) > 7
+        || (flg & 0x20) != 0
+        || !(u16::from(cmf) * 256 + u16::from(flg)).is_multiple_of(31)
+    {
+        return None;
+    }
+
+    const WINDOW_LEN: usize = 32 * 1024;
+    const ROLLING_BUF_LEN: usize = 64 * 1024;
+    let buf_len = if max_out <= 16 * 1024 {
+        max_out + 1024
+    } else {
+        ROLLING_BUF_LEN
+    };
+    let mut rolling = vec![0_u8; buf_len];
+    let mut stream = StreamingDecoder::new();
+    stream.set_limit(max_out);
+    let deflate_body = &zlib_bytes[2..];
+    let mut total_out = 0_usize;
+    let mut prev_dest = 0_usize;
+
+    loop {
+        match stream.decode_chunk(deflate_body, true, &mut rolling) {
+            DecodeStatus::NeedsMoreOutput { .. } => {
+                let cur = stream.current_dest_offset();
+                let produced = cur.checked_sub(prev_dest)?;
+                total_out = total_out.checked_add(produced)?;
+                if total_out > max_out {
+                    return None;
+                }
+                let keep = cur.min(WINDOW_LEN);
+                let slide = cur - keep;
+                if slide == 0 {
+                    return None;
+                }
+                rolling.copy_within(slide..cur, 0);
+                stream.slide_window(slide);
+                prev_dest = keep;
+            }
+            DecodeStatus::Finished => {
+                let cur = stream.current_dest_offset();
+                let produced = cur.checked_sub(prev_dest)?;
+                total_out = total_out.checked_add(produced)?;
+                break;
+            }
+            DecodeStatus::NeedsMoreInput
+            | DecodeStatus::InputBackReferenceTooSmall { .. }
+            | DecodeStatus::Error(_) => return None,
+        }
+    }
+
+    if total_out > max_out || exact_out.is_some_and(|exp| total_out != exp) {
+        return None;
+    }
+
+    let options = DeflateOptions::default()
+        .set_limit(max_out)
+        .set_confirm_checksum(true);
+    let decoded = DeflateDecoder::new_with_options(zlib_bytes, options)
+        .decode_zlib()
+        .ok()?;
+    if decoded.len() != total_out
+        || decoded.len() > max_out
+        || exact_out.is_some_and(|exp| decoded.len() != exp)
+    {
+        return None;
+    }
+    Some(())
+}
+
 /// 校验单个 `zTXt`/`iCCP` 块的关键字 NUL 终止、压缩方式（`0`）、无 `FDICT` 标志及上限内 zlib/Adler-32。
 #[cfg(feature = "bitmap-glyphs")]
 fn verify_compressed_metadata_chunk(payload: &[u8]) -> Option<()> {
-    use zune_inflate::{DeflateDecoder, DeflateOptions};
-
     let keyword_len = payload.iter().take(80).position(|&b| b == 0)?;
     if keyword_len == 0 || keyword_len > 79 {
         return None;
@@ -276,16 +364,7 @@ fn verify_compressed_metadata_chunk(payload: &[u8]) -> Option<()> {
         return None;
     }
     let zlib_bytes = payload.get(comp_method_idx + 1..)?;
-    if zlib_bytes.get(1).is_none_or(|flg| flg & 0x20 != 0) {
-        return None;
-    }
-    let options = DeflateOptions::default()
-        .set_limit(MAX_PNG_METADATA_INFLATE_BYTES)
-        .set_confirm_checksum(true);
-    DeflateDecoder::new_with_options(zlib_bytes, options)
-        .decode_zlib()
-        .ok()?;
-    Some(())
+    verify_bounded_zlib_stream(zlib_bytes, MAX_PNG_METADATA_INFLATE_BYTES, None)
 }
 
 /// 严格校验 PNG 签名、ASCII 块类型、逐块边界与 CRC-32、唯一 `IHDR` 合法性（PNG 颜色类型/位深表）、
@@ -487,7 +566,6 @@ fn validate_png_chunks(png_bytes: &[u8]) -> Option<PngValidatedMeta<'_>> {
 #[cfg(feature = "bitmap-glyphs")]
 fn verify_idat_zlib_stream(idat_slices: &[&[u8]], expected_raw_bytes: usize) -> Option<()> {
     use std::borrow::Cow;
-    use zune_inflate::{DeflateDecoder, DeflateOptions};
 
     let joined: Cow<'_, [u8]> = match idat_slices {
         [] => return None,
@@ -503,17 +581,7 @@ fn verify_idat_zlib_stream(idat_slices: &[&[u8]], expected_raw_bytes: usize) -> 
             Cow::Owned(buf)
         }
     };
-    // PNG 禁止 zlib 预设字典（RFC 1950 `FDICT` 位）；`zune-inflate 0.2.56` 未校验该标志。
-    if joined.get(1).is_none_or(|flg| flg & 0x20 != 0) {
-        return None;
-    }
-    let options = DeflateOptions::default()
-        .set_limit(expected_raw_bytes)
-        .set_confirm_checksum(true);
-    let decoded = DeflateDecoder::new_with_options(&joined, options)
-        .decode_zlib()
-        .ok()?;
-    (decoded.len() == expected_raw_bytes).then_some(())
+    verify_bounded_zlib_stream(&joined, expected_raw_bytes, Some(expected_raw_bytes))
 }
 
 /// 将 PNG 字节解码为行紧凑预乘 RGBA8（自动展开调色板/灰度/RGB/`tRNS`/Adam7 并将 16-bit 降至 8-bit）。
@@ -1127,6 +1195,30 @@ mod tests {
         png_chunk(&mut bad_gama_fake_idat, b"IEND", &[]);
         assert!(decode_png_premul_rgba8(&bad_gama_fake_idat).is_none());
 
+        // 18. 独立回归：畸形短 `iTXt`、非法非 ASCII 辅助块类型，以及组合走私用例均须闭默认拒收。
+        let mut short_itxt_only = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut short_itxt_only,
+            b"IHDR",
+            &[0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0],
+        );
+        png_chunk(&mut short_itxt_only, b"iTXt", &[0x00]);
+        png_chunk(&mut short_itxt_only, b"IDAT", &z16);
+        png_chunk(&mut short_itxt_only, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&short_itxt_only).is_none());
+
+        // 首字节为小写 ASCII（辅助位 0x20 置位），隔离非 ASCII 块类型检查而不触发未知关键块分支。
+        let mut non_ascii_ancillary = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut non_ascii_ancillary,
+            b"IHDR",
+            &[0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0],
+        );
+        png_chunk(&mut non_ascii_ancillary, &[b'a', 0xFF, b'b', b'c'], b"x");
+        png_chunk(&mut non_ascii_ancillary, b"IDAT", &z16);
+        png_chunk(&mut non_ascii_ancillary, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&non_ascii_ancillary).is_none());
+
         let mut bad_itxt = b"\x89PNG\r\n\x1a\n".to_vec();
         png_chunk(
             &mut bad_itxt,
@@ -1164,19 +1256,51 @@ mod tests {
             Some((1, 1, vec![200, 100, 50, 255]))
         );
 
-        // 20. 禁用 zlib `FDICT=1`、禁止 `IEND` 尾随字节、拒绝缺 `PLTE` 的索引色及 `IDAT` 后的 `PLTE`。
+        // 20. 禁用 zlib `FDICT=1`（有效 FCHECK：0x7820 = 30752 = 31*992，且无守卫时可直接解码）、
+        //     禁止 `IEND` 尾随字节、拒绝缺 `PLTE` 的索引色及 `IDAT` 后的 `PLTE`（含 RGB 隔离用例）。
+        let mut fdict_zlib = vec![0x78, 0x20];
+        fdict_zlib.extend_from_slice(&zlib_stored(&[0, 1, 2, 3, 255])[2..]);
+        // 正向证明：无 `FDICT` 守卫时 `zune-inflate` 会把该流完整解码为 5 字节合法像素数据。
+        assert_eq!(
+            zune_inflate::DeflateDecoder::new(&fdict_zlib)
+                .decode_zlib()
+                .expect("zune-inflate ignores FDICT"),
+            vec![0, 1, 2, 3, 255]
+        );
         let mut fdict_png = b"\x89PNG\r\n\x1a\n".to_vec();
         png_chunk(
             &mut fdict_png,
             b"IHDR",
             &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
         );
-        // CMF=0x78, FLG=0x3E（FDICT=1 且 (0x78*256+0x3E)%31 == 0）
-        let mut fdict_zlib = vec![0x78, 0x3E, 0, 0, 0, 0];
-        fdict_zlib.extend_from_slice(&zlib_stored(&[0, 1, 2, 3, 255])[2..]);
         png_chunk(&mut fdict_png, b"IDAT", &fdict_zlib);
         png_chunk(&mut fdict_png, b"IEND", &[]);
         assert!(decode_png_premul_rgba8(&fdict_png).is_none());
+
+        let mut fdict_ztxt_zlib = vec![0x78, 0x20];
+        fdict_ztxt_zlib.extend_from_slice(&zlib_stored(b"ok")[2..]);
+        assert_eq!(
+            zune_inflate::DeflateDecoder::new(&fdict_ztxt_zlib)
+                .decode_zlib()
+                .expect("zune-inflate ignores FDICT in metadata"),
+            b"ok"
+        );
+        let mut fdict_ztxt_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut fdict_ztxt_png,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        let mut fdict_ztxt_payload = b"note\0\x00".to_vec();
+        fdict_ztxt_payload.extend_from_slice(&fdict_ztxt_zlib);
+        png_chunk(&mut fdict_ztxt_png, b"zTXt", &fdict_ztxt_payload);
+        png_chunk(
+            &mut fdict_ztxt_png,
+            b"IDAT",
+            &zlib_stored(&[0, 1, 2, 3, 255]),
+        );
+        png_chunk(&mut fdict_ztxt_png, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&fdict_ztxt_png).is_none());
 
         let mut trailing_after_iend = valid16.clone();
         trailing_after_iend.extend_from_slice(&[0xDE, 0xAD]);
@@ -1192,18 +1316,131 @@ mod tests {
         png_chunk(&mut indexed_no_plte, b"IEND", &[]);
         assert!(decode_png_premul_rgba8(&indexed_no_plte).is_none());
 
+        // 使用 RGB (color_type=2) 隔离 `PLTE` 位于 `IDAT` 之后的检查（`zune-png` 自身不会拦截该用例）。
         let mut plte_after_idat = b"\x89PNG\r\n\x1a\n".to_vec();
         png_chunk(
             &mut plte_after_idat,
             b"IHDR",
-            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0],
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0],
         );
-        png_chunk(&mut plte_after_idat, b"IDAT", &zlib_stored(&[0, 0]));
+        png_chunk(&mut plte_after_idat, b"IDAT", &zlib_stored(&[0, 1, 2, 3]));
         png_chunk(&mut plte_after_idat, b"PLTE", &[1, 2, 3]);
         png_chunk(&mut plte_after_idat, b"IEND", &[]);
         assert!(decode_png_premul_rgba8(&plte_after_idat).is_none());
 
-        // 21. 未知关键块（大写首字节）与超出 `2^bit_depth` 的索引调色板闭默认拒收。
+        // 21. 纯字面量动态 Huffman（零 LZ77 匹配）8:1 膨胀炸弹：绕过 `DeflateDecoder::set_limit`，
+        //     由 `StreamingDecoder` 有界流式校验在 `zTXt`、`iCCP` 与 `IDAT` 上全部闭默认拒收。
+        fn zlib_dynamic_literal_zeros(count: usize) -> Vec<u8> {
+            let mut out = vec![0x78, 0x01];
+            let mut bit_buf = 0_u64;
+            let mut bit_len = 0_u32;
+            let mut push_bits = |val: u64, n: u32, dst: &mut Vec<u8>| {
+                bit_buf |= val << bit_len;
+                bit_len += n;
+                while bit_len >= 8 {
+                    dst.push((bit_buf & 0xFF) as u8);
+                    bit_buf >>= 8;
+                    bit_len -= 8;
+                }
+            };
+            // BFINAL=1, BTYPE=2 (dynamic), HLIT=0 (257), HDIST=0 (1), HCLEN=14 (18 code-len syms)
+            push_bits(1, 1, &mut out);
+            push_bits(2, 2, &mut out);
+            push_bits(0, 5, &mut out);
+            push_bits(0, 5, &mut out);
+            push_bits(14, 4, &mut out);
+            // 代码长度表顺序：[16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1]
+            // 仅赋 len(1)=1 -> 码 0；len(0)=2 -> 码 10；len(18)=2 -> 码 11（满足 Kraft 满树）
+            let cl_lens = [0_u64, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            for &cl in &cl_lens {
+                push_bits(cl, 3, &mut out);
+            }
+            // litlen[0] = 1（符号 1 -> 1-bit `0`）
+            push_bits(0, 1, &mut out);
+            // litlen[1..256] = 255 个 0：138 (18 + 127) + 117 (18 + 106)
+            push_bits(0b11, 2, &mut out);
+            push_bits(127, 7, &mut out);
+            push_bits(0b11, 2, &mut out);
+            push_bits(106, 7, &mut out);
+            // litlen[256] = 1（EOB -> 1-bit `0`）
+            push_bits(0, 1, &mut out);
+            // dist[0] = 0（符号 0 -> 2-bit MSB `10` = LSB `01`）
+            push_bits(0b01, 2, &mut out);
+            // 正文：`count` 个 `0` 比特（字面量 0x00）+ 1 个 `1` 比特（EOB）
+            for _ in 0..count {
+                push_bits(0, 1, &mut out);
+            }
+            push_bits(1, 1, &mut out);
+            if bit_len > 0 {
+                out.push((bit_buf & 0xFF) as u8);
+            }
+            // `count` 个全 0 字节的 Adler-32：a = 1，b = count % 65_521
+            let adler = (((count % 65_521) as u32) << 16) | 1;
+            out.extend_from_slice(&adler.to_be_bytes());
+            out
+        }
+
+        let huff_over_cap = MAX_PNG_METADATA_INFLATE_BYTES + 4096;
+        let huff_bomb = zlib_dynamic_literal_zeros(huff_over_cap);
+        // 正向证明：裸 `DeflateDecoder::set_limit` 会被该纯字面量 Huffman 流绕过。
+        assert_eq!(
+            zune_inflate::DeflateDecoder::new_with_options(
+                &huff_bomb,
+                zune_inflate::DeflateOptions::default()
+                    .set_limit(MAX_PNG_METADATA_INFLATE_BYTES)
+                    .set_confirm_checksum(true),
+            )
+            .decode_zlib()
+            .expect("dynamic literal-only Huffman bypasses DeflateDecoder::set_limit")
+            .len(),
+            huff_over_cap
+        );
+
+        let mut huff_ztxt_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut huff_ztxt_png,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        let mut huff_ztxt_payload = b"bomb\0\x00".to_vec();
+        huff_ztxt_payload.extend_from_slice(&huff_bomb);
+        png_chunk(&mut huff_ztxt_png, b"zTXt", &huff_ztxt_payload);
+        png_chunk(
+            &mut huff_ztxt_png,
+            b"IDAT",
+            &zlib_stored(&[0, 255, 0, 0, 255]),
+        );
+        png_chunk(&mut huff_ztxt_png, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&huff_ztxt_png).is_none());
+
+        let mut huff_iccp_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut huff_iccp_png,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        let mut huff_iccp_payload = b"icc\0\x00".to_vec();
+        huff_iccp_payload.extend_from_slice(&huff_bomb);
+        png_chunk(&mut huff_iccp_png, b"iCCP", &huff_iccp_payload);
+        png_chunk(
+            &mut huff_iccp_png,
+            b"IDAT",
+            &zlib_stored(&[0, 255, 0, 0, 255]),
+        );
+        png_chunk(&mut huff_iccp_png, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&huff_iccp_png).is_none());
+
+        let mut huff_idat_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut huff_idat_png,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        png_chunk(&mut huff_idat_png, b"IDAT", &huff_bomb);
+        png_chunk(&mut huff_idat_png, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&huff_idat_png).is_none());
+
+        // 22. 未知关键块（大写首字节）与超出 `2^bit_depth` 的索引调色板闭默认拒收。
         let mut unknown_critical = b"\x89PNG\r\n\x1a\n".to_vec();
         png_chunk(
             &mut unknown_critical,
