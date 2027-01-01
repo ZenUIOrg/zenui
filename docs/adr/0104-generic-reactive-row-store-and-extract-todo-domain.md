@@ -18,7 +18,7 @@ ADR-0038 与 ADR-0039 确立了通用行模型（`zenui_core::model::Store`，pr
 
 1. **从 `zenui-runtime`、`zenui-view` 与 `zenui` facade 彻底移除 Todo 领域模型**：
    - 删除 `zenui-runtime` 内的 `Store`、`TodoId`、`TodoRow`、`Transaction`、`WriteOp`、`CachedRowSet`、`State::todo_store`、`State::rowset_cache`、`State::store_counters`、`Runtime::counters()`、`StorageReport::cached_row_sets`、`ValueSlot::Filter` 与 3 槽硬编码 `rows_*` 字段，使 `zenui-runtime` 零引用 `zenui_core::Filter`。
-   - 删除 `zenui-view` 内的 `FieldKey::todo: Option<RowKey>`、`FieldError::Missing` 与 `WriteError::Missing`，新增 `From<StoreError>` 到 `WriteError` 与 `HandlerError` 的标准转换。`FieldKey` 缩减至 20 B（4 B 对齐），`BindingSlot<()>` 由 72 B 缩减至 **56 B**（−22.2%）。
+   - 删除 `zenui-view` 内的 `FieldKey::todo: Option<RowKey>`、`FieldError::Missing` 与 `WriteError::Missing`，新增 `From<StoreError>` 到 `WriteError` 与 `HandlerError` 的标准转换。`FieldKey` 由 40 B 缩减至 24 B（4 B 对齐），`BindingSlot<()>` 由 72 B 缩减至 **56 B**（−22.2%）。
    - `zenui` facade 不再导出 `Store` / `TodoId` / `TodoRow` / `Transaction` / `WriteOp` / `CachedRowSet` / `Filter`；Todo 示例领域完整迁入 `crates/demo/src/todo_store.rs`（`zenui_demo::{TodoStore, TodoRow, TodoId, TodoFilter}`），100% 构建在公开泛型 `RowStore<R>` / `RowStoreQuery` / `RowStoreField` / `ForStore` API 之上。
 2. **新增通用过滤依赖表与 `RowStoreQuery` 扩展 trait**：
    - 在 `zenui-runtime` 的响应式依赖图中以通用 `FilterDepTable`（`CompactDep::filter(u32)`）取代硬编码 3 槽 `rows_*`：每个 `(StoreId, FilterId)` 独立驻留、拥有独立单调版本域（不与全局 `source_version` 混用，槽位回收复用绝不版本碰撞），并在无订阅静默点与死 Store 回收时自动归还空闲槽位。

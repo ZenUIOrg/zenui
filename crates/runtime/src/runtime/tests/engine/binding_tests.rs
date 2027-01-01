@@ -3060,7 +3060,7 @@ fn WriteCountingHost(store: TodoStore) -> MountResult<MountPlan> {
 }
 
 #[test]
-fn a_transaction_counts_each_effective_write() {
+fn a_batch_transaction_advances_data_revision_only_on_effective_writes() {
     let mut app = Runtime::with_clock(FakeClock::new());
     let store = app.setup(TodoStore::new).expect("application setup");
     let window_store = store.clone();

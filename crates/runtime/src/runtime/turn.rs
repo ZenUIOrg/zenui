@@ -581,24 +581,30 @@ impl Runtime {
         Ok(())
     }
 
-    /// 没有已提交界面时的延迟清理：丢弃已消费的提交日志、结算删除行的
-    /// 写入历史并释放隔离集合。
+    /// 没有已提交界面时的延迟清理：先同步尚未入图的 Store 依赖版本（保证窗口
+    /// 关闭后仍存活的应用级 `Memo` 不会丢失失效通知），再排空提交日志、排队并
+    /// 结算删除行的写入历史与隔离集合。
     ///
-    /// 没有树就不会再运行 step 0 与值阶段，也没有绑定需要读到删除帧；
-    /// 挂载时绑定从模型当前值初始化，不依赖这份日志。窗口关闭后的应用
-    /// 命令、任务批次、窗口关闭本身与不开启新 turn 的公开刷新入口都经
-    /// 这里，等值提交与删除行历史不会留到 runtime 结束。
+    /// 没有树就不会再运行刷新值阶段，也没有绑定需要读到删除帧；挂载时绑定从
+    /// 模型当前值初始化，不依赖这份日志。窗口关闭后的应用命令、任务批次、窗口
+    /// 关闭本身与不开启新 turn 的公开刷新入口都经这里，等值提交与删除行历史
+    /// 不会留到 runtime 结束。
     pub(crate) fn settle_windowless_cleanup(&mut self) {
+        self.state.borrow_mut().apply_pending_store_deps();
         let pending = Rc::clone(&self.state.borrow().pending);
-        {
+        let removed: Vec<RowId> = {
             let mut pending = pending.borrow_mut();
+            let removed = pending.removed().collect();
             let mark = pending.mark();
             pending.drain_consumed(mark);
-        }
+            removed
+        };
         {
             let mut state = self.state.borrow_mut();
+            state.queue_row_purge(&removed);
             state.purge_queued_rows();
             state.clear_quarantine();
+            state.prune_store_readers();
         }
     }
 

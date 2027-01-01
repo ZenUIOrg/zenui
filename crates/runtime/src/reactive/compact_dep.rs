@@ -290,7 +290,7 @@ pub(crate) struct FieldDepTable {
     by_key: FxHashMap<CompactFieldKey, u32>,
     /// `(row.slot(), row.generation().raw()) -> 驻留中的 FieldDepId 列表`。
     by_row: FxHashMap<(u32, u32), Vec<u32>>,
-    /// 稀疏字段写尝试代数（仅记录存在编辑器消费者或显式 Todo 事务尝试的字段）。
+    /// 稀疏字段写尝试代数（仅记录存在编辑器消费者或事务写尝试的字段）。
     write_attempts: FxHashMap<u32, u64>,
     /// 单调递增全局字段版本号（从 1 开始永不归零，避免回收复用 ABA）。
     next_dep_version: u64,
@@ -693,6 +693,13 @@ impl FilterDepTable {
     }
 
     #[inline]
+    pub(crate) fn is_occupied(&self, id: u32) -> bool {
+        self.entries
+            .get(id as usize)
+            .is_some_and(|e| (e.flags & FILTER_FLAG_OCCUPIED) != 0)
+    }
+
+    #[inline]
     pub(crate) fn ids_for_store(&self, store: StoreId) -> &[u32] {
         self.by_store.get(&store).map_or(&[], Vec::as_slice)
     }
@@ -790,7 +797,7 @@ impl FilterDepTable {
             .count()
     }
 
-    /// 仅当过滤依赖不再有任何订阅边或消费者时回收槽位（静默点调用，与 `FieldDepTable` 同构）。
+    /// 仅当过滤依赖不再有任何订阅边、消费者或编辑器标记时回收槽位（静默点调用，与 `FieldDepTable` 同构）。
     pub(crate) fn maybe_reclaim(&mut self, id: u32) -> bool {
         let Some(entry) = self.entries.get(id as usize) else {
             return false;
@@ -798,6 +805,7 @@ impl FilterDepTable {
         if (entry.flags & FILTER_FLAG_OCCUPIED) == 0
             || entry.subs_head != LINK_NONE
             || entry.consumers_head != CONSUMER_NONE
+            || (entry.flags & FILTER_FLAG_HAS_EDITOR) != 0
         {
             return false;
         }
@@ -822,7 +830,10 @@ impl FilterDepTable {
         };
         ids.retain(|&id| {
             let entry = &mut self.entries[id as usize];
-            if entry.subs_head == LINK_NONE && entry.consumers_head == CONSUMER_NONE {
+            if entry.subs_head == LINK_NONE
+                && entry.consumers_head == CONSUMER_NONE
+                && (entry.flags & FILTER_FLAG_HAS_EDITOR) == 0
+            {
                 self.by_key.remove(&(store, entry.filter));
                 entry.flags = 0;
                 self.free.push(id);

@@ -102,8 +102,17 @@ impl PendingChanges {
     }
 
     /// 丢弃本次 flush 开始时已经存在的提交；之后追加的提交保留。
+    ///
+    /// 调用方必须先通过 `apply_pending_store_deps` 把 `..mark` 内的净变化同步到
+    /// 响应式依赖图，不能静默吞掉未应用的失效通知。
     pub(super) fn drain_consumed(&mut self, mark: usize) {
         let drained = mark.min(self.log.len());
+        debug_assert!(
+            self.log[self.applied_deps.min(drained)..drained]
+                .iter()
+                .all(|e| e.changes.is_empty()),
+            "drain_consumed must not discard unapplied non-empty store commits"
+        );
         self.log.drain(..drained);
         self.applied_deps = self.applied_deps.saturating_sub(drained);
         let remaining_dirty = self.log[self.applied_deps..]
@@ -1798,6 +1807,8 @@ impl State {
                     self.bump_compact(CompactDep::filter(fid));
                 }
             }
+            // 仅对已有行的变更字段与删除行推进字段依赖；新插入行的 `RowId` 在提交前
+            // 尚未返回给调用方，不存在可观察到该新行字段的既有 `Field` 依赖条目。
             for (row, field) in &changes.fields {
                 let key = crate::node::FieldKey::new(runtime, store, Some(*row), *field);
                 self.bump_field_if_observed(key);

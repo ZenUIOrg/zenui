@@ -321,7 +321,7 @@ fn shared_rowsets_come_from_the_target_query_cache() {
 }
 
 #[test]
-fn row_visits_counts_the_rows_a_filter_rebuild_scanned() {
+fn filtered_for_updates_when_rows_are_seeded_and_completed() {
     #[component]
     fn ScanHost() -> MountResult<MountPlan> {
         use crate::todo::{TodoFilter, TodoRow, TodoStore};

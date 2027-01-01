@@ -600,15 +600,38 @@ mod tests {
         )
     }
 
-    /// 窗口全部关闭后的任务批次：continuation 删除行后，批次末的
-    /// `!has_tree` 分支必须结算延迟清理，计数回到已删除后的基线。
+    /// 窗口全部关闭后的任务批次：continuation 删除被观察行后，批次末的
+    /// `!has_tree` 分支必须同步失效应用级 `Memo` 并结算延迟清理，释放该行的
+    /// 字段写尝试与推进标记，计数回到仅剩过滤依赖的基线。
     #[test]
     fn a_windowless_delivery_batch_purges_deleted_rows() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
         let mut app = Runtime::with_clock(FakeClock::new());
-        let store = app.setup(TodoStore::new).expect("application setup");
+        let (store, tracked, count_memo, title_memo) = app
+            .setup(|| {
+                let store = TodoStore::new();
+                let tracked = crate::signal::signal(None::<zenui_core::model::RowId>);
+                let s_count = store.clone();
+                let count_memo = crate::signal::memo(move || s_count.rows(TodoFilter::All).len());
+                let s_title = store.clone();
+                let title_memo =
+                    crate::signal::memo(move || tracked.get().map(|row| s_title.title(row).get()));
+                (store, tracked, count_memo, title_memo)
+            })
+            .expect("application setup");
         let seed_store = store.clone();
         app.on_app_command("seed", move |_| {
-            seed_store.insert("row").expect("seed the row");
+            let (_, id) = seed_store.insert("row").expect("seed the row");
+            tracked.set(Some(id));
+            // 求值两个应用级 Memo，使过滤依赖与精确字段依赖真正驻留并安装提交观察者。
+            assert_eq!(count_memo.get(), 1);
+            assert_eq!(title_memo.get(), Some(Ok(String::from("row"))));
+            // 再次更新被观察字段，确保删除前该行的字段推进标记为非零。
+            seed_store
+                .set_title(id, "edited")
+                .expect("bump observed field");
         })
         .expect("register the seed command");
         let clear_store = store.clone();
@@ -616,23 +639,50 @@ mod tests {
             clear_store.remove_all().expect("delete the rows");
         })
         .expect("register the clear command");
+        let observed_count = Rc::new(Cell::new(usize::MAX));
+        let observed_missing = Rc::new(Cell::new(false));
+        let seen_count = Rc::clone(&observed_count);
+        let seen_missing = Rc::clone(&observed_missing);
+        app.on_app_command("probe", move |_| {
+            seen_count.set(count_memo.get());
+            seen_missing.set(matches!(
+                title_memo.get(),
+                Some(Err(crate::store::FieldError::MissingRow(_)))
+            ));
+        })
+        .expect("register the probe command");
 
-        // 先建立一个已删除后的基线：三个有界过滤投影代数，没有字段条目。
+        // 先预热过滤依赖并建立含活跃过滤依赖的删除后基线。
+        app.dispatch_app_command("probe", CommandSource::Tray, None)
+            .expect("warm up filter dep");
+        assert_eq!(observed_count.get(), 0);
         app.dispatch_app_command("seed", CommandSource::Tray, None)
             .expect("seed without a window");
+        let after_first_seed = app.storage_report();
         app.dispatch_app_command("clear", CommandSource::Tray, None)
             .expect("delete without a window");
         let baseline = app.storage_report();
         assert_eq!(baseline.field_write_entries, 0);
         assert_eq!(baseline.pending_row_purges, 0);
+        assert_eq!(
+            after_first_seed.write_epoch_entries,
+            baseline.write_epoch_entries + 1,
+            "seed+update must create a real bumped field epoch before clear purges it"
+        );
 
-        // 种子行从窗口无关的命令写入，删除发生在窗口无关的交付批次里。
+        // 种子行从窗口无关的命令写入并被观察字段推进，删除发生在窗口无关的交付批次里。
         app.dispatch_app_command("seed", CommandSource::Tray, None)
             .expect("seed again without a window");
+        let before_task_delete = app.storage_report();
+        assert_eq!(
+            before_task_delete.write_epoch_entries,
+            baseline.write_epoch_entries + 1,
+            "the newly seeded and edited row must add one observed bumped field epoch"
+        );
+
         let task = app.spawn_task(app.task_scope(), |_| ()).expect("spawn");
         let task_store = store.clone();
         app.task_done(task, move |()| {
-            let _ = task_store.keys(TodoFilter::All);
             task_store.remove_all().expect("delete the rows");
             Ok(())
         })
@@ -650,8 +700,14 @@ mod tests {
         );
         assert_eq!(
             report.write_epoch_entries, baseline.write_epoch_entries,
-            "the batch-end purge releases the deleted rows' field epochs"
+            "the batch-end purge releases the deleted rows' bumped field epoch"
         );
+
+        // 应用级 Memo 必须立即观察到无窗口任务批次的删除，不能停留在旧缓存值。
+        app.dispatch_app_command("probe", CommandSource::Tray, None)
+            .expect("probe after windowless batch");
+        assert_eq!(observed_count.get(), 0);
+        assert!(observed_missing.get());
     }
 
     /// 窗口全部关闭后的任务批次：continuation 的等值写入经观察者进入提交

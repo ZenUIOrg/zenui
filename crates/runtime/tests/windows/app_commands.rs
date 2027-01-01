@@ -479,30 +479,60 @@ fn hidden_and_suspended_targets_are_valid_for_app_commands() {
     assert_eq!(runs.get(), 2);
 }
 
-/// 没有已提交界面的 runtime 里，应用命令删除 Todo 行时延迟清理不会
-/// 永远滞留：删除行的 `write_epochs` / `field_writes` / 待清理集合必须
-/// 在 turn 收尾立即释放。回归自 51bf8d1 的延迟清理只在刷新路径里执行。
+/// 没有已提交界面的 runtime 里，应用命令删除被观察的 Todo 行时必须先同步
+/// 应用级 `Memo` 的失效通知，并在 turn 收尾立即释放删除行的 `write_epochs` /
+/// `field_writes` / 待清理集合，不得留到 runtime 结束。
 ///
-/// 剩下的条目是三个过滤投影的 `Rows` 代数（`All`/`Active`/`Completed`），
-/// 数量有界且不按行增长；删除行后不得留下任何字段级条目。
+/// 删除后仅剩有界的信号/过滤依赖推进标记，不按行增长，也不残留字段级条目。
 #[test]
 fn a_windowless_todo_delete_releases_the_deferred_write_history() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(TodoStore::new).expect("application setup");
+    let (store, tracked, count_memo, title_memo) = app
+        .setup(|| {
+            let store = TodoStore::new();
+            let tracked = signal(None::<zenui_runtime::model::RowId>);
+            let s_count = store.clone();
+            let count_memo = memo(move || s_count.rows(TodoFilter::All).len());
+            let s_title = store.clone();
+            let title_memo = memo(move || tracked.get().map(|row| s_title.title(row).get()));
+            (store, tracked, count_memo, title_memo)
+        })
+        .expect("application setup");
     let seed_store = store.clone();
     app.on_app_command("todos.seed", move |_| {
-        seed_store.insert("row").expect("seed the row");
+        let (_, id) = seed_store.insert("row").expect("seed the row");
+        tracked.set(Some(id));
+        // 触发真实观察，使过滤依赖与该行字段依赖进入依赖图并安装提交观察者。
+        assert_eq!(count_memo.get(), 1);
+        assert_eq!(title_memo.get(), Some(Ok(String::from("row"))));
+        seed_store
+            .set_title(id, "edited")
+            .expect("bump observed field");
     })
     .expect("register the seed command");
     let clear_store = store.clone();
     app.on_app_command("todos.clear", move |_| {
-        let _ = clear_store.keys(TodoFilter::All);
         clear_store.remove_all().expect("delete the rows");
     })
     .expect("register the clear command");
+    let observed = Rc::new(Cell::new((usize::MAX, false)));
+    let seen = Rc::clone(&observed);
+    app.on_app_command("todos.probe", move |_| {
+        seen.set((
+            count_memo.get(),
+            matches!(title_memo.get(), Some(Err(FieldError::MissingRow(_)))),
+        ));
+    })
+    .expect("register the probe command");
+
+    // 先求值过滤 Memo，使 `All` 过滤依赖与提交观察者在首次插入前就已驻留。
+    app.dispatch_app_command("todos.probe", CommandSource::Tray, None)
+        .expect("warm up filter dep");
+    assert_eq!(observed.get(), (0, false));
 
     app.dispatch_app_command("todos.seed", CommandSource::Tray, None)
         .expect("seed without a window");
+    let after_seed = app.storage_report();
     app.dispatch_app_command("todos.clear", CommandSource::Tray, None)
         .expect("delete without a window");
 
@@ -515,21 +545,36 @@ fn a_windowless_todo_delete_releases_the_deferred_write_history() {
         report.pending_row_purges, 0,
         "a deletion with no mounted interface must settle the deferred purge immediately"
     );
-    let baseline_epochs = report.write_epoch_entries;
-    assert!(
-        baseline_epochs <= 3,
-        "at most bounded filter-projection epochs remain; no per-field row epoch leaks: {baseline_epochs}"
+    assert_eq!(
+        after_seed.write_epoch_entries,
+        report.write_epoch_entries + 1,
+        "windowless clear must purge the observed row's bumped field epoch"
     );
+    let baseline_epochs = report.write_epoch_entries;
+    assert_eq!(
+        baseline_epochs, 2,
+        "only the tracked signal and observed All filter epoch remain: {baseline_epochs}"
+    );
+    app.dispatch_app_command("todos.probe", CommandSource::Tray, None)
+        .expect("probe after first clear");
+    assert_eq!(observed.get(), (0, true));
 
-    // 第二个 seed/delete 周期不得让任一计数增长：行历史按删除结算。
+    // 第二个 seed/update/delete 周期不得让任一计数增长：行历史按删除结算。
     app.dispatch_app_command("todos.seed", CommandSource::Tray, None)
         .expect("seed again without a window");
+    assert_eq!(
+        app.storage_report().write_epoch_entries,
+        baseline_epochs + 1
+    );
     app.dispatch_app_command("todos.clear", CommandSource::Tray, None)
         .expect("delete again without a window");
     let report = app.storage_report();
     assert_eq!(report.field_write_entries, 0);
     assert_eq!(report.pending_row_purges, 0);
     assert_eq!(report.write_epoch_entries, baseline_epochs);
+    app.dispatch_app_command("todos.probe", CommandSource::Tray, None)
+        .expect("probe after second clear");
+    assert_eq!(observed.get(), (0, true));
 }
 
 /// 有挂载界面时，应用命令的 changed 来自已提交影子；等值重复命令保持沉默。

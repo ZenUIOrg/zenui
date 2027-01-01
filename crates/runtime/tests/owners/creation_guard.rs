@@ -2315,7 +2315,7 @@ fn a_failed_mount_preserves_errors_deferred_by_an_earlier_public_refresh() {
 }
 
 #[test]
-fn setup_rejects_store_transactions_as_a_typed_phase_error() {
+fn read_only_scope_in_setup_rejects_store_writes_as_a_typed_phase_error() {
     use crate::todo::TodoStore;
     let mut app = Runtime::with_clock(FakeClock::new());
     let error = app

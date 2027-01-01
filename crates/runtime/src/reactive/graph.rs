@@ -782,6 +782,7 @@ impl ReactiveGraph {
                 self.memos_hot.get(id as usize).is_none_or(|m| m.disposed())
             }
             CompactDepKind::Field(id) => self.fields.get(id).is_none(),
+            CompactDepKind::Filter(id) => !self.filters.is_occupied(id),
             CompactDepKind::SubtreeStructure(slot) => {
                 self.subtree_versions
                     .get(slot as usize)
@@ -789,9 +790,7 @@ impl ReactiveGraph {
                     .unwrap_or(0)
                     == 0
             }
-            CompactDepKind::Projection(_)
-            | CompactDepKind::Filter(_)
-            | CompactDepKind::Appearance => false,
+            CompactDepKind::Projection(_) | CompactDepKind::Appearance => false,
         }
     }
 

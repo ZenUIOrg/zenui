@@ -94,15 +94,42 @@ pub trait RowStoreField<R: ModelRow> {
 
 impl<R: ModelRow> RowStoreField<R> for ModelStore<R> {
     fn field<T: crate::signal::ReactiveValue>(&self, row: RowId, field: FieldId) -> Field<T> {
-        let (runtime, store) = with_state(|state| {
-            let store = self.id();
-            state.register_store_reader(store, crate::runtime::StoreReader::of(self.clone()));
-            (state.id, store)
+        let store = self.id();
+        let (runtime, need_observer) = with_state(|state| {
+            let need_register = !state
+                .store_readers
+                .get(&store)
+                .is_some_and(crate::runtime::StoreReader::is_live);
+            if need_register {
+                state.register_store_reader(store, crate::runtime::StoreReader::of(self.clone()));
+            }
+            (state.id, need_register)
         });
-        // 直接持有 Store 的调用方没有 `For` 的 attach 路径；字段句柄本身
-        // 订阅提交，写入才能进入 PendingChanges 并推进字段代数。
-        crate::runtime::observe_store_commits(self);
+        if need_observer {
+            // 直接持有 Store 的调用方没有 `For` 的 attach 路径；首次建立观测时
+            // 订阅提交，写入才能进入 PendingChanges 并推进字段与过滤代数。
+            crate::runtime::observe_store_commits(self);
+        }
         Field::from_key(FieldKey::new(runtime, store, Some(row), field))
+    }
+}
+
+/// 在当前 runtime 上确保通用行 Store 已登记弱读取器与提交观察者，并登记精确过滤依赖。
+fn watch_store_filter<R: ModelRow>(store: &ModelStore<R>, filter: FilterId) {
+    let store_id = store.id();
+    let need_observer = with_state(|state| {
+        let need_register = !state
+            .store_readers
+            .get(&store_id)
+            .is_some_and(crate::runtime::StoreReader::is_live);
+        if need_register {
+            state.register_store_reader(store_id, crate::runtime::StoreReader::of(store.clone()));
+        }
+        state.watch_filter_dep(store_id, filter);
+        need_register
+    });
+    if need_observer {
+        crate::runtime::observe_store_commits(store);
     }
 }
 
@@ -126,23 +153,13 @@ pub trait RowStoreQuery<R: ModelRow> {
 impl<R: ModelRow> RowStoreQuery<R> for ModelStore<R> {
     fn watch_rows(&self, filter: FilterId) -> Result<RowSet, StoreError> {
         let set = self.rowset_from_filter(filter)?;
-        let store_id = self.id();
-        with_state(|state| {
-            state.register_store_reader(store_id, crate::runtime::StoreReader::of(self.clone()));
-            state.watch_filter_dep(store_id, filter);
-        });
-        crate::runtime::observe_store_commits(self);
+        watch_store_filter(self, filter);
         Ok(set)
     }
 
     fn watch_is_empty(&self, filter: FilterId) -> Result<bool, StoreError> {
         let empty = self.filter_is_empty(filter)?;
-        let store_id = self.id();
-        with_state(|state| {
-            state.register_store_reader(store_id, crate::runtime::StoreReader::of(self.clone()));
-            state.watch_filter_dep(store_id, filter);
-        });
-        crate::runtime::observe_store_commits(self);
+        watch_store_filter(self, filter);
         Ok(empty)
     }
 
@@ -528,5 +545,204 @@ mod generic_row_store_tests {
             ))]
         );
         assert_eq!(store.len(), 1);
+
+        // 4. `on_cleanup`（`disposing > 0`）内写入拒绝并报告 `WriteError::Context`。
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let s_cleanup = store.clone();
+        let win = app
+            .open_window("cleanup", move |_| {
+                let s_inner = s_cleanup.clone();
+                on_cleanup(move || {
+                    let _ = s_inner.insert(Item {
+                        id: 4,
+                        title: String::from("cleanup"),
+                        active: true,
+                    });
+                });
+                view! { <text>"ok"</text> }
+            })
+            .expect("open cleanup window");
+        let close_err = app
+            .close_window(win)
+            .expect_err("cleanup must reject RowStore writes");
+        assert!(
+            matches!(
+                close_err,
+                WindowError::Mount(MountError::Write(WriteError::Context {
+                    operation: "RowStore::insert",
+                    ..
+                }))
+            ),
+            "unexpected cleanup error: {close_err:?}"
+        );
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn windowless_command_and_task_writes_invalidate_app_level_memos_and_purge_deleted_rows() {
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let (store, row1, active_count, is_empty, row1_title) = app
+            .setup(|| {
+                let store = item_store();
+                let (row1, _) = store
+                    .insert(Item {
+                        id: 1,
+                        title: String::from("seed"),
+                        active: true,
+                    })
+                    .expect("seed row1");
+                let title_field = store.field::<String>(row1, TITLE);
+                let s_act = store.clone();
+                let active_count = memo(move || s_act.watch_rows(ACTIVE_ONLY).expect("act").len());
+                let s_empty = store.clone();
+                let is_empty = memo(move || s_empty.watch_is_empty(ALL).expect("all"));
+                let row1_title = memo(move || title_field.get());
+                (store, row1, active_count, is_empty, row1_title)
+            })
+            .expect("setup");
+
+        let cmd_store = store.clone();
+        app.on_app_command("mutate", move |_| {
+            cmd_store
+                .update(row1, |r| r.title = String::from("renamed"))
+                .expect("rename");
+            cmd_store
+                .insert(Item {
+                    id: 2,
+                    title: String::from("second"),
+                    active: true,
+                })
+                .expect("insert second");
+        })
+        .expect("register mutate");
+        let observed_after_cmd = Rc::new(Cell::new((0usize, true)));
+        let seen_after_cmd = Rc::clone(&observed_after_cmd);
+        app.on_app_command("probe", move |_| {
+            seen_after_cmd.set((active_count.get(), is_empty.get()));
+        })
+        .expect("register probe");
+
+        app.declare_windows(move |catalog| {
+            catalog.window(WindowSpec::new("main").primary(), move |_| {
+                let summary = memo(move || {
+                    let title = match row1_title.get() {
+                        Ok(t) => t,
+                        Err(FieldError::MissingRow(_)) => String::from("<missing>"),
+                        Err(other) => format!("<err:{other}>"),
+                    };
+                    format!(
+                        "act={} empty={} title={}",
+                        active_count.get(),
+                        is_empty.get(),
+                        title
+                    )
+                });
+                view! { <text>{summary}</text> }
+            })
+        })
+        .expect("declare main");
+
+        // 1. 打开窗口使三个应用级 Memo 完成首次求值并进入 Clean 状态。
+        let w1 = app.show("main").expect("open main");
+        assert_eq!(app.texts(), ["act=1 empty=false title=seed"]);
+
+        // 2. 关闭最后一扇窗口，进入无窗口状态。
+        app.close_window(w1).expect("close last window");
+
+        // 3. 无窗口应用命令同时更新被观察行字段并插入新行。
+        app.dispatch_app_command("mutate", CommandSource::Tray, None)
+            .expect("windowless mutate");
+        app.dispatch_app_command("probe", CommandSource::Tray, None)
+            .expect("probe memos");
+        assert_eq!(
+            observed_after_cmd.get(),
+            (2, false),
+            "app-level memos must observe windowless app-command mutations"
+        );
+
+        let w2 = app.show("main").expect("reopen after command");
+        assert_eq!(
+            app.texts(),
+            ["act=2 empty=false title=renamed"],
+            "reopened window must not render stale app-level memos after windowless command"
+        );
+        app.close_window(w2).expect("close before task delivery");
+
+        // 4. 无窗口任务交付批次删除被观察行与第二行，必须失效全部应用级 Memo 并结算行清理。
+        let task = app.spawn_task(app.task_scope(), |_| ()).expect("spawn");
+        let task_store = store.clone();
+        app.task_done(task, move |()| {
+            task_store.remove(row1).expect("remove row1");
+            for id in task_store.rowset_from_filter(ALL).expect("all").ids() {
+                task_store.remove(*id).expect("remove remaining");
+            }
+            Ok(())
+        })
+        .expect("register task_done");
+        app.settle_tasks().expect("deliver windowless task batch");
+
+        let report = app.storage_report();
+        assert_eq!(report.pending_row_purges, 0);
+        assert_eq!(report.field_write_entries, 0);
+
+        let _w3 = app.show("main").expect("reopen after task delivery");
+        assert_eq!(
+            app.texts(),
+            ["act=0 empty=true title=<missing>"],
+            "reopened window must reflect windowless task deletions on all app-level memos"
+        );
+    }
+
+    #[test]
+    fn filter_dep_entries_and_store_readers_stay_bounded_across_store_churn() {
+        let mut app = Runtime::with_clock(FakeClock::new());
+        let open_round = |app: &mut Runtime| {
+            let store = item_store();
+            let (id, _) = store
+                .insert(Item {
+                    id: 1,
+                    title: String::from("ephemeral"),
+                    active: true,
+                })
+                .expect("seed");
+            let s_win = store.clone();
+            let win = app
+                .open_window("churn", move |_| {
+                    let s_rows = s_win.clone();
+                    let s_empty = s_win.clone();
+                    let summary = memo(move || {
+                        format!(
+                            "{}:{}",
+                            s_rows.watch_rows(ACTIVE_ONLY).expect("act").len(),
+                            s_empty.watch_is_empty(ALL).expect("all")
+                        )
+                    });
+                    view! { <text>{summary}</text> }
+                })
+                .expect("open churn window");
+            store
+                .update(id, |r| r.active = false)
+                .expect("flip membership");
+            app.refresh().expect("refresh churn window");
+            app.close_window(win).expect("close churn window");
+            drop(store);
+            // 触发一次无窗口 refresh 驱动 `prune_store_readers` 清理已释放 Store。
+            let _ = app.refresh();
+        };
+
+        open_round(&mut app);
+        let baseline = app.storage_report();
+        assert_eq!(baseline.store_readers, 0);
+        assert_eq!(baseline.store_reader_entries, 0);
+        assert_eq!(baseline.dep_entries, 0);
+
+        for _ in 0..16 {
+            open_round(&mut app);
+        }
+        let after = app.storage_report();
+        assert_eq!(after.store_readers, 0);
+        assert_eq!(after.store_reader_entries, 0);
+        assert_eq!(after.dep_entries, 0);
+        assert_eq!(after.write_epoch_entries, baseline.write_epoch_entries);
     }
 }

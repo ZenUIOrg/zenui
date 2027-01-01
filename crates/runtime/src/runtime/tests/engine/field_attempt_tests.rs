@@ -530,14 +530,15 @@ fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
         "the queued deletion is quarantined before the failed open"
     );
 
-    // 在窗口挂载之前先向观察中的 Store 记入一条等值提交，再让唯一窗口的打开失败。
-    store
-        .update(row, |note| note.text = note.text.clone())
-        .expect("equal write before the failed open");
-    assert_eq!(app.pending_change_count(), 1);
-
+    // 顶层非 staging 窗口 factory 内向观察中的 Store 记入一条等值提交，再让唯一窗口的打开失败。
+    let factory_store = store.clone();
     let error = app
-        .open_window("bad", move |_| Err(MountError::Component("open boom")))
+        .open_window("bad", move |_| {
+            factory_store
+                .update(row, |note| note.text = note.text.clone())
+                .expect("equal write inside failing top-level window factory");
+            Err(MountError::Component("open boom"))
+        })
         .expect_err("the window factory fails");
     assert!(matches!(
         error,
