@@ -344,8 +344,10 @@ jobs:
           cargo clippy -p zenui-render --no-default-features --features standard --lib --test preset_fail_closed --locked -- -D warnings
           cargo clippy -p zenui-render --no-default-features --features full --lib --test preset_fail_closed --locked -- -D warnings
 
-      - name: Clippy (xtask shaders)
-        run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
+      - name: Clippy (xtask shaders & codegen)
+        run: |
+          cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
+          cargo clippy -p xtask --features codegen --all-targets --locked -- -D warnings
 
   # Rustdoc 与 Markdown 链接检查的命名 owner。
   docs:
@@ -395,6 +397,8 @@ jobs:
           cargo doc -p zenui-style --no-default-features --no-deps --locked
           cargo doc -p zenui --no-default-features --no-deps --locked
           cargo doc -p zenui --features sdk-all --no-deps --locked
+          cargo doc -p zenui-render --no-default-features --features minimal --no-deps --locked
+          cargo doc -p zenui-test --no-deps --locked
 
       # 全仓文档检查：链接、索引可达性、ADR/验收元数据、证据引用、
       # 架构表与注释引用。docs-only PR 也要跑，避免旧文档绕过检查。
@@ -455,6 +459,11 @@ jobs:
           rustc --version --verbose
           rustup component add clippy rustfmt
 
+      - name: Install Linux font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes libfontconfig1-dev
+
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -472,6 +481,12 @@ jobs:
 
       - name: Xtask shaders unit tests
         run: cargo test --locked -p xtask --features shaders
+
+      - name: Render codegen check
+        run: cargo run --locked -p xtask --features codegen -- generate-render --check
+
+      - name: Xtask codegen unit tests
+        run: cargo test --locked -p xtask --features codegen
 
       - name: Size report
         run: cargo run --locked -p xtask -- size-report
@@ -570,11 +585,15 @@ jobs:
           cargo clippy -p zenui-windows --no-default-features --features standard --locked -- -D warnings
           cargo clippy -p zenui-windows --no-default-features --features full --locked -- -D warnings
 
-      - name: Clippy (xtask shaders)
-        run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
+      - name: Clippy (xtask shaders & codegen)
+        run: |
+          cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
+          cargo clippy -p xtask --features codegen --all-targets --locked -- -D warnings
 
-      - name: Shaders check
-        run: cargo run --locked -p xtask --features shaders -- check-shaders
+      - name: Shaders & render codegen check
+        run: |
+          cargo run --locked -p xtask --features shaders -- check-shaders
+          cargo run --locked -p xtask --features codegen -- generate-render --check
 
   # 宿主 leg：只有 zenui-windows / zenui-render / zenui-conformance 需要真实
   # 窗口、DX12 适配器与 UIA。GPU/UIA 共享显示与合成资源，测试线程固定为 1；

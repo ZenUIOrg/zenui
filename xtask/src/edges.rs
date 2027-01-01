@@ -130,7 +130,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "zenui-platform-tests",
         &["zenui", "zenui-demo", "zenui-windows"],
     ),
-    ("zenui-sdk-tests", &[]),
+    (
+        "zenui-sdk-tests",
+        &[
+            "zenui",
+            "zenui-demo",
+            "zenui-host",
+            "zenui-render",
+            "zenui-test",
+        ],
+    ),
     (
         "zenui-test-support",
         &[
@@ -235,6 +244,7 @@ const SAME_RANK_EDGES: &[(&str, &str)] = &[
     // R8 同层边
     ("xtask", "zenui-cli"),
     ("zenui-platform-tests", "zenui-demo"),
+    ("zenui-sdk-tests", "zenui-demo"),
 ];
 
 /// 仅限 `dev-dependencies` 的跨层向上（`rank(B) > rank(A)`）显式例外白名单。

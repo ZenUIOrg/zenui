@@ -33,7 +33,8 @@ pub(super) fn intrinsic_components_sheet() -> &'static CompiledSheet {
 mod tests {
     use super::*;
     use zenui_style::cascade::{
-        CapabilityMatrix, Environment, Facts, Inherited, NodeFacts, Resolve, StyleLayers,
+        CapabilityMatrix, CascadePseudoElement, Environment, Facts, Inherited, NodeFacts,
+        PseudoStateFlags, Resolve, StyleLayers,
     };
 
     #[test]
@@ -59,26 +60,57 @@ mod tests {
         assert_eq!(pre_comp.required_caps(), live_comp.required_caps());
 
         let env = Environment::new();
-        for tag in ["view", "button", "text-input", "checkbox", "icon", "image"] {
-            let facts = Facts::standalone(NodeFacts::new(tag));
-            let inherited = Inherited::root(&env);
-            let pre_layers = StyleLayers {
-                base: &[pre_base],
-                components: &[pre_comp],
-                utilities: &[],
-                inline: &[],
-            };
-            let live_layers = StyleLayers {
-                base: &[&live_base],
-                components: &[&live_comp],
-                utilities: &[],
-                inline: &[],
-            };
-            let pre_style = Resolve::resolve_layers(&pre_layers, &facts, &inherited, None, &env)
-                .expect("precompiled resolve");
-            let live_style = Resolve::resolve_layers(&live_layers, &facts, &inherited, None, &env)
-                .expect("live resolve");
-            assert_eq!(pre_style, live_style, "tag={tag} computed style parity");
+        let pre_layers = StyleLayers {
+            base: &[pre_base],
+            components: &[pre_comp],
+            utilities: &[],
+            inline: &[],
+        };
+        let live_layers = StyleLayers {
+            base: &[&live_base],
+            components: &[&live_comp],
+            utilities: &[],
+            inline: &[],
+        };
+        let inherited = Inherited::root(&env);
+
+        for tag in [
+            "view",
+            "form",
+            "text",
+            "overlay",
+            "button",
+            "text-input",
+            "checkbox",
+            "icon",
+            "image",
+        ] {
+            for pseudo in [
+                None,
+                Some(CascadePseudoElement::Before),
+                Some(CascadePseudoElement::After),
+            ] {
+                let facts = Facts::standalone(NodeFacts::new(tag)).with_pseudo_element(pseudo);
+                let pre_style =
+                    Resolve::resolve_layers(&pre_layers, &facts, &inherited, None, &env)
+                        .expect("precompiled resolve");
+                let live_style =
+                    Resolve::resolve_layers(&live_layers, &facts, &inherited, None, &env)
+                        .expect("live resolve");
+                assert_eq!(
+                    pre_style, live_style,
+                    "tag={tag} pseudo={pseudo:?} computed style parity"
+                );
+            }
         }
+
+        // 显式覆盖 `:root` 规则（根视图节点携带 `PseudoStateFlags::ROOT`）。
+        let root_facts =
+            Facts::standalone(NodeFacts::new("view").with_states(PseudoStateFlags::ROOT));
+        let pre_root = Resolve::resolve_layers(&pre_layers, &root_facts, &inherited, None, &env)
+            .expect("precompiled :root resolve");
+        let live_root = Resolve::resolve_layers(&live_layers, &root_facts, &inherited, None, &env)
+            .expect("live :root resolve");
+        assert_eq!(pre_root, live_root, ":root computed style parity");
     }
 }

@@ -27,6 +27,8 @@ pub struct ImpactReport {
     pub touches_global_pool_crates: bool,
     /// 是否触及离线着色器源码或着色器管线。
     pub touches_shaders: bool,
+    /// 是否触及 `zenui-render` 离线代码生成源、产物或 `zenui-style` 静态 IR 发射器。
+    pub touches_render_codegen: bool,
     /// 是否触及独立模板 `templates/minimal-app`。
     pub touches_template: bool,
 }
@@ -46,6 +48,7 @@ impl ImpactReport {
                     || p.starts_with("crates/tailwind/")
             });
         let touches_shaders = changed_files.iter().any(|p| is_shader_path(p));
+        let touches_render_codegen = changed_files.iter().any(|p| is_render_codegen_path(p));
         let touches_template = changed_files.iter().any(|p| is_template_trigger_path(p));
         let touches_docs_or_public_api = changed_files.is_empty()
             || changed_files
@@ -59,6 +62,7 @@ impl ImpactReport {
             touches_docs_or_public_api,
             touches_global_pool_crates,
             touches_shaders,
+            touches_render_codegen,
             touches_template,
         }
     }
@@ -183,6 +187,7 @@ pub fn compute_impact(workspace: &Workspace, changed_files: Vec<String>) -> Impa
 
     let docs_only = changed_files.iter().all(|path| is_doc_only_path(path));
     let touches_shaders = changed_files.iter().any(|p| is_shader_path(p));
+    let touches_render_codegen = changed_files.iter().any(|p| is_render_codegen_path(p));
     let touches_template = changed_files.iter().any(|p| is_template_trigger_path(p));
     let touches_docs_or_public_api = changed_files
         .iter()
@@ -197,6 +202,7 @@ pub fn compute_impact(workspace: &Workspace, changed_files: Vec<String>) -> Impa
             touches_docs_or_public_api: false,
             touches_global_pool_crates: false,
             touches_shaders: false,
+            touches_render_codegen: false,
             touches_template,
         };
     }
@@ -277,6 +283,7 @@ pub fn compute_impact(workspace: &Workspace, changed_files: Vec<String>) -> Impa
         touches_docs_or_public_api,
         touches_global_pool_crates,
         touches_shaders,
+        touches_render_codegen,
         touches_template,
     }
 }
@@ -298,6 +305,24 @@ fn is_shader_path(path: &str) -> bool {
             path,
             "crates/render/src/gpu/aot_shaders.rs"
                 | "crates/gpu/src/shader_bundle.rs"
+                | "xtask/Cargo.toml"
+                | "xtask/src/main.rs"
+        )
+}
+
+/// `zenui-render` 离线代码生成输入（`lucide.tsv`/`builtin_css_sources.rs`）、产物（`*_gen.rs`）、
+/// `zenui-style` 静态 IR 发射器或 `xtask` codegen 入口变动时触发 `generate-render --check`。
+fn is_render_codegen_path(path: &str) -> bool {
+    path.starts_with("crates/style/")
+        || matches!(
+            path,
+            "crates/render/data/lucide.tsv"
+                | "crates/render/src/icon/lucide_builtins_gen.rs"
+                | "crates/render/src/scene/builtin_css_sources.rs"
+                | "crates/render/src/scene/preflight_base_gen.rs"
+                | "crates/render/src/scene/intrinsic_components_gen.rs"
+                | "crates/render/src/scene/builtin_fallback_keyframes_gen.rs"
+                | "xtask/src/render_codegen.rs"
                 | "xtask/Cargo.toml"
                 | "xtask/src/main.rs"
         )
@@ -478,6 +503,24 @@ mod tests {
                 "zenui-windows".to_owned(),
             ])
         );
+    }
+
+    #[test]
+    fn render_codegen_paths_trigger_codegen_check() {
+        let ws = mock_workspace();
+        for path in [
+            "crates/render/data/lucide.tsv",
+            "crates/render/src/scene/builtin_css_sources.rs",
+            "crates/render/src/scene/preflight_base_gen.rs",
+            "crates/style/src/cascade/static_ir_emit.rs",
+            "xtask/src/render_codegen.rs",
+        ] {
+            let report = compute_impact(&ws, vec![path.to_owned()]);
+            assert!(
+                report.touches_render_codegen,
+                "{path} must trigger touches_render_codegen"
+            );
+        }
     }
 
     #[test]

@@ -520,11 +520,14 @@ fn check_tree(metadata: &serde_json::Value, mode: ConsumerMode, violations: &mut
 
 /// 校验目标侧（不含 proc-macro 宿主侧）依赖树：
 /// - 所有模式禁止 `zenui-css-parse` / `zenui-css` / `zenui-tailwind`，且 `zenui-style` 不得开启
-///   `runtime-css` / `cssom-trace` / `blob-encode` / `enforce-render-caps`；
+///   `runtime-css` / `cssom-trace` / `blob-encode`；非 `MinimalTestHost` 模式同时禁止
+///   `enforce-render-caps`（`MinimalTestHost` 通过 `zenui-render/minimal` 合法开启 `enforce-render-caps`）；
 /// - `Bare`：禁止 `zenui-ui`、`zenui-shadcn` 与 `zenui-behavior`；
 /// - `ManagedShadcnButton`：禁止 `zenui-behavior`，且 `zenui-shadcn` 不得激活 `card`/`all`、
 ///   `zenui-ui` 仅激活 `_prop`/`button`；
-/// - `CopyInUiButton`：禁止 `zenui-shadcn` 与 `zenui-behavior`，且 `zenui-ui` 仅激活 `_prop`/`button`。
+/// - `CopyInUiButton`：禁止 `zenui-shadcn` 与 `zenui-behavior`，且 `zenui-ui` 仅激活 `_prop`/`button`；
+/// - `MinimalTestHost`：禁止 GPU/UI/shadcn/behavior/Tailwind/demo/`glifo`/`png`/`slotmap`，且
+///   `zenui-render` 仅允许 `minimal`/`system-fonts`。
 fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec<String>) {
     let mut saw_style = false;
     let mut saw_ui = false;
@@ -562,6 +565,7 @@ fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec
                 | "zenui-demo"
                 | "glifo"
                 | "png"
+                | "slotmap"
         ) && reported.insert(format!("crate:{name}"))
         {
             violations.push(format!(
@@ -579,19 +583,11 @@ fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec
             saw_render = true;
             if mode == ConsumerMode::MinimalTestHost {
                 for feat in &feats {
-                    if matches!(
-                        feat.as_str(),
-                        "gpu"
-                            | "standard"
-                            | "full"
-                            | "optical-material"
-                            | "infinite-canvas"
-                            | "complex-scripts"
-                            | "builtin-icons"
-                    ) && reported.insert(format!("render-feat:{feat}"))
+                    if !matches!(feat.as_str(), "minimal" | "system-fonts")
+                        && reported.insert(format!("render-feat:{feat}"))
                     {
                         violations.push(format!(
-                            "{} 的目标侧 zenui-render 不得开启 `{feat}` feature",
+                            "{} 的目标侧 zenui-render 意外开启了多余特性 `{feat}`（仅允许 minimal / system-fonts）",
                             mode.label()
                         ));
                     }
@@ -879,13 +875,14 @@ zenui-style v0.1.0 [default,enforce-render-caps]
 zenui-consumer-mode-c v0.0.0 []
 zenui v0.1.0 [dynamic-class]
 zenui-test v0.1.0 [default,scene]
-zenui-render v0.1.0 [gpu,minimal,standard,system-fonts]
+zenui-render v0.1.0 [bitmap-glyphs,gpu,minimal,standard,system-fonts]
 zenui-gpu v0.1.0 []
 zenui-dx12 v0.1.0 []
 zenui-ui v0.1.0 [button]
 zenui-shadcn v0.1.0 [button]
 zenui-tailwind v0.1.0 []
 zenui-demo v0.1.0 []
+slotmap v1.1.1 []
 zenui-style v0.1.0 [default,enforce-render-caps]
 ";
         let mut bad_v = Vec::new();
@@ -897,6 +894,8 @@ zenui-style v0.1.0 [default,enforce-render-caps]
             "zenui-shadcn",
             "zenui-tailwind",
             "zenui-demo",
+            "slotmap",
+            "`bitmap-glyphs`",
             "`gpu`",
             "`standard`",
         ] {

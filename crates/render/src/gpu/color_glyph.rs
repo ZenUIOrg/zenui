@@ -183,6 +183,99 @@ fn compute_bitmap_dest_bounds(
     Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
 }
 
+/// `iCCP`/`zTXt` 元数据块解压上限（`IDAT` 像素流由 `zune-png` 按 `row_size * height` 独立限额）。
+#[cfg(feature = "bitmap-glyphs")]
+const MAX_PNG_METADATA_INFLATE_BYTES: usize = 256 * 1024;
+
+#[cfg(feature = "bitmap-glyphs")]
+fn png_crc32(chunk_type: &[u8], payload: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in chunk_type.iter().chain(payload.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[cfg(feature = "bitmap-glyphs")]
+struct PngChunkSummary {
+    pre_idat_ztxt: u8,
+    pre_idat_iccp: u8,
+}
+
+/// 严格校验 PNG 签名、逐块边界与 CRC-32、首块 `IHDR`、至少一个 `IDAT` 以及显式 `IEND` 终止块，
+/// 并限制压缩元数据块数量防止多块串联放大。
+///
+/// 原因：`zune-png` 流式解码器在未见 `IEND` 就遇 EOF 时会以零填充行返回 `Ok`，且跳过 `IDAT` CRC；
+/// 前置校验可闭默认拒收截断/损坏字形，让调用方诚实回退轮廓或替换标记。
+#[cfg(feature = "bitmap-glyphs")]
+fn validate_png_chunks(png_bytes: &[u8]) -> Option<PngChunkSummary> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const MAX_ZTXT_CHUNKS: u8 = 4;
+    const MAX_ICCP_CHUNKS: u8 = 1;
+    if png_bytes.get(..8)? != PNG_SIG {
+        return None;
+    }
+    let mut pos = 8_usize;
+    let mut chunk_index = 0_usize;
+    let mut saw_idat = false;
+    let mut total_ztxt = 0_u8;
+    let mut total_iccp = 0_u8;
+    let mut pre_idat_ztxt = 0_u8;
+    let mut pre_idat_iccp = 0_u8;
+    while pos < png_bytes.len() {
+        let len_end = pos.checked_add(4)?;
+        let type_end = len_end.checked_add(4)?;
+        let len = u32::from_be_bytes(png_bytes.get(pos..len_end)?.try_into().ok()?) as usize;
+        let kind = png_bytes.get(len_end..type_end)?;
+        let payload_end = type_end.checked_add(len)?;
+        let crc_end = payload_end.checked_add(4)?;
+        let payload = png_bytes.get(type_end..payload_end)?;
+        let expected_crc =
+            u32::from_be_bytes(png_bytes.get(payload_end..crc_end)?.try_into().ok()?);
+        if png_crc32(kind, payload) != expected_crc {
+            return None;
+        }
+        if chunk_index == 0 && (kind != b"IHDR" || len != 13) {
+            return None;
+        }
+        if kind == b"IDAT" {
+            saw_idat = true;
+        } else if kind == b"zTXt" {
+            total_ztxt = total_ztxt.checked_add(1)?;
+            if total_ztxt > MAX_ZTXT_CHUNKS {
+                return None;
+            }
+            if !saw_idat {
+                pre_idat_ztxt += 1;
+            }
+        } else if kind == b"iCCP" {
+            total_iccp = total_iccp.checked_add(1)?;
+            if total_iccp > MAX_ICCP_CHUNKS {
+                return None;
+            }
+            if !saw_idat {
+                pre_idat_iccp += 1;
+            }
+        }
+        if kind == b"IEND" {
+            return (len == 0 && saw_idat).then_some(PngChunkSummary {
+                pre_idat_ztxt,
+                pre_idat_iccp,
+            });
+        }
+        pos = crc_end;
+        chunk_index += 1;
+    }
+    None
+}
+
 /// 将 PNG 字节解码为行紧凑预乘 RGBA8（自动展开调色板/灰度/RGB/`tRNS`/Adam7 并将 16-bit 降至 8-bit）。
 #[cfg(feature = "bitmap-glyphs")]
 fn decode_png_premul_rgba8(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
@@ -191,13 +284,30 @@ fn decode_png_premul_rgba8(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     use zune_png::zune_core::colorspace::ColorSpace;
     use zune_png::zune_core::options::DecoderOptions;
 
+    let summary = validate_png_chunks(png_bytes)?;
+
     let options = DecoderOptions::default()
         .png_set_strip_to_8bit(true)
         .png_set_add_alpha_channel(true)
+        .png_set_confirm_crc(true)
+        .inflate_set_confirm_adler(true)
+        .inflate_set_limit(MAX_PNG_METADATA_INFLATE_BYTES)
         .set_max_width(MAX_DECODED_PNG_DIM as usize)
         .set_max_height(MAX_DECODED_PNG_DIM as usize);
     let mut decoder = PngDecoder::new_with_options(ZCursor::new(png_bytes), options);
     decoder.decode_headers().ok()?;
+    // `zune-png` 在 `iCCP`/`zTXt` 解压触及 `inflate_set_limit` 或损坏时仅记警告而不返回 `Err`；
+    // 核对解析数量确保超限/损坏元数据闭默认拒收而非静默放行。
+    if summary.pre_idat_ztxt > 0
+        && decoder
+            .info()
+            .is_none_or(|info| info.ztxt_chunk.len() != usize::from(summary.pre_idat_ztxt))
+    {
+        return None;
+    }
+    if summary.pre_idat_iccp > 0 && decoder.info().is_none_or(|info| info.icc_profile.is_none()) {
+        return None;
+    }
     let (w_usize, h_usize) = decoder.dimensions()?;
     let w = u32::try_from(w_usize).ok()?;
     let h = u32::try_from(h_usize).ok()?;
@@ -422,10 +532,20 @@ mod tests {
                 a = (a + u32::from(byte)) % 65_521;
                 b = (b + a) % 65_521;
             }
-            let mut out = vec![0x78, 0x01, 0x01];
-            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(&(!(bytes.len() as u16)).to_le_bytes());
-            out.extend_from_slice(bytes);
+            let mut out = vec![0x78, 0x01];
+            let chunks: Vec<&[u8]> = if bytes.is_empty() {
+                vec![&[][..]]
+            } else {
+                bytes.chunks(65_535).collect()
+            };
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let is_last = u8::from(idx + 1 == chunks.len());
+                out.push(is_last);
+                let len = chunk.len() as u16;
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(!len).to_le_bytes());
+                out.extend_from_slice(chunk);
+            }
             out.extend_from_slice(&((b << 16) | a).to_be_bytes());
             out
         }
@@ -466,11 +586,7 @@ mod tests {
         assert_eq!(gray_rgba, vec![100, 100, 100, 128]);
 
         // 4. Adam7 interlaced 2x2 RGB:
-        //    Pass 1 (1x1): (0,0) = [10, 20, 30]
-        //    Pass 5 (1x1): (0,1) = [40, 50, 60] -> row 1? Wait: Adam7 pass 1=(0,0), pass 6=(1,0)+(1,1), pass 7=(0,1)
-        //    In 2x2: Pass 1 (x=0,y=0), Pass 2/3/4/5 empty (stride 8/4/2), Pass 6 (x=1,y=0) -> wait:
-        //    Pass 6: x_start=1, x_step=2, y_start=0, y_step=2 -> (1,0)
-        //    Pass 7: x_start=0, x_step=1, y_start=1, y_step=2 -> (0,1), (1,1)
+        //    Pass 1: (0,0); Pass 2-5 empty for 2x2; Pass 6: (1,0); Pass 7: (0,1), (1,1).
         let mut adam7 = b"\x89PNG\r\n\x1a\n".to_vec();
         png_chunk(
             &mut adam7,
@@ -500,7 +616,134 @@ mod tests {
         ihdr.extend_from_slice(&1_u32.to_be_bytes());
         ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
         png_chunk(&mut bomb, b"IHDR", &ihdr);
+        png_chunk(&mut bomb, b"IDAT", &zlib_stored(&[0, 0, 0, 0, 0]));
         png_chunk(&mut bomb, b"IEND", &[]);
         assert!(decode_png_premul_rgba8(&bomb).is_none());
+
+        // 6. 8-bit Luma (no alpha), Palette (no tRNS), and RGB + tRNS.
+        let mut luma = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut luma, b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0, 0, 0]);
+        png_chunk(&mut luma, b"IDAT", &zlib_stored(&[0, 180]));
+        png_chunk(&mut luma, b"IEND", &[]);
+        let (_, _, luma_rgba) = decode_png_premul_rgba8(&luma).expect("decode 8-bit luma");
+        assert_eq!(luma_rgba, vec![180, 180, 180, 255]);
+
+        let mut pal_opaque = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut pal_opaque,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0],
+        );
+        png_chunk(&mut pal_opaque, b"PLTE", &[12, 34, 56]);
+        png_chunk(&mut pal_opaque, b"IDAT", &zlib_stored(&[0, 0]));
+        png_chunk(&mut pal_opaque, b"IEND", &[]);
+        let (_, _, pal_opaque_rgba) =
+            decode_png_premul_rgba8(&pal_opaque).expect("decode opaque palette");
+        assert_eq!(pal_opaque_rgba, vec![12, 34, 56, 255]);
+
+        let mut rgb_trns = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut rgb_trns,
+            b"IHDR",
+            &[0, 0, 0, 2, 0, 0, 0, 1, 8, 2, 0, 0, 0],
+        );
+        png_chunk(&mut rgb_trns, b"tRNS", &[0, 10, 0, 20, 0, 30]);
+        png_chunk(
+            &mut rgb_trns,
+            b"IDAT",
+            &zlib_stored(&[0, 10, 20, 30, 40, 50, 60]),
+        );
+        png_chunk(&mut rgb_trns, b"IEND", &[]);
+        let (_, _, rgb_trns_rgba) = decode_png_premul_rgba8(&rgb_trns).expect("decode RGB+tRNS");
+        assert_eq!(rgb_trns_rgba, vec![0, 0, 0, 0, 40, 50, 60, 255]);
+
+        // 7. Truncated IDAT mid-chunk (missing IEND) must fail closed, never returning blank pixels.
+        let mut valid16 = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut valid16,
+            b"IHDR",
+            &[0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0],
+        );
+        let mut raw16 = vec![0_u8; 16 * (16 * 4 + 1)];
+        for row in 0..16 {
+            let base = row * (16 * 4 + 1) + 1;
+            for px in 0..16 {
+                raw16[base + px * 4] = 255;
+                raw16[base + px * 4 + 3] = 255;
+            }
+        }
+        let z16 = zlib_stored(&raw16);
+        png_chunk(&mut valid16, b"IDAT", &z16);
+        png_chunk(&mut valid16, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&valid16).is_some());
+        let trunc_mid_idat = &valid16[..50];
+        assert!(decode_png_premul_rgba8(trunc_mid_idat).is_none());
+
+        // 8. Complete chunk framing + IEND carrying a truncated zlib stream inside IDAT fails closed.
+        let mut trunc_zlib = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut trunc_zlib,
+            b"IHDR",
+            &[0, 0, 0, 16, 0, 0, 0, 16, 8, 6, 0, 0, 0],
+        );
+        png_chunk(&mut trunc_zlib, b"IDAT", &z16[..12]);
+        png_chunk(&mut trunc_zlib, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&trunc_zlib).is_none());
+
+        // 9. Corrupted IDAT CRC fails closed.
+        let mut bad_crc = valid16.clone();
+        let iend_len = 12;
+        let idat_crc_last = bad_crc.len() - iend_len - 1;
+        bad_crc[idat_crc_last] ^= 0xFF;
+        assert!(decode_png_premul_rgba8(&bad_crc).is_none());
+
+        // 10. Small valid zTXt succeeds; oversized zTXt & iCCP (> MAX_PNG_METADATA_INFLATE_BYTES) fail closed.
+        let mut ztxt_small = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut ztxt_small,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        let mut small_payload = b"note\0\x00".to_vec();
+        small_payload.extend_from_slice(&zlib_stored(b"ok"));
+        png_chunk(&mut ztxt_small, b"zTXt", &small_payload);
+        png_chunk(&mut ztxt_small, b"IDAT", &zlib_stored(&[0, 255, 0, 0, 255]));
+        png_chunk(&mut ztxt_small, b"IEND", &[]);
+        assert_eq!(
+            decode_png_premul_rgba8(&ztxt_small),
+            Some((1, 1, vec![255, 0, 0, 255]))
+        );
+
+        let mut ztxt_bomb = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut ztxt_bomb,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        let mut ztxt_payload = b"bomb\0\x00".to_vec();
+        ztxt_payload.extend_from_slice(&zlib_stored(&vec![
+            0_u8;
+            MAX_PNG_METADATA_INFLATE_BYTES + 4096
+        ]));
+        png_chunk(&mut ztxt_bomb, b"zTXt", &ztxt_payload);
+        png_chunk(&mut ztxt_bomb, b"IDAT", &zlib_stored(&[0, 255, 0, 0, 255]));
+        png_chunk(&mut ztxt_bomb, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&ztxt_bomb).is_none());
+
+        let mut iccp_bomb = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut iccp_bomb,
+            b"IHDR",
+            &[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0],
+        );
+        let mut iccp_payload = b"icc\0\x00".to_vec();
+        iccp_payload.extend_from_slice(&zlib_stored(&vec![
+            0_u8;
+            MAX_PNG_METADATA_INFLATE_BYTES + 4096
+        ]));
+        png_chunk(&mut iccp_bomb, b"iCCP", &iccp_payload);
+        png_chunk(&mut iccp_bomb, b"IDAT", &zlib_stored(&[0, 255, 0, 0, 255]));
+        png_chunk(&mut iccp_bomb, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&iccp_bomb).is_none());
     }
 }

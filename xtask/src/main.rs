@@ -34,6 +34,7 @@ mod shadcn_sync;
 mod shaders;
 #[cfg(feature = "shaders")]
 mod shaders_compile;
+mod shaders_manifest;
 mod size_report;
 mod unsafe_scan;
 
@@ -58,7 +59,17 @@ fn run() -> Result<(), String> {
         Some("generate-shadcn") => shadcn_sync::generate(),
         Some("check-shadcn-sync") => shadcn_sync::check_command(),
         Some("generate-render") => {
-            let check_only = args.any(|arg| arg == "--check");
+            let rest: Vec<String> = args.collect();
+            let check_only = match rest.as_slice() {
+                [] => false,
+                [flag] if flag == "--check" => true,
+                _ => {
+                    return Err(format!(
+                        "未知的 `generate-render` 参数 `{}`；仅支持不带参数或 `--check`",
+                        rest.join(" ")
+                    ));
+                }
+            };
             let workspace = metadata::load()?;
             render_codegen::generate(&workspace, check_only)
         }

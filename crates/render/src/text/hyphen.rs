@@ -2,7 +2,7 @@
 //!
 //! 职责边界：
 //! - 公开可插拔的 [`HyphenationProvider`] trait，经 [`crate::TextAssets::with_hyphenation_provider`]
-//!   注入自定义多语种词典，未注入时默认启用内置零 `unsafe` 纯 Rust 英文 Knuth-Liang 规则引擎；
+//!   注入自定义多语种词典；未注入且启用 `hyphenation-en` 特性时使用内置零 `unsafe` 纯 Rust 英文 Knuth-Liang 规则引擎；
 //! - 不受支持的脚本（如中日韩、阿拉伯文等）诚实返回空断点表，按 CSS Text 3 规则优雅退化至 `manual`；
 //! - 实际断行处若命中连字符断点，在行尾插入可见连字符 `'-'` 并同步更新 [`super::transform::SourceMap`]，
 //!   使未断行处保持零宽度不可见，且光标、选区与 UIA 偏移始终无损对齐源文本。

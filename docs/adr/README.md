@@ -104,9 +104,10 @@
 | [0100](0100-scrollbar-drag-fast-path-and-pointer-consumption.md) | 滚动条 thumb 拖动输入快路径、客户区 `WM_POINTER*` 消费与流式批处理预算 | accepted | 2026-12-28 | supersedes [0010](0010-scroll-is-presentation-state.md) |
 | [0101](0101-text-caret-hittest-and-multiclick-semantics.md) | 文本光标指标、垂直优先命中与多击选段契约 | accepted | 2026-12-30 | supersedes [0051](0051-text-editor-model.md) |
 | [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) | 默认关闭按需重型特性、分级发布 Profile 与 D3D12 阴影 LUT 默认化 | superseded-in-part | 2026-12-31 | supersedes [0020](0020-application-segmentation-data.md), [0076](0076-authoring-surfaces-and-css-text.md); superseded by [0103](0103-engine-content-presets-and-two-layer-fail-closed.md), [0104](0104-generic-reactive-row-store-and-extract-todo-domain.md) |
-| [0103](0103-engine-content-presets-and-two-layer-fail-closed.md) | 引擎内容分级预设、原子能力门控与双层闭默认握手 | accepted | 2027-01-01 | supersedes [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) |
+| [0103](0103-engine-content-presets-and-two-layer-fail-closed.md) | 引擎内容分级预设、原子能力门控与双层闭默认握手 | superseded-in-part | 2027-01-01 | supersedes [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md); superseded by [0106](0106-render-gpu-split-zune-png-and-default-preset-trim.md) |
 | [0104](0104-generic-reactive-row-store-and-extract-todo-domain.md) | 通用响应式行 Store、统一写入门与迁出 Todo 领域模型 | accepted | 2027-01-01 | supersedes [0038](0038-reactive-commit-pipeline-and-structure-write-gate.md), [0039](0039-generic-row-identity-and-for-data-entry.md), [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) |
 | [0105](0105-vertical-component-isolation-and-single-source-shadcn-registry.md) | 全纵向逐组件隔离、单源 `shadcn` 注册表与双模式分发 | accepted | 2027-01-01 | supersedes [0055](0055-ui-crate-and-facade.md), [0068](0068-shadcn-skin-crate-and-second-public-path.md), [0070](0070-shadcn-theme-roles-and-oklch.md) |
+| [0106](0106-render-gpu-split-zune-png-and-default-preset-trim.md) | 渲染器可选 GPU 拆分、单栈 PNG 解码、零 `build.rs` 与默认预设收敛 | accepted | 2027-01-02 | supersedes [0103](0103-engine-content-presets-and-two-layer-fail-closed.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

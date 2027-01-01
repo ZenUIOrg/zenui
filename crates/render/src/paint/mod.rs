@@ -64,7 +64,7 @@ pub(crate) use self::border::outline_outer_corners;
 pub(crate) use self::encode::encode_filtered_span_offscreen;
 #[cfg(all(feature = "gpu", feature = "shadows"))]
 use self::encode::glyphs_offset;
-#[cfg(all(feature = "gpu", any(feature = "gradients", feature = "effects")))]
+#[cfg(all(feature = "gpu", feature = "effects"))]
 use self::encode::inverse_map_rect_affine;
 #[cfg(all(feature = "gpu", feature = "gradients"))]
 use self::encode::push_self_overflow_clip;

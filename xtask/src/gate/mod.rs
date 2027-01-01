@@ -207,12 +207,35 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
         || options.mode == GateMode::CiMirror
         || (options.mode == GateMode::Pr && impact.touches_docs_or_public_api);
     if need_rustdoc {
-        run_phase(&mut timings, "cargo doc --workspace --no-deps", || {
-            let mut cmd = build_env.cargo_command(&workspace);
-            cmd.env("RUSTDOCFLAGS", "-D warnings");
-            cmd.args(["doc", "--workspace", "--no-deps", "--locked"]);
-            run_command_status("cargo doc", &mut cmd)
-        })?;
+        run_phase(
+            &mut timings,
+            "cargo doc --workspace + non-gpu render/test",
+            || {
+                let mut cmd = build_env.cargo_command(&workspace);
+                cmd.env("RUSTDOCFLAGS", "-D warnings");
+                cmd.args(["doc", "--workspace", "--no-deps", "--locked"]);
+                run_command_status("cargo doc", &mut cmd)?;
+
+                let mut render_doc = build_env.cargo_command(&workspace);
+                render_doc.env("RUSTDOCFLAGS", "-D warnings");
+                render_doc.args([
+                    "doc",
+                    "-p",
+                    "zenui-render",
+                    "--no-default-features",
+                    "--features",
+                    "minimal",
+                    "--no-deps",
+                    "--locked",
+                ]);
+                run_command_status("cargo doc (render minimal)", &mut render_doc)?;
+
+                let mut test_doc = build_env.cargo_command(&workspace);
+                test_doc.env("RUSTDOCFLAGS", "-D warnings");
+                test_doc.args(["doc", "-p", "zenui-test", "--no-deps", "--locked"]);
+                run_command_status("cargo doc (zenui-test)", &mut test_doc)
+            },
+        )?;
     }
 
     // 8. 独立模板校验与离线着色器校验（按变更触发或 `--ci-mirror` 必跑）。
@@ -307,6 +330,59 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
                     "check-shaders",
                 ]);
                 run_command_status("check-shaders", &mut cmd)
+            },
+        )?;
+    }
+    if options.mode == GateMode::CiMirror || impact.touches_render_codegen {
+        run_phase(
+            &mut timings,
+            "xtask codegen clippy/test/generate-render --check",
+            || {
+                let codegen_target_dir = if build_env.nightly_fast {
+                    workspace
+                        .target_directory
+                        .join("nightly-fast")
+                        .join("xtask-codegen")
+                } else {
+                    workspace.target_directory.join("xtask-codegen")
+                };
+                if !options.skip_clippy {
+                    let mut clippy_cmd = build_env.cargo_command(&workspace);
+                    clippy_cmd.env("CARGO_TARGET_DIR", &codegen_target_dir);
+                    clippy_cmd.args([
+                        "clippy",
+                        "--locked",
+                        "-p",
+                        "xtask",
+                        "--features",
+                        "codegen",
+                        "--all-targets",
+                        "--",
+                        "-D",
+                        "warnings",
+                    ]);
+                    run_command_status("xtask codegen clippy", &mut clippy_cmd)?;
+                }
+
+                let mut test_cmd = build_env.cargo_command(&workspace);
+                test_cmd.env("CARGO_TARGET_DIR", &codegen_target_dir);
+                test_cmd.args(["test", "--locked", "-p", "xtask", "--features", "codegen"]);
+                run_command_status("xtask codegen test", &mut test_cmd)?;
+
+                let mut cmd = build_env.cargo_command(&workspace);
+                cmd.env("CARGO_TARGET_DIR", &codegen_target_dir);
+                cmd.args([
+                    "run",
+                    "--locked",
+                    "-p",
+                    "xtask",
+                    "--features",
+                    "codegen",
+                    "--",
+                    "generate-render",
+                    "--check",
+                ]);
+                run_command_status("generate-render --check", &mut cmd)
             },
         )?;
     }

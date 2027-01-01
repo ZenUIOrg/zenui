@@ -132,9 +132,10 @@ impl PartialEncodePlan {
 /// 纯 CPU 规划与统计本帧编码条目数（与 GPU `render_prepared_persistent_with_recorder` 共用同一份
 /// `plan_partial_encode` 与 `filter_graph::planned_resolved_filter_spans` 逻辑）。
 ///
-/// 按已提交、有效且无残留 `uncommitted_dirty` 的 [`crate::PersistentTarget`] 建模返回
+/// 按已提交、有效且无残留 `uncommitted_dirty` 的 `PersistentTarget`（需 `gpu` 特性）建模返回
 /// `(ops_encoded, partial_encode)`（调用方应传入与 `scene.viewport().scale()` 一致的 `scale`）；
-/// 若需要结合真实持久目标的有效状态与未提交脏区合并语义进行规划，请使用 [`planned_encode_ops_for_target`]。
+/// 若需要结合真实持久目标的有效状态与未提交脏区合并语义进行规划，请在启用 `gpu` 特性后使用
+/// `planned_encode_ops_for_target`。
 pub fn planned_encode_ops(
     scene: &crate::scene::Scene,
     paint: &super::PaintCache,

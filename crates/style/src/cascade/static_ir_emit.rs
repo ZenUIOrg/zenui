@@ -1,6 +1,6 @@
 //! 编译期类型化静态级联 IR（`ZCT1`）表构建器。
 //!
-//! 仅在 `blob-encode` feature（由 `zenui-macro` 与 `crates/render/build.rs` 在宿主编译期启用）
+//! 仅在 `blob-encode` feature（由 `zenui-macro` 与 `xtask --features codegen` 在宿主/离线编译期启用）
 //! 或单测中编译，永不进入纯静态运行期应用二进制；负责将 `CURRENT` [`CompiledSheet`] /
 //! `[InlineDecl]` 降级为平坦后序表（`@property initial-value` 与 `@theme default` 保留原始串，
 //! 运行期水合经单源校验），随后交由 [`super::static_ir_emit_fmt`] 格式化为确定性 Rust `const` 表达式。

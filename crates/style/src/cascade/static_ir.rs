@@ -1,8 +1,8 @@
 //! 编译期类型化静态级联 IR（`ZCT1`）数据结构定义。
 //!
 //! 取代默认静态目标中的 `ZCS1`/`ZCI1` 字节反序列化路径：
-//! - `zenui-macro`（`view!`/`recipe!`/`css!`/`style="..."`）与 `crates/render/build.rs`
-//!   在宿主编译期直接发射平坦后序数组构成的 `const StaticSheet` / `StaticInlineDecls`；
+//! - `zenui-macro`（`view!`/`recipe!`/`css!`/`style="..."`）与 `xtask`（`--features codegen` `generate-render`）
+//!   在宿主/离线编译期直接发射平坦后序数组构成的 `const StaticSheet` / `StaticInlineDecls`；
 //! - 封闭枚举在 Rust 类型系统层面排除了 `@layer`、`@supports`、`@container style(...)`、
 //!   CSS Nesting `&` 与全部 `FULL_CASCADE` 专属选择器/媒体特征；
 //! - 与内部水合管线配合实现零样式表解析（`zenui-css-parse`）、零调用栈递归、

@@ -454,8 +454,8 @@ fn s08_signed_text_indent_fits_clamp_and_measure_parity() {
 fn s08_auto_hyphenation_never_splits_1_to_n_expansions_and_preserves_word_ranges() {
     let mut shaper = tuffy_shaper();
 
-    // 1. 内置 Liang 含 `s1s`/`f1f` 模式：`"straßen"` (`"STRASSEN"`) 与 `"oﬃcial"` (`"OFFICIAL"`)
-    //    绝不在 1-to-N 展开内部插入连字符或切分截断。
+    // 1. 启用 `hyphenation-en` 时，内置 Liang 含 `s1s`/`f1f` 模式：`"straßen"` (`"STRASSEN"`) 与
+    //    `"oﬃcial"` (`"OFFICIAL"`) 绝不在 1-to-N 展开内部插入连字符或切分截断。
     for input in ["straßen", "oﬃcial", "Fußball"] {
         let style = TextStyle {
             text_transform: TextTransformVal::Uppercase,
@@ -465,6 +465,11 @@ fn s08_auto_hyphenation_never_splits_1_to_n_expansions_and_preserves_word_ranges
             ..TextStyle::DEFAULT
         };
         let prep = shaper.prepare(input, style);
+        #[cfg(not(feature = "hyphenation-en"))]
+        assert!(
+            prep.hyphen_points.is_empty(),
+            "without hyphenation-en or custom provider, auto hyphen points must be empty"
+        );
         for &pt in &prep.hyphen_points {
             assert!(
                 prep.map.is_source_boundary(&prep.display, pt),

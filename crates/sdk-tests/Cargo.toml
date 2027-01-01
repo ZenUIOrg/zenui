@@ -9,7 +9,7 @@ readme.workspace = true
 rust-version.workspace = true
 description = "Workspace integration tests exercising zenui-test against the full public SDK and demo fixtures"
 
-[dev-dependencies]
+[dependencies]
 zenui = { workspace = true, features = ["dynamic-class", "sdk-all"] }
 zenui-demo.workspace = true
 zenui-host.workspace = true
