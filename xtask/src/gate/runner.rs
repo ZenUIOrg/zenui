@@ -178,7 +178,7 @@ fn headless_priority(bin: &TestBinary) -> u32 {
         ("zenui", "compile_fail") => 85,
         ("zenui-runtime", "turns") => 80,
         ("zenui", "ui") => 75,
-        ("zenui-test", "test_host") => 70,
+        ("zenui-sdk-tests", "test_host") => 70,
         ("zenui-test-support", "property") => 65,
         _ => 10,
     }

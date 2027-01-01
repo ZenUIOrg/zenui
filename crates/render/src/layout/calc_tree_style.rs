@@ -170,11 +170,6 @@ impl FlexboxContainerStyle for NodeStyleRef<'_> {
     }
 
     #[inline(always)]
-    fn flex_line_count(&self) -> u16 {
-        FlexboxContainerStyle::flex_line_count(self.style)
-    }
-
-    #[inline(always)]
     fn gap(&self) -> Size<LengthPercentage> {
         FlexboxContainerStyle::gap(self.style)
     }
@@ -531,25 +526,6 @@ pub(super) fn compute_replaced_leaf_layout(
 
     let is_scroll_container =
         style.overflow.x.is_scroll_container() || style.overflow.y.is_scroll_container();
-    let is_rtl = style.direction.is_rtl();
-    let start_padding = if is_rtl { padding.right } else { padding.left };
-    let end_padding = if is_rtl { padding.left } else { padding.right };
-    let scrollable_overflow_rect = Rect {
-        left: 0.0,
-        right: start_padding
-            + if is_scroll_container {
-                end_padding
-            } else {
-                0.0
-            },
-        top: 0.0,
-        bottom: padding.top
-            + if is_scroll_container {
-                padding.bottom
-            } else {
-                0.0
-            },
-    };
     let has_styles_preventing_collapse = !style.is_block()
         || is_scroll_container
         || style.position.is_out_of_flow()
@@ -560,7 +536,7 @@ pub(super) fn compute_replaced_leaf_layout(
         || border.bottom > 0.0
         || matches!(base_height, Some(h) if h > 0.0)
         || matches!(min_height, Some(h) if h > 0.0);
-    let mut output = LayoutOutput::from_sizes(size, scrollable_overflow_rect);
+    let mut output = LayoutOutput::from_sizes(size, Rect::ZERO);
     output.margins_can_collapse_through = !has_styles_preventing_collapse && size.height == 0.0;
     output
 }

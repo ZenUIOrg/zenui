@@ -437,6 +437,7 @@ impl ClipTree {
         id
     }
 
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -492,6 +493,7 @@ impl ClipTree {
     }
 
     /// 收集从 `ancestor`（不含）向下到 `leaf`（含）的路径节点序列（按由浅入深排列）。
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn collect_path_below(
         &self,
         ancestor: ClipId,
@@ -955,7 +957,7 @@ impl EffectNode {
     /// 该节点是否为非 Backdrop Root、需独立隔离 GPU 图层（含 `mix-blend-mode` 后代）且
     /// 子树包含穿透 `backdrop-filter` 的层叠上下文（如 `isolation: isolate`、`transform`、
     /// `z-index`、`<overlay>`）。
-    #[cfg(feature = "effects")]
+    #[cfg(all(feature = "effects", feature = "gpu"))]
     pub(crate) fn is_isolated_backdrop_passthrough(&self) -> bool {
         self.parent.is_some()
             && !self.is_backdrop_root
@@ -985,6 +987,7 @@ impl EffectNode {
     }
 
     /// 该节点的 `clip-path` 是否已烘焙进自身的 `Regular` GPU 图层（`ActiveClipStack` 据此免除重复压入 `raw_clips`）。
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn clip_path_baked_by_layer(&self) -> bool {
         self.clip_path.is_some() && self.needs_gpu_layer()
     }

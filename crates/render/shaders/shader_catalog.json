@@ -294,6 +294,7 @@
     },
     {
       "name": "canvas_cull",
+      "feature": "infinite-canvas",
       "parts": ["canvas_cull.wgsl"],
       "entry_points": [
         { "stage": "compute", "name": "cs_cull" }

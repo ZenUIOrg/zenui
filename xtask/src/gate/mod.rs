@@ -310,6 +310,32 @@ pub fn run(args: Vec<String>) -> Result<(), String> {
             },
         )?;
     }
+    if options.mode == GateMode::CiMirror
+        || (options.mode == GateMode::Pr && impact.affected_packages.contains("zenui-render"))
+    {
+        run_phase(
+            &mut timings,
+            "zenui-render optional optical-material + infinite-canvas tests",
+            || {
+                let mut cmd = build_env.cargo_command(&workspace);
+                cmd.args([
+                    "test",
+                    "--locked",
+                    "-p",
+                    "zenui-render",
+                    "--features",
+                    "optical-material,infinite-canvas",
+                    "--test",
+                    "gpu",
+                    "--",
+                    "--test-threads=1",
+                    "stage4b1_",
+                    "stage5_",
+                ]);
+                run_command_status("render optional optical-material/infinite-canvas", &mut cmd)
+            },
+        )?;
+    }
 
     print_summary(&timings, total_started.elapsed(), &binary_results);
     Ok(())

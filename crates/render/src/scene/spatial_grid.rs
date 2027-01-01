@@ -154,6 +154,7 @@ impl SpatialGrid {
 
     /// 网格建表时的逻辑视口尺寸；供增量混合规划器验证物理视口未越出网格索引边界。
     #[inline]
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn covers_logical(&self, logical_w: f32, logical_h: f32) -> bool {
         self.linear_small || (logical_w <= self.width + 1.0 && logical_h <= self.height + 1.0)
     }

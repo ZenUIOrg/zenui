@@ -520,7 +520,7 @@ impl MotionPresence {
         env: &SceneEnv,
         viewport: Viewport,
         shaper: &mut TextShaper,
-        palette: crate::gpu::RenderPalette,
+        palette: crate::palette::RenderPalette,
     ) -> Result<(Vec<NodeId>, Option<f64>), SceneError> {
         if self.exiting_ghosts.is_empty() {
             return Ok((Vec::new(), None));

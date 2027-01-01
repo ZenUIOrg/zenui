@@ -510,5 +510,6 @@ fn border_cubic_arc_acc_and_symmetric_period_trim() {
     }
 }
 
+#[cfg(feature = "dashed-borders")]
 #[path = "border_dash_tests.rs"]
 mod dash_tests;

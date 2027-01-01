@@ -40,8 +40,10 @@ pub use scene_summary::{SceneSummary, TestRect, TestSceneBand, TestSceneNode, Te
 pub use tree::{TestBand, TestEdit, TestNode, TestTree};
 pub use window::TestWindow;
 pub use zenui::view::{PartContext, PartRenderer};
+#[cfg(feature = "standard")]
+pub use zenui_render::BuiltinIcon;
 pub use zenui_render::{
-    AccessibilitySnapshot, AccessibleNode, BuiltinIcon, ControlType, Direction,
-    HoverOscillationDiagnostic, IconCommand, IconPath, IconPoint, IconRegistry, IconShape,
-    ImageAlphaMode, ImageAsset, ImageInfo, ImageRegistry, LiveRegion, ScrollOffset,
+    AccessibilitySnapshot, AccessibleNode, ControlType, Direction, HoverOscillationDiagnostic,
+    IconCommand, IconPath, IconPoint, IconRegistry, IconShape, ImageAlphaMode, ImageAsset,
+    ImageInfo, ImageRegistry, LiveRegion, ScrollOffset,
 };

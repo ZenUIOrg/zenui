@@ -1,12 +1,13 @@
 //! 圆角矩形几何原语：支持四角独立与椭圆半径、叠角等比缩减、
 //! 内盒半径扣减、阴影扩散半径调整与 `EvenOdd` 复合路径构造。
 
-#[cfg(feature = "gradients")]
+#[cfg(all(feature = "gpu", feature = "gradients"))]
 use vello_common::kurbo::Point as KurboPoint;
 use vello_common::kurbo::{BezPath, PathEl, Rect as KurboRect, RoundedRect, Shape};
+use zenui_style::BorderStyle;
 use zenui_style::cascade::{CornerShapeVal, CornerShapes, LengthPercentage};
 
-use crate::scene::{PaintVisuals, ResolvedStyle};
+use crate::scene::{PaintVisuals, ResolvedStyle, Visual};
 
 use super::superellipse::{
     append_superellipse_corner, clamp_opposite_corner_overlap, corner_inset_radius_factor,
@@ -205,6 +206,7 @@ impl CornerRadii {
     }
 
     /// 外轮廓外扩半径（遵循 CSS：直角仅在正偏移/外扩下保持直角，负偏移收缩后任一轴归零则整角直角）。
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn expand(self, delta: f64) -> Self {
         let adj_corner = |(rx, ry): (f64, f64), sh: CornerShapeVal| {
             let f = corner_inset_radius_factor(sh);
@@ -228,6 +230,7 @@ impl CornerRadii {
 
     /// 阴影扩散半径调整（CSS Backgrounds & Borders 3/4）：直角保持直角；外扩（`spread > 0`）
     /// 且 `0 < r < spread` 时按三次平滑增径，结合 `corner-shape` 法向缩减系数保持边厚一致。
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn adjust_for_shadow(self, spread: f64) -> Self {
         let adj_corner = |(rx, ry): (f64, f64), sh: CornerShapeVal| {
             let f = corner_inset_radius_factor(sh);
@@ -265,6 +268,7 @@ impl CornerRadii {
     }
 
     /// 若四角形状均为标准 `round` 且半径完全一致、均为正圆（`rx == ry`），返回统一半径；否则返回 `None`。
+    #[cfg_attr(not(any(feature = "gpu", feature = "effects")), allow(dead_code))]
     pub(crate) fn uniform_circular(self) -> Option<f64> {
         if !self.shapes.is_all_round() {
             return None;
@@ -281,10 +285,32 @@ impl CornerRadii {
     }
 }
 
+/// 解析四边有效边框宽度 `[top, right, bottom, left]`（ADR-0075 无隐式控件边框，默认 0px）。
+pub(crate) fn effective_border_widths(
+    _visual: Visual,
+    style: ResolvedStyle,
+    visuals: Option<&PaintVisuals>,
+) -> [f32; 4] {
+    if style.border_style() == BorderStyle::None && visuals.and_then(|v| v.border_styles).is_none()
+    {
+        return [0.0; 4];
+    }
+    let mut widths = style.border_widths().map(|w| w.unwrap_or(0.0).max(0.0));
+    if let Some(styles) = visuals.and_then(|v| v.border_styles) {
+        for i in 0..4 {
+            if styles[i].suppresses_border_width() {
+                widths[i] = 0.0;
+            }
+        }
+    }
+    widths
+}
+
 /// 构造四角独立椭圆圆角与 W3C `corner-shape` / `superellipse(K)` 路径。
 ///
 /// 四角等径正圆且全为 `round` 时沿用 `kurbo::RoundedRect::to_path(0.1)`，与既有渲染基线像素级对齐；
 /// 其余情形按四角独立椭圆半径与形状分别生成精确 `BezPath`（含 `bevel`/`squircle`/`square`/`scoop`/`notch`/一般超椭圆）。
+#[cfg_attr(not(any(feature = "gpu", feature = "effects")), allow(dead_code))]
 pub(crate) fn build_rounded_rect_path(rect: KurboRect, corners: CornerRadii) -> BezPath {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return BezPath::new();
@@ -361,6 +387,7 @@ pub(crate) fn build_rounded_rect_path(rect: KurboRect, corners: CornerRadii) -> 
 }
 
 /// 将 `src` 的全部路径元素追加到 `dst`，用于构造 `Fill::EvenOdd` 环形或挖空路径。
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn append_path(dst: &mut BezPath, src: &BezPath) {
     for el in src.elements() {
         match *el {
@@ -374,6 +401,7 @@ pub(crate) fn append_path(dst: &mut BezPath, src: &BezPath) {
 }
 
 /// 按 `[top, right, bottom, left]` 向内收缩矩形（保证宽/高不小于 0）。
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn inset_rect(
     rect: KurboRect,
     top: f64,
@@ -389,7 +417,7 @@ pub(crate) fn inset_rect(
 }
 
 /// 用过 `(cx, cy)`、法向 `(nx, ny)` 的半平面裁剪凸多边形（`keep_pos = true` 保留点积 `>= 0` 一侧）。
-#[cfg(feature = "gradients")]
+#[cfg(all(feature = "gpu", feature = "gradients"))]
 pub(super) fn clip_poly_by_halfplane(
     poly: &[(f64, f64)],
     cx: f64,
@@ -426,7 +454,7 @@ pub(super) fn clip_poly_by_halfplane(
     out
 }
 
-#[cfg(feature = "gradients")]
+#[cfg(all(feature = "gpu", feature = "gradients"))]
 pub(super) fn poly_area_and_centroid(poly: &[(f64, f64)]) -> (f64, KurboPoint) {
     if poly.len() < 3 {
         return (0.0, KurboPoint::ZERO);
@@ -444,7 +472,7 @@ pub(super) fn poly_area_and_centroid(poly: &[(f64, f64)]) -> (f64, KurboPoint) {
     (0.5 * area2.abs(), KurboPoint::new(sx / n, sy / n))
 }
 
-#[cfg(feature = "gradients")]
+#[cfg(all(feature = "gpu", feature = "gradients"))]
 pub(super) fn poly_to_bezpath(poly: &[(f64, f64)]) -> BezPath {
     let mut path = BezPath::new();
     if let Some(&first) = poly.first() {
@@ -457,7 +485,7 @@ pub(super) fn poly_to_bezpath(poly: &[(f64, f64)]) -> BezPath {
     path
 }
 
-#[cfg(feature = "gradients")]
+#[cfg(all(feature = "gpu", feature = "gradients"))]
 pub(super) fn poly_bbox(poly: &[(f64, f64)]) -> KurboRect {
     let mut x0 = f64::INFINITY;
     let mut y0 = f64::INFINITY;
@@ -476,7 +504,7 @@ pub(super) fn poly_bbox(poly: &[(f64, f64)]) -> KurboRect {
     }
 }
 
-#[cfg(feature = "gradients")]
+#[cfg(all(feature = "gpu", feature = "gradients"))]
 pub(super) fn rect_corners(r: KurboRect) -> [(f64, f64); 4] {
     [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
 }

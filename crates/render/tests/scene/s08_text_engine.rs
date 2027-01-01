@@ -616,6 +616,7 @@ fn s08_hyphens_none_manual_auto_and_custom_provider() {
 
     let auto_builtin = get(&s_builtin, "HyAutoBuiltin");
     assert_eq!(auto_builtin.resolved_style().hyphens(), HyphensVal::Auto);
+    #[cfg(feature = "hyphenation-en")]
     assert!(
         line_widths_of(&auto_builtin).len() >= 2,
         "built-in Liang engine must hyphenate 'internationalization' at 96px"

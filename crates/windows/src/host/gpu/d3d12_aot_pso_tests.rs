@@ -612,22 +612,55 @@ fn d3d12_loads_all_28_aot_shaders_32_psos_and_rejects_bypass_signature() {
     let root_sig = create_zenui_abi_root_signature(&device);
     let compute_root_sig = create_zenui_compute_root_signature(&device);
 
+    let has_shader = |name: &str| aot_shaders::ALL_SHADERS.iter().any(|s| s.name == name);
+    let has_dashed = has_shader("sdf_quad_dashed");
+    let has_shadows = has_shader("sdf_shadow_ring");
+    let has_effects = has_shader("filter_color");
+    let has_optical = has_shader("optical_material");
+    let has_slug = has_shader("slug_text");
+    let has_canvas = has_shader("canvas_cull");
+    // 校验 `zenui-windows` 自身开启的每个特性都确实转发到了 `zenui-render` 的 AOT 表，
+    // 同时允许 `--workspace` 特征统一时由同仓成员（如 `zenui-gallery`）额外启用超集特性。
+    assert!(!cfg!(feature = "dashed-borders") || has_dashed);
+    assert!(!cfg!(feature = "shadows") || has_shadows);
+    assert!(!cfg!(feature = "effects") || has_effects);
+    assert!(!cfg!(feature = "optical-material") || has_optical);
+    assert!(!cfg!(feature = "slug-text") || has_slug);
+    assert!(!cfg!(feature = "infinite-canvas") || has_canvas);
+
+    let expected_shaders = 13
+        + usize::from(has_dashed)
+        + usize::from(has_shadows) * 3
+        + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)
+        + usize::from(has_effects || has_shadows) * 2
+        + usize::from(has_effects) * 5
+        + usize::from(has_optical)
+        + usize::from(has_slug)
+        + usize::from(has_canvas);
+    assert_eq!(
+        aot_shaders::ALL_SHADERS.len(),
+        expected_shaders,
+        "unexpected embedded AOT shader count (has_optical={has_optical}, has_canvas={has_canvas}, has_gl10={})",
+        aot_shaders::HAS_SHADOW_BLUR_GL10
+    );
+
     let mut total_psos = 0usize;
     for shader in aot_shaders::ALL_SHADERS {
         total_psos += verify_shader_psos(&device, &root_sig, &compute_root_sig, shader);
     }
-    let expected_psos = 15
-        + usize::from(cfg!(feature = "dashed-borders"))
-        + usize::from(cfg!(feature = "shadows")) * 3
+    let expected_psos = 14
+        + usize::from(has_dashed)
+        + usize::from(has_shadows) * 3
         + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)
-        + usize::from(cfg!(any(feature = "effects", feature = "shadows"))) * 2
-        + usize::from(cfg!(feature = "effects")) * 5
-        + usize::from(cfg!(feature = "optical-material")) * 4
-        + usize::from(cfg!(feature = "slug-text"));
+        + usize::from(has_effects || has_shadows) * 2
+        + usize::from(has_effects) * 5
+        + usize::from(has_optical) * 4
+        + usize::from(has_slug)
+        + usize::from(has_canvas);
     assert_eq!(
         total_psos,
         expected_psos,
-        "expected {expected_psos} PSOs across {} embedded AOT shaders (has_gl10={})",
+        "expected {expected_psos} PSOs across {} embedded AOT shaders (has_optical={has_optical}, has_canvas={has_canvas}, has_gl10={})",
         aot_shaders::ALL_SHADERS.len(),
         aot_shaders::HAS_SHADOW_BLUR_GL10
     );

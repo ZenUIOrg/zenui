@@ -16,7 +16,6 @@ multiple-versions = "deny"
 wildcards = "allow"
 skip = [
     { crate = "syn@2.0.119", reason = "Proc-macro transitive deps pin syn 2 alongside syn 3" },
-    { crate = "miniz_oxide@0.8.9", reason = "Pulled by png 0.18.1; removed when bitmap-glyphs migrates to zune-png" },
     { crate = "hashbrown@0.16.1", reason = "Pulled by wgpu 30.0.2; removed when wgpu is retired" },
 ]
 

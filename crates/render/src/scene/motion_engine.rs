@@ -1266,7 +1266,7 @@ fn lookup_keyframe_with_builtins<'a>(
 }
 
 const BUILTIN_FALLBACK_KEYFRAMES_STATIC: zenui_style::cascade::static_ir::StaticSheet =
-    include!(concat!(env!("OUT_DIR"), "/builtin_fallback_keyframes.rs"));
+    include!("builtin_fallback_keyframes_gen.rs");
 
 fn builtin_fallback_keyframes() -> &'static BTreeMap<String, KeyframesDef> {
     static FALLBACK: OnceLock<BTreeMap<String, KeyframesDef>> = OnceLock::new();

@@ -39,12 +39,8 @@ use super::color_glyph::{
 use super::glyph_outline::{rasterize_lcd_spatial_tile, rasterize_tofu_mask_tile};
 use crate::icon::{IconElement, IconShape};
 
-#[path = "sdf_atlas_icon.rs"]
-mod icon;
-
-pub(crate) use icon::can_rasterize_compositor_icon;
-pub use icon::rasterize_compositor_icon_bgra;
-use icon::{
+pub use crate::icon::compositor_raster::rasterize_compositor_icon_bgra;
+use crate::icon::compositor_raster::{
     IconTileMetrics, blit_strips_to_plane, compute_icon_tile_metrics, rasterize_icon_to_plane,
 };
 

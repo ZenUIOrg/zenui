@@ -20,8 +20,10 @@ mod s08_tests;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "gpu")]
+pub(crate) use color::ColorGlyphCapabilities;
 pub use color::ColorGlyphFormat;
-pub(crate) use color::{ColorGlyphCapabilities, classify as classify_color_glyphs};
+pub(crate) use color::classify as classify_color_glyphs;
 pub use hyphen::HyphenationProvider;
 pub(crate) use shaped::{ShapedText, line_geometry, runs, runs_arc};
 pub(crate) use system_fonts::{DynamicSystemFontState, parley_font_families};

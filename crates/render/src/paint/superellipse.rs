@@ -251,6 +251,7 @@ pub(crate) fn point_in_corner_shape(s: f64, t: f64, shape: CornerShapeVal) -> bo
 /// - 返回 `Some(p)`（`p ∈ [1.0, 8.0]`）：凸超椭圆（`r > 4096` 时仅允许无相消解析幂次 `p ∈ {1, 2, 4}`）；
 /// - 返回 `None`：凹角（`K < 0`）、`p > 8` 或 `r > 4096` 的一般幂次，统一交由 Tier-1 `SparseStrips` 精确渲染。
 #[inline]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn tier0_corner_exponent(rx: f32, ry: f32, shape: CornerShapeVal) -> Option<f32> {
     if !(rx.is_finite() && ry.is_finite()) {
         return None;
@@ -277,6 +278,7 @@ pub(crate) fn tier0_corner_exponent(rx: f32, ry: f32, shape: CornerShapeVal) -> 
 /// 将 4 个角的凸超椭圆指数 `p`（`0.0` 或 `[1.0, 8.0]`）按 4.12 定点无损打包进 2 个 `u32`：
 /// `1.0` / `2.0` / `4.0` / `8.0` 全部比特精确编码（`p * 4096`），零 NaN 风险。
 #[inline]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn pack_corner_p_pair(p0: f32, p1: f32) -> u32 {
     let enc = |p: f32| -> u32 {
         if !p.is_finite() || p <= 0.0 {
@@ -290,6 +292,7 @@ pub(crate) fn pack_corner_p_pair(p0: f32, p1: f32) -> u32 {
 
 /// 解包由 [`pack_corner_p_pair`] 打包的两个超椭圆幂次（供 CPU 校验与离线测试复用）。
 #[inline]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn unpack_corner_p_pair(packed: u32) -> (f32, f32) {
     let hi = ((packed >> 16) & 0xffff) as f32 / 4096.0;
     let lo = (packed & 0xffff) as f32 / 4096.0;
@@ -540,6 +543,7 @@ pub(crate) fn append_superellipse_corner(
 /// 三次贝塞尔段序列（供虚线/点线中心线与不对称斜切描边宽共享）：
 /// - 零半径或退化盒返回空向量；
 /// - `round` / `scoop` 产出 4 段、`bevel`（及 `p <= 1.0001`）产出 1 段、`square` / `notch` 产出 2 段、其余有限超椭圆产出 20 段。
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn corner_shape_cubics(
     rect: KurboRect,
     corners: CornerRadii,

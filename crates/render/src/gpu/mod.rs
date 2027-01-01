@@ -27,6 +27,7 @@ mod filter_resources;
 mod filter_schedule;
 mod glyph_outline;
 mod half_float;
+#[cfg(feature = "infinite-canvas")]
 pub mod infinite_canvas;
 mod isolation_layer;
 #[cfg(feature = "effects")]
@@ -37,7 +38,6 @@ mod native_vector_engine;
 #[cfg(feature = "optical-material")]
 mod optical_material;
 mod output_pass;
-mod palette;
 mod persistent;
 mod scroll_blit;
 pub(crate) mod sdf_atlas;
@@ -73,10 +73,12 @@ pub use optical_material::{
     build_phase_locked_pyramid, kawase_level_plan, optical_safe_gutter_px,
 };
 pub use output_pass::OutputPassParams;
-pub use palette::RenderPalette;
 pub use persistent::PersistentTarget;
 pub use sdf_atlas::rasterize_compositor_icon_bgra;
 pub(crate) use sdf_planner::HybridVelloAction;
+
+pub use crate::palette::RenderPalette;
+pub(crate) use crate::palette::resolve_color;
 
 /// 当前目标平台默认原生 GPU 后端类型（Windows 为 `zenui-dx12`，非 Windows 过渡期为 `WgpuBackend`）。
 #[cfg(windows)]
@@ -121,7 +123,6 @@ use zenui_gpu::{
     RectU32, RenderDevice, SurfaceLease, TargetOpacityClass, TextureFormat as GpuTextureFormat,
     TextureId, TextureViewId,
 };
-use zenui_style::Color;
 pub use zenui_style::theme::HighContrastColors;
 
 use crate::paint::PaintFrame;
@@ -1313,7 +1314,7 @@ impl GpuRenderer {
                 self.scroll_frame_seq = self.scroll_frame_seq.saturating_add(1);
                 self.scroll_tile_ring
                     .record_blit(&op, self.scroll_frame_seq);
-                persistent.set_last_encoded_rects(vec![op.present_damage_phys()]);
+                persistent.set_last_encoded_rects(vec![op.present_damage_phys().into()]);
                 persistent.set_pending_frame_pure_sdf(full_pure);
                 stats.set_glyph_fallbacks(glyph_fallbacks);
                 stats.set_ops_encoded(ops_encoded, true);
@@ -1512,27 +1513,5 @@ impl GpuRenderer {
     /// 为这一帧绘制到的图像准备纹理与外部租约。
     fn sync_image_textures(&mut self, frame: &PaintFrame) -> Result<(), RenderError> {
         self.images.sync_frame(&self.backend, frame)
-    }
-}
-
-/// 场景解析后的颜色字面值到 RGBA 字节。
-///
-/// 场景在样式解析时已把 class token 与 inline [`Color::Token`] 都展开为
-/// [`Color::Literal`]；绘制不再按调色板分派语义角色。
-///
-/// # Panics
-///
-/// 未解析的颜色 token 到达绘制说明场景样式解析被绕过，是内部不变量错误。
-pub(crate) fn resolve_color(color: Color) -> [u8; 4] {
-    match color {
-        Color::Literal(rgba) => rgba,
-        Color::Token(token) => {
-            unreachable!("scene style resolution expands color tokens before paint: {token:?}")
-        }
-        Color::TokenAlpha(token, percent) => {
-            unreachable!(
-                "scene style resolution expands alpha color tokens before paint: {token:?}/{percent}"
-            )
-        }
     }
 }

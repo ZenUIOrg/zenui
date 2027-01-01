@@ -16,7 +16,7 @@ zenui = { workspace = true, features = ["dynamic-class", "sdk-all"] }
 zenui-windows.workspace = true
 
 [dev-dependencies]
-zenui-test.workspace = true
+zenui-test = { workspace = true, features = ["standard"] }
 
 [lints]
 workspace = true

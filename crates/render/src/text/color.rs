@@ -89,11 +89,13 @@ pub(crate) enum BitmapGlyphKind {
 /// 不能直接绘制 `Pixmap`；因此绘制层需要知道某个字形是否会走到 PNG 位图，
 /// 以及没有 PNG 时是否有可见轮廓。分类本身来自 skrifa 的表读取，不改变
 /// 整形、caret 或辅助功能偏移。
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) struct ColorGlyphCapabilities<'a> {
     font: FontRef<'a>,
     size: f32,
 }
 
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 impl<'a> ColorGlyphCapabilities<'a> {
     /// 为 run 的字体与字号建立能力视图；无法解析的字体返回 `None`，由绘制层
     /// 按普通字形处理。
@@ -157,8 +159,10 @@ impl<'a> ColorGlyphCapabilities<'a> {
 
 /// glifo 的字形图集默认只缓存不超过 128 ppem 的字形；超过后位图分支会
 /// 直接走 Vello GPU 不支持的 `Pixmap` 图像源。
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 const ATLAS_MAX_FONT_SIZE: f32 = 128.0;
 
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 #[derive(Default)]
 struct InkPen {
     commands: usize,

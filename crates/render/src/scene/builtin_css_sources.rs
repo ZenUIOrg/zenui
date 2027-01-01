@@ -1,7 +1,7 @@
 // 框架内置默认样式表与内建回退 `@keyframes` 的唯一 CSS 源文本。
 //
-// 本文件同时被 `crates/render/build.rs`（以 `CapabilityMatrix::CURRENT` 编译并生成
-// `$OUT_DIR/*.rs` `StaticSheet`（`ZCT1`）静态表，供运行期零解析水合）与单元测试（核对预编译表与现场解析等价）包含，
+// 本文件同时被 `xtask generate-render`（以 `CapabilityMatrix::CURRENT` 离线预编译并生成
+// `*_gen.rs` `StaticSheet` 静态表，供运行期零解析水合）与单元测试（核对预编译表与现场解析等价）包含，
 // 保证零离线漂移且运行期不链接 `zenui-css-parse`。
 
 /// `Origin::Base`：UA 默认与 Tailwind preflight 子集（ADR-0075）。
@@ -70,7 +70,7 @@ image {\
 }";
 
 /// 框架内置 10 组标准 `@keyframes` 回退定义（严格在 `CapabilityMatrix::CURRENT` 下编译）。
-#[cfg_attr(not(feature = "motion"), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) const BUILTIN_FALLBACK_KEYFRAMES_CSS: &str = "\
 @keyframes spin { to { transform: rotate(360deg); } } \
 @keyframes ping { 75%, 100% { transform: scale(2); opacity: 0; } } \

@@ -93,34 +93,42 @@ pub use native_visual_plan::{
     VisualTransform2d, evaluate_spin_angle_at_clock,
 };
 pub use overlay::{AnchorVisibility, PlacementArrow, ResolvedPlacement};
+#[cfg(feature = "gpu")]
+pub(crate) use paint_record::SelectionPaintMode;
 pub use paint_record::{Decoration, DecorationKind, PositionedGlyph, TextRun, Visual};
 pub(crate) use paint_record::{
     DisplayItem, DisplayItemKey, DisplayList, DisplayPayload, EffectSpan, ElementPart, PagedItems,
-    PaintChunk, PaintElement, SelectionPaintMode, empty_text_runs_arc,
+    PaintChunk, PaintElement, empty_text_runs_arc,
 };
-pub(crate) use paint_visuals::{DynamicColorOverride, IconPaint, PaintVisuals};
+#[cfg(feature = "gpu")]
+pub(crate) use paint_visuals::DynamicColorOverride;
+pub(crate) use paint_visuals::{IconPaint, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
-#[cfg(feature = "effects")]
+#[cfg(all(feature = "effects", feature = "gpu"))]
 pub(crate) use property_tree::MaskEffectData;
-pub(crate) use property_tree::{
-    ClipId, ClipShape, ClipTree, EffectGroupKey, EffectId, PropertyTrees, TransformId,
-    TransformTree,
-};
-pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
+pub(crate) use property_tree::{ClipId, ClipShape, EffectId, PropertyTrees, TransformId};
+#[cfg(feature = "gpu")]
+pub(crate) use property_tree::{ClipTree, EffectGroupKey, TransformTree};
+pub(crate) use pseudo::PaintKey;
+#[cfg(feature = "gpu")]
+pub(crate) use pseudo::{PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};
 pub use scroll::{ScrollAxis, ScrollContainer, ScrollOffset};
 pub(crate) use scroll_decouple::plan_tier1s_scroll_decouple;
 pub use scroll_decouple::{
-    DEFAULT_SCROLL_TILE_RING_MAX_BYTES, DEFAULT_SCROLL_TILE_SIZE_PX, ScrollBlitOp,
+    DEFAULT_SCROLL_TILE_RING_MAX_BYTES, DEFAULT_SCROLL_TILE_SIZE_PX, RectU32, ScrollBlitOp,
     ScrollDecoupleRejection, ScrollTileCoord, ScrollTileRing, ScrollTileRingStats,
 };
+#[cfg(feature = "gpu")]
 pub(crate) use scroll_snap::scrollbar_gutter_insets;
 pub use scroll_snap::{ScrollSnapTarget, SmoothScrollTracker, SnapScrollKind};
 pub use stacking::SceneLayer;
 pub use style::{PaintTransition, ResolvedStyle, Shadow};
+#[cfg(feature = "gpu")]
 pub(crate) use style_interp::{
     VisualLineIndex, effective_decoration_flags, resolve_decoration_thickness,
 };
+#[cfg(feature = "gpu")]
 pub(crate) use text_decoration::{
     SelectionDecorationPlan, decoration_kind_flag, decoration_paint_margins,
     double_decoration_metrics, estimate_decoration_baseline, propagated_decoration_flags,
@@ -146,9 +154,9 @@ use zenui_style::cascade::PointerEventsVal;
 use zenui_style::{Cursor, Direction};
 
 use crate::assets::{TextAssetError, TextAssets};
-use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Point, Rect, Viewport};
 use crate::paint::Scrollbar;
+use crate::palette::RenderPalette;
 use crate::text::{CharRange, TextShaper};
 
 use self::motion::Motion;

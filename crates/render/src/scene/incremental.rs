@@ -18,10 +18,10 @@ use zenui_style::cascade::PointerEventsVal;
 use zenui_style::{Cursor, Direction, Overflow};
 
 use crate::SceneError;
-use crate::gpu::RenderPalette;
 use crate::icon::IconElement;
 use crate::image::ImageElement;
 use crate::layout::geometry::{Point, Rect, Viewport};
+use crate::palette::RenderPalette;
 use crate::text::TextShaper;
 
 use super::clip_path::{
@@ -56,11 +56,12 @@ impl SceneCache {
         env: &SceneEnv,
         paths: &InteractionPaths,
     ) -> Result<Scene, SceneError> {
-        let palette = crate::gpu::RenderPalette::from_theme(env.theme()).map_err(|missing| {
-            SceneError::MissingThemeToken {
-                token: missing.token(),
-            }
-        })?;
+        let palette =
+            crate::palette::RenderPalette::from_theme(env.theme()).map_err(|missing| {
+                SceneError::MissingThemeToken {
+                    token: missing.token(),
+                }
+            })?;
         let stats = self.build_layout(snapshot, delta, viewport, env, paths)?;
         let mut layout = self.layout.take().expect("a layout state after building");
         let (conditional_nodes, conditional_styles) = layout.resolve_size_conditions(

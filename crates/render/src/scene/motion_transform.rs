@@ -274,6 +274,7 @@ impl PaintMatrix {
     }
 
     /// 转为 `kurbo::Affine`（逻辑坐标系）。
+    #[cfg_attr(not(any(feature = "gpu", feature = "effects")), allow(dead_code))]
     pub(crate) fn to_kurbo(self) -> vello_common::kurbo::Affine {
         vello_common::kurbo::Affine::new([
             f64::from(self.a),

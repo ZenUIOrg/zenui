@@ -14,8 +14,8 @@ use zenui_style::cascade::{
     TextDecorationThicknessVal,
 };
 
-use crate::gpu::RenderPalette;
 use crate::layout::geometry::{Point, Rect};
+use crate::palette::RenderPalette;
 use crate::text::{CharRange, ShapedText, TextShaper, TextStyle, line_geometry};
 
 use super::paint_record::{DecorationKind, TextRun};
@@ -240,6 +240,7 @@ pub(crate) struct PropagatedDecorationColor {
 
 impl PropagatedDecorationColor {
     /// 按声明祖先的文本前景色上下文解析最终 RGBA8 颜色（与 `paint::text_paint` 保持单源一致）。
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn resolve(
         &self,
         palette: RenderPalette,
@@ -297,6 +298,7 @@ pub(crate) struct SelectionDecorationPlan {
     pub(crate) restyle_propagated_flags: TextDecorationLineFlags,
 }
 
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 fn flags_is_empty(f: TextDecorationLineFlags) -> bool {
     f == TextDecorationLineFlags::NONE
 }
@@ -338,6 +340,7 @@ impl SelectionDecorationPlan {
         restyle_propagated_flags: TextDecorationLineFlags::NONE,
     };
 
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         flags_is_empty(self.own_cutout_flags)
             && flags_is_empty(self.propagated_cutout_flags)

@@ -9,14 +9,15 @@ use vello_common::kurbo::{
     Point as KurboPoint, Rect as KurboRect, Stroke,
 };
 use vello_common::peniko::Fill;
-use zenui_style::BorderStyle;
 use zenui_style::cascade::BorderStyleVal;
 
-use crate::gpu::{RenderPalette, resolve_color};
+use crate::palette::{RenderPalette, resolve_color};
 use crate::scene::{PaintVisuals, ResolvedStyle, Visual};
 
 use super::scale::SUBPIXEL_REPEAT_THRESHOLD;
-use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
+use super::shape::{
+    CornerRadii, append_path, build_rounded_rect_path, effective_border_widths, inset_rect,
+};
 use super::sink::PaintSink;
 use super::{PaintScale, color};
 
@@ -29,27 +30,6 @@ pub(super) fn dotted_stroke_params(w: f64) -> ([f64; 2], f64, f32) {
     let period = 0.01 + gap;
     let duty = ((0.01 + std::f64::consts::FRAC_PI_4 * w) / period).clamp(0.0, 1.0) as f32;
     ([0.01, gap], period, duty)
-}
-
-/// 解析四边有效边框宽度 `[top, right, bottom, left]`（ADR-0075 无隐式控件边框，默认 0px）。
-pub(crate) fn effective_border_widths(
-    _visual: Visual,
-    style: ResolvedStyle,
-    visuals: Option<&PaintVisuals>,
-) -> [f32; 4] {
-    if style.border_style() == BorderStyle::None && visuals.and_then(|v| v.border_styles).is_none()
-    {
-        return [0.0; 4];
-    }
-    let mut widths = style.border_widths().map(|w| w.unwrap_or(0.0).max(0.0));
-    if let Some(styles) = visuals.and_then(|v| v.border_styles) {
-        for i in 0..4 {
-            if styles[i].suppresses_border_width() {
-                widths[i] = 0.0;
-            }
-        }
-    }
-    widths
 }
 
 /// 绘制元素边框：四边等宽同色实线走单次 `EvenOdd` 环带快路径，其余走逐边斜切扇区裁剪。
@@ -651,6 +631,7 @@ fn paint_styled_ring<S: PaintSink>(
                     // 闭合均匀 `Dashed` 边框全面走双轨直接环切片（单次 `Fill::NonZero`，零 `ring_clip`、零 `pad`、零二次抗锯齿）：
                     // - 含凹角或内盒叠角越界（`needs_outer_clip`）走 Tier-1B 精确扫描带布尔 + 测地切片；
                     // - 其余全凸无越界环走 Tier-1A 凸外法向锥直接切片（Steiner 弧长与 Tier-0 GPU 误差 <= 1 LSB）。
+                    #[cfg(feature = "dashed-borders")]
                     if bs == BorderStyleVal::Dashed && is_closed {
                         if outer_clamped.shapes.has_concave() || needs_outer_clip {
                             border_dash_universal::paint_uniform_dashed_universal(
@@ -871,8 +852,10 @@ fn compute_side_dash_stroke_width(
     stroke_w
 }
 
+#[cfg(feature = "dashed-borders")]
 #[path = "border_dash_convex.rs"]
 mod border_dash_convex;
+#[cfg(feature = "dashed-borders")]
 #[path = "border_dash_universal.rs"]
 mod border_dash_universal;
 

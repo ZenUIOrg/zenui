@@ -10,7 +10,7 @@ rust-version.workspace = true
 description = "Win32 host with a DX12 surface for ZenUI presentation snapshots"
 
 [features]
-default = ["standard", "optical-material"]
+default = ["standard"]
 # 引擎内容预设（均保持 `zenui-render/system-fonts` 关闭以维持零静态 `dwrite.dll` 导入）。
 minimal = ["zenui-render/minimal"]
 standard = [
@@ -24,6 +24,7 @@ standard = [
     "slug-text",
     "bitmap-glyphs",
     "builtin-icons",
+    "hyphenation-en",
 ]
 full = ["standard", "optical-material", "complex-scripts"]
 # 原子内容能力转发开关。
@@ -35,9 +36,11 @@ shadows = ["zenui-render/shadows"]
 effects = ["gradients", "zenui-render/effects"]
 css-attr = ["zenui-render/css-attr"]
 optical-material = ["zenui-render/optical-material"]
+infinite-canvas = ["zenui-render/infinite-canvas"]
 slug-text = ["zenui-render/slug-text"]
 bitmap-glyphs = ["zenui-render/bitmap-glyphs"]
 builtin-icons = ["zenui-render/builtin-icons"]
+hyphenation-en = ["zenui-render/hyphenation-en"]
 # 转发 `zenui-render/complex-scripts` 复杂文字整形与内置词典分词能力（默认关闭）。
 complex-scripts = ["zenui-render/complex-scripts"]
 # 转发 `zenui-render/shadow-blur-gl10` 纯 GL10 阴影回退着色器（默认关闭，仅用于等价测试）。
@@ -57,6 +60,7 @@ zenui-dx12.workspace = true
 zenui-gpu.workspace = true
 zenui-host.workspace = true
 zenui-presentation.workspace = true
+zenui-render = { workspace = true, features = ["gpu"] }
 zenui-runtime.workspace = true
 # 宿主按外观与系统高对比度采样选择 class token 的主题取值集合。
 zenui-style.workspace = true

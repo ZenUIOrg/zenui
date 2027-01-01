@@ -130,6 +130,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         "zenui-platform-tests",
         &["zenui", "zenui-demo", "zenui-windows"],
     ),
+    ("zenui-sdk-tests", &[]),
     (
         "zenui-test-support",
         &[
@@ -140,7 +141,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("zenui-cli", &["zenui-css", "zenui-style", "zenui-tailwind"]),
-    ("xtask", &["zenui-cli", "zenui-gpu"]),
+    ("xtask", &["zenui-cli", "zenui-gpu", "zenui-style"]),
 ];
 
 /// 独立 DX12 后端 `zenui-dx12` 允许启用的最小 `windows` crate 特性白名单（ADR-0095）。
@@ -208,6 +209,7 @@ const RANKS: &[(&str, u8)] = &[
     ("zenui-gallery", 8),
     ("zenui-perf", 8),
     ("zenui-platform-tests", 8),
+    ("zenui-sdk-tests", 8),
     ("zenui-test-support", 8),
     ("xtask", 8),
 ];
@@ -241,7 +243,6 @@ const DEV_EXCEPTIONS: &[(&str, &str)] = &[
     ("zenui-render", "zenui"),
     ("zenui-render", "zenui-demo"),
     ("zenui-render", "zenui-test-support"),
-    ("zenui-test", "zenui-demo"),
     ("zenui-windows", "zenui-demo"),
     ("zenui-windows", "zenui-test-support"),
 ];

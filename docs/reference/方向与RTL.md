@@ -110,9 +110,9 @@ assert_eq!(
 - `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 Tailwind `rtl:-scale-x-100` 的代表性方向性图标（`chevron-left`、`chevron-right`、`arrow-right`、`panel-left`）翻转放置/变换与像素，未标记图标不镜像。
 - `crates/render/tests/scene/images.rs`：`object-start`/`object-end` 在 LTR/RTL 中落到相反物理边，`object-left`/`object-right` 不翻转。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
-- `crates/test/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
-- `crates/test/tests/test_host/sheet.rs` 与 `crates/render/tests/scene/motion.rs`：Sheet/Drawer 的逻辑边贴靠与 `slide-from` 滑动方向在 LTR/RTL 下解析到相反物理侧。
-- `crates/test/tests/test_host/popover_toast.rs`：右侧 popover 的箭头在 RTL 下仍贴物理左缘；`BottomRight` toast 在 RTL 下仍落在物理右下角。
+- `crates/sdk-tests/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
+- `crates/sdk-tests/tests/test_host/sheet.rs` 与 `crates/render/tests/scene/motion.rs`：Sheet/Drawer 的逻辑边贴靠与 `slide-from` 滑动方向在 LTR/RTL 下解析到相反物理侧。
+- `crates/sdk-tests/tests/test_host/popover_toast.rs`：右侧 popover 的箭头在 RTL 下仍贴物理左缘；`BottomRight` toast 在 RTL 下仍落在物理右下角。
 - `crates/zenui/tests/ui/tree.rs`：`TreeOptions::direction(Rtl)` 交换左右键的展开/收起语义。
 - `crates/zenui/tests/ui/navigation/`、`selection_controls.rs` 与 `slider.rs`：tabs/segmented/toolbar/menu/radio/slider 的方向键矩阵与管理顺序。
 - `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。
@@ -120,7 +120,7 @@ assert_eq!(
 
 ```sh,run
 cargo test -p zenui-render --test scene --locked
-cargo test -p zenui-test --test test_host --locked
+cargo test -p zenui-sdk-tests --test test_host --locked
 cargo run -p zenui-render --example rtl_gallery --locked
 cargo run -p zenui-render --example icon_gallery --locked
 ```

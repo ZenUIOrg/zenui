@@ -133,7 +133,7 @@ pub(super) fn emit(
     paths: &InteractionPaths,
     shaper: &mut TextShaper,
     stats: LayoutStats,
-    palette: crate::gpu::RenderPalette,
+    palette: crate::palette::RenderPalette,
 ) -> Result<super::incremental::FullEmitOutput, SceneError> {
     let bases = super::scroll::hoisted_bases(layout)?;
     // 滚动计划只读页面布局；intrinsic overlay 子树与页面根断开，稍后按

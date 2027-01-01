@@ -32,6 +32,8 @@ use zenui_gpu::{
 #[path = "sdf_pipeline_builders.rs"]
 mod builders;
 
+#[cfg(feature = "infinite-canvas")]
+pub(super) use self::builders::create_quad_pipeline_with_depth;
 use self::builders::{
     LAYER_BLIT_STRIDE, SHADOW_STRIDE, pack_layer_blit, pack_quad, pack_shadow,
     upload_instance_buffer,
@@ -39,8 +41,7 @@ use self::builders::{
 pub(super) use self::builders::{
     QUAD_STRIDE, SPRITE_ATTRS, SPRITE_STRIDE, SdfPipelineBuildCtx, SdfPipelineKind,
     build_sdf_pipelines_batch, collect_missing_sdf_pipelines, create_clear_pipeline,
-    create_quad_pipeline_with_depth, linearize_srgb_rgb_in_place, pack_sprite,
-    premul_clear_color_for_format, rgba_to_target_f32,
+    linearize_srgb_rgb_in_place, pack_sprite, premul_clear_color_for_format, rgba_to_target_f32,
 };
 
 use super::PlatformDevice;

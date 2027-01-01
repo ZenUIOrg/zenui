@@ -4,9 +4,6 @@
 //! 直接上传至 [`super::atlas_pool::ShelfLruAtlasPool`]，绝不维护全图集 CPU 镜像。
 
 #[cfg(feature = "bitmap-glyphs")]
-use std::io::Cursor;
-
-#[cfg(feature = "bitmap-glyphs")]
 use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapGlyph, Origin};
 use skrifa::instance::Size;
 #[cfg(feature = "bitmap-glyphs")]
@@ -186,39 +183,34 @@ fn compute_bitmap_dest_bounds(
     Some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
 }
 
-/// 将 PNG 字节解码为行紧凑预乘 RGBA8（自动展开调色板/灰度/RGB/`tRNS` 并将 16-bit 降至 8-bit）。
+/// 将 PNG 字节解码为行紧凑预乘 RGBA8（自动展开调色板/灰度/RGB/`tRNS`/Adam7 并将 16-bit 降至 8-bit）。
 #[cfg(feature = "bitmap-glyphs")]
 fn decode_png_premul_rgba8(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let info = reader.info();
-    if info.width == 0
-        || info.height == 0
-        || info.width > MAX_DECODED_PNG_DIM
-        || info.height > MAX_DECODED_PNG_DIM
-    {
+    use zune_png::PngDecoder;
+    use zune_png::zune_core::bytestream::ZCursor;
+    use zune_png::zune_core::colorspace::ColorSpace;
+    use zune_png::zune_core::options::DecoderOptions;
+
+    let options = DecoderOptions::default()
+        .png_set_strip_to_8bit(true)
+        .png_set_add_alpha_channel(true)
+        .set_max_width(MAX_DECODED_PNG_DIM as usize)
+        .set_max_height(MAX_DECODED_PNG_DIM as usize);
+    let mut decoder = PngDecoder::new_with_options(ZCursor::new(png_bytes), options);
+    decoder.decode_headers().ok()?;
+    let (w_usize, h_usize) = decoder.dimensions()?;
+    let w = u32::try_from(w_usize).ok()?;
+    let h = u32::try_from(h_usize).ok()?;
+    if w == 0 || h == 0 || w > MAX_DECODED_PNG_DIM || h > MAX_DECODED_PNG_DIM {
         return None;
     }
-    let out_len = reader.output_buffer_size()?;
-    let mut buf = vec![0_u8; out_len];
-    let frame = reader.next_frame(&mut buf).ok()?;
-    let w = frame.width;
-    let h = frame.height;
-    if frame.bit_depth != png::BitDepth::Eight
-        || w == 0
-        || h == 0
-        || w > MAX_DECODED_PNG_DIM
-        || h > MAX_DECODED_PNG_DIM
-    {
-        return None;
-    }
-    let src = &buf[..frame.buffer_size()];
-    let pixel_count = (w as usize).checked_mul(h as usize)?;
+    let colorspace = decoder.colorspace()?;
+    let src = decoder.decode_raw().ok()?;
+    let pixel_count = w_usize.checked_mul(h_usize)?;
     let mut rgba = vec![0_u8; pixel_count.checked_mul(4)?];
 
-    match frame.color_type {
-        png::ColorType::Rgba => {
+    match colorspace {
+        ColorSpace::RGBA => {
             if src.len() < pixel_count * 4 {
                 return None;
             }
@@ -231,20 +223,7 @@ fn decode_png_premul_rgba8(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 rgba[s + 3] = a;
             }
         }
-        png::ColorType::Rgb => {
-            if src.len() < pixel_count * 3 {
-                return None;
-            }
-            for i in 0..pixel_count {
-                let s = i * 3;
-                let d = i * 4;
-                rgba[d] = src[s];
-                rgba[d + 1] = src[s + 1];
-                rgba[d + 2] = src[s + 2];
-                rgba[d + 3] = 255;
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
+        ColorSpace::LumaA => {
             if src.len() < pixel_count * 2 {
                 return None;
             }
@@ -259,19 +238,7 @@ fn decode_png_premul_rgba8(png_bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 rgba[d + 3] = a;
             }
         }
-        png::ColorType::Grayscale => {
-            if src.len() < pixel_count {
-                return None;
-            }
-            for (i, &g) in src.iter().enumerate().take(pixel_count) {
-                let d = i * 4;
-                rgba[d] = g;
-                rgba[d + 1] = g;
-                rgba[d + 2] = g;
-                rgba[d + 3] = 255;
-            }
-        }
-        png::ColorType::Indexed => return None,
+        _ => return None,
     }
     Some((w, h, rgba))
 }
@@ -421,5 +388,119 @@ mod tests {
             ),
             "PNG strikes > 128 ppem must trigger explicit tofu fallback"
         );
+    }
+
+    #[cfg(feature = "bitmap-glyphs")]
+    #[test]
+    fn zune_png_decodes_16bit_palette_trns_luma_adam7_and_rejects_oversized() {
+        use zune_png::PngEncoder;
+        use zune_png::zune_core::bit_depth::BitDepth;
+        use zune_png::zune_core::colorspace::ColorSpace;
+        use zune_png::zune_core::options::EncoderOptions;
+
+        fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &b in kind.iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        }
+
+        fn zlib_stored(bytes: &[u8]) -> Vec<u8> {
+            let (mut a, mut b) = (1_u32, 0_u32);
+            for &byte in bytes {
+                a = (a + u32::from(byte)) % 65_521;
+                b = (b + a) % 65_521;
+            }
+            let mut out = vec![0x78, 0x01, 0x01];
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(!(bytes.len() as u16)).to_le_bytes());
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+            out
+        }
+
+        // 1. 16-bit RGBA (big-endian): [0xFF00, 0x0000, 0x8000, 0x8000] -> stripped 8-bit [255, 0, 128, 128] -> premul [128, 0, 64, 128].
+        let px16: [u8; 8] = [0xFF, 0x00, 0x00, 0x00, 0x80, 0x00, 0x80, 0x00];
+        let mut png16 = Vec::new();
+        PngEncoder::new(
+            &px16,
+            EncoderOptions::new(1, 1, ColorSpace::RGBA, BitDepth::Sixteen),
+        )
+        .encode(&mut png16)
+        .expect("encode 16-bit rgba");
+        let (w, h, rgba16) = decode_png_premul_rgba8(&png16).expect("decode 16-bit");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba16, vec![128, 0, 64, 128]);
+
+        // 2. Indexed palette + tRNS (2x1): idx 0 = red @ alpha 128, idx 1 = green @ default alpha 255.
+        let mut pal = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut pal, b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 1, 8, 3, 0, 0, 0]);
+        png_chunk(&mut pal, b"PLTE", &[255, 0, 0, 0, 255, 0]);
+        png_chunk(&mut pal, b"tRNS", &[128]);
+        png_chunk(&mut pal, b"IDAT", &zlib_stored(&[0, 0, 1]));
+        png_chunk(&mut pal, b"IEND", &[]);
+        let (w, h, pal_rgba) = decode_png_premul_rgba8(&pal).expect("decode palette+tRNS");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(pal_rgba, vec![128, 0, 0, 128, 0, 255, 0, 255]);
+
+        // 3. Grayscale + alpha (1x1): gray=200, alpha=128 -> premul [100, 100, 100, 128].
+        let mut gray = Vec::new();
+        PngEncoder::new(
+            &[200_u8, 128_u8],
+            EncoderOptions::new(1, 1, ColorSpace::LumaA, BitDepth::Eight),
+        )
+        .encode(&mut gray)
+        .expect("encode lumaA");
+        let (_, _, gray_rgba) = decode_png_premul_rgba8(&gray).expect("decode lumaA");
+        assert_eq!(gray_rgba, vec![100, 100, 100, 128]);
+
+        // 4. Adam7 interlaced 2x2 RGB:
+        //    Pass 1 (1x1): (0,0) = [10, 20, 30]
+        //    Pass 5 (1x1): (0,1) = [40, 50, 60] -> row 1? Wait: Adam7 pass 1=(0,0), pass 6=(1,0)+(1,1), pass 7=(0,1)
+        //    In 2x2: Pass 1 (x=0,y=0), Pass 2/3/4/5 empty (stride 8/4/2), Pass 6 (x=1,y=0) -> wait:
+        //    Pass 6: x_start=1, x_step=2, y_start=0, y_step=2 -> (1,0)
+        //    Pass 7: x_start=0, x_step=1, y_start=1, y_step=2 -> (0,1), (1,1)
+        let mut adam7 = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(
+            &mut adam7,
+            b"IHDR",
+            &[0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 1],
+        );
+        let raw_a7 = [
+            0, 10, 20, 30, // pass 1: (0, 0)
+            0, 40, 50, 60, // pass 6: (1, 0)
+            0, 70, 80, 90, 100, 110, 120, // pass 7: (0, 1), (1, 1)
+        ];
+        png_chunk(&mut adam7, b"IDAT", &zlib_stored(&raw_a7));
+        png_chunk(&mut adam7, b"IEND", &[]);
+        let (w, h, a7_rgba) = decode_png_premul_rgba8(&adam7).expect("decode adam7");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            a7_rgba,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255
+            ]
+        );
+
+        // 5. Oversized (> MAX_DECODED_PNG_DIM = 1024) header-only bomb rejected before body decode.
+        let mut bomb = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(MAX_DECODED_PNG_DIM + 1).to_be_bytes());
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png_chunk(&mut bomb, b"IHDR", &ihdr);
+        png_chunk(&mut bomb, b"IEND", &[]);
+        assert!(decode_png_premul_rgba8(&bomb).is_none());
     }
 }

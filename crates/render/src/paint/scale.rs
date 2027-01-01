@@ -24,7 +24,7 @@ impl PaintScale {
         lin: [1.0, 0.0, 0.0, 1.0],
     };
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "dashed-borders", feature = "gradients")))]
     pub(super) const fn uniform(s: f64) -> Self {
         Self {
             lin: [s, 0.0, 0.0, s],

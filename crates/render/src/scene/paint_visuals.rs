@@ -94,6 +94,7 @@ pub(crate) enum DynamicColorOverride {
 }
 
 impl DynamicColorOverride {
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn resolve_with_current(
         &self,
         current_color: [u8; 4],

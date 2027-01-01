@@ -336,14 +336,51 @@ fn write_sfnt_tables(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
 }
 
 fn encode_rgba_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut buf, w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().expect("png header");
-        writer.write_image_data(rgba).expect("png data");
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &b in kind.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
     }
+
+    assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    let mut raw = Vec::with_capacity(rgba.len() + h as usize);
+    for row in rgba.chunks_exact((w as usize) * 4) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    assert!(raw.len() <= 65_535, "single stored-DEFLATE block");
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 11);
+    zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+    zlib.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    zlib.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut buf = b"\x89PNG\r\n\x1a\n".to_vec();
+    push_chunk(&mut buf, b"IHDR", &ihdr);
+    push_chunk(&mut buf, b"IDAT", &zlib);
+    push_chunk(&mut buf, b"IEND", &[]);
     buf
 }
 

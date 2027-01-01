@@ -1,16 +1,15 @@
 //! ADR-0075 框架内置默认样式表：`Origin::Base` preflight 与 `Origin::Components` 控件固有基底。
 //!
-//! 两张表在构建期由 `crates/render/build.rs` 经 [`zenui_style::cascade::CapabilityMatrix::CURRENT`] 预编译为确定性
-//! 类型化静态级联 IR（`StaticSheet`），首次级联求值时通过 [`OnceLock`] 零解析水合并长期驻留，帧路径零字符串解析；
+//! 两张表由 `xtask generate-render` 离线经 [`zenui_style::cascade::CapabilityMatrix::CURRENT`] 预编译为确定性
+//! 类型化静态级联 IR（`StaticSheet`）入库，首次级联求值时通过 [`OnceLock`] 零解析水合并长期驻留，帧路径零字符串解析；
 //! 所有规则处于 `Base` / `Components` 底部，可被任意作者 `css!`、工具类或内联声明按标准级联覆盖。
 
 use std::sync::OnceLock;
 
 use zenui_style::cascade::{CompiledSheet, static_ir::StaticSheet};
 
-const PREFLIGHT_BASE_STATIC: StaticSheet = include!(concat!(env!("OUT_DIR"), "/preflight_base.rs"));
-const INTRINSIC_COMPONENTS_STATIC: StaticSheet =
-    include!(concat!(env!("OUT_DIR"), "/intrinsic_components.rs"));
+const PREFLIGHT_BASE_STATIC: StaticSheet = include!("preflight_base_gen.rs");
+const INTRINSIC_COMPONENTS_STATIC: StaticSheet = include!("intrinsic_components_gen.rs");
 
 /// 返回内置 `Origin::Base` preflight 已编译样式表。
 pub(super) fn preflight_base_sheet() -> &'static CompiledSheet {

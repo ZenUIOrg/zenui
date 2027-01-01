@@ -880,7 +880,7 @@ pub(super) fn finalize_full_emit(
     viewport: Viewport,
     env: &SceneEnv,
     shaper: &mut TextShaper,
-    palette: crate::gpu::RenderPalette,
+    palette: crate::palette::RenderPalette,
 ) -> Result<Vec<Option<u32>>, SceneError> {
     let (display_list, old_to_new) = assemble_display_list(
         collected,
@@ -1001,7 +1001,7 @@ pub(super) fn emit_ghost_scene(
     env: &SceneEnv,
     paths: &InteractionPaths,
     shaper: &mut TextShaper,
-    palette: crate::gpu::RenderPalette,
+    palette: crate::palette::RenderPalette,
     root_id: NodeId,
     overlay_state: Option<OverlayGhostState>,
     fixed_cb: Option<super::build::GhostFixedCb>,

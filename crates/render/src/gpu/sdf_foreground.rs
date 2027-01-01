@@ -41,7 +41,6 @@ use super::sdf_atlas::{
     AtlasSlot, ColorGlyphSlot, GlyphSmoothingMode, MonoGlyphMiss, SdfMaskAtlas,
     push_atlas_glyph_sprite,
 };
-pub(crate) use super::sdf_image::resolve_icon_sprite_paint;
 use super::sdf_image::{ImageInstance, emit_icon_sprite, emit_image_foreground};
 use super::sdf_pipeline::{QuadInstance, SpriteInstance, rgba_to_target_f32};
 use super::sdf_planner::{intersect_rect4, union_rect4};
