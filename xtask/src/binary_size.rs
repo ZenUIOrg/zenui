@@ -679,18 +679,22 @@ pub fn parse_pe_info(bytes: &[u8]) -> Option<PeInfo> {
     // DataDirectory[1] (Import Table): PE32 starts at opt_hdr[96], PE32+ at opt_hdr[112];
     // NumberOfRvaAndSizes sits in the 4 bytes immediately preceding DataDirectory[0].
     let dd_start = if magic == 0x20B { 112 } else { 96 };
-    let import_dir_rva = if opt_hdr.len() >= dd_start + 16 {
-        let num_dirs = u32::from_le_bytes(opt_hdr[dd_start - 4..dd_start].try_into().ok()?);
-        if num_dirs >= 2 {
-            let rva = u32::from_le_bytes(opt_hdr[dd_start + 8..dd_start + 12].try_into().ok()?);
-            let size = u32::from_le_bytes(opt_hdr[dd_start + 12..dd_start + 16].try_into().ok()?);
-            if rva != 0 && size != 0 {
-                Some(rva)
-            } else {
-                None
-            }
-        } else {
+    if opt_hdr.len() < dd_start {
+        return None;
+    }
+    let num_dirs = u32::from_le_bytes(opt_hdr[dd_start - 4..dd_start].try_into().ok()?);
+    let import_dir_rva = if num_dirs >= 2 {
+        if opt_hdr.len() < dd_start + 16 {
+            return None;
+        }
+        let rva = u32::from_le_bytes(opt_hdr[dd_start + 8..dd_start + 12].try_into().ok()?);
+        let size = u32::from_le_bytes(opt_hdr[dd_start + 12..dd_start + 16].try_into().ok()?);
+        if rva == 0 && size == 0 {
             None
+        } else if rva == 0 {
+            return None;
+        } else {
+            Some(rva)
         }
     } else {
         None
@@ -729,26 +733,25 @@ pub fn parse_pe_info(bytes: &[u8]) -> Option<PeInfo> {
     }
 
     let mut imports_set = BTreeSet::new();
-    if let Some(mut desc_offset) =
-        import_dir_rva.and_then(|rva| rva_to_file_offset(&raw_sections, rva))
-    {
+    if let Some(rva) = import_dir_rva {
+        let mut desc_offset = rva_to_file_offset(&raw_sections, rva)?;
+        let mut terminated = false;
         for _ in 0..4096 {
-            let Some(desc) = desc_offset
+            let desc = desc_offset
                 .checked_add(20)
-                .and_then(|end| bytes.get(desc_offset..end))
-            else {
-                break;
-            };
+                .and_then(|end| bytes.get(desc_offset..end))?;
             if desc.iter().all(|&b| b == 0) {
+                terminated = true;
                 break;
             }
             let name_rva = u32::from_le_bytes(desc[12..16].try_into().ok()?);
-            if let Some(name_off) = rva_to_file_offset(&raw_sections, name_rva)
-                && let Some(dll) = read_cstr_ascii_lower(bytes, name_off, 260)
-            {
-                imports_set.insert(dll);
-            }
+            let name_off = rva_to_file_offset(&raw_sections, name_rva)?;
+            let dll = read_cstr_ascii_lower(bytes, name_off, 260)?;
+            imports_set.insert(dll);
             desc_offset = desc_offset.checked_add(20)?;
+        }
+        if !terminated {
+            return None;
         }
     }
 
@@ -1142,21 +1145,11 @@ mod tests {
 
     #[test]
     fn parses_binary_size_args_and_all_profiles() {
-        let opts = parse_args(&[
-            "--profile".to_owned(),
-            "all".to_owned(),
-            "--json".to_owned(),
-            "--clean-target".to_owned(),
-            "--check-budget".to_owned(),
-            "--preset".to_owned(),
-            "minimal".to_owned(),
-            "--forbid-symbol".to_owned(),
-            "CapabilityMatrix".to_owned(),
-            "--no-default-features".to_owned(),
-            "--features".to_owned(),
-            "complex-scripts".to_owned(),
-        ])
-        .expect("parse args");
+        let raw: Vec<String> = "--profile all --json --clean-target --check-budget --preset minimal --forbid-symbol CapabilityMatrix --no-default-features --features complex-scripts"
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let opts = parse_args(&raw).expect("parse args");
         assert_eq!(opts.profiles.len(), 4);
         assert_eq!(opts.profiles[0], "release");
         assert_eq!(opts.profiles[3], "release-abort");
@@ -1290,6 +1283,24 @@ mod tests {
         assert_eq!(info.sections[0].virtual_bytes, 4096);
         assert_eq!(info.sections[0].raw_bytes, 4608);
         assert_eq!(info.imports, vec!["kernel32.dll".to_owned()]);
+
+        // 闭默认：截断于节表之后、导入表 RVA 不可映射、或可选头缺失 DataDirectory[1] 均返回 None。
+        assert!(parse_pe_info(&buf[..0x1D8]).is_none());
+        let mut bad_rva = buf.clone();
+        bad_rva[0x110..0x114].copy_from_slice(&0x9000u32.to_le_bytes());
+        assert!(parse_pe_info(&bad_rva).is_none());
+        let mut short_opt = buf.clone();
+        short_opt[0x94..0x96].copy_from_slice(&0x70u16.to_le_bytes());
+        assert!(parse_pe_info(&short_opt).is_none());
+        // 合法零导入 PE（DataDirectory[1] == (0, 0)）允许通过并返回空 imports。
+        let mut no_imports = buf;
+        no_imports[0x110..0x118].fill(0);
+        assert!(
+            parse_pe_info(&no_imports)
+                .expect("zero-import PE")
+                .imports
+                .is_empty()
+        );
     }
 
     #[test]

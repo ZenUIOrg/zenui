@@ -303,9 +303,10 @@ fn is_shader_path(path: &str) -> bool {
         )
 }
 
-/// 独立模板自身与 `workspace_drift.rs` 断言对齐的根清单/锁文件/工具链均触发模板检查。
+/// 独立模板自身与 `workspace_drift.rs` 断言对齐的根清单/锁文件/工具链/链接配置均触发模板检查。
 fn is_template_trigger_path(path: &str) -> bool {
     path.starts_with("templates/minimal-app/")
+        || path.starts_with(".cargo/")
         || matches!(path, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml")
 }
 
@@ -447,6 +448,10 @@ mod tests {
         let lock_report = compute_impact(&ws, vec!["Cargo.lock".to_owned()]);
         assert!(lock_report.full_workspace);
         assert!(lock_report.touches_template);
+
+        let cargo_cfg = compute_impact(&ws, vec![".cargo/config.toml".to_owned()]);
+        assert!(cargo_cfg.full_workspace);
+        assert!(cargo_cfg.touches_template);
     }
 
     #[test]
