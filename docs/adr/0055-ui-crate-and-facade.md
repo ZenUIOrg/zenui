@@ -1,7 +1,8 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
 supersedes: [0032]
+superseded_by: [0105]
 ---
 
 # UI crate、facade 与宏根路径

@@ -21,6 +21,7 @@ use crate::field::FieldOptions;
 use crate::field::mount::{FieldSpec, mount_field, require_label, text_input_plan};
 
 /// 文本输入的编辑器变体。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TextInputMode {
     /// 单行文本。

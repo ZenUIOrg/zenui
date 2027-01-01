@@ -40,7 +40,7 @@ pub(crate) fn root_panel(inner: &std::rc::Rc<MenuInner>) -> PlanNode {
         "view",
         inner.panel,
         attrs,
-        *PANEL_STYLES,
+        panel_styles(),
         Vec::new(),
         level_nodes(inner, &inner.roots),
     )
@@ -100,7 +100,7 @@ pub(crate) fn dropdown(
         "button",
         trigger,
         attrs,
-        *TRIGGER_STYLES,
+        trigger_styles(),
         Vec::new(),
         children,
     );
@@ -112,13 +112,13 @@ pub(crate) fn dropdown(
         PlacementAlign::Start,
         Read::Static(String::from("4")),
         None,
-        *OVERLAY_STYLES,
+        overlay_styles(),
     )
     .overlay_node(root_panel(inner));
     crate::ui_element(
         "view",
         Vec::new(),
-        *WRAPPER_STYLES,
+        wrapper_styles(),
         Vec::new(),
         vec![button, overlay],
     )
@@ -216,7 +216,7 @@ fn row(inner: &std::rc::Rc<MenuInner>, id: usize) -> PlanNode {
         children.push(crate::ui_element(
             "text",
             Vec::new(),
-            *SHORTCUT_STYLES,
+            shortcut_styles(),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(shortcut.clone()))],
         ));
@@ -225,7 +225,7 @@ fn row(inner: &std::rc::Rc<MenuInner>, id: usize) -> PlanNode {
         children.push(crate::ui_element(
             "icon",
             vec![attr("name", "chevron-right")],
-            *CHEVRON_STYLES,
+            chevron_styles(),
             Vec::new(),
             Vec::new(),
         ));
@@ -235,7 +235,7 @@ fn row(inner: &std::rc::Rc<MenuInner>, id: usize) -> PlanNode {
         "view",
         slot.element,
         attrs,
-        *ROW_STYLES,
+        row_styles(),
         Vec::new(),
         children,
     )
@@ -248,7 +248,7 @@ fn indicator(kind: SlotKind, checked: Read<bool>) -> PlanNode {
         move || {
             let mark = match kind {
                 SlotKind::Radio { .. } => {
-                    crate::ui_element("view", Vec::new(), *DOT_STYLES, Vec::new(), Vec::new())
+                    crate::ui_element("view", Vec::new(), dot_styles(), Vec::new(), Vec::new())
                 }
                 _ => icon_node("check"),
             };
@@ -257,8 +257,8 @@ fn indicator(kind: SlotKind, checked: Read<bool>) -> PlanNode {
         None,
     );
     let styles = match kind {
-        SlotKind::Radio { .. } => *RADIO_INDICATOR_STYLES,
-        _ => *INDICATOR_STYLES,
+        SlotKind::Radio { .. } => radio_indicator_styles(),
+        _ => indicator_styles(),
     };
     crate::ui_element("view", Vec::new(), styles, Vec::new(), vec![marker])
 }
@@ -289,7 +289,7 @@ fn submenu_overlay(inner: &std::rc::Rc<MenuInner>, id: usize, expanded: Read<boo
     };
     // 子菜单面板是父项元素的逻辑子级；面板空白、分隔线与分组标签上的
     // 点击必须止于此，不能回落成父项的一次激活。
-    let panel = SurfacePanel::new(*PANEL_STYLES)
+    let panel = SurfacePanel::new(panel_styles())
         .attr(semantic_role(Role::Menu))
         .attr(on_click(|event: &mut zenui_view::ClickEvent| {
             event.consume()
@@ -306,7 +306,7 @@ fn submenu_overlay(inner: &std::rc::Rc<MenuInner>, id: usize, expanded: Read<boo
         PlacementAlign::Start,
         Read::Static(String::from("4")),
         None,
-        *OVERLAY_STYLES,
+        overlay_styles(),
     )
     .overlay(panel)
 }
@@ -315,7 +315,7 @@ fn group(inner: &std::rc::Rc<MenuInner>, label: &str, entries: &[RenderEntry]) -
     let mut children = vec![crate::ui_element(
         "text",
         Vec::new(),
-        *GROUP_LABEL_STYLES,
+        group_label_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(label.to_owned()))],
     )];
@@ -326,7 +326,7 @@ fn group(inner: &std::rc::Rc<MenuInner>, label: &str, entries: &[RenderEntry]) -
             semantic_role(Role::Group),
             semantic_label(Read::Static(label.to_owned())),
         ],
-        *GROUP_STYLES,
+        group_styles(),
         Vec::new(),
         children,
     )
@@ -350,9 +350,9 @@ fn separator() -> PlanNode {
 
 fn icon_node(name: &'static str) -> PlanNode {
     let styles = if matches!(name, "chevron-left" | "chevron-right") {
-        *CHEVRON_STYLES
+        chevron_styles()
     } else {
-        *ICON_STYLES
+        icon_styles()
     };
     crate::ui_element(
         "icon",
@@ -365,38 +365,61 @@ fn icon_node(name: &'static str) -> PlanNode {
 
 // 菜单根与子菜单共用的 overlay 根过渡：进入/退出沿用 `motion.duration.fast`
 // 与标准曲线；场景在 `reduced_motion` 下直接使用最终值（与高对比度正交）。
-static OVERLAY_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("transition duration-150"));
-static PANEL_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+#[inline]
+fn overlay_styles() -> &'static Sheet {
+    crate::ui_recipe!("transition duration-150")
+}
+#[inline]
+fn panel_styles() -> &'static Sheet {
     crate::ui_recipe!(
         "flex flex-col gap-1 p-1 bg-surface rounded-md shadow-md border border-border min-w-24"
     )
-});
-static ROW_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+}
+#[inline]
+fn row_styles() -> &'static Sheet {
     crate::ui_recipe!(
         "flex flex-row items-center gap-2 px-2 py-1 rounded-sm text-sm text-foreground hover:bg-muted focus:bg-muted disabled:opacity-50 disabled:text-disabled-foreground"
     )
-});
-static TRIGGER_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+}
+#[inline]
+fn trigger_styles() -> &'static Sheet {
     crate::ui_recipe!(
         "flex flex-row items-center gap-2 px-3 py-2 rounded-sm bg-muted text-foreground hover:bg-muted-hover disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
     )
-});
-static WRAPPER_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col"));
-static SHORTCUT_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-xs text-muted-foreground"));
-static GROUP_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-1"));
-static GROUP_LABEL_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-xs text-muted-foreground px-2 py-1"));
-static INDICATOR_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center w-4 h-4"));
-static RADIO_INDICATOR_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center w-4 h-4 p-1"));
-static DOT_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-2 h-2 rounded-full bg-primary"));
-static ICON_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));
-static CHEVRON_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4 rtl:-scale-x-100"));
+}
+#[inline]
+fn wrapper_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col")
+}
+#[inline]
+fn shortcut_styles() -> &'static Sheet {
+    crate::ui_recipe!("text-xs text-muted-foreground")
+}
+#[inline]
+fn group_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col gap-1")
+}
+#[inline]
+fn group_label_styles() -> &'static Sheet {
+    crate::ui_recipe!("text-xs text-muted-foreground px-2 py-1")
+}
+#[inline]
+fn indicator_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-row items-center w-4 h-4")
+}
+#[inline]
+fn radio_indicator_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-row items-center w-4 h-4 p-1")
+}
+#[inline]
+fn dot_styles() -> &'static Sheet {
+    crate::ui_recipe!("w-2 h-2 rounded-full bg-primary")
+}
+#[inline]
+fn icon_styles() -> &'static Sheet {
+    crate::ui_recipe!("w-4 h-4")
+}
+#[inline]
+fn chevron_styles() -> &'static Sheet {
+    crate::ui_recipe!("w-4 h-4 rtl:-scale-x-100")
+}

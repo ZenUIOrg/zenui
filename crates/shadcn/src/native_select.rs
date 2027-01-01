@@ -10,7 +10,7 @@
 //!   `NativeSelectValue`、`NativeSelectOpen`、`NativeSelectOpenChange`）仅由 `zenui::ui` 导出（ADR-0068）。
 
 use zenui_macro::{component, recipe, view};
-use zenui_runtime::{ElementRef, Read, memo, once};
+use zenui_runtime::{ElementRef, memo, once};
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
@@ -21,7 +21,7 @@ use zenui_ui::{
     BoolProp, NativeSelect as UiNativeSelect, NativeSelectContext, NativeSelectController,
     NativeSelectOptGroup as UiNativeSelectOptGroup, NativeSelectOption as UiNativeSelectOption,
 };
-use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr};
+use zenui_view::{Children, ClassInput, PartContext, PartRenderer, Read, attr};
 
 /// `NativeSelect` 的高度档位（镜像 `data-size="default" | "sm"`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

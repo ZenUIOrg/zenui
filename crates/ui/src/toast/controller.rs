@@ -215,6 +215,7 @@ struct ToastContent {
 }
 
 /// 单个 `<OverlayHost>` 拥有的 lane signal 与可见性 memo，由该宿主自身 owner 托管寿命。
+#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct ToastHostSignals {
     lanes: Vec<Signal<Option<ToastSlot>>>,
@@ -223,6 +224,7 @@ pub(crate) struct ToastHostSignals {
 
 /// 跨 `<OverlayHost>` 共享的 toast 队列核心：挂载暂存期即可安全入队/关闭并记录关闭历史，
 /// 主宿主卸载交接给备用宿主时保留全部存活 toast、`ToastId`、剩余计时、动作与关闭记录。
+#[allow(dead_code)]
 #[derive(Clone)]
 pub(crate) struct SharedToastCore {
     core: Rc<RefCell<ToastCore>>,
@@ -230,6 +232,7 @@ pub(crate) struct SharedToastCore {
     token: ControllerToken,
 }
 
+#[allow(dead_code)]
 impl SharedToastCore {
     pub(crate) fn new(
         clock: RuntimeClock,

@@ -17,15 +17,20 @@ use zenui_view::{
 };
 
 use super::controller::FormController;
-use crate::action::require_label;
+use crate::prop::require_label;
 
-static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-3"));
-static SUMMARY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));
-static ACTIONS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row gap-2 items-center"));
-
+#[inline]
+fn root_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-col gap-3")
+}
+#[inline]
+fn summary_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm")
+}
+#[inline]
+fn actions_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-row gap-2 items-center")
+}
 /// 构造表单的完整挂载计划。
 pub(crate) fn root(
     controller: &FormController,
@@ -46,7 +51,7 @@ pub(crate) fn root(
             Ok(MountPlan::new(vec![crate::ui_element(
                 "text",
                 vec![semantic_role(Role::Status)],
-                *SUMMARY_STYLES,
+                summary_styles(),
                 vec![zenui_view::style_css(
                     "color",
                     Read::Static(Color::Token(ColorToken::Destructive)),
@@ -71,7 +76,7 @@ pub(crate) fn root(
     Ok(crate::ui_element(
         "form",
         attrs,
-        *ROOT_STYLES,
+        root_styles(),
         Vec::new(),
         vec![summary_node, PlanNode::Children(children), actions],
     ))
@@ -93,7 +98,7 @@ fn actions_row(
             semantic_label(Read::Static(submit_label.clone())),
             keyed_attr("disabled", AttrKey::Disabled, Read::from(blocked)),
         ],
-        *SUBMIT_BUTTON_STYLES,
+        submit_button_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(submit_label))],
     );
@@ -110,7 +115,7 @@ fn actions_row(
                 keyed_attr("disabled", AttrKey::Disabled, Read::from(blocked)),
                 on_click(move |_event: &mut ClickEvent| reset_controller.reset()),
             ],
-            *SECONDARY_BUTTON_STYLES,
+            secondary_button_styles(),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(label))],
         ));
@@ -126,7 +131,7 @@ fn actions_row(
                 keyed_attr("disabled", AttrKey::Disabled, Read::from(disabled)),
                 on_click(move |_event: &mut ClickEvent| cancel_controller.cancel()),
             ],
-            *GHOST_BUTTON_STYLES,
+            ghost_button_styles(),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(label))],
         ));
@@ -134,27 +139,27 @@ fn actions_row(
     Ok(crate::ui_element(
         "view",
         Vec::new(),
-        *ACTIONS_STYLES,
+        actions_styles(),
         Vec::new(),
         children,
     ))
 }
 
-static SUBMIT_BUTTON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-3 py-2 text-base gap-2 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
-        )
-    });
-static SECONDARY_BUTTON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-3 py-2 text-base gap-2 rounded-sm bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
-        )
-    });
-static GHOST_BUTTON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-3 py-2 text-base gap-2 rounded-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
-        )
-    });
+#[inline]
+fn submit_button_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-3 py-2 text-base gap-2 rounded-sm bg-primary text-primary-foreground border-0 hover:bg-primary-hover active:bg-primary-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+    )
+}
+#[inline]
+fn secondary_button_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-3 py-2 text-base gap-2 rounded-sm bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+    )
+}
+#[inline]
+fn ghost_button_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-3 py-2 text-base gap-2 rounded-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+    )
+}

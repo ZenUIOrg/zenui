@@ -14,10 +14,10 @@
 //! - [`mod@view`]：输入契约（挂载计划、事件、`Read` 与挂载错误），定义于
 //!   `zenui-view`；它同时是宏展开的契约路径。
 //! - [`presentation`]：呈现输出契约，定义于 `zenui-presentation`。
-//! - [`ui`]：组件与行为层，定义于内部 crate `zenui-ui` 与 `zenui-behavior`；
-//!   行为经 `zenui::ui::behavior` 暴露。
-//! - [`shadcn`]：shadcn 皮肤层，定义于内部 crate `zenui-shadcn`；配方与部件
-//!   皮肤只在这里导出。
+//! - `ui`（启用 `ui-*` 或 `ui-all` 特性时导出）：组件与行为层，定义于内部 crate `zenui-ui` 与
+//!   `zenui-behavior`；行为经 `zenui::ui::behavior` 暴露。
+//! - `shadcn`（启用 `shadcn-*` 或 `shadcn-all` 特性时导出）：shadcn 皮肤层，定义于内部
+//!   crate `zenui-shadcn`；配方与部件皮肤只在这里导出。
 //! - [`prelude`]：高频类型与宏的稳定子集，不承诺完整导出。
 //!
 //! 一个类型只有一个规范路径；实现 crate 的内部模块不在这里重新导出。
@@ -35,10 +35,13 @@ pub use zenui_core::model;
 #[doc(inline)]
 pub use zenui_style as style;
 // 组件层是内部实现 crate；它的规范路径只有 facade 这一处，行为层经
-// `zenui::ui::behavior` 暴露。
+// `zenui::ui::behavior` 暴露。默认零拉入，按需通过 `ui-*` / `ui-all` 启用。
+#[cfg(feature = "ui")]
 #[doc(inline)]
 pub use zenui_ui as ui;
 // 皮肤层同样是内部实现 crate；配方与部件皮肤的规范路径只有 facade 这一处。
+// 默认零拉入，按需通过 `shadcn-*` / `shadcn-all` 启用。
+#[cfg(feature = "shadcn")]
 #[doc(inline)]
 pub use zenui_shadcn as shadcn;
 

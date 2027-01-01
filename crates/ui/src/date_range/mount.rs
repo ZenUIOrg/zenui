@@ -39,39 +39,52 @@ use crate::popover::{
     PopoverChangeHandler, PopoverController, PopoverOpen, PopoverOptions, PopoverTrigger,
 };
 
-static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-2"));
-static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center gap-1"));
-static LABEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-foreground font-medium"));
-static DESCRIPTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
-static INPUT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex-1 min-w-0 px-3 py-2 rounded-sm text-sm bg-surface text-foreground border border-border outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 disabled:text-disabled-foreground"
-        )
-    });
-static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-muted text-foreground hover:bg-muted-hover outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 disabled:text-disabled-foreground"
-        )
-    });
-static ICON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));
-static ERROR_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));
-static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-2"
-        )
-    });
-static OVERLAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40"));
-
+#[inline]
+fn root_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-col gap-2")
+}
+#[inline]
+fn row_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-row items-center gap-1")
+}
+#[inline]
+fn label_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-foreground font-medium")
+}
+#[inline]
+fn description_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-muted-foreground")
+}
+#[inline]
+fn input_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex-1 min-w-0 px-3 py-2 rounded-sm text-sm bg-surface text-foreground border border-border outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 disabled:text-disabled-foreground"
+    )
+}
+#[inline]
+fn trigger_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-muted text-foreground hover:bg-muted-hover outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 disabled:text-disabled-foreground"
+    )
+}
+#[inline]
+fn icon_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("w-4 h-4")
+}
+#[inline]
+fn error_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm")
+}
+#[inline]
+fn panel_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-2"
+    )
+}
+#[inline]
+fn overlay_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("z-40")
+}
 /// 一次文本提交来自哪个输入；`Both` 表示两侧都是草稿或没有明确来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditField {
@@ -526,7 +539,7 @@ pub(crate) fn mount_date_range_picker(
         "text-input",
         start_ref,
         input_attrs,
-        *INPUT_STYLES,
+        input_styles(),
         Vec::new(),
         Vec::new(),
     );
@@ -568,7 +581,7 @@ pub(crate) fn mount_date_range_picker(
         "text-input",
         end_ref,
         end_attrs,
-        *INPUT_STYLES,
+        input_styles(),
         Vec::new(),
         Vec::new(),
     );
@@ -586,12 +599,12 @@ pub(crate) fn mount_date_range_picker(
             ),
             on_click(trigger_click),
         ],
-        *TRIGGER_STYLES,
+        trigger_styles(),
         Vec::new(),
         vec![crate::ui_element(
             "icon",
             vec![zenui_view::attr("name", "calendar")],
-            *ICON_STYLES,
+            icon_styles(),
             Vec::new(),
             Vec::new(),
         )],
@@ -601,7 +614,7 @@ pub(crate) fn mount_date_range_picker(
     root_children.push(crate::ui_element(
         "text",
         Vec::new(),
-        *LABEL_STYLES,
+        label_styles(),
         Vec::new(),
         vec![zenui_view::PlanNode::Text(Read::<String>::Static(
             label.clone(),
@@ -611,7 +624,7 @@ pub(crate) fn mount_date_range_picker(
         root_children.push(crate::ui_element(
             "text",
             Vec::new(),
-            *DESCRIPTION_STYLES,
+            description_styles(),
             Vec::new(),
             vec![zenui_view::PlanNode::Text(Read::<String>::Static(
                 description,
@@ -621,7 +634,7 @@ pub(crate) fn mount_date_range_picker(
     root_children.push(crate::ui_element(
         "view",
         Vec::new(),
-        *ROW_STYLES,
+        row_styles(),
         Vec::new(),
         vec![start_input, end_input, trigger],
     ));
@@ -634,7 +647,7 @@ pub(crate) fn mount_date_range_picker(
                 Ok(MountPlan::new(vec![crate::ui_element(
                     "text",
                     attrs,
-                    *ERROR_STYLES,
+                    error_styles(),
                     vec![zenui_view::style_css(
                         "color",
                         Read::Static(Color::Token(ColorToken::Destructive)),
@@ -648,7 +661,7 @@ pub(crate) fn mount_date_range_picker(
         None,
     ));
     root_children.push(dismiss);
-    let panel = SurfacePanel::new(*PANEL_STYLES)
+    let panel = SurfacePanel::new(panel_styles())
         .with_ref(panel_ref)
         .attr(semantic_role(Role::Group))
         .attr(semantic_label(popup_label))
@@ -667,7 +680,7 @@ pub(crate) fn mount_date_range_picker(
         align,
         Read::Static(String::from("4")),
         None,
-        *OVERLAY_STYLES,
+        overlay_styles(),
     )
     .overlay(panel);
     root_children.push(overlay);
@@ -678,7 +691,7 @@ pub(crate) fn mount_date_range_picker(
             semantic_role(Role::Group),
             semantic_label(Read::<String>::Static(label)),
         ],
-        *ROOT_STYLES,
+        root_styles(),
         Vec::new(),
         root_children,
     )]))

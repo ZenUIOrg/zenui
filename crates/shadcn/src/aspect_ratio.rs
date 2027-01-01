@@ -7,14 +7,13 @@
 //! - 支持 `class`（`Origin::Utilities` 覆写）、多态 `render` 与 `view!` 属性透传。
 
 use zenui_macro::{component, recipe, view};
-use zenui_runtime::MountError;
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
-use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr};
+use zenui_view::{Children, ClassInput, MountError, PartContext, PartRenderer, attr};
 
 /// `AspectRatio` 的编译期 nova 配方表（`Origin::Components`）。
 #[must_use]

@@ -266,6 +266,7 @@ fn selection_flags(model: &SelectionModel<String>, options: &[OptionSlot]) -> Ve
         .collect()
 }
 
+#[allow(dead_code)]
 impl ListboxInner {
     pub(crate) fn set_hooks(&self, hooks: Hooks) {
         *self.hooks.borrow_mut() = hooks;

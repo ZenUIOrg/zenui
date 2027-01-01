@@ -10,7 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::field::FieldFlag;
+use crate::prop::FieldFlag;
 
 /// 拖放区域的接受策略。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

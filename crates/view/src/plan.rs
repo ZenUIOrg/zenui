@@ -57,6 +57,9 @@ pub struct MountPlan {
     nodes: Vec<PlanNode>,
 }
 
+/// 非泛型根元素改写回调类型（供 [`MountPlan::map_root_element_dyn`] 共享单份挂载壳实现）。
+pub type RootElementMapper = Box<dyn FnOnce(&mut ElementPlan) -> MountResult<()>>;
+
 impl MountPlan {
     /// 由顶层节点构造计划；顺序即挂载顺序，空计划挂载零个节点。
     pub fn new(nodes: Vec<PlanNode>) -> Self {
@@ -69,6 +72,16 @@ impl MountPlan {
         self.nodes
     }
 
+    /// 向计划末尾追加一个顶层节点。
+    pub fn push(&mut self, node: PlanNode) {
+        self.nodes.push(node);
+    }
+
+    /// 把另一份计划的全部顶层节点按原序拼接到当前计划末尾。
+    pub fn append(&mut self, other: Self) {
+        self.nodes.extend(other.nodes);
+    }
+
     /// 沿单根元素或延迟组件挂载路径检查并改写最终产出的根 [`ElementPlan`]。
     ///
     /// 用于无样式多态原语在挂载期精确感知调用方 `render` 实际产出的元素标签与声明属性
@@ -77,17 +90,23 @@ impl MountPlan {
     /// # Errors
     ///
     /// 计划不是恰好包含一个根节点，或根节点不是元素/组件时返回 [`crate::MountError::PartApply`]。
+    #[inline]
     pub fn map_root_element(
-        mut self,
+        self,
         f: impl FnOnce(&mut ElementPlan) -> MountResult<()> + 'static,
     ) -> MountResult<Self> {
+        self.map_root_element_dyn(Box::new(f))
+    }
+
+    /// 非泛型根元素改写核心：避免每个组件为 `map_root_element` 重复单态化挂载壳代码。
+    pub fn map_root_element_dyn(mut self, f: RootElementMapper) -> MountResult<Self> {
         if self.nodes.len() != 1 {
             return Err(crate::MountError::PartApply(
                 "map_root_element requires a MountPlan with exactly one root node",
             ));
         }
         let root = self.nodes.pop().expect("checked len == 1");
-        let mapped = root.map_root_element(f)?;
+        let mapped = root.map_root_element_dyn(f)?;
         Ok(Self::new(vec![mapped]))
     }
 
@@ -151,10 +170,16 @@ impl PlanNode {
     /// # Errors
     ///
     /// 节点不是元素或组件时返回 [`crate::MountError::PartApply`]。
+    #[inline]
     pub fn map_root_element(
         self,
         f: impl FnOnce(&mut ElementPlan) -> MountResult<()> + 'static,
     ) -> MountResult<Self> {
+        self.map_root_element_dyn(Box::new(f))
+    }
+
+    /// 非泛型单节点根元素改写核心。
+    pub fn map_root_element_dyn(self, f: RootElementMapper) -> MountResult<Self> {
         match self {
             Self::Element(mut element) => {
                 f(&mut element)?;
@@ -164,7 +189,7 @@ impl PlanNode {
                 label: component.label,
                 mount: Box::new(move || {
                     let plan = (component.mount)()?;
-                    plan.map_root_element(f)
+                    plan.map_root_element_dyn(f)
                 }),
             })),
             _ => Err(crate::MountError::PartApply(

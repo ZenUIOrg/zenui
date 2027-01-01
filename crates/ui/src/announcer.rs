@@ -6,7 +6,6 @@
 //! 线程状态借用冲突）。宿主卸载时自动清理 sink 并解除截止登记。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -21,77 +20,28 @@ use zenui_runtime::{
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
 use zenui_runtime::{MountPlan, MountResult};
-use zenui_style::Opacity;
+use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
-use zenui_view::{PlanNode, semantic_role, semantic_state, semantic_text};
+use zenui_style::{Opacity, px};
+use zenui_view::{
+    CssInlineStyle, PlanNode, semantic_role, semantic_state, semantic_text, style_css,
+};
 
-type AnnouncerEntry = (u64, Announcer<RuntimeClock>);
-type AnnouncerRegistry = HashMap<u32, Vec<AnnouncerEntry>>;
-
-thread_local! {
-    /// 按 `runtime_id` 索引当前活跃挂载的 [`AnnouncerHost`] 实例，让同 runtime 内的
-    /// 原语（如 `Button` 的 1 秒 pending 播报）无需逐层手传 announcer prop 即可礼貌播报；
-    /// 登记由 [`ActiveAnnouncerGuard`] 的 RAII `Drop` 管理，宿主卸载、staging 回滚、
-    /// setup 失败或 `Runtime` 直接 drop 时均会精确移除并清理 sink，零泄漏且跨 runtime 隔离。
-    static ACTIVE_ANNOUNCERS: RefCell<AnnouncerRegistry> =
-        RefCell::new(HashMap::new());
-    static NEXT_ANNOUNCER_TOKEN: Cell<u64> = const { Cell::new(1) };
+/// 实时区域容器的内联隐藏样式（零 `ui_recipe!` 展开）。
+fn live_region_inline_styles() -> Vec<CssInlineStyle> {
+    vec![
+        style_css("position", Read::Static(String::from("absolute"))),
+        style_css("width", Read::Static(px(1.0))),
+        style_css("height", Read::Static(px(1.0))),
+        style_css("overflow", Read::Static(String::from("hidden"))),
+        style_css("pointer-events", Read::Static(String::from("none"))),
+        style_css("opacity", Read::Static(Opacity::percent(0))),
+    ]
 }
 
-struct ActiveAnnouncerGuard {
-    runtime_id: u32,
-    token: u64,
-    announcer: Announcer<RuntimeClock>,
-}
-
-impl Drop for ActiveAnnouncerGuard {
-    fn drop(&mut self) {
-        let _ = ACTIVE_ANNOUNCERS.try_with(|map| {
-            if let Ok(mut map) = map.try_borrow_mut()
-                && let Some(entries) = map.get_mut(&self.runtime_id)
-            {
-                entries.retain(|(entry_token, _)| *entry_token != self.token);
-                if entries.is_empty() {
-                    map.remove(&self.runtime_id);
-                }
-            }
-        });
-        self.announcer.clear_sink();
-    }
-}
-
-fn register_active_announcer(
-    runtime_id: u32,
-    announcer: Announcer<RuntimeClock>,
-) -> ActiveAnnouncerGuard {
-    let token = NEXT_ANNOUNCER_TOKEN.with(|next| {
-        let id = next.get();
-        next.set(id.wrapping_add(1));
-        id
-    });
-    ACTIVE_ANNOUNCERS.with(|map| {
-        map.borrow_mut()
-            .entry(runtime_id)
-            .or_default()
-            .push((token, announcer.clone()));
-    });
-    ActiveAnnouncerGuard {
-        runtime_id,
-        token,
-        announcer,
-    }
-}
-
-/// 向指定 `runtime_id` 内最近挂载的 [`AnnouncerHost`] 发起一次 polite 播报。
-///
-/// 未挂载 [`AnnouncerHost`] 时静默返回 `false`，不强制要求调用方外包宿主。
-pub(crate) fn announce_polite_in(runtime_id: u32, text: &str) -> bool {
-    let announcer = ACTIVE_ANNOUNCERS.with(|map| {
-        map.borrow()
-            .get(&runtime_id)
-            .and_then(|entries| entries.last().map(|(_, announcer)| announcer.clone()))
-    });
-    announcer.is_some_and(|announcer| announcer.announce_polite(text))
+/// 实时区域文本的内联字号样式（零 `ui_recipe!` 展开）。
+fn live_text_inline_styles() -> Vec<CssInlineStyle> {
+    vec![style_css("font-size", Read::Static(px(14.0)))]
 }
 
 #[derive(Default)]
@@ -217,7 +167,13 @@ pub fn AnnouncerHost(announcer: Announcer<RuntimeClock>) -> MountResult<MountPla
     announcer.prepare();
 
     let runtime_id = cx.owner().runtime_id();
-    let active_guard = register_active_announcer(runtime_id, announcer);
+    let announce_handle = announcer.clone();
+    let drop_handle = announcer;
+    let active_guard = crate::announce_sink::register_active_announcer(
+        runtime_id,
+        move |text| announce_handle.announce_polite(text),
+        move || drop_handle.clear_sink(),
+    );
 
     cx.on_cleanup(move || {
         drop(active_guard);
@@ -230,16 +186,13 @@ pub fn AnnouncerHost(announcer: Announcer<RuntimeClock>) -> MountResult<MountPla
             semantic_text(AttrKey::Live, "polite"),
             semantic_state(AttrKey::Atomic, Read::Static(true)),
         ],
-        *LIVE_REGION_STYLES,
-        vec![zenui_view::style_css(
-            "opacity",
-            Read::Static(Opacity::percent(0)),
-        )],
+        &Sheet::EMPTY,
+        live_region_inline_styles(),
         vec![crate::ui_element(
             "text",
             Vec::new(),
-            *LIVE_TEXT_STYLES,
-            Vec::new(),
+            &Sheet::EMPTY,
+            live_text_inline_styles(),
             vec![PlanNode::Text(polite.into())],
         )],
     );
@@ -250,28 +203,18 @@ pub fn AnnouncerHost(announcer: Announcer<RuntimeClock>) -> MountResult<MountPla
             semantic_text(AttrKey::Live, "assertive"),
             semantic_state(AttrKey::Atomic, Read::Static(true)),
         ],
-        *LIVE_REGION_STYLES,
-        vec![zenui_view::style_css(
-            "opacity",
-            Read::Static(Opacity::percent(0)),
-        )],
+        &Sheet::EMPTY,
+        live_region_inline_styles(),
         vec![crate::ui_element(
             "text",
             Vec::new(),
-            *LIVE_TEXT_STYLES,
-            Vec::new(),
+            &Sheet::EMPTY,
+            live_text_inline_styles(),
             vec![PlanNode::Text(assertive.into())],
         )],
     );
     Ok(MountPlan::new(vec![polite_node, assertive_node]))
 }
-
-static LIVE_REGION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("absolute w-px h-px overflow-hidden pointer-events-none")
-    });
-static LIVE_TEXT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm"));
 
 #[cfg(test)]
 mod tests {
@@ -369,7 +312,7 @@ mod tests {
 
         let runtime_id = runtime_id_slot.get();
         assert!(
-            super::ACTIVE_ANNOUNCERS.with(|map| map.borrow().contains_key(&runtime_id)),
+            crate::announce_sink::has_active_announcer(runtime_id),
             "mounted AnnouncerHost must register its runtime_id"
         );
 
@@ -377,11 +320,11 @@ mod tests {
         drop(runtime);
 
         assert!(
-            !super::ACTIVE_ANNOUNCERS.with(|map| map.borrow().contains_key(&runtime_id)),
+            !crate::announce_sink::has_active_announcer(runtime_id),
             "dropping Runtime without quit() must remove its ACTIVE_ANNOUNCERS entry"
         );
         assert!(
-            !super::announce_polite_in(runtime_id, "Late message"),
+            !crate::announce_sink::announce_polite_in(runtime_id, "Late message"),
             "announcements targeted at a dropped Runtime must be ignored"
         );
     }

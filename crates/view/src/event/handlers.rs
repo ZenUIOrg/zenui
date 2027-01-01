@@ -574,34 +574,85 @@ where
     })))
 }
 
+trait FlowEvent {
+    fn stops_later_handlers(&self) -> bool;
+}
+
+macro_rules! impl_flow_events {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl FlowEvent for $ty {
+                #[inline]
+                fn stops_later_handlers(&self) -> bool {
+                    self.is_consumed() || self.prevents_default()
+                }
+            }
+        )+
+    };
+}
+
+impl_flow_events!(
+    ClickEvent,
+    ContextMenuEvent,
+    InputEvent,
+    ChangeEvent,
+    SubmitEvent,
+    ResetEvent,
+    KeyEvent,
+    FocusEvent,
+    BlurEvent,
+    CompositionEvent,
+    BeforeInputEvent,
+    ClipboardEvent,
+    SelectionChangeEvent,
+    ScrollEvent,
+    ResizeEvent,
+    crate::PointerEvent,
+    crate::GestureEvent,
+    crate::WheelEvent,
+);
+
+/// 同 payload 类型的交互事件共享单一链式合并闭包与 vtable（64 变体收敛为 18 份）。
+fn chain_flow<E: FlowEvent + 'static>(
+    mut first: Box<dyn FnMut(&mut E) -> HandlerOutcome>,
+    mut second: Box<dyn FnMut(&mut E) -> HandlerOutcome>,
+) -> Box<dyn FnMut(&mut E) -> HandlerOutcome> {
+    Box::new(move |event: &mut E| {
+        let outcome = first(event);
+        if outcome.is_err() || event.stops_later_handlers() {
+            return outcome;
+        }
+        let later = second(event);
+        if later.is_err() { later } else { outcome }
+    })
+}
+
+/// 同 payload 类型的宿主事实事件共享单一链式合并闭包与 vtable。
+fn chain_fact<E: 'static>(
+    mut first: Box<dyn FnMut(&mut E) -> HandlerOutcome>,
+    mut second: Box<dyn FnMut(&mut E) -> HandlerOutcome>,
+) -> Box<dyn FnMut(&mut E) -> HandlerOutcome> {
+    Box::new(move |event: &mut E| {
+        let outcome = first(event);
+        if outcome.is_err() {
+            return outcome;
+        }
+        let later = second(event);
+        if later.is_err() { later } else { outcome }
+    })
+}
+
 macro_rules! chain_events {
     ($first:expr, $second:expr; flow: [$($flow_variant:ident),+ $(,)?]; fact: [$($fact_variant:ident),+ $(,)?]) => {
         match ($first, $second) {
             $(
-                (Event::$flow_variant(mut first), Event::$flow_variant(mut second)) => {
-                    Ok(Event::$flow_variant(Box::new(move |event| {
-                        let outcome = first(event);
-                        if outcome.is_err() {
-                            return outcome;
-                        }
-                        if event.is_consumed() || event.prevents_default() {
-                            return outcome;
-                        }
-                        let later = second(event);
-                        if later.is_err() { later } else { outcome }
-                    })))
+                (Event::$flow_variant(first), Event::$flow_variant(second)) => {
+                    Ok(Event::$flow_variant(chain_flow(first, second)))
                 }
             )+
             $(
-                (Event::$fact_variant(mut first), Event::$fact_variant(mut second)) => {
-                    Ok(Event::$fact_variant(Box::new(move |event| {
-                        let outcome = first(event);
-                        if outcome.is_err() {
-                            return outcome;
-                        }
-                        let later = second(event);
-                        if later.is_err() { later } else { outcome }
-                    })))
+                (Event::$fact_variant(first), Event::$fact_variant(second)) => {
+                    Ok(Event::$fact_variant(chain_fact(first, second)))
                 }
             )+
             (first, second) => Err((first, second)),

@@ -13,13 +13,15 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 | `zenui::style` | CSS 级联引擎、设计 token、主题、动态样式值与类型化词汇登记 | `zenui-style` |
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
 | `zenui::presentation` | 呈现输出契约：节点身份、快照、增量、文本编辑状态与语义关系 | `zenui-presentation` |
-| `zenui::ui` | 组件层；行为层经 `zenui::ui::behavior` 暴露 | `zenui-ui`、`zenui-behavior` |
-| `zenui::shadcn` | 皮肤层：配方数据与部件皮肤 | `zenui-shadcn` |
+| `zenui::ui` | 组件层（由 `ui-*` / `ui-all` 按需启用）；行为层经 `zenui::ui::behavior`（`ui-behavior` / `ui-all`）暴露 | `zenui-ui`、`zenui-behavior` |
+| `zenui::shadcn` | 皮肤层（由 `shadcn-*` / `shadcn-all` 按需启用）：配方数据与部件皮肤 | `zenui-shadcn` |
 | `zenui::prelude` | 高频稳定类型与宏的便利子集 | facade 汇总 |
+
+`zenui::ui` 与 `zenui::shadcn` 遵循 [ADR-0105](../adr/0105-vertical-component-isolation-and-single-source-shadcn-registry.md) 的 1:1 垂直组件隔离：`zenui` 默认 `default = []` 不拉入 `zenui-ui`、`zenui-shadcn` 与 `zenui-behavior`；应用可按组件粒度启用 `ui-<comp>` / `shadcn-<comp>`（例如 `shadcn-card` 零 `zenui-ui` / 零 `zenui-behavior`，`shadcn-button` 零 `zenui-behavior`），启用 `ui-all` / `shadcn-all` / `sdk-all` 获取全套组件，或运行宿主机 CLI `zenui add <comp> --style <preset>` 将所需皮肤源码拷贝到应用目录并只开启最小 `ui-*` 特性（彻底不依赖 `zenui-shadcn`）。
 
 `zenui::ui` 转发内部 crate `zenui-ui` 的 crate 根；组件与行为 crate 自身是 `publish = false`、crate 级 `doc(hidden)` 的实现细节，不直接定义公共路径。`zenui::ui::behavior` 转发 `zenui-behavior`。
 
-`zenui::shadcn` 转发内部 crate `zenui-shadcn` 的 crate 根（[ADR-0068](../adr/0068-shadcn-skin-crate-and-second-public-path.md)）。它是 facade 的第二条公共路径：组件与行为经 `zenui::ui`，皮肤经 `zenui::shadcn`。皮肤部件是组件，`view!` 的组件标签直接解析到 `zenui::shadcn` 的部件；皮肤类型不进入 `prelude`。
+`zenui::shadcn` 转发内部 crate `zenui-shadcn` 的 crate 根（[ADR-0068](../adr/0068-shadcn-skin-crate-and-second-public-path.md)、[ADR-0105](../adr/0105-vertical-component-isolation-and-single-source-shadcn-registry.md)）。它是 facade 的第二条公共路径：组件与行为经 `zenui::ui`，皮肤经 `zenui::shadcn`。皮肤部件是组件，`view!` 的组件标签直接解析到 `zenui::shadcn` 的部件；皮肤类型不进入 `prelude`。
 
 根路径按用途分三组：
 
@@ -69,8 +71,10 @@ Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；
 facade 的依赖方向与规范路径由以下命令检查：
 
 ```text
-cargo tree -p zenui --edges normal,no-proc-macro   # 目标侧只含 core/style/css-ir/css-value-parse/presentation/view/runtime/ui/behavior/shadcn（不含 css-parse/css/tailwind）
-cargo doc -p zenui --no-deps         # 规范路径即文档入口
+cargo tree -p zenui --no-default-features --edges normal,no-proc-macro   # 裸目标侧零 ui/shadcn/behavior/css-parse/css/tailwind
+cargo tree -p zenui --features shadcn-button --edges normal,no-proc-macro # 单引 Button 零 zenui-behavior
+cargo doc -p zenui --no-default-features --no-deps
+cargo doc -p zenui --features sdk-all --no-deps
 cargo test -p zenui --test compile_fail
 cargo test -p zenui-conformance
 ```

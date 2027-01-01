@@ -9,19 +9,22 @@ use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{ClickEvent, PlanNode, keyed_attr, on_click, semantic_label, semantic_role, show};
 
 use super::controller::FilePickerController;
-use crate::action::require_label;
+use crate::prop::require_label;
 
-static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col gap-2"));
-static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "px-3 py-2 text-base gap-2 rounded-sm bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
-        )
-    });
-static STATUS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
-
+#[inline]
+fn root_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-col gap-2")
+}
+#[inline]
+fn trigger_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "px-3 py-2 text-base gap-2 rounded-sm bg-muted text-foreground hover:bg-muted-hover active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+    )
+}
+#[inline]
+fn status_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-muted-foreground")
+}
 /// 构造文件选择器的完整挂载计划。
 pub(crate) fn root(controller: &FilePickerController, label: String) -> MountResult<PlanNode> {
     require_label(&label, "FilePicker")?;
@@ -39,7 +42,7 @@ pub(crate) fn root(controller: &FilePickerController, label: String) -> MountRes
                 ),
                 on_click(move |_event: &mut ClickEvent| open_controller.open()),
             ],
-            *TRIGGER_STYLES,
+            trigger_styles(),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(label))],
         )
@@ -52,7 +55,7 @@ pub(crate) fn root(controller: &FilePickerController, label: String) -> MountRes
                 Ok(MountPlan::new(vec![crate::ui_element(
                     "text",
                     vec![semantic_role(Role::Status)],
-                    *STATUS_STYLES,
+                    status_styles(),
                     Vec::new(),
                     vec![PlanNode::Text(message.clone())],
                 )]))
@@ -63,7 +66,7 @@ pub(crate) fn root(controller: &FilePickerController, label: String) -> MountRes
     Ok(crate::ui_element(
         "view",
         Vec::new(),
-        *ROOT_STYLES,
+        root_styles(),
         Vec::new(),
         vec![trigger, status],
     ))

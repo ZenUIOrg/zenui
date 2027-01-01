@@ -1,0 +1,15 @@
+# ZenUI desktop adaptation rules applied deterministically by the host style-map transformer.
+# Target binaries embed 0 bytes of this file or any CSS style sheet.
+
+[selector_tags]
+svg = "icon"
+img = "image"
+input = "text-input"
+
+[logical_prefixes]
+"pl-" = "ps-"
+"pr-" = "pe-"
+"ml-" = "ms-"
+"mr-" = "me-"
+"rounded-l-" = "rounded-s-"
+"rounded-r-" = "rounded-e-"

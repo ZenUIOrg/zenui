@@ -211,7 +211,7 @@ pub fn SearchInput(
                                     let _ = control.focus();
                                 }),
                             ],
-                            *CLEAR_STYLES,
+                            clear_styles(),
                             Vec::new(),
                             vec![icon_node("x")],
                         );
@@ -223,7 +223,7 @@ pub fn SearchInput(
             Ok(crate::ui_element(
                 "view",
                 Vec::new(),
-                *ROW_STYLES,
+                row_styles(),
                 Vec::new(),
                 vec![input, clear],
             ))
@@ -249,11 +249,13 @@ pub fn SearchInput(
     )
 }
 
-static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row gap-1"));
-static CLEAR_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "p-1 min-w-6 min-h-6 gap-2 rounded-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
-        )
-    });
+#[inline]
+fn row_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-row gap-1")
+}
+#[inline]
+fn clear_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "p-1 min-w-6 min-h-6 gap-2 rounded-sm bg-surface text-foreground border-0 hover:bg-muted active:bg-muted-pressed focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+    )
+}

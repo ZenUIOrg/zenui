@@ -115,6 +115,7 @@ impl ButtonSize {
     }
 }
 
+#[inline]
 fn button_base_sheet() -> &'static Sheet {
     recipe!(
         root = ::zenui_runtime;
@@ -122,6 +123,7 @@ fn button_base_sheet() -> &'static Sheet {
     )
 }
 
+#[inline]
 fn button_variant_sheet(variant: ButtonVariant) -> &'static Sheet {
     match variant {
         ButtonVariant::Default => recipe!(
@@ -151,6 +153,7 @@ fn button_variant_sheet(variant: ButtonVariant) -> &'static Sheet {
     }
 }
 
+#[inline]
 fn button_size_sheet(size: ButtonSize) -> &'static Sheet {
     match size {
         ButtonSize::Default => recipe!(
@@ -191,6 +194,7 @@ fn button_size_sheet(size: ButtonSize) -> &'static Sheet {
 /// 返回 `Button` 的三张有序编译期 nova 配方表 `[base, variant, size]`（全部落入 `Origin::Components`）。
 ///
 /// 供跨组件复用（例如将按钮视觉施加到链接、分页项、对话框动作或日历格等任意元素）。
+#[inline]
 #[must_use]
 pub fn button_variants(variant: ButtonVariant, size: ButtonSize) -> [&'static Sheet; 3] {
     [
@@ -204,6 +208,7 @@ pub fn button_variants(variant: ButtonVariant, size: ButtonSize) -> [&'static Sh
 ///
 /// 可直接传给任意元素（如 `<text role="link" part={button_variants_part(ButtonVariant::Outline, ButtonSize::Sm)} />`）
 /// 或通过 `PartContext::merge` 与其它原语部件组合。
+#[inline]
 #[must_use]
 pub fn button_variants_part(variant: ButtonVariant, size: ButtonSize) -> PartContext {
     let [base, var_sheet, size_sheet] = button_variants(variant, size);
@@ -241,26 +246,39 @@ pub fn Button(
     #[optional] children: Option<Children>,
 ) -> MountResult<MountPlan> {
     let skin = button_variants_part(variant, size).class_input(class);
-    let composed_render = match render {
-        Some(user_render) => PartRenderer::from(move |base_part: PartContext| {
-            user_render.render(skin.merge(base_part))
-        }),
-        None => PartRenderer::from(move |base_part: PartContext| {
-            let merged = skin.merge(base_part);
-            view! { root = ::zenui_runtime; <button part={merged} /> }
-        }),
-    };
-    view! {
-        root = ::zenui_runtime;
-        <UiButton
-            disabled={disabled}
-            focusable_when_disabled={focusable_when_disabled}
-            pending={pending}
-            pending_announcement={pending_announcement}
-            button_type={button_type}
-            render={composed_render}
-            children={children}
-        />
+    match render {
+        Some(user_render) => {
+            let composed_render = PartRenderer::from(move |base_part: PartContext| {
+                user_render.render(skin.merge(base_part))
+            });
+            view! {
+                root = ::zenui_runtime;
+                <UiButton
+                    disabled={disabled}
+                    focusable_when_disabled={focusable_when_disabled}
+                    pending={pending}
+                    pending_announcement={pending_announcement}
+                    button_type={button_type}
+                    render={composed_render}
+                    children={children}
+                />
+            }
+        }
+        // 默认原生 `<button>` 路径零 `PartRenderer` 堆装箱：先挂载无样式原语再把皮肤作为默认上下文叠加到根计划。
+        None => {
+            let plan: MountResult<MountPlan> = view! {
+                root = ::zenui_runtime;
+                <UiButton
+                    disabled={disabled}
+                    focusable_when_disabled={focusable_when_disabled}
+                    pending={pending}
+                    pending_announcement={pending_announcement}
+                    button_type={button_type}
+                    children={children}
+                />
+            };
+            skin.apply_to_plan(plan?)
+        }
     }
 }
 

@@ -29,7 +29,7 @@ pub(crate) fn root(
     crate::ui_element(
         "view",
         Vec::new(),
-        *WRAPPER_STYLES,
+        wrapper_styles(),
         Vec::new(),
         vec![trigger(inner, label, placeholder), overlay(inner)],
     )
@@ -115,7 +115,7 @@ fn trigger(inner: &Rc<SelectInner>, label: Read<String>, placeholder: Read<Strin
             Ok(MountPlan::new(vec![crate::ui_element(
                 "text",
                 Vec::new(),
-                *PLACEHOLDER_STYLES,
+                placeholder_styles(),
                 Vec::new(),
                 vec![PlanNode::Text(placeholder.clone())],
             )]))
@@ -133,7 +133,7 @@ fn trigger(inner: &Rc<SelectInner>, label: Read<String>, placeholder: Read<Strin
     children.push(crate::ui_element(
         "icon",
         vec![attr("name", "chevron-down")],
-        *ICON_STYLES,
+        icon_styles(),
         Vec::new(),
         Vec::new(),
     ));
@@ -141,7 +141,7 @@ fn trigger(inner: &Rc<SelectInner>, label: Read<String>, placeholder: Read<Strin
         "view",
         inner.trigger(),
         attrs,
-        *TRIGGER_STYLES,
+        trigger_styles(),
         Vec::new(),
         children,
     )
@@ -160,12 +160,12 @@ fn clear_button(inner: &Rc<SelectInner>) -> PlanNode {
                 click.clear_selection(Some(source));
             }),
         ],
-        *CLEAR_STYLES,
+        clear_styles(),
         Vec::new(),
         vec![crate::ui_element(
             "icon",
             vec![attr("name", "x")],
-            *ICON_STYLES,
+            icon_styles(),
             Vec::new(),
             Vec::new(),
         )],
@@ -194,17 +194,25 @@ fn overlay(inner: &Rc<SelectInner>) -> PlanNode {
     )
 }
 
-static WRAPPER_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col"));
-static TRIGGER_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+#[inline]
+fn wrapper_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col")
+}
+#[inline]
+fn trigger_styles() -> &'static Sheet {
     crate::ui_recipe!(
         "flex flex-row items-center gap-2 px-3 py-2 rounded-sm bg-muted text-foreground border border-border hover:bg-muted-hover disabled:opacity-50 disabled:text-disabled-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
     )
-});
-static PLACEHOLDER_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-muted-foreground"));
-static CLEAR_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+}
+#[inline]
+fn placeholder_styles() -> &'static Sheet {
+    crate::ui_recipe!("text-muted-foreground")
+}
+#[inline]
+fn clear_styles() -> &'static Sheet {
     crate::ui_recipe!("w-4 h-4 rounded-sm text-muted-foreground hover:bg-muted")
-});
-static ICON_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));
+}
+#[inline]
+fn icon_styles() -> &'static Sheet {
+    crate::ui_recipe!("w-4 h-4")
+}

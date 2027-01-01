@@ -9,6 +9,8 @@
 //! 的组件继续绑定同一身份。箭头是面板内容的第一个子节点，组件仍负责选择
 //! 带箭头的面板样式。
 
+#![allow(dead_code)]
+
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -23,6 +25,7 @@ use zenui_view::{
     semantic_relation,
 };
 
+#[cfg(feature = "_overlay-arrow")]
 use crate::overlay_arrow::arrow_node;
 
 /// 弹层 `on_open_change` 回调的防重入与后发取代门。
@@ -359,6 +362,7 @@ impl SurfacePanel {
     }
 
     /// 在内容前插入方向箭头；面板样式需由组件按箭头预留空间选择。
+    #[cfg(feature = "_overlay-arrow")]
     pub(crate) fn arrow(mut self, side: PlacementSide) -> Self {
         self.children.insert(0, arrow_node(side));
         self

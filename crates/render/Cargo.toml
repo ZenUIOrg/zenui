@@ -92,7 +92,7 @@ icu_provider.workspace = true
 icu_segmenter.workspace = true
 parley_engine.workspace = true
 vello_cpu.workspace = true
-zenui = { workspace = true, features = ["dynamic-class"] }
+zenui = { workspace = true, features = ["dynamic-class", "sdk-all"] }
 zenui-demo.workspace = true
 zenui-style = { workspace = true, features = ["runtime-css"] }
 zenui-tailwind.workspace = true

@@ -28,43 +28,46 @@ use super::options::PopoverOptions;
 use crate::overlay_arrow::uses_absolute_placement;
 use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
-static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "relative rounded-sm focus-visible:outline-2 focus-visible:outline-ring z-40"
-        )
-    });
-static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-3"
-        )
-    });
-static PANEL_MODAL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-lg shadow-lg p-4"
-        )
-    });
-static PANEL_ARROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "relative flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-3 pt-8"
-        )
-    });
-static PANEL_MODAL_ARROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "relative flex flex-col gap-2 bg-surface text-foreground border border-border rounded-lg shadow-lg p-4 pt-8"
-        )
-    });
-static DISMISS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute inset-0 z-40"));
-static OVERLAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40 transition duration-150"));
-static OVERLAY_STILL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40 transition-none"));
-
+#[inline]
+fn trigger_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative rounded-sm focus-visible:outline-2 focus-visible:outline-ring z-40")
+}
+#[inline]
+fn panel_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-3"
+    )
+}
+#[inline]
+fn panel_modal_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-lg shadow-lg p-4"
+    )
+}
+#[inline]
+fn panel_arrow_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "relative flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-3 pt-8"
+    )
+}
+#[inline]
+fn panel_modal_arrow_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "relative flex flex-col gap-2 bg-surface text-foreground border border-border rounded-lg shadow-lg p-4 pt-8"
+    )
+}
+#[inline]
+fn dismiss_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("absolute inset-0 z-40")
+}
+#[inline]
+fn overlay_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("z-40 transition duration-150")
+}
+#[inline]
+fn overlay_still_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("z-40 transition-none")
+}
 /// 一次挂载的输入；`Popover` 与 `Popconfirm` 共用同一份结构。
 pub(crate) struct PopoverSpec {
     /// 面板的可访问名称。
@@ -280,7 +283,7 @@ fn build_trigger(
         "button",
         trigger_ref,
         attrs,
-        *TRIGGER_STYLES,
+        trigger_styles(),
         Vec::new(),
         vec![PlanNode::Factory(trigger)],
     )
@@ -289,6 +292,7 @@ fn build_trigger(
 /// 外点 dismiss 层：覆盖最近定位祖先的透明元素，按下即产生一次外点关闭。
 ///
 /// 供复用弹层栈但自带触发器结构的组件（例如日期选择器）使用。
+#[allow(dead_code)]
 pub(crate) fn outside_press_layer(controller: &PopoverController) -> PlanNode {
     build_dismiss_layer(controller.clone())
 }
@@ -302,7 +306,7 @@ fn build_dismiss_layer(controller: PopoverController) -> PlanNode {
             event.consume();
         }),
     ];
-    crate::ui_element("view", attrs, *DISMISS_STYLES, Vec::new(), Vec::new())
+    crate::ui_element("view", attrs, dismiss_styles(), Vec::new(), Vec::new())
 }
 
 #[allow(
@@ -372,10 +376,10 @@ fn build_panel(
     let side = options.side_value();
     let horizontal_arrow = options.has_arrow() && uses_absolute_placement(side);
     let panel_styles = match (options.is_modal(), horizontal_arrow) {
-        (true, true) => *PANEL_MODAL_ARROW_STYLES,
-        (true, false) => *PANEL_MODAL_STYLES,
-        (false, true) => *PANEL_ARROW_STYLES,
-        (false, false) => *PANEL_STYLES,
+        (true, true) => panel_modal_arrow_styles(),
+        (true, false) => panel_modal_styles(),
+        (false, true) => panel_arrow_styles(),
+        (false, false) => panel_styles(),
     };
     let mut panel = SurfacePanel::new(panel_styles)
         .with_ref(panel_ref)
@@ -386,9 +390,9 @@ fn build_panel(
     }
     // 进入与退出共用一个根过渡；两个方向都关闭时根不声明过渡。
     let overlay_styles = if options.has_enter_motion() || options.has_exit_motion() {
-        *OVERLAY_STYLES
+        overlay_styles()
     } else {
-        *OVERLAY_STILL_STYLES
+        overlay_still_styles()
     };
     AnchoredSurface::new(
         controller.clone(),

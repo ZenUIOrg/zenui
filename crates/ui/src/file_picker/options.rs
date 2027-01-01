@@ -13,7 +13,7 @@ use zenui_runtime::{
     FileDialogError, FileDialogOptions, FileDialogOutcome, Task, TaskError, WindowCtx, WindowError,
 };
 
-use crate::field::FieldFlag;
+use crate::prop::FieldFlag;
 
 /// 文件对话框请求的任务归属。
 ///

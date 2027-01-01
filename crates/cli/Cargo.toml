@@ -1,0 +1,32 @@
+[package]
+name = "zenui-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Host-side single-source shadcn registry transformer and copy-in CLI for ZenUI"
+
+[features]
+default = ["validate-css"]
+# 宿主机级联校验：使用 `zenui-tailwind` + `zenui-style/runtime-css` 在 `zenui add` 与 `validate`
+# 阶段验证全部展开的 `cn-*` 配方满足 `CapabilityMatrix::CURRENT`；`xtask` 以
+# `default-features = false` 复用同一转换内核以保持 `check-docs`/`check-architecture` 零编译开销。
+validate-css = ["dep:zenui-css", "dep:zenui-style", "dep:zenui-tailwind"]
+
+[[bin]]
+name = "zenui"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zenui-css = { workspace = true, optional = true }
+zenui-style = { workspace = true, features = ["runtime-css"], optional = true }
+zenui-tailwind = { workspace = true, optional = true }
+
+[lints]
+workspace = true

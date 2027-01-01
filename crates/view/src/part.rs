@@ -197,15 +197,7 @@ impl PartContext {
     ///
     /// 计划不是恰好包含一个根节点，或根节点无法接收部件上下文时返回 [`MountError::PartApply`]。
     pub fn apply_to_plan(self, plan: MountPlan) -> Result<MountPlan, MountError> {
-        let mut nodes = plan.into_nodes();
-        if nodes.len() != 1 {
-            return Err(MountError::PartApply(
-                "apply_to_plan requires a MountPlan with exactly one root node",
-            ));
-        }
-        let root = nodes.pop().expect("checked len == 1");
-        let merged = self.apply_to(root)?;
-        Ok(MountPlan::new(vec![merged]))
+        self.apply_plan_inner(plan, PartApplyMode::Default)
     }
 
     /// 把部件的属性、配方表、class、内联样式、引用与事件处理器合并进调用方构建的节点。
@@ -216,126 +208,7 @@ impl PartContext {
     ///
     /// 节点不是元素或组件时返回 [`MountError::PartApply`]。
     pub fn apply_to(self, node: PlanNode) -> Result<PlanNode, MountError> {
-        match node {
-            PlanNode::Element(mut element) => {
-                // 前置部件配方表，同时保留元素已有的 `base`、`scope`、`recipe`、`caller` 与 `inline`。
-                if !self.sheets.is_empty() {
-                    element.compose_mut().prepend_recipes(self.sheets);
-                }
-
-                // 部件 `caller_classes` 位于元素自身调用方 class 之前（元素调用方后胜），
-                // 完整保留静态与动态 class 交错顺序，不覆盖或丢弃任何动态源。
-                if !self.caller_classes.is_empty() {
-                    let mut pre_sheets = Vec::new();
-                    let mut pre_dynamics = Vec::new();
-                    for ci in self.caller_classes {
-                        match ci {
-                            ClassInput::Empty => {}
-                            ClassInput::Sheet(sheet) => pre_sheets.push(SheetRef::new(sheet)),
-                            ClassInput::DynamicSheet(read) => {
-                                pre_dynamics
-                                    .push((DynamicClassSource::Sheet(read), pre_sheets.len()));
-                            }
-                            ClassInput::Dynamic(read) => {
-                                pre_dynamics
-                                    .push((DynamicClassSource::Text(read), pre_sheets.len()));
-                            }
-                        }
-                    }
-                    let shift = pre_sheets.len();
-                    if shift > 0 {
-                        element.compose_mut().prepend_callers(pre_sheets);
-                        if let Some(existing_dyn) = element.dynamic_classes.as_deref_mut() {
-                            for (_, idx) in existing_dyn.iter_mut() {
-                                *idx += shift;
-                            }
-                        }
-                    }
-                    if !pre_dynamics.is_empty() {
-                        let existing = element.take_dynamic_classes();
-                        pre_dynamics.extend(existing);
-                        element.dynamic_classes = Some(Box::new(pre_dynamics));
-                    }
-                }
-
-                // 部件内联声明（静态 `InlineDecl` 与静态/响应式 `CssInlineStyle`）按原序前置，
-                // 严格排在元素自身 `style="..."` 与 `style:<prop>` 之前（元素调用方后胜）。
-                if !self.inlines.is_empty() {
-                    let mut merged_inlines = self.inlines;
-                    merged_inlines.extend(element.take_part_inlines());
-                    element.part_inlines = Some(Box::new(merged_inlines));
-                }
-                if element.inline_style_error.is_none() {
-                    element.inline_style_error = self.inline_style_error;
-                }
-
-                let mut refs = self.refs;
-                refs.extend(element.element_refs.iter().copied());
-                element.element_refs = refs;
-
-                if element.children.is_empty()
-                    && let Some(children) = self.children
-                {
-                    element.children.push(PlanNode::Children(children));
-                }
-
-                let mut slots: Vec<Option<Attr>> = element.attrs.into_iter().map(Some).collect();
-                for part_attr in self.attrs {
-                    match part_attr {
-                        Attr::Event(part_event) => {
-                            let mut pending = Some(part_event);
-                            for slot in slots.iter_mut() {
-                                if !matches!(slot, Some(Attr::Event(_))) {
-                                    continue;
-                                }
-                                let Some(Attr::Event(existing)) = slot.take() else {
-                                    continue;
-                                };
-                                let part = pending
-                                    .take()
-                                    .expect("pending event is taken once per slot");
-                                match chain_events(existing, part) {
-                                    Ok(merged) => {
-                                        *slot = Some(Attr::Event(merged));
-                                        break;
-                                    }
-                                    Err((existing, part)) => {
-                                        *slot = Some(Attr::Event(existing));
-                                        pending = Some(part);
-                                    }
-                                }
-                            }
-                            if let Some(event) = pending {
-                                slots.push(Some(Attr::Event(event)));
-                            }
-                        }
-                        other => {
-                            let declared = attr_name(&other).is_some_and(|name| {
-                                slots
-                                    .iter()
-                                    .flatten()
-                                    .any(|attr| attr_name(attr) == Some(name))
-                            });
-                            if !declared {
-                                slots.push(Some(other));
-                            }
-                        }
-                    }
-                }
-                element.attrs = slots.into_iter().flatten().collect();
-                Ok(PlanNode::Element(element))
-            }
-            PlanNode::Component(component) => Ok(PlanNode::Component(ComponentPlan {
-                label: component.label,
-                mount: Box::new(move || {
-                    let plan = (component.mount)()?;
-                    self.apply_to_plan(plan)
-                }),
-            })),
-            _ => Err(MountError::PartApply(
-                "apply_to merges into an element or component node",
-            )),
-        }
+        self.apply_inner(node, PartApplyMode::Default)
     }
 
     /// 把调用点覆写上下文合并进一个单根 [`MountPlan`] 的根元素或根组件。
@@ -351,15 +224,7 @@ impl PartContext {
     ///
     /// 计划不是恰好包含一个根节点，或根节点无法接收属性覆写时返回 [`MountError::PartApply`]。
     pub fn apply_overrides_to_plan(self, plan: MountPlan) -> Result<MountPlan, MountError> {
-        let mut nodes = plan.into_nodes();
-        if nodes.len() != 1 {
-            return Err(MountError::PartApply(
-                "apply_overrides_to_plan requires a MountPlan with exactly one root node",
-            ));
-        }
-        let root = nodes.pop().expect("checked len == 1");
-        let merged = self.apply_overrides_to(root)?;
-        Ok(MountPlan::new(vec![merged]))
+        self.apply_plan_inner(plan, PartApplyMode::Override)
     }
 
     /// 把调用点声明的属性、样式、事件与引用以「调用方胜出」规则合并进目标节点。
@@ -370,55 +235,131 @@ impl PartContext {
     ///
     /// 节点不是元素或组件时返回 [`MountError::PartApply`]。
     pub fn apply_overrides_to(self, node: PlanNode) -> Result<PlanNode, MountError> {
+        self.apply_inner(node, PartApplyMode::Override)
+    }
+
+    fn apply_plan_inner(
+        self,
+        plan: MountPlan,
+        mode: PartApplyMode,
+    ) -> Result<MountPlan, MountError> {
+        let mut nodes = plan.into_nodes();
+        if nodes.len() != 1 {
+            return Err(MountError::PartApply(match mode {
+                PartApplyMode::Default => {
+                    "apply_to_plan requires a MountPlan with exactly one root node"
+                }
+                PartApplyMode::Override => {
+                    "apply_overrides_to_plan requires a MountPlan with exactly one root node"
+                }
+            }));
+        }
+        let root = nodes.pop().expect("checked len == 1");
+        let merged = self.apply_inner(root, mode)?;
+        Ok(MountPlan::new(vec![merged]))
+    }
+
+    fn apply_inner(self, node: PlanNode, mode: PartApplyMode) -> Result<PlanNode, MountError> {
         match node {
             PlanNode::Element(mut element) => {
-                if !self.sheets.is_empty() {
-                    let compose = element.compose_mut();
-                    for sheet in self.sheets {
-                        compose.push_recipe(sheet);
-                    }
-                }
-
-                if !self.caller_classes.is_empty() {
-                    for ci in self.caller_classes {
-                        match ci {
-                            ClassInput::Empty => {}
-                            ClassInput::Sheet(sheet) => {
-                                element.compose_mut().push_caller(SheetRef::new(sheet));
+                match mode {
+                    PartApplyMode::Default => {
+                        if !self.sheets.is_empty() {
+                            element.compose_mut().prepend_recipes(self.sheets);
+                        }
+                        if !self.caller_classes.is_empty() {
+                            let mut pre_sheets = Vec::new();
+                            let mut pre_dynamics = Vec::new();
+                            for ci in self.caller_classes {
+                                match ci {
+                                    ClassInput::Empty => {}
+                                    ClassInput::Sheet(sheet) => {
+                                        pre_sheets.push(SheetRef::new(sheet));
+                                    }
+                                    ClassInput::DynamicSheet(read) => {
+                                        pre_dynamics.push((
+                                            DynamicClassSource::Sheet(read),
+                                            pre_sheets.len(),
+                                        ));
+                                    }
+                                    ClassInput::Dynamic(read) => {
+                                        pre_dynamics.push((
+                                            DynamicClassSource::Text(read),
+                                            pre_sheets.len(),
+                                        ));
+                                    }
+                                }
                             }
-                            ClassInput::DynamicSheet(read) => {
-                                let insert_idx = element
-                                    .compose
-                                    .as_deref()
-                                    .map_or(0, |compose| compose.callers().len());
-                                element.push_dynamic_class_source(
-                                    DynamicClassSource::Sheet(read),
-                                    insert_idx,
-                                );
+                            let shift = pre_sheets.len();
+                            if shift > 0 {
+                                element.compose_mut().prepend_callers(pre_sheets);
+                                if let Some(existing_dyn) = element.dynamic_classes.as_deref_mut() {
+                                    for (_, idx) in existing_dyn.iter_mut() {
+                                        *idx += shift;
+                                    }
+                                }
                             }
-                            ClassInput::Dynamic(read) => {
-                                let insert_idx = element
-                                    .compose
-                                    .as_deref()
-                                    .map_or(0, |compose| compose.callers().len());
-                                element.push_dynamic_class(read, insert_idx);
+                            if !pre_dynamics.is_empty() {
+                                let existing = element.take_dynamic_classes();
+                                pre_dynamics.extend(existing);
+                                element.dynamic_classes = Some(Box::new(pre_dynamics));
                             }
                         }
+                        if !self.inlines.is_empty() {
+                            let mut merged_inlines = self.inlines;
+                            merged_inlines.extend(element.take_part_inlines());
+                            element.part_inlines = Some(Box::new(merged_inlines));
+                        }
+                        let mut refs = self.refs;
+                        refs.extend(element.element_refs.iter().copied());
+                        element.element_refs = refs;
+                    }
+                    PartApplyMode::Override => {
+                        if !self.sheets.is_empty() {
+                            let compose = element.compose_mut();
+                            for sheet in self.sheets {
+                                compose.push_recipe(sheet);
+                            }
+                        }
+                        if !self.caller_classes.is_empty() {
+                            for ci in self.caller_classes {
+                                match ci {
+                                    ClassInput::Empty => {}
+                                    ClassInput::Sheet(sheet) => {
+                                        element.compose_mut().push_caller(SheetRef::new(sheet));
+                                    }
+                                    ClassInput::DynamicSheet(read) => {
+                                        let insert_idx = element
+                                            .compose
+                                            .as_deref()
+                                            .map_or(0, |compose| compose.callers().len());
+                                        element.push_dynamic_class_source(
+                                            DynamicClassSource::Sheet(read),
+                                            insert_idx,
+                                        );
+                                    }
+                                    ClassInput::Dynamic(read) => {
+                                        let insert_idx = element
+                                            .compose
+                                            .as_deref()
+                                            .map_or(0, |compose| compose.callers().len());
+                                        element.push_dynamic_class(read, insert_idx);
+                                    }
+                                }
+                            }
+                        }
+                        if !self.inlines.is_empty() {
+                            let mut existing = element.take_override_inlines();
+                            existing.extend(self.inlines);
+                            element.override_inlines = Some(Box::new(existing));
+                        }
+                        element.element_refs.extend(self.refs);
                     }
                 }
 
-                // 调用点内联声明严格追加在组件内部 `part_inlines`、`compose.inline` 与 `css_styles` 之后。
-                if !self.inlines.is_empty() {
-                    let mut existing = element.take_override_inlines();
-                    existing.extend(self.inlines);
-                    element.override_inlines = Some(Box::new(existing));
-                }
                 if element.inline_style_error.is_none() {
                     element.inline_style_error = self.inline_style_error;
                 }
-
-                element.element_refs.extend(self.refs);
-
                 if element.children.is_empty()
                     && let Some(children) = self.children
                 {
@@ -426,10 +367,10 @@ impl PartContext {
                 }
 
                 let mut slots: Vec<Option<Attr>> = element.attrs.into_iter().map(Some).collect();
-                for override_attr in self.attrs {
-                    match override_attr {
-                        Attr::Event(override_event) => {
-                            let mut pending = Some(override_event);
+                for incoming_attr in self.attrs {
+                    match incoming_attr {
+                        Attr::Event(incoming_event) => {
+                            let mut pending = Some(incoming_event);
                             for slot in slots.iter_mut() {
                                 if !matches!(slot, Some(Attr::Event(_))) {
                                     continue;
@@ -437,36 +378,60 @@ impl PartContext {
                                 let Some(Attr::Event(existing)) = slot.take() else {
                                     continue;
                                 };
-                                let outer = pending
+                                let incoming = pending
                                     .take()
                                     .expect("pending event is taken once per slot");
-                                // 调用点事件作为外层先运行，未 prevent_default/consume 时再运行组件内部处理器。
-                                match chain_events(outer, existing) {
+                                // `Default` 模式下元素既有（调用方）先跑，部件默认后跑；
+                                // `Override` 模式下外层调用点先跑，组件内部处理器后跑。
+                                let chained = match mode {
+                                    PartApplyMode::Default => chain_events(existing, incoming),
+                                    PartApplyMode::Override => chain_events(incoming, existing),
+                                };
+                                match chained {
                                     Ok(merged) => {
                                         *slot = Some(Attr::Event(merged));
                                         break;
                                     }
-                                    Err((outer, existing)) => {
-                                        *slot = Some(Attr::Event(existing));
-                                        pending = Some(outer);
-                                    }
+                                    Err((a, b)) => match mode {
+                                        PartApplyMode::Default => {
+                                            *slot = Some(Attr::Event(a));
+                                            pending = Some(b);
+                                        }
+                                        PartApplyMode::Override => {
+                                            *slot = Some(Attr::Event(b));
+                                            pending = Some(a);
+                                        }
+                                    },
                                 }
                             }
                             if let Some(event) = pending {
                                 slots.push(Some(Attr::Event(event)));
                             }
                         }
-                        other => {
-                            if let Some(name) = attr_name(&other)
-                                && let Some(slot) = slots
-                                    .iter_mut()
-                                    .find(|slot| slot.as_ref().and_then(attr_name) == Some(name))
-                            {
-                                *slot = Some(other);
-                            } else {
-                                slots.push(Some(other));
+                        other => match mode {
+                            PartApplyMode::Default => {
+                                let declared = attr_name(&other).is_some_and(|name| {
+                                    slots
+                                        .iter()
+                                        .flatten()
+                                        .any(|attr| attr_name(attr) == Some(name))
+                                });
+                                if !declared {
+                                    slots.push(Some(other));
+                                }
                             }
-                        }
+                            PartApplyMode::Override => {
+                                if let Some(name) = attr_name(&other)
+                                    && let Some(slot) = slots.iter_mut().find(|slot| {
+                                        slot.as_ref().and_then(attr_name) == Some(name)
+                                    })
+                                {
+                                    *slot = Some(other);
+                                } else {
+                                    slots.push(Some(other));
+                                }
+                            }
+                        },
                     }
                 }
                 element.attrs = slots.into_iter().flatten().collect();
@@ -476,14 +441,23 @@ impl PartContext {
                 label: component.label,
                 mount: Box::new(move || {
                     let plan = (component.mount)()?;
-                    self.apply_overrides_to_plan(plan)
+                    self.apply_plan_inner(plan, mode)
                 }),
             })),
-            _ => Err(MountError::PartApply(
-                "apply_overrides_to merges into an element or component node",
-            )),
+            _ => Err(MountError::PartApply(match mode {
+                PartApplyMode::Default => "apply_to merges into an element or component node",
+                PartApplyMode::Override => {
+                    "apply_overrides_to merges into an element or component node"
+                }
+            })),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum PartApplyMode {
+    Default,
+    Override,
 }
 
 /// 向部件属性列表写入属性：非事件同名属性后写覆盖，同种事件链式合并（外层先运行）。

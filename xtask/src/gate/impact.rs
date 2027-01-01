@@ -231,6 +231,12 @@ pub fn compute_impact(workspace: &Workspace, changed_files: Vec<String>) -> Impa
     let mut roots = BTreeSet::new();
     let mut unknown_code_path = false;
     for path in &changed_files {
+        if path.starts_with("registry/") {
+            roots.insert("zenui-cli".to_owned());
+            roots.insert("zenui-shadcn".to_owned());
+            roots.insert("xtask".to_owned());
+            continue;
+        }
         if is_doc_only_path(path)
             || path.starts_with("templates/")
             || path.starts_with(".github/")

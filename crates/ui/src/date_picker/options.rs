@@ -347,7 +347,7 @@ impl DatePickerOptions {
 
     /// 把字段登记到父 [`Form`](crate::Form) 的字段句柄。
     #[must_use]
-    pub fn form_field(mut self, field: crate::form::FormField) -> Self {
+    pub fn form_field(mut self, field: crate::form_bridge::FormField) -> Self {
         self.field = self.field.form_field(field);
         self
     }

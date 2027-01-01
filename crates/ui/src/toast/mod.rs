@@ -16,6 +16,7 @@ mod options;
 #[cfg(test)]
 mod tests;
 
+#[allow(unused_imports)]
 pub(crate) use controller::{SharedToastCore, ToastHostSignals};
 pub use controller::{ToastClosed, ToastQueue, ToastSlot};
 pub use mount::ToastHost;

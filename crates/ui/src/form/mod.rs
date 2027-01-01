@@ -3,7 +3,7 @@
 //! 表单是字段组合的适配器，不是第二套校验实现：
 //!
 //! - 字段通过 [`FormController::field`] 取得登记句柄，再用字段选项的
-//!   `form_field` setter 交给 [`Field`](crate::Field) 或任一字段控件。字段
+//!   `form_field` setter 交给 `Field` 或任一字段控件。字段
 //!   挂载时登记自己的 C07 派生摘要、提交尝试入口与控件引用，卸载时注销。
 //! - 根节点是运行时 `form` intrinsic。单行输入的 Enter、`type="submit"`
 //!   按钮与辅助技术提交都走运行时唯一的表单提交路径；多行输入自己消费
@@ -14,7 +14,7 @@
 //! - 表单不复制选项里的必填、无效、值或焦点：摘要每次读取字段自己的
 //!   投影，字段错误区域仍由字段行为实时驱动。
 //!
-//! 字段不应再配置自己的 [`FieldOptions::on_submit`](crate::FieldOptions::on_submit)：
+//! 字段不应再配置自己的 `FieldOptions::on_submit`：
 //! 那会创建一个单字段嵌套表单，形成第二条提交入口。表单的禁用经继承
 //! 语义覆盖子字段；加载只门禁提交与重置，字段仍可编辑。
 
@@ -22,11 +22,12 @@ mod controller;
 mod options;
 mod render;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "text-field", feature = "textarea"))]
 mod tests;
 
-pub(crate) use controller::FormFieldRegistration;
-pub use controller::{FormController, FormField};
+pub use controller::FormController;
+#[allow(unused_imports)]
+pub use controller::FormField;
 pub use options::{
     FormCancelHandler, FormOptions, FormRejectHandler, FormResetHandler, FormSubmitHandler,
 };

@@ -13,35 +13,16 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use zenui_behavior::field::{FormEntry, FormEvent, FormModel, FormOutcome};
-use zenui_runtime::{
-    ElementRef, Memo, MountError, MountResult, Read, Signal, SubmitEvent, mount_cx,
-};
+use zenui_behavior::field::{FormEvent, FormModel, FormOutcome};
+use zenui_runtime::{ElementRef, Memo, MountResult, Read, Signal, SubmitEvent, mount_cx};
 
 use super::options::FormOptions;
-
-/// 一个表单字段的登记项；由字段组合在挂载期构造。
-pub(crate) struct FormFieldRegistration {
-    /// 稳定字段键；同一表单内唯一。
-    pub(crate) key: String,
-    /// 字段标签；错误摘要使用。没有可见标签时为空。
-    pub(crate) label: String,
-    /// 读取当前字段摘要的闭包；读取字段自己的投影，不复制状态。
-    pub(crate) entry: Rc<dyn Fn() -> FormEntry<String>>,
-    /// 让字段进入“已提交尝试”的入口；拒绝时调用。
-    pub(crate) attempt: Rc<dyn Fn()>,
-    /// 清除“已提交尝试”的入口；重置时调用。
-    pub(crate) reset: Rc<dyn Fn()>,
-    /// 控件引用；拒绝时聚焦第一个无效字段。
-    pub(crate) focus: ElementRef,
-}
-
-pub(crate) struct FormFieldToken(u64);
+pub use crate::form_bridge::FormField;
+use crate::form_bridge::{FormFieldRegistration, FormFieldRegistry};
 
 struct FormCore {
     options: FormOptions,
-    fields: Vec<(u64, FormFieldRegistration)>,
-    next_token: u64,
+    registry: Rc<RefCell<FormFieldRegistry>>,
     summary: Signal<String>,
     rejected: Signal<bool>,
     /// 与摘要同步的只读镜像；公开读取不要求调用方处于运行时处理器。
@@ -49,63 +30,6 @@ struct FormCore {
     observed_rejected: Rc<RefCell<bool>>,
     disabled: Memo<bool>,
     blocked: Memo<bool>,
-}
-
-impl FormCore {
-    fn find(&self, key: &str) -> Option<&FormFieldRegistration> {
-        self.fields
-            .iter()
-            .find(|(_, registration)| registration.key == key)
-            .map(|(_, registration)| registration)
-    }
-}
-
-/// 一个字段在表单里的登记句柄。
-///
-/// 由 [`FormController::field`] 创建，交给字段选项的 `form_field` setter；
-/// 字段挂载时写入自己的摘要与控件引用，卸载时按 token 注销。同一表单内
-/// 两个同时挂载的字段不能使用相同键。
-#[derive(Clone)]
-pub struct FormField {
-    core: Rc<RefCell<FormCore>>,
-    key: String,
-}
-
-impl FormField {
-    /// 稳定字段键。
-    pub fn key(&self) -> &str {
-        &self.key
-    }
-
-    /// 登记一个字段；键重复时拒绝，而不是让两个字段争同一份摘要。
-    pub(crate) fn attach(
-        &self,
-        registration: FormFieldRegistration,
-    ) -> Result<FormFieldToken, MountError> {
-        let mut core = self.core.borrow_mut();
-        if core.find(&self.key).is_some() {
-            return Err(MountError::Component("Form"));
-        }
-        let token = core.next_token;
-        core.next_token = core.next_token.wrapping_add(1);
-        core.fields.push((token, registration));
-        Ok(FormFieldToken(token))
-    }
-
-    /// 按 token 注销字段；组件卸载时调用。
-    pub(crate) fn detach(&self, token: &FormFieldToken) {
-        let mut core = self.core.borrow_mut();
-        core.fields.retain(|(held, _)| *held != token.0);
-    }
-}
-
-impl fmt::Debug for FormField {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("FormField")
-            .field("key", &self.key)
-            .finish()
-    }
 }
 
 /// 一个表单实例的共享控制器。
@@ -139,8 +63,7 @@ impl FormController {
         Ok(Self {
             core: Rc::new(RefCell::new(FormCore {
                 options,
-                fields: Vec::new(),
-                next_token: 1,
+                registry: Rc::new(RefCell::new(FormFieldRegistry::new())),
                 summary,
                 rejected,
                 observed_summary: Rc::new(RefCell::new(String::new())),
@@ -156,10 +79,7 @@ impl FormController {
     /// 句柄可以克隆并交给字段选项；键在表单内唯一，重复登记在字段挂载期
     /// 被拒绝。
     pub fn field(&self, key: impl Into<String>) -> FormField {
-        FormField {
-            core: Rc::clone(&self.core),
-            key: key.into(),
-        }
+        FormField::new(Rc::clone(&self.core.borrow().registry), key.into())
     }
 
     /// 当前选项快照；回调与标签都在这里。
@@ -224,8 +144,9 @@ impl FormController {
             if core.blocked.get() {
                 return;
             }
+            let registry = core.registry.borrow();
             let mut model = FormModel::new();
-            for (_, registration) in &core.fields {
+            for (_, registration) in &registry.fields {
                 model.set_field((registration.entry)());
             }
             match model.apply(FormEvent::Submit) {
@@ -240,7 +161,7 @@ impl FormController {
                     let mut labels = Vec::with_capacity(invalid.len());
                     let mut focus = None;
                     for key in &invalid {
-                        let Some(registration) = core.find(key) else {
+                        let Some(registration) = registry.find(key) else {
                             continue;
                         };
                         attempts.push(Rc::clone(&registration.attempt));
@@ -312,6 +233,8 @@ impl FormController {
         let (resets, handler, summary, rejected) = {
             let core = self.core.borrow();
             let resets: Vec<Rc<dyn Fn()>> = core
+                .registry
+                .borrow()
                 .fields
                 .iter()
                 .map(|(_, registration)| Rc::clone(&registration.reset))
@@ -371,7 +294,7 @@ impl fmt::Debug for FormController {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("FormController")
-            .field("fields", &self.core.borrow().fields.len())
+            .field("fields", &self.core.borrow().registry.borrow().fields.len())
             .finish()
     }
 }

@@ -8,7 +8,6 @@
 //! - `MarkerVariant::Border` 提供 `border-b border-border pb-2` 底部底线样式。
 
 use zenui_macro::{component, recipe, view};
-use zenui_runtime::Read;
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
@@ -16,7 +15,7 @@ use zenui_runtime::Read;
 use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::AttrKey;
-use zenui_view::{Children, ClassInput, PartContext, PartRenderer, attr, semantic_state};
+use zenui_view::{Children, ClassInput, PartContext, PartRenderer, Read, attr, semantic_state};
 
 /// shadcn `Marker` 的 3 种视觉变体（镜像 `style-nova.css`）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

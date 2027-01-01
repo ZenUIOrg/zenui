@@ -229,45 +229,51 @@ fn root_size_styles(options: &SplitOptions) -> Vec<zenui_view::CssInlineStyle> {
 
 fn root_styles(orientation: SplitOrientation) -> &'static ::zenui_style::cascade::Sheet {
     match orientation {
-        SplitOrientation::Horizontal => *HORIZONTAL_ROOT,
-        SplitOrientation::Vertical => *VERTICAL_ROOT,
+        SplitOrientation::Horizontal => horizontal_root(),
+        SplitOrientation::Vertical => vertical_root(),
     }
 }
 
 fn divider_styles(orientation: SplitOrientation) -> &'static ::zenui_style::cascade::Sheet {
     match orientation {
-        SplitOrientation::Horizontal => *VERTICAL_DIVIDER,
-        SplitOrientation::Vertical => *HORIZONTAL_DIVIDER,
+        SplitOrientation::Horizontal => vertical_divider(),
+        SplitOrientation::Vertical => horizontal_divider(),
     }
 }
 
 fn start_pane_styles() -> &'static ::zenui_style::cascade::Sheet {
-    *START_PANE
+    start_pane()
 }
 
 fn end_pane_styles() -> &'static ::zenui_style::cascade::Sheet {
-    *END_PANE
+    end_pane()
 }
 
-static HORIZONTAL_ROOT: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row w-full h-full min-w-0 min-h-0"));
-static VERTICAL_ROOT: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col w-full h-full min-w-0 min-h-0"));
-static START_PANE: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+#[inline]
+fn horizontal_root() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-row w-full h-full min-w-0 min-h-0")
+}
+#[inline]
+fn vertical_root() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col w-full h-full min-w-0 min-h-0")
+}
+#[inline]
+fn start_pane() -> &'static Sheet {
     crate::ui_recipe!("flex flex-col min-w-0 min-h-0 overflow-hidden")
-});
-static END_PANE: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+}
+#[inline]
+fn end_pane() -> &'static Sheet {
     crate::ui_recipe!("flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden")
-});
-static VERTICAL_DIVIDER: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+}
+#[inline]
+fn vertical_divider() -> &'static Sheet {
     crate::ui_recipe!(
         "h-full shrink-0 bg-muted hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 rounded-full"
     )
-});
-static HORIZONTAL_DIVIDER: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(
-    || {
-        crate::ui_recipe!(
-            "w-full shrink-0 bg-muted hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 rounded-full"
-        )
-    },
-);
+}
+#[inline]
+fn horizontal_divider() -> &'static Sheet {
+    crate::ui_recipe!(
+        "w-full shrink-0 bg-muted hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 rounded-full"
+    )
+}

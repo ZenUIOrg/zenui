@@ -35,7 +35,7 @@ fn frame(inner: &Rc<PaletteInner>, label: &str, placeholder: &str) -> PlanNode {
     WindowSurface::new(
         inner.controller.clone(),
         inner.controller.open_read(),
-        *FRAME_STYLES,
+        frame_styles(),
     )
     .attr(semantic_role(Role::Dialog))
     .attr(semantic_state(AttrKey::Modal, Read::Static(true)))
@@ -83,7 +83,7 @@ fn backdrop(inner: &Rc<PaletteInner>) -> PlanNode {
                 }
             }),
         ],
-        *BACKDROP_STYLES,
+        backdrop_styles(),
         vec![zenui_view::style_css(
             "background-color",
             Read::Static(Color::Token(ColorToken::Overlay)),
@@ -96,7 +96,7 @@ fn panel(inner: &Rc<PaletteInner>, placeholder: &str) -> PlanNode {
     crate::ui_element(
         "view",
         Vec::new(),
-        *PANEL_STYLES,
+        panel_styles(),
         vec![zenui_view::style_css("width", Read::Static(em(34.0)))],
         vec![input_node(inner, placeholder), list_node(inner)],
     )
@@ -143,7 +143,7 @@ fn input_node(inner: &Rc<PaletteInner>, placeholder: &str) -> PlanNode {
         "text-input",
         inner.input,
         attrs,
-        *INPUT_STYLES,
+        input_styles(),
         Vec::new(),
         Vec::new(),
     )
@@ -158,7 +158,7 @@ fn list_node(inner: &Rc<PaletteInner>) -> PlanNode {
             semantic_label(inner.list_label.clone()),
             semantic_state(AttrKey::MultiSelectable, Read::<bool>::Static(false)),
         ],
-        *LIST_STYLES,
+        list_styles(),
         vec![listbox::max_height(inner.max_height)],
         content(inner),
     )
@@ -241,7 +241,7 @@ fn row(inner: &Rc<PaletteInner>, index: usize) -> PlanNode {
         children.push(crate::ui_element(
             "view",
             vec![semantic_role(Role::Spacer)],
-            *SPACER_STYLES,
+            spacer_styles(),
             Vec::new(),
             Vec::new(),
         ));
@@ -249,7 +249,7 @@ fn row(inner: &Rc<PaletteInner>, index: usize) -> PlanNode {
             "text",
             shortcut_ref,
             Vec::new(),
-            *SHORTCUT_STYLES,
+            shortcut_styles(),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(shortcut.clone()))],
         ));
@@ -258,7 +258,7 @@ fn row(inner: &Rc<PaletteInner>, index: usize) -> PlanNode {
         "view",
         inner.refs[index],
         attrs,
-        *ROW_STYLES,
+        row_styles(),
         Vec::new(),
         children,
     )
@@ -268,7 +268,7 @@ fn group_label(label: &str) -> PlanNode {
     crate::ui_element(
         "text",
         Vec::new(),
-        *GROUP_LABEL_STYLES,
+        group_label_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(label.to_owned()))],
     )
@@ -278,38 +278,53 @@ fn status(text: &Read<String>) -> PlanNode {
     crate::ui_element(
         "text",
         Vec::new(),
-        *STATUS_STYLES,
+        status_styles(),
         Vec::new(),
         vec![PlanNode::Text(text.clone())],
     )
 }
 
-static FRAME_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+#[inline]
+fn frame_styles() -> &'static Sheet {
     crate::ui_recipe!("flex flex-col items-center justify-center z-50 transition duration-150")
-});
-static BACKDROP_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute inset-0"));
-static PANEL_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+}
+#[inline]
+fn backdrop_styles() -> &'static Sheet {
+    crate::ui_recipe!("absolute inset-0")
+}
+#[inline]
+fn panel_styles() -> &'static Sheet {
     crate::ui_recipe!(
         "relative flex flex-col gap-2 bg-surface text-foreground border border-border rounded-lg shadow-lg p-3"
     )
-});
-static INPUT_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(control_styles);
-static LIST_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col overflow-y-auto p-1"));
-static ROW_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
+}
+#[inline]
+fn input_styles() -> &'static Sheet {
+    control_styles()
+}
+#[inline]
+fn list_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex flex-col overflow-y-auto p-1")
+}
+#[inline]
+fn row_styles() -> &'static Sheet {
     crate::ui_recipe!(
         "flex flex-row items-center shrink-0 gap-2 px-2 py-1 rounded-sm text-sm text-foreground hover:bg-muted data-highlighted:bg-muted data-highlighted:text-foreground data-selected:bg-primary data-selected:text-primary-foreground disabled:opacity-50 disabled:text-disabled-foreground"
     )
-});
-static GROUP_LABEL_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("shrink-0 text-xs text-muted-foreground px-2 py-1")
-    });
-static SHORTCUT_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-xs text-muted-foreground"));
-static SPACER_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex-1"));
-static STATUS_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground px-2 py-1"));
+}
+#[inline]
+fn group_label_styles() -> &'static Sheet {
+    crate::ui_recipe!("shrink-0 text-xs text-muted-foreground px-2 py-1")
+}
+#[inline]
+fn shortcut_styles() -> &'static Sheet {
+    crate::ui_recipe!("text-xs text-muted-foreground")
+}
+#[inline]
+fn spacer_styles() -> &'static Sheet {
+    crate::ui_recipe!("flex-1")
+}
+#[inline]
+fn status_styles() -> &'static Sheet {
+    crate::ui_recipe!("text-sm text-muted-foreground px-2 py-1")
+}

@@ -152,7 +152,7 @@ shadcn 自身的取值有三组低于 AA，读数固定在测试里：
 - `Theme::dark()` 复用非颜色 token，替换全部颜色。
 - `Theme::high_contrast(HighContrastColors)` 用宿主采样的系统颜色替换全部颜色。
 - `Theme::empty()` 返回没有任何值的自定义主题。
-- `Theme::nova()`、`Theme::vega()`、`Theme::maia()`、`Theme::lyra()`、`Theme::mira()` 与 `Theme::with_style_preset(StylePreset)` 提供五套纯数据风格预设（仅调整 `--radius`、`--radius-control`、`--spacing` 与 `--focus-ring-width` 全局变量，零额外样式表），可与亮色、深色、高对比度或自定义色板正交组合并在运行期实时切换。
+- `Theme::nova()`、`Theme::vega()`、`Theme::maia()`、`Theme::lyra()`、`Theme::mira()` 与 `Theme::with_style_preset(StylePreset)` 提供五套纯数据风格预设（仅调整 `--radius`、`--radius-control`、`--spacing` 与 `--focus-ring-width` 全局变量，零额外样式表），可与亮色、深色、高对比度或自定义色板正交组合并在运行期实时切换。若应用还需要覆盖约 7–10% 的组件级结构尺寸/圆角/密度差异或完全拥有皮肤源码，可通过宿主机单源注册表 CLI `zenui add <comp> --style <nova|vega|maia|lyra|mira|custom.css>` 在构建前展开唯一 1 套离线风格表（详见 [ADR-0105](../adr/0105-vertical-component-isolation-and-single-source-shadcn-registry.md)），绝不向运行期二进制捆绑多套皮肤。
 
 前三种主题覆盖全部 134 个 token；`empty` 需要应用逐项填入。`get` 与类型化访问器在缺失时返回 `MissingToken`，不会回退默认值；`set` 校验值形状，类别不匹配返回 `TokenValueMismatch` 且不改写主题。单旋钮与开放变量覆写入口包括 `set_radius`/`with_radius`、`set_control_radius`/`with_control_radius`、`set_focus_ring_width`/`with_focus_ring_width`、`set_spacing_unit`/`with_spacing_unit` 与 `set_custom_var`/`remove_custom_var`（`set_custom_var` 校验合法 `--*` 自定义属性名与长度上限，非法输入返回 `InvalidThemeVarError` 且不写入全局驻留池）。应用覆盖从内建主题出发改写个别 token 或全局变量，`mode` 保持不变；从 `empty` 开始填满则得到 `ThemeMode::Custom`。
 

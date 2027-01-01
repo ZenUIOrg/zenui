@@ -27,7 +27,7 @@ pub(crate) fn standalone(inner: &Rc<ListboxInner>) -> PlanNode {
         "view",
         inner.panel,
         list_attrs(inner),
-        *PANEL_STYLES,
+        panel_styles(),
         inline,
         content(inner),
     )
@@ -48,7 +48,7 @@ pub(crate) fn content(inner: &Rc<ListboxInner>) -> Vec<PlanNode> {
         return vec![crate::ui_element(
             "text",
             Vec::new(),
-            *EMPTY_STYLES,
+            empty_styles(),
             Vec::new(),
             vec![PlanNode::Text(inner.empty_text.clone())],
         )];
@@ -65,31 +65,42 @@ pub(crate) fn content(inner: &Rc<ListboxInner>) -> Vec<PlanNode> {
 }
 
 /// 列表面板的 class 声明；Select 与 Combobox 复用它构造 overlay 根。
+#[allow(dead_code)]
+#[inline]
 pub(crate) fn panel_styles() -> &'static ::zenui_style::cascade::Sheet {
-    *PANEL_STYLES
+    crate::ui_recipe!(
+        "flex flex-col overflow-y-auto p-1 bg-surface rounded-md shadow-md border border-border min-w-24"
+    )
 }
 
 /// 选项行的 class 声明；组合框的弹层行复用同一套 token。
+#[inline]
 pub(crate) fn row_styles() -> &'static ::zenui_style::cascade::Sheet {
-    *ROW_STYLES
+    crate::ui_recipe!(
+        "flex flex-row items-center shrink-0 gap-2 px-2 py-1 rounded-sm text-sm text-foreground hover:bg-muted focus:bg-muted data-selected:bg-primary data-selected:text-primary-foreground disabled:opacity-50 disabled:text-disabled-foreground"
+    )
 }
 
 /// 空列表与加载提示的 class 声明。
+#[allow(dead_code)]
 pub(crate) fn status_styles() -> &'static ::zenui_style::cascade::Sheet {
-    *EMPTY_STYLES
+    empty_styles()
 }
 
 /// 组标签节点；组合框与独立列表共用同一渲染。
+#[allow(dead_code)]
 pub(crate) fn group_label_node(label: &str) -> PlanNode {
     group_label(label)
 }
 
 /// 分隔线节点；组合框与独立列表共用同一渲染。
+#[allow(dead_code)]
 pub(crate) fn separator_node() -> PlanNode {
     separator()
 }
 
 /// 行的最大高度；超出后列表元素自身滚动。
+#[allow(dead_code)]
 pub(crate) fn max_height(height: Length) -> zenui_view::CssInlineStyle {
     zenui_view::style_css("max-height", height)
 }
@@ -141,7 +152,7 @@ fn row(inner: &Rc<ListboxInner>, index: usize) -> PlanNode {
         "view",
         inner.refs[index],
         attrs,
-        *ROW_STYLES,
+        row_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(slot.label.clone()))],
     )
@@ -151,7 +162,7 @@ fn group_label(label: &str) -> PlanNode {
     crate::ui_element(
         "text",
         Vec::new(),
-        *GROUP_LABEL_STYLES,
+        group_label_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(label.to_owned()))],
     )
@@ -173,19 +184,11 @@ fn separator() -> PlanNode {
     )
 }
 
-static PANEL_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
-    crate::ui_recipe!(
-        "flex flex-col overflow-y-auto p-1 bg-surface rounded-md shadow-md border border-border min-w-24"
-    )
-});
-static ROW_STYLES: ::std::sync::LazyLock<&'static Sheet> = ::std::sync::LazyLock::new(|| {
-    crate::ui_recipe!(
-        "flex flex-row items-center shrink-0 gap-2 px-2 py-1 rounded-sm text-sm text-foreground hover:bg-muted focus:bg-muted data-selected:bg-primary data-selected:text-primary-foreground disabled:opacity-50 disabled:text-disabled-foreground"
-    )
-});
-static GROUP_LABEL_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("shrink-0 text-xs text-muted-foreground px-2 py-1")
-    });
-static EMPTY_STYLES: ::std::sync::LazyLock<&'static Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground px-2 py-1"));
+#[inline]
+fn group_label_styles() -> &'static Sheet {
+    crate::ui_recipe!("shrink-0 text-xs text-muted-foreground px-2 py-1")
+}
+#[inline]
+fn empty_styles() -> &'static Sheet {
+    crate::ui_recipe!("text-sm text-muted-foreground px-2 py-1")
+}

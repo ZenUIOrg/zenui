@@ -36,7 +36,7 @@ use zenui_view::{
     Children, PartContext, PartRenderer, attr, element, keyed_attr, semantic_role, semantic_state,
 };
 
-use crate::control::BoolProp;
+use crate::prop::BoolProp;
 
 /// 按钮持续 `pending` 达到该时长后触发一次礼貌读屏播报。
 pub const PENDING_ANNOUNCEMENT_DELAY: Duration = Duration::from_secs(1);
@@ -118,10 +118,62 @@ impl DeadlineSource for PendingAnnounceDeadline {
             }
         };
         if should_fire {
-            let _ = crate::announcer::announce_polite_in(self.runtime_id, &self.message);
+            let _ = crate::announce_sink::announce_polite_in(self.runtime_id, &self.message);
         }
         Ok(false)
     }
+}
+
+/// 冷路径：仅在按钮声明了动态或静态 `true` 的 `pending` 且播报文本非空时才登记 1 秒截止源。
+#[cold]
+#[inline(never)]
+fn register_pending_announcement(pending: &BoolProp, message: String) -> MountResult<()> {
+    let cx = mount_cx()?;
+    let clock = cx.clock()?;
+    let runtime_id = cx.owner().runtime_id();
+    let initial_pending = pending.read_once_or(false);
+    let state = Rc::new(RefCell::new(PendingAnnounceState {
+        is_pending: initial_pending,
+        active_since: initial_pending.then(|| clock.now()),
+        announced: false,
+        due_pending: false,
+    }));
+    let registration = cx.register_deadline_source(PendingAnnounceDeadline {
+        state: Rc::clone(&state),
+        clock: clock.clone(),
+        runtime_id,
+        message,
+    })?;
+    if !pending.is_static() {
+        let observe_state = Rc::clone(&state);
+        let observe_clock = clock;
+        let observe_reg = registration;
+        let _ = cx.observe_open(pending.as_read(), move |is_pending| {
+            let schedule_changed = {
+                let mut guard = observe_state.borrow_mut();
+                guard.is_pending = is_pending;
+                if is_pending {
+                    if guard.active_since.is_none() && !guard.announced {
+                        guard.active_since = Some(observe_clock.now());
+                        true
+                    } else {
+                        false
+                    }
+                } else if guard.active_since.is_some() || guard.announced || guard.due_pending {
+                    guard.active_since = None;
+                    guard.announced = false;
+                    guard.due_pending = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if schedule_changed {
+                observe_reg.note_schedule_changed();
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// 纯无样式按钮行为原语。
@@ -130,7 +182,7 @@ impl DeadlineSource for PendingAnnounceDeadline {
 ///   时改用 `aria-disabled`，保持焦点与 tooltip 悬停可达。
 /// - `focusable_when_disabled`：禁用时是否保持可聚焦与 Tab 可达（`aria-disabled` 模式）。
 /// - `pending`：异步进行中态；发布 `aria-busy`、`data-pending` 并用 `aria-disabled` 阻断重复激活，
-///   同时保持焦点不丢失。持续满 1 秒时向同 runtime 的 [`AnnouncerHost`](crate::AnnouncerHost)
+///   同时保持焦点不丢失。持续满 1 秒时向同 runtime 的 `AnnouncerHost`
 ///   礼貌播报 `pending_announcement`。
 /// - `pending_announcement`：长耗时 `pending` 的读屏播报文本；默认 `"Loading"`，空串 `""` 关闭播报。
 /// - `button_type`：原生 `<button>` 的表单类型（默认 [`ButtonType::Button`]）；非 `<button>` 元素忽略。
@@ -147,52 +199,11 @@ pub fn Button(
     #[optional] render: Option<PartRenderer>,
     #[optional] children: Option<Children>,
 ) -> MountResult<MountPlan> {
-    let message = pending_announcement.unwrap_or_else(|| DEFAULT_PENDING_ANNOUNCEMENT.to_owned());
-    if !pending.is_static_false() && !message.is_empty() {
-        let cx = mount_cx()?;
-        let clock = cx.clock()?;
-        let runtime_id = cx.owner().runtime_id();
-        let initial_pending = pending.read_once_or(false);
-        let state = Rc::new(RefCell::new(PendingAnnounceState {
-            is_pending: initial_pending,
-            active_since: initial_pending.then(|| clock.now()),
-            announced: false,
-            due_pending: false,
-        }));
-        let registration = cx.register_deadline_source(PendingAnnounceDeadline {
-            state: Rc::clone(&state),
-            clock: clock.clone(),
-            runtime_id,
-            message,
-        })?;
-        if !pending.is_static() {
-            let observe_state = Rc::clone(&state);
-            let observe_clock = clock;
-            let observe_reg = registration;
-            let _ = cx.observe_open(pending.as_read(), move |is_pending| {
-                let schedule_changed = {
-                    let mut guard = observe_state.borrow_mut();
-                    guard.is_pending = is_pending;
-                    if is_pending {
-                        if guard.active_since.is_none() && !guard.announced {
-                            guard.active_since = Some(observe_clock.now());
-                            true
-                        } else {
-                            false
-                        }
-                    } else if guard.active_since.is_some() || guard.announced || guard.due_pending {
-                        guard.active_since = None;
-                        guard.announced = false;
-                        guard.due_pending = false;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if schedule_changed {
-                    observe_reg.note_schedule_changed();
-                }
-            })?;
+    if !pending.is_static_false() {
+        let message =
+            pending_announcement.unwrap_or_else(|| DEFAULT_PENDING_ANNOUNCEMENT.to_owned());
+        if !message.is_empty() {
+            register_pending_announcement(&pending, message)?;
         }
     }
 

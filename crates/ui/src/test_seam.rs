@@ -1,28 +1,22 @@
-//! 测试专用的弹层原因记录：适配器提交了什么，以及弹层栈最终发出了什么。
+//! 测试专用的弹层原因记录与快照级联求值辅助。
 //!
-//! 只在 `cfg(test)` 下编译，生产构建不包含任何记录代码。它用于断言仅在弹层栈
-//! 内部传递的 `ChangeReason`（如未直接暴露给公开回调的悬停、失焦等内部触发）。
-//!
-//! 本模块有两条互相独立的缝，观察的是两个不同的点：
-//!
-//! - **提交侧**：[`record_dispatch`] / [`saw_dispatch`] 记录控制器交给弹层栈的
-//!   `PopupEvent` 里携带的原因。它证明适配器**自己提交了什么**。
-//! - **输出侧**：[`record`] / [`saw_open`] / [`saw_closed`] 记录弹层栈结算之后
-//!   实际发出的 `Command` 与 `PopupChange`。它证明消费者**最终看到什么**。
-//!
-//! 两条缝必须分开断言：栈可能改写或丢弃提交进来的原因，所以「适配器提交了
-//! `TriggerHover`」与「栈报告 `Closed { reason: TriggerHover }`」是两个命题。
-//! [`record_activation`] / [`saw_activation`] 是第三条缝，记录可按下适配器落地
-//! 的 `Command::Activate` 携带的原因。
-//!
-//! 公开回调携带原因是后续批次的工作；本模块不改变任何公开签名。
+//! 只在 `cfg(test)` 下编译，生产构建不包含任何记录代码。各组辅助按特性子集门控，
+//! 使任意单个 `zenui-ui` 组件特性（含零 `zenui-behavior` 依赖的原语）均可独立跑单测。
 
+#![allow(dead_code)]
+
+#[cfg(any(feature = "_overlay-shell", feature = "_action-legacy"))]
 use std::cell::RefCell;
 
-use zenui_behavior::kernel::{ChangeReason, Command};
+#[cfg(any(feature = "_overlay-shell", feature = "_action-legacy"))]
+use zenui_behavior::kernel::ChangeReason;
+#[cfg(feature = "_overlay-shell")]
+use zenui_behavior::kernel::Command;
+#[cfg(feature = "_overlay-shell")]
 use zenui_behavior::popup::{PopupChange, PopupEvent, PopupUpdate};
 
 /// 弹层栈一次结算里带原因的结果。
+#[cfg(feature = "_overlay-shell")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Emitted {
     /// `Command::Open` 携带的原因。
@@ -35,17 +29,19 @@ pub(crate) enum Emitted {
     DismissRequested(ChangeReason),
 }
 
+#[cfg(feature = "_overlay-shell")]
 thread_local! {
     static EMITTED: RefCell<Vec<Emitted>> = const { RefCell::new(Vec::new()) };
-    static ACTIVATIONS: RefCell<Vec<ChangeReason>> = const { RefCell::new(Vec::new()) };
     static DISPATCHED: RefCell<Vec<ChangeReason>> = const { RefCell::new(Vec::new()) };
 }
 
+#[cfg(feature = "_action-legacy")]
+thread_local! {
+    static ACTIVATIONS: RefCell<Vec<ChangeReason>> = const { RefCell::new(Vec::new()) };
+}
+
 /// 记录控制器交给弹层栈的 `PopupEvent` 携带的原因。
-///
-/// 这条缝在**适配器与弹层栈的边界**上：它观察适配器自己提交了什么，
-/// 与栈之后如何收敛无关。栈可能改写或丢弃这个原因，所以两条缝要分开
-/// 断言。
+#[cfg(feature = "_overlay-shell")]
 pub(crate) fn record_dispatch(event: PopupEvent) {
     let reason = match event {
         PopupEvent::RequestOpen { reason, .. }
@@ -61,30 +57,31 @@ pub(crate) fn record_dispatch(event: PopupEvent) {
 }
 
 /// 清空并返回自上次清空以来适配器提交给弹层栈的原因。
+#[cfg(feature = "_overlay-shell")]
 pub(crate) fn take_dispatched() -> Vec<ChangeReason> {
     DISPATCHED.with(|recorded| std::mem::take(&mut *recorded.borrow_mut()))
 }
 
 /// 适配器是否向弹层栈提交过带该原因的事件。
+#[cfg(feature = "_overlay-shell")]
 pub(crate) fn saw_dispatch(reason: ChangeReason) -> bool {
     take_dispatched().contains(&reason)
 }
 
 /// 记录可按下适配器落地的一条激活命令携带的原因。
-///
-/// 这条缝观察的是**适配器实际配置给可按下行为的原因**：控制点自己声明的
-/// `activation_reason` 会经 `Command::Activate` 落回这里。只记录命令层，
-/// 不涉及任何公开回调。
+#[cfg(feature = "_action-legacy")]
 pub(crate) fn record_activation(reason: ChangeReason) {
     ACTIVATIONS.with(|recorded| recorded.borrow_mut().push(reason));
 }
 
 /// 清空并返回自上次清空以来落地的激活原因。
+#[cfg(feature = "_action-legacy")]
 pub(crate) fn take_activations() -> Vec<ChangeReason> {
     ACTIVATIONS.with(|recorded| std::mem::take(&mut *recorded.borrow_mut()))
 }
 
 /// 记录一次弹层结算的全部带原因输出。
+#[cfg(feature = "_overlay-shell")]
 pub(crate) fn record<T>(update: &PopupUpdate<T>) {
     let mut emitted = Vec::new();
     for command in update.commands() {
@@ -107,33 +104,37 @@ pub(crate) fn record<T>(update: &PopupUpdate<T>) {
 }
 
 /// 清空记录并返回自上次清空以来弹层栈发出的结果。
+#[cfg(feature = "_overlay-shell")]
 pub(crate) fn take() -> Vec<Emitted> {
     EMITTED.with(|recorded| std::mem::take(&mut *recorded.borrow_mut()))
 }
 
 /// 弹层栈是否发出过带该原因的打开命令。
+#[cfg(feature = "_overlay-shell")]
 pub(crate) fn saw_open(reason: ChangeReason) -> bool {
     take().contains(&Emitted::Open(reason))
 }
 
 /// 弹层栈是否发出过带该原因的已提交关闭变化。
+#[cfg(feature = "_overlay-shell")]
 pub(crate) fn saw_closed(reason: ChangeReason) -> bool {
     take().contains(&Emitted::Closed(reason))
 }
 
 /// 适配器是否落地过带该原因的激活命令。
+#[cfg(feature = "_action-legacy")]
 pub(crate) fn saw_activation(reason: ChangeReason) -> bool {
     take_activations().contains(&reason)
 }
 
-/// 用真实 Cascade 引擎（含默认浅色主题变量与动态 `inline_decls`）计算快照元素的 [`ComputedStyle`]。
+/// 用真实 Cascade 引擎（含默认浅色主题变量与动态 `inline_decls`）计算快照元素的 `ComputedStyle`。
 pub(crate) fn resolve_snapshot_element(
     element: &zenui_presentation::SnapshotElement,
 ) -> zenui_style::cascade::ComputedStyle {
     resolve_snapshot_element_in_dir(element, zenui_style::cascade::CascadeDirection::Ltr)
 }
 
-/// 在指定书写方向下计算快照元素的 [`ComputedStyle`]。
+/// 在指定书写方向下计算快照元素的 `ComputedStyle`。
 pub(crate) fn resolve_snapshot_element_in_dir(
     element: &zenui_presentation::SnapshotElement,
     direction: zenui_style::cascade::CascadeDirection,

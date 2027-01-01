@@ -23,6 +23,7 @@ pub(crate) fn error_styles() -> &'static Sheet {
 }
 
 /// 输入控件：占满字段宽度，保留边框、背景、3px 焦点环与禁用外观，避免外扩轮廓与描述重叠。
+#[allow(dead_code)]
 pub(crate) fn control_styles() -> &'static Sheet {
     crate::ui_recipe!(
         "w-full px-3 py-2 rounded-sm border border-border bg-background text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50"

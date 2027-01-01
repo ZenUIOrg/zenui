@@ -7,7 +7,6 @@
 //!   自由指定任意尺寸、圆角（如 `rounded-full`）或静止覆写（`animate-none`）。
 
 use zenui_macro::{component, recipe, view};
-use zenui_runtime::Read;
 #[allow(
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
@@ -16,7 +15,7 @@ use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_view::{
-    Children, ClassInput, PartContext, PartRenderer, attr, semantic_role, semantic_state,
+    Children, ClassInput, PartContext, PartRenderer, Read, attr, semantic_role, semantic_state,
 };
 
 /// `Skeleton` 的编译期 nova 配方表（`Origin::Components`）。

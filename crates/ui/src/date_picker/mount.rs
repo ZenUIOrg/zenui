@@ -35,27 +35,34 @@ use crate::popover::{
     PopoverChangeHandler, PopoverController, PopoverOpen, PopoverOptions, PopoverTrigger,
 };
 
-static ROOT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-col"));
-static ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex flex-row items-center gap-1"));
-static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-muted text-foreground hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
-        )
-    });
-static ICON_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("w-4 h-4"));
-static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-2"
-        )
-    });
-static OVERLAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40"));
-
+#[inline]
+fn root_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-col")
+}
+#[inline]
+fn row_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex flex-row items-center gap-1")
+}
+#[inline]
+fn trigger_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "w-8 h-8 flex flex-row items-center justify-center rounded-sm bg-muted text-foreground hover:bg-muted-hover focus-visible:outline-2 focus-visible:outline-ring outline-offset-2 disabled:opacity-50 disabled:text-disabled-foreground"
+    )
+}
+#[inline]
+fn icon_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("w-4 h-4")
+}
+#[inline]
+fn panel_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-2 bg-surface text-foreground border border-border rounded-md shadow-lg p-2"
+    )
+}
+#[inline]
+fn overlay_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("z-40")
+}
 /// 挂载日期选择器。
 pub(crate) fn mount_date_picker(
     label: String,
@@ -435,12 +442,12 @@ pub(crate) fn mount_date_picker(
                 ),
                 on_click(trigger_click),
             ],
-            *TRIGGER_STYLES,
+            trigger_styles(),
             Vec::new(),
             vec![crate::ui_element(
                 "icon",
                 vec![zenui_view::attr("name", "calendar")],
-                *ICON_STYLES,
+                icon_styles(),
                 Vec::new(),
                 Vec::new(),
             )],
@@ -448,12 +455,12 @@ pub(crate) fn mount_date_picker(
         let row = crate::ui_element(
             "view",
             Vec::new(),
-            *ROW_STYLES,
+            row_styles(),
             Vec::new(),
             vec![input, trigger],
         );
 
-        let panel = SurfacePanel::new(*PANEL_STYLES)
+        let panel = SurfacePanel::new(panel_styles())
             .with_ref(panel_ref)
             .attr(semantic_role(Role::Group))
             .attr(semantic_label(popup_label))
@@ -472,13 +479,13 @@ pub(crate) fn mount_date_picker(
             align,
             Read::Static(String::from("4")),
             None,
-            *OVERLAY_STYLES,
+            overlay_styles(),
         )
         .overlay(panel);
         Ok(MountPlan::new(vec![crate::ui_element(
             "view",
             Vec::new(),
-            *ROOT_STYLES,
+            root_styles(),
             Vec::new(),
             vec![dismiss, row, overlay],
         )]))

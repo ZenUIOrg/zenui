@@ -11,13 +11,13 @@ use zenui_macro::{component, recipe, view};
     unused_imports,
     reason = "the component macro rewrites the signature to the configured macro root"
 )]
-use zenui_runtime::{MountPlan, MountResult, Read};
+use zenui_runtime::{MountPlan, MountResult};
 use zenui_style::cascade::Sheet;
 use zenui_ui::{
     BoolProp, Input as UiInput, InputController, InputSubmit, InputValue, StringChange,
     TextareaSubmitShortcut,
 };
-use zenui_view::{ClassInput, PartContext, PartRenderer, attr};
+use zenui_view::{ClassInput, PartContext, PartRenderer, Read, attr};
 
 /// `Textarea` 多行文本域的编译期 nova 配方表（`Origin::Components`）。
 #[must_use]

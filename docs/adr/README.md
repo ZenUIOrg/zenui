@@ -56,7 +56,7 @@
 | [0052](0052-renderer-owned-motion-and-paint-effects.md) | Renderer 拥有的动效、阴影与变换 | superseded-in-part | 2026-12-01 | superseded by [0077](0077-paint-groups-and-transform-aware-hit-testing.md), [0079](0079-motion-on-computed-values.md) |
 | [0053](0053-behavior-kernel.md) | 行为内核：显式状态机与命令 | accepted | 2026-12-01 | - |
 | [0054](0054-uia-contract-matrix.md) | UIA 契约矩阵与真实性 | accepted | 2026-12-01 | - |
-| [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | accepted | 2026-12-01 | supersedes [0032](0032-public-api-tiers.md) |
+| [0055](0055-ui-crate-and-facade.md) | UI crate、facade 与宏根路径 | superseded-in-part | 2026-12-01 | supersedes [0032](0032-public-api-tiers.md); superseded by [0105](0105-vertical-component-isolation-and-single-source-shadcn-registry.md) |
 | [0056](0056-component-api-conventions.md) | 组件 API 约定 | superseded-in-part | 2026-12-01 | superseded by [0066](0066-unstyled-primitives-and-part-model.md) |
 | [0057](0057-test-architecture-and-budgets.md) | 测试架构、预算与确定性验证 | accepted | 2026-12-01 | - |
 | [0058](0058-direction-rtl-and-locale.md) | 方向、RTL 与 locale 约定 | accepted | 2026-12-01 | - |
@@ -69,9 +69,9 @@
 | [0065](0065-element-ref-capability-surface.md) | ElementRef 能力面收口：移除 dismiss 与 set_timer | accepted | 2026-12-04 | supersedes [0046](0046-element-references-and-component-capabilities.md) |
 | [0066](0066-unstyled-primitives-and-part-model.md) | 原语去样式化与部件模型 | superseded-in-part | 2026-12-06 | supersedes [0056](0056-component-api-conventions.md); superseded by [0074](0074-cascade-order-follows-tailwind.md) |
 | [0067](0067-bounded-relation-conditions-and-skin-as-data.md) | 有界关系条件与皮肤即数据 | superseded-in-part | 2026-12-06 | supersedes [0045](0045-design-tokens-and-theming.md); superseded by [0069](0069-condition-stacking.md), [0073](0073-style-engine-is-a-css-cascade.md), [0076](0076-authoring-surfaces-and-css-text.md) |
-| [0068](0068-shadcn-skin-crate-and-second-public-path.md) | zenui-shadcn 皮肤 crate 与第二条公共路径 | superseded-in-part | 2026-12-06 | superseded by [0074](0074-cascade-order-follows-tailwind.md) |
+| [0068](0068-shadcn-skin-crate-and-second-public-path.md) | zenui-shadcn 皮肤 crate 与第二条公共路径 | superseded-in-part | 2026-12-06 | superseded by [0074](0074-cascade-order-follows-tailwind.md), [0105](0105-vertical-component-isolation-and-single-source-shadcn-registry.md) |
 | [0069](0069-condition-stacking.md) | 条件叠加表示与叠加 rank | superseded | 2026-12-06 | supersedes [0067](0067-bounded-relation-conditions-and-skin-as-data.md); superseded by [0073](0073-style-engine-is-a-css-cascade.md) |
-| [0070](0070-shadcn-theme-roles-and-oklch.md) | shadcn 语义颜色角色、oklch 转换与对比度契约 | superseded-in-part | 2026-12-06 | superseded by [0072](0072-high-contrast-state-fills.md), [0073](0073-style-engine-is-a-css-cascade.md) |
+| [0070](0070-shadcn-theme-roles-and-oklch.md) | shadcn 语义颜色角色、oklch 转换与对比度契约 | superseded-in-part | 2026-12-06 | superseded by [0072](0072-high-contrast-state-fills.md), [0073](0073-style-engine-is-a-css-cascade.md), [0105](0105-vertical-component-isolation-and-single-source-shadcn-registry.md) |
 | [0071](0071-apg-pattern-validation.md) | APG pattern 校验的归属与扫描方式 | accepted | 2026-12-06 | - |
 | [0072](0072-high-contrast-state-fills.md) | 高对比度下悬停与按下底色不反色 | superseded-in-part | 2026-12-06 | supersedes [0070](0070-shadcn-theme-roles-and-oklch.md); superseded by [0073](0073-style-engine-is-a-css-cascade.md) |
 | [0073](0073-style-engine-is-a-css-cascade.md) | 样式引擎按 CSS 级联建模，Tailwind 是前端 | accepted | 2026-12-06 | supersedes [0022](0022-system-preferences.md), [0045](0045-design-tokens-and-theming.md), [0060](0060-grid-and-size-conditions.md), [0067](0067-bounded-relation-conditions-and-skin-as-data.md), [0069](0069-condition-stacking.md), [0070](0070-shadcn-theme-roles-and-oklch.md), [0072](0072-high-contrast-state-fills.md) |
@@ -106,6 +106,7 @@
 | [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) | 默认关闭按需重型特性、分级发布 Profile 与 D3D12 阴影 LUT 默认化 | superseded-in-part | 2026-12-31 | supersedes [0020](0020-application-segmentation-data.md), [0076](0076-authoring-surfaces-and-css-text.md); superseded by [0103](0103-engine-content-presets-and-two-layer-fail-closed.md), [0104](0104-generic-reactive-row-store-and-extract-todo-domain.md) |
 | [0103](0103-engine-content-presets-and-two-layer-fail-closed.md) | 引擎内容分级预设、原子能力门控与双层闭默认握手 | accepted | 2027-01-01 | supersedes [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) |
 | [0104](0104-generic-reactive-row-store-and-extract-todo-domain.md) | 通用响应式行 Store、统一写入门与迁出 Todo 领域模型 | accepted | 2027-01-01 | supersedes [0038](0038-reactive-commit-pipeline-and-structure-write-gate.md), [0039](0039-generic-row-identity-and-for-data-entry.md), [0102](0102-default-features-release-profiles-and-d3d12-shadow-lut.md) |
+| [0105](0105-vertical-component-isolation-and-single-source-shadcn-registry.md) | 全纵向逐组件隔离、单源 `shadcn` 注册表与双模式分发 | accepted | 2027-01-01 | supersedes [0055](0055-ui-crate-and-facade.md), [0068](0068-shadcn-skin-crate-and-second-public-path.md), [0070](0070-shadcn-theme-roles-and-oklch.md) |
 | 0023 | （未使用） | - | - | 编号保留，不复用 |
 | 0024 | （未使用） | - | - | 编号保留，不复用 |
 | 0025 | （未使用） | - | - | 编号保留，不复用 |

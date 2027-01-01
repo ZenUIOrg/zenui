@@ -1694,6 +1694,7 @@ dependencies = [
  "naga",
  "serde",
  "serde_json",
+ "zenui-cli",
  "zenui-gpu",
 ]
 
@@ -1763,6 +1764,17 @@ dependencies = [
  "zenui-runtime",
  "zenui-style",
  "zenui-view",
+]
+
+[[package]]
+name = "zenui-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zenui-css",
+ "zenui-style",
+ "zenui-tailwind",
 ]
 
 [[package]]

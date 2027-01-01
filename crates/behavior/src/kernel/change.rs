@@ -33,8 +33,8 @@ pub enum ChangeSource {
     Programmatic,
     /// 代理（AI agent）的调用，以及它引起的变化。
     ///
-    /// 由显式来源（例如 [`ChangeOptions::with_source`](crate::kernel::ChangeOptions::with_source)
-    /// 或 [`ActionDetails::new`](crate::kernel::ActionDetails::new)）
+    /// 由显式来源（例如 `ChangeOptions::with_source`
+    /// 或 `ActionDetails::new`）
     /// 传入，并在 [`resolve_source`] 中优先于具体输入事件沿整条因果链传递。
     Agent,
 }

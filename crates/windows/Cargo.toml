@@ -62,13 +62,13 @@ zenui-runtime.workspace = true
 zenui-style.workspace = true
 
 [dev-dependencies]
-zenui-behavior.workspace = true
+zenui-behavior = { workspace = true, features = ["all"] }
 zenui-demo.workspace = true
 zenui-macro.workspace = true
 zenui-test-support.workspace = true
 # UIA 客户端与 shadcn 按钮验收通过真实宿主挂载组件，断言键盘按压态与无障碍语义。
-zenui-shadcn.workspace = true
-zenui-ui.workspace = true
+zenui-shadcn = { workspace = true, features = ["all"] }
+zenui-ui = { workspace = true, features = ["all"] }
 
 [lints]
 workspace = true

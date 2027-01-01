@@ -31,27 +31,30 @@ use super::TooltipController;
 use crate::overlay_arrow::uses_absolute_placement;
 use crate::overlay_shell::{AnchoredSurface, SurfacePanel};
 
-static TRIGGER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("rounded-sm focus-visible:outline-2 focus-visible:outline-ring")
-    });
-static PANEL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-1 bg-surface text-foreground border border-border rounded-md shadow-md px-3 py-2"
-        )
-    });
-static PANEL_ARROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "relative flex flex-col gap-1 bg-surface text-foreground border border-border rounded-md shadow-md px-3 py-2 pt-8"
-        )
-    });
-static OVERLAY_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40 transition duration-150"));
-static OVERLAY_STILL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("z-40 transition-none"));
-
+#[inline]
+fn trigger_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("rounded-sm focus-visible:outline-2 focus-visible:outline-ring")
+}
+#[inline]
+fn panel_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-1 bg-surface text-foreground border border-border rounded-md shadow-md px-3 py-2"
+    )
+}
+#[inline]
+fn panel_arrow_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "relative flex flex-col gap-1 bg-surface text-foreground border border-border rounded-md shadow-md px-3 py-2 pt-8"
+    )
+}
+#[inline]
+fn overlay_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("z-40 transition duration-150")
+}
+#[inline]
+fn overlay_still_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("z-40 transition-none")
+}
 /// 一次挂载的输入；`Tooltip` 与 `HoverCard` 共用同一份结构。
 struct TooltipSpec {
     /// 内容面板的可访问名称，也是锚点 `described-by` 提供的 HelpText。
@@ -239,7 +242,7 @@ fn build_trigger(
         "button",
         trigger_ref,
         attrs,
-        *TRIGGER_STYLES,
+        trigger_styles(),
         Vec::new(),
         vec![PlanNode::Factory(trigger)],
     )
@@ -253,9 +256,9 @@ fn build_panel(
     children: Children,
 ) -> SurfacePanel {
     let panel_styles = if options.has_arrow() && uses_absolute_placement(options.side_value()) {
-        *PANEL_ARROW_STYLES
+        panel_arrow_styles()
     } else {
-        *PANEL_STYLES
+        panel_styles()
     };
     let panel = SurfacePanel::new(panel_styles)
         .with_ref(content_ref)
@@ -319,9 +322,9 @@ fn build_overlay(
     let collision = options.collision_value();
     // 进入与退出共用一个根过渡；两个方向都关闭时根不声明过渡。
     let overlay_styles = if options.has_enter_motion() || options.has_exit_motion() {
-        *OVERLAY_STYLES
+        overlay_styles()
     } else {
-        *OVERLAY_STILL_STYLES
+        overlay_still_styles()
     };
     // 锚点事实槽挂在始终挂载的轻量 overlay 根上；关闭与等待打开时都要
     // 能收到几何事实并取消延迟。

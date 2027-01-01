@@ -25,72 +25,88 @@ use super::SheetController;
 use super::options::SheetSide;
 use crate::overlay_shell::WindowSurface;
 
-static PANEL_LEFT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 absolute top-0 bottom-0 left-0"
-        )
-    });
-static PANEL_RIGHT_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 absolute top-0 bottom-0 right-0"
-        )
-    });
-static PANEL_TOP_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 absolute top-0 left-0 right-0"
-        )
-    });
-static PANEL_BOTTOM_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 absolute bottom-0 left-0 right-0"
-        )
-    });
-static PANEL_INLINE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!(
-            "relative flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 h-full"
-        )
-    });
-static TITLE_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-lg font-semibold text-foreground"));
-static DESCRIPTION_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("text-sm text-muted-foreground"));
-static BACKDROP_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute inset-0"));
-static DISMISS_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("absolute inset-0"));
-static SPACER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("flex-1"));
-static FRAME_MODAL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("relative flex flex-col z-50 transition duration-150")
-    });
-static FRAME_MODAL_ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("relative flex flex-row z-50 transition duration-150")
-    });
-static FRAME_MODAL_STILL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("relative flex flex-col z-50 transition-none"));
-static FRAME_MODAL_STILL_ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("relative flex flex-row z-50 transition-none"));
-static FRAME_DRAWER_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("relative flex flex-col z-40 transition duration-150")
-    });
-static FRAME_DRAWER_ROW_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| {
-        crate::ui_recipe!("relative flex flex-row z-40 transition duration-150")
-    });
-static FRAME_DRAWER_STILL_STYLES: ::std::sync::LazyLock<&'static ::zenui_style::cascade::Sheet> =
-    ::std::sync::LazyLock::new(|| crate::ui_recipe!("relative flex flex-col z-40 transition-none"));
-static FRAME_DRAWER_STILL_ROW_STYLES: ::std::sync::LazyLock<
-    &'static ::zenui_style::cascade::Sheet,
-> = ::std::sync::LazyLock::new(|| crate::ui_recipe!("relative flex flex-row z-40 transition-none"));
-
+#[inline]
+fn panel_left_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 absolute top-0 bottom-0 left-0"
+    )
+}
+#[inline]
+fn panel_right_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 absolute top-0 bottom-0 right-0"
+    )
+}
+#[inline]
+fn panel_top_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 absolute top-0 left-0 right-0"
+    )
+}
+#[inline]
+fn panel_bottom_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 absolute bottom-0 left-0 right-0"
+    )
+}
+#[inline]
+fn panel_inline_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!(
+        "relative flex flex-col gap-3 bg-surface text-foreground border border-border shadow-lg p-4 overflow-y-auto shrink-0 h-full"
+    )
+}
+#[inline]
+fn title_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-lg font-semibold text-foreground")
+}
+#[inline]
+fn description_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("text-sm text-muted-foreground")
+}
+#[inline]
+fn backdrop_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("absolute inset-0")
+}
+#[inline]
+fn dismiss_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("absolute inset-0")
+}
+#[inline]
+fn spacer_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("flex-1")
+}
+#[inline]
+fn frame_modal_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative flex flex-col z-50 transition duration-150")
+}
+#[inline]
+fn frame_modal_row_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative flex flex-row z-50 transition duration-150")
+}
+#[inline]
+fn frame_modal_still_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative flex flex-col z-50 transition-none")
+}
+#[inline]
+fn frame_modal_still_row_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative flex flex-row z-50 transition-none")
+}
+#[inline]
+fn frame_drawer_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative flex flex-col z-40 transition duration-150")
+}
+#[inline]
+fn frame_drawer_row_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative flex flex-row z-40 transition duration-150")
+}
+#[inline]
+fn frame_drawer_still_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative flex flex-col z-40 transition-none")
+}
+#[inline]
+fn frame_drawer_still_row_styles() -> &'static ::zenui_style::cascade::Sheet {
+    crate::ui_recipe!("relative flex flex-row z-40 transition-none")
+}
 /// 一次挂载的输入；`Sheet` 与 `Drawer` 共用同一份结构。
 pub(crate) struct SheetSpec {
     /// 面板标题；同时是框架的 `labelled-by` 目标。
@@ -191,7 +207,7 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
         "text",
         title_ref,
         Vec::new(),
-        *TITLE_STYLES,
+        title_styles(),
         Vec::new(),
         vec![PlanNode::Text(Read::Static(title))],
     ));
@@ -200,7 +216,7 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
             "text",
             description_ref,
             Vec::new(),
-            *DESCRIPTION_STYLES,
+            description_styles(),
             Vec::new(),
             vec![PlanNode::Text(Read::Static(description))],
         ));
@@ -259,11 +275,11 @@ pub(crate) fn mount_sheet(controller: &SheetController, spec: SheetSpec) -> Moun
 
 fn panel_styles(side: SheetSide) -> &'static ::zenui_style::cascade::Sheet {
     match side {
-        SheetSide::Left => *PANEL_LEFT_STYLES,
-        SheetSide::Right => *PANEL_RIGHT_STYLES,
-        SheetSide::Top => *PANEL_TOP_STYLES,
-        SheetSide::Bottom => *PANEL_BOTTOM_STYLES,
-        SheetSide::Start | SheetSide::End => *PANEL_INLINE_STYLES,
+        SheetSide::Left => panel_left_styles(),
+        SheetSide::Right => panel_right_styles(),
+        SheetSide::Top => panel_top_styles(),
+        SheetSide::Bottom => panel_bottom_styles(),
+        SheetSide::Start | SheetSide::End => panel_inline_styles(),
     }
 }
 
@@ -274,14 +290,14 @@ fn frame_styles(
 ) -> &'static ::zenui_style::cascade::Sheet {
     let row = matches!(side, SheetSide::Start | SheetSide::End);
     match (modal, row, animated) {
-        (true, false, true) => *FRAME_MODAL_STYLES,
-        (true, true, true) => *FRAME_MODAL_ROW_STYLES,
-        (true, false, false) => *FRAME_MODAL_STILL_STYLES,
-        (true, true, false) => *FRAME_MODAL_STILL_ROW_STYLES,
-        (false, false, true) => *FRAME_DRAWER_STYLES,
-        (false, true, true) => *FRAME_DRAWER_ROW_STYLES,
-        (false, false, false) => *FRAME_DRAWER_STILL_STYLES,
-        (false, true, false) => *FRAME_DRAWER_STILL_ROW_STYLES,
+        (true, false, true) => frame_modal_styles(),
+        (true, true, true) => frame_modal_row_styles(),
+        (true, false, false) => frame_modal_still_styles(),
+        (true, true, false) => frame_modal_still_row_styles(),
+        (false, false, true) => frame_drawer_styles(),
+        (false, true, true) => frame_drawer_row_styles(),
+        (false, false, false) => frame_drawer_still_styles(),
+        (false, true, false) => frame_drawer_still_row_styles(),
     }
 }
 
@@ -299,7 +315,7 @@ fn build_backdrop(controller: &SheetController, outside_dismiss: bool) -> PlanNo
     crate::ui_element(
         "view",
         attrs,
-        *BACKDROP_STYLES,
+        backdrop_styles(),
         vec![zenui_view::style_css(
             "background-color",
             Read::Static(Color::Token(ColorToken::Overlay)),
@@ -324,7 +340,7 @@ fn build_dismiss_layer(controller: &SheetController) -> PlanNode {
                 event.consume();
             }),
         ],
-        *DISMISS_STYLES,
+        dismiss_styles(),
         Vec::new(),
         Vec::new(),
     )
@@ -345,7 +361,7 @@ fn build_spacer() -> PlanNode {
                 Read::Static(true),
             ),
         ],
-        *SPACER_STYLES,
+        spacer_styles(),
         Vec::new(),
         Vec::new(),
     )

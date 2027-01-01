@@ -28,7 +28,9 @@ use zenui_view::{
 
 use super::options::{FieldContext, FieldFlag, FieldSubmitHandler};
 use super::styles::{control_styles, description_styles, error_styles, label_styles, root_styles};
-use crate::form::{FormField, FormFieldRegistration};
+use crate::form_bridge::{FormField, FormFieldRegistration};
+#[allow(unused_imports)]
+pub(crate) use crate::prop::require_label;
 
 /// 字段组合的挂载输入；由组件从公开选项构造。
 pub(crate) struct FieldSpec {
@@ -87,24 +89,28 @@ impl FieldSpec {
     }
 
     /// 用控件自己的“值是否已填写”事实替换选项默认值。
+    #[allow(dead_code)]
     pub(crate) fn with_filled(mut self, filled: FieldFlag) -> Self {
         self.filled = filled;
         self
     }
 
     /// 设置字段在父表单里的 Enter 策略；多行编辑器使用 `Ignore`。
+    #[allow(dead_code)]
     pub(crate) fn with_enter_policy(mut self, enter: EnterPolicy) -> Self {
         self.enter = enter;
         self
     }
 
     /// 用控件自己派生的无效事实替换选项默认值。
+    #[allow(dead_code)]
     pub(crate) fn with_invalid(mut self, invalid: FieldFlag) -> Self {
         self.invalid = invalid;
         self
     }
 
     /// 应用没有配置错误文本时使用控件自己的默认文本。
+    #[allow(dead_code)]
     pub(crate) fn with_error_fallback(mut self, error: String) -> Self {
         if self.error.is_empty() {
             self.error = error;
@@ -290,6 +296,7 @@ pub(crate) fn mount_field(
 }
 
 /// 控件共享的关系、状态与禁用绑定。
+#[allow(dead_code)]
 pub(crate) fn control_attrs(context: &FieldContext) -> Vec<Attr> {
     let mut attrs = Vec::with_capacity(8);
     attrs.push(semantic_relation(AttrKey::LabelledBy, context.label()));
@@ -311,6 +318,7 @@ pub(crate) fn control_attrs(context: &FieldContext) -> Vec<Attr> {
 }
 
 /// 无效时把控件边框切换到破坏性颜色 token。
+#[allow(dead_code)]
 pub(crate) fn control_inline_styles(context: &FieldContext) -> Vec<zenui_view::CssInlineStyle> {
     let invalid = context.invalid_memo();
     let border = memo(move || {
@@ -324,6 +332,7 @@ pub(crate) fn control_inline_styles(context: &FieldContext) -> Vec<zenui_view::C
 }
 
 /// 带字段关系与状态的文本输入控件计划。
+#[allow(dead_code)]
 pub(crate) fn text_input_plan(
     context: &FieldContext,
     mut attrs: Vec<Attr>,
@@ -442,14 +451,5 @@ pub(crate) fn validate_access_key(key: Option<char>, name: &'static str) -> Moun
     match key {
         Some(key) if key.is_whitespace() => Err(MountError::Component(name)),
         _ => Ok(()),
-    }
-}
-
-/// 校验可见标签：字段组件的可访问名称不能为空。
-pub(crate) fn require_label(label: &str, name: &'static str) -> MountResult<()> {
-    if label.trim().is_empty() {
-        Err(MountError::Component(name))
-    } else {
-        Ok(())
     }
 }
