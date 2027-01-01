@@ -84,12 +84,30 @@ fn expand_class_tokens(raw: &str, style_map: &StyleMap) -> Result<String, String
             let classes = style_map.get(tok).ok_or_else(|| {
                 format!("风格 `{}` 缺少必需的 `.{tok}` 样式钩子定义", style_map.name)
             })?;
-            expanded_tokens.push(classes);
+            expanded_tokens.push(escape_rust_string_content(classes));
         } else {
-            expanded_tokens.push(tok);
+            expanded_tokens.push(tok.to_owned());
         }
     }
     Ok(expanded_tokens.join(" "))
+}
+
+/// 转义待插入普通 Rust `"..."` 字符串字面量的 `StyleMap` 展开文本，
+/// 确保有效 CSS 候选中的 `"`、`\`、换行等字符生成合法且语义保真的 Rust 字面量。
+fn escape_rust_string_content(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// 定位下一处 `recipe!(... "...")` 调用中的字符串字面量内容起止位置（跳过注释、普通/原始字符串与字符字面量）。
@@ -129,25 +147,37 @@ fn find_next_recipe_string(source: &str, from: usize) -> Option<RecipeStringSpan
             i = skip_quoted_string(bytes, i);
             continue;
         }
-        if source[i..].starts_with("recipe!") {
+        if bytes[i..].starts_with(b"recipe!") {
             let prev_ident = i > 0 && is_ident_byte(bytes[i - 1]);
             if !prev_ident {
-                let mut j = i + "recipe!".len();
+                let mut j = i + b"recipe!".len();
                 while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
                 if j < bytes.len() && bytes[j] == b'(' {
                     j += 1;
-                    // 跳过可选的 `root = ...;`
+                    // 跳过可选的 `root = ...;`（要求 `root` 词边界，且在 `)` / `"` 前命中 `;`）
                     while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                         j += 1;
                     }
-                    if source[j..].starts_with("root")
-                        && let Some(semi_rel) = source[j..].find(';')
+                    if bytes[j..].starts_with(b"root")
+                        && bytes
+                            .get(j + 4)
+                            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'=')
                     {
-                        j += semi_rel + 1;
-                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                            j += 1;
+                        let mut s = j + 4;
+                        while s < bytes.len()
+                            && bytes[s] != b';'
+                            && bytes[s] != b')'
+                            && bytes[s] != b'"'
+                        {
+                            s += 1;
+                        }
+                        if bytes.get(s) == Some(&b';') {
+                            j = s + 1;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
                         }
                     }
                     if j < bytes.len() && bytes[j] == b'"' {
@@ -279,22 +309,134 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// 在顶层 `#[cfg(...test...)]\nmod tests` 边界切分生产代码与 crate 内部测试模块。
+/// 在顶层 `#[cfg(...test...)] ... mod tests` 边界切分生产代码与 crate 内部测试模块。
+///
+/// 支持单行与 `rustfmt` 折行的多行 `#[cfg(all(\n    test,\n    ...))]` 以及紧邻 `mod tests`
+/// 之前的多个外层属性（如 `#[allow(...)]`）。
 fn split_prod_and_test_tail(source: &str) -> (&str, &str) {
     let mut offset = 0usize;
-    let mut lines = source.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
+    let mut pending_attr_start: Option<usize> = None;
+    let mut has_cfg_test = false;
+    let mut attr_bracket_depth = 0usize;
+    let mut current_attr_buf = String::new();
+
+    for line in source.split_inclusive('\n') {
         let trimmed = line.trim();
-        if trimmed.starts_with("#[cfg(")
-            && trimmed.contains("test")
-            && let Some(next_line) = lines.peek()
-            && next_line.trim_start().starts_with("mod tests")
-        {
-            return (&source[..offset], &source[offset..]);
+        if attr_bracket_depth > 0 {
+            current_attr_buf.push_str(trimmed);
+            current_attr_buf.push(' ');
+            attr_bracket_depth = update_attr_bracket_depth(trimmed, attr_bracket_depth);
+            if attr_bracket_depth == 0 {
+                if is_cfg_test_attr(&current_attr_buf) {
+                    has_cfg_test = true;
+                }
+                current_attr_buf.clear();
+            }
+            offset += line.len();
+            continue;
         }
+
+        if line.starts_with("#[") {
+            if pending_attr_start.is_none() {
+                pending_attr_start = Some(offset);
+            }
+            current_attr_buf.clear();
+            current_attr_buf.push_str(trimmed);
+            current_attr_buf.push(' ');
+            attr_bracket_depth = update_attr_bracket_depth(trimmed, 0);
+            if attr_bracket_depth == 0 {
+                if is_cfg_test_attr(&current_attr_buf) {
+                    has_cfg_test = true;
+                }
+                current_attr_buf.clear();
+            }
+            offset += line.len();
+            continue;
+        }
+
+        if pending_attr_start.is_some() && (trimmed.is_empty() || trimmed.starts_with("//")) {
+            offset += line.len();
+            continue;
+        }
+
+        if has_cfg_test
+            && line.starts_with("mod tests")
+            && is_top_level_mod_tests_line(trimmed)
+            && let Some(start) = pending_attr_start
+        {
+            return (&source[..start], &source[start..]);
+        }
+
+        pending_attr_start = None;
+        has_cfg_test = false;
+        current_attr_buf.clear();
         offset += line.len();
     }
     (source, "")
+}
+
+fn update_attr_bracket_depth(line: &str, mut depth: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if !in_str && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if in_str && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_str = !in_str,
+            b'[' if !in_str => depth += 1,
+            b']' if !in_str => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    depth
+}
+
+fn is_cfg_test_attr(attr: &str) -> bool {
+    let trimmed = attr.trim();
+    if !trimmed.starts_with("#[cfg(") {
+        return false;
+    }
+    // 精确按标识符边界匹配 `test`，避免误伤 `feature = "my-test"` 或 `test_support`
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        if in_str && bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_str = !in_str;
+            i += 1;
+            continue;
+        }
+        if !in_str && bytes[i..].starts_with(b"test") {
+            let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let next_ok = bytes.get(i + 4).is_none_or(|b| !is_ident_byte(*b));
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_top_level_mod_tests_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("mod tests") else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with('{')
+        || rest.starts_with(';')
+        || rest.starts_with(char::is_whitespace)
 }
 
 /// 将内部 crate 导入、宏根与兄弟模块路径改写为公开 `zenui` facade 路径。

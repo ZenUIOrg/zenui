@@ -330,3 +330,254 @@ fn missing_cn_hook_and_malformed_css_fail_closed() {
         "raw string must stay untouched: {expanded}"
     );
 }
+
+#[test]
+fn style_map_and_adapt_handle_descendant_combinators_quotes_comments_and_non_selector_brackets() {
+    let adapt = AdaptRules::load(&registry_dir().join("styles/zenui-adapt.toml")).expect("adapt");
+
+    // 1. `_` 后代组合符不吞噬标签名
+    assert_eq!(
+        adapt.adapt_token("[&_svg_path]:fill-current"),
+        "[&_icon_path]:fill-current"
+    );
+    assert_eq!(
+        adapt.adapt_token("[&_input_+_label]:ps-2"),
+        "[&_text-input_+_label]:ps-2"
+    );
+    assert_eq!(
+        adapt.adapt_token("group-[&_svg_path]/card:fill-current"),
+        "group-[&_icon_path]/card:fill-current"
+    );
+    assert_eq!(adapt.adapt_token("[&:has(>svg)]:p-2"), "[&:has(>icon)]:p-2");
+
+    // 2. 属性变体、引号内容与工具类任意值绝不被误改
+    assert_eq!(
+        adapt.adapt_token("data-[input]:bg-red-500"),
+        "data-[input]:bg-red-500"
+    );
+    assert_eq!(
+        adapt.adapt_token("group-data-[input]:border-ring"),
+        "group-data-[input]:border-ring"
+    );
+    assert_eq!(adapt.adapt_token("bg-[url(img.png)]"), "bg-[url(img.png)]");
+    assert_eq!(
+        adapt.adapt_token("before:content-['a>svg:b']"),
+        "before:content-['a>svg:b']"
+    );
+    assert_eq!(
+        adapt.adapt_token("[&[data-x=\"a>svg:b\"]]:z-10"),
+        "[&[data-x=\"a>svg:b\"]]:z-10"
+    );
+    assert_eq!(
+        adapt.adapt_token("[&_svg]:has-[>img]:bg-[url(img.png)]"),
+        "[&_icon]:has-[>image]:bg-[url(img.png)]"
+    );
+
+    // 3. CSS 引号内的 `/*` 与 `/*...*/` 不被误识别为块注释，且反斜杠转义引号被正确保留
+    let parsed = StyleMap::parse(
+        "comments-in-quotes",
+        concat!(
+            "/* real comment */\n",
+            ".cn-q {\n",
+            "  @apply before:content-['a/*b'] before:content-[\"c/*d*/e\"] data-[foo=bar\\\"baz]:p-4 flex;\n",
+            "}\n",
+        ),
+        &adapt,
+    )
+    .expect("quotes with /* and escaped quotes must parse");
+    assert_eq!(
+        parsed.get("cn-q"),
+        Some("before:content-['a/*b'] before:content-[\"c/*d*/e\"] data-[foo=bar\\\"baz]:p-4 flex")
+    );
+}
+
+#[test]
+fn transform_escapes_rust_literals_survives_unicode_and_strips_multiline_cfg_tests() {
+    let adapt = AdaptRules::default();
+    let css = concat!(
+        ".cn-esc {\n",
+        "  @apply flex before:content-[\"x\"] [&[data-state=\"open\"]]:bg-primary [[data-x=\\&]]:z-10 data-[foo=bar\\\"baz]:p-4;\n",
+        "}\n",
+    );
+    let map = StyleMap::parse("esc", css, &adapt).expect("parse esc css");
+
+    #[cfg(feature = "validate-css")]
+    {
+        let mut subset = std::collections::BTreeSet::new();
+        subset.insert("cn-esc".to_owned());
+        crate::validate::validate_style_subset(&map, &subset)
+            .expect("escaped candidates must pass CURRENT validation");
+    }
+
+    // Unicode 标识符 + malformed `recipe!(root_id)` + 多行 `#[cfg(all(...))]` + 中间 `#[allow(...)]`
+    let template = concat!(
+        "pub fn demo() -> &'static Sheet {\n",
+        "    let 标签 = 1;\n",
+        "    let _ = 标签;\n",
+        "    let _ = recipe!(root_id);\n",
+        "    recipe!(root = ::zenui_runtime; \"cn-esc\")\n",
+        "}\n",
+        "\n",
+        "#[cfg(\n",
+        "    all(\n",
+        "        test,\n",
+        "        feature = \"button\",\n",
+        "        feature = \"input\",\n",
+        "    )\n",
+        ")]\n",
+        "#[allow(clippy::unwrap_used)]\n",
+        "mod tests {\n",
+        "    #[test]\n",
+        "    fn internal_only() {}\n",
+        "}\n",
+    );
+
+    assert_eq!(
+        collect_template_hooks(template)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec!["cn-esc".to_owned()]
+    );
+
+    let copy_in = expand_for_copy_in(template, &map, &[]).expect("expand copy-in");
+    assert!(
+        copy_in.contains(
+            r#"recipe!("flex before:content-[\"x\"] [&[data-state=\"open\"]]:bg-primary [[data-x=\\&]]:z-10 data-[foo=bar\\\"baz]:p-4")"#
+        ),
+        "expanded literal must escape quotes and backslashes for Rust:\n{copy_in}"
+    );
+    assert!(
+        !copy_in.contains("mod tests"),
+        "multi-line cfg(test) tail must be stripped:\n{copy_in}"
+    );
+    assert!(
+        !copy_in.contains("clippy::unwrap_used"),
+        "attributes attached to mod tests must be stripped:\n{copy_in}"
+    );
+
+    let managed = expand_for_shadcn_crate(template, &map).expect("expand managed");
+    assert!(
+        managed.contains("fn internal_only()"),
+        "managed output must preserve test tail:\n{managed}"
+    );
+}
+
+#[test]
+fn manifest_validation_blocks_path_traversal_and_invalid_identifiers() {
+    let base_json = r#"{
+        "schema_version": 1,
+        "default_style": "nova",
+        "styles": ["nova"],
+        "adapt_file": "styles/zenui-adapt.toml",
+        "components": [{
+            "name": "badge",
+            "module": "badge",
+            "file": "components/badge.rs",
+            "pure_structural": true
+        }]
+    }"#;
+    let valid: RegistryManifest = serde_json::from_str(base_json).expect("valid json");
+    valid.validate().expect("valid manifest");
+
+    let mut bad_module = valid.clone();
+    bad_module.components[0].module = "../../outside".to_owned();
+    assert!(bad_module.validate().is_err());
+
+    let mut kw_module = valid.clone();
+    kw_module.components[0].module = "mod".to_owned();
+    assert!(kw_module.validate().is_err());
+
+    let mut bad_file = valid.clone();
+    bad_file.components[0].file = "../secret.rs".to_owned();
+    assert!(bad_file.validate().is_err());
+
+    let mut abs_file = valid.clone();
+    abs_file.components[0].file = "/etc/passwd".to_owned();
+    assert!(abs_file.validate().is_err());
+
+    let mut bad_adapt = valid.clone();
+    bad_adapt.adapt_file = "../evil.toml".to_owned();
+    assert!(bad_adapt.validate().is_err());
+
+    let mut bad_style = valid.clone();
+    bad_style.styles = vec!["../evil".to_owned()];
+    bad_style.default_style = "../evil".to_owned();
+    assert!(bad_style.validate().is_err());
+
+    let mut missing_default = valid;
+    missing_default.default_style = "maia".to_owned();
+    assert!(missing_default.validate().is_err());
+}
+
+#[test]
+fn update_mod_rs_recognizes_visibility_and_comments_and_ignores_nested_test_mods() {
+    let reg = registry_dir();
+    let tmp = TempDirGuard::new("mod-rs-dedup");
+    let out_dir = tmp.0.join("ui");
+    fs::create_dir_all(&out_dir).expect("mkdir");
+    fs::write(out_dir.join("button.rs"), "// existing\n").expect("write button");
+    fs::write(
+        out_dir.join("mod.rs"),
+        concat!(
+            "pub(crate) mod button;\n",
+            "pub(super) mod input;\n",
+            "pub mod textarea; // customized\n",
+            "const Q: char = '\"';\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    mod input_group {}\n",
+            "}\n",
+        ),
+    )
+    .expect("write mod.rs");
+
+    let _ = add_components(&AddOptions {
+        registry_dir: reg,
+        out_dir: out_dir.clone(),
+        style: "nova".to_owned(),
+        components: vec!["input-group".to_owned()],
+        dry_run: false,
+        overwrite: false,
+        validate_css: cfg!(feature = "validate-css"),
+    })
+    .expect("add input-group");
+
+    let mod_rs = fs::read_to_string(out_dir.join("mod.rs")).expect("read mod.rs");
+    assert_eq!(
+        mod_rs.matches("mod button;").count(),
+        1,
+        "must not duplicate pub(crate) mod button:\n{mod_rs}"
+    );
+    assert_eq!(
+        mod_rs.matches("mod input;").count(),
+        1,
+        "must not duplicate pub(super) mod input:\n{mod_rs}"
+    );
+    assert_eq!(
+        mod_rs.matches("mod textarea;").count(),
+        1,
+        "must not duplicate commented mod textarea:\n{mod_rs}"
+    );
+    assert!(
+        mod_rs.contains("pub mod input_group;\n"),
+        "nested mod inside tests block must not mask top-level pub mod input_group:\n{mod_rs}"
+    );
+}
+
+#[cfg(not(feature = "validate-css"))]
+#[test]
+fn add_components_fails_closed_when_validate_css_requested_without_feature() {
+    let reg = registry_dir();
+    let tmp = TempDirGuard::new("validate-fail-closed");
+    let err = add_components(&AddOptions {
+        registry_dir: reg,
+        out_dir: tmp.0.join("ui"),
+        style: "nova".to_owned(),
+        components: vec!["badge".to_owned()],
+        dry_run: true,
+        overwrite: false,
+        validate_css: true,
+    })
+    .expect_err("validate_css=true without feature must fail closed");
+    assert!(err.contains("validate-css"), "{err}");
+}

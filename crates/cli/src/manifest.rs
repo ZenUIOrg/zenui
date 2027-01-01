@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -72,11 +72,11 @@ impl RegistryManifest {
         Ok(manifest)
     }
 
-    /// 校验清单内部一致性（版本号、唯一名、无悬空依赖、无环）。
+    /// 校验清单内部一致性（版本号、安全路径与标识符约束、唯一名、无悬空依赖、无环）。
     ///
     /// # Errors
     ///
-    /// 清单结构不合法或组件依赖图包含环时返回错误。
+    /// 清单结构不合法、字段包含路径遍历/非法标识符或组件依赖图包含环时返回错误。
     pub fn validate(&self) -> Result<(), String> {
         if self.schema_version != 1 {
             return Err(format!(
@@ -84,11 +84,56 @@ impl RegistryManifest {
                 self.schema_version
             ));
         }
+        if self.styles.is_empty() {
+            return Err("注册表清单 styles 不能为空".to_owned());
+        }
+        let mut seen_styles = BTreeSet::new();
+        for style in &self.styles {
+            if !is_safe_kebab_slug(style) {
+                return Err(format!(
+                    "注册表风格名 `{style}` 非法（仅允许小写 `[a-z0-9-]` 且首字符为字母或数字）"
+                ));
+            }
+            if !seen_styles.insert(style.as_str()) {
+                return Err(format!("注册表包含重复风格名 `{style}`"));
+            }
+        }
+        if !seen_styles.contains(self.default_style.as_str()) {
+            return Err(format!(
+                "注册表 default_style `{}` 未登记在 styles 列表中",
+                self.default_style
+            ));
+        }
+        if !is_safe_relative_path(&self.adapt_file) {
+            return Err(format!(
+                "注册表 adapt_file `{}` 必须是无 `..` 与盘符的安全相对路径",
+                self.adapt_file
+            ));
+        }
+
         let mut by_name = BTreeMap::new();
         let mut by_module = BTreeSet::new();
         for entry in &self.components {
             if entry.name.is_empty() || entry.module.is_empty() {
                 return Err("注册表组件条目缺少 name 或 module".to_owned());
+            }
+            if !is_safe_kebab_slug(&entry.name) {
+                return Err(format!(
+                    "注册表组件名 `{}` 非法（仅允许小写 `[a-z0-9-]` 且首字符为字母或数字）",
+                    entry.name
+                ));
+            }
+            if !is_valid_rust_module_ident(&entry.module) {
+                return Err(format!(
+                    "注册表组件 `{}` 的 module `{}` 不是合法的 ASCII Rust 模块标识符",
+                    entry.name, entry.module
+                ));
+            }
+            if !is_safe_relative_path(&entry.file) {
+                return Err(format!(
+                    "注册表组件 `{}` 的模板路径 `{}` 必须是无 `..` 与盘符的安全相对路径",
+                    entry.name, entry.file
+                ));
             }
             if by_name.insert(entry.name.as_str(), entry).is_some() {
                 return Err(format!("注册表包含重复组件名 `{}`", entry.name));
@@ -223,4 +268,101 @@ impl RegistryManifest {
 #[must_use]
 pub fn normalize_component_name(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn is_safe_kebab_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_safe_relative_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') {
+        return false;
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return false;
+    }
+    let mut count = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => count += 1,
+            _ => return false,
+        }
+    }
+    count > 0
+}
+
+fn is_valid_rust_module_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || s == "_" {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0] == b'_') {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return false;
+    }
+    !matches!(
+        s,
+        "abstract"
+            | "as"
+            | "async"
+            | "await"
+            | "become"
+            | "box"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "do"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "final"
+            | "fn"
+            | "for"
+            | "gen"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "macro"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "override"
+            | "priv"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "try"
+            | "type"
+            | "typeof"
+            | "unsafe"
+            | "unsized"
+            | "use"
+            | "virtual"
+            | "where"
+            | "while"
+            | "yield"
+    )
 }

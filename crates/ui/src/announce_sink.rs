@@ -6,7 +6,9 @@
 //! - 启用并挂载 `AnnouncerHost` 时，宿主通过 [`register_active_announcer`] 登记按 `runtime_id`
 //!   隔离的礼貌播报回调，并在卸载、回滚或 `Runtime` drop 时经 RAII 守卫精确注销。
 
-use std::cell::{Cell, RefCell};
+#[cfg(feature = "announcer")]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -16,6 +18,10 @@ type AnnouncerRegistry = HashMap<u32, Vec<AnnouncerEntry>>;
 
 thread_local! {
     static ACTIVE_ANNOUNCERS: RefCell<AnnouncerRegistry> = RefCell::new(HashMap::new());
+}
+
+#[cfg(feature = "announcer")]
+thread_local! {
     static NEXT_ANNOUNCER_TOKEN: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -85,7 +91,7 @@ pub(crate) fn announce_polite_in(runtime_id: u32, text: &str) -> bool {
     callback.is_some_and(|cb| cb(text))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "announcer"))]
 pub(crate) fn has_active_announcer(runtime_id: u32) -> bool {
     ACTIVE_ANNOUNCERS.with(|map| map.borrow().contains_key(&runtime_id))
 }

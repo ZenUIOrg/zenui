@@ -108,7 +108,12 @@ pub fn add_components(options: &AddOptions) -> Result<AddReport, String> {
         crate::validate::validate_style_subset(&style_map, &needed_hooks)?;
     }
     #[cfg(not(feature = "validate-css"))]
-    let _ = options.validate_css;
+    if options.validate_css {
+        return Err(
+            "已请求样式校验（validate_css = true），但当前 `zenui-cli` 未启用 `validate-css` feature"
+                .to_owned(),
+        );
+    }
 
     let all_sibling_modules: Vec<&str> = manifest
         .components
@@ -138,7 +143,7 @@ pub fn add_components(options: &AddOptions) -> Result<AddReport, String> {
 
     for (module, dest, content) in rendered_files {
         modules_for_mod_rs.insert(module);
-        if dest.exists() && !options.overwrite {
+        if dest.symlink_metadata().is_ok() && !options.overwrite {
             skipped_files.push(dest);
             continue;
         }
@@ -182,19 +187,136 @@ fn update_mod_rs(mod_file: &Path, modules: &BTreeSet<String>) -> Result<(), Stri
         output.push('\n');
     }
     for module in modules {
-        let decl = format!("pub mod {module};");
-        let already_present = output.lines().any(|line| {
-            let trimmed = line.trim();
-            trimmed == decl || trimmed == format!("mod {module};")
-        });
-        if !already_present {
-            output.push_str(&decl);
-            output.push('\n');
+        if !has_top_level_mod_decl(&output, module) {
+            output.push_str(&format!("pub mod {module};\n"));
         }
     }
 
     fs::write(mod_file, output.as_bytes())
         .map_err(|err| format!("无法写入 {}：{err}", mod_file.display()))
+}
+
+/// 在顶层花括号深度（跳过注释、字符串与嵌套块，如 `#[cfg(test)] mod tests { ... }`）
+/// 检测 `mod.rs` 是否已声明 `[pub[(...)]] mod <module>`（以 `;` 或 `{` 结尾）。
+fn has_top_level_mod_decl(source: &str, module: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut block_comment_depth = 0usize;
+
+    while i < bytes.len() {
+        // 块注释（支持 Rust 嵌套块注释）
+        if block_comment_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        // 行注释
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // 字符/字节字面量（如 `'"'`、`'\''`），避免误伤后续引号配对
+        if bytes[i] == b'\''
+            && let Some(&next) = bytes.get(i + 1)
+        {
+            if next == b'\\' {
+                let mut k = i + 2;
+                while k < bytes.len() && k < i + 12 && bytes[k] != b'\n' {
+                    if bytes[k] == b'\'' {
+                        i = k + 1;
+                        break;
+                    }
+                    k += 1;
+                }
+                if k < bytes.len() && bytes.get(k) == Some(&b'\'') {
+                    continue;
+                }
+            } else if next != b'\'' && next != b'\n' {
+                let width = if next < 0x80 {
+                    1
+                } else if next & 0xE0 == 0xC0 {
+                    2
+                } else if next & 0xF0 == 0xE0 {
+                    3
+                } else {
+                    4
+                };
+                if bytes.get(i + 1 + width) == Some(&b'\'') {
+                    i = i + 2 + width;
+                    continue;
+                }
+            }
+        }
+        // 普通字符串字面量
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        if brace_depth == 0
+            && bytes[i..].starts_with(b"mod")
+            && (i == 0 || !is_ascii_ident_byte(bytes[i - 1]))
+            && bytes.get(i + 3).is_some_and(u8::is_ascii_whitespace)
+        {
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let name_start = j;
+            while j < bytes.len() && is_ascii_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            let found = &source[name_start..j];
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if found == module && matches!(bytes.get(j), Some(b';' | b'{')) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// 格式化 `Cargo.toml` 最小特性依赖建议（零 `zenui-shadcn`）。

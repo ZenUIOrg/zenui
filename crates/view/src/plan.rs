@@ -57,8 +57,8 @@ pub struct MountPlan {
     nodes: Vec<PlanNode>,
 }
 
-/// 非泛型根元素改写回调类型（供 [`MountPlan::map_root_element_dyn`] 共享单份挂载壳实现）。
-pub type RootElementMapper = Box<dyn FnOnce(&mut ElementPlan) -> MountResult<()>>;
+/// 非泛型根元素改写回调类型（供内部 `map_root_element_dyn` 共享单份挂载壳实现）。
+type RootElementMapper = Box<dyn FnOnce(&mut ElementPlan) -> MountResult<()>>;
 
 impl MountPlan {
     /// 由顶层节点构造计划；顺序即挂载顺序，空计划挂载零个节点。
@@ -99,7 +99,7 @@ impl MountPlan {
     }
 
     /// 非泛型根元素改写核心：避免每个组件为 `map_root_element` 重复单态化挂载壳代码。
-    pub fn map_root_element_dyn(mut self, f: RootElementMapper) -> MountResult<Self> {
+    fn map_root_element_dyn(mut self, f: RootElementMapper) -> MountResult<Self> {
         if self.nodes.len() != 1 {
             return Err(crate::MountError::PartApply(
                 "map_root_element requires a MountPlan with exactly one root node",
@@ -179,7 +179,7 @@ impl PlanNode {
     }
 
     /// 非泛型单节点根元素改写核心。
-    pub fn map_root_element_dyn(self, f: RootElementMapper) -> MountResult<Self> {
+    fn map_root_element_dyn(self, f: RootElementMapper) -> MountResult<Self> {
         match self {
             Self::Element(mut element) => {
                 f(&mut element)?;

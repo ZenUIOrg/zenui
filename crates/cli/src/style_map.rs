@@ -257,7 +257,7 @@ fn split_css_statements<'a>(selector: &str, body: &'a str) -> Result<Vec<&'a str
 
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' if in_single || in_double => {
+            b'\\' => {
                 i = (i + 2).min(bytes.len());
                 continue;
             }
@@ -303,7 +303,10 @@ fn split_whitespace_aware<'a>(selector: &str, input: &'a str) -> Result<Vec<&'a 
 
     while i < bytes.len() {
         let b = bytes[i];
-        if (in_single || in_double) && b == b'\\' {
+        if b == b'\\' {
+            if start.is_none() {
+                start = Some(i);
+            }
             i = (i + 2).min(bytes.len());
             continue;
         }
@@ -349,8 +352,15 @@ fn strip_css_comments(input: &str) -> Result<String, String> {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        if !in_single
+            && !in_double
+            && i + 1 < bytes.len()
+            && bytes[i] == b'/'
+            && bytes[i + 1] == b'*'
+        {
             i += 2;
             let mut closed = false;
             while i + 1 < bytes.len() {
@@ -365,11 +375,26 @@ fn strip_css_comments(input: &str) -> Result<String, String> {
                 return Err("CSS 块注释 `/*` 未闭合".to_owned());
             }
             out.push(' ');
-        } else {
-            let ch = input[i..].chars().next().expect("valid utf-8 boundary");
-            out.push(ch);
-            i += ch.len_utf8();
+            continue;
         }
+        if bytes[i] == b'\\' {
+            out.push('\\');
+            i += 1;
+            if i < bytes.len() {
+                let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            _ => {}
+        }
+        out.push(ch);
+        i += ch.len_utf8();
     }
     Ok(out)
 }
@@ -382,8 +407,8 @@ fn find_matching_brace(text: &str, open_pos: usize) -> Option<usize> {
     let mut i = open_pos;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' if in_single || in_double => {
-                i += 2;
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
                 continue;
             }
             b'\'' if !in_double => in_single = !in_single,
@@ -454,47 +479,111 @@ fn unquote_toml_string(raw: &str) -> Option<String> {
     Some(out)
 }
 
-/// 仅在任意选择器方括号 `[...]` 的最外层（不进入嵌套 `[attr=...]` 属性选择器内）
-/// 按元素标签边界替换 `svg -> icon`、`img -> image`、`input -> text-input`。
+/// 仅对选择器类变体片段（如 `[...]`、`has-[...]`、`not-[...]`、`in-[...]`、`is-[...]`、
+/// `where-[...]`、`group-[...]`、`peer-[...]` 等）的最外层方括号执行元素标签替换
+///（`svg -> icon`、`img -> image`、`input -> text-input`），绝不触碰 `data-[...]`、
+/// `aria-[...]`、引号字符串内容或工具类核心任意值（例如 `bg-[url(img.png)]`）。
 fn rewrite_bracket_selector_tags(token: &str, map: &BTreeMap<String, String>) -> String {
-    let mut out = String::with_capacity(token.len());
-    let bytes = token.as_bytes();
+    let (variants, core) = split_variant_segments(token);
+    if variants.is_empty() {
+        return token.to_owned();
+    }
+    let mut out = String::with_capacity(token.len() + 8);
+    for seg in variants {
+        if let Some(open_sq) = seg.find('[')
+            && is_selector_variant_prefix(&seg[..open_sq])
+        {
+            out.push_str(&rewrite_selector_variant_segment(seg, map));
+        } else {
+            out.push_str(seg);
+        }
+        out.push(':');
+    }
+    out.push_str(core);
+    out
+}
+
+fn is_selector_variant_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix,
+        "" | "has-"
+            | "not-"
+            | "in-"
+            | "is-"
+            | "where-"
+            | "group-"
+            | "peer-"
+            | "group-has-"
+            | "peer-has-"
+            | "in-has-"
+            | "not-has-"
+            | "group-not-"
+            | "peer-not-"
+            | "in-not-"
+    )
+}
+
+fn rewrite_selector_variant_segment(seg: &str, map: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(seg.len() + 8);
+    let bytes = seg.as_bytes();
     let mut i = 0usize;
     let mut bracket_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
     while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            out.push('\\');
+            i += 1;
+            if i < bytes.len() {
+                let ch = seg[i..].chars().next().expect("valid utf-8");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
         match bytes[i] {
-            b'[' => {
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                out.push('\'');
+                i += 1;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                out.push('"');
+                i += 1;
+            }
+            b'[' if !in_single && !in_double => {
                 bracket_depth += 1;
                 out.push('[');
                 i += 1;
             }
-            b']' => {
+            b']' if !in_single && !in_double => {
                 bracket_depth = bracket_depth.saturating_sub(1);
                 out.push(']');
                 i += 1;
             }
-            // 仅在顶层 `[...]` 选择器上下文（depth == 1）中改写标签名，避免触碰
-            // `[data-slot=input]`、`[class*='...']` 等属性选择器或属性名。
-            b if bracket_depth == 1 && b.is_ascii_alphabetic() => {
+            // 仅在顶层 `[...]` 选择器上下文（depth == 1 且不在引号内）改写标签名；
+            // `_` 在 Tailwind 任意选择器中是后代空白组合符，绝不并入标签词。
+            b if bracket_depth == 1 && !in_single && !in_double && b.is_ascii_alphabetic() => {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
                     i += 1;
                 }
-                let word = &token[start..i];
+                let word = &seg[start..i];
                 let prev = if start > 0 {
                     Some(bytes[start - 1])
                 } else {
                     None
                 };
                 let next = bytes.get(i).copied();
-                // 仅当该词位于 CSS 组合器/起始位之后（`_`、`>`、`+`、`~`、`(`、`[`）且不紧跟 `=`（属性名）或 `(`（函数名）时视为标签。
+                // 仅当该词位于 CSS 组合器/起始位之后且不紧跟 `=`（属性名）或 `(`（函数名）时视为标签。
                 let is_tag_start =
                     matches!(prev, Some(b'[' | b'_' | b'>' | b'+' | b'~' | b'(' | b','));
                 let is_tag_end = matches!(
                     next,
-                    Some(b']' | b':' | b'[' | b'.' | b')' | b'_' | b'>' | b'+' | b'~' | b',')
+                    Some(
+                        b']' | b':' | b'[' | b'.' | b'#' | b')' | b'_' | b'>' | b'+' | b'~' | b','
+                    )
                 );
                 if is_tag_start
                     && is_tag_end
@@ -506,7 +595,7 @@ fn rewrite_bracket_selector_tags(token: &str, map: &BTreeMap<String, String>) ->
                 }
             }
             _ => {
-                let ch = token[i..].chars().next().expect("valid utf-8");
+                let ch = seg[i..].chars().next().expect("valid utf-8");
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -532,19 +621,62 @@ fn rewrite_logical_prefix(token: &str, map: &BTreeMap<String, String>) -> String
     token.to_owned()
 }
 
-fn split_variant_prefix(tok: &str) -> (&str, &str) {
+fn split_variant_segments(tok: &str) -> (Vec<&str>, &str) {
+    let bytes = tok.as_bytes();
+    let mut variants = Vec::new();
+    let mut start = 0usize;
     let mut sq = 0usize;
     let mut par = 0usize;
-    let mut last_colon = None;
-    for (idx, ch) in tok.char_indices() {
-        match ch {
-            '[' => sq += 1,
-            ']' => sq = sq.saturating_sub(1),
-            '(' => par += 1,
-            ')' => par = par.saturating_sub(1),
-            ':' if sq == 0 && par == 0 => last_colon = Some(idx),
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'[' if !in_single && !in_double => sq += 1,
+            b']' if !in_single && !in_double => sq = sq.saturating_sub(1),
+            b'(' if !in_single && !in_double => par += 1,
+            b')' if !in_single && !in_double => par = par.saturating_sub(1),
+            b':' if !in_single && !in_double && sq == 0 && par == 0 => {
+                variants.push(&tok[start..i]);
+                start = i + 1;
+            }
             _ => {}
         }
+        i += 1;
+    }
+    (variants, &tok[start..])
+}
+
+fn split_variant_prefix(tok: &str) -> (&str, &str) {
+    let bytes = tok.as_bytes();
+    let mut sq = 0usize;
+    let mut par = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut last_colon = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'[' if !in_single && !in_double => sq += 1,
+            b']' if !in_single && !in_double => sq = sq.saturating_sub(1),
+            b'(' if !in_single && !in_double => par += 1,
+            b')' if !in_single && !in_double => par = par.saturating_sub(1),
+            b':' if !in_single && !in_double && sq == 0 && par == 0 => last_colon = Some(i),
+            _ => {}
+        }
+        i += 1;
     }
     match last_colon {
         Some(idx) => (&tok[..=idx], &tok[idx + 1..]),

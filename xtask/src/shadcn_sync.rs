@@ -130,10 +130,11 @@ pub fn check(workspace: &Workspace) -> Result<String, Vec<String>> {
         }
     }
 
-    // 检查 crates/shadcn/src/ 是否存在未登记在 registry.json 的孤儿组件文件。
+    // 检查 crates/shadcn/src/ 与 registry/components/ 是否存在未登记的孤儿文件。
     check_no_orphan_files(&shadcn_src, &expected_files, &mut violations);
+    check_no_orphan_registry_templates(&reg_dir, &manifest, &mut violations);
 
-    // 检查 registry.json 与 zenui-shadcn / zenui Cargo features 1:1 对齐。
+    // 检查 registry.json 与 zenui-shadcn / zenui Cargo features 及依赖边 1:1 对齐。
     check_manifest_feature_parity(workspace, &manifest, &mut violations);
 
     // 校验全部内建风格预设的 `.cn-*` 钩子集合完全一致（无缺漏、无死钩子）。
@@ -173,30 +174,89 @@ fn check_no_orphan_files(
     expected_files: &BTreeSet<String>,
     violations: &mut Vec<String>,
 ) {
-    let entries = match fs::read_dir(shadcn_src) {
+    check_no_orphan_files_in_dir(shadcn_src, shadcn_src, expected_files, violations);
+}
+
+fn check_no_orphan_files_in_dir(
+    root: &Path,
+    dir: &Path,
+    expected_files: &BTreeSet<String>,
+    violations: &mut Vec<String>,
+) {
+    let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) => {
             violations.push(format!(
                 "shadcn 注册表：无法读取 {}（{err}）",
-                shadcn_src.display()
+                dir.display()
             ));
             return;
         }
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if path.is_dir() {
+            check_no_orphan_files_in_dir(root, &path, expected_files, violations);
+            continue;
+        }
         if path.extension().and_then(|s| s.to_str()) != Some("rs") {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
-        if matches!(name, "lib.rs" | "theme_presets_tests.rs") {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if matches!(rel_str.as_str(), "lib.rs" | "theme_presets_tests.rs") {
             continue;
         }
-        if !expected_files.contains(name) {
+        if !expected_files.contains(&rel_str) {
             violations.push(format!(
-                "shadcn 注册表：crates/shadcn/src/{name} 未登记在 registry/registry.json 中"
+                "shadcn 注册表：crates/shadcn/src/{rel_str} 未登记在 registry/registry.json 中"
+            ));
+        }
+    }
+}
+
+fn check_no_orphan_registry_templates(
+    reg_dir: &Path,
+    manifest: &RegistryManifest,
+    violations: &mut Vec<String>,
+) {
+    let components_dir = reg_dir.join("components");
+    let expected_templates: BTreeSet<String> = manifest
+        .components
+        .iter()
+        .map(|entry| entry.file.replace('\\', "/"))
+        .collect();
+    let entries = match fs::read_dir(&components_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            violations.push(format!(
+                "shadcn 注册表：无法读取 {}（{err}）",
+                components_dir.display()
+            ));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            violations.push(format!(
+                "shadcn 注册表：registry/components/ 不应包含未登记子目录 {}",
+                path.display()
+            ));
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(reg_dir) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !expected_templates.contains(&rel_str) {
+            violations.push(format!(
+                "shadcn 注册表：registry/{rel_str} 未登记在 registry/registry.json 中"
             ));
         }
     }
@@ -223,17 +283,68 @@ fn check_manifest_feature_parity(
         .collect();
 
     for comp in &manifest.components {
-        if !shadcn_pkg.features.contains_key(&comp.name) {
-            violations.push(format!(
-                "shadcn 注册表：crates/shadcn/Cargo.toml 缺少组件特性 `{}`",
-                comp.name
-            ));
+        match shadcn_pkg.features.get(&comp.name) {
+            None => {
+                violations.push(format!(
+                    "shadcn 注册表：crates/shadcn/Cargo.toml 缺少组件特性 `{}`",
+                    comp.name
+                ));
+            }
+            Some(direct_edges) => {
+                for dep in &comp.shadcn_deps {
+                    if !direct_edges.iter().any(|edge| edge == dep) {
+                        violations.push(format!(
+                            "shadcn 注册表：crates/shadcn/Cargo.toml 特性 `{}` 缺少 shadcn_deps 边 `{dep}`",
+                            comp.name
+                        ));
+                    }
+                }
+                let (reaches_dep_ui, reached_ui_feats) =
+                    collect_shadcn_ui_feature_closure(&shadcn_pkg.features, &comp.name);
+                if comp.pure_structural {
+                    if reaches_dep_ui || !reached_ui_feats.is_empty() {
+                        violations.push(format!(
+                            "shadcn 注册表：纯结构组件 `{}` 在 crates/shadcn/Cargo.toml 中不得拉入 zenui-ui（实际：{:?}）",
+                            comp.name, reached_ui_feats
+                        ));
+                    }
+                } else {
+                    if !reaches_dep_ui {
+                        violations.push(format!(
+                            "shadcn 注册表：组件 `{}` 在 crates/shadcn/Cargo.toml 闭包中未启用 dep:zenui-ui",
+                            comp.name
+                        ));
+                    }
+                    let expected_ui_feats: BTreeSet<String> = comp
+                        .ui_features
+                        .iter()
+                        .map(|f| map_facade_ui_feature_to_shadcn_edge(f))
+                        .collect();
+                    if reached_ui_feats != expected_ui_feats {
+                        violations.push(format!(
+                            "shadcn 注册表：组件 `{}` 的 crates/shadcn/Cargo.toml zenui-ui 特性闭包（{:?}）与 registry.json ui_features（{:?}）不一致",
+                            comp.name, reached_ui_feats, expected_ui_feats
+                        ));
+                    }
+                }
+            }
         }
+
         let facade_feat = format!("shadcn-{}", comp.name);
-        if !facade_pkg.features.contains_key(&facade_feat) {
-            violations.push(format!(
-                "shadcn 注册表：crates/zenui/Cargo.toml 缺少转发特性 `{facade_feat}`"
-            ));
+        match facade_pkg.features.get(&facade_feat) {
+            None => {
+                violations.push(format!(
+                    "shadcn 注册表：crates/zenui/Cargo.toml 缺少转发特性 `{facade_feat}`"
+                ));
+            }
+            Some(edges) => {
+                let target = format!("zenui-shadcn/{}", comp.name);
+                if !edges.iter().any(|e| e == "shadcn") || !edges.iter().any(|e| e == &target) {
+                    violations.push(format!(
+                        "shadcn 注册表：crates/zenui/Cargo.toml `{facade_feat}` 必须同时转发 `shadcn` 与 `{target}`"
+                    ));
+                }
+            }
         }
         for ui_feat in &comp.ui_features {
             if !facade_pkg.features.contains_key(ui_feat) {
@@ -243,6 +354,31 @@ fn check_manifest_feature_parity(
                 ));
             }
         }
+    }
+
+    match shadcn_pkg.features.get("all") {
+        Some(all_edges) => {
+            let actual_all: BTreeSet<&str> = all_edges.iter().map(String::as_str).collect();
+            if actual_all != manifest_names {
+                violations.push(
+                    "shadcn 注册表：crates/shadcn/Cargo.toml `all` 特性集合与 registry.json 组件集合不一致"
+                        .to_owned(),
+                );
+            }
+        }
+        None => {
+            violations.push("shadcn 注册表：crates/shadcn/Cargo.toml 缺少 `all` 特性".to_owned())
+        }
+    }
+
+    match facade_pkg.features.get("shadcn-all") {
+        Some(edges)
+            if edges.iter().any(|e| e == "shadcn")
+                && edges.iter().any(|e| e == "zenui-shadcn/all") => {}
+        _ => violations.push(
+            "shadcn 注册表：crates/zenui/Cargo.toml `shadcn-all` 必须同时转发 `shadcn` 与 `zenui-shadcn/all`"
+                .to_owned(),
+        ),
     }
 
     for feat in shadcn_pkg.features.keys() {
@@ -255,4 +391,52 @@ fn check_manifest_feature_parity(
             ));
         }
     }
+
+    for feat in facade_pkg.features.keys() {
+        if let Some(comp_name) = feat.strip_prefix("shadcn-")
+            && comp_name != "all"
+            && !manifest_names.contains(comp_name)
+        {
+            violations.push(format!(
+                "shadcn 注册表：crates/zenui/Cargo.toml 包含未在 registry/registry.json 登记的转发特性 `{feat}`"
+            ));
+        }
+    }
+}
+
+fn map_facade_ui_feature_to_shadcn_edge(facade_feat: &str) -> String {
+    if facade_feat == "ui-prop" {
+        "zenui-ui/_prop".to_owned()
+    } else if let Some(rest) = facade_feat.strip_prefix("ui-") {
+        format!("zenui-ui/{rest}")
+    } else {
+        facade_feat.to_owned()
+    }
+}
+
+fn collect_shadcn_ui_feature_closure(
+    features: &std::collections::BTreeMap<String, Vec<String>>,
+    root: &str,
+) -> (bool, BTreeSet<String>) {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root.to_owned()];
+    let mut reaches_dep_ui = false;
+    let mut ui_feats = BTreeSet::new();
+    while let Some(curr) = stack.pop() {
+        if !visited.insert(curr.clone()) {
+            continue;
+        }
+        if let Some(edges) = features.get(&curr) {
+            for edge in edges {
+                if edge == "dep:zenui-ui" {
+                    reaches_dep_ui = true;
+                } else if edge.starts_with("zenui-ui/") {
+                    ui_feats.insert(edge.clone());
+                } else if features.contains_key(edge) {
+                    stack.push(edge.clone());
+                }
+            }
+        }
+    }
+    (reaches_dep_ui, ui_feats)
 }
