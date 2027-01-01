@@ -5,6 +5,9 @@
 
 extern crate zenui_runtime as zenui;
 
+#[path = "../common/todo.rs"]
+mod todo;
+
 mod creation_guard;
 mod owner_teardown;
 mod reactive_slots;

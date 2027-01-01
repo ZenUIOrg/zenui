@@ -58,7 +58,7 @@ fn input_text(app: &Runtime, label: &str) -> Option<String> {
 
 fn attempt_key(app: &Runtime, store: &RowStore<AttemptNote>, row: RowId) -> crate::node::FieldKey {
     let state = app.state.borrow();
-    crate::node::FieldKey::new(state.id, store.id(), Some(row), TEXT, None)
+    crate::node::FieldKey::new(state.id, store.id(), Some(row), TEXT)
 }
 
 /// 值阶段的 memo 在 flush 内发起一次等值写入；提交记录在 step 0 之后。
@@ -66,12 +66,17 @@ fn attempt_key(app: &Runtime, store: &RowStore<AttemptNote>, row: RowId) -> crat
 fn InFlushEqualEditor(store: RowStore<AttemptNote>, row: RowId) -> MountResult<MountPlan> {
     let text = store.field::<String>(row, TEXT);
     let trip = signal(false);
-    let write = store.clone();
+    let store_id = store.id();
     let probe = memo(move || {
         if trip.get() {
-            write
-                .update(row, |note| note.text = String::from("alpha"))
-                .expect("equal write during the flush");
+            // 公开模型写入门已在 Phase::Memo 拒绝直接写入；这里直接向 `pending`
+            // 注入一条 `in_flush` 等值提交，保留对 `in_flush` 归属防线的独立白盒覆盖。
+            crate::context::with_state(|state| {
+                state
+                    .pending
+                    .borrow_mut()
+                    .record(store_id, &ChangeSet::default(), &[row]);
+            });
         }
         String::from("probe")
     });
@@ -122,7 +127,12 @@ fn an_in_flush_equal_write_does_not_settle_a_later_turn_edit() {
 
     // 外层 turn：flush 1 结算 memo 并记录等值提交；同一 turn 的
     // FIFO drain 随后派发 Backspace，flush 2 在同一个 turn 内运行。
-    app.click_label("in-flush trip").expect("the outer turn");
+    let report = app.click_label("in-flush trip").expect("the outer turn");
+    assert!(
+        report.is_ok(),
+        "in-flush whitebox injection must not fault: {:?}",
+        report.errors()
+    );
 
     assert_eq!(
         input_text(&app, "in-flush editor").as_deref(),
@@ -236,13 +246,14 @@ fn a_no_tree_refresh_internal_settles_the_deferred_deletion() {
 /// 在 setup 内创建字段句柄，为 Store 安装提交观察者；返回的观察者
 /// 在 runtime 存活期间记录等值写入。
 fn observed_windowless_store(app: &mut Runtime) -> (RowStore<AttemptNote>, RowId) {
-    app.setup(|| {
-        let store = attempt_store();
-        let row = insert_note(&store, "alpha");
-        let _observer = store.field::<String>(row, TEXT);
-        (store, row)
+    let store = attempt_store();
+    let row = insert_note(&store, "alpha");
+    let setup_store = store.clone();
+    app.setup(move || {
+        let _observer = setup_store.field::<String>(row, TEXT);
     })
-    .expect("application setup")
+    .expect("application setup");
+    (store, row)
 }
 
 /// 没有已提交界面时，命令收尾丢弃提交日志：只有等值写入的提交没有
@@ -346,9 +357,8 @@ fn a_todo_removal_without_membership_is_recorded_in_the_persistent_quarantine() 
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(|| view! { <MemoFaultProbe /> })
         .expect("mount the memo fault probe");
-    let todo = app.state.borrow_mut().ensure_todo_store().id();
     app.state.borrow().pending.borrow_mut().record(
-        todo,
+        store.id(),
         &ChangeSet {
             removed: vec![row],
             ..ChangeSet::default()
@@ -520,15 +530,14 @@ fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
         "the queued deletion is quarantined before the failed open"
     );
 
+    // 顶层非 staging 窗口 factory 内向观察中的 Store 记入一条等值提交，再让唯一窗口的打开失败。
+    let factory_store = store.clone();
     let error = app
-        .open_window("bad", {
-            let store = store.clone();
-            move |_| {
-                store
-                    .update(row, |note| note.text = note.text.clone())
-                    .expect("equal write during the failed open");
-                Err(MountError::Component("open boom"))
-            }
+        .open_window("bad", move |_| {
+            factory_store
+                .update(row, |note| note.text = note.text.clone())
+                .expect("equal write inside failing top-level window factory");
+            Err(MountError::Component("open boom"))
         })
         .expect_err("the window factory fails");
     assert!(matches!(
@@ -557,19 +566,15 @@ fn a_failed_open_as_the_last_tree_settles_the_commit_log() {
         "the failed-open cleanup clears the quarantine"
     );
 
-    // 反复失败的打开每次都会让 factory 记录一条等值提交；结算必须逐次
-    // 发生，不能累积到下一次打开或 runtime 结束。
+    // 反复失败的打开每次都会带入一条已观察的等值提交；结算必须逐次发生，
+    // 不能累积到下一次打开或 runtime 结束。
     for round in 0..3 {
+        store
+            .update(row, |note| note.text = note.text.clone())
+            .expect("equal write before the repeated failed open");
+        assert_eq!(app.pending_change_count(), 1);
         let error = app
-            .open_window("bad", {
-                let store = store.clone();
-                move |_| {
-                    store
-                        .update(row, |note| note.text = note.text.clone())
-                        .expect("equal write during the repeated failed open");
-                    Err(MountError::Component("open boom"))
-                }
-            })
+            .open_window("bad", move |_| Err(MountError::Component("open boom")))
             .expect_err("the repeated window factory fails");
         assert!(matches!(
             error,

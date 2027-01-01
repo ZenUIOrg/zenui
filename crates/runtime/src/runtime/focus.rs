@@ -79,8 +79,8 @@ impl Runtime {
     /// 结构变化后的焦点结算只做一次批量决定；handler 造成的进一步变化在下一轮结算。
     ///
     /// blur/focus 处理器可能提交 Store；每一轮与 `refresh_internal_once` 共享同一套
-    /// `prepare_pending_commits` → `flush_prepared_round` 协议，确保通用 `RowStore` 与
-    /// `Todo` 投影的删除/成员变更在结构刷新卸载死行后才解除 quarantine。
+    /// `prepare_pending_commits` → `flush_prepared_round` 协议，确保通用 `RowStore` 的
+    /// 删除/成员变更在结构刷新卸载死行后才解除 quarantine。
     pub(super) fn settle_focus(
         &mut self,
         saved_creation: &mut Option<CreationError>,

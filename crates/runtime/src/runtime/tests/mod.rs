@@ -10,5 +10,6 @@
 
 mod engine;
 mod interaction;
+pub(crate) mod todo_fixture;
 mod turn;
 mod window;

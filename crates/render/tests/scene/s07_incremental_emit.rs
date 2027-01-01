@@ -13,6 +13,7 @@
 use std::time::Duration;
 
 use zenui::prelude::*;
+use zenui_demo::{TodoFilter, TodoRow, TodoStore};
 use zenui_presentation::{PresentationSnapshot, SnapshotElement, SnapshotNode};
 use zenui_render::{
     Damage, InteractionPaths, PaintCache, Rect, Scene, SceneCache, SceneEnv, Viewport,
@@ -261,20 +262,21 @@ fn assert_scene_equivalent(
 fn s07_tier1a_hover_1k_strict_ok_and_exact_equivalence() {
     const GROUPS: usize = 200;
     let mut app = Runtime::new();
-    let store = app.setup(Store::new).expect("store");
+    let store = app.setup(TodoStore::new).expect("store");
     let window = app
         .open_window("main", move |_| {
-            let visible = memo(move || store.rows(Filter::All));
+            let store = store.clone();
+            let visible = {
+                let store = store.clone();
+                memo(move || store.rows(TodoFilter::All))
+            };
+            let seed_store = store.clone();
             view! {
                 <view class="flex flex-col">
                     <button
                         aria:label="seed"
                         on:click={move || {
-                            let mut tx = Transaction::new();
-                            for index in 0..GROUPS {
-                                tx = tx.write(store.insert(format!("g-{index}")));
-                            }
-                            let _ = tx.finish();
+                            let _ = seed_store.insert_batch((0..GROUPS).map(|index| format!("g-{index}")));
                         }}
                     >"Seed"</button>
                     <For each={visible} store={store} key={|row: &TodoRow| row.id}>
@@ -411,20 +413,21 @@ fn s07_tier1a_hover_1k_strict_ok_and_exact_equivalence() {
 #[test]
 fn s07_tier1b_opacity_and_color_transition_60fps_incremental() {
     let mut app = Runtime::new();
-    let store = app.setup(Store::new).expect("store");
+    let store = app.setup(TodoStore::new).expect("store");
     let window = app
         .open_window("main", move |_| {
-            let visible = memo(move || store.rows(Filter::All));
+            let store = store.clone();
+            let visible = {
+                let store = store.clone();
+                memo(move || store.rows(TodoFilter::All))
+            };
+            let seed_store = store.clone();
             view! {
                 <view class="flex flex-col p-[8px] gap-[4px]">
                     <button
                         aria:label="seed"
                         on:click={move || {
-                            let mut tx = Transaction::new();
-                            for i in 0..80 {
-                                tx = tx.write(store.insert(format!("r-{i}")));
-                            }
-                            let _ = tx.finish();
+                            let _ = seed_store.insert_batch((0..80).map(|i| format!("r-{i}")));
                         }}
                     >"Seed"</button>
                     <view

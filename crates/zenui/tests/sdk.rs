@@ -34,17 +34,56 @@ fn a_component_mounts_once_and_updates_its_binding() {
     );
 }
 
+#[derive(Clone)]
+struct Item {
+    id: u64,
+}
+
+impl Row for Item {
+    type Key = u64;
+
+    fn key(&self) -> u64 {
+        self.id
+    }
+}
+
+const ALL_ITEMS: zenui::model::FilterId = zenui::model::FilterId::new(0);
+
+struct AllItems;
+
+impl zenui::model::FilterSpec<Item> for AllItems {
+    fn id(&self) -> zenui::model::FilterId {
+        ALL_ITEMS
+    }
+
+    fn watched_fields(&self) -> &'static [zenui::model::FieldId] {
+        &[]
+    }
+
+    fn matches(&self, _row: &Item) -> bool {
+        true
+    }
+}
+
 #[component]
 fn RowCount() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let count = memo(move || store.rows(Filter::All).len());
+    let schema = zenui::model::SchemaBuilder::new()
+        .filter(AllItems)
+        .build()
+        .expect("schema");
+    let store = RowStore::new(schema);
+    let next_id = std::rc::Rc::new(std::cell::Cell::new(1u64));
+    let store_read = store.clone();
+    let count = memo(move || store_read.watch_rows(ALL_ITEMS).expect("all").len());
     let label = memo(move || format!("n={}", count.get()));
 
     view! {
         <view>
             <text>{label}</text>
             <button on:click={move || {
-                let _ = Transaction::new().write(store.insert("x")).finish();
+                let id = next_id.get();
+                next_id.set(id + 1);
+                let _ = store.insert(Item { id });
             }}>"Insert"</button>
         </view>
     }

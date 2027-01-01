@@ -7,6 +7,7 @@
 //! 快照覆盖 delta 边界；运行时夹具覆盖窗口化 `For` 与真实提交管线。
 
 use zenui::prelude::*;
+use zenui_demo::{TodoFilter, TodoRow, TodoStore};
 use zenui_presentation::{NodeRef, PresentationSnapshot};
 use zenui_render::{
     InteractionPaths, LayoutStats, Point, Rect, Scene, SceneCache, SceneEnv, Viewport,
@@ -1014,36 +1015,36 @@ fn a_missing_delta_rebuilds_fully() {
 // ---------------------------------------------------------------------------
 
 #[component]
-fn RetainedRows(store: Store, rows: usize) -> MountResult<MountPlan> {
-    let visible = memo(move || store.rows(Filter::All));
+fn RetainedRows(store: TodoStore, rows: usize) -> MountResult<MountPlan> {
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let retitle_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..rows {
-                        transaction = transaction.write(store.insert(format!("row {index:03}")));
-                    }
-                    let _ = transaction.finish();
+                    let _ = seed_store.insert_batch((0..rows).map(|index| format!("row {index:03}")));
                 }}
             >"Seed"</button>
             <button
                 aria:label="retitle"
                 on:click={move || {
-                    let ids = store.keys(Filter::All);
+                    let ids = retitle_store.ids();
                     if let Some(id) = ids.get(2).copied() {
-                        let mut transaction = Transaction::new();
-                        transaction = transaction.write(store.set_title(id, "changed title"));
-                        let _ = transaction.finish();
+                        let _ = retitle_store.set_title(id, "changed title");
                     }
                 }}
             >"Retitle"</button>
             <For each={visible} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| {
-                    let id = row.key();
+                    let id = row.id();
                     let title = row.get().title.clone();
-                    let completed = store.completed(id);
+                    let completed = row_store.completed(id);
                     view! {
                         <view>
                             <text>{once(title.clone())}</text>
@@ -1059,11 +1060,13 @@ fn RetainedRows(store: Store, rows: usize) -> MountResult<MountPlan> {
     }
 }
 
-fn rows_app(rows: usize) -> (Runtime, WindowCtx, Store) {
+fn rows_app(rows: usize) -> (Runtime, WindowCtx, TodoStore) {
     let mut app = Runtime::new();
-    let store = app.setup(Store::new).expect("the store");
+    let store = app.setup(TodoStore::new).expect("the store");
+    let window_store = store.clone();
     let window = app
         .open_window("main", move |_| {
+            let store = window_store.clone();
             view! { <RetainedRows store={store} rows={rows} /> }
         })
         .expect("the window");

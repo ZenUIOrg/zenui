@@ -8,25 +8,29 @@
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 #[component]
-fn List(store: Store, rows: usize, shared: Signal<String>) -> MountResult<MountPlan> {
-    let filter = signal(Filter::All);
-    let visible = memo(move || store.rows(filter.get()));
+fn List(store: TodoStore, rows: usize, shared: Signal<String>) -> MountResult<MountPlan> {
+    let filter = signal(TodoFilter::All);
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(filter.get()))
+    };
+    let seed_store = store.clone();
+    let noop_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for index in 0..rows {
-                        transaction = transaction.write(store.insert(format!("row {index:04}")));
-                    }
-                    let _ = transaction.finish();
+                    let _ = seed_store.insert_batch((0..rows).map(|index| format!("row {index:04}")));
                 }}
             >"Seed"</button>
             <button aria:label="noop" on:click={move || {
-                let _ = Transaction::new().finish();
+                let _ = noop_store.row_store().transaction(|_| Ok::<_, zenui_runtime::model::StoreError>(()));
             }}>"Noop"</button>
             <button aria:label="equal" on:click={move || shared.set(shared.get())}>"Equal"</button>
             <view>
@@ -37,8 +41,9 @@ fn List(store: Store, rows: usize, shared: Signal<String>) -> MountResult<MountP
                     row-height={px(20.0)}
                 >
                     {move |row: RowView<TodoRow>| {
-                        let id = row.key();
-                        let completed = store.completed(id);
+                        let row_id = row.id();
+                        let completed = row_store.completed(row_id);
+                        let toggle_store = row_store.clone();
                         let label = shared;
                         view! {
                             <view>
@@ -48,9 +53,7 @@ fn List(store: Store, rows: usize, shared: Signal<String>) -> MountResult<MountP
                                     aria:label={once(format!("done {}", row.get().title))}
                                     checked={completed}
                                     on:change={move |done: bool| {
-                                        let _ = Transaction::new()
-                                            .write(store.set_completed(id, done))
-                                            .finish();
+                                        let _ = toggle_store.set_completed(row_id, done);
                                     }}
                                 />
                             </view>
@@ -65,10 +68,11 @@ fn List(store: Store, rows: usize, shared: Signal<String>) -> MountResult<MountP
 fn fixture(rows: usize) -> (Runtime, WindowCtx) {
     let mut app = Runtime::with_clock(FakeClock::new());
     let (store, shared) = app
-        .setup(|| (Store::new(), signal(String::from("shared"))))
+        .setup(|| (TodoStore::new(), signal(String::from("shared"))))
         .expect("application setup");
     let window = app
         .open_window("main", move |_| {
+            let store = store.clone();
             view! { <List store={store} rows={rows} shared={shared} /> }
         })
         .expect("open the list window");

@@ -219,29 +219,35 @@ fn a_handler_that_writes_the_old_value_settles_the_edit() {
 /// Store 字段与 Signal 一样：处理器写回旧值仍表示应用处理了这次编辑。
 #[component]
 fn StoreCappedAtOne() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::runtime::tests::todo_fixture::{TodoFilter, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || -> Result<(), WriteError> {
-                    Transaction::new().write(store.insert("a")).finish()
+                    seed_store.insert("a")?;
+                    Ok(())
                 }}
             >"seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
-                    let id = row.key();
+                    let id = row.id();
+                    let edit_store = row_store.clone();
                     view! {
                         <text-input
                             aria:label="store-same"
-                            value={store.title(id)}
+                            value={row_store.title(id)}
                             on:input={move |value: String| {
                                 let capped = value.chars().take(1).collect::<String>();
-                                let _ = Transaction::new()
-                                    .write(store.set_title(id, capped))
-                                    .finish();
+                                let _ = edit_store.set_title(id, capped);
                             }}
                         />
                     }

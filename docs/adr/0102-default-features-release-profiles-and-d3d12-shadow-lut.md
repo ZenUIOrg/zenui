@@ -2,7 +2,7 @@
 status: superseded-in-part
 date: 2026-12-31
 supersedes: [0020, 0076]
-superseded_by: [0103]
+superseded_by: [0103, 0104]
 ---
 
 # 默认关闭按需重型特性、分级发布 Profile 与 D3D12 阴影 LUT 默认化

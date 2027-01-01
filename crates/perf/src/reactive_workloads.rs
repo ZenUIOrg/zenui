@@ -269,20 +269,20 @@ pub(crate) fn slider_drag_120hz() -> PerfResult<Measurement> {
     })
 }
 
+use crate::bench_store::{BenchFilter, BenchRow, BenchStore};
+
 #[component]
-fn SharedChurnBench(store: Store, shared: Signal<String>) -> MountResult<MountPlan> {
+fn SharedChurnBench(store: BenchStore, shared: Signal<String>) -> MountResult<MountPlan> {
     let open = signal(false);
-    let visible = memo(move || store.rows(Filter::All));
+    let store_vis = store.clone();
+    let visible = memo(move || store_vis.rows(BenchFilter::All));
+    let store_seed = store.clone();
     view! {
         <view>
             <button
                 aria:label="seed"
                 on:click={move || {
-                    let mut tx = Transaction::new();
-                    for index in 0..CHURN_ROWS {
-                        tx = tx.write(store.insert(format!("r{index:05}")));
-                    }
-                    let _ = tx.finish();
+                    store_seed.insert_batch((0..CHURN_ROWS).map(|index| format!("r{index:05}")));
                 }}
             >"Seed"</button>
             <button aria:label="open" on:click={move || open.set(true)}>"Open"</button>
@@ -290,8 +290,8 @@ fn SharedChurnBench(store: Store, shared: Signal<String>) -> MountResult<MountPl
             <button aria:label="equal" on:click={move || shared.set(shared.get())}>"Equal"</button>
             <Show when={open}>
                 <view>
-                    <For each={visible} store={store} key={|row: &TodoRow| row.id}>
-                        {move |_row: RowView<TodoRow>| {
+                    <For each={visible} store={store.clone()} key={|row: &BenchRow| row.id}>
+                        {move |_row: RowView<BenchRow>| {
                             let value = shared;
                             view! { <view><text>{value}</text></view> }
                         }}
@@ -305,7 +305,7 @@ fn SharedChurnBench(store: Store, shared: Signal<String>) -> MountResult<MountPl
 pub(crate) fn shared_signal_10k_churn() -> PerfResult<Measurement> {
     let mut app = Runtime::new();
     app.mount(|| {
-        let store = Store::new();
+        let store = BenchStore::new();
         let shared = signal(String::from("shared"));
         view! { <SharedChurnBench store={store} shared={shared} /> }
     })

@@ -9,7 +9,6 @@ use std::any::{Any, TypeId};
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-use zenui_core::Filter;
 use zenui_core::model::{RowId, RowSet};
 use zenui_style::cascade::SheetRef;
 use zenui_style::vocabulary::Role;
@@ -55,7 +54,6 @@ pub(crate) enum ValueSlot {
     OptRole(Option<Role>),
     SheetRef(SheetRef),
     OptSheetRef(Option<SheetRef>),
-    Filter(Filter),
     RowId(RowId),
     OptRowId(Option<RowId>),
     RowSet(RowSet),
@@ -102,7 +100,6 @@ impl ValueSlot {
             || id == TypeId::of::<Option<Role>>()
             || id == TypeId::of::<SheetRef>()
             || id == TypeId::of::<Option<SheetRef>>()
-            || id == TypeId::of::<Filter>()
             || id == TypeId::of::<RowId>()
             || id == TypeId::of::<Option<RowId>>()
             || id == TypeId::of::<RowSet>()
@@ -217,9 +214,6 @@ impl ValueSlot {
         if let Some(opt) = any.downcast_mut::<Option<Option<SheetRef>>>() {
             return Self::OptSheetRef(opt.take().expect("value"));
         }
-        if let Some(opt) = any.downcast_mut::<Option<Filter>>() {
-            return Self::Filter(opt.take().expect("value"));
-        }
         if let Some(opt) = any.downcast_mut::<Option<RowId>>() {
             return Self::RowId(opt.take().expect("value"));
         }
@@ -303,7 +297,6 @@ impl ValueSlot {
             (Self::OptRole(a), Self::OptRole(b)) => Some(a == b),
             (Self::SheetRef(a), Self::SheetRef(b)) => Some(a == b),
             (Self::OptSheetRef(a), Self::OptSheetRef(b)) => Some(a == b),
-            (Self::Filter(a), Self::Filter(b)) => Some(a == b),
             (Self::RowId(a), Self::RowId(b)) => Some(a == b),
             (Self::OptRowId(a), Self::OptRowId(b)) => Some(a == b),
             (Self::RowSet(a), Self::RowSet(b)) => Some(a == b),
@@ -374,7 +367,6 @@ impl ValueSlot {
             Self::OptRole(v) => *any.downcast_mut::<Option<Option<Role>>>()? = Some(v),
             Self::SheetRef(v) => *any.downcast_mut::<Option<SheetRef>>()? = Some(v),
             Self::OptSheetRef(v) => *any.downcast_mut::<Option<Option<SheetRef>>>()? = Some(v),
-            Self::Filter(v) => *any.downcast_mut::<Option<Filter>>()? = Some(v),
             Self::RowId(v) => *any.downcast_mut::<Option<RowId>>()? = Some(v),
             Self::OptRowId(v) => *any.downcast_mut::<Option<Option<RowId>>>()? = Some(v),
             Self::RowSet(v) => *any.downcast_mut::<Option<RowSet>>()? = Some(v),
@@ -480,7 +472,6 @@ impl ValueSlot {
             Self::OptRole(v) => Rc::new(*v),
             Self::SheetRef(v) => Rc::new(*v),
             Self::OptSheetRef(v) => Rc::new(*v),
-            Self::Filter(v) => Rc::new(*v),
             Self::RowId(v) => Rc::new(*v),
             Self::OptRowId(v) => Rc::new(*v),
             Self::RowSet(v) => Rc::new(v.clone()),

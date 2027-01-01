@@ -357,24 +357,25 @@ fn FaultedStaticBands(
     }
 }
 
-/// Todo 列表保持既有形态：`Store` 属性 + `Memo<RowSet>` 读源，行工厂收 RowView。
+/// Todo 列表基于公开 `RowStore` / `ForStore`：`store` 属性 + `Memo<RowSet>` 读源，行工厂收 RowView。
 #[component]
 fn TodoList(
-    keys: Rc<RefCell<Vec<TodoId>>>,
+    keys: Rc<RefCell<Vec<crate::todo::TodoId>>>,
     seen: Rc<RefCell<Vec<RowId>>>,
 ) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = crate::todo::TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(crate::todo::TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button on:click={move || {
-                let _ = Transaction::new()
-                    .write(store.insert("first"))
-                    .write(store.insert("second"))
-                    .finish();
+                let _ = seed_store.insert_batch([String::from("first"), String::from("second")]);
             }}>"Seed"</button>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
-                {move |row: RowView<TodoRow>| {
+            <For each={rows} store={store} key={|row: &crate::todo::TodoRow| row.id}>
+                {move |row: RowView<crate::todo::TodoRow>| {
                     keys.borrow_mut().push(row.key());
                     seen.borrow_mut().push(row.id());
                     let label = format!("todo {}:{}", row.key().raw(), row.get().title);
@@ -1226,7 +1227,7 @@ fn LazyCreationBands(
     let other = set.clone();
     let second_fails = Rc::clone(&second_fails);
     let sink = signal(0_i32);
-    let todo = Store::new();
+    let todo = crate::todo::TodoStore::new();
     view! {
         <view class="gap-0">
             <button aria:label="noop" on:click={move || {}}>"Noop"</button>
@@ -1236,17 +1237,16 @@ fn LazyCreationBands(
                     let probe = memo({
                         let armed = Rc::clone(&armed);
                         let primary = Rc::clone(&primary);
+                        let todo = todo.clone();
                         move || {
                             if armed.get() && key < 10 {
                                 // `primary` 选择修复值刷新的主错误：
                                 // 0 只有创建拒绝；1 = Context fault；
-                                // 2 = Todo 事务写入错误。
+                                // 2 = Store 写入错误。
                                 match primary.get() {
                                     1 => sink.set(1_i32),
                                     2 => {
-                                        let _ = Transaction::new()
-                                            .write(todo.insert("ghost"))
-                                            .finish();
+                                        let _ = todo.insert("ghost");
                                     }
                                     _ => {}
                                 }
@@ -2071,9 +2071,6 @@ fn BoundNoteList(
                     parts.push(match field.read_once() {
                         Ok(text) => format!("{id}={text}"),
                         Err(FieldError::MissingRow(_)) => format!("{id}=missing"),
-                        Err(FieldError::Missing(todo)) => {
-                            format!("{id}=todo-missing-{}", todo.raw())
-                        }
                         Err(FieldError::UnknownField { .. }) => format!("{id}=unknown"),
                     });
                 }
@@ -2081,7 +2078,6 @@ fn BoundNoteList(
                     parts.push(match field.read_once() {
                         Ok(text) => format!("unknown={text}"),
                         Err(FieldError::MissingRow(_)) => String::from("unknown=missing"),
-                        Err(FieldError::Missing(_)) => String::from("unknown=todo-missing"),
                         Err(FieldError::UnknownField { .. }) => String::from("unknown=unknown"),
                     });
                 }

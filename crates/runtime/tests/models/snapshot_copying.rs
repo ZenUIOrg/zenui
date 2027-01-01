@@ -9,6 +9,8 @@
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 #[component]
 fn SharingRoot() -> MountResult<MountPlan> {
     let first = signal(String::from("first"));
@@ -27,29 +29,36 @@ fn SharingRoot() -> MountResult<MountPlan> {
 
 #[component]
 fn ListRoot() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let visible = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let add_store = store.clone();
+    let drop_store = store.clone();
+    let reverse_store = store.clone();
     view! {
         <view aria:label="root">
             <button aria:label="seed" on:click={move || {
-                let mut transaction = Transaction::new();
-                for title in ["a", "b", "c"] {
-                    transaction = transaction.write(store.insert(title));
-                }
-                let _ = transaction.finish();
+                let _ = seed_store.insert_batch([
+                    String::from("a"),
+                    String::from("b"),
+                    String::from("c"),
+                ]);
             }}>"seed"</button>
             <button aria:label="add" on:click={move || {
-                let _ = Transaction::new().write(store.insert("d")).finish();
+                let _ = add_store.insert("d");
             }}>"add"</button>
             <button aria:label="drop" on:click={move || {
-                if let Some(first) = store.keys(Filter::All).first().copied() {
-                    let _ = Transaction::new().write(store.remove(first)).finish();
+                if let Some(first) = drop_store.ids().first().copied() {
+                    let _ = drop_store.remove(first);
                 }
             }}>"drop"</button>
             <button aria:label="reverse" on:click={move || {
-                let mut ids = store.keys(Filter::All);
+                let mut ids = reverse_store.keys(TodoFilter::All);
                 ids.reverse();
-                let _ = Transaction::new().write(store.reorder(&ids)).finish();
+                let _ = reverse_store.reorder(&ids);
             }}>"reverse"</button>
             <For each={visible} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| view! {
@@ -64,16 +73,16 @@ fn ListRoot() -> MountResult<MountPlan> {
 
 #[component]
 fn WindowList() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let visible = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let visible = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || {
-                let mut transaction = Transaction::new();
-                for index in 0..8 {
-                    transaction = transaction.write(store.insert(format!("row {index}")));
-                }
-                let _ = transaction.finish();
+                let _ = seed_store.insert_batch((0..8).map(|index| format!("row {index}")));
             }}>"seed"</button>
             <For
                 each={visible}

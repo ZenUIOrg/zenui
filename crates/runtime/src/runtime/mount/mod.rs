@@ -176,10 +176,11 @@ impl Runtime {
     /// 在任何窗口 factory 运行前运行一次应用级 setup，返回值由窗口 factory 捕获。
     ///
     /// setup 中的 Signal、Memo 与 Store 归属于应用 owner；窗口关闭不会释放它们。
-    /// setup 在 `Phase::Setup` 中运行，不是事件/交付写入阶段：`Transaction::finish`
-    /// 这类 Store 事务会以 `Write(Context { phase: Setup })` 拒绝（即使忽略
-    /// 返回值也会让 setup 失败）。需要写入模型时把工作放到事件处理器或任务
-    /// continuation 里。setup 只成功运行一次；失败时只回滚**本次 setup 新登记**
+    /// setup 在顶层非 staging `Phase::Setup` 中运行：`Signal::set` 以及只读作用域
+    /// （`Signal::with`/`Memo::with`）、`memo` 计算或 `on_cleanup` 内的 `RowStore` 写入
+    /// 会以 `Context`/`Write(Context)` 拒绝（即使忽略返回值也会让 setup 失败）；顶层
+    /// 非只读 `Phase::Setup` 允许对通用 `RowStore` 执行初始数据填充与初始排序。
+    /// setup 只成功运行一次；失败时只回滚**本次 setup 新登记**
     /// 到应用 owner 的资源与 cleanup，可以重试。调用方在 setup 之前经
     /// `signal_in(app_owner(), …)`/`memo_in` 创建的应用级资源不属于这次尝试，
     /// 失败后仍然存活且可读（见 [`Runtime::app_owner`]）。

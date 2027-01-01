@@ -6,6 +6,8 @@ use std::rc::Rc;
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
+use crate::todo::TodoStore;
+
 fn text_of(snapshot: &PresentationSnapshot, label: &str) -> String {
     snapshot
         .find_label(label)
@@ -348,15 +350,15 @@ fn once_is_a_mount_snapshot_without_a_dependency() {
 
 #[component]
 fn FieldText(
-    ids: Signal<Option<TodoId>>,
-    store: Store,
+    ids: Signal<Option<RowId>>,
+    store: TodoStore,
     counter: Signal<String>,
 ) -> MountResult<MountPlan> {
-    let id = ids
+    let row = ids
         .get()
         .expect("the row is seeded before the branch mounts");
-    let title = store.title(id);
-    let completed = store.completed(id);
+    let title = store.title(row);
+    let completed = store.completed(row);
     view! {
         <view>
             <text aria:label="field">{title}</text>
@@ -374,48 +376,51 @@ fn FieldText(
 #[test]
 fn a_missing_field_keeps_the_last_value_and_reports_a_typed_fault() {
     #[component]
-    fn Host(seen: Rc<Cell<Option<TodoId>>>) -> MountResult<MountPlan> {
-        let store = Store::new();
-        let ids = signal(Option::<TodoId>::None);
+    fn Host(seen: Rc<Cell<Option<RowId>>>) -> MountResult<MountPlan> {
+        let store = TodoStore::new();
+        let ids = signal(Option::<RowId>::None);
         let counter = signal(String::from("counter=0"));
         let seeded = memo(move || ids.get().is_some());
         let seed_seen = seen.clone();
+        let seed_store = store.clone();
+        let complete_store = store.clone();
+        let delete_store = store.clone();
+        let show_store = store.clone();
         view! {
             <view>
                 <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                    Transaction::new().write(store.insert("row")).finish()?;
-                    let id = store
-                        .keys(Filter::All)
-                        .into_iter()
-                        .next()
-                        .expect("the inserted row");
-                    ids.set(Some(id));
-                    seed_seen.set(Some(id));
+                    let (_, row) = seed_store.insert("row")?;
+                    ids.set(Some(row));
+                    seed_seen.set(Some(row));
                     Ok(())
                 }}>"Seed"</button>
                 <button aria:label="complete" on:click={move || -> Result<(), WriteError> {
-                    let id = ids.get().expect("seeded");
-                    Transaction::new()
-                        .write(store.set_completed(id, true))
-                        .finish()?;
+                    let row = ids.get().expect("seeded");
+                    complete_store.set_completed(row, true)?;
                     Ok(())
                 }}>"Complete"</button>
                 <button aria:label="delete" on:click={move || -> Result<(), WriteError> {
-                    let id = ids.get().expect("seeded");
-                    Transaction::new().write(store.remove(id)).finish()?;
+                    let row = ids.get().expect("seeded");
+                    delete_store.remove(row)?;
                     Ok(())
                 }}>"Delete"</button>
                 <button aria:label="bump" on:click={move || {
                     counter.set(String::from("counter=1"));
                 }}>"Bump"</button>
                 <Show when={seeded}>
-                    <FieldText ids={ids} store={store} counter={counter} />
+                    {{
+                        let show_store = show_store.clone();
+                        ChildrenFactory::from(move || {
+                            let store = show_store.clone();
+                            view! { <FieldText ids={ids} store={store} counter={counter} /> }
+                        })
+                    }}
                 </Show>
             </view>
         }
     }
 
-    let seen = Rc::new(Cell::new(None::<TodoId>));
+    let seen = Rc::new(Cell::new(None::<RowId>));
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount({
         let seen = seen.clone();
@@ -454,7 +459,7 @@ fn a_missing_field_keeps_the_last_value_and_reports_a_typed_fault() {
         "a typed binding fault is not a failed tree: {:?}",
         report.errors()
     );
-    let id = seen.get().expect("the seeded id");
+    let row = seen.get().expect("the seeded row");
     assert_eq!(
         text_of(&app.presentation().expect("snapshot"), "field"),
         "row",
@@ -468,7 +473,7 @@ fn a_missing_field_keeps_the_last_value_and_reports_a_typed_fault() {
     assert!(
         report.faults().iter().any(|fault| matches!(
             fault,
-            ReadFault::FieldMissing(FieldError::Missing(missing)) if missing.raw() == id.raw()
+            ReadFault::FieldMissing(FieldError::MissingRow(missing)) if *missing == row
         )),
         "the failed read is reported as a typed fault: {:?}",
         report.faults()
@@ -629,9 +634,9 @@ fn a_read_prop_setup_fault_is_a_typed_mount_error() {
 fn a_store_write_from_a_memo_is_reported_after_settlement() {
     #[component]
     fn BadModel() -> MountResult<MountPlan> {
-        let store = Store::new();
+        let store = TodoStore::new();
         let bad = memo(move || {
-            let _ = Transaction::new().write(store.insert("ghost")).finish();
+            let _ = store.insert("ghost");
             String::from("bad")
         });
         view! { <text>{bad}</text> }
@@ -645,7 +650,7 @@ fn a_store_write_from_a_memo_is_reported_after_settlement() {
         matches!(
             failure,
             MountError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 ..
             })
         ),

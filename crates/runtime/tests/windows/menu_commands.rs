@@ -245,9 +245,10 @@ fn command_by_id(menu: &MenuSpec, id: &str) -> MenuCommand {
 
 #[test]
 fn menu_state_reads_committed_state_and_rejects_writes() {
+    use crate::todo::{TodoFilter, TodoStore};
     let mut app = Runtime::with_clock(FakeClock::new());
     let (checked, store) = app
-        .setup(|| (signal(true), Store::new()))
+        .setup(|| (signal(true), TodoStore::new()))
         .expect("application setup");
     let menu = MenuSpec::new()
         .command("state.toggle", "Toggle")
@@ -260,6 +261,7 @@ fn menu_state_reads_committed_state_and_rejects_writes() {
         .command("state.rows", "Rows");
     let declaration = menu.clone();
     app.declare_windows(move |catalog| {
+        let store = store.clone();
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             window
                 .on_command("state.toggle", move |_| checked.set(!checked.get()))
@@ -270,11 +272,10 @@ fn menu_state_reads_committed_state_and_rejects_writes() {
             window
                 .on_command("state.off", move |_| checked.set(false))
                 .expect("register off");
+            let commit_store = store.clone();
             window
                 .on_command("state.commit", move |_| {
-                    let mut transaction = Transaction::new();
-                    transaction = transaction.write(store.insert("row"));
-                    transaction.finish().expect("commit the row");
+                    commit_store.insert("row").expect("commit the row");
                 })
                 .expect("register commit");
             for id in [
@@ -285,6 +286,7 @@ fn menu_state_reads_committed_state_and_rejects_writes() {
             ] {
                 window.on_command(id, |_| {}).expect("register inert");
             }
+            let menu_store = store.clone();
             window
                 .on_menu_state(move |command| match command.id() {
                     "state.toggle" => MenuCommandState::new(true, checked.get()),
@@ -293,13 +295,13 @@ fn menu_state_reads_committed_state_and_rejects_writes() {
                         command.default_state()
                     }
                     "state.txn-write" => {
-                        let mut transaction = Transaction::new();
-                        transaction = transaction.write(store.insert("bad"));
-                        let _ = transaction.finish();
+                        let _ = menu_store.insert("bad");
                         command.default_state()
                     }
                     "state.panic" => panic!("the menu state callback failed"),
-                    "state.rows" => MenuCommandState::new(true, store.rows(Filter::All).is_empty()),
+                    "state.rows" => {
+                        MenuCommandState::new(true, menu_store.rows(TodoFilter::All).is_empty())
+                    }
                     _ => command.default_state(),
                 })
                 .expect("register menu state");
@@ -343,7 +345,7 @@ fn menu_state_reads_committed_state_and_rejects_writes() {
         matches!(
             error,
             MenuStateError::Write(WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 phase: Phase::Idle
             })
         ),
@@ -676,13 +678,17 @@ fn text_of(app: &Runtime, window: WindowCtx, label: &str) -> String {
 }
 
 fn command_app() -> CommandApp {
+    use crate::todo::{TodoFilter, TodoStore};
     let mut app = Runtime::with_clock(FakeClock::new());
-    let (status, row_count) = app
+    let (status, store, row_count) = app
         .setup(|| {
-            let store = Store::new();
+            let store = TodoStore::new();
             let status = signal(String::from("idle"));
-            let row_count = memo(move || store.rows(Filter::All).len().to_string());
-            (status, row_count)
+            let row_count = {
+                let store = store.clone();
+                memo(move || store.rows(TodoFilter::All).len().to_string())
+            };
+            (status, store, row_count)
         })
         .expect("application setup");
     let runs = Rc::new(Cell::new(0));
@@ -691,17 +697,19 @@ fn command_app() -> CommandApp {
     let events_factory = events.clone();
 
     app.declare_windows(move |catalog| {
+        let store = store.clone();
         catalog.window(WindowSpec::new("main").primary(), move |window| {
             let update_runs = runs_factory.clone();
             let update_events = events_factory.clone();
+            let update_store = store.clone();
             window
                 .on_command("do.update", move |event| {
                     update_runs.set(update_runs.get() + 1);
                     update_events.borrow_mut().push(*event);
                     status.set(String::from("ran"));
-                    let mut transaction = Transaction::new();
-                    transaction = transaction.write(Store::new().insert("from-command"));
-                    transaction.finish().expect("commit the store write");
+                    update_store
+                        .insert("from-command")
+                        .expect("commit the store write");
                 })
                 .expect("register update");
             window

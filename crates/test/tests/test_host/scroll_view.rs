@@ -180,14 +180,16 @@ fn command_window(_: WindowCtx) -> MountResult<MountPlan> {
 }
 
 fn rows_window(_: WindowCtx) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = zenui_demo::TodoStore::new();
+    let store_rows = store.clone();
+    let rows = memo(move || store_rows.rows(zenui_demo::TodoFilter::All));
+    let store_seed = store.clone();
     view! {
         <view>
             <ScrollView label="Rows" options={ScrollViewOptions::default().height(px(100.0))}>
                 <view class="gap-0">
-                    <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
-                        {move |row: RowView<TodoRow>| view! {
+                    <For each={rows} store={store} key={|row: &zenui_demo::TodoRow| row.id} row-height={px(20.0)}>
+                        {move |row: RowView<zenui_demo::TodoRow>| view! {
                             <view style:height={once(px(20.0))}>
                                 <text>{once(format!("row {}", row.key().raw()))}</text>
                             </view>
@@ -198,11 +200,7 @@ fn rows_window(_: WindowCtx) -> MountResult<MountPlan> {
             <button
                 aria:label="Seed"
                 on:click={move || {
-                    let mut transaction = Transaction::new();
-                    for _ in 0..200 {
-                        transaction = transaction.write(store.insert("row"));
-                    }
-                    let _ = transaction.finish();
+                    let _ = store_seed.insert_batch((0..200).map(|_| String::from("row")));
                 }}
             >"Seed"</button>
         </view>

@@ -10,7 +10,9 @@ use std::rc::Rc;
 
 use zenui_core::PanicInfo;
 
-use super::compact_dep::{CompactDep, CompactDepKind, FieldDepTable, ProjectionDepTable};
+use super::compact_dep::{
+    CompactDep, CompactDepKind, FieldDepTable, FilterDepTable, ProjectionDepTable,
+};
 use super::consumer_arena::{ConsumerArena, ConsumerHeadStore};
 use super::link_arena::{LinkArena, SubsHeadStore};
 use super::value_slot::{MemoComputeSlot, PendingDrop, ValueSlot};
@@ -574,11 +576,7 @@ pub(crate) struct ReactiveGraph {
     // 其他依赖源表
     pub(crate) fields: FieldDepTable,
     pub(crate) projections: ProjectionDepTable,
-    pub(crate) rows_versions: [u64; 3],
-    pub(crate) rows_bumped: [bool; 3],
-    pub(crate) rows_subs_heads: [u32; 3],
-    pub(crate) rows_consumers_heads: [u32; 3],
-    pub(crate) rows_has_editor: [bool; 3],
+    pub(crate) filters: FilterDepTable,
     pub(crate) appearance_version: u64,
     pub(crate) appearance_bumped: bool,
     pub(crate) appearance_subs_head: u32,
@@ -604,6 +602,7 @@ pub(crate) struct ReactiveGraph {
     pub(crate) eval_dedup_set: FxHashSet<CompactDep>,
     pub(crate) eval_dedup_owner_dfs: u32,
     pub(crate) pending_field_reclaims: Vec<u32>,
+    pub(crate) pending_filter_reclaims: Vec<u32>,
     pub(crate) push_stack: Vec<u32>,
     pub(crate) resolved_deps_scratch: Vec<(CompactDep, u64)>,
     #[cfg(panic = "unwind")]
@@ -636,11 +635,7 @@ impl ReactiveGraph {
             memo_selectors_head: fx_map(),
             fields: FieldDepTable::new(),
             projections: ProjectionDepTable::new(),
-            rows_versions: [1, 1, 1],
-            rows_bumped: [false; 3],
-            rows_subs_heads: [LINK_NONE; 3],
-            rows_consumers_heads: [CONSUMER_NONE; 3],
-            rows_has_editor: [false; 3],
+            filters: FilterDepTable::new(),
             appearance_version: 1,
             appearance_bumped: false,
             appearance_subs_head: LINK_NONE,
@@ -662,6 +657,7 @@ impl ReactiveGraph {
             eval_dedup_set: fx_set(),
             eval_dedup_owner_dfs: 0,
             pending_field_reclaims: Vec::new(),
+            pending_filter_reclaims: Vec::new(),
             push_stack: Vec::new(),
             resolved_deps_scratch: Vec::new(),
             #[cfg(panic = "unwind")]
@@ -770,7 +766,7 @@ impl ReactiveGraph {
                 .copied()
                 .unwrap_or(0),
             CompactDepKind::Projection(id) => self.projections.version(id),
-            CompactDepKind::Rows(slot) => self.rows_versions[slot as usize],
+            CompactDepKind::Filter(id) => self.filters.version(id),
             CompactDepKind::Appearance => self.appearance_version,
         }
     }
@@ -786,6 +782,7 @@ impl ReactiveGraph {
                 self.memos_hot.get(id as usize).is_none_or(|m| m.disposed())
             }
             CompactDepKind::Field(id) => self.fields.get(id).is_none(),
+            CompactDepKind::Filter(id) => !self.filters.is_occupied(id),
             CompactDepKind::SubtreeStructure(slot) => {
                 self.subtree_versions
                     .get(slot as usize)
@@ -793,9 +790,7 @@ impl ReactiveGraph {
                     .unwrap_or(0)
                     == 0
             }
-            CompactDepKind::Projection(_)
-            | CompactDepKind::Rows(_)
-            | CompactDepKind::Appearance => false,
+            CompactDepKind::Projection(_) | CompactDepKind::Appearance => false,
         }
     }
 
@@ -869,14 +864,10 @@ impl ReactiveGraph {
             .count();
         let fields = self.fields.active_dep_entries();
         let projs = self.projections.active_dep_entries();
-        let rows = self
-            .rows_subs_heads
-            .iter()
-            .filter(|&&h| h != LINK_NONE)
-            .count();
+        let filters = self.filters.active_dep_entries();
         let app = usize::from(self.appearance_subs_head != LINK_NONE);
         let subtrees = self.subtree_watcher_count as usize;
-        sigs + memos + fields + projs + rows + app + subtrees
+        sigs + memos + fields + projs + filters + app + subtrees
     }
 
     /// 供 `MemoryReport::signal_memo_bytes` 统计存活 Signal/Memo 槽与依赖边字节数。
@@ -939,9 +930,9 @@ impl ReactiveGraph {
             .filter(|s| !s.disposed() && s.is_bumped())
             .count();
         let fields = self.fields.bumped_version_entries();
-        let rows = self.rows_bumped.iter().filter(|&&b| b).count();
+        let filters = self.filters.bumped_version_entries();
         let app = usize::from(self.appearance_bumped);
-        sigs + fields + rows + app
+        sigs + fields + filters + app
     }
 
     /// 当前是否处于可记录依赖的活跃 `Eval` 帧（非 `in_eq`）。
@@ -973,7 +964,7 @@ impl ReactiveGraph {
                 .copied()
                 .unwrap_or(LINK_NONE),
             CompactDepKind::Projection(id) => self.projections.subs_head(id),
-            CompactDepKind::Rows(slot) => self.rows_subs_heads[slot as usize],
+            CompactDepKind::Filter(id) => self.filters.subs_head(id),
             CompactDepKind::Appearance => self.appearance_subs_head,
         }
     }
@@ -1013,20 +1004,29 @@ impl ReactiveGraph {
         self.pending_field_reclaims.push(id);
     }
 
-    /// 截断 `eval_deps_buf[from..]` 前，把其中尚未建边的字段依赖排入延迟回收队列。
+    #[inline]
+    pub(crate) fn defer_filter_reclaim(&mut self, id: u32) {
+        self.pending_filter_reclaims.push(id);
+    }
+
+    /// 截断 `eval_deps_buf[from..]` 前，把其中尚未建边的字段与过滤依赖排入延迟回收队列。
     pub(crate) fn defer_field_reclaims_from_eval_buf(&mut self, from: usize) {
         for &dep in &self.eval_deps_buf[from..] {
             if let Some(fid) = dep.as_field() {
                 self.pending_field_reclaims.push(fid);
+            } else if let Some(fid) = dep.as_filter() {
+                self.pending_filter_reclaims.push(fid);
             }
         }
     }
 
-    /// 截断 `scc_deps_buf[from..]` 前，把其中尚未建边的字段依赖排入延迟回收队列。
+    /// 截断 `scc_deps_buf[from..]` 前，把其中尚未建边的字段与过滤依赖排入延迟回收队列。
     pub(crate) fn defer_field_reclaims_from_scc_buf(&mut self, from: usize) {
         for &dep in &self.scc_deps_buf[from..] {
             if let Some(fid) = dep.as_field() {
                 self.pending_field_reclaims.push(fid);
+            } else if let Some(fid) = dep.as_filter() {
+                self.pending_filter_reclaims.push(fid);
             }
         }
     }
@@ -1074,16 +1074,27 @@ impl ReactiveGraph {
     }
 
     pub(crate) fn drain_pending_field_reclaims(&mut self) {
-        if !self.is_quiescent() || self.pending_field_reclaims.is_empty() {
+        if !self.is_quiescent() {
             return;
         }
-        let mut idx = 0;
-        while idx < self.pending_field_reclaims.len() {
-            let fid = self.pending_field_reclaims[idx];
-            idx += 1;
-            self.fields.maybe_reclaim(fid);
+        if !self.pending_field_reclaims.is_empty() {
+            let mut idx = 0;
+            while idx < self.pending_field_reclaims.len() {
+                let fid = self.pending_field_reclaims[idx];
+                idx += 1;
+                self.fields.maybe_reclaim(fid);
+            }
+            self.pending_field_reclaims.clear();
         }
-        self.pending_field_reclaims.clear();
+        if !self.pending_filter_reclaims.is_empty() {
+            let mut idx = 0;
+            while idx < self.pending_filter_reclaims.len() {
+                let fid = self.pending_filter_reclaims[idx];
+                idx += 1;
+                self.filters.maybe_reclaim(fid);
+            }
+            self.pending_filter_reclaims.clear();
+        }
     }
 
     /// 栈彻底排空时复位单调 DFS 序号、去重集合归属，并排空延迟字段回收队列。
@@ -1158,7 +1169,7 @@ pub(crate) struct GraphSubsView<'a> {
     pub(crate) memos_hot: &'a mut [MemoHot16],
     pub(crate) fields: &'a mut FieldDepTable,
     pub(crate) projections: &'a mut ProjectionDepTable,
-    pub(crate) rows_subs_heads: &'a mut [u32; 3],
+    pub(crate) filters: &'a mut FilterDepTable,
     pub(crate) appearance_subs_head: &'a mut u32,
     pub(crate) subtree_subs_heads: &'a mut Vec<u32>,
     pub(crate) subtree_versions: &'a mut Vec<u64>,
@@ -1179,7 +1190,7 @@ impl SubsHeadStore for GraphSubsView<'_> {
                 .copied()
                 .unwrap_or(LINK_NONE),
             CompactDepKind::Projection(id) => self.projections.subs_head(id),
-            CompactDepKind::Rows(slot) => self.rows_subs_heads[slot as usize],
+            CompactDepKind::Filter(id) => self.filters.subs_head(id),
             CompactDepKind::Appearance => *self.appearance_subs_head,
         }
     }
@@ -1212,7 +1223,7 @@ impl SubsHeadStore for GraphSubsView<'_> {
                 }
             }
             CompactDepKind::Projection(id) => self.projections.set_subs_head(id, head),
-            CompactDepKind::Rows(slot) => self.rows_subs_heads[slot as usize] = head,
+            CompactDepKind::Filter(id) => self.filters.set_subs_head(id, head),
             CompactDepKind::Appearance => *self.appearance_subs_head = head,
         }
     }
@@ -1226,8 +1237,7 @@ pub(crate) struct GraphConsumersView<'a> {
     pub(crate) memo_consumers_head: &'a mut [u32],
     pub(crate) fields: &'a mut FieldDepTable,
     pub(crate) projections: &'a mut ProjectionDepTable,
-    pub(crate) rows_consumers_heads: &'a mut [u32; 3],
-    pub(crate) rows_has_editor: &'a mut [bool; 3],
+    pub(crate) filters: &'a mut FilterDepTable,
     pub(crate) appearance_consumers_head: &'a mut u32,
     pub(crate) appearance_has_editor: &'a mut bool,
     pub(crate) subtree_consumers_heads: &'a mut Vec<u32>,
@@ -1259,7 +1269,7 @@ impl ConsumerHeadStore for GraphConsumersView<'_> {
                 .copied()
                 .unwrap_or(CONSUMER_NONE),
             CompactDepKind::Projection(id) => self.projections.consumers_head(id),
-            CompactDepKind::Rows(slot) => self.rows_consumers_heads[slot as usize],
+            CompactDepKind::Filter(id) => self.filters.consumers_head(id),
             CompactDepKind::Appearance => *self.appearance_consumers_head,
         }
     }
@@ -1289,7 +1299,7 @@ impl ConsumerHeadStore for GraphConsumersView<'_> {
                 self.subtree_consumers_heads[idx] = head;
             }
             CompactDepKind::Projection(id) => self.projections.set_consumers_head(id, head),
-            CompactDepKind::Rows(slot) => self.rows_consumers_heads[slot as usize] = head,
+            CompactDepKind::Filter(id) => self.filters.set_consumers_head(id, head),
             CompactDepKind::Appearance => *self.appearance_consumers_head = head,
         }
     }
@@ -1308,7 +1318,7 @@ impl ConsumerHeadStore for GraphConsumersView<'_> {
             CompactDepKind::Field(id) => {
                 self.fields.get(id).is_some_and(|e| e.has_editor_consumer())
             }
-            CompactDepKind::Rows(slot) => self.rows_has_editor[slot as usize],
+            CompactDepKind::Filter(id) => self.filters.has_editor(id),
             CompactDepKind::Appearance => *self.appearance_has_editor,
             CompactDepKind::SubtreeStructure(_) | CompactDepKind::Projection(_) => false,
         }
@@ -1328,7 +1338,7 @@ impl ConsumerHeadStore for GraphConsumersView<'_> {
                     entry.set_has_editor_consumer(has);
                 }
             }
-            CompactDepKind::Rows(slot) => self.rows_has_editor[slot as usize] = has,
+            CompactDepKind::Filter(id) => self.filters.set_has_editor(id, has),
             CompactDepKind::Appearance => *self.appearance_has_editor = has,
             CompactDepKind::SubtreeStructure(_) | CompactDepKind::Projection(_) => {}
         }
@@ -1354,7 +1364,7 @@ impl ReactiveGraph {
             memos_hot: &mut self.memos_hot,
             fields: &mut self.fields,
             projections: &mut self.projections,
-            rows_subs_heads: &mut self.rows_subs_heads,
+            filters: &mut self.filters,
             appearance_subs_head: &mut self.appearance_subs_head,
             subtree_subs_heads: &mut self.subtree_subs_heads,
             subtree_versions: &mut self.subtree_versions,
@@ -1386,7 +1396,7 @@ impl ReactiveGraph {
             memos_hot: &mut self.memos_hot,
             fields: &mut self.fields,
             projections: &mut self.projections,
-            rows_subs_heads: &mut self.rows_subs_heads,
+            filters: &mut self.filters,
             appearance_subs_head: &mut self.appearance_subs_head,
             subtree_subs_heads: &mut self.subtree_subs_heads,
             subtree_versions: &mut self.subtree_versions,
@@ -1402,7 +1412,7 @@ impl ReactiveGraph {
             memos_hot: &mut self.memos_hot,
             fields: &mut self.fields,
             projections: &mut self.projections,
-            rows_subs_heads: &mut self.rows_subs_heads,
+            filters: &mut self.filters,
             appearance_subs_head: &mut self.appearance_subs_head,
             subtree_subs_heads: &mut self.subtree_subs_heads,
             subtree_versions: &mut self.subtree_versions,
@@ -1433,8 +1443,7 @@ impl ReactiveGraph {
                 memo_consumers_head: &mut self.memo_consumers_head,
                 fields: &mut self.fields,
                 projections: &mut self.projections,
-                rows_consumers_heads: &mut self.rows_consumers_heads,
-                rows_has_editor: &mut self.rows_has_editor,
+                filters: &mut self.filters,
                 appearance_consumers_head: &mut self.appearance_consumers_head,
                 appearance_has_editor: &mut self.appearance_has_editor,
                 subtree_consumers_heads: &mut self.subtree_consumers_heads,

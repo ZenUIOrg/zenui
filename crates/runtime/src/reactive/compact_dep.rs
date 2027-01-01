@@ -5,7 +5,7 @@
 
 use std::num::NonZeroU32;
 
-use zenui_core::model::{RowId, StoreId};
+use zenui_core::model::{FilterId, RowId, StoreId};
 
 use super::{COMPACT_DEP_ID_LIMIT, CONSUMER_NONE, FxHashMap, LINK_NONE, fx_map};
 use crate::node::FieldKey;
@@ -19,7 +19,7 @@ const TAG_MEMO: u32 = 2;
 const TAG_FIELD: u32 = 3;
 const TAG_SUBTREE: u32 = 4;
 const TAG_PROJECTION: u32 = 5;
-const TAG_ROWS: u32 = 6;
+const TAG_FILTER: u32 = 6;
 const TAG_APPEARANCE: u32 = 7;
 
 /// 4 B 紧凑依赖键（`Option<CompactDep>` 同为 4 B）。
@@ -38,7 +38,7 @@ pub(crate) enum CompactDepKind {
     Field(u32),
     SubtreeStructure(u32),
     Projection(u32),
-    Rows(u8),
+    Filter(u32),
     Appearance,
 }
 
@@ -82,9 +82,8 @@ impl CompactDep {
     }
 
     #[inline]
-    pub(crate) fn rows(filter_slot: u8) -> Self {
-        debug_assert!(filter_slot < 3);
-        Self::encode(TAG_ROWS, u32::from(filter_slot))
+    pub(crate) fn filter(filter_dep_id: u32) -> Self {
+        Self::encode(TAG_FILTER, filter_dep_id)
     }
 
     #[inline]
@@ -111,7 +110,7 @@ impl CompactDep {
             TAG_FIELD => CompactDepKind::Field(index),
             TAG_SUBTREE => CompactDepKind::SubtreeStructure(index),
             TAG_PROJECTION => CompactDepKind::Projection(index),
-            TAG_ROWS => CompactDepKind::Rows(index as u8),
+            TAG_FILTER => CompactDepKind::Filter(index),
             _ => CompactDepKind::Appearance,
         }
     }
@@ -142,14 +141,21 @@ impl CompactDep {
             None
         }
     }
+
+    #[inline]
+    pub(crate) const fn as_filter(self) -> Option<u32> {
+        if self.tag() == TAG_FILTER {
+            Some(self.index())
+        } else {
+            None
+        }
+    }
 }
 
 const FIELD_KIND_ROW: u8 = 0;
-const FIELD_KIND_MISSING_TODO: u8 = 1;
-const FIELD_KIND_MISSING_NONE: u8 = 2;
+const FIELD_KIND_MISSING_NONE: u8 = 1;
 
-/// 16 B 紧凑字段键：覆盖常规 `RowId` 行字段、Todo 缺失行（`row: None, todo: Some(RowKey)`）
-/// 与无身份缺失行三种情形且零哈希碰撞。
+/// 16 B 紧凑字段键：覆盖常规 `RowId` 行字段与无身份缺失行，零哈希碰撞。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct CompactFieldKey {
@@ -166,8 +172,8 @@ impl CompactFieldKey {
     pub(crate) const fn from_field_key(key: FieldKey) -> Self {
         let store = key.store.index();
         let field = key.field.index();
-        match (key.row, key.todo) {
-            (Some(row), _) => Self {
+        match key.row {
+            Some(row) => Self {
                 store,
                 id_lo: row.slot(),
                 id_hi: row.generation().raw(),
@@ -175,18 +181,7 @@ impl CompactFieldKey {
                 kind: FIELD_KIND_ROW,
                 _pad: 0,
             },
-            (None, Some(todo)) => {
-                let raw = todo.raw();
-                Self {
-                    store,
-                    id_lo: raw as u32,
-                    id_hi: (raw >> 32) as u32,
-                    field,
-                    kind: FIELD_KIND_MISSING_TODO,
-                    _pad: 0,
-                }
-            }
-            (None, None) => Self {
+            None => Self {
                 store,
                 id_lo: 0,
                 id_hi: 0,
@@ -295,7 +290,7 @@ pub(crate) struct FieldDepTable {
     by_key: FxHashMap<CompactFieldKey, u32>,
     /// `(row.slot(), row.generation().raw()) -> 驻留中的 FieldDepId 列表`。
     by_row: FxHashMap<(u32, u32), Vec<u32>>,
-    /// 稀疏字段写尝试代数（仅记录存在编辑器消费者或显式 Todo 事务尝试的字段）。
+    /// 稀疏字段写尝试代数（仅记录存在编辑器消费者或事务写尝试的字段）。
     write_attempts: FxHashMap<u32, u64>,
     /// 单调递增全局字段版本号（从 1 开始永不归零，避免回收复用 ABA）。
     next_dep_version: u64,
@@ -614,11 +609,274 @@ impl ProjectionDepTable {
     }
 }
 
+const FILTER_FLAG_OCCUPIED: u8 = 1 << 0;
+const FILTER_FLAG_HAS_EDITOR: u8 = 1 << 1;
+const FILTER_FLAG_BUMPED: u8 = 1 << 2;
+
+#[derive(Clone, Copy, Debug)]
+struct FilterDepEntry {
+    version: u64,
+    store: StoreId,
+    subs_head: u32,
+    consumers_head: u32,
+    filter: FilterId,
+    flags: u8,
+}
+
+/// 每 runtime 的 `(StoreId, FilterId) -> FilterDepId` 通用过滤依赖驻留表。
+///
+/// 替代旧 Todo 专用的 3 槽硬编码 `rows_*` 数组，支持任意通用 `RowStore<R>` 的
+/// 精确 per-filter 失效、独立单调版本域（杜绝槽位复用版本碰撞）以及静默点/死 Store 回收。
+pub(crate) struct FilterDepTable {
+    by_key: FxHashMap<(StoreId, FilterId), u32>,
+    by_store: FxHashMap<StoreId, Vec<u32>>,
+    entries: Vec<FilterDepEntry>,
+    free: Vec<u32>,
+    next_version: u64,
+}
+
+impl FilterDepTable {
+    pub(crate) fn new() -> Self {
+        Self {
+            by_key: fx_map(),
+            by_store: fx_map(),
+            entries: Vec::new(),
+            free: Vec::new(),
+            next_version: 0,
+        }
+    }
+
+    #[inline]
+    fn alloc_version(&mut self) -> u64 {
+        self.next_version = self.next_version.wrapping_add(1).max(1);
+        self.next_version
+    }
+
+    pub(crate) fn intern(&mut self, store: StoreId, filter: FilterId) -> u32 {
+        if let Some(&id) = self.by_key.get(&(store, filter)) {
+            return id;
+        }
+        let ver = self.alloc_version();
+        let id = if let Some(slot) = self.free.pop() {
+            let entry = &mut self.entries[slot as usize];
+            entry.version = ver;
+            entry.store = store;
+            entry.subs_head = LINK_NONE;
+            entry.consumers_head = CONSUMER_NONE;
+            entry.filter = filter;
+            entry.flags = FILTER_FLAG_OCCUPIED;
+            slot
+        } else {
+            let id = u32::try_from(self.entries.len()).expect("filter dep arena exhausted");
+            assert!(
+                id < COMPACT_DEP_ID_LIMIT,
+                "Filter dep id exceeds 29-bit CompactDep limit"
+            );
+            self.entries.push(FilterDepEntry {
+                version: ver,
+                store,
+                subs_head: LINK_NONE,
+                consumers_head: CONSUMER_NONE,
+                filter,
+                flags: FILTER_FLAG_OCCUPIED,
+            });
+            id
+        };
+        self.by_key.insert((store, filter), id);
+        self.by_store.entry(store).or_default().push(id);
+        id
+    }
+
+    #[inline]
+    pub(crate) fn lookup(&self, store: StoreId, filter: FilterId) -> Option<u32> {
+        self.by_key.get(&(store, filter)).copied()
+    }
+
+    #[inline]
+    pub(crate) fn is_occupied(&self, id: u32) -> bool {
+        self.entries
+            .get(id as usize)
+            .is_some_and(|e| (e.flags & FILTER_FLAG_OCCUPIED) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn ids_for_store(&self, store: StoreId) -> &[u32] {
+        self.by_store.get(&store).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn bump(&mut self, id: u32) -> u64 {
+        let Some(entry) = self.entries.get(id as usize) else {
+            return 0;
+        };
+        if (entry.flags & FILTER_FLAG_OCCUPIED) == 0 {
+            return 0;
+        }
+        let ver = self.alloc_version();
+        let entry = &mut self.entries[id as usize];
+        entry.version = ver;
+        entry.flags |= FILTER_FLAG_BUMPED;
+        ver
+    }
+
+    #[inline]
+    pub(crate) fn version(&self, id: u32) -> u64 {
+        self.entries
+            .get(id as usize)
+            .filter(|e| (e.flags & FILTER_FLAG_OCCUPIED) != 0)
+            .map_or(0, |e| e.version)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn version_of(&self, store: StoreId, filter: FilterId) -> u64 {
+        self.lookup(store, filter).map_or(0, |id| self.version(id))
+    }
+
+    #[inline]
+    pub(crate) fn subs_head(&self, id: u32) -> u32 {
+        self.entries
+            .get(id as usize)
+            .filter(|e| (e.flags & FILTER_FLAG_OCCUPIED) != 0)
+            .map_or(LINK_NONE, |e| e.subs_head)
+    }
+
+    #[inline]
+    pub(crate) fn set_subs_head(&mut self, id: u32, head: u32) {
+        if let Some(entry) = self.entries.get_mut(id as usize) {
+            entry.subs_head = head;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn consumers_head(&self, id: u32) -> u32 {
+        self.entries
+            .get(id as usize)
+            .filter(|e| (e.flags & FILTER_FLAG_OCCUPIED) != 0)
+            .map_or(CONSUMER_NONE, |e| e.consumers_head)
+    }
+
+    #[inline]
+    pub(crate) fn set_consumers_head(&mut self, id: u32, head: u32) {
+        if let Some(entry) = self.entries.get_mut(id as usize) {
+            entry.consumers_head = head;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_editor(&self, id: u32) -> bool {
+        self.entries
+            .get(id as usize)
+            .is_some_and(|e| (e.flags & FILTER_FLAG_HAS_EDITOR) != 0)
+    }
+
+    #[inline]
+    pub(crate) fn set_has_editor(&mut self, id: u32, has: bool) {
+        if let Some(entry) = self.entries.get_mut(id as usize) {
+            if has {
+                entry.flags |= FILTER_FLAG_HAS_EDITOR;
+            } else {
+                entry.flags &= !FILTER_FLAG_HAS_EDITOR;
+            }
+        }
+    }
+
+    pub(crate) fn active_dep_entries(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| (e.flags & FILTER_FLAG_OCCUPIED) != 0 && e.subs_head != LINK_NONE)
+            .count()
+    }
+
+    pub(crate) fn bumped_version_entries(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                (e.flags & (FILTER_FLAG_OCCUPIED | FILTER_FLAG_BUMPED))
+                    == (FILTER_FLAG_OCCUPIED | FILTER_FLAG_BUMPED)
+            })
+            .count()
+    }
+
+    /// 仅当过滤依赖不再有任何订阅边、消费者或编辑器标记时回收槽位（静默点调用，与 `FieldDepTable` 同构）。
+    pub(crate) fn maybe_reclaim(&mut self, id: u32) -> bool {
+        let Some(entry) = self.entries.get(id as usize) else {
+            return false;
+        };
+        if (entry.flags & FILTER_FLAG_OCCUPIED) == 0
+            || entry.subs_head != LINK_NONE
+            || entry.consumers_head != CONSUMER_NONE
+            || (entry.flags & FILTER_FLAG_HAS_EDITOR) != 0
+        {
+            return false;
+        }
+        let store = entry.store;
+        let filter = entry.filter;
+        self.entries[id as usize].flags = 0;
+        self.by_key.remove(&(store, filter));
+        if let Some(list) = self.by_store.get_mut(&store) {
+            list.retain(|&candidate| candidate != id);
+            if list.is_empty() {
+                self.by_store.remove(&store);
+            }
+        }
+        self.free.push(id);
+        true
+    }
+
+    /// 回收已释放 Store 下已无订阅者且无消费者的过滤槽位，保证 Store churn 下槽位有界。
+    pub(crate) fn prune_store(&mut self, store: StoreId) {
+        let Some(mut ids) = self.by_store.remove(&store) else {
+            return;
+        };
+        ids.retain(|&id| {
+            let entry = &mut self.entries[id as usize];
+            if entry.subs_head == LINK_NONE
+                && entry.consumers_head == CONSUMER_NONE
+                && (entry.flags & FILTER_FLAG_HAS_EDITOR) == 0
+            {
+                self.by_key.remove(&(store, entry.filter));
+                entry.flags = 0;
+                self.free.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        if !ids.is_empty() {
+            self.by_store.insert(store, ids);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zenui_core::RowKey;
-    use zenui_core::model::{FieldId, RowId, Store as ModelStore};
+    use zenui_core::model::{
+        FieldDef, FieldId, FilterId, Row, RowId, SchemaBuilder, Store as ModelStore,
+    };
+
+    #[derive(Clone, Debug)]
+    struct DummyRow {
+        key: u64,
+        title: String,
+    }
+
+    impl Row for DummyRow {
+        type Key = u64;
+        fn key(&self) -> u64 {
+            self.key
+        }
+    }
+
+    fn dummy_store() -> ModelStore<DummyRow> {
+        let schema = SchemaBuilder::new()
+            .field(FieldDef::comparing(FieldId::new(0), |r: &DummyRow| {
+                &r.title
+            }))
+            .build()
+            .expect("dummy schema");
+        ModelStore::new(schema)
+    }
 
     #[test]
     fn compact_dep_roundtrips_all_seven_tags() {
@@ -635,7 +893,7 @@ mod tests {
                 CompactDepKind::SubtreeStructure(7),
             ),
             (CompactDep::projection(3), CompactDepKind::Projection(3)),
-            (CompactDep::rows(2), CompactDepKind::Rows(2)),
+            (CompactDep::filter(12), CompactDepKind::Filter(12)),
             (CompactDep::appearance(), CompactDepKind::Appearance),
         ];
         for (dep, expected) in deps {
@@ -656,53 +914,56 @@ mod tests {
     }
 
     #[test]
-    fn compact_field_key_distinguishes_missing_todo_rows_without_collision() {
-        let store = ModelStore::<crate::store::TodoRow>::new(crate::store::todo_schema());
+    fn filter_dep_table_reclaims_unreferenced_entries_monotonically() {
+        let store = dummy_store();
         let sid = store.id();
-        let f0 = FieldId::new(0);
+        let f0 = FilterId::new(0);
+        let f1 = FilterId::new(1);
 
-        let k_todo_1 = CompactFieldKey::from_field_key(FieldKey::new(
-            1,
-            sid,
-            None,
-            f0,
-            Some(RowKey::from_raw(1)),
-        ));
-        let k_todo_2 = CompactFieldKey::from_field_key(FieldKey::new(
-            1,
-            sid,
-            None,
-            f0,
-            Some(RowKey::from_raw((1_u64 << 33) | 1)),
-        ));
-        let k_none = CompactFieldKey::from_field_key(FieldKey::new(1, sid, None, f0, None));
+        let mut table = FilterDepTable::new();
+        let id0 = table.intern(sid, f0);
+        let id1 = table.intern(sid, f1);
+        assert_eq!(table.lookup(sid, f0), Some(id0));
+        assert_eq!(table.ids_for_store(sid), &[id0, id1]);
+        let v_bumped = table.bump(id0);
+        assert_eq!(table.version(id0), v_bumped);
+        assert!(v_bumped > 1);
+        assert_eq!(table.bumped_version_entries(), 1);
 
-        assert_ne!(k_todo_1, k_todo_2);
-        assert_ne!(k_todo_1, k_none);
-        assert_ne!(k_todo_2, k_none);
+        // 有订阅者时禁止回收，无订阅者槽位正常回收。
+        table.set_subs_head(id0, 1);
+        assert!(!table.maybe_reclaim(id0));
+        table.prune_store(sid);
+        assert_eq!(table.lookup(sid, f0), Some(id0));
+        assert_eq!(table.lookup(sid, f1), None);
+
+        // 退订后 `maybe_reclaim` 立即回收（即使 Store 尚未或已经从 `store_readers` 摘除）。
+        table.set_subs_head(id0, LINK_NONE);
+        assert!(table.maybe_reclaim(id0));
+        assert!(table.ids_for_store(sid).is_empty());
+        assert_eq!(table.bumped_version_entries(), 0);
+
+        // 复用槽位后，intern 与紧随其后的 bump 在独立单调版本域内严格递增、绝不碰撞。
+        let reused = table.intern(sid, f0);
+        let v_reused = table.version(reused);
+        assert!(v_reused > v_bumped);
+        let v_after_bump = table.bump(reused);
+        assert!(v_after_bump > v_reused);
     }
 
     #[test]
     fn field_dep_table_reclaims_only_when_unreferenced_and_keeps_version_monotonic() {
-        let store = ModelStore::<crate::store::TodoRow>::new(crate::store::todo_schema());
+        let store = dummy_store();
         let sid = store.id();
         let row: RowId = store
-            .transaction(|tx| {
-                tx.insert(crate::store::TodoRow {
-                    id: crate::store::TodoId::from_key(RowKey::from_raw(1)),
-                    title: String::from("a"),
-                    completed: false,
-                })
+            .insert(DummyRow {
+                key: 1,
+                title: String::from("a"),
             })
             .expect("insert")
             .0;
-        let key = CompactFieldKey::from_field_key(FieldKey::new(
-            1,
-            sid,
-            Some(row),
-            FieldId::new(0),
-            None,
-        ));
+        let key =
+            CompactFieldKey::from_field_key(FieldKey::new(1, sid, Some(row), FieldId::new(0)));
 
         let mut table = FieldDepTable::new();
         assert!(table.lookup(key).is_none());

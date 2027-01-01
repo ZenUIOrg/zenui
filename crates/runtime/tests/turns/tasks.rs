@@ -14,11 +14,14 @@ fn report(result: Result<(), TaskError>, error: Signal<String>) {
 }
 
 #[component]
-fn TaskProbe(window: WindowCtx) -> MountResult<MountPlan> {
-    let todos = Store::new();
+fn TaskProbe(window: WindowCtx, todos: crate::todo::TodoStore) -> MountResult<MountPlan> {
+    use crate::todo::TodoFilter;
     let preview = signal(String::new());
     let error = signal(String::new());
-    let count = memo(move || todos.rows(Filter::All).len());
+    let count = {
+        let todos = todos.clone();
+        memo(move || todos.rows(TodoFilter::All).len())
+    };
     let count_txt = memo(move || format!("n={}", count.get()));
 
     let window_scope = window.task_scope();
@@ -62,29 +65,31 @@ fn TaskProbe(window: WindowCtx) -> MountResult<MountPlan> {
         })();
         report(result, error);
     };
+    let app_todos = todos.clone();
     let app_task = move || {
+        let todos = app_todos.clone();
         let result = (|| -> Result<(), TaskError> {
             let task = app_scope.spawn(|_| vec![String::from("Shared")])?;
             task.on_done(move |titles| {
-                let mut transaction = Transaction::new();
-                for title in titles {
-                    transaction = transaction.write(todos.insert(title));
-                }
-                transaction.finish()?;
+                todos
+                    .insert_batch(titles)
+                    .map_err(|err| MountError::from(WriteError::from(err)))?;
                 Ok(())
             })
         })();
         report(result, error);
     };
+    let bad_todos = todos.clone();
     let bad_app_task = move || {
+        let todos = bad_todos.clone();
         let result = (|| -> Result<(), TaskError> {
             let task = app_scope.spawn(|_| String::from("bad"))?;
             task.on_done(move |_| {
                 preview.with(|_| {
-                    Transaction::new()
-                        .write(todos.insert("must not commit"))
-                        .finish()
-                        .map_err(MountError::from)
+                    todos
+                        .insert("must not commit")
+                        .map(|_| ())
+                        .map_err(|err| MountError::from(WriteError::from(err)))
                 })
             })
         })();
@@ -141,9 +146,16 @@ fn FaultingBinding() -> MountResult<MountPlan> {
     view! { <text>{bad}</text> }
 }
 
+fn open_with_store(app: &mut Runtime, todos: crate::todo::TodoStore) -> WindowCtx {
+    app.open_window("main", move |window| {
+        let todos = todos.clone();
+        view! { <TaskProbe window={window} todos={todos} /> }
+    })
+    .expect("open window")
+}
+
 fn open(app: &mut Runtime) -> WindowCtx {
-    app.open_window("main", |window| view! { <TaskProbe window={window} /> })
-        .expect("open window")
+    open_with_store(app, crate::todo::TodoStore::new())
 }
 
 #[test]
@@ -346,14 +358,15 @@ fn reopening_uses_a_new_activation_and_discards_the_old_delivery() {
 #[test]
 fn an_app_owned_task_commits_the_shared_model_after_the_window_closes() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let first = open(&mut app);
+    let todos = crate::todo::TodoStore::new();
+    let first = open_with_store(&mut app, todos.clone());
 
     app.click_text("App task").expect("spawn");
     app.close_window(first).expect("close");
     let report = app.settle_tasks().expect("settle");
     assert_eq!(report.delivered, 1, "app delivery survives window close");
 
-    let second = open(&mut app);
+    let second = open_with_store(&mut app, todos);
     assert!(app.window_alive(second));
     assert!(
         app.texts().iter().any(|text| text == "n=1"),

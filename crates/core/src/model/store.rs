@@ -30,9 +30,10 @@ pub enum StoreError {
     Busy,
     /// arena 无法再分配行身份。
     Exhausted,
-    /// 当前线程安装了模型写入门，并且这次提交发生在结构 staging 或刷新期
-    /// 绑定阶段。事务在应用任何操作之前被拒绝：Store 保持提交前状态，提交
-    /// 观察者不运行。核心模型不认识运行时，门由 [`install_write_gate`] 安装。
+    /// 当前线程安装了模型写入门，并且当前运行时阶段禁止提交（结构 staging、
+    /// 刷新期绑定、`memo` 计算、只读作用域、`on_cleanup` 或无写入权限的空闲阶段）。
+    /// 事务在应用任何操作之前被拒绝：Store 保持提交前状态，提交观察者不运行。
+    /// 核心模型不认识运行时，门由 [`install_write_gate`] 安装。
     WriteRejected {
         /// 被拒绝的写入入口，例如 `RowStore::insert`。
         operation: &'static str,
@@ -57,7 +58,7 @@ impl fmt::Display for StoreError {
             Self::Busy => f.write_str("the store already has an active transaction"),
             Self::Exhausted => f.write_str("the row arena is exhausted"),
             Self::WriteRejected { operation } => {
-                write!(f, "{operation} is not allowed during structure staging")
+                write!(f, "{operation} is not allowed in the current runtime phase")
             }
         }
     }
@@ -68,8 +69,8 @@ impl std::error::Error for StoreError {}
 /// 模型写入门：在事务应用之前询问当前线程是否允许写入。
 ///
 /// 参数是写入入口的名字（`RowStore::insert` 等）；返回 `true` 表示这次写入
-/// 必须被拒绝。运行时在结构 staging 与刷新期绑定阶段安装门，通用模型本身
-/// 不认识 UI 阶段；没有安装门时写入总是允许。
+/// 必须被拒绝。运行时为结构 staging、刷新期绑定与非写入/只读/cleanup 阶段
+/// 安装统一写入门，通用模型本身不认识 UI 阶段；没有安装门时写入总是允许。
 pub type WriteGate = Rc<dyn Fn(&'static str) -> bool>;
 
 thread_local! {

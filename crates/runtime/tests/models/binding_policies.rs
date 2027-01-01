@@ -6,41 +6,48 @@
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
+use crate::todo::TodoStore;
+
 #[component]
-fn MissingBindings(store: Store, id: TodoId) -> MountResult<MountPlan> {
+fn MissingBindings(store: TodoStore, row: RowId) -> MountResult<MountPlan> {
     view! {
         <view>
-            <view aria:label="bound"><text>{store.title(id)}</text></view>
-            <button aria:label="disabled" disabled={store.completed(id)}>"button"</button>
-            <Show when={store.completed(id)}><text>"inside"</text></Show>
+            <view aria:label="bound"><text>{store.title(row)}</text></view>
+            <button aria:label="disabled" disabled={store.completed(row)}>"button"</button>
+            <Show when={store.completed(row)}><text>"inside"</text></Show>
         </view>
     }
 }
 
 #[component]
 fn Host() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let target: Signal<Option<TodoId>> = signal(None);
+    let store = TodoStore::new();
+    let target: Signal<Option<RowId>> = signal(None);
     let ready = signal(false);
+    let seed_store = store.clone();
+    let delete_store = store.clone();
+    let show_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("row")).finish()?;
-                let id = store
-                    .keys(Filter::All)
-                    .into_iter()
-                    .next()
-                    .expect("the inserted row");
-                target.set(Some(id));
+                let (_, row) = seed_store.insert("row")?;
+                target.set(Some(row));
                 Ok(())
             }}>"seed"</button>
             <button aria:label="delete" on:click={move || -> Result<(), WriteError> {
-                let id = target.get().expect("seeded");
-                Transaction::new().write(store.remove(id)).finish()
+                let row = target.get().expect("seeded");
+                delete_store.remove(row)?;
+                Ok(())
             }}>"delete"</button>
             <button aria:label="bind" on:click={move || ready.set(true)}>"bind"</button>
             <Show when={ready}>
-                <MissingBindings store={store} id={target.get().expect("seeded")} />
+                {{
+                    let show_store = show_store.clone();
+                    ChildrenFactory::from(move || {
+                        let store = show_store.clone();
+                        view! { <MissingBindings store={store} row={target.get().expect("seeded")} /> }
+                    })
+                }}
             </Show>
         </view>
     }
@@ -48,34 +55,39 @@ fn Host() -> MountResult<MountPlan> {
 
 #[component]
 fn KeepHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let target: Signal<Option<TodoId>> = signal(None);
+    let store = TodoStore::new();
+    let target: Signal<Option<RowId>> = signal(None);
     let ready = signal(false);
+    let seed_store = store.clone();
+    let complete_store = store.clone();
+    let delete_store = store.clone();
+    let show_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("row")).finish()?;
-                let id = store
-                    .keys(Filter::All)
-                    .into_iter()
-                    .next()
-                    .expect("the inserted row");
-                target.set(Some(id));
+                let (_, row) = seed_store.insert("row")?;
+                target.set(Some(row));
                 Ok(())
             }}>"seed"</button>
             <button aria:label="complete" on:click={move || -> Result<(), WriteError> {
-                let id = target.get().expect("seeded");
-                Transaction::new()
-                    .write(store.set_completed(id, true))
-                    .finish()
+                let row = target.get().expect("seeded");
+                complete_store.set_completed(row, true)?;
+                Ok(())
             }}>"complete"</button>
             <button aria:label="bind" on:click={move || ready.set(true)}>"bind"</button>
             <button aria:label="delete" on:click={move || -> Result<(), WriteError> {
-                let id = target.get().expect("seeded");
-                Transaction::new().write(store.remove(id)).finish()
+                let row = target.get().expect("seeded");
+                delete_store.remove(row)?;
+                Ok(())
             }}>"delete"</button>
             <Show when={ready}>
-                <MissingBindings store={store} id={target.get().expect("seeded")} />
+                {{
+                    let show_store = show_store.clone();
+                    ChildrenFactory::from(move || {
+                        let store = show_store.clone();
+                        view! { <MissingBindings store={store} row={target.get().expect("seeded")} /> }
+                    })
+                }}
             </Show>
         </view>
     }

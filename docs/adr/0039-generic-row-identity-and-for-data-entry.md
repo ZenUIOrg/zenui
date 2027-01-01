@@ -1,6 +1,7 @@
 ---
-status: accepted
+status: superseded-in-part
 date: 2026-12-01
+superseded_by: [0104]
 ---
 
 # 通用行身份与 `For` 数据入口

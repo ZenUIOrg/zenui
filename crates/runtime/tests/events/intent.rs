@@ -167,12 +167,19 @@ fn window_and_app_intents_validate_the_activation() {
 fn a_handler_may_return_a_write_op_and_it_runs_once() {
     #[component]
     fn Writes() -> MountResult<MountPlan> {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All).len().to_string());
+        use crate::todo::{TodoFilter, TodoStore};
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All).len().to_string())
+        };
         view! {
             <view>
                 <text aria:label="rows">{rows}</text>
-                <button aria:label="add" on:click={move || store.insert("row")}>"Add"</button>
+                <button aria:label="add" on:click={move || -> Result<(), WriteError> {
+                    store.insert("row")?;
+                    Ok(())
+                }}>"Add"</button>
             </view>
         }
     }

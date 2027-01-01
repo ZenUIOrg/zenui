@@ -1,6 +1,10 @@
 #![allow(unused_braces)]
 
 use crate::prelude::*;
+use crate::runtime::tests::todo_fixture::{
+    ACTIVE_FILTER, ALL_FILTER, COMPLETED_FIELD, COMPLETED_FILTER, TITLE_FIELD, TodoFilter, TodoRow,
+    TodoStore,
+};
 use crate::runtime::*;
 use zenui_view::{attr, child, element};
 
@@ -8,16 +12,17 @@ use zenui_view::{attr, child, element};
 fn a_completed_flush_drains_pending_changes() {
     #[component]
     fn PendingHost(probe: Rc<Cell<usize>>) -> MountResult<MountPlan> {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let commit_store = store.clone();
 
         view! {
             <view>
                 <button aria:label="commit" on:click={move || {
-                    Transaction::new()
-                        .write(store.insert("A"))
-                        .finish()
-                        .expect("seed the row");
+                    commit_store.insert("A").expect("seed the row");
                     // 处理器执行时 flush 尚未开始：累计器已经看到提交。
                     crate::context::with_state(|state| {
                         probe.set(state.pending.borrow().len());
@@ -484,13 +489,17 @@ fn a_nested_show_updates_while_the_outer_branch_stays_mounted() {
 
 #[component]
 fn ForNestedShowHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let inner = signal(false);
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("row")).finish()?;
+                seed_store.insert("row")?;
                 Ok(())
             }}>"seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
@@ -680,16 +689,16 @@ fn closing_a_window_releases_every_binding_slot_and_list() {
 
 #[component]
 fn ForHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..2 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()?;
+                seed_store.insert_batch((0..2).map(|index| format!("r{index}")))?;
                 Ok(())
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
@@ -702,16 +711,22 @@ fn ForHost() -> MountResult<MountPlan> {
 }
 
 #[component]
-fn FaultFallbackHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+fn FaultFallbackHost(store: TodoStore) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let dup_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("a")).finish()
+                seed_store.insert("a")?;
+                Ok(())
             }}>"Seed"</button>
             <button aria:label="duplicate" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("b")).finish()
+                dup_store.insert("b")?;
+                Ok(())
             }}>"Duplicate"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.title.len()}>
                 {move |row: RowView<TodoRow>| view! {
@@ -826,9 +841,9 @@ fn a_root_first_refresh_failure_rolls_back_the_committed_tree() {
 
 #[component]
 fn WriteThenPanicShow() -> MountResult<MountPlan> {
-    let store = Store::new();
+    let store = TodoStore::new();
     let failing: Memo<bool> = memo(move || {
-        let _ = Transaction::new().write(store.insert("ghost")).finish();
+        let _ = store.insert("ghost");
         panic!("write then panic");
     });
     // Read via `get` inside the factory: the poisoned memo becomes a factory
@@ -911,16 +926,16 @@ fn a_failed_window_first_refresh_removes_its_released_patches() {
 
 #[component]
 fn WindowedRowsHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()?;
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
                 Ok(())
             }}>"seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
@@ -1024,13 +1039,18 @@ fn a_show_mount_turn_evaluates_each_binding_once() {
 
 #[component]
 fn ForShowHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let inner = signal(true);
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("row")).finish()
+                seed_store.insert("row")?;
+                Ok(())
             }}>"seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |_row: RowView<TodoRow>| view! {
@@ -1062,17 +1082,19 @@ fn a_for_row_mount_evaluates_nested_triggers_once() {
 
 #[component]
 fn ForRejectHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let calls = Rc::new(Cell::new(0usize));
     let item_calls = calls.clone();
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish()
+                seed_store.insert_batch(["A".to_owned(), "B".to_owned()])?;
+                Ok(())
             }}>"seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |_row: RowView<TodoRow>| -> MountResult<MountPlan> {
@@ -1188,12 +1210,12 @@ fn a_rejected_branch_does_not_freeze_later_structure() {
 }
 
 #[component]
-fn FailingWindowA(store: Store) -> MountResult<MountPlan> {
+fn FailingWindowA(store: TodoStore) -> MountResult<MountPlan> {
     let open = signal(false);
     view! {
         <view>
             <button aria:label="break" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("row")).finish()?;
+                store.insert("row")?;
                 open.set(true);
                 Ok(())
             }}>"break"</button>
@@ -1203,8 +1225,8 @@ fn FailingWindowA(store: Store) -> MountResult<MountPlan> {
 }
 
 #[component]
-fn StatusWindowB(store: Store) -> MountResult<MountPlan> {
-    let status = memo(move || format!("{} rows", store.rows(Filter::All).len()));
+fn StatusWindowB(store: TodoStore) -> MountResult<MountPlan> {
+    let status = memo(move || format!("{} rows", store.rows(TodoFilter::All).len()));
     view! { <text aria:label="status">{status}</text> }
 }
 
@@ -1219,12 +1241,16 @@ fn status_text(app: &Runtime, window: WindowCtx) -> String {
 #[test]
 fn a_failing_window_does_not_freeze_other_windows() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
+        let store_a = store.clone();
+        let store_b = store.clone();
         catalog.window(WindowSpec::new("a").primary(), move |_| {
+            let store = store_a.clone();
             view! { <FailingWindowA store={store} /> }
         })?;
         catalog.window(WindowSpec::new("b"), move |_| {
+            let store = store_b.clone();
             view! { <StatusWindowB store={store} /> }
         })?;
         Ok(())
@@ -1262,19 +1288,20 @@ fn a_failing_window_does_not_freeze_other_windows() {
 
 #[component]
 fn RowFaultWindow() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let calls = Rc::new(Cell::new(0usize));
     let item_calls = calls.clone();
     let armed = signal(false);
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
@@ -1362,17 +1389,18 @@ fn a_failed_row_window_tick_keeps_the_revision_and_can_retry() {
 
 #[component]
 fn CommittedTickWindow() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let broken = signal(false);
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="break" on:click={move || broken.set(true)}>"break"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
@@ -1501,20 +1529,23 @@ fn a_failed_batch_restores_the_committed_windows() {
 
 #[component]
 fn RetainedRowStructureHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let inner = signal(false);
     let armed = signal(false);
+    let seed_store = store.clone();
+    let go_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="go" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("c")).finish()?;
+                go_store.insert("c")?;
                 armed.set(true);
                 inner.set(true);
                 Ok(())
@@ -1713,23 +1744,32 @@ fn a_failed_fallback_factory_does_not_freeze_the_retained_then_branch() {
 
 #[component]
 fn WindowedForInShowHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let open = signal(false);
+    let seed_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="toggle" on:click={move || open.set(!open.get())}>"toggle"</button>
             <Show when={open}>
-                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
-                    {move |_row: RowView<TodoRow>| view! { <text>"row"</text> }}
-                </For>
+                {{
+                    let store = store.clone();
+                    ChildrenFactory::from(move || {
+                        let store = store.clone();
+                        view! {
+                            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                                {move |_row: RowView<TodoRow>| view! { <text>"row"</text> }}
+                            </For>
+                        }
+                    })
+                }}
             </Show>
         </view>
     }
@@ -1806,30 +1846,33 @@ fn row_window_batch_state_does_not_survive_or_accumulate() {
 /// 两个兄弟窗口化 `For`：A 正常，B 在 armed 时让新行工厂失败。
 #[component]
 fn TwoBandRows() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
     // 动态文本绑定：失败回滚重挂的行必须重新求值。
     let mark = signal(String::from("m"));
+    let seed_store = store.clone();
+    let store_a = store.clone();
+    let store_b = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+            <For each={rows} store={store_a} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| view! {
                     <button aria:label={once(format!("a {}", row.key().raw()))}>
                         <text>{mark}</text>
                     </button>
                 }}
             </For>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+            <For each={rows} store={store_b} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| {
                     if armed.get() {
                         return Err(MountError::Component("b boom"));
@@ -1846,22 +1889,25 @@ fn TwoBandRows() -> MountResult<MountPlan> {
 /// 第一条 band 的焦点行可通过一行 grace 保留，第二条 band 可注入工厂失败。
 #[component]
 fn GraceBandRows() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
+    let seed_store = store.clone();
+    let store_a = store.clone();
+    let store_b = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
             <view class="gap-0">
-                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                <For each={rows} store={store_a} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                     {move |row: RowView<TodoRow>| {
                         let label = format!("a {}", row.key().raw());
                         view! {
@@ -1876,7 +1922,7 @@ fn GraceBandRows() -> MountResult<MountPlan> {
                 </For>
             </view>
             <view class="gap-0">
-                <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                <For each={rows} store={store_b} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                     {move |row: RowView<TodoRow>| {
                         if armed.get() {
                             return Err(MountError::Component("b boom"));
@@ -2293,23 +2339,26 @@ fn a_batch_with_a_foreign_band_applies_none_of_its_bands() {
 /// 两个行带的工厂共享同一个失败条件：回滚时旧行也挂不回去。
 #[component]
 fn SharedFaultBands() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
     // 动态文本绑定：修复重挂的行必须重新求值，否则呈现为空。
     let mark = signal(String::from("m"));
+    let seed_store = store.clone();
+    let store_a = store.clone();
+    let store_b = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
             <button aria:label="disarm" on:click={move || armed.set(false)}>"disarm"</button>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+            <For each={rows} store={store_a} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| {
                     if armed.get() {
                         return Err(MountError::Component("a boom"));
@@ -2321,7 +2370,7 @@ fn SharedFaultBands() -> MountResult<MountPlan> {
                     }
                 }}
             </For>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+            <For each={rows} store={store_b} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |row: RowView<TodoRow>| {
                     if armed.get() {
                         return Err(MountError::Component("b boom"));
@@ -2417,37 +2466,44 @@ fn a_failed_rollback_keeps_requests_describing_the_committed_windows() {
 /// 区间都已挂载（提交不需要工厂），兄弟行带需要新行并失败。
 #[component]
 fn NestedFaultBands() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let armed = signal(false);
+    let seed_store = store.clone();
+    let outer_store = store.clone();
+    let inner_template = store.clone();
+    let sibling_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..40 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..40).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="arm" on:click={move || armed.set(true)}>"arm"</button>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(40.0)}>
-                {move |group: RowView<TodoRow>| view! {
-                    <view>
-                        <text>{once(format!("g{}", group.key().raw()))}</text>
-                        <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
-                            {move |item: RowView<TodoRow>| {
-                                if armed.get() {
-                                    return Err(MountError::Component("item boom"));
-                                }
-                                view! {
-                                    <text>{once(format!("i{}", item.key().raw()))}</text>
-                                }
-                            }}
-                        </For>
-                    </view>
+            <For each={rows} store={outer_store} key={|row: &TodoRow| row.id} row-height={px(40.0)}>
+                {move |group: RowView<TodoRow>| {
+                    let inner_store = inner_template.clone();
+                    view! {
+                        <view>
+                            <text>{once(format!("g{}", group.key().raw()))}</text>
+                            <For each={rows} store={inner_store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                                {move |item: RowView<TodoRow>| {
+                                    if armed.get() {
+                                        return Err(MountError::Component("item boom"));
+                                    }
+                                    view! {
+                                        <text>{once(format!("i{}", item.key().raw()))}</text>
+                                    }
+                                }}
+                            </For>
+                        </view>
+                    }
                 }}
             </For>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+            <For each={rows} store={sibling_store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                 {move |_item: RowView<TodoRow>| {
                     if armed.get() {
                         return Err(MountError::Component("c boom"));
@@ -2640,31 +2696,36 @@ fn one_failed_band_rolls_back_every_band_in_the_batch() {
 
 /// 一个外层窗口化行，每行里面再挂一个窗口化 `For`。
 ///
-/// Todo facade 的 `Store::new()` 是同一个共享模型的句柄，因此内外两层
-/// 读同一份行集；行工厂只在内层挂文本，不会递归。
+/// 共享 `TodoStore` 句柄让内外两层读同一份行集；行工厂只在内层挂文本，不会递归。
 #[component]
 fn NestedBandsHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let outer_store = store.clone();
+    let inner_template = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..26 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()
+                seed_store.insert_batch((0..26).map(|index| format!("r{index}")))?;
+                Ok(())
             }}>"seed"</button>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(40.0)}>
-                {move |group: RowView<TodoRow>| view! {
-                    <view>
-                        <text>{once(format!("g{}", group.key().raw()))}</text>
-                        <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
-                            {move |item: RowView<TodoRow>| view! {
-                                <text>{once(format!("i{}", item.key().raw()))}</text>
-                            }}
-                        </For>
-                    </view>
+            <For each={rows} store={outer_store} key={|row: &TodoRow| row.id} row-height={px(40.0)}>
+                {move |group: RowView<TodoRow>| {
+                    let inner_store = inner_template.clone();
+                    view! {
+                        <view>
+                            <text>{once(format!("g{}", group.key().raw()))}</text>
+                            <For each={rows} store={inner_store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
+                                {move |item: RowView<TodoRow>| view! {
+                                    <text>{once(format!("i{}", item.key().raw()))}</text>
+                                }}
+                            </For>
+                        </view>
+                    }
                 }}
             </For>
         </view>
@@ -2808,8 +2869,11 @@ fn a_batch_clears_focus_that_leaves_its_window_instead_of_settling() {
 
 #[component]
 fn PlainForHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     view! {
         <view>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
@@ -2848,33 +2912,48 @@ fn a_band_without_a_row_height_is_not_a_window() {
 }
 
 #[component]
-fn EqualWriteHost() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+fn EqualWriteHost(store: TodoStore) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let equal_store = store.clone();
+    let change_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("row")).finish()
+                seed_store.insert("row")?;
+                Ok(())
             }}>"seed"</button>
             <button aria:label="equal" on:click={move || -> Result<(), WriteError> {
-                if let Some(id) = store.keys(Filter::All).into_iter().next() {
-                    Transaction::new()
-                        .write(store.set_title(id, "row"))
-                        .write(store.set_completed(id, false))
-                        .write(store.reorder(&[id]))
-                        .finish()?;
+                if let Some(row) = equal_store.ids().into_iter().next() {
+                    let result = equal_store.row_store().transaction(|tx| {
+                        tx.update(row, |item| item.title = String::from("row"))?;
+                        tx.update(row, |item| item.completed = false)?;
+                        tx.reorder(&[row])?;
+                        Ok::<_, zenui_core::model::StoreError>(())
+                    });
+                    if let Err(
+                        zenui_core::model::TransactionError::Aborted(err)
+                        | zenui_core::model::TransactionError::Store(err),
+                    ) = result
+                    {
+                        return Err(WriteError::from(err));
+                    }
                 }
                 Ok(())
             }}>"equal"</button>
             <button aria:label="change" on:click={move || -> Result<(), WriteError> {
-                if let Some(id) = store.keys(Filter::All).into_iter().next() {
-                    Transaction::new().write(store.set_title(id, "changed")).finish()?;
+                if let Some(row) = change_store.ids().into_iter().next() {
+                    change_store.set_title(row, "changed")?;
                 }
                 Ok(())
             }}>"change"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| view! {
-                    <text>{store.title(row.key())}</text>
+                    <text>{row_store.title(row.id())}</text>
                 }}
             </For>
         </view>
@@ -2883,79 +2962,57 @@ fn EqualWriteHost() -> MountResult<MountPlan> {
 
 #[test]
 fn equal_store_writes_do_not_bump_field_or_row_dependencies() {
-    use crate::context::filter_slot;
-
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.declare_windows(|catalog| {
-        catalog.window(WindowSpec::new("main").primary(), |_| {
-            view! { <EqualWriteHost /> }
+    let store = app.setup(TodoStore::new).expect("application setup");
+    let window_store = store.clone();
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let store = window_store.clone();
+            view! { <EqualWriteHost store={store} /> }
         })
     })
     .expect("declare the window");
     let window = app.show("main").expect("show the window");
     app.click_label("seed").expect("seed the row");
-    let (id, row, runtime, store) = {
-        let mut state = app.state.borrow_mut();
-        let runtime = state.id;
-        let todo = state.ensure_todo_store();
-        let row = todo.ids()[0];
-        let id = todo.key_of(row).expect("todo row");
-        (id, row, runtime, todo.id())
-    };
+    let row = store.ids()[0];
+    let runtime = app.state.borrow().id;
+    let store_id = store.row_store().id();
     assert!(app.texts().iter().any(|text| text == "row"));
 
     let (view_key, store_key) = crate::context::install(&app.state, || {
-        let model = app.state.borrow_mut().ensure_todo_store().clone();
         let view: crate::store::Field<String> =
-            crate::store::RowStoreField::field(&model, row, crate::store::TITLE_FIELD);
-        let store = crate::store::Store::new();
-        (view.field_key(), store.title(id).field_key())
+            crate::store::RowStoreField::field(store.row_store(), row, TITLE_FIELD);
+        (view.field_key(), store.title(row).field_key())
     });
     assert_eq!(
         view_key, store_key,
-        "RowView::field and Store::title share one Todo field key"
+        "RowView::field and TodoStore::title share one generic field key"
     );
 
-    let title = crate::node::FieldKey::new(
-        runtime,
-        store,
-        Some(row),
-        crate::store::TITLE_FIELD,
-        Some(id.key()),
-    );
-    let completed = crate::node::FieldKey::new(
-        runtime,
-        store,
-        Some(row),
-        crate::store::COMPLETED_FIELD,
-        Some(id.key()),
-    );
+    let title = crate::node::FieldKey::new(runtime, store_id, Some(row), TITLE_FIELD);
+    let completed = crate::node::FieldKey::new(runtime, store_id, Some(row), COMPLETED_FIELD);
     let title_ck = crate::reactive::compact_dep::CompactFieldKey::from_field_key(title);
     let completed_ck = crate::reactive::compact_dep::CompactFieldKey::from_field_key(completed);
-    let row_slots = [
-        filter_slot(Filter::All) as usize,
-        filter_slot(Filter::Active) as usize,
-        filter_slot(Filter::Completed) as usize,
-    ];
+    let filter_ids = [ALL_FILTER, ACTIVE_FILTER, COMPLETED_FILTER];
     let snapshot_versions = |state: &State| -> Vec<u64> {
         let mut v = vec![
             state.reactive.fields.version_of_key(title_ck),
             state.reactive.fields.version_of_key(completed_ck),
         ];
-        for slot in row_slots {
-            v.push(state.reactive.rows_versions[slot]);
+        for filter in filter_ids {
+            v.push(state.reactive.filters.version_of(store_id, filter));
         }
         v
     };
     let before = snapshot_versions(&app.state.borrow());
     let revision = app.presentation_revision_of(window).expect("revision");
-    let io_writes = app.counters().io_writes;
+    let before_evals = app.binding_evaluations();
 
     app.click_label("equal").expect("equal writes are allowed");
     {
         let state = app.state.borrow();
         let after = snapshot_versions(&state);
-        assert_eq!(after, before, "equal writes bump no field or row epoch");
+        assert_eq!(after, before, "equal writes bump no field or filter epoch");
         assert_eq!(
             state.field_write_epoch(title),
             0,
@@ -2968,9 +3025,9 @@ fn equal_store_writes_do_not_bump_field_or_row_dependencies() {
         );
     }
     assert_eq!(
-        app.counters().io_writes,
-        io_writes,
-        "equal writes are not io writes"
+        app.binding_evaluations(),
+        before_evals,
+        "equal writes evaluate zero bindings"
     );
     assert_eq!(
         app.presentation_revision_of(window).expect("revision"),
@@ -2980,57 +3037,56 @@ fn equal_store_writes_do_not_bump_field_or_row_dependencies() {
 
     app.click_label("change").expect("real title write");
     assert!(app.presentation_revision_of(window).expect("revision") > revision);
-    assert_eq!(
-        app.counters().io_writes,
-        io_writes + 1,
-        "a real write counts once"
-    );
+    assert!(app.binding_evaluations() > before_evals);
     assert!(app.texts().iter().any(|text| text == "changed"));
 }
 
 #[component]
-fn WriteCountingHost() -> MountResult<MountPlan> {
-    let store = Store::new();
+fn WriteCountingHost(store: TodoStore) -> MountResult<MountPlan> {
+    let insert_store = store.clone();
+    let clear_store = store.clone();
     view! {
         <view>
             <button aria:label="two-inserts" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("a"))
-                    .write(store.insert("b"))
-                    .finish()
+                insert_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                Ok(())
             }}>"two"</button>
             <button aria:label="empty-clear" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.clear_completed()).finish()
+                clear_store.clear_completed()?;
+                Ok(())
             }}>"clear"</button>
         </view>
     }
 }
 
 #[test]
-fn a_transaction_counts_each_effective_write() {
+fn a_batch_transaction_advances_data_revision_only_on_effective_writes() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.mount(|| view! { <WriteCountingHost /> })
-        .expect("mount");
+    let store = app.setup(TodoStore::new).expect("application setup");
+    let window_store = store.clone();
+    app.declare_windows(move |catalog| {
+        catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let store = window_store.clone();
+            view! { <WriteCountingHost store={store} /> }
+        })
+    })
+    .expect("declare the window");
+    app.show("main").expect("show the window");
 
-    let before = app.counters();
+    let before_rev = store.row_store().data_revision();
     app.click_label("two-inserts").expect("two inserts");
-    let after = app.counters();
+    assert_eq!(store.ids().len(), 2, "each insert commits one row");
     assert_eq!(
-        after.io_writes - before.io_writes,
-        2,
-        "each insert is one write"
-    );
-    assert_eq!(
-        after.commits - before.commits,
-        1,
-        "one transaction commits once"
+        store.row_store().data_revision(),
+        before_rev + 1,
+        "one batch transaction advances the store revision once"
     );
 
-    let before = app.counters();
+    let after_insert_rev = store.row_store().data_revision();
     app.click_label("empty-clear").expect("nothing to clear");
-    let after = app.counters();
     assert_eq!(
-        after.io_writes, before.io_writes,
+        store.row_store().data_revision(),
+        after_insert_rev,
         "an empty clear batch writes nothing"
     );
 }
@@ -3136,7 +3192,7 @@ fn PanicShow() -> MountResult<MountPlan> {
 
 #[component]
 fn PanicFor() -> MountResult<MountPlan> {
-    let store = Store::new();
+    let store = TodoStore::new();
     let failing: Memo<RowSet> = memo(|| panic!("for memo boom"));
     view! {
         <For each={failing} store={store} key={|row: &TodoRow| row.id}>
@@ -3531,9 +3587,14 @@ fn a_disposed_for_source_keeps_the_committed_rows() {
 
 #[test]
 fn a_faulting_for_source_keeps_the_committed_projection() {
+    let store = TodoStore::new();
+    let mount_store = store.clone();
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.mount(|| view! { <FaultFallbackHost /> })
-        .expect("mount");
+    app.mount(move || {
+        let store = mount_store.clone();
+        view! { <FaultFallbackHost store={store} /> }
+    })
+    .expect("mount");
     app.click_label("seed").expect("seed a");
     let report = app
         .click_label("duplicate")
@@ -3570,9 +3631,10 @@ fn a_faulting_for_source_keeps_the_committed_projection() {
             source.id as usize
         };
         // 修复 b 的键，并在同一帧让源失效：失败帧不能把拟议行集变成已提交顺序。
-        let todo = state.ensure_todo_store().clone();
-        let b = todo.ids()[1];
-        todo.update(b, |row| row.title = String::from("bb"))
+        let b = store.ids()[1];
+        store
+            .row_store()
+            .update(b, |row| row.title = String::from("bb"))
             .expect("heal b");
         state.reactive.memos_hot[memo_id].set_disposed(true);
         state.detach_source_consumers(crate::reactive::compact_dep::CompactDep::memo(

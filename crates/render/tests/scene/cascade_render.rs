@@ -5,6 +5,7 @@
 #![allow(unused_braces)]
 
 use zenui::prelude::*;
+use zenui_demo::{TodoFilter, TodoRow, TodoStore};
 use zenui_render::{InteractionPaths, Point, Scene, SceneCache, SceneEnv, Viewport, accessibility};
 
 fn vp(width: f32, height: f32) -> Viewport {
@@ -683,17 +684,19 @@ fn windowed_for_inside_display_none_does_not_fail_scene_build() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
-            let store = Store::new();
-            let visible = memo(move || store.rows(Filter::All));
+            let store = TodoStore::new();
+            let visible = {
+                let store = store.clone();
+                memo(move || store.rows(TodoFilter::All))
+            };
+            let seed_store = store.clone();
+            let row_store = store.clone();
             view! {
                 <view>
                     <button
                         aria:label="seed"
                         on:click={move || {
-                            let _ = Transaction::new()
-                                .write(store.insert("row-1"))
-                                .write(store.insert("row-2"))
-                                .finish();
+                            let _ = seed_store.insert_batch(["row-1".to_owned(), "row-2".to_owned()]);
                         }}
                     >"Seed"</button>
                     <view style="display: none">
@@ -704,7 +707,7 @@ fn windowed_for_inside_display_none_does_not_fail_scene_build() {
                             row-height={px(24.0)}
                         >
                             {move |row: RowView<TodoRow>| {
-                                let title = store.title(row.key()).read_once()?;
+                                let title = row_store.title(row.id()).read_once()?;
                                 view! { <text>{once(title)}</text> }
                             }}
                         </For>
@@ -1066,17 +1069,19 @@ fn overlay_with_windowed_for_under_display_none_succeeds_and_marks_anchor_hidden
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(|| {
-            let store = Store::new();
-            let visible = memo(move || store.rows(Filter::All));
+            let store = TodoStore::new();
+            let visible = {
+                let store = store.clone();
+                memo(move || store.rows(TodoFilter::All))
+            };
+            let seed_store = store.clone();
+            let row_store = store.clone();
             view! {
                 <view>
                     <button
                         aria:label="seed"
                         on:click={move || {
-                            let _ = Transaction::new()
-                                .write(store.insert("item-1"))
-                                .write(store.insert("item-2"))
-                                .finish();
+                            let _ = seed_store.insert_batch(["item-1".to_owned(), "item-2".to_owned()]);
                         }}
                     >"Seed"</button>
                     <view style="display: none">
@@ -1089,7 +1094,7 @@ fn overlay_with_windowed_for_under_display_none_succeeds_and_marks_anchor_hidden
                                 row-height={px(24.0)}
                             >
                                 {move |row: RowView<TodoRow>| {
-                                    let title = store.title(row.key()).read_once()?;
+                                    let title = row_store.title(row.id()).read_once()?;
                                     view! { <text>{once(title)}</text> }
                                 }}
                             </For>
@@ -1113,19 +1118,23 @@ fn overlay_with_windowed_for_under_display_none_succeeds_and_marks_anchor_hidden
 }
 
 #[component]
-fn ReorderAndEmptyProbe(store: Store, text_sig: Signal<String>) -> MountResult<MountPlan> {
+fn ReorderAndEmptyProbe(store: TodoStore, text_sig: Signal<String>) -> MountResult<MountPlan> {
     css! {
         .row:first-child { background-color: #ff0000; }
         .row:last-child { background-color: #0000ff; }
         .emptybox:empty { background-color: #00ff00; }
     }
-    let rows = memo(move || store.rows(Filter::All));
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let row_store = store.clone();
     view! {
         <view>
             <view aria:label="List">
                 <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                     {move |row: RowView<TodoRow>| {
-                        let title = store.title(row.key()).read_once()?;
+                        let title = row_store.title(row.id()).read_once()?;
                         view! {
                             <view class="row" aria:label={once(title.clone())}>
                                 <text>{once(title)}</text>
@@ -1144,27 +1153,25 @@ fn incremental_delta_reorders_cascade_children_and_updates_empty_on_text_edit() 
     let mut runtime = Runtime::with_clock(FakeClock::new());
     runtime
         .mount(move || {
-            let store = Store::new();
+            let store = TodoStore::new();
             let text_sig = signal("hi".to_owned());
+            let probe_store = store.clone();
+            let init_store = store.clone();
+            let swap_store = store.clone();
             view! {
                 <view>
-                    <ReorderAndEmptyProbe store={store} text_sig={text_sig} />
+                    <ReorderAndEmptyProbe store={probe_store} text_sig={text_sig} />
                     <button
                         aria:label="init"
                         on:click={move || {
-                            let _ = Transaction::new()
-                                .write(store.insert("RowA"))
-                                .write(store.insert("RowB"))
-                                .finish();
+                            let _ = init_store.insert_batch(["RowA".to_owned(), "RowB".to_owned()]);
                         }}
                     >"Init"</button>
                     <button
                         aria:label="swap"
                         on:click={move || {
-                            let keys: Vec<_> = store.keys(Filter::All).into_iter().collect();
-                            let _ = Transaction::new()
-                                .write(store.reorder(&[keys[1], keys[0]]))
-                                .finish();
+                            let keys: Vec<_> = swap_store.keys(TodoFilter::All);
+                            let _ = swap_store.reorder(&[keys[1], keys[0]]);
                         }}
                     >"Swap"</button>
                     <button

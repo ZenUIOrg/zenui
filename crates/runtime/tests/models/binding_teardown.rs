@@ -10,6 +10,8 @@ use zenui_macro::{component, view};
 use zenui_runtime::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoRow, TodoStore};
+
 #[component]
 fn Broken() -> MountResult<MountPlan> {
     Err(MountError::Component("broken sibling"))
@@ -85,38 +87,40 @@ fn PanickingRows(store: RowStore<PanicNote>) -> MountResult<MountPlan> {
 }
 
 #[component]
-fn TeardownWindow(store: Store) -> MountResult<MountPlan> {
-    let rows = memo(move || store.rows(Filter::All));
+fn TeardownWindow(store: TodoStore) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let visible = signal(true);
+    let seed_store = store.clone();
+    let remove_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view role="main">
             <button aria:label="Seed" on:click={move || -> Result<(), WriteError> {
-                let mut transaction = Transaction::new();
-                for index in 0..60 {
-                    transaction = transaction.write(store.insert(format!("r{index}")));
-                }
-                transaction.finish()?;
+                seed_store.insert_batch((0..60).map(|index| format!("r{index}")))?;
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="Remove" on:click={move || -> Result<(), WriteError> {
-                let ids: Vec<TodoId> =
-                    store.keys(Filter::All).into_iter().take(5).collect();
-                let mut transaction = Transaction::new();
-                for id in ids {
-                    transaction = transaction.write(store.remove(id));
+                let ids: Vec<RowId> = remove_store.ids().into_iter().take(5).collect();
+                for row in ids {
+                    remove_store.remove(row)?;
                 }
-                transaction.finish()
+                Ok(())
             }}>"Remove"</button>
             <button aria:label="Toggle" on:click={move || visible.set(!visible.get())}>"Toggle"</button>
             <view class="gap-0">
                 <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
                     {move |row: RowView<TodoRow>| {
                         let id = row.key();
+                        let row_id = row.id();
+                        let title = row_store.title(row_id);
                         view! {
                             <view style:height={once(px(20.0))}>
                                 <Show when={visible}>
                                     <view aria:label={once(format!("Inner {}", id.raw()))}>
-                                        <text>{store.title(id)}</text>
+                                        <text>{title}</text>
                                     </view>
                                 </Show>
                                 <button aria:label={once(format!("Row {}", id.raw()))}>"row"</button>
@@ -131,11 +135,14 @@ fn TeardownWindow(store: Store) -> MountResult<MountPlan> {
 
 fn teardown_fixture() -> (Runtime, WindowCtx) {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("application setup");
+    let store = app.setup(TodoStore::new).expect("application setup");
     app.declare_windows(move |catalog| {
         catalog.window(
             WindowSpec::new("main").primary().sized(900, 700),
-            move |_| view! { <TeardownWindow store={store} /> },
+            move |_| {
+                let store = store.clone();
+                view! { <TeardownWindow store={store} /> }
+            },
         )
     })
     .expect("declare the window");
@@ -215,19 +222,19 @@ fn a_window_whose_first_refresh_panics_releases_its_bindings() {
     let fresh_storage = fresh.storage_report();
 
     let mut app = Runtime::with_clock(FakeClock::new());
-    let armed = std::rc::Rc::new(std::cell::Cell::new(true));
+    let seeded_store = panic_store();
+    seeded_store
+        .insert(PanicNote {
+            key: 1,
+            text: String::from("one"),
+        })
+        .expect("seed the panicking row");
+    let pending_store = std::rc::Rc::new(std::cell::RefCell::new(Some(seeded_store)));
     {
-        let armed = armed.clone();
+        let pending_store = pending_store.clone();
         app.declare_windows(move |catalog| {
             catalog.window(WindowSpec::new("main").primary(), move |_| {
-                if armed.replace(false) {
-                    let store = panic_store();
-                    store
-                        .insert(PanicNote {
-                            key: 1,
-                            text: String::from("one"),
-                        })
-                        .expect("seed the panicking row");
+                if let Some(store) = pending_store.borrow_mut().take() {
                     view! { <PanickingRows store={store} /> }
                 } else {
                     view! { <text>"calm"</text> }
@@ -350,8 +357,11 @@ fn a_window_whose_first_refresh_panics_releases_its_bindings() {
 }
 
 #[component]
-fn RowsThenBroken(store: Store) -> MountResult<MountPlan> {
-    let rows = memo(move || store.rows(Filter::All));
+fn RowsThenBroken(store: TodoStore) -> MountResult<MountPlan> {
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     view! {
         <view>
             <For each={rows} store={store} key={|row: &TodoRow| row.id} row-height={px(20.0)}>
@@ -367,9 +377,10 @@ fn RowsThenBroken(store: Store) -> MountResult<MountPlan> {
 #[test]
 fn a_window_mount_failure_after_spacers_releases_the_table() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    let store = app.setup(Store::new).expect("setup");
+    let store = app.setup(TodoStore::new).expect("setup");
     app.declare_windows(move |catalog| {
         catalog.window(WindowSpec::new("main").primary(), move |_| {
+            let store = store.clone();
             view! { <RowsThenBroken store={store} /> }
         })
     })
@@ -418,8 +429,11 @@ fn a_root_context_fault_with_structure_releases_the_table() {
     let mut app = Runtime::with_clock(FakeClock::new());
     let error = app
         .mount(|| {
-            let store = Store::new();
-            let rows = memo(move || store.rows(Filter::All));
+            let store = TodoStore::new();
+            let rows = {
+                let store = store.clone();
+                memo(move || store.rows(TodoFilter::All))
+            };
             let shown = signal(true);
             let trigger = signal(0u32);
             trigger.set(1); // idle-phase write: a context fault after the plan mounts

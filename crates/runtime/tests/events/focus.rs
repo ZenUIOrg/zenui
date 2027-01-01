@@ -322,18 +322,20 @@ fn Inner() -> MountResult<MountPlan> {
 
 #[component]
 fn OrderFixture() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::todo::{TodoFilter, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let expanded = signal(true);
     let shown = memo(move || expanded.get());
+    let seed_store = store.clone();
 
     view! {
         <view>
             <button aria:label="first" on:click={move || {
-                let _ = Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish();
+                let _ = seed_store.insert_batch(["A".to_owned(), "B".to_owned()]);
             }}>"Seed"</button>
             <text-input aria:label="draft" value={signal(String::new())} />
             <button aria:label="dead" disabled={true}>"Dead"</button>
@@ -433,26 +435,29 @@ fn disabled_and_plain_targets_do_not_take_focus() {
 
 #[component]
 fn Rows() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::todo::{TodoFilter, TodoId, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let rev_store = store.clone();
 
     view! {
         <view>
             <button aria:label="seed" on:click={move || {
-                let _ = Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish();
+                let _ = seed_store.insert_batch(["A".to_owned(), "B".to_owned()]);
             }}>"Seed"</button>
             <button aria:label="reverse" on:click={move || {
                 let mut ids: Vec<TodoId> = rows
                     .get()
                     .ids()
                     .iter()
-                    .filter_map(|row| store.key_of(*row))
+                    .filter_map(|row| rev_store.key_of(*row))
                     .collect();
                 ids.reverse();
-                let _ = Transaction::new().write(store.reorder(&ids)).finish();
+                let _ = rev_store.reorder(&ids);
             }}>"Reverse"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| view! {
@@ -488,10 +493,16 @@ fn DeletableRows(
     blurs: Rc<Cell<u32>>,
     cause: Rc<Cell<Option<FocusCause>>>,
 ) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::todo::{TodoFilter, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let seed_focuses = focuses.clone();
     let seed_blurs = blurs.clone();
+    let seed_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
@@ -500,17 +511,16 @@ fn DeletableRows(
             }} on:blur={move |_event: BlurEvent| {
                 seed_blurs.set(seed_blurs.get() + 1);
             }} on:click={move || {
-                let _ = Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish();
+                let _ = seed_store.insert_batch(["A".to_owned(), "B".to_owned()]);
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
+                    let row_id = row.id();
                     let todo = row.key();
                     let focus_count = focuses.clone();
                     let blur_count = blurs.clone();
                     let cause_slot = cause.clone();
+                    let del_store = row_store.clone();
                     view! {
                         <view>
                             <text-input
@@ -526,7 +536,7 @@ fn DeletableRows(
                             <button
                                 aria:label={once(format!("delete {}", todo.raw()))}
                                 on:click={move || {
-                                    let _ = Transaction::new().write(store.remove(todo)).finish();
+                                    let _ = del_store.remove(row_id);
                                 }}
                             >"Delete"</button>
                         </view>
@@ -980,26 +990,30 @@ fn CascadingRows(
     last_focuses: Rc<Cell<u32>>,
     last_blurs: Rc<Cell<u32>>,
 ) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::todo::{TodoFilter, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button aria:label="seed" on:click={move || {
-                let mut transaction = Transaction::new();
-                for index in 0..count {
-                    transaction = transaction.write(store.insert(format!("row {index}")));
-                }
-                let _ = transaction.finish();
+                let _ = seed_store.insert_batch((0..count).map(|index| format!("row {index}")));
             }}>"Seed"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
+                    let row_id = row.id();
                     let todo = row.key();
+                    let del_store = row_store.clone();
                     view! {
                         <button
                             aria:label={once(format!("row {}", todo.raw()))}
                             on:focus={move |_event: FocusEvent| {
-                                let _ = Transaction::new().write(store.remove(todo)).finish();
+                                let _ = del_store.remove(row_id);
                             }}
                         >"row"</button>
                     }
@@ -1684,22 +1698,29 @@ fn a_failed_focus_refresh_reports_its_memo_fault_in_the_same_turn() {
 /// Write 错误，3 = 仅创建拒绝。
 #[component]
 fn RefreshedLazyRowResiduals(mode: u8) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::todo::{TodoFilter, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let open = signal(false);
     let when = memo(move || open.get());
     let sink = signal(0_i32);
+    let focus_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button
                 aria:label="victim"
                 on:focus={move |_event: FocusEvent| {
                     open.set(true);
-                    let _ = Transaction::new().write(store.insert("lazy")).finish();
+                    let _ = focus_store.insert("lazy");
                 }}
             >"Victim"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |_row: RowView<TodoRow>| -> MountResult<MountPlan> {
+                    let memo_store = row_store.clone();
                     let probe = memo(move || {
                         match mode {
                             1 => {
@@ -1707,9 +1728,7 @@ fn RefreshedLazyRowResiduals(mode: u8) -> MountResult<MountPlan> {
                                 let _rejected = signal(1_u32);
                             }
                             2 => {
-                                let _ = Transaction::new()
-                                    .write(store.insert("ghost"))
-                                    .finish();
+                                let _ = memo_store.insert("ghost");
                             }
                             _ => {
                                 let _rejected = signal(1_u32);
@@ -1746,7 +1765,7 @@ fn a_refreshed_focus_turn_folds_a_lazy_memos_residual_channels() {
             2,
             vec![TurnError::Reactive(ReactiveError::Write(
                 WriteError::Context {
-                    operation: "Transaction::finish",
+                    operation: "RowStore::insert",
                     phase: Phase::Memo,
                 },
             ))],
@@ -2383,14 +2402,23 @@ fn blur_node_reports_the_kept_frame_the_cleared_focus_publishes() {
 
 #[component]
 fn ValueAdapterProbe() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All).len().to_string());
+    use crate::todo::{TodoFilter, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All).len().to_string())
+    };
+    let focus_store = store.clone();
+    let blur_store = store.clone();
     view! {
         <view>
             <text aria:label="rows">{rows}</text>
             <button
                 aria:label="write"
-                on:focus={move |_event: FocusEvent| store.insert("row")}
+                on:focus={move |_event: FocusEvent| -> Result<(), WriteError> {
+                    focus_store.insert("row")?;
+                    Ok(())
+                }}
             >"Write"</button>
             <button
                 aria:label="refuse"
@@ -2400,7 +2428,10 @@ fn ValueAdapterProbe() -> MountResult<MountPlan> {
             >"Refuse"</button>
             <button
                 aria:label="blur-write"
-                on:blur={move |_event: BlurEvent| store.insert("row")}
+                on:blur={move |_event: BlurEvent| -> Result<(), WriteError> {
+                    blur_store.insert("row")?;
+                    Ok(())
+                }}
             >"Blur Write"</button>
             <button
                 aria:label="blur-refuse"

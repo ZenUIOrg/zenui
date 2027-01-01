@@ -236,9 +236,10 @@ impl Runtime {
                             state.commit_tree_revision(key);
                             state.phase = previous_phase;
                             state.building_tree = previous_tree;
-                            // 修复是失败 turn 的恢复步骤；它产生的读失败与
+                            // 修复是失败 turn 的恢复步骤；它产生的读失败、写入拒绝与
                             // 焦点丢弃不留给下一次普通刷新重复报告。
                             state.fault = None;
+                            state.write_error = None;
                             state.refresh_focus = None;
                             state.refresh_focus_id = None;
                             state.window_focus_dropped = None;

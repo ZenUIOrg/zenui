@@ -2023,8 +2023,8 @@ fn another_runtimes_equal_write_does_not_settle_this_runtimes_edit() {
     assert_on_input_equal_write_settles_the_editor();
 }
 
-/// flush 内由 memo 计算发起的等值 Store 写入：提交在 step 0 之后记录，
-/// 不能结算下一个 turn 的编辑。
+/// flush 内由 memo 计算发起的等值 Store 写入：被模型写入门在 `Phase::Memo`
+/// 拦截，既不修改 Store，也不会结算下一个 turn 的编辑。
 #[component]
 fn FlushWriteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
     let rows = store.rows(AllNotes)?;
@@ -2032,11 +2032,15 @@ fn FlushWriteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> 
     let write = store.clone();
     let probe = memo(move || {
         if trip.get() {
-            // 值阶段的 memo 计算运行在 flush 内；通用 `RowStore::update`
-            // 没有阶段门，这条提交因此落在本次 flush 的 step 0 之后。
-            write
+            let err = write
                 .update(row, |note| note.text = String::from("alpha"))
-                .expect("equal write during the flush");
+                .expect_err("memo-phase RowStore write is rejected by model_write_gate");
+            assert_eq!(
+                err,
+                zenui_runtime::model::StoreError::WriteRejected {
+                    operation: "RowStore::update"
+                }
+            );
         }
         String::from("probe")
     });
@@ -2071,12 +2075,23 @@ fn a_flush_time_equal_write_does_not_settle_the_following_edit() {
     app.focus_node(node).expect("focus the editor");
     app.set_caret_node(node, 5).expect("caret at the end");
 
-    app.click_label("flush write")
-        .expect("the memo writes the store during the flush");
+    let flush_report = app
+        .click_label("flush write")
+        .expect("the memo write rejection is contained");
+    assert_eq!(
+        flush_report.errors(),
+        [TurnError::Reactive(ReactiveError::Write(
+            WriteError::Context {
+                operation: "RowStore::update",
+                phase: Phase::Memo,
+            }
+        ))],
+        "memo-phase RowStore write reports typed WriteError::Context"
+    );
     assert_eq!(
         app.storage_report().field_write_entries,
         0,
-        "the in-flush commit is recorded after step 0 and is not applied yet"
+        "the rejected in-flush write records no field write attempt"
     );
     assert_eq!(editor_text(&app, "editor 1").as_deref(), Some("alpha"));
 
@@ -2439,8 +2454,8 @@ fn a_turn_faulting_before_step_zero_still_delivers_a_real_change() {
     );
 }
 
-/// flush 内由 memo 计算发起的真实写入：提交在 step 0 之后记录，本次 flush
-/// 不再处理它；下一个 turn 的 flush 仍必须把真实值变化送到编辑器。
+/// flush 内由 memo 计算发起的写入被模型写入门拒绝；turn 之外的真实写入
+/// 仍在下一次 turn flush 把新值送到编辑器。
 #[component]
 fn FlushRealWriteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPlan> {
     let rows = store.rows(AllNotes)?;
@@ -2448,11 +2463,15 @@ fn FlushRealWriteNotes(store: RowStore<Note>, row: RowId) -> MountResult<MountPl
     let write = store.clone();
     let probe = memo(move || {
         if trip.get() {
-            // 值阶段的 memo 计算运行在 flush 内；通用 `RowStore::update`
-            // 没有阶段门，这条提交因此落在本次 flush 的 step 0 之后。
-            write
+            let err = write
                 .update(row, |note| note.text = String::from("beta"))
-                .expect("real write during the flush");
+                .expect_err("memo-phase RowStore write is rejected by model_write_gate");
+            assert_eq!(
+                err,
+                zenui_runtime::model::StoreError::WriteRejected {
+                    operation: "RowStore::update"
+                }
+            );
         }
         String::from("probe")
     });
@@ -2486,34 +2505,54 @@ fn a_flush_time_real_write_reaches_the_editor_on_the_next_turn() {
     let node = editor_node(&app, "flush real editor 1");
     app.focus_node(node).expect("focus the editor");
 
-    app.click_label("flush real write")
-        .expect("the memo writes the store during the flush");
+    let flush_report = app
+        .click_label("flush real write")
+        .expect("the memo write rejection is contained");
+    assert_eq!(
+        flush_report.errors(),
+        [TurnError::Reactive(ReactiveError::Write(
+            WriteError::Context {
+                operation: "RowStore::update",
+                phase: Phase::Memo,
+            }
+        ))],
+        "memo-phase RowStore write reports typed WriteError::Context"
+    );
     assert_eq!(
         app.storage_report().field_write_entries,
         0,
-        "the in-flush commit is recorded after step 0 and is not applied yet"
+        "the rejected memo write records no field attempt"
+    );
+    assert_eq!(
+        store.get(row).expect("the row").text,
+        "alpha",
+        "the rejected memo write does not mutate the model"
     );
     assert_eq!(
         editor_text(&app, "flush real editor 1").as_deref(),
         Some("alpha")
     );
 
+    // turn 之外（例如另一宿主/外部写入）提交的真实变化仍在下一次 turn 抵达编辑器。
+    store
+        .update(row, |note| note.text = String::from("beta"))
+        .expect("out-of-turn real write succeeds");
     app.click_label("flush real write")
         .expect("the second turn settles the pending real write");
     assert_eq!(
         editor_text(&app, "flush real editor 1").as_deref(),
         Some("beta"),
-        "the in-flush real change reaches the editor on the next turn"
+        "the out-of-turn real change reaches the editor on the next turn"
     );
     assert_eq!(
         app.storage_report().field_write_entries,
         1,
-        "the real in-flush change advances the editor attempt"
+        "the real change advances the editor attempt"
     );
     assert_eq!(
         store.get(row).expect("the row").text,
         "beta",
-        "the model keeps the memo's real write"
+        "the model keeps the real write"
     );
 }
 

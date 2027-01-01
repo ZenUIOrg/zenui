@@ -20,6 +20,7 @@ extern crate zenui_runtime as zenui;
 
 mod alloc;
 mod baseline;
+mod bench_store;
 mod fingerprint;
 mod harness;
 mod reactive_workloads;

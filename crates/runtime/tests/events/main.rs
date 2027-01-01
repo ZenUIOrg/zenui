@@ -5,6 +5,9 @@
 
 extern crate zenui_runtime as zenui;
 
+#[path = "../common/todo.rs"]
+mod todo;
+
 mod access_key;
 mod char_input;
 mod context_menu;

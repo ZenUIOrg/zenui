@@ -2487,16 +2487,12 @@ fn allowing_a_confirm_close_surfaces_cleanup_panics_under_the_parent_window() {
 
 /// 点击后向目录窗口排队 `request_show`，并把共享 Store 填到告警阈值之上。
 #[component]
-fn PublicShowRequestButton(window: WindowCtx, rows: Store) -> MountResult<MountPlan> {
+fn PublicShowRequestButton(window: WindowCtx, rows: TodoStore) -> MountResult<MountPlan> {
     view! {
         <button
             aria:label="Open details"
             on:click={move || -> Result<(), HandlerError> {
-                let mut transaction = Transaction::new();
-                for index in 0..1_001 {
-                    transaction = transaction.write(rows.insert(format!("r{index}")));
-                }
-                transaction.finish()?;
+                rows.insert_batch((0..1_001).map(|index| format!("r{index}")))?;
                 window
                     .request_show("details")
                     .map_err(|error| HandlerError::new(error.to_string()))?;
@@ -2508,8 +2504,11 @@ fn PublicShowRequestButton(window: WindowCtx, rows: Store) -> MountResult<MountP
 
 /// 共享 Store 上的非窗口化 `For`；在 details 窗口挂载时触发告警。
 #[component]
-fn PublicShowingRows(rows: Store) -> MountResult<MountPlan> {
-    let set = memo(move || rows.rows(Filter::All));
+fn PublicShowingRows(rows: TodoStore) -> MountResult<MountPlan> {
+    let set = {
+        let rows = rows.clone();
+        memo(move || rows.rows(TodoFilter::All))
+    };
     view! {
         <For each={set} store={rows} key={|row: &TodoRow| row.id}>
             {move |row: RowView<TodoRow>| view! {
@@ -2522,16 +2521,20 @@ fn PublicShowingRows(rows: Store) -> MountResult<MountPlan> {
 #[test]
 fn a_show_request_surfaces_mount_diagnostics_under_the_shown_window() {
     let mut runtime = Runtime::new();
-    let rows = runtime.setup(Store::new).expect("application setup");
+    let rows = runtime.setup(TodoStore::new).expect("application setup");
     runtime
         .declare_windows(move |catalog| {
+            let main_rows = rows.clone();
+            let detail_rows = rows.clone();
             catalog.window(
                 WindowSpec::new(MAIN).primary().sized(480, 240),
                 move |window| {
+                    let rows = main_rows.clone();
                     view! { <PublicShowRequestButton window={window} rows={rows} /> }
                 },
             )?;
             catalog.window(WindowSpec::new("details").sized(480, 240), move |_| {
+                let rows = detail_rows.clone();
                 view! { <PublicShowingRows rows={rows} /> }
             })?;
             Ok(())
@@ -2662,14 +2665,11 @@ fn a_queued_close_request_keys_the_handler_panic_diagnostic() {
 
 /// 共享 Store 的 Seed 按钮；用于在宿主接管前填充行集。
 #[component]
-fn PublicSeedButton(rows: Store) -> MountResult<MountPlan> {
+fn PublicSeedButton(rows: TodoStore) -> MountResult<MountPlan> {
     view! {
         <button aria:label="Seed shared rows" on:click={move || -> Result<(), WriteError> {
-            let mut transaction = Transaction::new();
-            for index in 0..1_001 {
-                transaction = transaction.write(rows.insert(format!("r{index}")));
-            }
-            transaction.finish()
+            rows.insert_batch((0..1_001).map(|index| format!("r{index}")))?;
+            Ok(())
         }}>"Seed"</button>
     }
 }
@@ -2678,13 +2678,17 @@ fn PublicSeedButton(rows: Store) -> MountResult<MountPlan> {
 fn a_pre_open_diagnostic_is_reported_without_a_window() {
     const DETAILS: &str = "details";
     let mut runtime = Runtime::new();
-    let rows = runtime.setup(Store::new).expect("application setup");
+    let rows = runtime.setup(TodoStore::new).expect("application setup");
     runtime
         .declare_windows(move |catalog| {
+            let main_rows = rows.clone();
+            let detail_rows = rows.clone();
             catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), move |_| {
+                let rows = main_rows.clone();
                 view! { <PublicSeedButton rows={rows} /> }
             })?;
             catalog.window(WindowSpec::new(DETAILS).sized(480, 240), move |_| {
+                let rows = detail_rows.clone();
                 view! { <PublicShowingRows rows={rows} /> }
             })?;
             Ok(())
@@ -2724,13 +2728,17 @@ fn a_pre_open_diagnostic_is_reported_without_a_window() {
 fn the_primary_first_mount_diagnostic_keeps_the_primary_key() {
     const AUX: &str = "aux";
     let mut runtime = Runtime::new();
-    let rows = runtime.setup(Store::new).expect("application setup");
+    let rows = runtime.setup(TodoStore::new).expect("application setup");
     runtime
         .declare_windows(move |catalog| {
+            let main_rows = rows.clone();
+            let aux_rows = rows.clone();
             catalog.window(WindowSpec::new(MAIN).primary().sized(480, 240), move |_| {
+                let rows = main_rows.clone();
                 view! { <PublicShowingRows rows={rows} /> }
             })?;
             catalog.window(WindowSpec::new(AUX).sized(480, 240), move |_| {
+                let rows = aux_rows.clone();
                 view! { <PublicSeedButton rows={rows} /> }
             })?;
             Ok(())
@@ -2768,19 +2776,22 @@ fn the_primary_first_mount_diagnostic_keeps_the_primary_key() {
 
 /// 任务 continuation 在交付批次里填充共享行集。
 #[component]
-fn PublicDeliveryRows(window: WindowCtx, rows: Store) -> MountResult<MountPlan> {
-    let set = memo(move || rows.rows(Filter::All));
+fn PublicDeliveryRows(window: WindowCtx, rows: TodoStore) -> MountResult<MountPlan> {
+    let set = {
+        let rows = rows.clone();
+        memo(move || rows.rows(TodoFilter::All))
+    };
     let scope = window.task_scope();
+    let delivery_rows = rows.clone();
     view! {
         <view>
             <button aria:label="Start delivery" on:click={move || {
+                let rows = delivery_rows.clone();
                 let _ = scope.spawn(|_| ()).and_then(|task| {
                     task.on_done(move |_| {
-                        let mut transaction = Transaction::new();
-                        for index in 0..1_001 {
-                            transaction = transaction.write(rows.insert(format!("r{index}")));
-                        }
-                        transaction.finish().map_err(MountError::from)
+                        rows.insert_batch((0..1_001).map(|index| format!("r{index}")))
+                            .map_err(|err| MountError::from(WriteError::from(err)))?;
+                        Ok(())
                     })
                 });
             }}>"Start delivery"</button>
@@ -2796,12 +2807,13 @@ fn PublicDeliveryRows(window: WindowCtx, rows: Store) -> MountResult<MountPlan> 
 #[test]
 fn a_delivery_batch_diagnostic_reaches_the_public_sink_without_a_window() {
     let mut runtime = Runtime::new();
-    let rows = runtime.setup(Store::new).expect("application setup");
+    let rows = runtime.setup(TodoStore::new).expect("application setup");
     runtime
         .declare_windows(move |catalog| {
             catalog.window(
                 WindowSpec::new(MAIN).primary().sized(480, 240),
                 move |window| {
+                    let rows = rows.clone();
                     view! { <PublicDeliveryRows window={window} rows={rows} /> }
                 },
             )

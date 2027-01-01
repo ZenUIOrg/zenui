@@ -159,6 +159,7 @@ impl State {
 
         // Pass 3：摘除依赖边、反向订阅边与槽位值，回收槽位至空闲表。
         let mut removed_fields: Vec<u32> = Vec::new();
+        let mut removed_filters: Vec<u32> = Vec::new();
         for dep in disposed_sources {
             match dep.kind() {
                 CompactDepKind::Signal(signal) => {
@@ -168,13 +169,19 @@ impl State {
                 }
                 CompactDepKind::Memo(memo) => {
                     removed_fields.clear();
+                    removed_filters.clear();
                     self.reactive.clear_memo_deps_with_hook(memo, |d| {
                         if let Some(fid) = d.as_field() {
                             removed_fields.push(fid);
+                        } else if let Some(fid) = d.as_filter() {
+                            removed_filters.push(fid);
                         }
                     });
                     for &fid in &removed_fields {
                         self.reactive.defer_field_reclaim(fid);
+                    }
+                    for &fid in &removed_filters {
+                        self.reactive.defer_filter_reclaim(fid);
                     }
                     self.reactive.drain_pending_field_reclaims();
                     self.reactive.unlink_all_subscribers(dep);

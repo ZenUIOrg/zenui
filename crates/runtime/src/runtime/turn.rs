@@ -466,92 +466,59 @@ impl Runtime {
         Ok(())
     }
 
-    /// flush step 0：把累计在 `pending` 队列中的 Store 提交转换为投影/字段失效与 quarantine 集合，
-    /// 返回本次已扫描日志的 `consumed` 游标；由 `refresh_internal_once` 与 `settle_focus` 共用。
+    /// flush step 0：把累计在 `pending` 队列中的 Store 提交转换为投影/过滤/字段失效与
+    /// quarantine 集合，返回本次已扫描日志的 `consumed` 游标；由 `refresh_internal_once` 与
+    /// `settle_focus` 共用。
     pub(super) fn prepare_pending_commits(&mut self) -> usize {
-        let (consumed, stores) = {
-            let state = self.state.borrow();
-            let pending = state.pending.borrow();
-            let mut stores: Vec<StoreId> = pending.stores().collect();
-            stores.sort();
-            stores.dedup();
-            (pending.mark(), stores)
-        };
-        // 通用 Store 的投影 `For` 没有 Todo filter 的 `Rows` 槽；按 StoreId
-        // 保守标脏：任一提交都可能改变成员、顺序或行数据。
-        for store in stores {
-            let mut state = self.state.borrow_mut();
-            if let Some(proj_id) = state.reactive.projections.lookup(store) {
-                state.bump_compact(crate::reactive::compact_dep::CompactDep::projection(
-                    proj_id,
-                ));
-            }
-        }
-        // 通用行字段：精确字段变化按已观察 `(RowId, FieldId)` 惰性失效；删除行精准失效
-        // 该行在 `FieldDepTable` 中已驻留的全部观察字段。Todo Store 的提交在
-        // `finish_transaction` 里同步应用，这里跳过以免重复。
+        // 先同步尚未应用的依赖版本（投影、`FilterDepTable`、精确观察字段与删除行字段），
+        // 避免与事件处理器内读 `memo` 时的同步重复推进。
+        self.state.borrow_mut().apply_pending_store_deps();
+
         let state_rc = self.state.clone();
-        let todo_store = state_rc.borrow().todo_store_id();
         let pending = Rc::clone(&state_rc.borrow().pending);
-        {
-            let mut pending = pending.borrow_mut();
-            let current_turn = pending.turn;
-            let mut state = state_rc.borrow_mut();
-            let runtime = state.id;
-            for (store, changes, updated, entry_turn, in_flush) in pending.entries_mut() {
-                if !changes.removed.is_empty() {
-                    state
-                        .pending_quarantine_rows
-                        .extend(changes.removed.iter().copied());
-                }
-                if !changes.membership.is_empty() {
-                    state.pending_quarantine_stores.insert(store);
-                }
-                if Some(store) == todo_store {
-                    updated.clear();
-                    continue;
-                }
-                let handler_attempts = entry_turn == current_turn && !in_flush;
-                for (row, field) in &changes.fields {
-                    let key = crate::node::FieldKey::new(runtime, store, Some(*row), *field, None);
-                    state.bump_field_if_observed(key);
-                    if !handler_attempts {
-                        state.note_field_write_attempt(key);
-                    }
-                }
-                if handler_attempts {
-                    state.note_row_write_attempts(store, updated);
-                }
-                let store_idx = store.index();
-                for row in &changes.removed {
-                    let observed: Vec<u32> =
-                        state.reactive.fields.observed_ids_for_row(*row).to_vec();
-                    for fid in observed {
-                        let matches_store = state
-                            .reactive
-                            .fields
-                            .get(fid)
-                            .is_some_and(|e| e.key.store == store_idx);
-                        if !matches_store {
-                            continue;
-                        }
-                        state.bump_compact(crate::reactive::compact_dep::CompactDep::field(fid));
-                        if state
-                            .reactive
-                            .fields
-                            .get(fid)
-                            .is_some_and(|e| e.has_editor_consumer())
-                        {
-                            state.reactive.fields.bump_write_attempt_by_id(fid);
-                            state.mark_editor_consumers_dirty_compact(
-                                crate::reactive::compact_dep::CompactDep::field(fid),
-                            );
-                        }
-                    }
-                }
-                updated.clear();
-                state.queue_row_purge(&changes.removed);
+        let mut pending = pending.borrow_mut();
+        let consumed = pending.mark();
+        let current_turn = pending.turn;
+        let mut state = state_rc.borrow_mut();
+        let runtime = state.id;
+        for (store, changes, updated, entry_turn, in_flush) in pending.entries_mut() {
+            if !changes.removed.is_empty() {
+                state
+                    .pending_quarantine_rows
+                    .extend(changes.removed.iter().copied());
             }
+            if !changes.membership.is_empty() {
+                state.pending_quarantine_stores.insert(store);
+            }
+            let handler_attempts = entry_turn == current_turn && !in_flush;
+            for (row, field) in &changes.fields {
+                let key = crate::node::FieldKey::new(runtime, store, Some(*row), *field);
+                if !handler_attempts {
+                    state.note_field_write_attempt(key);
+                }
+            }
+            if handler_attempts {
+                state.note_row_write_attempts(store, updated);
+            }
+            let store_idx = store.index();
+            for row in &changes.removed {
+                let observed: Vec<u32> = state.reactive.fields.observed_ids_for_row(*row).to_vec();
+                for fid in observed {
+                    let has_editor = state
+                        .reactive
+                        .fields
+                        .get(fid)
+                        .is_some_and(|e| e.key.store == store_idx && e.has_editor_consumer());
+                    if has_editor {
+                        state.reactive.fields.bump_write_attempt_by_id(fid);
+                        state.mark_editor_consumers_dirty_compact(
+                            crate::reactive::compact_dep::CompactDep::field(fid),
+                        );
+                    }
+                }
+            }
+            updated.clear();
+            state.queue_row_purge(&changes.removed);
         }
         consumed
     }
@@ -567,6 +534,11 @@ impl Runtime {
         let pre_ctx = QuarantineCtx::pre_structure(&self.state.borrow());
         self.settle_dirty_roots(&pre_ctx, true);
         if let Err(error) = self.take_flush_faults() {
+            self.state
+                .borrow()
+                .pending
+                .borrow_mut()
+                .reset_applied_deps_for_retry();
             if let Some(first) = saved_creation.take() {
                 self.defer_flush_errors([MountError::Creation(first)]);
             }
@@ -575,7 +547,8 @@ impl Runtime {
         }
         self.state.borrow_mut().value_stage_incomplete = false;
         let refresh = self.refresh_all_once();
-        if !self.state.borrow().value_stage_incomplete {
+        let value_incomplete = self.state.borrow().value_stage_incomplete;
+        if !value_incomplete {
             self.state.borrow_mut().purge_queued_rows();
             self.state
                 .borrow()
@@ -584,6 +557,13 @@ impl Runtime {
                 .drain_consumed(consumed);
         }
         if let Err(error) = refresh {
+            if value_incomplete {
+                self.state
+                    .borrow()
+                    .pending
+                    .borrow_mut()
+                    .reset_applied_deps_for_retry();
+            }
             if let Some(first) = saved_creation.take() {
                 self.defer_flush_errors([MountError::Creation(first)]);
             }
@@ -601,24 +581,30 @@ impl Runtime {
         Ok(())
     }
 
-    /// 没有已提交界面时的延迟清理：丢弃已消费的提交日志、结算删除行的
-    /// 写入历史并释放隔离集合。
+    /// 没有已提交界面时的延迟清理：先同步尚未入图的 Store 依赖版本（保证窗口
+    /// 关闭后仍存活的应用级 `Memo` 不会丢失失效通知），再排空提交日志、排队并
+    /// 结算删除行的写入历史与隔离集合。
     ///
-    /// 没有树就不会再运行 step 0 与值阶段，也没有绑定需要读到删除帧；
-    /// 挂载时绑定从模型当前值初始化，不依赖这份日志。窗口关闭后的应用
-    /// 命令、任务批次、窗口关闭本身与不开启新 turn 的公开刷新入口都经
-    /// 这里，等值提交与删除行历史不会留到 runtime 结束。
+    /// 没有树就不会再运行刷新值阶段，也没有绑定需要读到删除帧；挂载时绑定从
+    /// 模型当前值初始化，不依赖这份日志。窗口关闭后的应用命令、任务批次、窗口
+    /// 关闭本身与不开启新 turn 的公开刷新入口都经这里，等值提交与删除行历史
+    /// 不会留到 runtime 结束。
     pub(crate) fn settle_windowless_cleanup(&mut self) {
+        self.state.borrow_mut().apply_pending_store_deps();
         let pending = Rc::clone(&self.state.borrow().pending);
-        {
+        let removed: Vec<RowId> = {
             let mut pending = pending.borrow_mut();
+            let removed = pending.removed().collect();
             let mark = pending.mark();
             pending.drain_consumed(mark);
-        }
+            removed
+        };
         {
             let mut state = self.state.borrow_mut();
+            state.queue_row_purge(&removed);
             state.purge_queued_rows();
             state.clear_quarantine();
+            state.prune_store_readers();
         }
     }
 

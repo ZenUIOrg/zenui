@@ -659,27 +659,29 @@ fn a_relation_follows_the_latest_live_duplicate_binding() {
 
 #[component]
 fn ReorderRows() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::runtime::tests::todo_fixture::{TodoFilter, TodoId, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let rev_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || {
                 ROW_REFERENCES.with(|refs| refs.borrow_mut().clear());
-                let _ = Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .write(store.insert("C"))
-                    .finish();
+                let _ = seed_store.insert_batch(["A".to_owned(), "B".to_owned(), "C".to_owned()]);
             }}>"Seed"</button>
             <button aria:label="reverse" on:click={move || {
                 let mut ids: Vec<TodoId> = rows
                     .get()
                     .ids()
                     .iter()
-                    .filter_map(|row| store.key_of(*row))
+                    .filter_map(|row| rev_store.key_of(*row))
                     .collect();
                 ids.reverse();
-                let _ = Transaction::new().write(store.reorder(&ids)).finish();
+                let _ = rev_store.reorder(&ids);
             }}>"Reverse"</button>
             <button aria:label="focus-middle" on:click={move || {
                 ROW_REFERENCES.with(|refs| {
@@ -784,27 +786,29 @@ fn focus_and_anchor_keep_the_element_identity_across_reorder() {
 
 #[component]
 fn RelationReorderRows() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::runtime::tests::todo_fixture::{TodoFilter, TodoId, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
     let target = element_ref();
+    let seed_store = store.clone();
+    let rev_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || {
-                let _ = Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .write(store.insert("C"))
-                    .finish();
+                let _ = seed_store.insert_batch(["A".to_owned(), "B".to_owned(), "C".to_owned()]);
             }}>"Seed"</button>
             <button aria:label="reverse" on:click={move || {
                 let mut ids: Vec<TodoId> = rows
                     .get()
                     .ids()
                     .iter()
-                    .filter_map(|row| store.key_of(*row))
+                    .filter_map(|row| rev_store.key_of(*row))
                     .collect();
                 ids.reverse();
-                let _ = Transaction::new().write(store.reorder(&ids)).finish();
+                let _ = rev_store.reorder(&ids);
             }}>"Reverse"</button>
             <view aria:label="body" labelled-by={target} />
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>

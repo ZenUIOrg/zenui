@@ -38,7 +38,7 @@ fn structure_write_wins_and_the_rest_are_deferred_in_order() {
             phase: Phase::Memo,
         });
         state.write_error = Some(WriteError::Context {
-            operation: "Transaction::finish",
+            operation: "RowStore::insert",
             phase: Phase::Memo,
         });
         state.creation_error = Some(CreationError::NoOwner { phase: Phase::Memo });
@@ -69,7 +69,7 @@ fn structure_write_wins_and_the_rest_are_deferred_in_order() {
                     phase: Phase::Memo,
                 },
                 MountError::Write(WriteError::Context {
-                    operation: "Transaction::finish",
+                    operation: "RowStore::insert",
                     phase: Phase::Memo,
                 }),
                 MountError::Creation(CreationError::NoOwner { phase: Phase::Memo }),
@@ -314,6 +314,7 @@ fn memo_try_ready_mode_maintains_in_dirty_queue_dedup_on_two_hop_chain() {
 #[allow(unused_braces)]
 fn surviving_quarantined_for_row_updates_selectors_in_same_turn_without_running_removed_row() {
     use crate::prelude::*;
+    use crate::runtime::tests::todo_fixture::{TodoFilter, TodoId, TodoRow, TodoStore};
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::rc::Rc;
@@ -325,38 +326,42 @@ fn surviving_quarantined_for_row_updates_selectors_in_same_turn_without_running_
 
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::Active));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::Active))
+        };
         let selected_sig = signal(None::<TodoId>);
         let selected_memo = memo(move || selected_sig.get());
         let badge_sig = signal(None::<u32>);
         let ids_seed = Rc::clone(&ids_mount);
         let ids_mutate = Rc::clone(&ids_mount);
         let evals_factory = Rc::clone(&row_evals_mount);
+        let seed_store = store.clone();
+        let mutate_store = store.clone();
+        let row_store = store.clone();
 
         view! {
             root = crate;
             <view>
                 <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                    Transaction::new()
-                        .write(store.insert("row-1"))
-                        .write(store.insert("row-2"))
-                        .finish()?;
-                    *ids_seed.borrow_mut() = store.keys(Filter::All);
+                    seed_store.insert_batch(["row-1".to_owned(), "row-2".to_owned()])?;
+                    *ids_seed.borrow_mut() = seed_store.keys(TodoFilter::All);
                     Ok(())
                 }}>"seed"</button>
                 <button aria:label="mutate" on:click={move || -> Result<(), WriteError> {
                     let list = ids_mutate.borrow().clone();
                     let (r1, r2) = (list[0], list[1]);
                     // 同一 turn 内移除 r2（使过滤后的 <For> 隔离当前行），同时更新 r1 内的外部与行内选择器。
-                    Transaction::new().write(store.set_completed(r2, true)).finish()?;
+                    let r2_row = mutate_store.row_id(r2).expect("r2 row id");
+                    mutate_store.set_completed(r2_row, true)?;
                     selected_sig.set(Some(r1));
                     badge_sig.set(Some(7));
                     Ok(())
                 }}>"mutate"</button>
                 <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                     {move |row: RowView<TodoRow>| {
-                        let row_id = store.key_of(row.id()).expect("todo key");
+                        let row_id = row_store.key_of(row.id()).expect("todo key");
                         // 情形 A：行内 KeySelector 监听外部 Memo。
                         let ext_sel = key_selector(selected_memo);
                         let is_selected = ext_sel.watch(row_id);
@@ -770,6 +775,7 @@ fn settle_focus_generic_row_store_delete_unmounts_before_post_quarantine_selecto
 #[allow(unused_braces)]
 fn surviving_quarantined_for_row_updates_set_and_bitset_selectors_in_same_turn() {
     use crate::prelude::*;
+    use crate::runtime::tests::todo_fixture::{TodoFilter, TodoId, TodoRow, TodoStore};
     use std::cell::RefCell;
     use std::collections::{BTreeSet, HashSet};
     use std::rc::Rc;
@@ -780,29 +786,32 @@ fn surviving_quarantined_for_row_updates_set_and_bitset_selectors_in_same_turn()
 
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(move || {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::Active));
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::Active))
+        };
         let btree_sig = signal(Arc::new(BTreeSet::<u32>::new()));
         let hash_sig = signal(Arc::new(HashSet::<u32>::new()));
         let bits_sig = signal(0u64);
         let btree_memo = memo(move || btree_sig.get());
         let ids_seed = Rc::clone(&ids_mount);
         let ids_mutate = Rc::clone(&ids_mount);
+        let seed_store = store.clone();
+        let mutate_store = store.clone();
 
         view! {
             root = crate;
             <view>
                 <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                    Transaction::new()
-                        .write(store.insert("a"))
-                        .write(store.insert("b"))
-                        .finish()?;
-                    *ids_seed.borrow_mut() = store.keys(Filter::All);
+                    seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                    *ids_seed.borrow_mut() = seed_store.keys(TodoFilter::All);
                     Ok(())
                 }}>"seed"</button>
                 <button aria:label="mutate" on:click={move || -> Result<(), WriteError> {
                     let list = ids_mutate.borrow().clone();
-                    Transaction::new().write(store.set_completed(list[1], true)).finish()?;
+                    let row = mutate_store.row_id(list[1]).expect("row id");
+                    mutate_store.set_completed(row, true)?;
                     let mut bt = BTreeSet::new();
                     bt.insert(3);
                     btree_sig.set(Arc::new(bt));

@@ -5,6 +5,9 @@
 
 #![allow(unused_braces)]
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use zenui_macro::{component, view};
 use zenui_runtime::model::{FieldDef, FieldId, FilterId, FilterSpec, SchemaBuilder};
 use zenui_runtime::prelude::*;
@@ -226,16 +229,20 @@ fn NoteList(store: RowStore<Note>) -> MountResult<MountPlan> {
     }
 }
 
-/// 每次打开都创建组件本地 Store 并登记 `For` 读取器，然后行 factory 失败。
-#[component]
-fn BrokenRows() -> MountResult<MountPlan> {
+fn seeded_note_store() -> RowStore<Note> {
     let store = note_store();
     store
         .insert(Note {
             key: 1,
             text: String::from("boom"),
         })
-        .map_err(MountError::Store)?;
+        .expect("seed note outside runtime phase");
+    store
+}
+
+/// 每次打开都接手一个预填充好的组件本地 Store 并登记 `For` 读取器，然后行 factory 失败。
+#[component]
+fn BrokenRows(store: RowStore<Note>) -> MountResult<MountPlan> {
     let rows = store.rows(AllNotes)?;
     view! {
         <view>
@@ -251,20 +258,27 @@ fn BrokenRows() -> MountResult<MountPlan> {
 #[test]
 fn failed_opens_reclaim_their_store_readers() {
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.declare_windows(|catalog| {
-        catalog.window(WindowSpec::new("bad").primary(), |_| {
-            view! { <BrokenRows /> }
-        })?;
-        Ok(())
-    })
-    .expect("declare the failing window");
+    let pending: Rc<RefCell<Option<RowStore<Note>>>> = Rc::new(RefCell::new(None));
+    {
+        let pending = Rc::clone(&pending);
+        app.declare_windows(move |catalog| {
+            let pending = Rc::clone(&pending);
+            catalog.window(WindowSpec::new("bad").primary(), move |_| {
+                let store = pending.borrow_mut().take().expect("round store");
+                view! { <BrokenRows store={store} /> }
+            })?;
+            Ok(())
+        })
+        .expect("declare the failing window");
+    }
     let baseline = app.storage_report();
     let baseline_memory = app.memory_report();
 
     for round in 0..4 {
+        *pending.borrow_mut() = Some(seeded_note_store());
         let error = app.show("bad").expect_err("the row factory fails");
         assert!(
-            matches!(error, WindowError::Mount(_)),
+            matches!(error, WindowError::Mount(MountError::FactoryFailed(_))),
             "round {round}: unexpected error: {error:?}"
         );
         let report = app.storage_report();
@@ -296,8 +310,9 @@ fn failed_mounts_reclaim_their_store_readers() {
     let baseline_memory = app.memory_report();
 
     for round in 0..4 {
+        let store = seeded_note_store();
         let error = app
-            .mount(|| view! { <BrokenRows /> })
+            .mount(move || view! { <BrokenRows store={store} /> })
             .expect_err("the row factory fails");
         assert!(
             matches!(error, MountError::FactoryFailed(_)),
@@ -325,13 +340,16 @@ fn failed_mounts_reclaim_their_store_readers() {
     }
 }
 
-/// 每次刷新都重建 Store 并登记 `For` 读取器，然后在行 factory 失败。
+/// 每次刷新都接手新的预填充 Store 并登记 `For` 读取器，然后在行 factory 失败。
 /// 失败的结构刷新没有发布分支，Store 随 factory 返回释放。
 #[component]
-fn RefreshBrokenRowsHost() -> MountResult<MountPlan> {
+fn RefreshBrokenRowsHost(pending: Rc<RefCell<Option<RowStore<Note>>>>) -> MountResult<MountPlan> {
     let gate = signal(0_u32);
     let when = memo(move || gate.get() > 0);
-    let branch = ChildrenFactory::from(|| view! { <BrokenRows /> });
+    let branch = ChildrenFactory::from(move || {
+        let store = pending.borrow_mut().take().expect("round store");
+        view! { <BrokenRows store={store} /> }
+    });
     view! {
         <view>
             <button
@@ -352,19 +370,28 @@ fn RefreshShowSlot(when: Memo<bool>, then: ChildrenFactory) -> MountResult<Mount
 
 #[test]
 fn failed_turns_reclaim_their_store_readers() {
+    let pending: Rc<RefCell<Option<RowStore<Note>>>> = Rc::new(RefCell::new(None));
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.mount(|| view! { <RefreshBrokenRowsHost /> })
-        .expect("mount the failing branch host");
+    {
+        let pending = Rc::clone(&pending);
+        app.mount(move || view! { <RefreshBrokenRowsHost pending={pending} /> })
+            .expect("mount the failing branch host");
+    }
     let baseline = app.storage_report();
     let baseline_memory = app.memory_report();
 
     for round in 0..4 {
+        *pending.borrow_mut() = Some(seeded_note_store());
         let report = app
             .click_label("arm")
             .expect("the failed structure turn is contained");
         assert!(
-            !report.errors().is_empty(),
-            "round {round}: the branch factory fails"
+            report
+                .errors()
+                .iter()
+                .any(|error| matches!(error, TurnError::FactoryFailed(_))),
+            "round {round}: the branch row factory fails: {:?}",
+            report.errors()
         );
         let storage = app.storage_report();
         assert_eq!(
@@ -393,19 +420,29 @@ fn failed_turns_reclaim_their_store_readers() {
 /// 读取器映射。
 #[test]
 fn failed_public_refreshes_reclaim_their_store_readers() {
+    let pending: Rc<RefCell<Option<RowStore<Note>>>> = Rc::new(RefCell::new(None));
     let mut app = Runtime::with_clock(FakeClock::new());
-    app.mount(|| view! { <RefreshBrokenRowsHost /> })
-        .expect("mount the failing branch host");
+    {
+        let pending = Rc::clone(&pending);
+        app.mount(move || view! { <RefreshBrokenRowsHost pending={pending} /> })
+            .expect("mount the failing branch host");
+    }
+    *pending.borrow_mut() = Some(seeded_note_store());
     app.click_label("arm")
         .expect("arm the failing branch and settle the first failure");
     let baseline = app.storage_report();
     let baseline_memory = app.memory_report();
 
     for round in 0..4 {
+        *pending.borrow_mut() = Some(seeded_note_store());
         let report = app.refresh().expect("the failed refresh is contained");
         assert!(
-            !report.errors().is_empty(),
-            "round {round}: the branch factory fails on the public refresh"
+            report
+                .errors()
+                .iter()
+                .any(|error| matches!(error, MountError::FactoryFailed(_))),
+            "round {round}: the branch row factory fails on the public refresh: {:?}",
+            report.errors()
         );
         let storage = app.storage_report();
         assert_eq!(

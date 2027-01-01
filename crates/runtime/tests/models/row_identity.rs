@@ -11,6 +11,8 @@ use std::rc::Rc;
 use zenui_macro::{component, view};
 use zenui_runtime::prelude::*;
 
+use crate::todo::{TodoFilter, TodoId, TodoRow, TodoStore};
+
 fn mount(root: impl FnOnce() -> MountResult<MountPlan> + 'static) -> Runtime {
     let mut app = Runtime::with_clock(FakeClock::new());
     app.mount(root).expect("mount");
@@ -56,28 +58,38 @@ fn presentation_order(app: &Runtime, first: &str, second: &str) -> Vec<String> {
 
 #[component]
 fn ReorderHost(seen: Rc<RefCell<Vec<(RowId, TodoId)>>>) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let reverse_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("alpha"))
-                    .write(store.insert("bravo"))
-                    .finish()
+                seed_store.insert_batch([String::from("alpha"), String::from("bravo")])?;
+                Ok(())
             }}>"Seed"</button>
             <button aria:label="reverse" on:click={move || -> Result<(), WriteError> {
-                let reversed: Vec<TodoId> = store.keys(Filter::All).into_iter().rev().collect();
-                Transaction::new().write(store.reorder(&reversed)).finish()
+                let reversed: Vec<TodoId> = reverse_store
+                    .keys(TodoFilter::All)
+                    .into_iter()
+                    .rev()
+                    .collect();
+                reverse_store.reorder(&reversed)?;
+                Ok(())
             }}>"Reverse"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
                     let id = row.key();
-                    seen.borrow_mut().push((row.id(), id));
+                    let row_id = row.id();
+                    seen.borrow_mut().push((row_id, id));
                     view! {
                         <text-input
                             aria:label={once(row_label(id))}
-                            value={store.title(id)}
+                            value={row_store.title(row_id)}
                             on:input={move |_text: String| {}}
                         />
                     }
@@ -157,15 +169,18 @@ fn reorder_keeps_the_focused_rows_caret_and_selection() {
 /// 删除/重建同一业务标题，以及旧 `Field` 句柄的删除后读取。
 #[component]
 fn ReinsertHost(seen: Rc<RefCell<Vec<(RowId, TodoId)>>>) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
-    let a_key = signal(None::<TodoId>);
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let a_row = signal(None::<RowId>);
     let captured = Rc::new(RefCell::new(None::<Field<String>>));
     let seed_captured = Rc::clone(&captured);
     let probe = signal(String::from("idle"));
     let probes = Rc::new(Cell::new(0u32));
     let probe_count = Rc::clone(&probes);
-    // 应用侧缓存：memo 依赖 Field，删除行后必须被失效为 Missing。
+    // 应用侧缓存：memo 依赖 Field，删除行后必须被失效为 MissingRow。
     let watch_epoch = signal(0u32);
     let watched_captured = Rc::clone(&captured);
     let watched_text = memo(move || {
@@ -173,35 +188,37 @@ fn ReinsertHost(seen: Rc<RefCell<Vec<(RowId, TodoId)>>>) -> MountResult<MountPla
         match watched_captured.borrow().as_ref() {
             Some(field) => match field.get() {
                 Ok(title) => format!("memo {title}"),
-                Err(FieldError::Missing(id)) => format!("memo missing {}", id.raw()),
+                Err(FieldError::MissingRow(row)) => format!("memo missing {row:?}"),
                 Err(other) => panic!("unexpected field error: {other}"),
             },
             None => String::from("memo idle"),
         }
     });
+    let seed_store = store.clone();
+    let delete_store = store.clone();
+    let reinsert_store = store.clone();
+    let row_store = store.clone();
 
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish()?;
-                let key = store.keys(Filter::All)[0];
-                a_key.set(Some(key));
-                let field = store.title(key);
+                let inserted = seed_store.insert_batch([String::from("A"), String::from("B")])?;
+                let row = inserted[0].1;
+                a_row.set(Some(row));
+                let field = seed_store.title(row);
                 *seed_captured.borrow_mut() = Some(field);
                 watch_epoch.set(1);
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="delete-a" on:click={move || -> Result<(), WriteError> {
-                if let Some(key) = a_key.get() {
-                    Transaction::new().write(store.remove(key)).finish()?;
+                if let Some(row) = a_row.get() {
+                    delete_store.remove(row)?;
                 }
                 Ok(())
             }}>"DeleteA"</button>
             <button aria:label="reinsert-a" on:click={move || -> Result<(), WriteError> {
-                Transaction::new().write(store.insert("A")).finish()
+                reinsert_store.insert("A")?;
+                Ok(())
             }}>"ReinsertA"</button>
             <button aria:label="probe-field" on:click={move || {
                 let field = captured.borrow().expect("the captured field");
@@ -209,7 +226,7 @@ fn ReinsertHost(seen: Rc<RefCell<Vec<(RowId, TodoId)>>>) -> MountResult<MountPla
                 probe_count.set(count);
                 let text = match field.read_once() {
                     Ok(title) => format!("title {title} #{count}"),
-                    Err(FieldError::Missing(id)) => format!("missing {} #{count}", id.raw()),
+                    Err(FieldError::MissingRow(row)) => format!("missing {row:?} #{count}"),
                     Err(other) => panic!("unexpected field error: {other}"),
                 };
                 probe.set(text);
@@ -219,11 +236,12 @@ fn ReinsertHost(seen: Rc<RefCell<Vec<(RowId, TodoId)>>>) -> MountResult<MountPla
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
                     let id = row.key();
-                    seen.borrow_mut().push((row.id(), id));
+                    let row_id = row.id();
+                    seen.borrow_mut().push((row_id, id));
                     view! {
                         <text-input
                             aria:label={once(row_label(id))}
-                            value={store.title(id)}
+                            value={row_store.title(row_id)}
                             on:input={move |_text: String| {}}
                         />
                     }
@@ -280,14 +298,14 @@ fn delete_and_reinsert_with_the_same_title_starts_a_fresh_row() {
     assert!(
         app.texts()
             .iter()
-            .any(|text| text == &format!("missing {} #1", old_key.raw())),
-        "the old Field reads Missing after the delete: {:?}",
+            .any(|text| text == &format!("missing {old_row:?} #1")),
+        "the old Field reads MissingRow after the delete: {:?}",
         app.texts()
     );
     assert!(
         app.texts()
             .iter()
-            .any(|text| text == &format!("memo missing {}", old_key.raw())),
+            .any(|text| text == &format!("memo missing {old_row:?}")),
         "the row deletion invalidates memoized Field consumers: {:?}",
         app.texts()
     );
@@ -336,15 +354,15 @@ fn delete_and_reinsert_with_the_same_title_starts_a_fresh_row() {
     assert!(
         app.texts()
             .iter()
-            .any(|text| text == &format!("missing {} #2", old_key.raw())),
+            .any(|text| text == &format!("missing {old_row:?} #2")),
         "the old Field never aliases the reinserted row: {:?}",
         app.texts()
     );
     assert!(
         app.texts()
             .iter()
-            .any(|text| text == &format!("memo missing {}", old_key.raw())),
-        "the memoized consumer stays Missing after the reinsert: {:?}",
+            .any(|text| text == &format!("memo missing {old_row:?}")),
+        "the memoized consumer stays MissingRow after the reinsert: {:?}",
         app.texts()
     );
     assert!(
@@ -357,39 +375,44 @@ fn delete_and_reinsert_with_the_same_title_starts_a_fresh_row() {
 /// 过滤移出再移回：行身份不变，元素与本地编辑状态重新开始。
 #[component]
 fn FilterHost(seen: Rc<RefCell<Vec<(RowId, TodoId)>>>) -> MountResult<MountPlan> {
-    let store = Store::new();
-    let active = memo(move || store.rows(Filter::Active));
-    let a_key = signal(None::<TodoId>);
+    let store = TodoStore::new();
+    let active = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::Active))
+    };
+    let a_row = signal(None::<RowId>);
+    let seed_store = store.clone();
+    let complete_store = store.clone();
+    let reactivate_store = store.clone();
+    let row_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish()?;
-                a_key.set(Some(store.keys(Filter::All)[0]));
+                let inserted = seed_store.insert_batch([String::from("A"), String::from("B")])?;
+                a_row.set(Some(inserted[0].1));
                 Ok(())
             }}>"Seed"</button>
             <button aria:label="complete-a" on:click={move || -> Result<(), WriteError> {
-                if let Some(key) = a_key.get() {
-                    Transaction::new().write(store.set_completed(key, true)).finish()?;
+                if let Some(row) = a_row.get() {
+                    complete_store.set_completed(row, true)?;
                 }
                 Ok(())
             }}>"CompleteA"</button>
             <button aria:label="reactivate-a" on:click={move || -> Result<(), WriteError> {
-                if let Some(key) = a_key.get() {
-                    Transaction::new().write(store.set_completed(key, false)).finish()?;
+                if let Some(row) = a_row.get() {
+                    reactivate_store.set_completed(row, false)?;
                 }
                 Ok(())
             }}>"ReactivateA"</button>
             <For each={active} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {
                     let id = row.key();
-                    seen.borrow_mut().push((row.id(), id));
+                    let row_id = row.id();
+                    seen.borrow_mut().push((row_id, id));
                     view! {
                         <text-input
                             aria:label={once(row_label(id))}
-                            value={store.title(id)}
+                            value={row_store.title(row_id)}
                             on:input={move |_text: String| {}}
                         />
                     }

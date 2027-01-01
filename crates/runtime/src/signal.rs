@@ -1050,24 +1050,6 @@ impl crate::runtime::State {
         self.reactive.drain_pending_field_reclaims();
     }
 
-    /// 记录一次应用字段写入尝试；由 `Store` 事务在提交时调用。
-    ///
-    /// 仅当该字段挂有已挂载的编辑器消费者时推进写尝试代数，避免未挂载行污染字段历史表。
-    pub(crate) fn note_field_write(
-        &mut self,
-        store: zenui_core::model::StoreId,
-        row: zenui_core::model::RowId,
-        field: zenui_core::model::FieldId,
-    ) {
-        let todo = self
-            .todo_store_ref()
-            .filter(|todo_store| store == todo_store.id())
-            .and_then(|todo_store| todo_store.key_of(row))
-            .map(|todo| todo.key());
-        let key = crate::node::FieldKey::new(self.id, store, Some(row), field, todo);
-        self.note_field_write_attempt(key);
-    }
-
     /// 落实一次提交的更新行尝试：仅扫描该行当前已驻留的观察字段中挂有编辑器消费者的条目。
     pub(crate) fn note_row_write_attempts(
         &mut self,

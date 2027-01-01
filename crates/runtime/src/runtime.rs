@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use zenui_core::model::{ChangeSet, FieldId, FilterId, Row, RowId, StoreError, StoreId};
-use zenui_core::{Counters, PanicInfo, RowSet, catch_panic};
+use zenui_core::{PanicInfo, RowSet, catch_panic};
 use zenui_presentation::{NodeRef, PresentationKey};
 use zenui_style::Length;
 use zenui_style::vocabulary::{AttrKey, Role, access_key_character, access_key_matches};
@@ -41,7 +41,7 @@ use crate::reactive::graph::ReactiveGraph;
 use crate::reactive::value_slot::PendingDrop;
 use crate::reactive::{FxHashMap, FxHashSet, SELECTOR_NONE, fx_map, fx_set};
 use crate::session::{SessionAction, SessionCtx, SessionError, SessionPolicy};
-use crate::store::{CachedRowSet, TodoRow, WriteError};
+use crate::store::WriteError;
 use crate::task::{TaskRecord, WakeCallback};
 use crate::text_edit::{self, Edit, Movement};
 use crate::tray::{TrayError, TraySpec};
@@ -434,8 +434,8 @@ pub enum TurnError {
     FactoryPanicked(PanicInfo),
     /// owner cleanup 或释放批次中的用户值析构 panic；释放链继续。
     CleanupPanicked(PanicInfo),
-    /// 结构 staging 的受门写入（`Signal::set`、Todo `Transaction::finish`
-    /// 与通用 `RowStore` 事务）被拒绝；该写入不改变模型，拟议结构不发布。
+    /// 结构 staging 的受门写入（`Signal::set` 与通用 `RowStore` 写入门）被拒绝；
+    /// 该写入不改变模型，拟议结构不发布。
     StructureWriteRejected,
     /// 绑定读取失败；最后已提交值保留。
     FieldFault(ReadFault),
@@ -797,6 +797,10 @@ struct PendingChanges {
     /// 净变化非空的提交总数（单调）。等值写入只有 `updated` 行，不计数；
     /// change turn 用它区分处理器的真实 Store 写入与本地默认。
     net_commits: u64,
+    /// 已同步应用到响应式依赖图的 `log` 前缀游标，防止处理器内读 `memo` 与 flush step 0 重复推进版本。
+    applied_deps: usize,
+    /// 与 `State::pending_deps_dirty` 共享的单指令快路径标记；存在未同步依赖的提交时置 `true`。
+    deps_dirty: Rc<Cell<bool>>,
 }
 
 /// flush 期间的提交归属：memo/工厂在刷新内发起的写入不是处理器对某次
@@ -849,6 +853,8 @@ pub(crate) struct State {
     /// 自上次 flush 以来的 Store 提交；观察者持弱引用，避免在写事务内
     /// 再次借用 State。
     pending: Rc<RefCell<PendingChanges>>,
+    /// `pending` 中存在尚未同步至响应式依赖图的提交时为 `true`；`read_memo_slot` 用单次加载判断是否需补齐。
+    pub(crate) pending_deps_dirty: Rc<Cell<bool>>,
     /// 刷新轮次；同一 binding 每轮最多求值一次，焦点结算会开启新一轮。
     refresh_round: u64,
     /// 命中已挂载消费者的真实值失效总数（单调）。change 与文本 panic 的
@@ -901,18 +907,9 @@ pub(crate) struct State {
     /// turn 内的多树失败进入该 turn 的报告（`TurnReport::errors`），不走
     /// 这里。每次非 turn 刷新开始时清空，避免旧的旁路错误留给下一次刷新。
     refresh_errors: Vec<MountError>,
-    /// Todo 是通用行模型的第一个实例化；行身份与业务键都由它维护。
-    /// 仅在应用首次访问 [`crate::store::Store`] 时惰性构造，避免非 Todo 应用在
-    /// `Runtime::new()` 中预分配行表与读取器。
-    pub(crate) todo_store: Option<Box<zenui_core::model::Store<TodoRow>>>,
     /// 按 `StoreId` 注册的通用行读取器；`Field<T>` 读取与删除行失效都经它。
     pub(crate) store_readers: BTreeMap<StoreId, StoreReader>,
-    /// 业务键种子；只在事务成功提交后推进，失败的事务不消耗键。
-    pub(crate) next_todo_key: u64,
-    /// 旧 `RowSet` 投影缓存，按 membership/order revision 失效。
-    pub(crate) rowset_cache: [Option<CachedRowSet>; 3],
-    pub(crate) store_counters: Counters,
-    /// 动态绑定槽求值次数；与 `store_counters` 的 Store 指标分开。
+    /// 动态绑定槽求值次数。
     ///
     /// 性能门禁按 turn 读取差值；静态/once 槽在挂载时提交，不计入。
     pub(crate) binding_evaluations: u64,
@@ -1917,8 +1914,6 @@ pub struct StorageReport {
     pub write_epoch_entries: usize,
     /// 等待值阶段结束后清理的删除行；没有已提交界面时在 turn 收尾结算。
     pub pending_row_purges: usize,
-    /// 三个过滤各自缓存的旧 `RowSet` 投影数；0 到 3。
-    pub cached_row_sets: usize,
     /// 仍然存活的类型擦除 Store 读取器数；Store 释放后回收，不随 churn 增长。
     pub store_readers: usize,
     /// 读取器映射的原始条目数（**不过滤存活**）。
@@ -1946,4 +1941,4 @@ enum RenderedValue<'a> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

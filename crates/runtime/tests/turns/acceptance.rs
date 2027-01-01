@@ -144,17 +144,21 @@ fn a_failing_component_keeps_committed_siblings_and_releases_setup_state() {
 fn illegal_context_writes_fail_before_state_changes_and_recover() {
     #[component]
     fn Probe() -> MountResult<MountPlan> {
-        let store = Store::new();
+        use crate::todo::{TodoFilter, TodoStore};
+        let store = TodoStore::new();
         let value = signal(0);
         let shown = memo(move || format!("v={}", value.get()));
-        let row_count = memo(move || store.rows(Filter::All).len());
+        let row_count = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All).len())
+        };
         let rows = memo(move || format!("n={}", row_count.get()));
         let bad_signal = memo(move || {
             value.set(99);
             0
         });
         let bad_model = memo(move || {
-            let _ = Transaction::new().write(store.insert("ghost")).finish();
+            let _ = store.insert("ghost");
             0
         });
 
@@ -202,7 +206,7 @@ fn illegal_context_writes_fail_before_state_changes_and_recover() {
         report.errors(),
         [TurnError::Reactive(ReactiveError::Write(
             WriteError::Context {
-                operation: "Transaction::finish",
+                operation: "RowStore::insert",
                 ..
             }
         ))]
@@ -220,15 +224,20 @@ fn illegal_context_writes_fail_before_state_changes_and_recover() {
 fn duplicate_for_keys_fail_before_publication() {
     #[component]
     fn BadList() -> MountResult<MountPlan> {
-        let store = Store::new();
-        let rows = memo(move || store.rows(Filter::All));
+        use crate::todo::{TodoFilter, TodoRow, TodoStore};
+        let store = TodoStore::new();
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
         let first = Cell::new(None);
+        let seed_store = store.clone();
 
         view! {
             <view>
                 <button on:click={move || {
-                    let _ = Transaction::new().write(store.insert("A")).finish();
-                    let _ = Transaction::new().write(store.insert("B")).finish();
+                    let _ = seed_store.insert("A");
+                    let _ = seed_store.insert("B");
                 }}>"Seed"</button>
                 <For
                     each={rows}
@@ -266,11 +275,21 @@ fn duplicate_for_keys_fail_before_publication() {
 fn shared_rowsets_come_from_the_target_query_cache() {
     #[component]
     fn Shared() -> MountResult<MountPlan> {
-        let store = Store::new();
-        let left = memo(move || store.rows(Filter::All));
-        let right = memo(move || store.rows(Filter::All));
+        use crate::todo::{TodoFilter, TodoStore};
+        let store = TodoStore::new();
+        let left = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let right = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
         let shared = memo(move || left.get().shares_with(&right.get()));
-        let count = memo(move || store.rows(Filter::All).len());
+        let count = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All).len())
+        };
         let label = memo(move || String::from(if shared.get() { "shared" } else { "split" }));
         let rows = memo(move || format!("n={}", count.get()));
 
@@ -279,7 +298,7 @@ fn shared_rowsets_come_from_the_target_query_cache() {
                 <text>{label}</text>
                 <text>{rows}</text>
                 <button on:click={move || {
-                    let _ = Transaction::new().write(store.insert("x")).finish();
+                    let _ = store.insert("x");
                 }}>"Insert"</button>
             </view>
         }
@@ -288,9 +307,12 @@ fn shared_rowsets_come_from_the_target_query_cache() {
     let mut app = mount(|| view! { <Shared /> });
     assert!(app.texts().iter().any(|text| text == "shared"));
     assert!(app.texts().iter().any(|text| text == "n=0"));
-    let evals = app.counters().query_evals;
+    let recomputes = app.memo_recomputes();
     app.click_text("Insert").expect("insert");
-    assert!(app.counters().query_evals > evals, "the cache rebuilds");
+    assert!(
+        app.memo_recomputes() > recomputes,
+        "the filter memos rebuild"
+    );
     assert!(app.texts().iter().any(|text| text == "n=1"));
     assert!(
         app.texts().iter().any(|text| text == "shared"),
@@ -299,32 +321,36 @@ fn shared_rowsets_come_from_the_target_query_cache() {
 }
 
 #[test]
-fn row_visits_counts_the_rows_a_filter_rebuild_scanned() {
+fn filtered_for_updates_when_rows_are_seeded_and_completed() {
     #[component]
     fn ScanHost() -> MountResult<MountPlan> {
-        let store = Store::new();
-        let active = memo(move || store.rows(Filter::Active));
+        use crate::todo::{TodoFilter, TodoRow, TodoStore};
+        let store = TodoStore::new();
+        let active = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::Active))
+        };
         let label = memo(move || format!("active={}", active.get().len()));
+        let seed_store = store.clone();
+        let row_store = store.clone();
 
         view! {
             <view>
                 <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                    Transaction::new()
-                        .write(store.insert("a"))
-                        .write(store.insert("b"))
-                        .finish()
+                    seed_store.insert_batch(["a".to_owned(), "b".to_owned()])?;
+                    Ok(())
                 }}>"Seed"</button>
                 <text>{label}</text>
                 <For each={active} store={store} key={|row: &TodoRow| row.id}>
                     {move |row: RowView<TodoRow>| {
-                        let id = row.key();
+                        let id = row.id();
+                        let done_store = row_store.clone();
                         view! {
                             <button
                                 aria:label="done"
                                 on:click={move || -> Result<(), WriteError> {
-                                    Transaction::new()
-                                        .write(store.set_completed(id, true))
-                                        .finish()
+                                    done_store.set_completed(id, true)?;
+                                    Ok(())
                                 }}
                             >"Done"</button>
                         }
@@ -337,31 +363,17 @@ fn row_visits_counts_the_rows_a_filter_rebuild_scanned() {
     let mut app = mount(|| view! { <ScanHost /> });
     assert!(app.texts().iter().any(|text| text == "active=0"));
 
-    let before = app.counters().row_visits;
     app.click_label("seed").expect("seed two rows");
-    assert_eq!(
-        app.counters().row_visits - before,
-        2,
-        "a rebuild scans every live row, not just the matching ones"
-    );
     assert!(app.texts().iter().any(|text| text == "active=2"));
+    assert_eq!(app.for_items().len(), 2);
 
-    let before = app.counters().row_visits;
     app.click_label("done").expect("complete the first row");
-    assert_eq!(
-        app.counters().row_visits - before,
-        2,
-        "the remaining active row still pays for the whole scan"
-    );
+    assert!(app.texts().iter().any(|text| text == "active=1"));
+    assert_eq!(app.for_items().len(), 1);
 
-    let before = app.counters().row_visits;
     app.click_label("done").expect("complete the second row");
-    assert_eq!(
-        app.counters().row_visits,
-        before,
-        "an empty filter is short-circuited without scanning"
-    );
     assert!(app.texts().iter().any(|text| text == "active=0"));
+    assert_eq!(app.for_items().len(), 0);
 }
 
 #[test]
@@ -544,21 +556,32 @@ fn children_and_named_slots_take_their_own_factory_timing() {
 
 #[test]
 fn a_store_cannot_write_across_runtimes() {
+    use crate::todo::TodoStore;
     #[component]
-    fn LeakStore(slot: Rc<RefCell<Option<Store>>>) -> MountResult<MountPlan> {
-        *slot.borrow_mut() = Some(Store::new());
+    fn LeakField(
+        store: TodoStore,
+        row: RowId,
+        slot: Rc<RefCell<Option<Field<String>>>>,
+    ) -> MountResult<MountPlan> {
+        *slot.borrow_mut() = Some(store.title(row));
         view! { <text>"leak"</text> }
     }
 
+    let store = TodoStore::new();
+    let (_key, row) = store.insert("a").expect("seed row");
     let slot = Rc::new(RefCell::new(None));
     let mut first = Runtime::with_clock(FakeClock::new());
     first
         .mount({
             let slot = slot.clone();
-            move || view! { <LeakStore slot={slot} /> }
+            let store = store.clone();
+            move || {
+                let store = store.clone();
+                view! { <LeakField store={store} row={row} slot={slot} /> }
+            }
         })
         .expect("first runtime");
-    let leaked = slot.borrow().expect("a store handle");
+    let leaked = slot.borrow().expect("a field handle");
 
     let mut second = Runtime::with_clock(FakeClock::new());
     second
@@ -566,7 +589,7 @@ fn a_store_cannot_write_across_runtimes() {
             view! {
                 <view>
                     <button on:click={move || {
-                        let _ = Transaction::new().write(leaked.insert("x")).finish();
+                        let _ = leaked.get();
                     }}>"Touch"</button>
                 </view>
             }
@@ -574,7 +597,7 @@ fn a_store_cannot_write_across_runtimes() {
         .expect("second runtime");
     let report = second
         .click_text("Touch")
-        .expect("the click turn contains the foreign write");
+        .expect("the click turn contains the foreign field read");
     assert!(matches!(
         report.errors(),
         [TurnError::HandlerPanicked(panic)] if panic.message().contains("another ZenUI Runtime")
@@ -634,41 +657,49 @@ fn slot_factory_resources_are_released_with_their_branch() {
 fn stale_field_and_write_errors_are_reported() {
     #[component]
     fn StaleProbe() -> MountResult<MountPlan> {
-        let store = Store::new();
-        let last = Rc::new(Cell::new(None::<TodoId>));
+        use crate::todo::{TodoFilter, TodoRow, TodoStore};
+        let store = TodoStore::new();
+        let last = Rc::new(Cell::new(None::<RowId>));
         let shown = signal(String::from("none"));
         let item_last = last.clone();
         let delete_last = last.clone();
         let probe_last = last.clone();
         let again_last = last.clone();
-        let rows = memo(move || store.rows(Filter::All));
+        let rows = {
+            let store = store.clone();
+            memo(move || store.rows(TodoFilter::All))
+        };
+        let seed_store = store.clone();
+        let del_store = store.clone();
+        let probe_store = store.clone();
+        let again_store = store.clone();
 
         view! {
             <view>
                 <button on:click={move || {
-                    let _ = Transaction::new().write(store.insert("A")).finish();
+                    let _ = seed_store.insert("A");
                 }}>"Seed"</button>
                 <button on:click={move || {
                     if let Some(id) = delete_last.get() {
-                        let _ = Transaction::new().write(store.remove(id)).finish();
+                        let _ = del_store.remove(id);
                     }
                 }}>"Delete"</button>
                 <button on:click={move || {
                     if let Some(id) = probe_last.get() {
-                        shown.set(format!("{:?}", store.title(id).get()));
+                        shown.set(format!("{:?}", probe_store.title(id).get()));
                     }
                 }}>"Probe"</button>
-                <button on:click={move || {
+                <button on:click={move || -> Result<(), WriteError> {
                     if let Some(id) = again_last.get() {
-                        let _ = Transaction::new().write(store.remove(id)).finish();
+                        again_store.remove(id)?;
                     }
+                    Ok(())
                 }}>"DeleteAgain"</button>
                 <text>{shown}</text>
                 <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                     {move |row: RowView<TodoRow>| {
-                        let id = row.key();
-                        item_last.set(Some(id));
-                        view! { <text>{once(id.raw().to_string())}</text> }
+                        item_last.set(Some(row.id()));
+                        view! { <text>{once(row.key().raw().to_string())}</text> }
                     }}
                 </For>
             </view>
@@ -687,12 +718,14 @@ fn stale_field_and_write_errors_are_reported() {
     let report = app
         .click_text("DeleteAgain")
         .expect("a stale write is contained in the turn report");
-    assert!(matches!(
-        report.errors(),
-        [TurnError::Reactive(ReactiveError::Write(
-            WriteError::Missing(_)
-        ))]
-    ));
+    assert!(
+        matches!(
+            report.errors(),
+            [TurnError::HandlerFailed(error)] if error.message().contains("not live")
+        ),
+        "unexpected stale write error: {:?}",
+        report.errors()
+    );
 }
 
 #[test]
@@ -719,22 +752,25 @@ fn a_failing_root_plan_releases_its_setup_resources() {
 
 #[component]
 fn RetainedTodoRows() -> MountResult<MountPlan> {
-    let store = Store::new();
-    let rows = memo(move || store.rows(Filter::All));
+    use crate::todo::{TodoFilter, TodoRow, TodoStore};
+    let store = TodoStore::new();
+    let rows = {
+        let store = store.clone();
+        memo(move || store.rows(TodoFilter::All))
+    };
+    let seed_store = store.clone();
+    let swap_store = store.clone();
     view! {
         <view>
             <button aria:label="seed" on:click={move || -> Result<(), WriteError> {
-                Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish()
+                seed_store.insert_batch(["A".to_owned(), "B".to_owned()])?;
+                Ok(())
             }}>"Seed"</button>
             <button aria:label="swap" on:click={move || -> Result<(), WriteError> {
-                let keys = store.keys(Filter::All);
-                Transaction::new()
-                    .write(store.remove(keys[0]))
-                    .write(store.insert("C"))
-                    .finish()
+                let ids = swap_store.ids();
+                swap_store.remove(ids[0])?;
+                swap_store.insert("C")?;
+                Ok(())
             }}>"Swap"</button>
             <For each={rows} store={store} key={|row: &TodoRow| row.id}>
                 {move |row: RowView<TodoRow>| {

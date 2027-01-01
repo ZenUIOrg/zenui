@@ -283,6 +283,8 @@ pub(crate) fn drain_pending_panic_lifts(state: &Rc<RefCell<State>>) {
             for dep in entry.saved_direct_deps {
                 if let Some(fid) = dep.as_field() {
                     borrowed.reactive.defer_field_reclaim(fid);
+                } else if let Some(fid) = dep.as_filter() {
+                    borrowed.reactive.defer_filter_reclaim(fid);
                 }
             }
         }
@@ -305,6 +307,8 @@ pub(crate) fn drain_pending_panic_lifts(state: &Rc<RefCell<State>>) {
         for &dep in deps {
             if let Some(fid) = dep.as_field() {
                 borrowed.reactive.defer_field_reclaim(fid);
+            } else if let Some(fid) = dep.as_filter() {
+                borrowed.reactive.defer_filter_reclaim(fid);
             }
         }
     }

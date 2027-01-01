@@ -1,5 +1,7 @@
 use std::fmt;
 
+use zenui_core::model::StoreError;
+
 use crate::WriteError;
 
 /// 用户闭包返回的错误；在 turn 边界进入 `TurnReport::errors`。
@@ -33,6 +35,12 @@ impl std::error::Error for HandlerError {}
 
 impl From<WriteError> for HandlerError {
     fn from(error: WriteError) -> Self {
+        Self::new(error.to_string())
+    }
+}
+
+impl From<StoreError> for HandlerError {
+    fn from(error: StoreError) -> Self {
         Self::new(error.to_string())
     }
 }
@@ -95,12 +103,9 @@ impl IntoHandlerOutcome for () {
     }
 }
 
-/// 事件处理器尾值的成功载荷：`()` 在 turn 边界执行一次。
-///
-/// `WriteOp<T>` 的实现位于 runtime（它拥有写事务）；本 trait 只定义归一契约。
+/// 事件处理器尾值的成功载荷：`()` 与 [`HandlerOutcome`] 在此结束。
 pub trait IntoHandlerPayload {
-    /// 把 `Result` 的成功尾值归一为槽结果；`()` 与 [`HandlerOutcome`] 在这里
-    /// 结束，runtime 的写操作类型在归一为 `Ok` 之前执行一次写入。
+    /// 把 `Result` 的成功尾值归一为槽结果。
     fn into_handler_outcome(self) -> HandlerOutcome;
 }
 

@@ -569,10 +569,12 @@ fn local_checkbox_state_is_presented_without_a_bound_attribute() {
 
 #[component]
 fn Branchy() -> MountResult<MountPlan> {
-    let store = Store::new();
+    let store = zenui_demo::TodoStore::new();
     let shown = signal(true);
     let when = memo(move || shown.get());
-    let rows = memo(move || store.rows(Filter::All));
+    let store_rows = store.clone();
+    let rows = memo(move || store_rows.rows(zenui_demo::TodoFilter::All));
+    let store_seed = store.clone();
 
     view! {
         <view>
@@ -584,13 +586,10 @@ fn Branchy() -> MountResult<MountPlan> {
                 <text aria:label="on">"on"</text>
             </Show>
             <button aria:label="seed" on:click={move || {
-                let _ = Transaction::new()
-                    .write(store.insert("A"))
-                    .write(store.insert("B"))
-                    .finish();
+                let _ = store_seed.insert_batch([String::from("A"), String::from("B")]);
             }}>"Seed"</button>
-            <For each={rows} store={store} key={|row: &TodoRow| row.id}>
-                {move |row: RowView<TodoRow>| view! {
+            <For each={rows} store={store} key={|row: &zenui_demo::TodoRow| row.id}>
+                {move |row: RowView<zenui_demo::TodoRow>| view! {
                     <text aria:label={once(format!("row {}", row.key().raw()))} />
                 }}
             </For>
@@ -683,7 +682,7 @@ fn snapshot_generation_runs_no_user_closures_and_changes_nothing() {
     app.click_label("edit").expect("recompute the memo once");
     let computed = runs.get();
 
-    let counters = app.counters();
+    let bindings = app.binding_evaluations();
     let texts = app.texts();
     let once_reads = app.once_reads();
     let unmounts = app.unmounts();
@@ -695,7 +694,11 @@ fn snapshot_generation_runs_no_user_closures_and_changes_nothing() {
     let second = app.presentation().expect("snapshot again");
 
     assert_eq!(runs.get(), computed, "the snapshot must not run a memo");
-    assert_eq!(app.counters(), counters, "the snapshot changes no counters");
+    assert_eq!(
+        app.binding_evaluations(),
+        bindings,
+        "the snapshot evaluates no bindings"
+    );
     assert_eq!(app.texts(), texts, "the snapshot does not mutate bindings");
     assert_eq!(app.once_reads(), once_reads);
     assert_eq!(app.unmounts(), unmounts);

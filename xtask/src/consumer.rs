@@ -28,10 +28,21 @@ use zenui::ui::Button;
 
 /// 引用四个契约模块与 facade 根的类型，验证路径仍然解析。
 pub fn canonical_paths() {
+    #[derive(Clone)]
+    struct ConsumerRow;
+    impl zenui::model::Row for ConsumerRow {
+        type Key = u64;
+        fn key(&self) -> u64 {
+            0
+        }
+    }
     let _row: Option<zenui::model::RowId> = None;
     let _filter_id: Option<zenui::model::FilterId> = None;
     let _rows: Option<zenui::model::RowSet> = None;
-    let _filter = zenui::Filter::All;
+    let _query_fn: fn(
+        &zenui::model::Store<ConsumerRow>,
+        zenui::model::FilterId,
+    ) -> Result<zenui::model::RowSet, zenui::model::StoreError> = zenui::RowStoreQuery::watch_rows;
     let _color: Option<zenui::style::Color> = None;
     let _length: zenui::style::Length = zenui::style::px(1.0);
     let _plan: Option<zenui::view::MountPlan> = None;
