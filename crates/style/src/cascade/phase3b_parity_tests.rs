@@ -17,10 +17,10 @@ use super::resolve::RawCandidate;
 use super::resolve_custom::CustomResolver;
 use super::sheet::{PropertySyntax, RegisteredProperty};
 use super::static_ir::{
-    NONE_U32, StaticCalc, StaticColorSpace, StaticContainerNode, StaticDecl, StaticDeclVal,
-    StaticHueMethod, StaticKeyframe, StaticKfStop, StaticMediaNode, StaticPoolEntry, StaticPropId,
-    StaticPropRule, StaticRangeOp, StaticRule, StaticSelNode, StaticSyntaxNode, StaticThemeDefault,
-    StaticUnit, StaticVal,
+    NONE_U32, StaticCalc, StaticColorSpace, StaticCond, StaticContainerNode, StaticDecl,
+    StaticDeclVal, StaticHueMethod, StaticKeyframe, StaticKfStop, StaticMediaNode, StaticPoolEntry,
+    StaticPropId, StaticPropRule, StaticRangeOp, StaticRule, StaticSelNode, StaticSyntaxNode,
+    StaticThemeDefault, StaticUnit, StaticVal,
 };
 use super::static_ir_hydrate::{
     StaticInlineView, StaticSheetView, hydrate_static_inline_view, hydrate_static_sheet_view,
@@ -1347,4 +1347,105 @@ fn single_property_parsing_quoted_attr_caps_and_relative_color_ast_math() {
         ColorChannelSlot::NumPct,
         &["r", "g", "b", "alpha"],
     ));
+}
+
+#[test]
+fn shared_media_condition_across_many_properties_stays_deduplicated_in_viewport_deps() {
+    // 20,000 条 `@property` 共享同一 1,024 叶子 `@media (width >= 320px)` 条件：
+    // 若 `extract_sheet_viewport_media_deps` 未按 `Arc<RuleCondition>` 去重将放大为 40,960,000 份克隆（>2 GiB OOM）。
+    let strings = ["--p3b-shared-media-prop"];
+    let f64s = [320.0];
+    let val_nodes = [StaticVal::Dim(0, StaticUnit::Px)];
+    let syntax_nodes = [StaticSyntaxNode::Universal];
+    let mut u32s = Vec::with_capacity(21);
+    let mut media_nodes = Vec::with_capacity(13);
+    media_nodes.push(StaticMediaNode::Width(StaticRangeOp::Ge, 0));
+    for depth in 0..10u32 {
+        let start = u32s.len() as u32;
+        u32s.push(depth);
+        u32s.push(depth);
+        media_nodes.push(StaticMediaNode::And(start, 2));
+    }
+    media_nodes.push(StaticMediaNode::Query {
+        negated: false,
+        media_type: None,
+        condition: 10,
+    });
+    let list_start = u32s.len() as u32;
+    u32s.push(11);
+    media_nodes.push(StaticMediaNode::List(list_start, 1));
+    let conditions = [StaticCond::Media(12)];
+    let properties: Vec<StaticPropRule> = (0..20_000)
+        .map(|_| StaticPropRule {
+            custom_idx: 0,
+            syntax: 0,
+            inherits: false,
+            initial_raw: NONE_U32,
+            cond_start: 0,
+            cond_len: 1,
+        })
+        .collect();
+    let view = StaticSheetView {
+        required_caps: 0,
+        strings: &strings,
+        f64s: &f64s,
+        u32s: &u32s,
+        calc_nodes: &[],
+        val_nodes: &val_nodes,
+        pool_entries: &[],
+        custom_props: &[0],
+        decls: &[],
+        sel_nodes: &[],
+        media_nodes: &media_nodes,
+        container_nodes: &[],
+        conditions: &conditions,
+        syntax_nodes: &syntax_nodes,
+        rules: &[],
+        properties: &properties,
+        kf_stops: &[],
+        keyframes: &[],
+        hooks: &[],
+        theme_defaults: &[],
+    };
+    let sheet = hydrate_static_sheet_view(&view, SelectorCheckMode::Strict)
+        .expect("shared media condition across 20,000 properties must hydrate cleanly");
+    assert_eq!(sheet.data.self_viewport_media.width_exprs.len(), 1024);
+    assert_eq!(sheet.data.descendant_viewport_media.width_exprs.len(), 1024);
+    assert!(sheet.data.self_viewport_media.affects_doc_rules);
+}
+
+#[cfg(feature = "runtime-css")]
+#[test]
+fn full_cascade_zcs1_theme_defaults_enforces_transient_tokenize_budget() {
+    use super::CompiledSheet;
+    use super::blob_decode::decode_compiled_sheet;
+    use super::blob_encode::encode_compiled_sheet;
+
+    let attr_bomb = format!("attr(x){}", "a ".repeat(32_764));
+    assert!(attr_bomb.len() <= super::value::MAX_INTERNED_VALUE_BYTES);
+
+    // 正例：常规 FULL_CASCADE 样式表携带 64 KiB `attr(...)` theme_default 可正常往返解码
+    let small = CompiledSheet::parse_css(".ok { color: red; }", CapabilityMatrix::FULL_CASCADE)
+        .expect("parse small")
+        .with_theme_defaults(&[("--p3b-td-budget-ok", &attr_bomb)])
+        .expect("attach small default");
+    let small_blob = encode_compiled_sheet(&small);
+    let small_dec = decode_compiled_sheet(&small_blob).expect("small FULL_CASCADE blob must pass");
+    assert_eq!(small_dec.required_caps(), CapabilityFlags::CSS_ATTR);
+
+    // 反例：累计解码字节逼近 64 MiB 上限时，FULL_CASCADE `theme_defaults` 的瞬时词法峰值必须被预算拦截
+    let mut css = String::with_capacity(32 * 1024 * 1024);
+    let payload_tail = "x".repeat(58_000);
+    for i in 0..500usize {
+        use std::fmt::Write as _;
+        let _ = writeln!(css, ".b{i} {{ content: \"{i:04}{payload_tail}\"; }}");
+    }
+    let heavy = CompiledSheet::parse_css(&css, CapabilityMatrix::FULL_CASCADE)
+        .expect("parse heavy FULL_CASCADE")
+        .with_theme_defaults(&[("--p3b-td-budget-over", &attr_bomb)])
+        .expect("attach heavy default");
+    let heavy_blob = encode_compiled_sheet(&heavy);
+    let err = decode_compiled_sheet(&heavy_blob)
+        .expect_err("FULL_CASCADE ZCS1 theme_defaults exceeding 64 MiB transient budget must fail");
+    assert!(err.to_string().contains("budget"));
 }

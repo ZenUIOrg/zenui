@@ -536,6 +536,18 @@ fn fmt_syntax_node(out: &mut String, n: StaticSyntaxNode) {
     }
 }
 
+fn all_common_fields_present(required_caps: u32, t: &EmitTables) -> bool {
+    required_caps != 0
+        && !t.strings.is_empty()
+        && !t.f64s.is_empty()
+        && !t.u32s.is_empty()
+        && !t.calc_nodes.is_empty()
+        && !t.val_nodes.is_empty()
+        && !t.pool_entries.is_empty()
+        && !t.custom_props.is_empty()
+        && !t.decls.is_empty()
+}
+
 fn fmt_common_fields(out: &mut String, required_caps: u32, t: &EmitTables) {
     if required_caps != 0 {
         let _ = write!(out, "required_caps:{required_caps},");
@@ -715,7 +727,23 @@ pub(super) fn format_static_sheet_rust(required_caps: u32, t: &EmitTables) -> St
         }
         out.push_str("],");
     }
-    out.push_str("..__z::StaticSheet::EMPTY}");
+    let all_sheet = all_common_fields_present(required_caps, t)
+        && !t.sel_nodes.is_empty()
+        && !t.media_nodes.is_empty()
+        && !t.container_nodes.is_empty()
+        && !t.conditions.is_empty()
+        && !t.syntax_nodes.is_empty()
+        && !t.rules.is_empty()
+        && !t.properties.is_empty()
+        && !t.kf_stops.is_empty()
+        && !t.keyframes.is_empty()
+        && !t.hooks.is_empty()
+        && !t.theme_defaults.is_empty();
+    if all_sheet {
+        out.push('}');
+    } else {
+        out.push_str("..__z::StaticSheet::EMPTY}");
+    }
     out
 }
 
@@ -723,6 +751,10 @@ pub(super) fn format_static_inline_rust(required_caps: u32, t: &EmitTables) -> S
     let mut out = String::with_capacity(256);
     out.push_str("__z::StaticInlineDecls{");
     fmt_common_fields(&mut out, required_caps, t);
-    out.push_str("..__z::StaticInlineDecls::EMPTY}");
+    if all_common_fields_present(required_caps, t) {
+        out.push('}');
+    } else {
+        out.push_str("..__z::StaticInlineDecls::EMPTY}");
+    }
     out
 }

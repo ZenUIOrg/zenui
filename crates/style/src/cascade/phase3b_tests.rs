@@ -1181,10 +1181,9 @@ fn static_sheet_prescan_rejects_overlapping_rules_and_keyframes_fast() {
         rules: Box::leak(rules_overlap.into_boxed_slice()),
         ..StaticSheet::EMPTY
     };
-    assert!(
-        hydrate_static_sheet(&sheet_rules, SelectorCheckMode::Strict).is_err(),
-        "overlapping rule decl slices exceeding node budget must fail fast in prescan"
-    );
+    let err_rules = hydrate_static_sheet(&sheet_rules, SelectorCheckMode::Strict)
+        .expect_err("overlapping rule decl slices exceeding node budget must fail fast in prescan");
+    assert!(err_rules.to_string().contains("budget"));
 
     // 2. 关键帧嵌套停点 × 声明重叠切片（阻断 O(N^3) 预扫描）
     let kf_stops: Vec<StaticKfStop> = (0..256)
@@ -1213,10 +1212,9 @@ fn static_sheet_prescan_rejects_overlapping_rules_and_keyframes_fast() {
         keyframes: Box::leak(kfs.into_boxed_slice()),
         ..StaticSheet::EMPTY
     };
-    assert!(
-        hydrate_static_sheet(&sheet_kf, SelectorCheckMode::Strict).is_err(),
-        "overlapping keyframe stop/decl slices must fail fast in prescan"
-    );
+    let err_kf = hydrate_static_sheet(&sheet_kf, SelectorCheckMode::Strict)
+        .expect_err("overlapping keyframe stop/decl slices must fail fast in prescan");
+    assert!(err_kf.to_string().contains("MAX_KEYFRAME_DECLS_PER_RULE"));
 }
 
 #[test]
@@ -1293,6 +1291,7 @@ fn theme_defaults_required_caps_and_validation_enforced_in_static_ir_and_api() {
     };
     let hydrated = hydrate_static_sheet(&valid_sheet, SelectorCheckMode::Strict)
         .expect("valid attr theme_defaults");
+    assert!(CustomPropId::lookup_existing(&forged_name).is_some());
     assert_eq!(hydrated.required_caps(), CapabilityFlags::CSS_ATTR);
 
     let cleared = hydrated

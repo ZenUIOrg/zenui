@@ -1,9 +1,9 @@
 //! Phase 1 `ZCS1`/`ZCI1` 的 `CURRENT` 单源门禁核验与 `required_caps` 重算（拆离自 `blob_decode.rs`）。
 //!
-//! 在未启用 `runtime-css` 的静态运行期二进制中：
-//! - 任何携带 `RuleCondition::Supports(_)`（含 `SupportsCondition::Selector`）的载荷直接返回
-//!   [`SheetParseError::UnsupportedInput`]，绝不返回 `Ok(false)` 导致 `not selector(...)` 翻转；
-//! - 全部声明与关键帧的 `required_caps: u32` 在 Phase 1 无锁重算并强制与头部核对一致，杜绝伪造。
+//! 本模块随 `blob_decode` 受 `runtime-css` 门控编译：
+//! - 全部 `checked_current` 载荷在触碰全局池前完成 `CURRENT` 准入与 `@supports` 活性核验；
+//! - 全部声明、`@property` 初始值、`@keyframes` 与 `theme_defaults` 的 `required_caps: u32`
+//!   在 Phase 1 瞬时词法预算保护下无锁重算并强制与头部核对一致，杜绝伪造与瞬时峰值越界。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -198,6 +198,9 @@ pub(super) fn compute_staged_sheet_required_caps(
         }
     }
     for sp in staged_props {
+        if let Some(iv) = sp.initial_value.as_deref() {
+            r.check_css_tokenize_transient(iv, true, 3)?;
+        }
         caps = caps.union(required_caps_for_property_initial_value(
             sp.initial_value.as_deref(),
         ));
@@ -208,6 +211,7 @@ pub(super) fn compute_staged_sheet_required_caps(
         }
     }
     for (_, raw) in staged_defaults {
+        r.check_css_tokenize_transient(raw, false, 1)?;
         caps = caps.union(required_caps_for_theme_default(raw));
     }
     Ok(caps)

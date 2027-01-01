@@ -632,13 +632,13 @@ fn intrinsic_tokens(intrinsic: Intrinsic, root: &syn::Path) -> TokenStream {
 }
 
 enum LoweredCssStyle {
-    /// 编译期已校验并编码为 `ZCI1` 载荷的静态字面量（空/纯空白为 `None`）。
+    /// 编译期已校验并生成 `StaticInlineDecls`（`ZCT1`）常量的静态字面量（空/纯空白为 `None`）。
     StaticBlob(Option<TokenStream>),
     /// 运行期类型化或响应式表达式。
     DynamicExpr(TokenStream),
 }
 
-/// 把通用 `style:--<custom>` 或任意受支持 CSS 属性 `style:<prop>` 降级为编译期 `ZCI1` 或响应式 CSS 值。
+/// 把通用 `style:--<custom>` 或任意受支持 CSS 属性 `style:<prop>` 降级为编译期 `ZCT1` 常量或响应式 CSS 值。
 fn lower_general_css_style(
     prop_name: &str,
     attribute: &rstml::node::KeyedAttribute,

@@ -1235,7 +1235,8 @@ pub(super) fn hydrate_static_sheet_view(
         sheet
             .theme_defaults
             .len()
-            .saturating_mul(std::mem::size_of::<(CustomPropId, Arc<str>)>().saturating_add(32)),
+            .saturating_mul(std::mem::size_of::<(CustomPropId, Arc<str>)>().saturating_add(32))
+            .saturating_add(prepared.custom_names.len()),
     )?;
     let mut seen_defaults = vec![false; prepared.custom_names.len()];
     let mut staged_defaults = Vec::with_capacity(sheet.theme_defaults.len());
