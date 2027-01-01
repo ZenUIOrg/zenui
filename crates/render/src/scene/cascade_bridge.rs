@@ -4,20 +4,23 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "css-grid")]
+use taffy::prelude::GridAutoFlow as TaffyGridAutoFlow;
 use taffy::prelude::{
-    Display as TaffyDisplay, FlexDirection, FlexWrap, GridAutoFlow as TaffyGridAutoFlow,
-    Position as TaffyPosition, Style,
+    Display as TaffyDisplay, FlexDirection, FlexWrap, Position as TaffyPosition, Style,
 };
 use taffy::style::Direction as TaffyDirection;
 use zenui_presentation::SnapshotElement;
 use zenui_style::cascade::{
-    AspectRatioVal, BlendModeVal, CascadeDirection, ComputedLineHeight, ComputedStyle,
-    ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal, FlexWrapVal, GridAutoFlowVal,
-    GridLinePlacement, Inherited, MatchDepRecorder, ObjectFitVal, PositionVal, Resolve,
-    ResolveError, ResolveInput, ResolveOutput, ScrollbarWidthVal, SpacingVal, StandardProperty,
-    ThemeGeneration, Transform2dOp, TransitionEasing, TransitionPropertyMask, ViewportUseFlags,
-    WebkitBoxOrientVal, WrittenProperties, ZIndexVal,
+    AspectRatioVal, BlendModeVal, COMPILED_RENDER_CAPS, CapabilityFlags, CascadeDirection,
+    ComputedLineHeight, ComputedStyle, ContainerTypeVal, DisplayVal, Environment, FlexDirectionVal,
+    FlexWrapVal, Inherited, InlineDecl, MatchDepRecorder, ObjectFitVal, PositionVal, Resolve,
+    ResolveError, ResolveInput, ResolveOutput, ScrollbarWidthVal, SheetRef, SpacingVal,
+    StandardProperty, StyleSet, ThemeGeneration, Transform2dOp, TransitionEasing,
+    TransitionPropertyMask, ViewportUseFlags, WebkitBoxOrientVal, WrittenProperties, ZIndexVal,
 };
+#[cfg(feature = "css-grid")]
+use zenui_style::cascade::{GridAutoFlowVal, GridLinePlacement};
 use zenui_style::{Color, ContainerType, Cursor, Direction, ObjectFit, PaintTransform};
 
 use crate::SceneError;
@@ -28,10 +31,14 @@ pub(super) use super::cascade_bridge_conv::overlay_typography;
 use super::cascade_bridge_conv::{
     align_content_to_taffy, align_items_to_taffy, align_self_to_taffy, align_x_from_lp,
     align_y_from_lp, box_sizing_to_taffy, clear_to_taffy, cursor_to_zenui, float_to_taffy,
+    justify_content_to_taffy, justify_items_to_taffy, justify_self_to_taffy, lp_to_taffy,
+    lpa_to_taffy, overflow_to_zenui, overlay_outline, size_to_lpa, size_to_taffy,
+    try_pack_legacy_transform,
+};
+#[cfg(feature = "css-grid")]
+use super::cascade_bridge_conv::{
     grid_areas_to_taffy, grid_entry_to_taffy, grid_line_names_to_taffy, grid_line_to_taffy,
-    grid_track_size_to_taffy, justify_content_to_taffy, justify_items_to_taffy,
-    justify_self_to_taffy, lp_to_taffy, lpa_to_taffy, overflow_to_zenui, overlay_outline,
-    size_to_lpa, size_to_taffy, try_pack_legacy_transform,
+    grid_track_size_to_taffy,
 };
 use super::cascade_tree::RetainedCascadeTree;
 use super::defaults::{intrinsic_components_sheet, preflight_base_sheet};
@@ -93,6 +100,16 @@ pub(super) fn apply_cascade_overlay(
         } else {
             &[]
         };
+    let ancestor_comps = cascade.ancestor_components(element.key());
+    let ancestor_utils = cascade.ancestor_utilities(element.key());
+    verify_render_capabilities(
+        element.id(),
+        element.style_set(),
+        ancestor_comps,
+        ancestor_utils,
+        element.inline_decls(),
+        cascade_env.theme_vars.required_caps(),
+    )?;
     let mut input = ResolveInput::new(
         element.style_set(),
         &facts,
@@ -104,14 +121,15 @@ pub(super) fn apply_cascade_overlay(
         Some(preflight_base_sheet()),
         Some(intrinsic_components_sheet()),
     )
-    .with_ancestor_components(cascade.ancestor_components(element.key()))
-    .with_ancestor_utilities(cascade.ancestor_utilities(element.key()))
+    .with_ancestor_components(ancestor_comps)
+    .with_ancestor_utilities(ancestor_utils)
     .with_ephemeral_custom_props(ephemeral_slice);
     if let Some(parent) = parent_computed {
         input = input.with_parent_style(parent);
     }
     let out = Resolve::run_with_extra_inline_and_deps(input, element.inline_decls(), dep_recorder)
         .map_err(|err| map_resolve_error(element.id(), err))?;
+    verify_computed_style_capabilities(element.id(), &out.style)?;
 
     let mut cascade_transform = None;
     let mut paint_visuals = None;
@@ -147,6 +165,172 @@ pub(super) fn apply_cascade_overlay(
     }))
 }
 
+/// Layer-2 级联前 O(1) 渲染能力握手：校验节点自身 [`StyleSet`]（原子缓存）、继承祖先表与动态内联声明
+/// 所需的可选能力位是否均已编入 [`COMPILED_RENDER_CAPS`]；缺失时显式 fail-closed。
+pub(super) fn verify_render_capabilities(
+    node: zenui_presentation::NodeId,
+    style_set: StyleSet,
+    ancestor_components: &[SheetRef],
+    ancestor_utilities: &[SheetRef],
+    inline_decls: &[InlineDecl],
+    theme_caps: CapabilityFlags,
+) -> Result<(), SceneError> {
+    if COMPILED_RENDER_CAPS.bits() == CapabilityFlags::ALL_KNOWN_MASK {
+        return Ok(());
+    }
+    let mut caps = style_set
+        .try_required_caps()
+        .map_err(|err| SceneError::Layout {
+            message: format!("style sheet hydration failed for node {node:?}: {err}"),
+        })?
+        .union(theme_caps);
+    for sheet in ancestor_components.iter().chain(ancestor_utilities.iter()) {
+        let compiled = sheet
+            .sheet()
+            .try_compiled_ref()
+            .map_err(|err| SceneError::Layout {
+                message: format!("ancestor style sheet hydration failed for node {node:?}: {err}"),
+            })?;
+        if let Some(compiled) = compiled {
+            caps = caps.union(compiled.required_caps());
+        }
+    }
+    for &decl in inline_decls {
+        caps = caps.union(decl.required_caps());
+    }
+    if let Some((capability, feature)) = caps.first_missing_feature(COMPILED_RENDER_CAPS) {
+        return Err(SceneError::UnsupportedCapability {
+            node,
+            capability,
+            feature,
+        });
+    }
+    Ok(())
+}
+
+/// Layer-2 级联后闭默认复核：捕获经 `var(--*)` 或主题自定义变量间接解析出的已禁用渲染能力，
+/// 确保 `minimal` / 自定义子集构建绝不静默降级或触发渲染器未编入分支。
+#[allow(unused_variables)]
+pub(super) fn verify_computed_style_capabilities(
+    node: zenui_presentation::NodeId,
+    style: &ComputedStyle,
+) -> Result<(), SceneError> {
+    if COMPILED_RENDER_CAPS.bits() == CapabilityFlags::ALL_KNOWN_MASK {
+        return Ok(());
+    }
+    #[cfg(not(feature = "css-grid"))]
+    {
+        if matches!(
+            style.layout.display,
+            DisplayVal::Grid | DisplayVal::InlineGrid
+        ) {
+            return Err(SceneError::UnsupportedCapability {
+                node,
+                capability: "CSS Grid layout",
+                feature: "css-grid",
+            });
+        }
+    }
+    #[cfg(not(feature = "gradients"))]
+    {
+        if style
+            .paint
+            .background_layers()
+            .and_then(|l| l.images.as_deref())
+            .is_some_and(|imgs| {
+                imgs.iter()
+                    .any(|img| !matches!(img, zenui_style::cascade::BackgroundImageLayer::None))
+            })
+        {
+            return Err(SceneError::UnsupportedCapability {
+                node,
+                capability: "CSS gradients",
+                feature: "gradients",
+            });
+        }
+    }
+    #[cfg(not(feature = "dashed-borders"))]
+    {
+        use zenui_style::cascade::BorderStyleVal as BS;
+        let is_dashed = |s: BS| matches!(s, BS::Dashed | BS::Dotted | BS::Double);
+        let bs = style.paint.border_style;
+        if is_dashed(bs.top)
+            || is_dashed(bs.right)
+            || is_dashed(bs.bottom)
+            || is_dashed(bs.left)
+            || is_dashed(style.paint.outline_style)
+        {
+            return Err(SceneError::UnsupportedCapability {
+                node,
+                capability: "dashed/dotted/double borders",
+                feature: "dashed-borders",
+            });
+        }
+    }
+    #[cfg(not(feature = "shadows"))]
+    {
+        if style
+            .paint
+            .box_shadow
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            || style
+                .paint
+                .text_shadow
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+        {
+            return Err(SceneError::UnsupportedCapability {
+                node,
+                capability: "box-shadow / text-shadow",
+                feature: "shadows",
+            });
+        }
+    }
+    #[cfg(not(feature = "effects"))]
+    {
+        let has_bg_blend = style
+            .paint
+            .background_blend_modes_typed()
+            .iter()
+            .any(|&m| m != BlendModeVal::Normal);
+        let has_eff = style.effects.as_deref().is_some_and(|e| {
+            e.filter_ops.as_deref().is_some_and(|v| !v.is_empty())
+                || e.backdrop_filter_ops
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty())
+                || e.clip_path_val.is_some()
+                || e.mix_blend_mode != BlendModeVal::Normal
+                || e.mask.is_some()
+        });
+        if has_bg_blend || has_eff {
+            return Err(SceneError::UnsupportedCapability {
+                node,
+                capability: "filters, backdrop-filter, blend modes, clip-path and masks",
+                feature: "effects",
+            });
+        }
+    }
+    #[cfg(not(feature = "motion"))]
+    {
+        let has_motion = style.effects.as_deref().is_some_and(|e| {
+            (e.transition_duration.millis() > 0
+                && e.transition_property_mask != TransitionPropertyMask::NONE)
+                || e.motion
+                    .as_deref()
+                    .is_some_and(|m| m.has_any_animation() || m.has_any_transition())
+        });
+        if has_motion {
+            return Err(SceneError::UnsupportedCapability {
+                node,
+                capability: "CSS transitions, animations and @keyframes",
+                feature: "motion",
+            });
+        }
+    }
+    Ok(())
+}
+
 /// 判断标准属性 `prop` 是否由本次级联输出写入。
 #[inline]
 pub(super) fn should_apply(out: &ResolveOutput, prop: StandardProperty) -> bool {
@@ -171,6 +355,14 @@ pub(super) fn map_resolve_error(node: zenui_presentation::NodeId, err: ResolveEr
         ResolveError::UnknownFontFamily { family } => {
             SceneError::UnknownFontFamily { node, family }
         }
+        ResolveError::UnsupportedRenderCapability {
+            capability,
+            feature,
+        } => SceneError::UnsupportedCapability {
+            node,
+            capability,
+            feature,
+        },
         other => SceneError::Layout {
             message: format!("style cascade failed for node {node:?}: {other}"),
         },
@@ -218,6 +410,7 @@ pub(super) fn overlay_computed_style(
 
 /// 将单帧插值后的 [`ComputedStyle`] 经同一单源桥接函数叠加到目标 `(Style, ResolvedStyle, PaintVisuals)` 上，
 /// 保留未参与动画的 `PaintVisuals` 字段（渐变、伪元素文本覆写等），消除第二份样式转换副本。
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn overlay_animated_computed_style(
     animated: &ComputedStyle,
@@ -351,6 +544,7 @@ fn overlay_layout(
             style.display = match l.display {
                 DisplayVal::None => TaffyDisplay::None,
                 DisplayVal::Flex | DisplayVal::InlineFlex => TaffyDisplay::Flex,
+                #[cfg(feature = "css-grid")]
                 DisplayVal::Grid | DisplayVal::InlineGrid => TaffyDisplay::Grid,
                 DisplayVal::FlowRoot => TaffyDisplay::FlowRoot,
                 _ => TaffyDisplay::Block,
@@ -503,87 +697,91 @@ fn overlay_layout(
     if should_apply(out, StandardProperty::ColumnGap) {
         style.gap.width = lp_to_taffy(l.column_gap.to_length_percentage(), calcs);
     }
-    if should_apply(out, StandardProperty::GridAutoFlow) {
-        style.grid_auto_flow = match l.grid_auto_flow {
-            GridAutoFlowVal::Row => TaffyGridAutoFlow::Row,
-            GridAutoFlowVal::Column => TaffyGridAutoFlow::Column,
-            GridAutoFlowVal::RowDense => TaffyGridAutoFlow::RowDense,
-            GridAutoFlowVal::ColumnDense => TaffyGridAutoFlow::ColumnDense,
-        };
-    }
-    let grid = out.style.grid.as_deref();
-    if should_apply(out, StandardProperty::GridTemplateColumns) {
-        style.grid_template_columns = grid
-            .and_then(|g| g.template_columns_typed.as_deref())
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|e| grid_entry_to_taffy(e, calcs))
-                    .collect()
-            })
-            .unwrap_or_default();
-        style.grid_template_column_names = grid
-            .and_then(|g| g.template_column_names_typed.as_ref())
-            .map(grid_line_names_to_taffy)
-            .unwrap_or_default();
-    }
-    if should_apply(out, StandardProperty::GridTemplateRows) {
-        style.grid_template_rows = grid
-            .and_then(|g| g.template_rows_typed.as_deref())
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(|e| grid_entry_to_taffy(e, calcs))
-                    .collect()
-            })
-            .unwrap_or_default();
-        style.grid_template_row_names = grid
-            .and_then(|g| g.template_row_names_typed.as_ref())
-            .map(grid_line_names_to_taffy)
-            .unwrap_or_default();
-    }
-    if should_apply(out, StandardProperty::GridTemplateAreas) {
-        style.grid_template_areas = grid
-            .and_then(|g| g.template_areas_typed.as_deref())
-            .map(grid_areas_to_taffy);
-    }
-    if should_apply(out, StandardProperty::GridAutoColumns) {
-        style.grid_auto_columns = grid
-            .and_then(|g| g.auto_columns_typed.as_deref())
-            .map(|tracks| {
-                tracks
-                    .iter()
-                    .map(|t| grid_track_size_to_taffy(*t, calcs))
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    if should_apply(out, StandardProperty::GridAutoRows) {
-        style.grid_auto_rows = grid
-            .and_then(|g| g.auto_rows_typed.as_deref())
-            .map(|tracks| {
-                tracks
-                    .iter()
-                    .map(|t| grid_track_size_to_taffy(*t, calcs))
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    let default_line = GridLinePlacement::Auto;
-    if should_apply(out, StandardProperty::GridColumnStart) {
-        style.grid_column.start =
-            grid_line_to_taffy(grid.map_or(&default_line, |g| &g.column_start_typed));
-    }
-    if should_apply(out, StandardProperty::GridColumnEnd) {
-        style.grid_column.end =
-            grid_line_to_taffy(grid.map_or(&default_line, |g| &g.column_end_typed));
-    }
-    if should_apply(out, StandardProperty::GridRowStart) {
-        style.grid_row.start =
-            grid_line_to_taffy(grid.map_or(&default_line, |g| &g.row_start_typed));
-    }
-    if should_apply(out, StandardProperty::GridRowEnd) {
-        style.grid_row.end = grid_line_to_taffy(grid.map_or(&default_line, |g| &g.row_end_typed));
+    #[cfg(feature = "css-grid")]
+    {
+        if should_apply(out, StandardProperty::GridAutoFlow) {
+            style.grid_auto_flow = match l.grid_auto_flow {
+                GridAutoFlowVal::Row => TaffyGridAutoFlow::Row,
+                GridAutoFlowVal::Column => TaffyGridAutoFlow::Column,
+                GridAutoFlowVal::RowDense => TaffyGridAutoFlow::RowDense,
+                GridAutoFlowVal::ColumnDense => TaffyGridAutoFlow::ColumnDense,
+            };
+        }
+        let grid = out.style.grid.as_deref();
+        if should_apply(out, StandardProperty::GridTemplateColumns) {
+            style.grid_template_columns = grid
+                .and_then(|g| g.template_columns_typed.as_deref())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|e| grid_entry_to_taffy(e, calcs))
+                        .collect()
+                })
+                .unwrap_or_default();
+            style.grid_template_column_names = grid
+                .and_then(|g| g.template_column_names_typed.as_ref())
+                .map(grid_line_names_to_taffy)
+                .unwrap_or_default();
+        }
+        if should_apply(out, StandardProperty::GridTemplateRows) {
+            style.grid_template_rows = grid
+                .and_then(|g| g.template_rows_typed.as_deref())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .map(|e| grid_entry_to_taffy(e, calcs))
+                        .collect()
+                })
+                .unwrap_or_default();
+            style.grid_template_row_names = grid
+                .and_then(|g| g.template_row_names_typed.as_ref())
+                .map(grid_line_names_to_taffy)
+                .unwrap_or_default();
+        }
+        if should_apply(out, StandardProperty::GridTemplateAreas) {
+            style.grid_template_areas = grid
+                .and_then(|g| g.template_areas_typed.as_deref())
+                .map(grid_areas_to_taffy);
+        }
+        if should_apply(out, StandardProperty::GridAutoColumns) {
+            style.grid_auto_columns = grid
+                .and_then(|g| g.auto_columns_typed.as_deref())
+                .map(|tracks| {
+                    tracks
+                        .iter()
+                        .map(|t| grid_track_size_to_taffy(*t, calcs))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if should_apply(out, StandardProperty::GridAutoRows) {
+            style.grid_auto_rows = grid
+                .and_then(|g| g.auto_rows_typed.as_deref())
+                .map(|tracks| {
+                    tracks
+                        .iter()
+                        .map(|t| grid_track_size_to_taffy(*t, calcs))
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        let default_line = GridLinePlacement::Auto;
+        if should_apply(out, StandardProperty::GridColumnStart) {
+            style.grid_column.start =
+                grid_line_to_taffy(grid.map_or(&default_line, |g| &g.column_start_typed));
+        }
+        if should_apply(out, StandardProperty::GridColumnEnd) {
+            style.grid_column.end =
+                grid_line_to_taffy(grid.map_or(&default_line, |g| &g.column_end_typed));
+        }
+        if should_apply(out, StandardProperty::GridRowStart) {
+            style.grid_row.start =
+                grid_line_to_taffy(grid.map_or(&default_line, |g| &g.row_start_typed));
+        }
+        if should_apply(out, StandardProperty::GridRowEnd) {
+            style.grid_row.end =
+                grid_line_to_taffy(grid.map_or(&default_line, |g| &g.row_end_typed));
+        }
     }
     if should_apply(out, StandardProperty::Order) {
         l.order

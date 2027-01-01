@@ -5,7 +5,12 @@
 //! $\lambda_{\text{phys}}(p) = \text{span} \cdot |\det M| / \|M(J \nabla t(p))\|$，
 //! 对旋转、各向异性缩放与极端斜切变换均严格成立。
 
-use vello_common::kurbo::{Affine, Rect as KurboRect};
+use vello_common::kurbo::Affine;
+#[cfg(feature = "gradients")]
+use vello_common::kurbo::Rect as KurboRect;
+
+/// 亚像素单轴投影与重复周期 Nyquist 阈值（物理像素）。
+pub(super) const SUBPIXEL_REPEAT_THRESHOLD: f64 = 0.5;
 
 /// 逻辑坐标到物理像素的 2×2 线性缩放度量（来自 `item_transform = window_scale * item.transform`）。
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +36,7 @@ impl PaintScale {
         Self { lin: [a, b, c, d] }
     }
 
+    #[cfg(feature = "gradients")]
     pub(super) fn vec_len(self, vx: f64, vy: f64) -> f64 {
         let [a, b, c, d] = self.lin;
         (a * vx + c * vy).hypot(b * vx + d * vy)
@@ -97,6 +103,7 @@ impl PaintScale {
     }
 
     /// 2×2 线性矩阵精确最小奇异值 `σ_min`（对旋转、缩放与斜切均精确）。
+    #[cfg(feature = "gradients")]
     pub(super) fn min_scale(self) -> f64 {
         let [a, b, c, d] = self.lin;
         let p = a * a + b * b + c * c + d * d;
@@ -105,6 +112,7 @@ impl PaintScale {
     }
 
     /// 逻辑单位法向 `(dx, dy)`、逻辑周期 `period_log` 的条纹在物理像素下的精确垂直间距。
+    #[cfg(feature = "gradients")]
     pub(super) fn linear_period_phys(self, dx: f64, dy: f64, period_log: f64) -> f64 {
         let [a, b, c, d] = self.lin;
         let det = (a * d - b * c).abs();
@@ -122,6 +130,7 @@ impl PaintScale {
     }
 
     /// 椭圆半轴 `(rx, ry)` 在物理像素下的最大半轴长 `σ_max(M · diag(rx, ry))`。
+    #[cfg(feature = "gradients")]
     pub(super) fn ellipse_max_radius_phys(self, rx: f64, ry: f64) -> f64 {
         let [a, b, c, d] = self.lin;
         Self {
@@ -131,6 +140,7 @@ impl PaintScale {
     }
 
     /// 椭圆半轴 `(rx, ry)` 在物理像素下的最小半轴长 `σ_min(M · diag(rx, ry))`。
+    #[cfg(feature = "gradients")]
     pub(super) fn ellipse_min_radius_phys(self, rx: f64, ry: f64) -> f64 {
         let [a, b, c, d] = self.lin;
         Self {
@@ -143,6 +153,7 @@ impl PaintScale {
     ///
     /// 因 `λ_phys(u, v) = dr * |det M| / ||M J ∇R||` 对射线方向 `(u, v)` 零次齐次，
     /// 其全局最大值必在 `rect` 四角或二次型 `H` 最小特征向量射线与 `rect` 的交集处取得（无相消公式）。
+    #[cfg(feature = "gradients")]
     pub(super) fn radial_max_period_phys(
         self,
         rect: KurboRect,
@@ -231,6 +242,7 @@ impl PaintScale {
     ///
     /// 乘以 `2π · span` 即为任意各向异性缩放/斜切下 `tile` 内圆锥条纹的最大精确物理垂直间距；
     /// 因函数沿径向严格递增，最大值必在矩形四条边上取得，且每条边上至多存在一个内部极大值点（唯一三次方程下穿根）。
+    #[cfg(feature = "gradients")]
     pub(super) fn conic_max_radius_phys(self, tile: KurboRect, cx: f64, cy: f64) -> f64 {
         let [a, b, c, d] = self.lin;
         let det = (a * d - b * c).abs();
@@ -331,6 +343,7 @@ impl PaintScale {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "gradients")]
     #[test]
     fn conic_max_radius_phys_handles_anisotropy_and_skew_exactly() {
         // `scale(100, 1)` 上 `0.2×20` 居中圆锥的精确最大等效半径为 1000.0。
@@ -381,14 +394,19 @@ mod tests {
         assert!((skewed.perp_scale_y() - 1.0).abs() < 1e-12);
 
         // Extreme anisotropic + skew matrix uses exact `det / tangent_len`.
-        let aniso_skew = PaintScale::from_affine(Affine::new([1e-13, 0.0, 1000.0, 1.0, 0.0, 0.0]));
-        let period_y = aniso_skew.linear_period_phys(0.0, 1.0, 1.0);
-        assert!(
-            (period_y - 1.0).abs() < 1e-9,
-            "linear_period_phys under [1e-13, 0, 1000, 1] along Y must be 1.0, got {period_y}"
-        );
+        #[cfg(feature = "gradients")]
+        {
+            let aniso_skew =
+                PaintScale::from_affine(Affine::new([1e-13, 0.0, 1000.0, 1.0, 0.0, 0.0]));
+            let period_y = aniso_skew.linear_period_phys(0.0, 1.0, 1.0);
+            assert!(
+                (period_y - 1.0).abs() < 1e-9,
+                "linear_period_phys under [1e-13, 0, 1000, 1] along Y must be 1.0, got {period_y}"
+            );
+        }
     }
 
+    #[cfg(feature = "gradients")]
     #[test]
     fn radial_max_period_phys_exact_extremes() {
         // 1. Corner-dominated elliptical wing: center period is 0.45px, top wing corner is ~4.8px.

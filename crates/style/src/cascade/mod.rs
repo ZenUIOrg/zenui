@@ -86,6 +86,18 @@ mod resolve_apply_bg;
 mod resolve_apply_eval;
 mod resolve_apply_fx;
 mod resolve_apply_text_fx;
+#[cfg(any(
+    not(feature = "enforce-render-caps"),
+    feature = "render-cap-css-attr",
+    feature = "runtime-css"
+))]
+mod resolve_attr;
+#[cfg(all(
+    feature = "enforce-render-caps",
+    not(feature = "render-cap-css-attr"),
+    not(feature = "runtime-css")
+))]
+#[path = "resolve_attr_stub.rs"]
 mod resolve_attr;
 mod resolve_current_color;
 mod resolve_current_color_compound;
@@ -136,7 +148,7 @@ pub use blob_decode::{decode_compiled_sheet, decode_inline_decls};
 #[cfg(any(feature = "blob-encode", all(test, feature = "runtime-css")))]
 pub use blob_encode::{encode_compiled_sheet, encode_inline_decls};
 pub use capability::{CapabilityError, CapabilityMatrix, CapabilityProfile, CapabilityStatus};
-pub use caps::CapabilityFlags;
+pub use caps::{COMPILED_RENDER_CAPS, CapabilityFlags, ENFORCE_RENDER_CAPS, assert_target_caps};
 pub use clip_path_ir::parse_svg_path_data;
 pub use computed::{
     AlignVal, AspectRatioVal, BackgroundAttachmentVal, BackgroundBoxVal, BackgroundImageLayer,
@@ -218,6 +230,7 @@ pub use viewport_deps::{EvaluatedViewportMedia, ViewportUseFlags};
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use slab::ChunkedSlab;
@@ -440,6 +453,8 @@ pub struct InlineDecl {
     decl: Decl,
     /// 已在构造入口通过 [`CapabilityMatrix::CURRENT`] 校验（`PartialEq`/`Eq`/`Hash` 忽略此位）。
     checked_current: bool,
+    /// 缓存的可选渲染能力位掩码（`u8::MAX` 为未缓存哨兵，仅 `const fn from_decl` 留待按需计算；`PartialEq`/`Eq`/`Hash` 忽略此字段）。
+    required_caps: u8,
 }
 
 impl PartialEq for InlineDecl {
@@ -464,33 +479,39 @@ impl InlineDecl {
         Self {
             decl,
             checked_current: false,
+            required_caps: u8::MAX,
         }
     }
 
-    const fn from_checked_decl(decl: Decl, checked_current: bool) -> Self {
+    fn from_checked_decl(decl: Decl, checked_current: bool) -> Self {
         Self {
             decl,
             checked_current,
+            required_caps: caps::required_caps_for_decl(decl).bits() as u8,
         }
     }
 
-    pub(crate) const fn from_decoded_decl(decl: Decl, checked_current: bool) -> Self {
-        Self {
-            decl,
-            checked_current,
-        }
+    pub(crate) fn from_decoded_decl(decl: Decl, checked_current: bool) -> Self {
+        Self::from_checked_decl(decl, checked_current)
     }
 
-    pub(crate) const fn from_checked_current_decl(decl: Decl) -> Self {
-        Self {
-            decl,
-            checked_current: true,
-        }
+    pub(crate) fn from_checked_current_decl(decl: Decl) -> Self {
+        Self::from_checked_decl(decl, true)
     }
 
     #[inline]
     pub(crate) const fn is_checked_current(self) -> bool {
         self.checked_current
+    }
+
+    /// 返回本内联声明依赖的可选渲染引擎能力位掩码（非 `const` 构造路径 O(1) 读取缓存）。
+    #[inline]
+    pub fn required_caps(self) -> CapabilityFlags {
+        if self.required_caps != u8::MAX {
+            CapabilityFlags(u32::from(self.required_caps))
+        } else {
+            caps::required_caps_for_decl(self.decl)
+        }
     }
 
     /// 解析 `style="…"` 内联 CSS 文本并按能力矩阵校验，产出带 `!important` 的 [`InlineDecl`] 列表。
@@ -949,26 +970,73 @@ impl StyleSet {
         }
         let arc = Arc::new(parts);
         let id = registry.len as u32;
-        STYLE_SET_SLAB.set(id as usize, Arc::clone(&arc));
+        STYLE_SET_SLAB.set(
+            id as usize,
+            StyleSetSlot {
+                parts: Arc::clone(&arc),
+                cached_required_caps: AtomicU32::new(u32::MAX),
+            },
+        );
         registry.len += 1;
         registry.ids.insert(arc, id);
         Ok(Self(id))
     }
 
+    #[inline]
+    fn slot_ref(self) -> &'static StyleSetSlot {
+        if self.0 == 0 {
+            return empty_style_set_slot();
+        }
+        STYLE_SET_SLAB
+            .get(self.0 as usize)
+            .unwrap_or_else(|| empty_style_set_slot())
+    }
+
     /// 无锁只读借用句柄指向的 [`StyleSetParts`]（零锁、零 `Arc` 计数抖动、零 `Vec` 克隆）。
     #[inline]
     pub fn parts_ref(self) -> &'static StyleSetParts {
-        self.parts_arc_ref().as_ref()
+        self.slot_ref().parts.as_ref()
     }
 
     #[inline]
     fn parts_arc_ref(self) -> &'static Arc<StyleSetParts> {
-        if self.0 == 0 {
-            return empty_style_set_parts();
+        &self.slot_ref().parts
+    }
+
+    /// 计算并返回本样式集（含全部 `base`/`components`/`utilities` 表与静态 `inline` 声明）
+    /// 依赖的可选渲染引擎能力位掩码；首次全表水合成功后按 [`StyleSet`] 原子缓存，后续 O(1) 读取。
+    ///
+    /// # Errors
+    ///
+    /// 任意延迟编译样式表水合失败时返回 [`SheetParseError`]。
+    #[inline]
+    pub fn try_required_caps(self) -> Result<CapabilityFlags, SheetParseError> {
+        if self.is_empty() {
+            return Ok(CapabilityFlags::NONE);
         }
-        STYLE_SET_SLAB
-            .get(self.0 as usize)
-            .unwrap_or_else(|| empty_style_set_parts())
+        let slot = self.slot_ref();
+        let cached = slot.cached_required_caps.load(Ordering::Acquire);
+        if cached != u32::MAX {
+            return Ok(CapabilityFlags(cached));
+        }
+        let mut caps = CapabilityFlags::NONE;
+        for sheet in slot
+            .parts
+            .base()
+            .iter()
+            .chain(slot.parts.components())
+            .chain(slot.parts.utilities())
+        {
+            if let Some(compiled) = sheet.sheet().try_compiled_ref()? {
+                caps = caps.union(compiled.required_caps());
+            }
+        }
+        for &decl in slot.parts.inline() {
+            caps = caps.union(decl.required_caps());
+        }
+        slot.cached_required_caps
+            .store(caps.bits(), Ordering::Release);
+        Ok(caps)
     }
 
     /// 借用访问句柄指向的 [`StyleSetParts`]（无锁、零 `Vec` 克隆、零引用计数抖动）。
@@ -1314,18 +1382,26 @@ struct Registry {
     len: usize,
 }
 
+struct StyleSetSlot {
+    parts: Arc<StyleSetParts>,
+    cached_required_caps: AtomicU32,
+}
+
 const _: () = assert!(256 * 256 == MAX_INTERNED_STYLE_SETS);
-static EMPTY_STYLE_SET_PARTS: OnceLock<Arc<StyleSetParts>> = OnceLock::new();
-static STYLE_SET_SLAB: ChunkedSlab<Arc<StyleSetParts>, 256, 256> = ChunkedSlab::new();
+static EMPTY_STYLE_SET_SLOT: OnceLock<StyleSetSlot> = OnceLock::new();
+static STYLE_SET_SLAB: ChunkedSlab<StyleSetSlot, 256, 256> = ChunkedSlab::new();
 static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
 
-fn empty_style_set_parts() -> &'static Arc<StyleSetParts> {
-    EMPTY_STYLE_SET_PARTS.get_or_init(|| Arc::new(StyleSetParts::new()))
+fn empty_style_set_slot() -> &'static StyleSetSlot {
+    EMPTY_STYLE_SET_SLOT.get_or_init(|| StyleSetSlot {
+        parts: Arc::new(StyleSetParts::new()),
+        cached_required_caps: AtomicU32::new(0),
+    })
 }
 
 fn registry_lock() -> &'static RwLock<Registry> {
     REGISTRY.get_or_init(|| {
-        let empty = Arc::clone(empty_style_set_parts());
+        let empty = Arc::clone(&empty_style_set_slot().parts);
         RwLock::new(Registry {
             ids: HashMap::from([(empty, 0)]),
             len: 1,
@@ -1770,6 +1846,8 @@ mod phase2_gate_tests;
 mod phase3b_parity_tests;
 #[cfg(test)]
 mod phase3b_tests;
+#[cfg(test)]
+mod phase4a_tests;
 #[cfg(all(test, feature = "runtime-css"))]
 mod resolve_attr_color_vendor_tests;
 #[cfg(all(test, feature = "runtime-css"))]

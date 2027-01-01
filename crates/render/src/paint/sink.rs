@@ -67,6 +67,7 @@ impl From<PaintExternalImage> for PaintBrush {
 
 /// 后端无关的离屏局部滤镜层（当前用于非等径模糊盒阴影与文本阴影）。
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(feature = "shadows"), allow(dead_code))]
 pub(crate) enum PaintFilter {
     /// 透明边界高斯模糊（标准差以当前有效路径坐标系下的逻辑像素计）。
     GaussianBlur { std_deviation: f32 },
@@ -146,6 +147,7 @@ pub(crate) trait PaintSink {
     );
 
     /// 压入带路径裁剪的常规隔离图层（用于滤镜裁剪屏障）。
+    #[cfg_attr(not(feature = "shadows"), allow(dead_code))]
     fn push_clip_layer(&mut self, clip_path: &BezPath);
 
     /// 压入混合模式图层。
@@ -155,6 +157,7 @@ pub(crate) trait PaintSink {
     fn push_opacity_layer(&mut self, opacity: f32);
 
     /// 压入离屏局部滤镜图层。
+    #[cfg_attr(not(feature = "shadows"), allow(dead_code))]
     fn push_filter_layer(&mut self, filter: PaintFilter);
 
     /// 弹出最近压入的图层。
@@ -173,6 +176,7 @@ pub(crate) trait PaintSink {
     fn stroke_path(&mut self, path: &BezPath);
 
     /// 在指定边界路径内解析绘制等径圆角高斯模糊阴影（外阴影或内阴影）。
+    #[cfg_attr(not(feature = "shadows"), allow(dead_code))]
     fn fill_blurred_rounded_rect_in(
         &mut self,
         shape: &BezPath,
@@ -391,7 +395,7 @@ impl PaintSink for RecordingPaintSink {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gradients", feature = "shadows"))]
 mod tests {
     use std::collections::HashMap;
 

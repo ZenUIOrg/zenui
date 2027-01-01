@@ -1385,10 +1385,17 @@ impl Emitter<'_> {
             )
         });
         let is_flex_or_grid = meta.style.as_ref().is_some_and(|s| {
-            matches!(
-                s.display,
-                taffy::prelude::Display::Flex | taffy::prelude::Display::Grid
-            )
+            #[cfg(feature = "css-grid")]
+            {
+                matches!(
+                    s.display,
+                    taffy::prelude::Display::Flex | taffy::prelude::Display::Grid
+                )
+            }
+            #[cfg(not(feature = "css-grid"))]
+            {
+                matches!(s.display, taffy::prelude::Display::Flex)
+            }
         });
         let mut child_indices = Vec::new();
         for child in dom_children(self.layout, node)? {

@@ -42,6 +42,14 @@ fn kebab_to_pascal(name: &str) -> String {
 }
 
 fn main() {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    if env::var_os("CARGO_FEATURE_BUILTIN_ICONS").is_some() {
+        generate_lucide_builtins(&out_dir);
+    }
+    compile_builtin_css_blobs(&out_dir);
+}
+
+fn generate_lucide_builtins(out_dir: &Path) {
     println!("cargo:rerun-if-changed=data/lucide.tsv");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"));
@@ -230,25 +238,33 @@ fn main() {
     writeln!(code, "    }}").unwrap();
     writeln!(code, "}}").unwrap();
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     fs::write(out_dir.join("lucide_builtins.rs"), code).expect("write lucide_builtins.rs");
-    compile_builtin_css_blobs(&out_dir);
 }
 
 fn compile_builtin_css_blobs(out_dir: &Path) {
     println!("cargo:rerun-if-changed=src/scene/builtin_css_sources.rs");
     let matrix = zenui_style::cascade::CapabilityMatrix::CURRENT;
-    for (file_name, css_src) in [
-        ("preflight_base.rs", builtin_css_sources::PREFLIGHT_BASE_CSS),
+    let include_motion = env::var_os("CARGO_FEATURE_MOTION").is_some();
+    for (file_name, css_src, enabled) in [
+        (
+            "preflight_base.rs",
+            builtin_css_sources::PREFLIGHT_BASE_CSS,
+            true,
+        ),
         (
             "intrinsic_components.rs",
             builtin_css_sources::INTRINSIC_COMPONENTS_CSS,
+            true,
         ),
         (
             "builtin_fallback_keyframes.rs",
             builtin_css_sources::BUILTIN_FALLBACK_KEYFRAMES_CSS,
+            include_motion,
         ),
     ] {
+        if !enabled {
+            continue;
+        }
         let sheet = zenui_style::cascade::CompiledSheet::parse_css(css_src, matrix)
             .unwrap_or_else(|err| {
                 panic!("built-in CSS `{file_name}` must compile under CURRENT: {err}")

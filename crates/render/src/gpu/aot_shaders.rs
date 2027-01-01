@@ -80,13 +80,13 @@ const fn sha(hex: &[u8; 64]) -> [u8; 32] {
 pub const BUNDLE_SHA256: [u8; 32] =
     sha(b"fff140821740d6f0966f6a1a93863a2004624ec009da2cd763abae95216960a9");
 
-/// 离线 AOT 目录登记的生产着色器总数（不受 Windows 可选 feature 裁剪影响）。
+/// 离线 AOT 目录登记的生产着色器总数（不受 feature 裁剪影响）。
 pub const TOTAL_CATALOG_SHADERS: usize = 28;
 
-/// 当前构建是否嵌入纯 GL10 高斯阴影回退着色器（非 Windows 始终启用；Windows 需开启 `shadow-blur-gl10`）。
-pub const HAS_SHADOW_BLUR_GL10: bool = cfg!(any(
-    not(target_os = "windows"),
-    feature = "shadow-blur-gl10"
+/// 当前构建是否嵌入纯 GL10 高斯阴影回退着色器（需启用 `shadows`，非 Windows 始终启用，Windows 另需 `shadow-blur-gl10`）。
+pub const HAS_SHADOW_BLUR_GL10: bool = cfg!(all(
+    feature = "shadows",
+    any(not(target_os = "windows"), feature = "shadow-blur-gl10")
 ));
 
 /// 单个阶段 DXIL 入口的离线字节码与完整性元数据。
@@ -247,6 +247,7 @@ pub const EARLY_Z_PREPASS: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `filter_blur`。
+#[cfg(any(feature = "effects", feature = "shadows"))]
 pub const FILTER_BLUR: AotShaderEntry = AotShaderEntry {
     name: "filter_blur",
     wgsl_sha256: sha(b"bce2156b35c3e1b289171fb44daf83c7aa4d19c33b788a06a5a34ed42c1d485f"),
@@ -278,6 +279,7 @@ pub const FILTER_BLUR: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `filter_color`。
+#[cfg(feature = "effects")]
 pub const FILTER_COLOR: AotShaderEntry = AotShaderEntry {
     name: "filter_color",
     wgsl_sha256: sha(b"57a1636bd48fa7e778ba98d59fa21b0ce684f8549bece72ab3542edc9c3ebf1b"),
@@ -309,6 +311,7 @@ pub const FILTER_COLOR: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `filter_drop_shadow`。
+#[cfg(feature = "effects")]
 pub const FILTER_DROP_SHADOW: AotShaderEntry = AotShaderEntry {
     name: "filter_drop_shadow",
     wgsl_sha256: sha(b"b03f1f74d7cc2771bb8119dff1c2c393a827b8c046dc2540527deb94af9f413d"),
@@ -340,6 +343,7 @@ pub const FILTER_DROP_SHADOW: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `filter_scale`。
+#[cfg(any(feature = "effects", feature = "shadows"))]
 pub const FILTER_SCALE: AotShaderEntry = AotShaderEntry {
     name: "filter_scale",
     wgsl_sha256: sha(b"827183305559e5b36cab7803cbfaa787f08a37c24706fc10a5599b6a0814ae0e"),
@@ -409,6 +413,7 @@ pub const ISOLATION_BLEND: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `mask_affine_sample`。
+#[cfg(feature = "effects")]
 pub const MASK_AFFINE_SAMPLE: AotShaderEntry = AotShaderEntry {
     name: "mask_affine_sample",
     wgsl_sha256: sha(b"f711b93369bbaaeb16e02a797d5529d753e8fc807dc182dc0b8b690e72a28344"),
@@ -440,6 +445,7 @@ pub const MASK_AFFINE_SAMPLE: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `mask_apply`。
+#[cfg(feature = "effects")]
 pub const MASK_APPLY: AotShaderEntry = AotShaderEntry {
     name: "mask_apply",
     wgsl_sha256: sha(b"ffcb70c7c7656492e84c3b0b9523951e5d71b958f18055a9aa9e0fd8409bb652"),
@@ -471,6 +477,7 @@ pub const MASK_APPLY: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `mask_composite`。
+#[cfg(feature = "effects")]
 pub const MASK_COMPOSITE: AotShaderEntry = AotShaderEntry {
     name: "mask_composite",
     wgsl_sha256: sha(b"d075901f9c7741b695b27a4f63dc8986e7cae6296baad73abcbf41a01f47e1d2"),
@@ -502,6 +509,7 @@ pub const MASK_COMPOSITE: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `optical_material`。
+#[cfg(feature = "optical-material")]
 pub const OPTICAL_MATERIAL: AotShaderEntry = AotShaderEntry {
     name: "optical_material",
     wgsl_sha256: sha(b"dbb7f3e981b6c40d9b97d92b827eb3fa163bf63a1b777588d39f21cfe3a8ddb5"),
@@ -776,6 +784,7 @@ pub const SDF_QUAD_AFFINE: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `sdf_quad_dashed`。
+#[cfg(feature = "dashed-borders")]
 pub const SDF_QUAD_DASHED: AotShaderEntry = AotShaderEntry {
     name: "sdf_quad_dashed",
     wgsl_sha256: sha(b"d6ba341fe08f35f885f2680d75f62d5a4d1c75339a1a6182603b18678410cad2"),
@@ -807,7 +816,10 @@ pub const SDF_QUAD_DASHED: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `sdf_shadow_blur_gl10`。
-#[cfg(any(not(target_os = "windows"), feature = "shadow-blur-gl10"))]
+#[cfg(all(
+    feature = "shadows",
+    any(not(target_os = "windows"), feature = "shadow-blur-gl10")
+))]
 pub const SDF_SHADOW_BLUR_GL10: AotShaderEntry = AotShaderEntry {
     name: "sdf_shadow_blur_gl10",
     wgsl_sha256: sha(b"5608f51c1fefc81d29349312abf5300d529b90f75170784ac4c14800a5478fa3"),
@@ -840,6 +852,7 @@ pub const SDF_SHADOW_BLUR_GL10: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `sdf_shadow_blur_lut`。
+#[cfg(feature = "shadows")]
 pub const SDF_SHADOW_BLUR_LUT: AotShaderEntry = AotShaderEntry {
     name: "sdf_shadow_blur_lut",
     wgsl_sha256: sha(b"c829a00b1fe3b9722f06e2541a79df16233528d1cec4f591a794c4789051c73f"),
@@ -872,6 +885,7 @@ pub const SDF_SHADOW_BLUR_LUT: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `sdf_shadow_ring`。
+#[cfg(feature = "shadows")]
 pub const SDF_SHADOW_RING: AotShaderEntry = AotShaderEntry {
     name: "sdf_shadow_ring",
     wgsl_sha256: sha(b"713c3bd8c6ef4665d985c33e172a8cd68b427622e8991ffc22bd83b688981c6b"),
@@ -903,6 +917,7 @@ pub const SDF_SHADOW_RING: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `sdf_shadow_sharp_offset`。
+#[cfg(feature = "shadows")]
 pub const SDF_SHADOW_SHARP_OFFSET: AotShaderEntry = AotShaderEntry {
     name: "sdf_shadow_sharp_offset",
     wgsl_sha256: sha(b"5f52a33f7a9cbe057641ff0ab509398f009f17a24a82de9c53255631903c1ca4"),
@@ -967,6 +982,7 @@ pub const SDF_SPRITE: AotShaderEntry = AotShaderEntry {
 };
 
 /// 离线 AOT 着色器 `slug_text`。
+#[cfg(feature = "slug-text")]
 pub const SLUG_TEXT: AotShaderEntry = AotShaderEntry {
     name: "slug_text",
     wgsl_sha256: sha(b"8c90600275836c7d568b5478bad2d9237a1863442c37a364a9b67db9d578db7d"),
@@ -1068,14 +1084,22 @@ pub const ALL_SHADERS: &[&AotShaderEntry] = &[
     &CANVAS_CULL,
     &CLIP_MASK,
     &EARLY_Z_PREPASS,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     &FILTER_BLUR,
+    #[cfg(feature = "effects")]
     &FILTER_COLOR,
+    #[cfg(feature = "effects")]
     &FILTER_DROP_SHADOW,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     &FILTER_SCALE,
     &ISOLATION_BLEND,
+    #[cfg(feature = "effects")]
     &MASK_AFFINE_SAMPLE,
+    #[cfg(feature = "effects")]
     &MASK_APPLY,
+    #[cfg(feature = "effects")]
     &MASK_COMPOSITE,
+    #[cfg(feature = "optical-material")]
     &OPTICAL_MATERIAL,
     &OUTPUT_PASS,
     &SDF_CLEAR,
@@ -1084,13 +1108,21 @@ pub const ALL_SHADERS: &[&AotShaderEntry] = &[
     &SDF_LCD_TEXT,
     &SDF_QUAD,
     &SDF_QUAD_AFFINE,
+    #[cfg(feature = "dashed-borders")]
     &SDF_QUAD_DASHED,
-    #[cfg(any(not(target_os = "windows"), feature = "shadow-blur-gl10"))]
+    #[cfg(all(
+        feature = "shadows",
+        any(not(target_os = "windows"), feature = "shadow-blur-gl10")
+    ))]
     &SDF_SHADOW_BLUR_GL10,
+    #[cfg(feature = "shadows")]
     &SDF_SHADOW_BLUR_LUT,
+    #[cfg(feature = "shadows")]
     &SDF_SHADOW_RING,
+    #[cfg(feature = "shadows")]
     &SDF_SHADOW_SHARP_OFFSET,
     &SDF_SPRITE,
+    #[cfg(feature = "slug-text")]
     &SLUG_TEXT,
     &SPARSE_STRIPS_IMAGE,
     &SPARSE_STRIPS_MAIN,

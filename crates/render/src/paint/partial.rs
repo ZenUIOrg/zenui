@@ -20,7 +20,9 @@ use zenui_style::cascade::BlendModeVal;
 
 use crate::gpu::{RenderError, RenderPalette};
 use crate::layout::geometry::Rect;
-use crate::scene::{ClipId, Damage, DisplayPayload, EffectId, effective_paint_bounds};
+#[cfg(feature = "effects")]
+use crate::scene::ClipId;
+use crate::scene::{Damage, DisplayPayload, EffectId, effective_paint_bounds};
 
 use super::blend::ResolvedFilterSlot;
 use super::clip_stack::ActiveClipStack;
@@ -189,12 +191,15 @@ fn planned_encode_ops_with_damage(
     if can_try_partial
         && let Some(plan) = plan_partial_encode(frame, effective_damage, scale, phys_w, phys_h)
     {
+        #[cfg(feature = "effects")]
         let resolved_filters = crate::gpu::filter_graph::planned_resolved_filter_spans(
             frame,
             Some(&plan.active_filter_spans),
             scale,
             (phys_w, phys_h),
         );
+        #[cfg(not(feature = "effects"))]
+        let resolved_filters = HashSet::new();
         return (plan.planned_ops(frame, &resolved_filters), true);
     }
     let dl = &frame.display_list;
@@ -202,12 +207,15 @@ fn planned_encode_ops_with_damage(
     if dl.effect_spans.is_empty() {
         return (0, false);
     }
+    #[cfg(feature = "effects")]
     let resolved_filters = crate::gpu::filter_graph::planned_resolved_filter_spans(
         frame,
         None,
         scale,
         (phys_w, phys_h),
     );
+    #[cfg(not(feature = "effects"))]
+    let resolved_filters = HashSet::new();
     if dl.effect_spans.len() == 1 {
         let span = dl.effect_spans[0];
         let eff = pt.effects.get(span.effect_id);
@@ -601,6 +609,7 @@ pub(crate) fn encode_partial(
 /// 独立的 `push_layer`；仅无 GPU 图层的普通透传容器才会跨波次区间切分。
 /// `offscreen_root_clip_ignore` 与 `baked_effect_id` 由调用方显式指定（嵌套 Backdrop Root
 /// 忽略自身祖先裁剪并记为已烘焙，而隔离透传层继承外层 Backdrop Root 的裁剪边界）。
+#[cfg(feature = "effects")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_span_range(
     root_span_idx: u32,
@@ -683,6 +692,7 @@ pub(crate) fn encode_span_range(
     })
 }
 
+#[cfg(feature = "effects")]
 #[allow(clippy::too_many_arguments)]
 fn encode_span_body_range(
     span_idx: u32,

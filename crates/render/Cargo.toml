@@ -10,32 +10,65 @@ rust-version.workspace = true
 description = "Platform-neutral Taffy/Parley scene construction for ZenUI presentation snapshots"
 
 [features]
-default = ["system-fonts"]
+default = ["standard", "optical-material", "system-fonts"]
+# 最小内容预设：保留核心 SDF/Flex/Block 布局、纯色背景与实线边框、单色/LCD/COLR 文本、
+# 自定义 `IconRegistry`、Tier-1 矢量回退与普通不透明度隔离层；裁掉可选着色器族、Grid、渐变、
+# 阴影、滤镜/蒙版、动效、Slug 矢量文本、PNG 位图字形与内建 Lucide 图标表。
+minimal = []
+# 标准桌面应用预设：开启日常 UI 所需的全部 CSS/图形能力（不含光学材质与 ~3.65 MiB 复杂脚本词典）。
+standard = [
+    "css-grid",
+    "gradients",
+    "dashed-borders",
+    "motion",
+    "shadows",
+    "effects",
+    "css-attr",
+    "slug-text",
+    "bitmap-glyphs",
+    "builtin-icons",
+]
+# 完整内容预设：标准预设叠加现代光学材质与内置多语种/CJK 复杂脚本词典。
+full = ["standard", "optical-material", "complex-scripts"]
+
+# 原子内容能力开关（按需组合；其中 7 项 CSS 能力同步激活 `zenui-style/render-cap-*` 位集，
+# 由 Layer-1 编译期 `const` 断言与 Layer-2 场景构建期 O(1) 握手双层 fail-closed 守护）。
+css-grid = ["taffy/grid", "zenui-style/render-cap-css-grid"]
+gradients = ["zenui-style/render-cap-gradients"]
+dashed-borders = ["zenui-style/render-cap-dashed-borders"]
+motion = ["zenui-style/render-cap-motion"]
+shadows = ["zenui-style/render-cap-shadows"]
+effects = ["gradients", "zenui-style/render-cap-effects"]
+css-attr = ["zenui-style/render-cap-css-attr"]
+optical-material = []
+slug-text = []
+# CBDT/CBLC/sbix 位图字形以 PNG 存储；关闭时彻底移除 `png`/`fdeflate`/`flate2` 依赖树，
+# 位图字形按契约退化为单色轮廓或确定性替换标记。
+bitmap-glyphs = ["dep:png", "glifo/png"]
+builtin-icons = []
 # 启用阿拉伯/印度/东南亚与 CJK 词典分词及 ICU 正规化表（约 3.65 MiB）；默认关闭，
 # 仅在需要内置多语种词典分词或复杂脚本整形时按需开启（外部仍可经 `DictionaryProvider` 注入语料）。
 complex-scripts = ["parley/complex-scripts"]
 # 在 Windows D3D12 平台上额外嵌入纯 GL10 高斯模糊阴影回退着色器（约 43 KiB DXIL）；
 # D3D12 Tier-2 与 WARP 均保证支持 `R16Float` 3D Spandrel LUT，默认关闭以节省二进制体积，
 # 仅在执行 LUT↔GL10 像素等价测试或显式验证回退管线时开启。
-shadow-blur-gl10 = []
+shadow-blur-gl10 = ["shadows"]
 # 启用 parley/fontique 默认系统字体后端（Windows 下会静态链接 `dwrite.dll`）；
 # Windows 宿主 `zenui-windows` 可关闭本 feature 并注入动态按需 `LoadLibraryExW("dwrite.dll")` 提供器，
 # 让拉丁启动页零 `dwrite.dll` 导入，同时保留非拉丁/特殊字体族的完整系统回退能力。
 system-fonts = ["parley/system"]
 
 [dependencies]
-# CBDT/CBLC 位图字形以 PNG 存储；glifo 只有启用 `png` 才能解码，
-# 关闭时这些字形会退化为轮廓或被跳过。
-glifo = { workspace = true, features = ["png"] }
+glifo.workspace = true
 icu_properties.workspace = true
 parley.workspace = true
-png.workspace = true
+png = { workspace = true, optional = true }
 skrifa.workspace = true
 taffy.workspace = true
 vello_common.workspace = true
 zenui-gpu.workspace = true
 zenui-presentation.workspace = true
-zenui-style.workspace = true
+zenui-style = { workspace = true, features = ["enforce-render-caps"] }
 
 [target.'cfg(windows)'.dependencies]
 zenui-dx12.workspace = true

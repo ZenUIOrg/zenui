@@ -5,14 +5,16 @@
 //! 等比缩放并居中；描边宽度同样按设计坐标解释，绘制裁剪到内容盒加半个描边
 //! 宽度。方向性图标通过 Tailwind 4.3.5 的 `rtl:-scale-x-100` 水平翻转。
 //!
-//! 内建集合 [`BuiltinIcon`] 由 `data/lucide.tsv`（钉住官方 `lucide@0.474.0`）单源生成；
+//! 内建集合 `BuiltinIcon`（受 `builtin-icons` 特性门控）由 `data/lucide.tsv`（钉住官方 `lucide@0.474.0`）单源生成；
 //! 应用可以在 [`IconRegistry`] 中用稳定名称登记自定义路径（含 SVG 2 `d` 字符串）。
 //! 注册项优先于内建名称，因此同一个名称可以整体替换内建字形。场景在构建期解析名称，
 //! 未知名称是显式错误，不回退到占位图形。
 
+#[cfg(feature = "builtin-icons")]
 mod builtin;
 mod svg;
 
+#[cfg(feature = "builtin-icons")]
 pub use builtin::BuiltinIcon;
 pub use svg::SvgPathError;
 
@@ -354,7 +356,7 @@ impl IconShape {
 
 /// 自定义图标登记表；名称是稳定身份。
 ///
-/// 登记项优先于 [`BuiltinIcon`]：用同一个名称登记自定义字形会整体替换内建
+/// 登记项优先于内建 `BuiltinIcon`（受 `builtin-icons` 特性门控）：用同一个名称登记自定义字形会整体替换内建
 /// 字形。同一名称重复登记时后一次替换前一次，顺序不变。空名称不会被任何
 /// `icon` 元素选中，因为 `name` 属性必须是非空文本。
 ///
@@ -414,9 +416,16 @@ impl IconRegistry {
     /// 返回 `None` 表示名称既未登记也不是内建图标；调用方应把它报告为
     /// 未知图标，而不是回退到默认字形。
     pub fn resolve(&self, name: &str) -> Option<IconShape> {
-        self.get(name)
-            .cloned()
-            .or_else(|| BuiltinIcon::from_name(name).map(BuiltinIcon::shape))
+        #[cfg(feature = "builtin-icons")]
+        {
+            self.get(name)
+                .cloned()
+                .or_else(|| BuiltinIcon::from_name(name).map(BuiltinIcon::shape))
+        }
+        #[cfg(not(feature = "builtin-icons"))]
+        {
+            self.get(name).cloned()
+        }
     }
 
     /// 已登记的自定义图标名称，按登记顺序。

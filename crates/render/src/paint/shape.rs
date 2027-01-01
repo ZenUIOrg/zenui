@@ -1,9 +1,9 @@
 //! 圆角矩形几何原语：支持四角独立与椭圆半径、叠角等比缩减、
 //! 内盒半径扣减、阴影扩散半径调整与 `EvenOdd` 复合路径构造。
 
-use vello_common::kurbo::{
-    BezPath, PathEl, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape,
-};
+#[cfg(feature = "gradients")]
+use vello_common::kurbo::Point as KurboPoint;
+use vello_common::kurbo::{BezPath, PathEl, Rect as KurboRect, RoundedRect, Shape};
 use zenui_style::cascade::{CornerShapeVal, CornerShapes, LengthPercentage};
 
 use crate::scene::{PaintVisuals, ResolvedStyle};
@@ -389,6 +389,7 @@ pub(crate) fn inset_rect(
 }
 
 /// 用过 `(cx, cy)`、法向 `(nx, ny)` 的半平面裁剪凸多边形（`keep_pos = true` 保留点积 `>= 0` 一侧）。
+#[cfg(feature = "gradients")]
 pub(super) fn clip_poly_by_halfplane(
     poly: &[(f64, f64)],
     cx: f64,
@@ -425,6 +426,7 @@ pub(super) fn clip_poly_by_halfplane(
     out
 }
 
+#[cfg(feature = "gradients")]
 pub(super) fn poly_area_and_centroid(poly: &[(f64, f64)]) -> (f64, KurboPoint) {
     if poly.len() < 3 {
         return (0.0, KurboPoint::ZERO);
@@ -442,6 +444,7 @@ pub(super) fn poly_area_and_centroid(poly: &[(f64, f64)]) -> (f64, KurboPoint) {
     (0.5 * area2.abs(), KurboPoint::new(sx / n, sy / n))
 }
 
+#[cfg(feature = "gradients")]
 pub(super) fn poly_to_bezpath(poly: &[(f64, f64)]) -> BezPath {
     let mut path = BezPath::new();
     if let Some(&first) = poly.first() {
@@ -454,6 +457,7 @@ pub(super) fn poly_to_bezpath(poly: &[(f64, f64)]) -> BezPath {
     path
 }
 
+#[cfg(feature = "gradients")]
 pub(super) fn poly_bbox(poly: &[(f64, f64)]) -> KurboRect {
     let mut x0 = f64::INFINITY;
     let mut y0 = f64::INFINITY;
@@ -472,6 +476,7 @@ pub(super) fn poly_bbox(poly: &[(f64, f64)]) -> KurboRect {
     }
 }
 
+#[cfg(feature = "gradients")]
 pub(super) fn rect_corners(r: KurboRect) -> [(f64, f64); 4] {
     [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
 }

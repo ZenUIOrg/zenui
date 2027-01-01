@@ -616,11 +616,14 @@ fn d3d12_loads_all_28_aot_shaders_32_psos_and_rejects_bypass_signature() {
     for shader in aot_shaders::ALL_SHADERS {
         total_psos += verify_shader_psos(&device, &root_sig, &compute_root_sig, shader);
     }
-    let expected_psos = if aot_shaders::HAS_SHADOW_BLUR_GL10 {
-        32
-    } else {
-        31
-    };
+    let expected_psos = 15
+        + usize::from(cfg!(feature = "dashed-borders"))
+        + usize::from(cfg!(feature = "shadows")) * 3
+        + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)
+        + usize::from(cfg!(any(feature = "effects", feature = "shadows"))) * 2
+        + usize::from(cfg!(feature = "effects")) * 5
+        + usize::from(cfg!(feature = "optical-material")) * 4
+        + usize::from(cfg!(feature = "slug-text"));
     assert_eq!(
         total_psos,
         expected_psos,

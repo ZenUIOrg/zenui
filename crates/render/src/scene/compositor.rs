@@ -19,17 +19,18 @@
 use std::sync::{Arc, OnceLock};
 
 use zenui_presentation::NodeId;
+#[cfg(feature = "motion")]
 use zenui_style::cascade::animate::{
     CompiledKeyframeTimeline, all_animatable_standard_props, evaluate_keyframe_timeline_layer,
 };
+#[cfg(feature = "motion")]
 use zenui_style::cascade::motion_ir::{
     AnimationDirectionVal, AnimationFillModeVal, AnimationIterationCountVal, AnimationPlayStateVal,
     EasingFunction, MotionFloat, ResolvedAnimationLayer,
 };
-use zenui_style::cascade::{
-    BlendModeVal, ComputedStyle, FixedPercent, LengthPercentage, StandardProperty, Transform2dOp,
-    TransformBoxVal,
-};
+use zenui_style::cascade::{BlendModeVal, FixedPercent, LengthPercentage, TransformBoxVal};
+#[cfg(feature = "motion")]
+use zenui_style::cascade::{ComputedStyle, StandardProperty, Transform2dOp};
 
 use crate::gpu::sdf_atlas::can_rasterize_compositor_icon;
 use crate::gpu::sdf_foreground::resolve_icon_sprite_paint;
@@ -210,6 +211,7 @@ pub(super) struct CompositorSpinFact {
 /// 逐停点校验 `timing_override` 仅允许 `None` 或 `LINEAR`，并在所有停点及相邻区间中点
 /// 验证旋转角严格落在 `a0 + delta * p`（`|delta| == 360°`）且无非旋转变换，杜绝 `steps(...)`
 /// 或中间停点混叠误判。返回 `Some((start_deg_at_0, delta_deg))`，其余返回 `None`。
+#[cfg(feature = "motion")]
 pub(super) fn classify_linear_spin_timeline(
     timeline: &CompiledKeyframeTimeline,
     base: &ComputedStyle,
@@ -299,6 +301,7 @@ pub(super) fn classify_linear_spin_timeline(
     Some((a0 as f32, delta as f32))
 }
 
+#[cfg(feature = "motion")]
 fn extract_pure_rotation_deg(style: &ComputedStyle) -> Option<f64> {
     let Some(eff) = style.effects.as_deref() else {
         return Some(0.0);

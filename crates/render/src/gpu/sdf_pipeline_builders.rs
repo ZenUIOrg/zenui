@@ -14,6 +14,7 @@ use super::super::sdf_image::{
     create_sprite_pipeline_with_depth,
 };
 use super::super::sdf_quad_affine::create_affine_quad_pipeline_with_depth;
+#[cfg(feature = "slug-text")]
 use super::super::slug_text::create_slug_text_pipeline_with_depth;
 use super::{
     LayerBlitInstance, QuadInstance, QuadKind, SdfDrawRun, ShadowInstance, ShadowKind,
@@ -53,6 +54,7 @@ const QUAD_ATTRS: [VertexAttribute; 9] = [
     u32x4_attr(8),
 ];
 
+#[cfg(feature = "shadows")]
 const SHADOW_ATTRS: [VertexAttribute; 8] = [
     f32x4_attr(0),
     f32x4_attr(1),
@@ -89,11 +91,14 @@ pub(in crate::gpu) fn create_quad_pipeline_with_depth(
             "zenui sdf quad pipeline",
             &aot_shaders::SDF_QUAD,
         ),
+        #[cfg(feature = "dashed-borders")]
         QuadKind::Dashed => (
             "zenui sdf quad dashed shader",
             "zenui sdf quad dashed pipeline",
             &aot_shaders::SDF_QUAD_DASHED,
         ),
+        #[cfg(not(feature = "dashed-borders"))]
+        QuadKind::Dashed => unreachable!("dashed borders require `zenui-render/dashed-borders`"),
     };
     device
         .create_render_pipeline(&RenderPipelineDescriptor {
@@ -124,6 +129,7 @@ pub(in crate::gpu) fn create_quad_pipeline_with_depth(
         .expect("sdf quad pipeline")
 }
 
+#[cfg(feature = "shadows")]
 pub(in crate::gpu) fn create_shadow_pipeline_with_depth(
     device: &impl RenderDevice,
     vp_bgl: BindSlotLayoutId,
@@ -433,8 +439,10 @@ pub(in crate::gpu) enum SdfPipelineKind {
 pub(in crate::gpu) struct SdfPipelineBuildCtx {
     pub(in crate::gpu) vp_bgl: BindSlotLayoutId,
     pub(in crate::gpu) atlas_bgl: BindSlotLayoutId,
+    #[cfg_attr(not(feature = "slug-text"), allow(dead_code))]
     pub(in crate::gpu) slug_bgl: BindSlotLayoutId,
     pub(in crate::gpu) layer_bgl: BindSlotLayoutId,
+    #[cfg_attr(not(feature = "shadows"), allow(dead_code))]
     pub(in crate::gpu) spandrel_bgl: Option<BindSlotLayoutId>,
     pub(in crate::gpu) format: TextureFormat,
     pub(in crate::gpu) depth_stencil: Option<DepthStencilState>,
@@ -453,6 +461,7 @@ fn build_one_sdf_pipeline(
             QuadKind::Basic,
             ctx.depth_stencil,
         )),
+        #[cfg(feature = "dashed-borders")]
         SdfPipelineKind::QuadDashed => Some(create_quad_pipeline_with_depth(
             device,
             ctx.vp_bgl,
@@ -460,12 +469,15 @@ fn build_one_sdf_pipeline(
             QuadKind::Dashed,
             ctx.depth_stencil,
         )),
+        #[cfg(not(feature = "dashed-borders"))]
+        SdfPipelineKind::QuadDashed => None,
         SdfPipelineKind::AffineQuad => Some(create_affine_quad_pipeline_with_depth(
             device,
             ctx.vp_bgl,
             ctx.format,
             ctx.depth_stencil,
         )),
+        #[cfg(feature = "shadows")]
         SdfPipelineKind::ShadowRing => Some(create_shadow_pipeline_with_depth(
             device,
             ctx.vp_bgl,
@@ -474,6 +486,7 @@ fn build_one_sdf_pipeline(
             ShadowKind::Ring,
             ctx.depth_stencil,
         )),
+        #[cfg(feature = "shadows")]
         SdfPipelineKind::ShadowBlur => Some(create_shadow_pipeline_with_depth(
             device,
             ctx.vp_bgl,
@@ -482,6 +495,7 @@ fn build_one_sdf_pipeline(
             ShadowKind::Blur,
             ctx.depth_stencil,
         )),
+        #[cfg(feature = "shadows")]
         SdfPipelineKind::ShadowSharpOffset => Some(create_shadow_pipeline_with_depth(
             device,
             ctx.vp_bgl,
@@ -490,6 +504,10 @@ fn build_one_sdf_pipeline(
             ShadowKind::SharpOffset,
             ctx.depth_stencil,
         )),
+        #[cfg(not(feature = "shadows"))]
+        SdfPipelineKind::ShadowRing
+        | SdfPipelineKind::ShadowBlur
+        | SdfPipelineKind::ShadowSharpOffset => None,
         SdfPipelineKind::Sprite => Some(create_sprite_pipeline_with_depth(
             device,
             ctx.vp_bgl,
@@ -515,6 +533,7 @@ fn build_one_sdf_pipeline(
             ctx.format,
             ctx.depth_stencil,
         )),
+        #[cfg(feature = "slug-text")]
         SdfPipelineKind::Slug => Some(create_slug_text_pipeline_with_depth(
             device,
             ctx.vp_bgl,
@@ -522,6 +541,8 @@ fn build_one_sdf_pipeline(
             ctx.format,
             ctx.depth_stencil,
         )),
+        #[cfg(not(feature = "slug-text"))]
+        SdfPipelineKind::Slug => None,
         SdfPipelineKind::LayerBlit => Some(create_layer_blit_pipeline_with_depth(
             device,
             ctx.vp_bgl,

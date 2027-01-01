@@ -157,8 +157,8 @@ jobs:
           text = manifest.read_text()
           replacements = {
               'zenui = { path = "../../crates/zenui" }': f'zenui = {{ path = "{root}/crates/zenui" }}',
-              'zenui-windows = { path = "../../crates/windows" }': (
-                  f'zenui-windows = {{ path = "{root}/crates/windows" }}'
+              'zenui-windows = { path = "../../crates/windows", default-features = false }': (
+                  f'zenui-windows = {{ path = "{root}/crates/windows", default-features = false }}'
               ),
           }
           for old, new in replacements.items():
@@ -269,13 +269,23 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
-      - name: Test (default-off complex-scripts, dynamic-class & runtime-css)
+      - name: Test (default-off complex-scripts, dynamic-class, runtime-css & 3-preset fail-closed)
         run: |
           cargo check -p zenui-style --no-default-features --locked
           cargo test -p zenui-style --no-default-features --locked
+          cargo test -p zenui-style --no-default-features --features enforce-render-caps --lib --locked -- phase4a_tests
           cargo test -p zenui-style --all-features --locked
           cargo test -p zenui-css-ir -p zenui-css-value-parse -p zenui-css-parse -p zenui-css --locked
           cargo test -p zenui-render --test renderer_probes --test scene --locked
+          cargo test -p zenui-render --no-default-features --features minimal --test preset_fail_closed --locked
+          cargo test -p zenui-render --no-default-features --features motion --test preset_fail_closed --locked
+          cargo test -p zenui-render --no-default-features --features standard --test preset_fail_closed --locked
+          cargo test -p zenui-render --no-default-features --features full --test preset_fail_closed --locked
+          cargo test -p zenui-render --no-default-features --features minimal --lib --no-run --locked
+          cargo test -p zenui-render --no-default-features --features shadows --lib --no-run --locked
+          cargo test -p zenui-render --no-default-features --features effects --lib --no-run --locked
+          cargo test -p zenui-render --no-default-features --features motion --lib --no-run --locked
+          cargo test -p zenui-render --no-default-features --features css-grid --lib --no-run --locked
           cargo test -p zenui-runtime --lib --locked
 
   # Clippy 的平台无关 owner；Windows 的编译检查仍由 windows-lint 承担。
@@ -315,8 +325,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Clippy (zenui-style static default-off)
-        run: cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
+      - name: Clippy (zenui-style static default-off & zenui-render 3 presets)
+        run: |
+          cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features minimal --lib --test preset_fail_closed --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features standard --lib --test preset_fail_closed --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features full --lib --test preset_fail_closed --locked -- -D warnings
 
       - name: Clippy (xtask shaders)
         run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
@@ -530,8 +544,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Clippy (zenui-style static default-off)
-        run: cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
+      - name: Clippy (zenui-style static default-off & render/windows 3 presets)
+        run: |
+          cargo clippy -p zenui-style --no-default-features --all-targets --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features minimal --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features standard --locked -- -D warnings
+          cargo clippy -p zenui-render --no-default-features --features full --locked -- -D warnings
+          cargo clippy -p zenui-windows --no-default-features --features minimal --locked -- -D warnings
+          cargo clippy -p zenui-windows --no-default-features --features standard --locked -- -D warnings
+          cargo clippy -p zenui-windows --no-default-features --features full --locked -- -D warnings
 
       - name: Clippy (xtask shaders)
         run: cargo clippy -p xtask --features shaders --all-targets --locked -- -D warnings
@@ -662,8 +683,11 @@ jobs:
       - name: Template format
         run: cargo fmt --manifest-path templates/minimal-app/Cargo.toml --all -- --check
 
-      - name: Template clippy
-        run: cargo clippy --manifest-path templates/minimal-app/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - name: Template clippy (default + minimal + full presets)
+        run: |
+          cargo clippy --manifest-path templates/minimal-app/Cargo.toml --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path templates/minimal-app/Cargo.toml --no-default-features --features minimal --locked -- -D warnings
+          cargo clippy --manifest-path templates/minimal-app/Cargo.toml --no-default-features --features full --locked -- -D warnings
 
   windows-template-test:
     name: windows-template-test (windows-latest)
@@ -698,8 +722,10 @@ jobs:
           cache-on-failure: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Template test (drift + headless + hidden host)
-        run: cargo test --manifest-path templates/minimal-app/Cargo.toml --workspace --locked
+      - name: Template test (drift + headless + hidden host - standard & minimal presets)
+        run: |
+          cargo test --manifest-path templates/minimal-app/Cargo.toml --workspace --locked -- --test-threads=1
+          cargo test --manifest-path templates/minimal-app/Cargo.toml --no-default-features --features minimal --locked -- --test-threads=1
 
   # release 构建必须留下 GUI 子系统的 exe：双击时不附带控制台。
   # 字体与许可复制到 exe 旁的 assets/；哈希不符视为资产被替换。

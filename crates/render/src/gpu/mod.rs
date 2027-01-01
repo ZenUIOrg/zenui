@@ -7,7 +7,9 @@
 
 pub mod aot_shaders;
 mod atlas_pool;
+#[cfg(feature = "effects")]
 mod backdrop_graph;
+#[cfg(feature = "effects")]
 mod backdrop_plan;
 mod clip_chain;
 mod clip_mask;
@@ -15,16 +17,24 @@ mod color_glyph;
 mod context;
 mod early_z;
 mod external_surface;
+#[cfg(feature = "effects")]
 pub(crate) mod filter_graph;
+#[cfg(feature = "effects")]
 mod filter_pipeline;
+#[cfg(any(feature = "effects", feature = "shadows"))]
 mod filter_resources;
+#[cfg(feature = "effects")]
 mod filter_schedule;
+mod glyph_outline;
+mod half_float;
 pub mod infinite_canvas;
 mod isolation_layer;
+#[cfg(feature = "effects")]
 mod mask_pipeline;
 mod native_dispatch;
 mod native_paint_sink;
 mod native_vector_engine;
+#[cfg(feature = "optical-material")]
 mod optical_material;
 mod output_pass;
 mod palette;
@@ -39,7 +49,12 @@ mod sdf_opacity;
 mod sdf_pipeline;
 mod sdf_planner;
 mod sdf_quad_affine;
+#[cfg(feature = "slug-text")]
 mod slug_text;
+#[cfg(not(feature = "slug-text"))]
+#[path = "slug_text_stub.rs"]
+mod slug_text;
+#[cfg(feature = "shadows")]
 mod spandrel_lut;
 mod sparse_strips;
 #[cfg(not(windows))]
@@ -52,6 +67,7 @@ mod wgpu_recorder;
 pub use context::{GpuContext, ImageTextureStats, RenderError, RenderTargetConfig};
 pub use early_z::{EarlyZPolicy, EarlyZStats, MAX_EARLY_Z_OCCLUDERS, early_z_depth_for_rank};
 pub use external_surface::ExternalSurfaceDraw;
+#[cfg(feature = "optical-material")]
 pub use optical_material::{
     KawaseLevelPlan, MAX_KAWASE_LEVELS, OpticalMaterialSpec, PhaseLockedLevel,
     build_phase_locked_pyramid, kawase_level_plan, optical_safe_gutter_px,
@@ -134,10 +150,12 @@ pub struct GpuRenderer {
     /// 子管线与子绑定组均先于父视图、共享采样器与父布局销毁）。
     native_vector: Option<native_vector_engine::NativeVectorEngine>,
     /// 按需初始化的统一 WGSL 效果/滤镜后处理管线与离屏纹理池（无滤镜帧保持 `None`）。
+    #[cfg(feature = "effects")]
     filter_pipelines: Option<filter_pipeline::FilterPipelines>,
     /// 按需初始化的双轨宽色域/HDR/EDR/PQ 输出 Pass 管线池。
     output_pass: Option<output_pass::OutputPassPipeline>,
     /// 按需初始化的现代光学材质引擎（连续 Dual Kawase / Progressive Blur / Liquid Glass / Acrylic / Mica）。
+    #[cfg(feature = "optical-material")]
     optical_material: Option<optical_material::OpticalMaterialEngine>,
     /// 按需初始化的零拷贝外部表面注册表（声明在 `sdf_pipelines` 之前，先于父 `atlas_bgl` 销毁）。
     external_surfaces: Option<external_surface::ExternalSurfaceRegistry>,
@@ -187,8 +205,10 @@ impl GpuRenderer {
             epoch,
             images: sdf_image::ImageTextureCache::new(epoch),
             native_vector: None,
+            #[cfg(feature = "effects")]
             filter_pipelines: None,
             output_pass: None,
+            #[cfg(feature = "optical-material")]
             optical_material: None,
             external_surfaces: None,
             early_z: None,
@@ -237,6 +257,7 @@ impl GpuRenderer {
         {
             self.native_vector = None;
         }
+        #[cfg(feature = "effects")]
         if let Some(pipes) = self.filter_pipelines.as_mut()
             && pipes.format() != next_gpu_fmt
         {
@@ -245,6 +266,7 @@ impl GpuRenderer {
         if let Some(op) = self.output_pass.as_mut() {
             op.clear_ephemeral_bgs();
         }
+        #[cfg(feature = "optical-material")]
         if let Some(om) = self.optical_material.as_mut() {
             om.clear_ephemeral_bgs();
             if om.format() != next_gpu_fmt {
@@ -366,6 +388,7 @@ impl GpuRenderer {
         if let Some(op) = self.output_pass.as_mut() {
             op.clear_ephemeral_bgs();
         }
+        #[cfg(feature = "optical-material")]
         if let Some(om) = self.optical_material.as_mut() {
             om.clear_ephemeral_bgs();
         }
@@ -466,6 +489,7 @@ impl GpuRenderer {
     /// Liquid Glass / Acrylic / Mica），从只读 `backdrop_view` 的合法槽位 `backdrop_rect` 合成至 `dst_view`。
     ///
     /// 命令队列提交后须调用 [`Self::clear_post_ephemeral_bgs`] 复位帧内单调 Uniform 游标并释放瞬态资源。
+    #[cfg(feature = "optical-material")]
     #[allow(clippy::too_many_arguments)]
     pub fn encode_optical_material<R: CommandRecorder>(
         &mut self,
@@ -1001,6 +1025,7 @@ impl GpuRenderer {
         }
         let target_tex_size = (target_w, target_h);
         let palette = frame.palette;
+        #[cfg(feature = "effects")]
         let gpu_fmt = self.config.gpu_format();
         self.sync_image_textures(frame)?;
         let device_max = self
@@ -1032,6 +1057,7 @@ impl GpuRenderer {
 
         let mut glyph_fallbacks = 0_u64;
         let mut tile_budget = crate::paint::MAX_FRAME_BG_TILES;
+        #[cfg(feature = "effects")]
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
@@ -1065,6 +1091,7 @@ impl GpuRenderer {
             return Ok(stats);
         }
 
+        #[cfg(feature = "effects")]
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
             let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
             let native = self.native_vector.as_mut().expect("native vector ready");
@@ -1092,6 +1119,8 @@ impl GpuRenderer {
             }
             HashMap::new()
         };
+        #[cfg(not(feature = "effects"))]
+        let resolved_filters = HashMap::new();
 
         let (ops_encoded, _, _) = self.execute_hybrid_target(
             frame,
@@ -1187,6 +1216,7 @@ impl GpuRenderer {
             if let Some(nv) = self.native_vector.as_mut() {
                 nv.note_idle_frame();
             }
+            #[cfg(feature = "effects")]
             if let Some(pipes) = self.filter_pipelines.as_mut() {
                 pipes.note_idle_frame();
             }
@@ -1203,11 +1233,15 @@ impl GpuRenderer {
 
         // `Tier-1S` 0-LSB 整数物理像素滚动解耦：须前帧持久目标与当前帧均严格停留在纯 Tier-0 SDF，
         // 满足全套门禁后经非自别名暂存纹理搬移存活像素，仅重绘新暴露边缘条带与滚动条轨道。
+        #[cfg(feature = "effects")]
+        let has_effects = filter_graph::frame_has_active_backdrops(frame)
+            || filter_graph::frame_has_active_filters(frame);
+        #[cfg(not(feature = "effects"))]
+        let has_effects = false;
         let tier1s_plan = if can_try_partial
             && persistent.last_frame_was_pure_sdf()
             && !had_uncommitted_dirty
-            && !filter_graph::frame_has_active_backdrops(frame)
-            && !filter_graph::frame_has_active_filters(frame)
+            && !has_effects
             && persistent.texture_id().is_some()
         {
             scroll_blit::try_plan_tier1s_scroll_blit(
@@ -1301,6 +1335,7 @@ impl GpuRenderer {
         };
 
         if let Some(plan) = partial_plan {
+            #[cfg(feature = "effects")]
             let resolved_filters = if !plan.active_filter_spans.is_empty() {
                 let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
                 let native = self.native_vector.as_mut().expect("native vector ready");
@@ -1328,6 +1363,8 @@ impl GpuRenderer {
                 }
                 HashMap::new()
             };
+            #[cfg(not(feature = "effects"))]
+            let resolved_filters = HashMap::new();
 
             let clear_rects = scroll_blit::plan_clear_rects(&plan);
             let encoded_phys_rects: Vec<RectU32> = clear_rects
@@ -1368,6 +1405,7 @@ impl GpuRenderer {
             u32::from(self.config.width),
             u32::from(self.config.height),
         )];
+        #[cfg(feature = "effects")]
         if filter_graph::frame_has_active_backdrops(frame) {
             self.reset_last_sdf_stats();
             self.sdf_opacity.note_idle_frame();
@@ -1403,6 +1441,7 @@ impl GpuRenderer {
             return Ok(stats);
         }
 
+        #[cfg(feature = "effects")]
         let resolved_filters = if filter_graph::frame_has_active_filters(frame) {
             let (sprite_pipe, atlas_bgl) = self.ensure_native_vector_engine(gpu_fmt);
             let native = self.native_vector.as_mut().expect("native vector ready");
@@ -1430,6 +1469,8 @@ impl GpuRenderer {
             }
             HashMap::new()
         };
+        #[cfg(not(feature = "effects"))]
+        let resolved_filters = HashMap::new();
 
         let (ops_encoded, full_pure, _) = self.execute_hybrid_target(
             frame,

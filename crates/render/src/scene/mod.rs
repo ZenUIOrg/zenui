@@ -37,9 +37,20 @@ mod interaction;
 mod layout;
 mod layout_overlay;
 mod motion;
+#[cfg(feature = "motion")]
 mod motion_engine;
+#[cfg(feature = "motion")]
 mod motion_pass;
+#[cfg(feature = "motion")]
 mod motion_presence;
+#[cfg(not(feature = "motion"))]
+mod motion_stub;
+#[cfg(not(feature = "motion"))]
+use motion_stub as motion_engine;
+#[cfg(not(feature = "motion"))]
+use motion_stub as motion_pass;
+#[cfg(not(feature = "motion"))]
+use motion_stub as motion_presence;
 mod motion_transform;
 mod native_visual_plan;
 mod overlay;
@@ -89,9 +100,11 @@ pub(crate) use paint_record::{
 };
 pub(crate) use paint_visuals::{DynamicColorOverride, IconPaint, PaintVisuals};
 pub use placement::{AnchorAlign, AnchorSide, PhysicalAlign, PhysicalSide};
+#[cfg(feature = "effects")]
+pub(crate) use property_tree::MaskEffectData;
 pub(crate) use property_tree::{
-    ClipId, ClipShape, ClipTree, EffectGroupKey, EffectId, MaskEffectData, PropertyTrees,
-    TransformId, TransformTree,
+    ClipId, ClipShape, ClipTree, EffectGroupKey, EffectId, PropertyTrees, TransformId,
+    TransformTree,
 };
 pub(crate) use pseudo::{PaintKey, PlaceholderVisual, SelectionVisual};
 pub use pseudo::{PseudoSceneElement, PseudoSlot};

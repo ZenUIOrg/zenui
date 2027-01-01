@@ -75,6 +75,7 @@ fn classify_uncached(font: &FontData) -> ColorGlyphFormat {
 
 /// 位图字形在当前字号下的绘制方式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "bitmap-glyphs"), allow(dead_code))]
 pub(crate) enum BitmapGlyphKind {
     /// PNG 位图；glifo 经字形图集解码并缓存。
     Png,
@@ -132,7 +133,10 @@ impl<'a> ColorGlyphCapabilities<'a> {
             .bitmap_strikes()
             .glyph_for_size(Size::new(self.size), GlyphId::new(glyph_id))?;
         Some(match glyph.data {
+            #[cfg(feature = "bitmap-glyphs")]
             BitmapData::Png(_) => BitmapGlyphKind::Png,
+            #[cfg(not(feature = "bitmap-glyphs"))]
+            BitmapData::Png(_) => BitmapGlyphKind::Unsupported,
             BitmapData::Bgra(_) | BitmapData::Mask(_) => BitmapGlyphKind::Unsupported,
         })
     }

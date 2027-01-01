@@ -2,14 +2,13 @@
 
 use vello_common::geometry::RectU16;
 use vello_common::kurbo::{Affine, Rect as KurboRect};
-use vello_common::peniko::{
-    BlendMode, Compose, ImageQuality, Mix,
-    color::{AlphaColor, Srgb},
-};
+#[cfg(feature = "gradients")]
+use vello_common::peniko::color::{AlphaColor, Srgb};
+use vello_common::peniko::{BlendMode, Compose, ImageQuality, Mix};
 use zenui_gpu::TextureViewId;
-use zenui_style::cascade::{
-    BackgroundBoxVal, BackgroundSizeLayer, BlendModeVal, LengthPercentageOrAuto,
-};
+use zenui_style::cascade::{BackgroundBoxVal, BlendModeVal};
+#[cfg(feature = "gradients")]
+use zenui_style::cascade::{BackgroundSizeLayer, LengthPercentageOrAuto};
 
 use super::shape::{CornerRadii, build_rounded_rect_path, inset_rect};
 use super::{PaintSink, color};
@@ -53,6 +52,7 @@ pub(crate) const fn blend_mode_to_vello(mode: BlendModeVal) -> Option<BlendMode>
 /// 在提交滤镜前统一夹紧 `std_deviation` 可防止超大合法 CSS `blur` 触发 `IntermediateTextureError::TooLarge`
 /// 或过度膨胀常驻显存。
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "shadows"), allow(dead_code))]
 pub(super) struct FilterBlurCtx {
     pub(super) max_filter_w: u32,
     pub(super) max_filter_h: u32,
@@ -93,6 +93,7 @@ impl FilterBlurCtx {
     }
 
     /// 变换矩阵双轴缩放均为零或非有限时返回 `true`（此时源几何本身已退化为零面积，不应绘制）。
+    #[cfg(feature = "shadows")]
     pub(super) fn is_degenerate(self) -> bool {
         let [a, b, c, d] = self.transform_coeffs;
         let sx = (a.abs() + c.abs()) * self.window_scale;
@@ -102,6 +103,7 @@ impl FilterBlurCtx {
 }
 
 /// 将请求的高斯标准差夹紧到当前每轴中间纹理尺寸预算内；若源几何或变换退化/无剩余滤镜预算则返回 `0.0`。
+#[cfg(feature = "shadows")]
 pub(super) fn clamp_filter_blur_sigma(
     ctx: FilterBlurCtx,
     requested_sigma: f32,
@@ -266,6 +268,7 @@ pub(super) fn push_bg_box_clip(
     n
 }
 
+#[cfg(feature = "gradients")]
 pub(super) fn scale_alpha(c: AlphaColor<Srgb>, factor: f32) -> AlphaColor<Srgb> {
     if (factor - 1.0).abs() <= 1e-4 {
         return c;
@@ -278,6 +281,7 @@ pub(super) fn scale_alpha(c: AlphaColor<Srgb>, factor: f32) -> AlphaColor<Srgb> 
     ])
 }
 
+#[cfg(feature = "gradients")]
 pub(super) fn resolve_tile_size(origin: KurboRect, size: BackgroundSizeLayer) -> (f64, f64) {
     let w = origin.width();
     let h = origin.height();

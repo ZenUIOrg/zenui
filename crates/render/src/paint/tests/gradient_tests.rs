@@ -1,4 +1,5 @@
 use super::*;
+use crate::paint::MAX_FRAME_BG_TILES;
 use zenui_style::cascade::{BackgroundSizeLayer, LengthPercentageOrAuto};
 
 #[test]

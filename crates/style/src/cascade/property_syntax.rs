@@ -7,10 +7,20 @@
 
 #[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::at_rule::PropertyRule;
-use zenui_css_value_parse::lexer::{CssToken, SpannedToken, tokenize};
-use zenui_css_value_parse::property_syntax::{
-    CssSyntaxDef, parse_syntax_string, parse_syntax_tokens,
-};
+#[cfg(any(
+    not(feature = "enforce-render-caps"),
+    feature = "render-cap-css-attr",
+    feature = "runtime-css"
+))]
+use zenui_css_value_parse::lexer::SpannedToken;
+use zenui_css_value_parse::lexer::{CssToken, tokenize};
+#[cfg(any(
+    not(feature = "enforce-render-caps"),
+    feature = "render-cap-css-attr",
+    feature = "runtime-css"
+))]
+use zenui_css_value_parse::property_syntax::parse_syntax_tokens;
+use zenui_css_value_parse::property_syntax::{CssSyntaxDef, parse_syntax_string};
 use zenui_css_value_parse::value::{
     CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value,
 };
@@ -112,6 +122,11 @@ pub(crate) fn parse_public_property_syntax(raw: &str) -> Option<PropertySyntax> 
 }
 
 /// 从 `attr(... type(<syntax>))` 的已词法化记号流解析受允许的语法定义（禁止 `<url>`；`type(*)` 返回 `Some(None)`）。
+#[cfg(any(
+    not(feature = "enforce-render-caps"),
+    feature = "render-cap-css-attr",
+    feature = "runtime-css"
+))]
 pub(crate) fn parse_attr_type_syntax_tokens(
     tokens: &[SpannedToken],
 ) -> Option<Option<PropertySyntax>> {
@@ -753,6 +768,11 @@ fn matches_syntax_component_ref(
 }
 
 /// 零克隆校验运行期自定义属性值是否匹配 [`PropertySyntax`]（迭代遍历 `Union`、单次词法化 `raw` 并按内置组合位掩码去重）。
+#[cfg(any(
+    not(feature = "enforce-render-caps"),
+    feature = "render-cap-css-attr",
+    feature = "runtime-css"
+))]
 pub(crate) fn matches_public_syntax_runtime(
     syntax: &PropertySyntax,
     val: &CssValue,

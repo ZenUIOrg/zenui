@@ -90,11 +90,14 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 
 #[test]
 fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
-    let expected_shaders = if aot_shaders::HAS_SHADOW_BLUR_GL10 {
-        aot_shaders::TOTAL_CATALOG_SHADERS
-    } else {
-        aot_shaders::TOTAL_CATALOG_SHADERS - 1
-    };
+    let expected_shaders = 14
+        + usize::from(cfg!(feature = "dashed-borders"))
+        + usize::from(cfg!(feature = "shadows")) * 3
+        + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)
+        + usize::from(cfg!(any(feature = "effects", feature = "shadows"))) * 2
+        + usize::from(cfg!(feature = "effects")) * 5
+        + usize::from(cfg!(feature = "optical-material"))
+        + usize::from(cfg!(feature = "slug-text"));
     assert_eq!(
         aot_shaders::ALL_SHADERS.len(),
         expected_shaders,
@@ -255,20 +258,32 @@ fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         );
     }
 
-    let expected_dxil = if aot_shaders::HAS_SHADOW_BLUR_GL10 {
-        58
-    } else {
-        56
-    };
+    let expected_dxil = 27
+        + usize::from(cfg!(feature = "dashed-borders")) * 2
+        + usize::from(cfg!(feature = "shadows")) * 6
+        + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10) * 2
+        + usize::from(cfg!(any(feature = "effects", feature = "shadows"))) * 4
+        + usize::from(cfg!(feature = "effects")) * 10
+        + usize::from(cfg!(feature = "optical-material")) * 5
+        + usize::from(cfg!(feature = "slug-text")) * 2;
     assert_eq!(
         total_dxil,
         expected_dxil,
         "expected {expected_dxil} embedded VS+FS+CS DXIL entries (has_gl10={})",
         aot_shaders::HAS_SHADOW_BLUR_GL10
     );
+    let min_sampler_heaps = if cfg!(all(
+        feature = "effects",
+        feature = "shadows",
+        feature = "optical-material"
+    )) {
+        10
+    } else {
+        5
+    };
     assert!(
-        total_sampler_heaps >= 10,
-        "expected >= 10 PSV0 nagaSamplerHeap[2048] references across sampled shaders, got {total_sampler_heaps}"
+        total_sampler_heaps >= min_sampler_heaps,
+        "expected >= {min_sampler_heaps} PSV0 nagaSamplerHeap[2048] references across sampled shaders, got {total_sampler_heaps}"
     );
     assert!(
         total_raw_srvs >= 7,

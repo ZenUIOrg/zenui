@@ -975,3 +975,100 @@ fn modal_literal_is_validated_at_compile_time_and_style_prop_blocks_smuggling() 
         "{smuggled}"
     );
 }
+
+#[test]
+fn layer1_assert_target_caps_emitted_for_app_root_and_skipped_for_library_root() {
+    use zenui_style::cascade::CapabilityFlags;
+
+    // 1. 零能力位静态样式不发射 `assert_target_caps`。
+    let minimal = expand(quote! { <view class="flex p-4 gap-2 rounded-md" /> })
+        .expect("minimal class expands");
+    assert!(
+        !minimal.to_string().contains("assert_target_caps"),
+        "zero-cap class must not emit assert_target_caps: {minimal}"
+    );
+
+    // 2. 应用根下 `class`、`style="..."`、`style:*="literal"`、动态后的字面 `style:*`、`recipe!` 与 `css!`
+    //    均发射精确的 Layer-1 编译期 `const` 能力断言。
+    let grid_class = expand(quote! { <view class="grid grid-cols-2" /> }).expect("grid class");
+    let grid_bits = CapabilityFlags::CSS_GRID.bits();
+    assert!(
+        grid_class
+            .to_string()
+            .contains(&format!("assert_target_caps :: < {grid_bits}u32 >")),
+        "grid class must emit CSS_GRID const assert: {grid_class}"
+    );
+
+    let shadow_style =
+        expand(quote! { <view style="box-shadow: 0 2px 4px black" /> }).expect("shadow style");
+    let shadow_bits = CapabilityFlags::SHADOWS.bits();
+    assert!(
+        shadow_style
+            .to_string()
+            .contains(&format!("assert_target_caps :: < {shadow_bits}u32 >")),
+        "raw style must emit SHADOWS const assert: {shadow_style}"
+    );
+
+    let literal_prop = expand(quote! { <view style:filter="blur(4px)" /> }).expect("filter prop");
+    let effects_bits = CapabilityFlags::EFFECTS.bits();
+    assert!(
+        literal_prop
+            .to_string()
+            .contains(&format!("assert_target_caps :: < {effects_bits}u32 >")),
+        "literal style:* must emit EFFECTS const assert: {literal_prop}"
+    );
+
+    let trailing_prop =
+        expand(quote! { <view style:opacity={sig} style:box-shadow="0 1px 2px black" /> })
+            .expect("trailing literal style:*");
+    assert!(
+        trailing_prop
+            .to_string()
+            .contains(&format!("assert_target_caps :: < {shadow_bits}u32 >")),
+        "trailing literal style:* after dynamic style:* must still emit SHADOWS const assert: {trailing_prop}"
+    );
+
+    let recipe_out = expand_recipe(quote! { "shadow-sm transition-opacity" }).expect("recipe!");
+    let recipe_bits = CapabilityFlags::SHADOWS
+        .union(CapabilityFlags::MOTION)
+        .bits();
+    assert!(
+        recipe_out
+            .to_string()
+            .contains(&format!("assert_target_caps :: < {recipe_bits}u32 >")),
+        "recipe! must emit combined SHADOWS|MOTION const assert: {recipe_out}"
+    );
+
+    let comp_css = expand_component(
+        quote! {},
+        quote! {
+            fn GridCard() -> MountResult<MountPlan> {
+                css! { .card { display: grid; } }
+                view! { <view class="card" /> }
+            }
+        },
+    )
+    .expect("component css!");
+    assert!(
+        comp_css
+            .to_string()
+            .contains(&format!("assert_target_caps :: < {grid_bits}u32 >")),
+        "#[component] css! must emit CSS_GRID const assert: {comp_css}"
+    );
+
+    // 3. 内部库根 `::zenui_runtime` 跳过 Layer-1 断言，避免未挂载的库组件阻断 `minimal` 应用编译。
+    let lib_recipe =
+        expand_recipe(quote! { root = ::zenui_runtime; "shadow-sm transition-opacity" })
+            .expect("library recipe!");
+    assert!(
+        !lib_recipe.to_string().contains("assert_target_caps"),
+        "library root ::zenui_runtime must skip Layer-1 assert_target_caps: {lib_recipe}"
+    );
+
+    let lib_view = expand(quote! { root = ::zenui_runtime; <view class="grid shadow-md" /> })
+        .expect("library view!");
+    assert!(
+        !lib_view.to_string().contains("assert_target_caps"),
+        "library root view! must skip Layer-1 assert_target_caps: {lib_view}"
+    );
+}

@@ -15,7 +15,7 @@ use zenui_style::cascade::BorderStyleVal;
 use crate::gpu::{RenderPalette, resolve_color};
 use crate::scene::{PaintVisuals, ResolvedStyle, Visual};
 
-use super::gradient_build::SUBPIXEL_REPEAT_THRESHOLD;
+use super::scale::SUBPIXEL_REPEAT_THRESHOLD;
 use super::shape::{CornerRadii, append_path, build_rounded_rect_path, inset_rect};
 use super::sink::PaintSink;
 use super::{PaintScale, color};

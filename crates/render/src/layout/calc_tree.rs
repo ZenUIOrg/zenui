@@ -12,22 +12,28 @@ use std::ptr;
 use taffy::compute::BlockContext;
 use taffy::geometry::Size;
 use taffy::prelude::{
-    AvailableSpace, Dimension, Display, GridTemplateComponent, Layout, LengthPercentage,
-    LengthPercentageAuto, MaxTrackSizingFunction, MinTrackSizingFunction, NodeId, Style,
-    TrackSizingFunction,
+    AvailableSpace, Dimension, Display, Layout, LengthPercentage, LengthPercentageAuto, NodeId,
+    Style,
+};
+#[cfg(feature = "css-grid")]
+use taffy::prelude::{
+    GridTemplateComponent, MaxTrackSizingFunction, MinTrackSizingFunction, TrackSizingFunction,
 };
 use taffy::style::{ContainingBlockClaims, CoreStyle, Direction as TaffyDirection};
+#[cfg(feature = "css-grid")]
+use taffy::tree::LayoutGridContainer;
 use taffy::tree::traits::CacheTree;
 use taffy::tree::{
     Cache, ClearState, DetailedLayoutInfo, LayoutBlockContainer, LayoutContainingBlock,
-    LayoutFlexboxContainer, LayoutGridContainer, LayoutPartialTree, OofPositioningArea, RoundTree,
-    TaffyError, TaffyResult, TraversePartialTree, TraverseTree,
+    LayoutFlexboxContainer, LayoutPartialTree, OofPositioningArea, RoundTree, TaffyError,
+    TaffyResult, TraversePartialTree, TraverseTree,
 };
+#[cfg(feature = "css-grid")]
+use taffy::{DetailedGridInfo, compute_grid_layout};
 use taffy::{
-    DetailedGridInfo, LayoutInput, LayoutOutput, RequestedAxis, RunMode, compute_block_layout,
-    compute_cached_layout, compute_flexbox_layout, compute_grid_layout, compute_hidden_layout,
-    compute_leaf_layout, compute_oof_layout, compute_oof_layout_for_area, compute_root_layout,
-    round_layout,
+    LayoutInput, LayoutOutput, RequestedAxis, RunMode, compute_block_layout, compute_cached_layout,
+    compute_flexbox_layout, compute_hidden_layout, compute_leaf_layout, compute_oof_layout,
+    compute_oof_layout_for_area, compute_root_layout, round_layout,
 };
 use zenui_style::cascade::{ContainFlags, FixedPercent, FixedPx, MathLengthId};
 
@@ -305,6 +311,7 @@ impl CalcArena {
         }
     }
 
+    #[cfg(feature = "css-grid")]
     fn remap_track(&self, new_arena: &mut CalcArena, track: &mut TrackSizingFunction) {
         let min_raw = track.min.into_raw();
         if min_raw.is_plain_calc() {
@@ -349,26 +356,29 @@ impl CalcArena {
         self.remap_lp(new_arena, &mut style.gap.width);
         self.remap_lp(new_arena, &mut style.gap.height);
         self.remap_dim(new_arena, &mut style.flex_basis);
-        for comp in style
-            .grid_template_rows
-            .iter_mut()
-            .chain(style.grid_template_columns.iter_mut())
+        #[cfg(feature = "css-grid")]
         {
-            match comp {
-                GridTemplateComponent::Single(track) => self.remap_track(new_arena, track),
-                GridTemplateComponent::Repeat(rep) => {
-                    for track in &mut rep.tracks {
-                        self.remap_track(new_arena, track);
+            for comp in style
+                .grid_template_rows
+                .iter_mut()
+                .chain(style.grid_template_columns.iter_mut())
+            {
+                match comp {
+                    GridTemplateComponent::Single(track) => self.remap_track(new_arena, track),
+                    GridTemplateComponent::Repeat(rep) => {
+                        for track in &mut rep.tracks {
+                            self.remap_track(new_arena, track);
+                        }
                     }
                 }
             }
-        }
-        for track in style
-            .grid_auto_rows
-            .iter_mut()
-            .chain(style.grid_auto_columns.iter_mut())
-        {
-            self.remap_track(new_arena, track);
+            for track in style
+                .grid_auto_rows
+                .iter_mut()
+                .chain(style.grid_auto_columns.iter_mut())
+            {
+                self.remap_track(new_arena, track);
+            }
         }
     }
 }
@@ -643,10 +653,13 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     fn refresh_ordered_children(&mut self, parent_idx: usize) -> bool {
+        #[cfg(feature = "css-grid")]
         let reorderable = matches!(
             self.slots[parent_idx].style.display,
             Display::Flex | Display::Grid
         );
+        #[cfg(not(feature = "css-grid"))]
+        let reorderable = matches!(self.slots[parent_idx].style.display, Display::Flex);
         let next = if reorderable {
             reorder_in_flow_slots(&self.slots[parent_idx].children, |child| {
                 self.in_flow_order_of_id(child)
@@ -887,6 +900,7 @@ impl<NodeContext> CalcTaffyTree<NodeContext> {
     }
 
     /// 读取当前托管 `node` 的包含块（与 [`Self::hoisted_children`] 互为双射）。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(crate) fn hoisted_by(&self, node: NodeId) -> Option<NodeId> {
         let idx = self.slot_index(node)?;
         self.slots[idx].hoisted_by
@@ -1136,6 +1150,7 @@ impl<NodeContext> CalcTaffyView<'_, '_, NodeContext> {
             Display::Block => compute_block_layout(self, node_id, inputs, block_ctx),
             Display::FlowRoot => compute_block_layout(self, node_id, inputs, None),
             Display::Flex => compute_flexbox_layout(self, node_id, inputs),
+            #[cfg(feature = "css-grid")]
             Display::Grid => compute_grid_layout(self, node_id, inputs),
             Display::None => LayoutOutput::HIDDEN,
         };
@@ -1590,6 +1605,7 @@ impl<NodeContext> LayoutFlexboxContainer for CalcTaffyView<'_, '_, NodeContext> 
     }
 }
 
+#[cfg(feature = "css-grid")]
 impl<NodeContext> LayoutGridContainer for CalcTaffyView<'_, '_, NodeContext> {
     type GridContainerStyle<'a>
         = NodeStyleRef<'a>

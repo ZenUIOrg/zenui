@@ -13,27 +13,34 @@
 //!   或覆写既有偏移，与单提交多 `RenderPass` 无缝契合。
 
 use vello_common::peniko::{BlendMode as PenikoBlendMode, Compose, Mix};
+#[cfg(any(feature = "effects", feature = "shadows"))]
+use zenui_gpu::{AddressMode, FilterMode, SamplerDescriptor, SamplerId};
 use zenui_gpu::{
-    AddressMode, BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId,
-    BindSlotResource, BindingSlotKind, BlendComponent, BlendFactor, BlendMode, BlendOperation,
-    BlendState, BufferDescriptor, BufferId, BufferUsages, ClearColor, ColorAttachment,
-    ColorTargetState, ColorWrites, CommandRecorder, Extent3d, FilterMode, LoadOp, Origin3d,
-    PrimitiveTopology, RectU32, RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor,
-    RenderPipelineId, SamplerDescriptor, SamplerId, ShaderModuleDescriptor, ShaderSourcePayload,
-    ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry, StoreOp, TargetOpacityClass,
-    TextureCopyOrigin, TextureDescriptor, TextureFormat, TextureId, TextureUsages, TextureViewId,
-    TransientResourceRole,
+    BindGroupDescriptor, BindGroupId, BindSlotEntry, BindSlotLayoutId, BindSlotResource,
+    BindingSlotKind, BlendComponent, BlendFactor, BlendMode, BlendOperation, BlendState,
+    BufferDescriptor, BufferId, BufferUsages, ClearColor, ColorAttachment, ColorTargetState,
+    ColorWrites, CommandRecorder, Extent3d, LoadOp, Origin3d, PrimitiveTopology, RectU32,
+    RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineId,
+    ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor,
+    StaticBindSlotEntry, StoreOp, TargetOpacityClass, TextureCopyOrigin, TextureDescriptor,
+    TextureFormat, TextureId, TextureUsages, TextureViewId, TransientResourceRole,
 };
 
 use super::PlatformDevice;
-use super::aot_shaders::{self, AotShaderEntry};
+use super::aot_shaders;
+#[cfg(any(feature = "effects", feature = "shadows"))]
+use super::aot_shaders::AotShaderEntry;
 use super::clip_mask::DummyWhiteMask;
-use super::filter_pipeline::{AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, UniformStaging};
+#[cfg(any(feature = "effects", feature = "shadows"))]
+use super::filter_resources::{AtlasSlot, DIRECT_BLUR_MAX_SIGMA, EdgeMode, UniformStaging};
 
 const ISO_BLEND_UBO_SIZE: u64 = 96;
+#[cfg(any(feature = "effects", feature = "shadows"))]
 const BLUR_UBO_SIZE: u64 = 288;
+#[cfg(any(feature = "effects", feature = "shadows"))]
 const SCALE_UBO_SIZE: u64 = 80;
 const IDLE_RECLAIM_FRAMES: u32 = 60;
+#[cfg(any(feature = "effects", feature = "shadows"))]
 const MAX_BLUR_PYRAMID_LEVELS: usize = 6;
 
 /// 单个隔离图层合成至父目标时选用的精确执行策略。
@@ -230,11 +237,17 @@ pub(crate) struct IsolationLayerEngine {
     hw_src_over_pipeline: Option<RenderPipelineId>,
     hw_unorm_plus_pipeline: Option<RenderPipelineId>,
     // 槽位安全硬件双线性高斯模糊（与 `filter_pipeline.rs` 共用单源 WGSL 与核权重算法）。
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_sampler: Option<SamplerId>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_ubo_bgl: Option<BindSlotLayoutId>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     scale_ubo_bgl: Option<BindSlotLayoutId>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_tex_bgl: Option<BindSlotLayoutId>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_pipeline: Option<RenderPipelineId>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     scale_pipeline: Option<RenderPipelineId>,
     // 录制前定容单调动态偏移 Uniform 缓冲（杜绝录制期重分配或覆盖前序 Pass 偏移）。
     ubo_align: u64,
@@ -243,11 +256,17 @@ pub(crate) struct IsolationLayerEngine {
     iso_ubo_bg: Option<BindGroupId>,
     iso_ubo_staging: Vec<u8>,
     iso_ubo_uploaded_len: usize,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_ubo_buffer: Option<BufferId>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_ubo_cap: u64,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_ubo_bg: Option<BindGroupId>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     scale_ubo_bg: Option<BindGroupId>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_staging: UniformStaging,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_ubo_uploaded_len: usize,
     // 帧内临时绑定组、溢块退役动态 UBO 与因帧内扩容退役的纹理（提交前保活、下帧初或析构时先毁绑定组再释底层资源）。
     ephemeral_bgs: Vec<BindGroupId>,
@@ -256,7 +275,9 @@ pub(crate) struct IsolationLayerEngine {
     // 任意深度离屏图层纹理池 + 乒乓快照 + 高斯模糊暂存。
     layer_pool: Vec<PooledIsoTex>,
     snapshot_tex: Option<PooledIsoTex>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_scratch_a: Option<PooledIsoTex>,
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     blur_scratch_b: Option<PooledIsoTex>,
     dummy_white: DummyWhiteMask,
     idle_frames: u32,
@@ -269,35 +290,47 @@ impl Drop for IsolationLayerEngine {
             self.snapshot_blend_pipeline,
             self.hw_src_over_pipeline,
             self.hw_unorm_plus_pipeline,
-            self.blur_pipeline,
-            self.scale_pipeline,
         ]
         .into_iter()
         .flatten()
         {
             self.device.destroy_render_pipeline(p);
         }
-        for bg in [self.iso_ubo_bg, self.blur_ubo_bg, self.scale_ubo_bg]
+        #[cfg(any(feature = "effects", feature = "shadows"))]
+        for p in [self.blur_pipeline, self.scale_pipeline]
             .into_iter()
             .flatten()
         {
+            self.device.destroy_render_pipeline(p);
+        }
+        if let Some(bg) = self.iso_ubo_bg {
             self.device.destroy_bind_group(bg);
         }
-        for buf in [self.iso_ubo_buffer, self.blur_ubo_buffer]
-            .into_iter()
-            .flatten()
-        {
+        #[cfg(any(feature = "effects", feature = "shadows"))]
+        for bg in [self.blur_ubo_bg, self.scale_ubo_bg].into_iter().flatten() {
+            self.device.destroy_bind_group(bg);
+        }
+        if let Some(buf) = self.iso_ubo_buffer {
             self.device.destroy_buffer(buf);
         }
+        #[cfg(any(feature = "effects", feature = "shadows"))]
+        if let Some(buf) = self.blur_ubo_buffer {
+            self.device.destroy_buffer(buf);
+        }
+        #[cfg(any(feature = "effects", feature = "shadows"))]
         if let Some(s) = self.blur_sampler.take() {
             self.device.destroy_sampler(s);
         }
         self.layer_pool.clear();
         self.snapshot_tex = None;
-        self.blur_scratch_a = None;
-        self.blur_scratch_b = None;
+        #[cfg(any(feature = "effects", feature = "shadows"))]
+        {
+            self.blur_scratch_a = None;
+            self.blur_scratch_b = None;
+        }
         self.device.destroy_bind_slot_layout(self.iso_ubo_bgl);
         self.device.destroy_bind_slot_layout(self.iso_tex_bgl);
+        #[cfg(any(feature = "effects", feature = "shadows"))]
         for bgl in [self.blur_ubo_bgl, self.scale_ubo_bgl, self.blur_tex_bgl]
             .into_iter()
             .flatten()
@@ -357,11 +390,17 @@ impl IsolationLayerEngine {
             snapshot_blend_pipeline: None,
             hw_src_over_pipeline: None,
             hw_unorm_plus_pipeline: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_sampler: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_ubo_bgl: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             scale_ubo_bgl: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_tex_bgl: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_pipeline: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             scale_pipeline: None,
             ubo_align: u64::from(min_align),
             iso_ubo_buffer: None,
@@ -369,18 +408,26 @@ impl IsolationLayerEngine {
             iso_ubo_bg: None,
             iso_ubo_staging: Vec::with_capacity(1024),
             iso_ubo_uploaded_len: 0,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_ubo_buffer: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_ubo_cap: 0,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_ubo_bg: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             scale_ubo_bg: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_staging: UniformStaging::new(min_align),
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_ubo_uploaded_len: 0,
             ephemeral_bgs: Vec::new(),
             retired_ubo_chunks: Vec::new(),
             retired_textures: Vec::new(),
             layer_pool: Vec::new(),
             snapshot_tex: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_scratch_a: None,
+            #[cfg(any(feature = "effects", feature = "shadows"))]
             blur_scratch_b: None,
             dummy_white: DummyWhiteMask::new(device),
             idle_frames: 0,
@@ -407,23 +454,29 @@ impl IsolationLayerEngine {
         self.clear_ephemeral_bgs();
         self.iso_ubo_staging.clear();
         self.iso_ubo_uploaded_len = 0;
-        self.blur_staging.clear();
-        self.blur_ubo_uploaded_len = 0;
+        #[cfg(any(feature = "effects", feature = "shadows"))]
+        {
+            self.blur_staging.clear();
+            self.blur_ubo_uploaded_len = 0;
+        }
     }
 
     pub(crate) fn note_idle_frame(&mut self) {
         self.begin_frame();
-        if !self.layer_pool.is_empty()
-            || self.snapshot_tex.is_some()
-            || self.blur_scratch_a.is_some()
-            || self.blur_scratch_b.is_some()
-        {
+        #[cfg(any(feature = "effects", feature = "shadows"))]
+        let has_blur_scratch = self.blur_scratch_a.is_some() || self.blur_scratch_b.is_some();
+        #[cfg(not(any(feature = "effects", feature = "shadows")))]
+        let has_blur_scratch = false;
+        if !self.layer_pool.is_empty() || self.snapshot_tex.is_some() || has_blur_scratch {
             self.idle_frames = self.idle_frames.saturating_add(1);
             if self.idle_frames >= IDLE_RECLAIM_FRAMES {
                 self.layer_pool.clear();
                 self.snapshot_tex = None;
-                self.blur_scratch_a = None;
-                self.blur_scratch_b = None;
+                #[cfg(any(feature = "effects", feature = "shadows"))]
+                {
+                    self.blur_scratch_a = None;
+                    self.blur_scratch_b = None;
+                }
                 self.idle_frames = 0;
             }
         }
@@ -483,6 +536,9 @@ impl IsolationLayerEngine {
             }
         }
 
+        #[cfg(not(any(feature = "effects", feature = "shadows")))]
+        let _ = add_blur_passes;
+        #[cfg(any(feature = "effects", feature = "shadows"))]
         if add_blur_passes > 0 {
             self.ensure_blur_pipelines();
             let stride = BLUR_UBO_SIZE.next_multiple_of(self.ubo_align);
@@ -581,16 +637,19 @@ impl IsolationLayerEngine {
                 .expect("iso blend ubo upload");
             self.iso_ubo_uploaded_len = self.iso_ubo_staging.len();
         }
-        let blur_bytes = self.blur_staging.as_bytes();
-        if self.blur_ubo_uploaded_len < blur_bytes.len()
-            && let Some(buf) = self.blur_ubo_buffer
+        #[cfg(any(feature = "effects", feature = "shadows"))]
         {
-            debug_assert!((blur_bytes.len() as u64) <= self.blur_ubo_cap);
-            let slice = &blur_bytes[self.blur_ubo_uploaded_len..];
-            self.device
-                .write_buffer(buf, self.blur_ubo_uploaded_len as u64, slice)
-                .expect("iso blur ubo upload");
-            self.blur_ubo_uploaded_len = blur_bytes.len();
+            let blur_bytes = self.blur_staging.as_bytes();
+            if self.blur_ubo_uploaded_len < blur_bytes.len()
+                && let Some(buf) = self.blur_ubo_buffer
+            {
+                debug_assert!((blur_bytes.len() as u64) <= self.blur_ubo_cap);
+                let slice = &blur_bytes[self.blur_ubo_uploaded_len..];
+                self.device
+                    .write_buffer(buf, self.blur_ubo_uploaded_len as u64, slice)
+                    .expect("iso blur ubo upload");
+                self.blur_ubo_uploaded_len = blur_bytes.len();
+            }
         }
     }
 
@@ -760,6 +819,7 @@ impl IsolationLayerEngine {
         })
     }
 
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     fn ensure_blur_pipelines(&mut self) {
         if self.blur_pipeline.is_some() {
             return;
@@ -1124,6 +1184,7 @@ impl IsolationLayerEngine {
     }
 
     /// 计算单次分离高斯模糊（含必要时的 2× 降采样金字塔）所需的最大滤镜 Pass 数量，供录制前定容预留 UBO。
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     pub(crate) fn estimate_blur_passes(sigma_x: f32, sigma_y: f32) -> usize {
         let sx = if sigma_x.is_finite() && sigma_x > 0.05 {
             sigma_x
@@ -1148,8 +1209,14 @@ impl IsolationLayerEngine {
         levels * 2 + 2
     }
 
+    #[cfg(not(any(feature = "effects", feature = "shadows")))]
+    pub(crate) fn estimate_blur_passes(_sigma_x: f32, _sigma_y: f32) -> usize {
+        0
+    }
+
     /// 对位于 `src_view` 内 `[1..1+content_w, 1..1+content_h]`（四周已带 1px 零值 gutter）的离屏层执行
     /// 槽位安全硬件双线性可分离高斯模糊，并将结果写回 `src_view` 的 `[1..1+content_w, 1..1+content_h]`。
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_gaussian_blur_in_place(
         &mut self,
@@ -1367,6 +1434,21 @@ impl IsolationLayerEngine {
         }
     }
 
+    #[cfg(not(any(feature = "effects", feature = "shadows")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_gaussian_blur_in_place(
+        &mut self,
+        _recorder: &mut impl CommandRecorder,
+        _layer_view: TextureViewId,
+        _layer_tex_size: (u32, u32),
+        _content_w: u32,
+        _content_h: u32,
+        _sigma_x: f32,
+        _sigma_y: f32,
+    ) {
+    }
+
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     #[allow(clippy::too_many_arguments)]
     fn encode_single_blur_pass(
         &mut self,
@@ -1408,6 +1490,7 @@ impl IsolationLayerEngine {
         recorder.end_render_pass();
     }
 
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     #[allow(clippy::too_many_arguments)]
     fn encode_single_scale_pass(
         &mut self,
@@ -1445,6 +1528,7 @@ impl IsolationLayerEngine {
         recorder.end_render_pass();
     }
 
+    #[cfg(any(feature = "effects", feature = "shadows"))]
     fn create_blur_tex_bg(&mut self, src_view: TextureViewId) -> BindGroupId {
         let bg = self
             .device

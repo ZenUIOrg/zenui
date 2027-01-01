@@ -224,9 +224,11 @@ pub(super) fn plan_hybrid_frame(
     if dl.effect_spans.is_empty() || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    if pt.effects.get(EffectId::ROOT).subtree_has_blend
-        || super::filter_graph::frame_has_active_backdrops(frame)
-    {
+    #[cfg(feature = "effects")]
+    let has_backdrops = super::filter_graph::frame_has_active_backdrops(frame);
+    #[cfg(not(feature = "effects"))]
+    let has_backdrops = false;
+    if pt.effects.get(EffectId::ROOT).subtree_has_blend || has_backdrops {
         scratch.cached_meta = None;
         return None;
     }
@@ -282,6 +284,7 @@ pub(super) fn plan_hybrid_frame(
     let inv_w = 64.0 / phys_w;
     let inv_h = 64.0 / phys_h;
 
+    #[cfg(feature = "effects")]
     let filter_tree = if super::filter_graph::frame_has_active_filters(frame) {
         Some(super::filter_graph::build_span_tree_and_bounds(frame))
     } else {
@@ -299,10 +302,27 @@ pub(super) fn plan_hybrid_frame(
         }
         None
     };
+    #[cfg(feature = "effects")]
     let (child_spans_slice, span_output_bounds): (&[Vec<u32>], Option<&[Rect]>) = match &filter_tree
     {
         Some(tree) => (&tree.child_spans, Some(tree.span_output_bounds.as_slice())),
         None => (&scratch.child_spans[..dl.effect_spans.len()], None),
+    };
+    #[cfg(not(feature = "effects"))]
+    let (child_spans_slice, span_output_bounds): (&[Vec<u32>], Option<&[Rect]>) = {
+        let span_count = dl.effect_spans.len();
+        if scratch.child_spans.len() < span_count {
+            scratch.child_spans.resize_with(span_count, Vec::new);
+        }
+        for v in &mut scratch.child_spans[..span_count] {
+            v.clear();
+        }
+        for (idx, span) in dl.effect_spans.iter().enumerate() {
+            if let Some(parent) = span.parent_span {
+                scratch.child_spans[parent as usize].push(idx as u32);
+            }
+        }
+        (&scratch.child_spans[..span_count], None)
     };
 
     opacity_scratch.begin_plan();
@@ -898,10 +918,8 @@ fn collect_ops_in_span(span_idx: u32, ancestor_forces_vello: bool, ctx: &mut Col
             let raw_out = ctx
                 .span_output_bounds
                 .and_then(|v| v.get(span_idx as usize).copied())
-                .map_or(span.world_bounds, |out| {
-                    super::filter_graph::union_rect_pub(span.world_bounds, out)
-                });
-            let clipped_world = super::filter_graph::intersect_rect(raw_out, clip_node.world_aabb);
+                .map_or(span.world_bounds, |out| rect_union(span.world_bounds, out));
+            let clipped_world = rect_intersect(raw_out, clip_node.world_aabb);
             let b = if clipped_world.width > 0.0 && clipped_world.height > 0.0 {
                 intersect_rect4(
                     [
@@ -1491,6 +1509,30 @@ pub(super) fn union_rect4(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         a[2].max(b[2]),
         a[3].max(b[3]),
     ]
+}
+
+#[inline]
+fn rect_union(a: Rect, b: Rect) -> Rect {
+    if b.width <= 0.0 || b.height <= 0.0 {
+        return a;
+    }
+    if a.width <= 0.0 || a.height <= 0.0 {
+        return b;
+    }
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = a.right().max(b.right());
+    let y1 = a.bottom().max(b.bottom());
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+#[inline]
+fn rect_intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
 #[cfg(test)]

@@ -40,7 +40,6 @@ use super::sink::PaintSink;
 use super::{color, push_self_overflow_clip, with_opacity};
 
 /// 单帧所有背景图层共享的最大 tile 绘制预算，防止多层小尺寸 2D 渐变放大为帧级 CPU/GPU DoS。
-pub(crate) const MAX_FRAME_BG_TILES: usize = 65_536;
 pub(super) const MAX_LAYER_BG_TILES: usize = 16_384;
 pub(super) const MAX_REPEAT_TILES_PER_AXIS: i64 = 4096;
 

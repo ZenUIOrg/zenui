@@ -72,6 +72,135 @@ impl CapabilityFlags {
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
+
+    /// 返回 `self` 中缺失于 `available` 的首个可选能力的可读名称与对应 Cargo feature 名（供 Layer-1/Layer-2 单源诊断）。
+    #[must_use]
+    pub const fn first_missing_feature(
+        self,
+        available: Self,
+    ) -> Option<(&'static str, &'static str)> {
+        let missing = self.0 & !available.0;
+        if missing == 0 {
+            return None;
+        }
+        if (missing & Self::CSS_GRID.0) != 0 {
+            return Some(("CSS Grid layout", "css-grid"));
+        }
+        if (missing & Self::GRADIENTS.0) != 0 {
+            return Some(("CSS gradients", "gradients"));
+        }
+        if (missing & Self::DASHED_BORDERS.0) != 0 {
+            return Some(("dashed/dotted/double borders", "dashed-borders"));
+        }
+        if (missing & Self::MOTION.0) != 0 {
+            return Some(("CSS transitions, animations and @keyframes", "motion"));
+        }
+        if (missing & Self::SHADOWS.0) != 0 {
+            return Some(("box-shadow / text-shadow", "shadows"));
+        }
+        if (missing & Self::EFFECTS.0) != 0 {
+            return Some((
+                "filters, backdrop-filter, blend modes, clip-path and masks",
+                "effects",
+            ));
+        }
+        if (missing & Self::CSS_ATTR.0) != 0 {
+            return Some(("CSS Values 5 attr()", "css-attr"));
+        }
+        Some(("unknown render capability", "full"))
+    }
+}
+
+const _: () = assert!(CapabilityFlags::ALL_KNOWN_MASK < u8::MAX as u32);
+
+/// 当前目标依赖图中是否启用了由 `zenui-render` 激活的 Layer-1 编译期渲染能力断言。
+pub const ENFORCE_RENDER_CAPS: bool = cfg!(feature = "enforce-render-caps");
+
+/// 当前目标渲染器已编译开启的可选渲染能力位掩码。
+///
+/// 当 `enforce-render-caps` 关闭（例如未链接 `zenui-render` 的纯无头 `zenui-style` / `zenui` 测试或工具）时，
+/// 视为允许全部已知 `CURRENT` 能力位；当 `zenui-render` 进入依赖图并启用 `enforce-render-caps` 时，
+/// 精确反映渲染器实际编入的 `render-cap-*` 位集。
+pub const COMPILED_RENDER_CAPS: CapabilityFlags = {
+    if !ENFORCE_RENDER_CAPS {
+        CapabilityFlags(CapabilityFlags::ALL_KNOWN_MASK)
+    } else {
+        let mut bits = 0u32;
+        if cfg!(feature = "render-cap-css-grid") {
+            bits |= CapabilityFlags::CSS_GRID.0;
+        }
+        if cfg!(feature = "render-cap-gradients") {
+            bits |= CapabilityFlags::GRADIENTS.0;
+        }
+        if cfg!(feature = "render-cap-dashed-borders") {
+            bits |= CapabilityFlags::DASHED_BORDERS.0;
+        }
+        if cfg!(feature = "render-cap-motion") {
+            bits |= CapabilityFlags::MOTION.0;
+        }
+        if cfg!(feature = "render-cap-shadows") {
+            bits |= CapabilityFlags::SHADOWS.0;
+        }
+        if cfg!(feature = "render-cap-effects") {
+            bits |= CapabilityFlags::EFFECTS.0;
+        }
+        if cfg!(feature = "render-cap-css-attr") {
+            bits |= CapabilityFlags::CSS_ATTR.0;
+        }
+        CapabilityFlags(bits)
+    }
+};
+
+/// Layer-1 编译期目标渲染能力 `const` 断言（由 `zenui-macro` 在应用 crate 展开处发射）。
+///
+/// 当目标依赖图包含 `zenui-render`（`enforce-render-caps` 为真）且静态样式引用了未编入的能力位时，
+/// 在编译期以明确指出缺失 Cargo feature 的 `const` panic 立即 fail-closed。
+#[doc(hidden)]
+pub const fn assert_target_caps<const REQUIRED: u32>() {
+    if !ENFORCE_RENDER_CAPS {
+        return;
+    }
+    let missing = REQUIRED & !COMPILED_RENDER_CAPS.0;
+    if missing != 0 {
+        if (missing & CapabilityFlags::CSS_GRID.0) != 0 {
+            panic!(
+                "ZenUI style requires `css-grid` render capability; enable `css-grid` (or `standard`/`full` preset) on `zenui-windows` / `zenui-render`"
+            );
+        }
+        if (missing & CapabilityFlags::GRADIENTS.0) != 0 {
+            panic!(
+                "ZenUI style requires `gradients` render capability; enable `gradients` (or `standard`/`full` preset) on `zenui-windows` / `zenui-render`"
+            );
+        }
+        if (missing & CapabilityFlags::DASHED_BORDERS.0) != 0 {
+            panic!(
+                "ZenUI style requires `dashed-borders` render capability; enable `dashed-borders` (or `standard`/`full` preset) on `zenui-windows` / `zenui-render`"
+            );
+        }
+        if (missing & CapabilityFlags::MOTION.0) != 0 {
+            panic!(
+                "ZenUI style requires `motion` render capability; enable `motion` (or `standard`/`full` preset) on `zenui-windows` / `zenui-render`"
+            );
+        }
+        if (missing & CapabilityFlags::SHADOWS.0) != 0 {
+            panic!(
+                "ZenUI style requires `shadows` render capability; enable `shadows` (or `standard`/`full` preset) on `zenui-windows` / `zenui-render`"
+            );
+        }
+        if (missing & CapabilityFlags::EFFECTS.0) != 0 {
+            panic!(
+                "ZenUI style requires `effects` render capability; enable `effects` (or `standard`/`full` preset) on `zenui-windows` / `zenui-render`"
+            );
+        }
+        if (missing & CapabilityFlags::CSS_ATTR.0) != 0 {
+            panic!(
+                "ZenUI style requires `css-attr` render capability; enable `css-attr` (or `standard`/`full` preset) on `zenui-windows` / `zenui-render`"
+            );
+        }
+        panic!(
+            "ZenUI style requires an unknown render capability bit; enable `full` preset on `zenui-windows` / `zenui-render`"
+        );
+    }
 }
 
 enum SliceFrame<'a> {

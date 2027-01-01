@@ -493,6 +493,7 @@ impl NativeVectorEngine {
     }
 
     /// 单提交离屏/作用域分派统一入口：自动选择空清屏、无层内联单 Pass 或任意深度隔离层路径。
+    #[cfg(feature = "effects")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_plan_onto_target<R: CommandRecorder>(
         &mut self,

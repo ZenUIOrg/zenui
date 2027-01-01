@@ -1,7 +1,7 @@
 //! CSS Masking 1 蒙版图层离屏光栅化（与 [`super::gradient`] 单源共用渐变求值、Oklab/Oklch 插值、
 //! `size`/`position`/`repeat` 瓦片布局与帧级瓦片预算）。
 
-use vello_common::kurbo::{Affine, Point as KurboPoint, Rect as KurboRect};
+use vello_common::kurbo::{Affine, Rect as KurboRect};
 use zenui_style::cascade::{
     BackgroundBoxVal, BackgroundImageLayer, BackgroundRepeatAxis, BackgroundRepeatLayer,
     MaskBoxVal, MaskClipVal,
@@ -15,36 +15,7 @@ use super::gradient::paint_tiled_image_layer;
 use super::gradient_build::build_gradient_paint;
 use super::shape::build_rounded_rect_path;
 use super::sink::{PaintExternalImage, PaintSink, PaintTextureRegion};
-use super::{logical_rect, world_physical_transform};
-
-/// 将离屏 slot 矩形经 `item_transform.inverse()` 映射回元素本地空间，用于避免渐变瓦片被视口提前裁掉。
-pub(super) fn inverse_map_rect_affine(
-    item_transform: Affine,
-    rect: KurboRect,
-) -> Option<KurboRect> {
-    let inv = item_transform.inverse();
-    if !inv.is_finite() {
-        return None;
-    }
-    let corners = [
-        inv * KurboPoint::new(rect.x0, rect.y0),
-        inv * KurboPoint::new(rect.x1, rect.y0),
-        inv * KurboPoint::new(rect.x0, rect.y1),
-        inv * KurboPoint::new(rect.x1, rect.y1),
-    ];
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for p in corners {
-        x0 = x0.min(p.x);
-        y0 = y0.min(p.y);
-        x1 = x1.max(p.x);
-        y1 = y1.max(p.y);
-    }
-    (x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
-        .then(|| KurboRect::new(x0, y0, x1, y1))
-}
+use super::{inverse_map_rect_affine, logical_rect, world_physical_transform};
 
 const fn mask_box_to_bg_box(b: MaskBoxVal) -> BackgroundBoxVal {
     match b {

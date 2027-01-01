@@ -1,8 +1,4 @@
-use std::collections::HashMap;
-
-use super::super::sdf_atlas::SdfMaskAtlas;
 use super::super::sdf_backdrop::rounded_rect_contains;
-use super::super::sdf_opacity::SdfOpacityScratch;
 use super::super::sdf_pipeline::{QuadKind, SdfDrawRun, ShadowKind};
 use super::*;
 
@@ -163,11 +159,15 @@ fn rounded_rect_contains_handles_concentric_contained_and_crossing_cases() {
     ));
 }
 
+#[cfg(all(feature = "motion", feature = "builtin-icons"))]
 #[test]
 fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
+    use super::super::sdf_atlas::SdfMaskAtlas;
+    use super::super::sdf_opacity::SdfOpacityScratch;
     use crate::layout::geometry::Viewport;
     use crate::paint::{PaintCache, plan_partial_encode};
     use crate::scene::{InteractionPaths, Scene, SceneCache, SceneEnv};
+    use std::collections::HashMap;
     use std::time::Duration;
     use zenui_presentation::{
         Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement,
@@ -381,11 +381,15 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
     }
 }
 
+#[cfg(all(feature = "motion", feature = "gradients", feature = "shadows"))]
 #[test]
 fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid_cell_boundary() {
+    use super::super::sdf_atlas::SdfMaskAtlas;
+    use super::super::sdf_opacity::SdfOpacityScratch;
     use crate::layout::geometry::Viewport;
     use crate::paint::{PaintCache, plan_partial_encode};
     use crate::scene::{InteractionPaths, Scene, SceneCache, SceneEnv};
+    use std::collections::HashMap;
     use std::time::Duration;
     use zenui_presentation::{
         Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement,

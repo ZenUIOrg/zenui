@@ -723,6 +723,11 @@ pub(crate) fn unscale_px_tokens(input: &str, text_scale: f64) -> String {
 
 /// 在字节预算内将文本转义为 CSS 双引号字符串字面量；超限时在分配前/分配中立即返回 `None`，
 /// 防止超大属性值或控制字符 6× 膨胀在触发 `MAX_VAR_EXPANDED_BYTES` 之前造成堆内存放大。
+#[cfg(any(
+    not(feature = "enforce-render-caps"),
+    feature = "render-cap-css-attr",
+    feature = "runtime-css"
+))]
 pub(crate) fn try_escape_css_string_literal_bounded(s: &str, max_bytes: usize) -> Option<String> {
     use std::fmt::Write as _;
     if s.len().saturating_add(2) > max_bytes {

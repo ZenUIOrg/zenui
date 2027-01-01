@@ -23,14 +23,43 @@ thread_local! {
     static MACRO_DESIGN_SYSTEM: RefCell<DesignSystem> = RefCell::new(DesignSystem::zenui());
 }
 
-/// 将编译期已校验的 `InlineDecl` 切片构造为类型化静态 IR（`StaticInlineDecls`）并展开为零解析 `OnceLock` 懒水合表达式。
+/// 判断宏展开根路径是否指向应用侧 facade（非 `::zenui_runtime` 内部库根）。
+///
+/// 内部组件库（`zenui-shadcn` / `zenui-ui` / `zenui-behavior`）使用 `root = ::zenui_runtime`，
+/// 跳过 Layer-1 `const` 断言以免未挂载库组件阻断 `minimal` 应用编译；实际挂载时仍由 `zenui-render`
+/// Layer-2 O(1) 握手强制 fail-closed。
+pub(crate) fn is_app_macro_root(root: &syn::Path) -> bool {
+    !root
+        .segments
+        .last()
+        .is_some_and(|seg| seg.ident == "zenui_runtime")
+}
+
+/// 为应用 crate 静态样式生成 Layer-1 编译期 `const` 渲染能力断言。
+pub(crate) fn emit_target_caps_assert(
+    root: &syn::Path,
+    required_caps: u32,
+    span: Span,
+) -> TokenStream {
+    if required_caps == 0 || !is_app_macro_root(root) {
+        return TokenStream::new();
+    }
+    quote_spanned! {span=>
+        const _: () = #root::style::cascade::assert_target_caps::<#required_caps>();
+    }
+}
+
+/// 将编译期已校验的 `InlineDecl` 切片构造为类型化静态 IR（`StaticInlineDecls`）并展开为零解析 `OnceLock` 懒水合表达式，
+/// 同时返回所需可选渲染能力位掩码。
 pub(crate) fn emit_inline_decls_blob(
     parsed: &[InlineDecl],
     root: &syn::Path,
     span: Span,
-) -> TokenStream {
+) -> (TokenStream, u32) {
     let owned =
         build_static_inline(parsed).expect("CURRENT InlineDecls must lower into StaticInlineDecls");
+    let required_caps = owned.required_caps();
+    let cap_assert = emit_target_caps_assert(root, required_caps, span);
     #[cfg(test)]
     crate::tests::record_emitted_inline(
         owned
@@ -41,8 +70,9 @@ pub(crate) fn emit_inline_decls_blob(
         .to_rust_expr()
         .parse()
         .expect("valid StaticInlineDecls Rust tokens");
-    quote_spanned! {span=>
+    let expr = quote_spanned! {span=>
         {
+            #cap_assert
             use #root::style::cascade::static_ir as __z;
             static __ZENUI_INLINE_STYLE: ::std::sync::OnceLock<
                 ::std::boxed::Box<[#root::style::cascade::InlineDecl]>,
@@ -53,7 +83,8 @@ pub(crate) fn emit_inline_decls_blob(
                 &__ZENUI_STATIC_INLINE,
             )
         }
-    }
+    };
+    (expr, required_caps)
 }
 
 /// 原始 `style="..."` 的展开结果（校验后的 `StaticInlineDecls` 静态 IR 零解析水合构造表达式）。
@@ -71,7 +102,7 @@ pub(crate) fn lower_raw_style(
     };
     let parsed = InlineDecl::parse_css(&text, CapabilityMatrix::CURRENT)
         .map_err(|err| syn::Error::new_spanned(expr, format!("invalid inline `style`: {err}")))?;
-    Ok(emit_inline_decls_blob(&parsed, root, expr.span()))
+    Ok(emit_inline_decls_blob(&parsed, root, expr.span()).0)
 }
 
 /// 开放 `data:<suffix>` 属性的展开结果，映射为 `"data-<suffix>"`。
@@ -174,6 +205,7 @@ pub(crate) fn lower_tailwind_class_sheet(
         .map_err(|err| syn::Error::new(span, format!("invalid lowered class sheet: {err}")))?;
     let owned = build_static_sheet(&stripped)
         .map_err(|err| syn::Error::new(span, format!("invalid lowered class sheet: {err}")))?;
+    let cap_assert = emit_target_caps_assert(root, owned.required_caps(), span);
     #[cfg(test)]
     crate::tests::record_emitted_sheet(
         owned
@@ -186,6 +218,7 @@ pub(crate) fn lower_tailwind_class_sheet(
         .expect("valid StaticSheet Rust tokens");
     let sheet_expr = quote! {
         {
+            #cap_assert
             use #root::style::cascade::static_ir as __z;
             static __ZENUI_CLASS_SHEET: ::std::sync::OnceLock<
                 &'static #root::style::cascade::Sheet,

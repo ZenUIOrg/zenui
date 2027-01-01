@@ -628,11 +628,14 @@ fn stage5_cross_backend_bounded_sdr_tolerance_and_28_shader_msl_spv_contract() {
     let aot_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("shaders")
         .join("aot");
-    let expected_shaders = if aot_shaders::HAS_SHADOW_BLUR_GL10 {
-        aot_shaders::TOTAL_CATALOG_SHADERS
-    } else {
-        aot_shaders::TOTAL_CATALOG_SHADERS - 1
-    };
+    let expected_shaders = 14
+        + usize::from(cfg!(feature = "dashed-borders"))
+        + usize::from(cfg!(feature = "shadows")) * 3
+        + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)
+        + usize::from(cfg!(any(feature = "effects", feature = "shadows"))) * 2
+        + usize::from(cfg!(feature = "effects")) * 5
+        + usize::from(cfg!(feature = "optical-material"))
+        + usize::from(cfg!(feature = "slug-text"));
     assert_eq!(aot_shaders::ALL_SHADERS.len(), expected_shaders);
     for shader in aot_shaders::ALL_SHADERS {
         let msl = fs::read_to_string(aot_root.join("msl").join(format!("{}.msl", shader.name)))

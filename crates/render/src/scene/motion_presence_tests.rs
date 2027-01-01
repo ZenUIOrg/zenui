@@ -37,6 +37,7 @@ pub(super) fn world_rect_of(scene: &Scene, id: NodeId) -> crate::layout::geometr
     world_rect_opt(scene, id).expect("paint item")
 }
 
+#[cfg(all(feature = "motion", feature = "shadows", feature = "effects"))]
 #[test]
 fn detached_ghost_inherits_parent_color_font_and_starting_style_clears_paint_visuals() {
     #[component]
@@ -158,6 +159,7 @@ fn detached_ghost_inherits_parent_color_font_and_starting_style_clears_paint_vis
     );
 }
 
+#[cfg(all(feature = "motion", feature = "gradients", feature = "dashed-borders"))]
 #[test]
 fn current_color_transitions_partial_borders_pseudo_inherit_and_detached_nth_child() {
     use std::time::Duration;

@@ -13,9 +13,10 @@ use taffy::prelude::{
 };
 use taffy::style::{
     AlignContentKeyword, BlockContainerStyle, BoxGenerationMode, Contain, ContainingBlockClaims,
-    CoreStyle, Direction as TaffyDirection, FlexboxContainerStyle, GridAutoFlow,
-    GridContainerStyle, Overflow, TextAlign,
+    CoreStyle, Direction as TaffyDirection, FlexboxContainerStyle, Overflow, TextAlign,
 };
+#[cfg(feature = "css-grid")]
+use taffy::style::{GridAutoFlow, GridContainerStyle};
 use taffy::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use taffy::{LayoutInput, LayoutOutput, Line, SizingMode};
 
@@ -194,6 +195,7 @@ impl FlexboxContainerStyle for NodeStyleRef<'_> {
     }
 }
 
+#[cfg(feature = "css-grid")]
 impl GridContainerStyle for NodeStyleRef<'_> {
     type Repetition<'a>
         = <Style as GridContainerStyle>::Repetition<'a>

@@ -184,6 +184,11 @@ pub const TEST_TARGETS: &[TestTarget] = &[
         layer: "scene",
     },
     TestTarget {
+        package: "zenui-render",
+        target: "preset_fail_closed",
+        layer: "scene",
+    },
+    TestTarget {
         package: "zenui",
         target: "ui",
         layer: "ui",

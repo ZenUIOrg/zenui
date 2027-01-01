@@ -19,6 +19,16 @@ blob-encode = []
 runtime-css = ["dep:zenui-css-parse"]
 # 启用 `Resolve::resolve_layers_with_trace` 与完整 `PropertyTrace` / CSSOM 计算值文本格式化。
 cssom-trace = []
+# Layer-1 编译期渲染能力断言总开关与逐项能力位（仅由 `zenui-render` 按当前启用渲染特性统一激活；
+# 无渲染器的纯无头 `zenui-style` / `zenui` consumer 保持关闭，不误报编译错误）。
+enforce-render-caps = []
+render-cap-css-grid = []
+render-cap-gradients = []
+render-cap-dashed-borders = []
+render-cap-motion = []
+render-cap-shadows = []
+render-cap-effects = []
+render-cap-css-attr = []
 
 [dependencies]
 zenui-css-ir.workspace = true

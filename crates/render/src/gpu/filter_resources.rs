@@ -1,4 +1,5 @@
 //! 滤镜与蒙版共用的值类型、离屏瞬态纹理池、绑定组缓存、双线性高斯核与动态 Uniform 暂存器（`#![forbid(unsafe_code)]`）。
+#![cfg_attr(not(feature = "effects"), allow(dead_code, unused_imports))]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

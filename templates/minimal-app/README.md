@@ -24,6 +24,12 @@ cargo run --locked
 cargo build --manifest-path templates/minimal-app/Cargo.toml --release --locked
 ```
 
+模板提供三档引擎内容预设：`standard`（默认）、`minimal`（关闭 Grid、渐变、虚线边框、阴影、滤镜/蒙版、动效、光学材质、Slug 文本、PNG 位图字形、`attr()` 与内建图标表，体积最小，误用未编入 CSS 能力在编译期或首次构图显式 fail-closed）与 `full`（叠加光学材质、内置多语种/CJK 复杂脚本词典与 `dynamic-class`）：
+
+```sh,ignore
+cargo build --manifest-path templates/minimal-app/Cargo.toml --no-default-features --features minimal --profile release-size --locked
+```
+
 产物是 `templates/minimal-app/target/release/minimal-app.exe`；设置 `CARGO_TARGET_DIR` 时是 `<CARGO_TARGET_DIR>/release/minimal-app.exe`，复制到仓库外的应用是 `<应用目录>/target/release/minimal-app.exe`。release 使用 Windows GUI 子系统，双击不附带控制台；debug 保留控制台便于诊断。
 
 发布目录由 exe 与相邻的 `assets/` 组成；把 `templates/minimal-app/assets/` 复制到 exe 旁即可分发。启动时先找 exe 旁的 `assets/`，再找工作目录的 `assets/`；字体缺失、为空或不受支持时显示错误消息框并以退出码 1 结束，缺失消息列出全部检查过的候选路径，不会静默改用系统字体。`target/release` 中的 PDB 与中间产物只是构建输出，不作为分发内容。目标机器需要 Microsoft Visual C++ 2015–2022 Redistributable（x64）；DX12/WARP、未签名/SmartScreen 与不提供 installer/icon/version resource/signing/auto-update 的边界见[从空目录开始](https://github.com/ZenUIOrg/zenui/blob/main/docs/guide/从空目录开始.md#发布构建)。

@@ -70,6 +70,7 @@ image {\
 }";
 
 /// 框架内置 10 组标准 `@keyframes` 回退定义（严格在 `CapabilityMatrix::CURRENT` 下编译）。
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 pub(crate) const BUILTIN_FALLBACK_KEYFRAMES_CSS: &str = "\
 @keyframes spin { to { transform: rotate(360deg); } } \
 @keyframes ping { 75%, 100% { transform: scale(2); opacity: 0; } } \

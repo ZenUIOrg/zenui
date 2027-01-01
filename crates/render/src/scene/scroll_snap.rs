@@ -218,6 +218,7 @@ pub(crate) struct PreGutterBox {
 
 impl PreGutterBox {
     /// 将叠加 `scrollbar-gutter` 前的原始内边距与宽度字段写回 `style`，避免动效叠加时重复累加或残留槽宽。
+    #[cfg_attr(not(feature = "motion"), allow(dead_code))]
     pub(crate) fn restore(self, style: &mut TaffyStyle) {
         style.padding.left = self.pad_l;
         style.padding.right = self.pad_r;

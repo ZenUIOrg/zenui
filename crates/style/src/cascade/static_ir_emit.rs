@@ -81,6 +81,12 @@ pub struct OwnedStaticSheet {
 }
 
 impl OwnedStaticSheet {
+    /// 返回本表依赖的可选渲染引擎能力位掩码（供过程宏生成 Layer-1 `const` 断言）。
+    #[must_use]
+    pub const fn required_caps(&self) -> u32 {
+        self.required_caps
+    }
+
     /// 格式化为使用 `__z::` 短前缀的 `const StaticSheet` Rust 表达式。
     #[must_use]
     pub fn to_rust_expr(&self) -> String {
@@ -132,6 +138,12 @@ pub struct OwnedStaticInlineDecls {
 }
 
 impl OwnedStaticInlineDecls {
+    /// 返回本组内联声明依赖的可选渲染引擎能力位掩码（供过程宏生成 Layer-1 `const` 断言）。
+    #[must_use]
+    pub const fn required_caps(&self) -> u32 {
+        self.required_caps
+    }
+
     /// 格式化为使用 `__z::` 短前缀的 `const StaticInlineDecls` Rust 表达式。
     #[must_use]
     pub fn to_rust_expr(&self) -> String {

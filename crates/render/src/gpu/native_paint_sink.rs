@@ -273,6 +273,7 @@ impl<'a> NativeGpuPaintSink<'a> {
     }
 
     /// 设置离屏渲染槽位还原场景空间像素坐标的 TPDF 抖动偏移 `[scene_origin_x - slot_x, scene_origin_y - slot_y]`。
+    #[cfg(feature = "effects")]
     pub(crate) fn set_dither_origin(&mut self, origin: [f32; 2]) {
         self.base_dither_origin = origin;
         self.sync_dither_offset();

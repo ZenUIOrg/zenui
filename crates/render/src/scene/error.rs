@@ -123,6 +123,15 @@ pub enum SceneError {
         /// 未登记的字体族名。
         family: String,
     },
+    /// 元素样式引用了当前构建未编译开启的可选渲染引擎能力；显式失败而不静默降级。
+    UnsupportedCapability {
+        /// 携带该样式的元素。
+        node: NodeId,
+        /// 缺失能力的可读描述。
+        capability: &'static str,
+        /// 需在 `zenui-windows` / `zenui-render` 上启用的 Cargo feature 名。
+        feature: &'static str,
+    },
     /// Taffy 无法完成布局。
     Layout {
         /// Taffy 给出的错误描述。
@@ -211,6 +220,14 @@ impl fmt::Display for SceneError {
                     "{node:?} references font family `{family}` which is not registered in TextAssets"
                 )
             }
+            Self::UnsupportedCapability {
+                node,
+                capability,
+                feature,
+            } => write!(
+                f,
+                "{node:?} uses {capability} which is not enabled in this build; enable feature `{feature}` (or `standard`/`full` preset) on `zenui-windows` / `zenui-render`"
+            ),
             Self::Layout { message } => write!(f, "scene layout failed: {message}"),
         }
     }

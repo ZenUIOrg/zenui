@@ -15,7 +15,8 @@ use vello_common::peniko::Fill;
 use vello_common::strip_generator::{StripGenerator, StripStorage};
 
 use super::super::atlas_pool::MAX_TILE_DIM;
-use super::{RasterizedColorTile, blit_strips_u8, pack_padded_rgba8, premul_u8};
+use super::super::glyph_outline::blit_strips_u8;
+use super::{RasterizedColorTile, pack_padded_rgba8, premul_u8};
 
 /// `COLRv1` 嵌套图层与裁剪栈安全上限，防止恶意/损坏字体耗尽内存。
 const MAX_COLR_STACK_DEPTH: usize = 32;

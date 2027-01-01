@@ -85,6 +85,7 @@ pub(super) fn check_solid_border_inner_clamp(
 /// - 椭圆与凸超椭圆 `p ∈ {0.0} ∪ [1.0, 8.0]`，单角最大半径 `<= 4096 px`（零 `f32` 相消与 `KAPPA` 偏差）；
 /// - 每个非零曲线角均满足内半径严格大于零（无 `0 < R <= w*f(p)` 微角且内宽高比 `<= 100:1`）、
 ///   内盒未触发叠角夹紧、对角内曲线间距 `>= 2 px` 且总周长不超过 `MAX_BORDER_DASHES` 预算。
+#[cfg(feature = "dashed-borders")]
 pub(super) fn can_lower_sdf_dashed_ring(
     bounds: [f32; 4],
     phys_rx: [f32; 4],
@@ -444,7 +445,10 @@ fn try_build_element_sdf_backdrop_inner(
     let has_any_border = border_widths.iter().any(|&w| w > 0.0);
     let mut border_rgba = [0_u8; 4];
     let mut phys_bw = [0.0_f32; 4];
+    #[cfg(feature = "dashed-borders")]
     let mut border_is_dashed = false;
+    #[cfg(not(feature = "dashed-borders"))]
+    let border_is_dashed = false;
     let mut inner_radii_clamped = false;
     if has_any_border {
         let styles: [BorderStyleVal; 4] = visuals
@@ -465,12 +469,16 @@ fn try_build_element_sdf_backdrop_inner(
         let mut active_color: Option<[u8; 4]> = None;
         let mut saw_solid = false;
         let mut saw_dashed = false;
+        #[cfg(feature = "dashed-borders")]
         let mut active_count = 0_u8;
         for side in 0..4 {
             if border_widths[side] <= 0.0 || styles[side].suppresses_border_width() {
                 continue;
             }
-            active_count += 1;
+            #[cfg(feature = "dashed-borders")]
+            {
+                active_count += 1;
+            }
             match styles[side] {
                 BorderStyleVal::Solid | BorderStyleVal::Auto => saw_solid = true,
                 BorderStyleVal::Dashed => saw_dashed = true,
@@ -497,23 +505,28 @@ fn try_build_element_sdf_backdrop_inner(
                 border_widths[3] * sx,
             ];
             if saw_dashed {
-                let w0 = phys_bw[0];
-                if active_count != 4
-                    || (phys_bw[1] - w0).abs() > 1e-4
-                    || (phys_bw[2] - w0).abs() > 1e-4
-                    || (phys_bw[3] - w0).abs() > 1e-4
-                    || !can_lower_sdf_dashed_ring(
-                        border_bounds,
-                        phys_rx,
-                        phys_ry,
-                        phys_p,
-                        w0,
-                        uniform_scale,
-                    )
+                #[cfg(not(feature = "dashed-borders"))]
+                return None;
+                #[cfg(feature = "dashed-borders")]
                 {
-                    return None;
+                    let w0 = phys_bw[0];
+                    if active_count != 4
+                        || (phys_bw[1] - w0).abs() > 1e-4
+                        || (phys_bw[2] - w0).abs() > 1e-4
+                        || (phys_bw[3] - w0).abs() > 1e-4
+                        || !can_lower_sdf_dashed_ring(
+                            border_bounds,
+                            phys_rx,
+                            phys_ry,
+                            phys_p,
+                            w0,
+                            uniform_scale,
+                        )
+                    {
+                        return None;
+                    }
+                    border_is_dashed = true;
                 }
-                border_is_dashed = true;
             } else {
                 // `sdf_quad.wgsl` 支持椭圆与凸超椭圆四角以及相邻不等宽实线边框的独立 X/Y 内角扣减；
                 // 仅当叠角缩减压小了带非零相邻边框宽度的内角半径（内外曲边真实交叉）时回退 Tier-1。

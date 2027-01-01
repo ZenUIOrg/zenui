@@ -31,7 +31,10 @@ use crate::layout::{container_style, layout_error, text_leaf_style};
 use crate::text::{TextContext, TextShaper, TextStyle};
 
 use super::build::Kind;
-use super::cascade_bridge::{map_resolve_error, overlay_computed_style, overlay_typography};
+use super::cascade_bridge::{
+    map_resolve_error, overlay_computed_style, overlay_typography,
+    verify_computed_style_capabilities, verify_render_capabilities,
+};
 use super::cascade_bridge_conv::apply_effective_contain_and_overflow;
 use super::cascade_tree::RetainedCascadeTree;
 use super::clip_path::{compute_world_paint_bounds, resolve_element_clip_path};
@@ -258,6 +261,7 @@ pub(super) fn effective_input_text_style(
 /// 源元素在动效帧偏离目标态时，按当前帧 `anim_computed` 实时重算内联伪元素（`::placeholder` / `::selection`）。
 ///
 /// 无匹配伪元素掩码或本帧未触及任何可被内联伪元素继承/引用的属性时 O(1) 零分配短路。
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn refresh_animated_inline_pseudos(
     cascade: &RetainedCascadeTree,
@@ -360,9 +364,19 @@ impl PseudoResolveCtx<'_> {
         .with_ancestor_components(self.ancestor_comps)
         .with_ancestor_utilities(self.ancestor_utils)
         .with_parent_style(self.primary_computed);
+        verify_render_capabilities(
+            self.element.id(),
+            self.element.style_set(),
+            self.ancestor_comps,
+            self.ancestor_utils,
+            &[],
+            self.cascade_env.theme_vars.required_caps(),
+        )?;
         // CSS 内联 `style="..."` 永不作用于伪元素，因此传入空内联声明切片。
-        Resolve::run_with_extra_inline_and_deps(input, &[], dep_recorder)
-            .map_err(|err| map_resolve_error(self.element.id(), err))
+        let out = Resolve::run_with_extra_inline_and_deps(input, &[], dep_recorder)
+            .map_err(|err| map_resolve_error(self.element.id(), err))?;
+        verify_computed_style_capabilities(self.element.id(), &out.style)?;
+        Ok(out)
     }
 }
 
@@ -399,6 +413,7 @@ const INLINE_PSEUDO_TYPO_PROPS: &[StandardProperty] = {
     ]
 };
 
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 fn touches_inline_pseudo_deps(diff_written: WrittenProperties) -> bool {
     use StandardProperty as P;
     const EXTRA: &[StandardProperty] = &[

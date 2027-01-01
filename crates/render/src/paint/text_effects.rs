@@ -1,6 +1,8 @@
 //! 文本装饰线与文本阴影绘制原语（含 `::selection` 选区阴影掩码与亚像素粗细缩放）。
 
-use vello_common::kurbo::{Affine, BezPath, Cap, Rect as KurboRect, Shape, Stroke};
+#[cfg(feature = "shadows")]
+use vello_common::kurbo::Affine;
+use vello_common::kurbo::{BezPath, Cap, Rect as KurboRect, Shape, Stroke};
 use vello_common::peniko::Fill;
 use zenui_style::cascade::{
     LengthPercentageOrAuto, TextDecorationLineFlags, TextDecorationStyleVal,
@@ -8,25 +10,31 @@ use zenui_style::cascade::{
 };
 
 use crate::gpu::{RenderPalette, resolve_color};
+#[cfg(feature = "shadows")]
+use crate::scene::TextRun;
 use crate::scene::{
     DecorationKind, DynamicColorOverride, PaintElement, PaintVisuals, ResolvedStyle,
-    SelectionDecorationPlan, TextRun, VisualLineIndex, decoration_kind_flag,
-    decoration_paint_margins, double_decoration_metrics, effective_decoration_flags,
-    estimate_decoration_baseline, propagated_decoration_flags, resolve_decoration_thickness,
-    resolve_restyled_propagated_line, resolve_selection_decoration_plan,
-    resolve_selection_line_metrics, resolve_underline_offset_px, wavy_decoration_metrics,
+    SelectionDecorationPlan, VisualLineIndex, decoration_kind_flag, decoration_paint_margins,
+    double_decoration_metrics, effective_decoration_flags, estimate_decoration_baseline,
+    propagated_decoration_flags, resolve_decoration_thickness, resolve_restyled_propagated_line,
+    resolve_selection_decoration_plan, resolve_selection_line_metrics, resolve_underline_offset_px,
+    wavy_decoration_metrics,
 };
+#[cfg(feature = "shadows")]
 use crate::text::MAX_SYNTHETIC_OBLIQUE_DEG;
 
+#[cfg(feature = "shadows")]
 use super::clip_stack::ActiveClipStack;
-use super::scale::PaintScale;
+use super::scale::{PaintScale, SUBPIXEL_REPEAT_THRESHOLD};
 use super::shape::append_path;
-use super::sink::{PaintFilter, PaintSink};
-use super::{
-    FilterBlurCtx, border, clamp_filter_blur_sigma, color, fill, glyphs_offset, gradient_build,
-    logical_rect, with_opacity,
-};
+#[cfg(feature = "shadows")]
+use super::sink::PaintFilter;
+use super::sink::PaintSink;
+#[cfg(feature = "shadows")]
+use super::{FilterBlurCtx, clamp_filter_blur_sigma, glyphs_offset};
+use super::{border, color, fill, logical_rect, with_opacity};
 
+#[cfg(feature = "shadows")]
 #[derive(Clone, Copy)]
 pub(super) enum TextShadowMask<'a> {
     All,
@@ -99,7 +107,7 @@ pub(super) fn paint_text_decoration(
             };
             if !period.is_finite()
                 || !scale_x.is_finite()
-                || period * scale_x < gradient_build::SUBPIXEL_REPEAT_THRESHOLD
+                || period * scale_x < SUBPIXEL_REPEAT_THRESHOLD
                 || !vis_len.is_finite()
                 || vis_len > period * MAX_DECORATION_PERIODS
             {
@@ -125,7 +133,7 @@ pub(super) fn paint_text_decoration(
             let (amp, step, stroke_w) = wavy_decoration_metrics(h);
             if !step.is_finite()
                 || !scale_x.is_finite()
-                || step * scale_x < gradient_build::SUBPIXEL_REPEAT_THRESHOLD
+                || step * scale_x < SUBPIXEL_REPEAT_THRESHOLD
                 || !vis_len.is_finite()
                 || vis_len > step * MAX_DECORATION_PERIODS
             {
@@ -162,6 +170,7 @@ pub(super) fn paint_text_decoration(
 /// 按 CSS 逆序绘制全部 `text-shadow` 图层（含模糊时使用单原语 `GaussianBlur` 滤镜层，
 /// 经 [`ActiveClipStack::with_filter_layer`] 保证模糊前源字形不被裁剪且模糊后严格受全部祖先与自身裁剪；
 /// 选区掩码在模糊前作用于平移后的源字形，使偏移与模糊晕影自由伸出选区边界）。
+#[cfg(feature = "shadows")]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_text_shadows<S: PaintSink>(
     target: &mut S,
@@ -1100,6 +1109,7 @@ pub(super) fn paint_text_decorations_and_selection<S: PaintSink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::TextRun;
     use vello_common::kurbo::Shape;
 
     #[test]

@@ -501,6 +501,7 @@ fn resolve_icon(element: &SnapshotElement, env: &SceneEnv) -> Result<IconShape, 
 
 /// 非 overlay 退出幽灵卸载前最近固定定位包含块祖先（`establishes_fixed_cb`）的 padding-box 几何快照。
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(feature = "motion"), allow(dead_code))]
 pub(super) struct GhostFixedCb {
     /// 祖先 padding-box 到场景坐标的完整 2D 变换（含祖先变换、边框偏移与自身滚动偏移）。
     pub(super) transform: PaintMatrix,

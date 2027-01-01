@@ -774,6 +774,7 @@ mod tests {
     use crate::{InteractionPaths, Scene, SceneCache, SceneEnv, Viewport};
     use zenui::prelude::*;
 
+    #[cfg(all(feature = "shadows", feature = "builtin-icons"))]
     #[test]
     fn current_color_overrides_and_selection_shadow_inheritance() {
         #[component]
@@ -942,6 +943,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "builtin-icons")]
     #[test]
     fn composite_current_color_expr_preserved_on_text_decoration_caret_accent_and_icon() {
         #[component]

@@ -398,7 +398,7 @@ impl<'a> CustomResolver<'a> {
                     &slots,
                     self.prop_defs,
                     self,
-                ) {
+                )? {
                     ThemeStepOutcome::Next(next_pending @ ThemeSlot::Pending { .. }) => {
                         insert_theme_slot(&mut slots, &mut total_theme_bytes, id, next_pending)?;
                         enqueue_or_wait(

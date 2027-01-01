@@ -8,7 +8,9 @@
 //! - 支持事务性 [`MotionEngine::checkpoint`] / [`MotionEngine::restore`]，确保悬停布局两遍收敛仅提交终遍状态。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(feature = "motion")]
+use std::sync::OnceLock;
 
 use zenui_presentation::NodeId;
 use zenui_style::cascade::animate::{
@@ -1281,7 +1283,7 @@ fn builtin_fallback_keyframes() -> &'static BTreeMap<String, KeyframesDef> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "motion"))]
 mod builtin_keyframes_parity_tests {
     use super::*;
     use zenui_style::cascade::{CapabilityMatrix, CompiledSheet};
