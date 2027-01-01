@@ -136,7 +136,7 @@ fn lookup_custom_var<'a>(
     if let Some(val) = base_style.custom.as_deref().and_then(|c| c.values.get(&id)) {
         return val.as_valid();
     }
-    env.theme_vars.reduced_get(id)
+    env.theme_vars.get(id)
 }
 
 fn substitute_keyframe_vars_inner(

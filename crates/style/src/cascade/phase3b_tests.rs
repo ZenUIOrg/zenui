@@ -7,19 +7,22 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::capability::SelectorCheckMode;
 use super::resolve_custom::CustomResolver;
 use super::resolve_var::substitute_resolved_vars_checked;
 use super::shorthand::expand_shorthand_after_var;
 use super::static_ir::{
-    NONE_U32, StaticCalc, StaticCond, StaticDecl, StaticDeclVal, StaticInlineDecls,
-    StaticMediaNode, StaticMediaType, StaticPoolEntry, StaticPropId, StaticRule, StaticSelNode,
-    StaticSheet, StaticVal,
+    NONE_U32, StaticCalc, StaticCond, StaticContainerNode, StaticDecl, StaticDeclVal,
+    StaticInlineDecls, StaticKeyframe, StaticKfStop, StaticMediaNode, StaticMediaType,
+    StaticPoolEntry, StaticPropId, StaticPropRule, StaticRangeOp, StaticRule, StaticSelNode,
+    StaticSheet, StaticSimplePseudo, StaticSyntaxNode, StaticThemeDefault, StaticUnit, StaticVal,
 };
 use super::static_ir_hydrate::{hydrate_static_inline_decls, hydrate_static_sheet};
 use super::{
-    CapabilityFlags, CapabilityMatrix, CascadeDirection, CompactUnit, ComputedStyle, CustomPropId,
-    CustomPropValue, Environment, Facts, Inherited, InlineDecl, NodeFacts, PseudoStateFlags,
-    Resolve, ResolveError, StandardProperty, StyleLayers,
+    CapabilityFlags, CapabilityMatrix, CascadeDirection, CompactUnit, ComputedStyle,
+    ContainerTypeFact, CustomPropId, CustomPropValue, ElementTree, Environment, Facts,
+    FixedPercent, FixedPx, Inherited, InlineDecl, LengthPercentage, NodeFacts, PropertySyntax,
+    PseudoStateFlags, Resolve, ResolveError, SizeValue, StandardProperty, StyleLayers,
 };
 use crate::theme::{StylePreset, Theme};
 use crate::token::{ColorToken, RadiusValue, SpacingUnit};
@@ -793,6 +796,528 @@ fn static_single_property_and_typed_inline_and_theme_resolve() {
     ));
 }
 
+#[test]
+fn property_syntax_parse_has_no_default_feature_shadow_divergence() {
+    assert_eq!(
+        PropertySyntax::parse("<length> | auto"),
+        Some(PropertySyntax::Union(vec![
+            PropertySyntax::Length,
+            PropertySyntax::Ident("auto".to_owned()),
+        ]))
+    );
+    assert_eq!(
+        PropertySyntax::parse("<length>+"),
+        Some(PropertySyntax::Multiplier(
+            Box::new(PropertySyntax::Length),
+            '+',
+        ))
+    );
+    assert_eq!(
+        PropertySyntax::parse("<color>#"),
+        Some(PropertySyntax::Multiplier(
+            Box::new(PropertySyntax::Color),
+            '#',
+        ))
+    );
+    assert_eq!(
+        PropertySyntax::parse(" auto "),
+        Some(PropertySyntax::Ident("auto".to_owned()))
+    );
+    assert_eq!(
+        PropertySyntax::parse(" <length> "),
+        Some(PropertySyntax::Length)
+    );
+    assert_eq!(PropertySyntax::parse("<LENGTH>"), None);
+    assert_eq!(PropertySyntax::parse("initial"), None);
+    assert_eq!(PropertySyntax::parse("* | <length>"), None);
+}
+
+#[test]
+fn escaped_container_name_matches_in_default_and_all_features() {
+    // `@container foo\ bar (inline-size >= 50px) { .x { color: rgb(17, 34, 51); } }`
+    const U32S: &[u32] = &[
+        0, // simple .x
+        2, // complex
+    ];
+    const SEL_NODES: &[StaticSelNode] = &[
+        StaticSelNode::Class(0),
+        StaticSelNode::Compound {
+            element: None,
+            simples_start: 0,
+            simples_len: 1,
+            pseudo_element: None,
+        },
+        StaticSelNode::Complex {
+            head: 1,
+            tail_start: 0,
+            tail_len: 0,
+        },
+        StaticSelNode::List(1, 1),
+    ];
+    const VAL_NODES: &[StaticVal] = &[StaticVal::Dim(0, StaticUnit::Px)];
+    const CONTAINER_NODES: &[StaticContainerNode] = &[
+        StaticContainerNode::InlineSize(StaticRangeOp::Ge, 0),
+        StaticContainerNode::Query {
+            name: 1,
+            negated: false,
+            condition: 0,
+        },
+    ];
+    const CONDS: &[StaticCond] = &[StaticCond::Container(1)];
+    const DECLS: &[StaticDecl] = &[StaticDecl {
+        prop: StaticPropId::Std(StandardProperty::Color),
+        val: StaticDeclVal::Srgba([17, 34, 51, 255]),
+        important: false,
+    }];
+    const RULES: &[StaticRule] = &[StaticRule {
+        sel_list: 3,
+        cond_start: 0,
+        cond_len: 1,
+        decl_start: 0,
+        decl_len: 1,
+        label: NONE_U32,
+        match_subject_directly: false,
+    }];
+    const SHEET: StaticSheet = StaticSheet {
+        strings: &["x", "foo bar"],
+        f64s: &[50.0],
+        u32s: U32S,
+        val_nodes: VAL_NODES,
+        decls: DECLS,
+        sel_nodes: SEL_NODES,
+        container_nodes: CONTAINER_NODES,
+        conditions: CONDS,
+        rules: RULES,
+        ..StaticSheet::EMPTY
+    };
+
+    let sheet = hydrate_static_sheet(&SHEET, SelectorCheckMode::Strict)
+        .expect("hydrate escaped container sheet");
+    let env = Environment::new();
+    let layers = StyleLayers {
+        base: &[],
+        components: &[&sheet],
+        utilities: &[],
+        inline: &[],
+    };
+
+    // 正例：祖先 container_names 含 CSSOM 转义名 `"foo\\ bar"`，必须命中查询
+    let mut tree_ok = ElementTree::new();
+    let mut parent_ok = NodeFacts::new("view");
+    parent_ok.container_type = ContainerTypeFact::InlineSize;
+    parent_ok.container_names = vec!["foo\\ bar".to_owned()];
+    parent_ok.container_size = Some((FixedPx::from_px_i32(100), FixedPx::from_px_i32(100)));
+    let p_ok = tree_ok.add_node(None, parent_ok).unwrap();
+    let c_ok = tree_ok
+        .add_node(Some(p_ok), NodeFacts::new("view").with_class("x"))
+        .unwrap();
+    let tree_ok = Arc::new(tree_ok);
+    let st_ok = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(tree_ok, c_ok),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve matched container");
+    assert_eq!(st_ok.text.color, super::ColorRgba([17, 34, 51, 255]));
+
+    // 反例：不同容器名 `"foo\\ baz"` 不得误匹配
+    let mut tree_miss = ElementTree::new();
+    let mut parent_miss = NodeFacts::new("view");
+    parent_miss.container_type = ContainerTypeFact::InlineSize;
+    parent_miss.container_names = vec!["foo\\ baz".to_owned()];
+    parent_miss.container_size = Some((FixedPx::from_px_i32(100), FixedPx::from_px_i32(100)));
+    let p_miss = tree_miss.add_node(None, parent_miss).unwrap();
+    let c_miss = tree_miss
+        .add_node(Some(p_miss), NodeFacts::new("view").with_class("x"))
+        .unwrap();
+    let tree_miss = Arc::new(tree_miss);
+    let st_miss = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(tree_miss, c_miss),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve mismatched container");
+    assert_ne!(st_miss.text.color, super::ColorRgba([17, 34, 51, 255]));
+}
+
+#[test]
+fn root_property_registration_invalidates_derived_theme_vars_on_root_and_descendants() {
+    // `@property --focus-ring-width { syntax: "<color>"; inherits: true; initial-value: rgb(10, 20, 30); }`
+    // `@property --radius { syntax: "<percentage>"; inherits: true; initial-value: 50%; }`
+    // `:root { color: var(--ring-width-focus); width: var(--radius-lg); }`
+    // `.child { color: var(--ring-width-focus); width: var(--radius-control); }`
+    const STRINGS: &[&str] = &[
+        "--focus-ring-width",      // 0
+        "rgb(10, 20, 30)",         // 1
+        "--radius",                // 2
+        "50%",                     // 3
+        "child",                   // 4
+        "--ring-width-focus",      // 5
+        "var(--ring-width-focus)", // 6
+        "--radius-lg",             // 7
+        "var(--radius-lg)",        // 8
+        "--radius-control",        // 9
+        "var(--radius-control)",   // 10
+    ];
+    const U32S: &[u32] = &[
+        0, // simple :root
+        2, // complex :root
+        4, // simple .child
+        6, // complex .child
+    ];
+    const SEL_NODES: &[StaticSelNode] = &[
+        StaticSelNode::Pseudo(StaticSimplePseudo::Root),
+        StaticSelNode::Compound {
+            element: None,
+            simples_start: 0,
+            simples_len: 1,
+            pseudo_element: None,
+        },
+        StaticSelNode::Complex {
+            head: 1,
+            tail_start: 0,
+            tail_len: 0,
+        },
+        StaticSelNode::List(1, 1),
+        StaticSelNode::Class(4),
+        StaticSelNode::Compound {
+            element: None,
+            simples_start: 2,
+            simples_len: 1,
+            pseudo_element: None,
+        },
+        StaticSelNode::Complex {
+            head: 5,
+            tail_start: 0,
+            tail_len: 0,
+        },
+        StaticSelNode::List(3, 1),
+    ];
+    const VAL_NODES: &[StaticVal] = &[
+        StaticVal::Var(5, NONE_U32, NONE_U32),
+        StaticVal::Var(7, NONE_U32, NONE_U32),
+        StaticVal::Var(9, NONE_U32, NONE_U32),
+    ];
+    const POOL_ENTRIES: &[StaticPoolEntry] = &[
+        StaticPoolEntry::Css { val: 0, raw: 6 },
+        StaticPoolEntry::Css { val: 1, raw: 8 },
+        StaticPoolEntry::Css { val: 2, raw: 10 },
+    ];
+    const DECLS: &[StaticDecl] = &[
+        StaticDecl {
+            prop: StaticPropId::Std(StandardProperty::Color),
+            val: StaticDeclVal::Var(0),
+            important: false,
+        },
+        StaticDecl {
+            prop: StaticPropId::Std(StandardProperty::Width),
+            val: StaticDeclVal::Var(1),
+            important: false,
+        },
+        StaticDecl {
+            prop: StaticPropId::Std(StandardProperty::Color),
+            val: StaticDeclVal::Var(0),
+            important: false,
+        },
+        StaticDecl {
+            prop: StaticPropId::Std(StandardProperty::Width),
+            val: StaticDeclVal::Var(2),
+            important: false,
+        },
+    ];
+    const SYNTAXES: &[StaticSyntaxNode] = &[StaticSyntaxNode::Color, StaticSyntaxNode::Percentage];
+    const PROPS: &[StaticPropRule] = &[
+        StaticPropRule {
+            custom_idx: 0,
+            syntax: 0,
+            inherits: true,
+            initial_raw: 1,
+            cond_start: 0,
+            cond_len: 0,
+        },
+        StaticPropRule {
+            custom_idx: 1,
+            syntax: 1,
+            inherits: true,
+            initial_raw: 3,
+            cond_start: 0,
+            cond_len: 0,
+        },
+    ];
+    const RULES: &[StaticRule] = &[
+        StaticRule {
+            sel_list: 3,
+            cond_start: 0,
+            cond_len: 0,
+            decl_start: 0,
+            decl_len: 2,
+            label: NONE_U32,
+            match_subject_directly: false,
+        },
+        StaticRule {
+            sel_list: 7,
+            cond_start: 0,
+            cond_len: 0,
+            decl_start: 2,
+            decl_len: 2,
+            label: NONE_U32,
+            match_subject_directly: false,
+        },
+    ];
+    const SHEET: StaticSheet = StaticSheet {
+        strings: STRINGS,
+        u32s: U32S,
+        val_nodes: VAL_NODES,
+        pool_entries: POOL_ENTRIES,
+        custom_props: &[0, 2],
+        decls: DECLS,
+        sel_nodes: SEL_NODES,
+        syntax_nodes: SYNTAXES,
+        rules: RULES,
+        properties: PROPS,
+        ..StaticSheet::EMPTY
+    };
+
+    let sheet = hydrate_static_sheet(&SHEET, SelectorCheckMode::Strict)
+        .expect("hydrate @property theme override sheet");
+    let mut env = Environment::new();
+    env.theme_vars = Arc::new(Theme::light().to_cascade_theme_vars());
+    let layers = StyleLayers {
+        base: &[],
+        components: &[&sheet],
+        utilities: &[],
+        inline: &[],
+    };
+
+    let mut tree = ElementTree::new();
+    let root_id = tree.add_node(None, NodeFacts::new("view")).unwrap();
+    let child_id = tree
+        .add_node(Some(root_id), NodeFacts::new("view").with_class("child"))
+        .unwrap();
+    let tree = Arc::new(tree);
+
+    let root_style = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(Arc::clone(&tree), root_id),
+        &Inherited::root(&env),
+        None,
+        &env,
+    )
+    .expect("resolve root");
+    assert_eq!(root_style.text.color, super::ColorRgba([10, 20, 30, 255]));
+    assert_eq!(
+        root_style.layout.width,
+        SizeValue::Length(LengthPercentage::Percent(FixedPercent::from_f64_percent(
+            50.0
+        )))
+    );
+
+    let child_inherited = Inherited::from_parent(&root_style);
+    let child_style = Resolve::resolve_layers(
+        &layers,
+        &Facts::in_tree(tree, child_id),
+        &child_inherited,
+        Some(&root_style),
+        &env,
+    )
+    .expect("resolve child");
+    assert_eq!(child_style.text.color, super::ColorRgba([10, 20, 30, 255]));
+    assert_eq!(
+        child_style.layout.width,
+        SizeValue::Length(LengthPercentage::Percent(FixedPercent::from_f64_percent(
+            50.0
+        )))
+    );
+}
+
+#[test]
+fn static_sheet_prescan_rejects_overlapping_rules_and_keyframes_fast() {
+    let decls: Vec<StaticDecl> = (0..1024)
+        .map(|_| StaticDecl {
+            prop: StaticPropId::Std(StandardProperty::Opacity),
+            val: StaticDeclVal::Num(1.0_f32.to_bits()),
+            important: false,
+        })
+        .collect();
+    let decls_static: &'static [StaticDecl] = Box::leak(decls.into_boxed_slice());
+    let u32s: &'static [u32] = &[0, 2, 0];
+    let sel_nodes: &'static [StaticSelNode] = &[
+        StaticSelNode::Class(0),
+        StaticSelNode::Compound {
+            element: None,
+            simples_start: 0,
+            simples_len: 1,
+            pseudo_element: None,
+        },
+        StaticSelNode::Complex {
+            head: 1,
+            tail_start: 0,
+            tail_len: 0,
+        },
+        StaticSelNode::List(1, 1),
+    ];
+
+    // 1. 128 条规则共享 1,024 条声明 = 131,072 > MAX_HYDRATED_TREE_NODES (65,536)
+    let rules_overlap: Vec<StaticRule> = (0..128)
+        .map(|_| StaticRule {
+            sel_list: 3,
+            cond_start: 0,
+            cond_len: 0,
+            decl_start: 0,
+            decl_len: 1024,
+            label: NONE_U32,
+            match_subject_directly: false,
+        })
+        .collect();
+    let sheet_rules = StaticSheet {
+        strings: &["dup"],
+        u32s,
+        decls: decls_static,
+        sel_nodes,
+        rules: Box::leak(rules_overlap.into_boxed_slice()),
+        ..StaticSheet::EMPTY
+    };
+    assert!(
+        hydrate_static_sheet(&sheet_rules, SelectorCheckMode::Strict).is_err(),
+        "overlapping rule decl slices exceeding node budget must fail fast in prescan"
+    );
+
+    // 2. 关键帧嵌套停点 × 声明重叠切片（阻断 O(N^3) 预扫描）
+    let kf_stops: Vec<StaticKfStop> = (0..256)
+        .map(|_| StaticKfStop {
+            off_start: 2,
+            off_len: 1,
+            decl_start: 0,
+            decl_len: 1024,
+        })
+        .collect();
+    let kfs: Vec<StaticKeyframe> = (0..64)
+        .map(|_| StaticKeyframe {
+            name: 0,
+            stop_start: 0,
+            stop_len: 256,
+            cond_start: 0,
+            cond_len: 0,
+        })
+        .collect();
+    let sheet_kf = StaticSheet {
+        required_caps: CapabilityFlags::MOTION.bits(),
+        strings: &["spin"],
+        u32s,
+        decls: decls_static,
+        kf_stops: Box::leak(kf_stops.into_boxed_slice()),
+        keyframes: Box::leak(kfs.into_boxed_slice()),
+        ..StaticSheet::EMPTY
+    };
+    assert!(
+        hydrate_static_sheet(&sheet_kf, SelectorCheckMode::Strict).is_err(),
+        "overlapping keyframe stop/decl slices must fail fast in prescan"
+    );
+}
+
+#[test]
+fn theme_defaults_required_caps_and_validation_enforced_in_static_ir_and_api() {
+    let forged_name = sentinel_prop("td-attr-forged-zero");
+    let forged_static: &'static str = Box::leak(forged_name.clone().into_boxed_str());
+    let u32s: &'static [u32] = &[0, 2];
+    let sel_nodes: &'static [StaticSelNode] = &[
+        StaticSelNode::Pseudo(StaticSimplePseudo::Scope),
+        StaticSelNode::Compound {
+            element: None,
+            simples_start: 0,
+            simples_len: 1,
+            pseudo_element: None,
+        },
+        StaticSelNode::Complex {
+            head: 1,
+            tail_start: 0,
+            tail_len: 0,
+        },
+        StaticSelNode::List(1, 1),
+    ];
+    let val_nodes: &'static [StaticVal] = &[StaticVal::Var(0, NONE_U32, NONE_U32)];
+    let pool_entries: &'static [StaticPoolEntry] = &[StaticPoolEntry::Css { val: 0, raw: 2 }];
+    let decls: &'static [StaticDecl] = &[StaticDecl {
+        prop: StaticPropId::Std(StandardProperty::Color),
+        val: StaticDeclVal::Var(0),
+        important: false,
+    }];
+    let rules: &'static [StaticRule] = &[StaticRule {
+        sel_list: 3,
+        cond_start: 0,
+        cond_len: 0,
+        decl_start: 0,
+        decl_len: 1,
+        label: NONE_U32,
+        match_subject_directly: true,
+    }];
+    let var_expr: &'static str = Box::leak(format!("var({forged_name})").into_boxed_str());
+    let strings: &'static [&'static str] =
+        Box::leak(vec![forged_static, "attr(data-secret)", var_expr].into_boxed_slice());
+    let theme_defaults: &'static [StaticThemeDefault] = &[StaticThemeDefault {
+        custom_idx: 0,
+        raw: 1,
+    }];
+
+    // 1. 伪造 required_caps = 0 必须拒绝且不污染 PROP_INTERNER
+    let forged_sheet = StaticSheet {
+        required_caps: 0,
+        strings,
+        u32s,
+        val_nodes,
+        pool_entries,
+        custom_props: &[0],
+        decls,
+        sel_nodes,
+        rules,
+        theme_defaults,
+        ..StaticSheet::EMPTY
+    };
+    assert!(
+        hydrate_static_sheet(&forged_sheet, SelectorCheckMode::Strict).is_err(),
+        "theme_defaults carrying attr(...) with forged required_caps = 0 must be rejected"
+    );
+    assert!(
+        CustomPropId::lookup_existing(&forged_name).is_none(),
+        "rejected theme_defaults must not pollute PROP_INTERNER"
+    );
+
+    // 2. 携带 CSS_ATTR 掩码时合法通过，且 with_theme_defaults 覆写会精确重算 required_caps
+    let valid_sheet = StaticSheet {
+        required_caps: CapabilityFlags::CSS_ATTR.bits(),
+        ..forged_sheet
+    };
+    let hydrated = hydrate_static_sheet(&valid_sheet, SelectorCheckMode::Strict)
+        .expect("valid attr theme_defaults");
+    assert_eq!(hydrated.required_caps(), CapabilityFlags::CSS_ATTR);
+
+    let cleared = hydrated
+        .with_theme_defaults(&[(&forged_name, "rgb(1, 2, 3)")])
+        .expect("overwrite attr theme_default");
+    assert_eq!(cleared.required_caps(), CapabilityFlags::NONE);
+
+    let added_attr = cleared
+        .with_theme_defaults(&[(&forged_name, "attr(data-other)")])
+        .expect("re-add attr theme_default");
+    assert_eq!(added_attr.required_caps(), CapabilityFlags::CSS_ATTR);
+
+    // 3. checked_current 样式表的 with_theme_defaults 拒绝畸形声明值且零全局池污染
+    let bad_sentinel = sentinel_prop("td-bad-decl-zero-pollute");
+    assert!(
+        added_attr
+            .with_theme_defaults(&[(&bad_sentinel, "10px !important")])
+            .is_err()
+    );
+    assert!(
+        CustomPropId::lookup_existing(&bad_sentinel).is_none(),
+        "rejected with_theme_defaults must not intern property name"
+    );
+}
+
 #[cfg(feature = "runtime-css")]
 mod roundtrip_with_runtime_css {
     use super::*;
@@ -936,6 +1461,35 @@ mod roundtrip_with_runtime_css {
         assert!(
             hydrate_static_inline_decls(&FORGED_DEP_SYS).is_err(),
             "forged deprecated system color `Menu` on `color` must be rejected"
+        );
+    }
+
+    #[test]
+    fn zcs1_and_zct1_theme_defaults_attr_caps_and_validation_parity() {
+        let base = CompiledSheet::parse_css(
+            ".box { color: var(--td-p3b-attr-parity); }",
+            CapabilityMatrix::CURRENT,
+        )
+        .expect("parse base")
+        .with_theme_defaults(&[("--td-p3b-attr-parity", "attr(data-c)")])
+        .expect("attach attr theme default");
+        assert_eq!(base.required_caps(), CapabilityFlags::CSS_ATTR);
+
+        let zct = build_static_sheet(&base).expect("build ZCT1");
+        assert_eq!(zct.required_caps, CapabilityFlags::CSS_ATTR.bits());
+        let zct_hyd = zct.hydrate(true).expect("hydrate ZCT1");
+        assert_eq!(zct_hyd.required_caps(), CapabilityFlags::CSS_ATTR);
+
+        let mut zcs = crate::cascade::blob_encode::encode_compiled_sheet(&base);
+        let zcs_dec =
+            crate::cascade::blob_decode::decode_compiled_sheet(&zcs).expect("decode ZCS1");
+        assert_eq!(zcs_dec.required_caps(), CapabilityFlags::CSS_ATTR);
+
+        // 篡改 ZCS1 头部 required_caps（偏移 9..13）为 0 必须被 Phase 1 拒绝
+        zcs[9..13].copy_from_slice(&0u32.to_le_bytes());
+        assert!(
+            crate::cascade::blob_decode::decode_compiled_sheet(&zcs).is_err(),
+            "tampered ZCS1 required_caps = 0 must be rejected when theme_defaults uses attr()"
         );
     }
 }

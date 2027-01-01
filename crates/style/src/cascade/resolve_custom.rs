@@ -151,6 +151,7 @@ impl<'a> CustomResolver<'a> {
             !dep_mask.is_empty()
                 && raw_custom
                     .keys()
+                    .chain(prop_defs.keys())
                     .chain(sheet_theme_defaults.keys())
                     .chain(ephemeral_custom_props.keys())
                     .any(|id| {

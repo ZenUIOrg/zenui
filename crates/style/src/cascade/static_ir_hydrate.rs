@@ -35,6 +35,7 @@ use super::caps::{
     CapPredicate, CapabilityFlags, css_value_contains_dashed_border_style,
     css_value_contains_gradient, css_value_contains_grid_display, required_caps_for_decl,
     required_caps_for_property_initial_value, required_caps_for_standard_with,
+    required_caps_for_theme_default,
 };
 use super::deps::StagedRelationCompounds;
 use super::property::{
@@ -905,9 +906,17 @@ pub(super) fn hydrate_static_sheet_view(
         cond_arcs.push(Arc::new(rc));
     }
 
-    // 预统计实际被引用的 custom_props 与 pool_entries 引用计数（饱和至 2），供 `StaticCurrentMemo` 按需缓存有界序列化。
+    // 预统计实际被引用的 custom_props 与 pool_entries 引用计数（饱和至 2），供 `StaticCurrentMemo` 按需缓存有界序列化；
+    // 同时以即将消耗节点数的严格下界预检 `MAX_HYDRATED_TREE_NODES` 与关键帧上限，阻断重叠切片 O(N^2)/O(N^3) CPU DoS。
+    budget.charge_bytes(
+        prepared
+            .custom_names
+            .len()
+            .saturating_add(prepared.pool_entries.len()),
+    )?;
     let mut used_custom = vec![false; prepared.custom_names.len()];
     let mut used_pool = vec![0u8; prepared.pool_entries.len()];
+    let mut prescan_nodes = 0usize;
     for rule in sheet.rules {
         let ds = rule.decl_start as usize;
         let de = ds
@@ -917,6 +926,10 @@ pub(super) fn hydrate_static_sheet_view(
             .decls
             .get(ds..de)
             .ok_or_else(|| bad_static("decl slice out of bounds"))?;
+        prescan_nodes = prescan_nodes
+            .checked_add(slice.len().max(1))
+            .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+        budget.preview_nodes_fit(prescan_nodes)?;
         for &sd in slice {
             mark_decl_refs(sd, &mut used_custom, &mut used_pool);
         }
@@ -937,6 +950,16 @@ pub(super) fn hydrate_static_sheet_view(
             .kf_stops
             .get(s..e)
             .ok_or_else(|| bad_static("keyframe stop slice out of bounds"))?;
+        if stops_ir.len() > MAX_KEYFRAME_STOPS {
+            return Err(bad_static(
+                "@keyframes exceeds MAX_KEYFRAME_STOPS in StaticSheet",
+            ));
+        }
+        prescan_nodes = prescan_nodes
+            .checked_add(stops_ir.len().max(1))
+            .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+        budget.preview_nodes_fit(prescan_nodes)?;
+        let mut total_kf_decls = 0usize;
         for st in stops_ir {
             let ds = st.decl_start as usize;
             let de = ds
@@ -946,6 +969,16 @@ pub(super) fn hydrate_static_sheet_view(
                 .decls
                 .get(ds..de)
                 .ok_or_else(|| bad_static("decl slice out of bounds"))?;
+            total_kf_decls = total_kf_decls.saturating_add(slice.len());
+            if total_kf_decls > MAX_KEYFRAME_DECLS_PER_RULE {
+                return Err(bad_static(
+                    "@keyframes exceeds MAX_KEYFRAME_DECLS_PER_RULE in StaticSheet",
+                ));
+            }
+            prescan_nodes = prescan_nodes
+                .checked_add(slice.len())
+                .ok_or_else(|| bad_static("static IR hydrated AST node budget overflow"))?;
+            budget.preview_nodes_fit(prescan_nodes)?;
             for &sd in slice {
                 mark_decl_refs(sd, &mut used_custom, &mut used_pool);
             }
@@ -1049,6 +1082,7 @@ pub(super) fn hydrate_static_sheet_view(
             .saturating_mul(std::mem::size_of::<CompiledPropertyRule>()),
     )?;
     let mut staged_props = Vec::with_capacity(sheet.properties.len());
+    let mut prop_caps = CapabilityFlags::NONE;
     for prop in sheet.properties {
         let cidx = prop.custom_idx as usize;
         let syn_idx = prop.syntax as usize;
@@ -1056,12 +1090,6 @@ pub(super) fn hydrate_static_sheet_view(
             return Err(bad_static("property syntax index out of bounds"));
         };
         let initial_raw_ref = opt_str_at(sheet.strings, prop.initial_raw)?;
-        if let Some(raw_s) = initial_raw_ref {
-            if raw_s.len() > MAX_INTERNED_VALUE_BYTES {
-                return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
-            }
-            budget.check_css_tokenize_transient(raw_s, true, 3)?;
-        }
         let cs = prop.cond_start as usize;
         let ce = cs
             .checked_add(prop.cond_len as usize)
@@ -1069,11 +1097,6 @@ pub(super) fn hydrate_static_sheet_view(
         let cond_slice = cond_arcs
             .get(cs..ce)
             .ok_or_else(|| bad_static("condition slice out of bounds"))?;
-        check_registered_property_parts_for_current(
-            prepared.custom_names[cidx],
-            syn_ref,
-            initial_raw_ref,
-        )?;
         let prop_bytes = syntax_bytes[syn_idx]
             .saturating_add(initial_raw_ref.map_or(0, str::len))
             .saturating_add(
@@ -1087,6 +1110,18 @@ pub(super) fn hydrate_static_sheet_view(
                 .max(1),
         )?;
         budget.charge_bytes(prop_bytes)?;
+        if let Some(raw_s) = initial_raw_ref {
+            if raw_s.len() > MAX_INTERNED_VALUE_BYTES {
+                return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
+            }
+            budget.check_css_tokenize_transient(raw_s, true, 3)?;
+        }
+        check_registered_property_parts_for_current(
+            prepared.custom_names[cidx],
+            syn_ref,
+            initial_raw_ref,
+        )?;
+        prop_caps = prop_caps.union(required_caps_for_property_initial_value(initial_raw_ref));
         staged_props.push((
             prop.custom_idx,
             syn_ref.clone(),
@@ -1204,6 +1239,7 @@ pub(super) fn hydrate_static_sheet_view(
     )?;
     let mut seen_defaults = vec![false; prepared.custom_names.len()];
     let mut staged_defaults = Vec::with_capacity(sheet.theme_defaults.len());
+    let mut defaults_caps = CapabilityFlags::NONE;
     for td in sheet.theme_defaults {
         let cidx = td.custom_idx as usize;
         if seen_defaults[cidx] {
@@ -1216,10 +1252,11 @@ pub(super) fn hydrate_static_sheet_view(
         if raw.len() > MAX_INTERNED_VALUE_BYTES {
             return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
         }
-        budget.check_css_tokenize_transient(raw, false, 1)?;
-        check_custom_decl_raw_for_current(prepared.custom_names[cidx], Some(raw))?;
         budget.charge_nodes(1)?;
         budget.charge_bytes(raw.len().saturating_add(24))?;
+        budget.check_css_tokenize_transient(raw, false, 1)?;
+        check_custom_decl_raw_for_current(prepared.custom_names[cidx], Some(raw))?;
+        defaults_caps = defaults_caps.union(required_caps_for_theme_default(raw));
         staged_defaults.push((td.custom_idx, Arc::<str>::from(raw)));
     }
 
@@ -1229,7 +1266,9 @@ pub(super) fn hydrate_static_sheet_view(
         CapabilityFlags::NONE
     } else {
         CapabilityFlags::MOTION
-    };
+    }
+    .union(prop_caps)
+    .union(defaults_caps);
     for (_, _, dr, _, _, _, _, _) in &staged_rules {
         for &sd in &sheet.decls[dr.clone()] {
             actual_caps = actual_caps.union(required_caps_for_static_decl(
@@ -1239,11 +1278,6 @@ pub(super) fn hydrate_static_sheet_view(
                 &mut caps_cache,
             ));
         }
-    }
-    for (_, _, _, initial_raw, _) in &staged_props {
-        actual_caps = actual_caps.union(required_caps_for_property_initial_value(
-            initial_raw.as_deref(),
-        ));
     }
     for (_, stops, _) in &staged_keyframes {
         for (_, dr) in stops {

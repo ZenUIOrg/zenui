@@ -22,7 +22,7 @@ use super::super::caps::{
     CapPredicate, CapabilityFlags, css_value_contains_dashed_border_style,
     css_value_contains_gradient, css_value_contains_grid_display,
     required_caps_for_property_initial_value, required_caps_for_standard_parts,
-    required_caps_for_standard_with,
+    required_caps_for_standard_with, required_caps_for_theme_default,
 };
 use super::super::property::StandardProperty;
 use super::super::property_syntax::check_registered_property_parts_for_current;
@@ -181,6 +181,7 @@ pub(super) fn compute_staged_sheet_required_caps(
     staged_rules: &[StagedRule],
     staged_props: &[StagedPropertyRule],
     staged_kfs: &[StagedKeyframes],
+    staged_defaults: &[(usize, Arc<str>)],
     pool_entries: &[StagedBlobPoolEntry],
 ) -> Result<CapabilityFlags, SheetParseError> {
     let mut cache = PoolCapsCache::new(r, pool_entries.len())?;
@@ -205,6 +206,9 @@ pub(super) fn compute_staged_sheet_required_caps(
         for &decl in &sr.decls {
             caps = caps.union(cache.decl_caps(decl, pool_entries));
         }
+    }
+    for (_, raw) in staged_defaults {
+        caps = caps.union(required_caps_for_theme_default(raw));
     }
     Ok(caps)
 }
@@ -334,6 +338,7 @@ pub(super) fn validate_staged_sheet_for_current(
     staged_kfs: &[StagedKeyframes],
     staged_props: &[StagedPropertyRule],
     staged_rules: &[StagedRule],
+    staged_defaults: &[(usize, Arc<str>)],
     custom_names: &[&str],
     pool_entries: &[StagedBlobPoolEntry],
     pool_ref_counts: &[u8],
@@ -421,6 +426,10 @@ pub(super) fn validate_staged_sheet_for_current(
                 &mut cache,
             )?;
         }
+    }
+    for (p_idx, raw) in staged_defaults {
+        r.check_css_tokenize_transient(raw, false, 1)?;
+        check_custom_decl_raw_for_current(custom_names[*p_idx], Some(raw))?;
     }
     Ok(())
 }

@@ -25,9 +25,8 @@ use zenui_css_parse::parser::parse_stylesheet;
 use super::capability::CapabilityError;
 #[cfg(feature = "runtime-css")]
 use super::capability::{CapabilityMatrix, CapabilityProfile};
-use super::caps::CapabilityFlags;
-#[cfg(feature = "runtime-css")]
-use super::caps::required_caps_for_sheet_parts;
+use super::capability_resolve::check_custom_decl_raw_for_current;
+use super::caps::{CapabilityFlags, required_caps_for_sheet_parts};
 use super::computed::Inherited;
 #[cfg(feature = "runtime-css")]
 use super::deps::StagedRelationCompounds;
@@ -39,7 +38,8 @@ use super::matcher::{conditions_active_with_deps, match_selector_list_with_plan}
 use super::matcher_conditions::{conditions_active_without_container, document_conditions_active};
 use super::property::{CustomPropId, InternCapacityError, MAX_INTERNED_NAME_BYTES, PropertyId};
 #[cfg(feature = "runtime-css")]
-use super::property_syntax::{is_valid_full_cascade_property_rule, parse_public_property_syntax};
+use super::property_syntax::is_valid_full_cascade_property_rule;
+use super::property_syntax::parse_public_property_syntax;
 #[cfg(feature = "runtime-css")]
 use super::relation::CompoundId;
 use super::relation::RelationCapacityError;
@@ -291,32 +291,7 @@ pub enum PropertySyntax {
 impl PropertySyntax {
     /// 解析 `@property` 的 `syntax` 描述串（不含外层引号）。
     pub fn parse(raw: &str) -> Option<Self> {
-        #[cfg(feature = "runtime-css")]
-        {
-            parse_public_property_syntax(raw)
-        }
-        #[cfg(not(feature = "runtime-css"))]
-        {
-            match raw.trim_ascii() {
-                "*" => Some(Self::Universal),
-                "<length>" => Some(Self::Length),
-                "<percentage>" => Some(Self::Percentage),
-                "<length-percentage>" => Some(Self::LengthPercentage),
-                "<color>" => Some(Self::Color),
-                "<number>" => Some(Self::Number),
-                "<integer>" => Some(Self::Integer),
-                "<angle>" => Some(Self::Angle),
-                "<time>" => Some(Self::Time),
-                "<resolution>" => Some(Self::Resolution),
-                "<custom-ident>" => Some(Self::CustomIdent),
-                "<string>" => Some(Self::StringVal),
-                "<url>" => Some(Self::Url),
-                "<image>" => Some(Self::Image),
-                "<transform-function>" => Some(Self::TransformFunction),
-                "<transform-list>" => Some(Self::TransformList),
-                _ => None,
-            }
-        }
+        parse_public_property_syntax(raw)
     }
 }
 
@@ -1122,6 +1097,9 @@ impl CompiledSheet {
             if val.len() > super::value::MAX_INTERNED_VALUE_BYTES {
                 return Err(SheetParseError::Intern(DeclInternError::ValueCapacity));
             }
+            if self.data.checked_current {
+                check_custom_decl_raw_for_current(name, Some(val))?;
+            }
         }
         let names: Vec<&str> = pairs.iter().map(|&(n, _)| n).collect();
         let ids = CustomPropId::try_intern_batch(&names)
@@ -1160,6 +1138,12 @@ impl CompiledSheet {
         };
         data.identity_id = next_sheet_identity_id();
         data.theme_defaults = defaults;
+        data.required_caps = required_caps_for_sheet_parts(
+            &data.rules,
+            &data.properties,
+            &data.keyframes,
+            &data.theme_defaults,
+        );
         Ok(Self {
             data: Arc::new(data),
         })
@@ -1477,7 +1461,7 @@ impl SheetBuilder {
                 &self.layer_order,
             );
         let required_caps =
-            required_caps_for_sheet_parts(&rules, &self.properties, &self.keyframes);
+            required_caps_for_sheet_parts(&rules, &self.properties, &self.keyframes, &[]);
         CompiledSheet {
             data: Arc::new(CompiledSheetData {
                 identity_id: next_sheet_identity_id(),

@@ -568,7 +568,6 @@ struct ResolvedContainer {
 }
 
 fn container_name_entry_matches(entry: &str, target: &str) -> bool {
-    #[cfg(feature = "runtime-css")]
     if entry.contains('\\') {
         if let Ok(toks) = zenui_css_value_parse::lexer::tokenize(entry)
             && toks.iter().all(|t| {

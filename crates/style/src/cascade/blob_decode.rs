@@ -404,6 +404,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
             &staged_kfs,
             &staged_props,
             &staged_rules,
+            &staged_defaults,
             &custom_names,
             &pool_entries,
             &used_pool,
@@ -428,6 +429,7 @@ pub(crate) fn decode_compiled_sheet_with_mode(
         &staged_rules,
         &staged_props,
         &staged_kfs,
+        &staged_defaults,
         &pool_entries,
     )?;
     if header_caps != computed_caps {

@@ -8,9 +8,9 @@
 #[cfg(feature = "runtime-css")]
 use zenui_css_value_parse::at_rule::PropertyRule;
 use zenui_css_value_parse::lexer::{CssToken, SpannedToken, tokenize};
-#[cfg(feature = "runtime-css")]
-use zenui_css_value_parse::property_syntax::parse_syntax_string;
-use zenui_css_value_parse::property_syntax::{CssSyntaxDef, parse_syntax_tokens};
+use zenui_css_value_parse::property_syntax::{
+    CssSyntaxDef, parse_syntax_string, parse_syntax_tokens,
+};
 use zenui_css_value_parse::value::{
     CalcExpr, CssColor, CssValue, ListSeparator, Unit, parse_value,
 };
@@ -62,7 +62,6 @@ pub(crate) use facts::{
 
 /// 按 CSS Properties & Values API Level 1 解析 `@property` `syntax` 描述串。
 /// 拒绝 `*` 与其他分支联合、拒绝注释、拒绝非法/保留关键字、拒绝 `<transform-list>+` / `<transform-list>#`。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn parse_property_syntax(raw: &str) -> Option<ParsedPropertySyntax> {
     parse_syntax_string(raw, true)
 }
@@ -108,7 +107,6 @@ fn syntax_def_to_public(parsed: CssSyntaxDef) -> PropertySyntax {
 }
 
 /// 将解析结果转换为对外 [`PropertySyntax`] 表示。
-#[cfg(feature = "runtime-css")]
 pub(crate) fn parse_public_property_syntax(raw: &str) -> Option<PropertySyntax> {
     parse_property_syntax(raw).map(syntax_def_to_public)
 }

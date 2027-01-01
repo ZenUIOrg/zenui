@@ -891,7 +891,7 @@ pub struct StaticRule {
     pub match_subject_directly: bool,
 }
 
-/// 静态 `@property` 规则（无 `@layer` 字段，携带编译期预解析的初始值 `val_nodes` 下标）。
+/// 静态 `@property` 规则（无 `@layer` 字段，携带原始初始值文本下标，水合期经单源语法校验）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StaticPropRule {
     /// 自定义属性在 `custom_props` 中的下标。
