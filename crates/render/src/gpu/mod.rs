@@ -958,7 +958,8 @@ impl GpuRenderer {
         ))
     }
 
-    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`。
+    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`，
+    /// 并在提交成功后调用 [`Self::clear_post_ephemeral_bgs`]、录制或提交失败时调用 [`Self::rollback_unsubmitted_frame`]。
     pub fn render_with_recorder(
         &mut self,
         scene: &Scene,
@@ -1011,7 +1012,8 @@ impl GpuRenderer {
         }
     }
 
-    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 用保留绘制记录编码完整帧。
+    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 用保留绘制记录编码完整帧；
+    /// 提交成功后调用 [`Self::clear_post_ephemeral_bgs`]，录制或提交失败时调用 [`Self::rollback_unsubmitted_frame`]。
     pub fn render_prepared_with_recorder(
         &mut self,
         scene: &Scene,

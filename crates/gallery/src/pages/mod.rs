@@ -41,7 +41,7 @@ pub(crate) use card::CardPage;
 pub(crate) use checkbox::CheckboxPage;
 pub(crate) use empty::EmptyPage;
 pub(crate) use field::FieldPage;
-pub(crate) use icons::{IconCatalogStore, IconFilter, IconsPage, new_icon_catalog_store};
+pub(crate) use icons::IconsPage;
 pub(crate) use input::InputPage;
 pub(crate) use input_group::InputGroupPage;
 pub(crate) use item::ItemPage;

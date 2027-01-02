@@ -1679,28 +1679,39 @@ fn tailwind_rtl_scale_x_mirrors_directional_lucide_icons_on_gpu() {
         ("check", zenui_icons_lucide::CHECK),
         ("search", zenui_icons_lucide::SEARCH),
     ] {
-        let mut rt = zenui::Runtime::new();
-        rt.mount(move || {
-            zenui::view! {
-                <view class="relative size-full bg-white text-black">
-                    <icon glyph={glyph} mirror={true} class="absolute top-2 left-2 size-6" />
-                </view>
-            }
-        })
-        .expect("mount non-directional icon");
-        let snap = rt.presentation().expect("snapshot");
-        let rtl_env = test_env().with_direction(Direction::Rtl);
-        let scene_ltr =
-            Scene::build_with(&snap, viewport, &test_env(), &InteractionPaths::default())
-                .expect("LTR scene");
-        let scene_rtl = Scene::build_with(&snap, viewport, &rtl_env, &InteractionPaths::default())
-            .expect("RTL scene");
-        let px_ltr = render(&context, &scene_ltr, TextureFormat::Bgra8Unorm, 64, 64);
-        let px_rtl = render(&context, &scene_rtl, TextureFormat::Bgra8Unorm, 64, 64);
-        assert!(
-            px_ltr.differing(&px_rtl).is_empty(),
-            "non-directional `{icon_name}` must render identical pixels in LTR and RTL"
-        );
+        for explicit_true in [false, true] {
+            let mut rt = zenui::Runtime::new();
+            rt.mount(move || {
+                if explicit_true {
+                    zenui::view! {
+                        <view class="relative size-full bg-white text-black">
+                            <icon glyph={glyph} mirror={true} class="absolute top-2 left-2 size-6" />
+                        </view>
+                    }
+                } else {
+                    zenui::view! {
+                        <view class="relative size-full bg-white text-black">
+                            <icon glyph={glyph} class="absolute top-2 left-2 size-6" />
+                        </view>
+                    }
+                }
+            })
+            .expect("mount non-directional icon");
+            let snap = rt.presentation().expect("snapshot");
+            let rtl_env = test_env().with_direction(Direction::Rtl);
+            let scene_ltr =
+                Scene::build_with(&snap, viewport, &test_env(), &InteractionPaths::default())
+                    .expect("LTR scene");
+            let scene_rtl =
+                Scene::build_with(&snap, viewport, &rtl_env, &InteractionPaths::default())
+                    .expect("RTL scene");
+            let px_ltr = render(&context, &scene_ltr, TextureFormat::Bgra8Unorm, 64, 64);
+            let px_rtl = render(&context, &scene_rtl, TextureFormat::Bgra8Unorm, 64, 64);
+            assert!(
+                px_ltr.differing(&px_rtl).is_empty(),
+                "non-directional `{icon_name}` (explicit_true={explicit_true}) must render identical pixels in LTR and RTL"
+            );
+        }
     }
 }
 

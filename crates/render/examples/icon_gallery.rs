@@ -51,20 +51,22 @@ fn custom_mark() -> IconShape {
     IconShape::from_svg_paths(["M4 4L20 4L12 20Z"]).expect("valid SVG triangle")
 }
 
-fn icon_id(snapshot: &PresentationSnapshot, name: &str) -> NodeId {
+fn icon_id(snapshot: &PresentationSnapshot, name: &str, glyph: Option<IconGlyph>) -> NodeId {
     snapshot
         .elements()
         .find(|element| {
             element.tag() == "icon"
-                && (element
-                    .attr("name")
-                    .and_then(SnapshotAttr::as_text)
-                    .is_some_and(|value| value == name)
-                    || element
+                && if let Some(target) = glyph {
+                    element
                         .attr("glyph")
                         .and_then(SnapshotAttr::as_icon)
-                        .and_then(IconGlyph::name)
-                        .is_some_and(|value| value == name))
+                        .is_some_and(|value| value == target)
+                } else {
+                    element
+                        .attr("name")
+                        .and_then(SnapshotAttr::as_text)
+                        .is_some_and(|value| value == name)
+                }
         })
         .map(SnapshotElement::id)
         .unwrap_or_else(|| panic!("no icon named {name}"))
@@ -87,15 +89,23 @@ fn main() {
         )
         .expect("icon scene");
         println!("direction={direction:?}");
-        for &(name, _) in SAMPLE_ICONS {
-            report(&snapshot, &scene, name, direction);
+        for &(name, glyph) in SAMPLE_ICONS {
+            report(&snapshot, &scene, name, Some(glyph), direction);
         }
-        report(&snapshot, &scene, "app-mark", direction);
+        report(&snapshot, &scene, "app-mark", None, direction);
     }
 }
 
-fn report(snapshot: &PresentationSnapshot, scene: &Scene, name: &str, direction: Direction) {
-    let element = scene.node(icon_id(snapshot, name)).expect("icon element");
+fn report(
+    snapshot: &PresentationSnapshot,
+    scene: &Scene,
+    name: &str,
+    glyph: Option<IconGlyph>,
+    direction: Direction,
+) {
+    let element = scene
+        .node(icon_id(snapshot, name, glyph))
+        .expect("icon element");
     let icon = element.icon().expect("icon placement");
     let rtl_mirror = direction == Direction::Rtl
         && icon.flags().contains(zenui_render::IconFlags::RTL_MIRROR)

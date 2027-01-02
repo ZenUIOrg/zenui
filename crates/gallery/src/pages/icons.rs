@@ -1,62 +1,15 @@
 //! Lucide 图标可见交互页：基于 `zenui-icons-lucide-catalog`（1,594 规范图标）与编译期
 //! `icon_svg!` 自定义图标，支持实时搜索、分类筛选、尺寸/描边/RTL 实时切换与右侧检查器。
 
-use zenui::model::{FieldId, FilterId, FilterSpec, Row, SchemaBuilder, StoreError};
 use zenui::prelude::*;
 use zenui::shadcn::{Button, ButtonSize, ButtonVariant};
+use zenui::view::component;
 use zenui_icons_lucide_catalog::{ALL, ALL_CANONICAL, LucideCatalogEntry, entry_by_name};
 
 use crate::{CUSTOM_MARK_GLYPH, CUSTOM_MARK_ICON, CUSTOM_MARK_PATHS};
 
 /// 网格单次挂载卡片上限：搜索或筛选命中超限时保持轻快布局，并在摘要中精确展示“已显示 / 总匹配”。
 const MAX_VISIBLE_CARDS: usize = 120;
-
-/// 图标目录 `RowStore`（必须在挂载期之外初始化并填充，遵循 ZenUI `model_write_gate` 约束）。
-#[derive(Clone)]
-pub(crate) struct IconCatalogStore(RowStore<CatalogRow>);
-
-/// 创建并预填默认 93 个精选 Lucide 图标的目录 `RowStore`（须在组件挂载期之外调用）。
-pub(crate) fn new_icon_catalog_store() -> IconCatalogStore {
-    let schema = SchemaBuilder::new()
-        .filter(AllCatalogFilter)
-        .build()
-        .expect("icon catalog schema");
-    let store = RowStore::new(schema);
-    sync_catalog_store(&store, "", IconFilter::All);
-    IconCatalogStore(store)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CatalogRow {
-    entry: &'static LucideCatalogEntry,
-}
-
-impl Row for CatalogRow {
-    type Key = &'static str;
-
-    fn key(&self) -> Self::Key {
-        self.entry.name
-    }
-}
-
-const ALL_CATALOG_FILTER_ID: FilterId = FilterId::new(0);
-
-#[derive(Clone, Copy)]
-struct AllCatalogFilter;
-
-impl FilterSpec<CatalogRow> for AllCatalogFilter {
-    fn id(&self) -> FilterId {
-        ALL_CATALOG_FILTER_ID
-    }
-
-    fn watched_fields(&self) -> &'static [FieldId] {
-        &[]
-    }
-
-    fn matches(&self, _: &CatalogRow) -> bool {
-        true
-    }
-}
 
 fn select_visible_entries(
     needle_lower: &str,
@@ -86,24 +39,6 @@ fn select_visible_entries(
         }
     }
     (visible, total_matched, false)
-}
-
-fn sync_catalog_store(store: &RowStore<CatalogRow>, raw_query: &str, filter: IconFilter) {
-    let needle = raw_query.trim().to_ascii_lowercase();
-    let (desired, _, _) = select_visible_entries(&needle, filter);
-    let existing_ids = store
-        .rows(AllCatalogFilter)
-        .and_then(|rows| rows.ids())
-        .unwrap_or_default();
-    let _ = store.transaction(|txn| {
-        for id in existing_ids {
-            txn.remove(id)?;
-        }
-        for entry in desired {
-            txn.insert(CatalogRow { entry })?;
-        }
-        Ok::<(), StoreError>(())
-    });
 }
 
 /// shadcn 核心 UI 组件直接引用的 17 个基础图标。
@@ -229,7 +164,7 @@ fn is_shadcn_core(entry: &LucideCatalogEntry) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum IconFilter {
+enum IconFilter {
     #[default]
     All,
     ShadcnCore,
@@ -438,11 +373,9 @@ fn inspector_preview_icon_sheet(
 
 /// 图标展示与实时交互检查页。
 #[component]
-pub(crate) fn IconsPage(
-    store: IconCatalogStore,
-    query: Signal<String>,
-    filter: Signal<IconFilter>,
-) -> MountResult<MountPlan> {
+pub fn IconsPage() -> MountResult<MountPlan> {
+    let query = signal(String::new());
+    let filter = signal(IconFilter::All);
     let size = signal(IconSize::Px24);
     let stroke = signal(StrokePreset::Regular);
     let rtl_preview = signal(false);
@@ -460,13 +393,15 @@ pub(crate) fn IconsPage(
         .count();
     let directional_label = format!("Directional ({directional_count})");
 
-    let catalog_store = store.0;
+    // 单一派生源驱动网格槽位与摘要计数：无 `RowStore` 写入，支持任意 `<Show>`/`<For>` 嵌套与窗口关闭重开。
+    let visible_state = memo(move || {
+        let needle = query.get().trim().to_ascii_lowercase();
+        select_visible_entries(&needle, filter.get())
+    });
 
     let has_query = memo(move || !query.get().is_empty());
     let summary = memo(move || {
-        let needle = query.get().trim().to_ascii_lowercase();
-        let f = filter.get();
-        let (visible, total_matched, is_featured_default) = select_visible_entries(&needle, f);
+        let (visible, total_matched, is_featured_default) = visible_state.get();
         if is_featured_default {
             format!(
                 "Showing {} featured of {} Lucide icons (+ {alias_count} aliases searchable) + 1 icon_svg! custom mark",
@@ -488,37 +423,6 @@ pub(crate) fn IconsPage(
         }
     });
 
-    let store_input = catalog_store.clone();
-    let clear_search_node = zenui::view::ChildrenFactory::from({
-        let store_clear = catalog_store.clone();
-        move || {
-            let store_show = store_clear.clone();
-            Ok(MountPlan::new(vec![zenui::view::show(
-                has_query,
-                move || {
-                    let store = store_show.clone();
-                    view! {
-                        <Button
-                            aria:label="Clear search"
-                            variant={ButtonVariant::Ghost}
-                            size={ButtonSize::IconXs}
-                            on:click={move || {
-                                sync_catalog_store(&store, "", filter.get());
-                                query.set(String::new());
-                            }}
-                        >
-                            <icon glyph={zenui::icons::X} />
-                        </Button>
-                    }
-                },
-                None,
-            )]))
-        }
-    });
-    let store_all = catalog_store.clone();
-    let store_core = catalog_store.clone();
-    let store_dir = catalog_store.clone();
-
     view! {
         <view class="w-full h-full flex flex-col gap-4 min-h-0 bg-transparent">
             <view class="flex flex-col gap-3 shrink-0 p-4 rounded-xl border border-border bg-card text-card-foreground">
@@ -530,13 +434,18 @@ pub(crate) fn IconsPage(
                             placeholder="Filter icons by kebab-case name (e.g. chevron, loader-2, a-arrow-down)..."
                             class="border-0 p-0 bg-transparent outline-none text-sm text-foreground placeholder:text-muted-foreground"
                             value={query}
-                            on:input={move |event: &mut InputEvent| {
-                                let next = event.value().to_owned();
-                                sync_catalog_store(&store_input, &next, filter.get());
-                                query.set(next);
-                            }}
+                            on:input={move |event: &mut InputEvent| query.set(event.value().to_owned())}
                         />
-                        {clear_search_node}
+                        <Show when={has_query}>
+                            <Button
+                                aria:label="Clear search"
+                                variant={ButtonVariant::Ghost}
+                                size={ButtonSize::IconXs}
+                                on:click={move || query.set(String::new())}
+                            >
+                                <icon glyph={zenui::icons::X} />
+                            </Button>
+                        </Show>
                     </view>
 
                     <view class="flex flex-row items-center gap-1.5 bg-transparent">
@@ -546,10 +455,7 @@ pub(crate) fn IconsPage(
                             size={ButtonSize::Xs}
                             class={pressed_pill_sheet()}
                             aria:pressed={memo(move || filter.get() == IconFilter::All)}
-                            on:click={move || {
-                                sync_catalog_store(&store_all, &query.get(), IconFilter::All);
-                                filter.set(IconFilter::All);
-                            }}
+                            on:click={move || filter.set(IconFilter::All)}
                         >
                             <text>{once(all_label)}</text>
                         </Button>
@@ -559,10 +465,7 @@ pub(crate) fn IconsPage(
                             size={ButtonSize::Xs}
                             class={pressed_pill_sheet()}
                             aria:pressed={memo(move || filter.get() == IconFilter::ShadcnCore)}
-                            on:click={move || {
-                                sync_catalog_store(&store_core, &query.get(), IconFilter::ShadcnCore);
-                                filter.set(IconFilter::ShadcnCore);
-                            }}
+                            on:click={move || filter.set(IconFilter::ShadcnCore)}
                         >
                             <text>{once(core_label)}</text>
                         </Button>
@@ -572,10 +475,7 @@ pub(crate) fn IconsPage(
                             size={ButtonSize::Xs}
                             class={pressed_pill_sheet()}
                             aria:pressed={memo(move || filter.get() == IconFilter::Directional)}
-                            on:click={move || {
-                                sync_catalog_store(&store_dir, &query.get(), IconFilter::Directional);
-                                filter.set(IconFilter::Directional);
-                            }}
+                            on:click={move || filter.set(IconFilter::Directional)}
                         >
                             <text>{once(directional_label)}</text>
                         </Button>
@@ -670,7 +570,7 @@ pub(crate) fn IconsPage(
                     <view class="flex flex-col gap-5 p-1 pe-4 pb-4 bg-transparent">
                         <view class="flex flex-row flex-wrap gap-2.5 bg-transparent">
                             <BuiltinIconGrid
-                                store={catalog_store}
+                                visible_state={visible_state}
                                 size={size}
                                 stroke={stroke}
                                 rtl_preview={rtl_preview}
@@ -730,7 +630,7 @@ pub(crate) fn IconsPage(
 
 #[component]
 fn BuiltinIconGrid(
-    store: RowStore<CatalogRow>,
+    visible_state: Memo<(Vec<&'static LucideCatalogEntry>, usize, bool)>,
     size: Signal<IconSize>,
     stroke: Signal<StrokePreset>,
     rtl_preview: Signal<bool>,
@@ -739,51 +639,68 @@ fn BuiltinIconGrid(
     let symmetric_icon_class = memo(move || symmetric_icon_sheet(size.get(), stroke.get()));
     let directional_icon_class =
         memo(move || directional_icon_sheet(size.get(), stroke.get(), rtl_preview.get()));
-    let selected_memo = memo(move || Some(selected.get()));
-    let selected_selector = zenui::key_selector(selected_memo);
-    let rows = store.rows(AllCatalogFilter).expect("catalog rows");
 
-    view! {
-        <For each={rows} key={|row: &CatalogRow| row.entry.name}>
-            {move |row: RowView<CatalogRow>| {
-                let entry = row.get().entry;
-                let icon_class = if entry.directional {
-                    directional_icon_class
-                } else {
-                    symmetric_icon_class
-                };
-                let is_selected = selected_selector.watch(SelectedIcon::Catalog(entry));
-                icon_card(entry, icon_class, is_selected, selected)
-            }}
-        </For>
+    let mut nodes = Vec::with_capacity(MAX_VISIBLE_CARDS);
+    for slot_idx in 0..MAX_VISIBLE_CARDS {
+        nodes.push(component("IconCardSlot", move || {
+            icon_card_slot(
+                slot_idx,
+                visible_state,
+                symmetric_icon_class,
+                directional_icon_class,
+                selected,
+            )
+        }));
     }
+    Ok(MountPlan::new(nodes))
 }
 
-fn icon_card(
-    entry: &'static LucideCatalogEntry,
-    icon_class: Memo<SheetRef>,
-    is_selected: Signal<bool>,
+fn icon_card_slot(
+    slot_idx: usize,
+    visible_state: Memo<(Vec<&'static LucideCatalogEntry>, usize, bool)>,
+    symmetric_icon_class: Memo<SheetRef>,
+    directional_icon_class: Memo<SheetRef>,
     selected: Signal<SelectedIcon>,
 ) -> MountResult<MountPlan> {
-    let name = entry.name;
-    let directional = entry.directional;
-    let glyph = entry.glyph;
+    let slot_entry = memo(move || visible_state.get().0.get(slot_idx).copied());
+    let slot_visible = memo(move || slot_entry.get().is_some());
+    let slot_name = memo(move || slot_entry.get().map_or("", |e| e.name).to_owned());
+    let slot_glyph = memo(move || slot_entry.get().map_or(zenui::icons::CHECK, |e| e.glyph));
+    let slot_dir = memo(move || slot_entry.get().is_some_and(|e| e.directional));
+    let slot_icon_class = memo(move || {
+        if slot_dir.get() {
+            directional_icon_class.get()
+        } else {
+            symmetric_icon_class.get()
+        }
+    });
+    let slot_pressed = memo(move || {
+        slot_entry
+            .get()
+            .is_some_and(|entry| selected.get() == SelectedIcon::Catalog(entry))
+    });
 
     view! {
-        <button
-            aria:label={name}
-            class="w-[120px] min-h-[96px] flex flex-col items-center justify-center gap-1.5 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
-            aria:pressed={is_selected}
-            on:click={move || selected.set(SelectedIcon::Catalog(entry))}
-        >
-            <view class="h-8 flex items-center justify-center bg-transparent">
-                <icon glyph={glyph} class={icon_class} />
-            </view>
-            <text class="w-full text-center text-xs truncate text-muted-foreground">{name}</text>
-            <Show when={once(directional)}>
-                <text class="text-[10px] font-medium text-primary">"RTL"</text>
-            </Show>
-        </button>
+        <Show when={slot_visible}>
+            <button
+                aria:label={slot_name}
+                class="w-[120px] min-h-[96px] flex flex-col items-center justify-center gap-1.5 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
+                aria:pressed={slot_pressed}
+                on:click={move || {
+                    if let Some(entry) = slot_entry.get() {
+                        selected.set(SelectedIcon::Catalog(entry));
+                    }
+                }}
+            >
+                <view class="h-8 flex items-center justify-center bg-transparent">
+                    <icon glyph={slot_glyph} class={slot_icon_class} />
+                </view>
+                <text class="w-full text-center text-xs truncate text-muted-foreground">{slot_name}</text>
+                <Show when={slot_dir}>
+                    <text class="text-[10px] font-medium text-primary">"RTL"</text>
+                </Show>
+            </button>
+        </Show>
     }
 }
 

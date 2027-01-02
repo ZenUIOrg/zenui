@@ -207,7 +207,55 @@ fn close_path_resets_subpath_start_and_op_cap_and_unsupported_attrs_reject() {
         "relative command after ClosePath must start from subpath origin"
     );
 
-    // 超过 `MAX_ICON_PATH_OPS` 的直线路径与多边形均必须显式报错。
+    // 直接测试内层逐段预算守卫（`parse_d_to_path_els` 与 `element_to_path_elements`）：
+    // 绕开外层总操作上限，确保 `<path>`、`<polyline>` 与 `<polygon>`（含闭合 `ClosePath`）各自立即熔断。
+    let err_d =
+        super::parse_d_to_path_els("M0 0 L1 1 L2 2 L3 3 L4 4", 0.05, 1e-4, 4, Span::call_site())
+            .expect_err("path exceeding inner max_ops must fail");
+    assert!(
+        err_d.to_string().contains("maximum path op budget"),
+        "unexpected parse_d op-budget error: {err_d}"
+    );
+
+    let poly_doc = roxmltree::Document::parse(
+        r#"<svg viewBox="0 0 24 24">
+            <polyline points="0,0 1,1 2,2 3,3 4,4" />
+            <polygon points="0,0 1,1 2,2 3,3" />
+        </svg>"#,
+    )
+    .expect("parse poly svg");
+    let polyline_node = poly_doc
+        .descendants()
+        .find(|n| n.has_tag_name("polyline"))
+        .expect("polyline node");
+    let err_polyline = super::element_to_path_elements(
+        &polyline_node,
+        "polyline",
+        0.05,
+        1e-4,
+        4,
+        Span::call_site(),
+    )
+    .expect_err("polyline exceeding max_ops must fail");
+    assert!(
+        err_polyline.to_string().contains("maximum path op budget"),
+        "unexpected polyline op-budget error: {err_polyline}"
+    );
+
+    let polygon_node = poly_doc
+        .descendants()
+        .find(|n| n.has_tag_name("polygon"))
+        .expect("polygon node");
+    // 4 个顶点 + 1 个 ClosePath = 5 ops > max_ops=4，定向验证 `polygon` 闭合段预算校验。
+    let err_polygon =
+        super::element_to_path_elements(&polygon_node, "polygon", 0.05, 1e-4, 4, Span::call_site())
+            .expect_err("polygon ClosePath pushing past max_ops must fail");
+    assert!(
+        err_polygon.to_string().contains("maximum path op budget"),
+        "unexpected polygon op-budget error: {err_polygon}"
+    );
+
+    // 端到端编译管线同样对超过 `MAX_ICON_PATH_OPS` 的路径显式报错。
     let many_lines = format!(
         r#"<svg viewBox="0 0 24 24"><path d="M0 0{}" /></svg>"#,
         " L1 1".repeat(MAX_ICON_PATH_OPS + 2)

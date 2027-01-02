@@ -10,10 +10,10 @@ use zenui::ui::behavior::announce::Announcer;
 
 use crate::pages::{
     AlertPage, AspectRatioPage, AvatarPage, BadgePage, ButtonGroupPage, ButtonPage, CardPage,
-    CheckboxPage, EmptyPage, FieldPage, IconCatalogStore, IconFilter, IconsPage, InputGroupPage,
-    InputPage, ItemPage, KbdPage, LabelPage, MarkerPage, NativeSelectPage, Page, PageSection,
-    ProgressPage, RadioGroupPage, SeparatorPage, SkeletonPage, SliderPage, SpinnerPage, SwitchPage,
-    TextareaPage, ToggleGroupPage, TogglePage, new_icon_catalog_store,
+    CheckboxPage, EmptyPage, FieldPage, IconsPage, InputGroupPage, InputPage, ItemPage, KbdPage,
+    LabelPage, MarkerPage, NativeSelectPage, Page, PageSection, ProgressPage, RadioGroupPage,
+    SeparatorPage, SkeletonPage, SliderPage, SpinnerPage, SwitchPage, TextareaPage,
+    ToggleGroupPage, TogglePage,
 };
 
 /// 可见 gallery 的窗口目录键。
@@ -102,17 +102,14 @@ pub fn open_gallery_window_with(
     runtime: &mut Runtime,
     options: GalleryLaunchOptions,
 ) -> Result<WindowCtx, WindowError> {
-    let icon_catalog = new_icon_catalog_store();
     runtime.declare_windows(move |catalog| {
-        let icon_catalog = icon_catalog.clone();
         catalog.window(
             WindowSpec::new(GALLERY_WINDOW)
                 .primary()
                 .titled("ZenUI Gallery")
                 .sized(1280, 840),
             move |window| {
-                let icon_catalog = icon_catalog.clone();
-                view! { <GalleryShell window={window} options={options} icon_catalog={icon_catalog} /> }
+                view! { <GalleryApp window={window} options={options} /> }
             },
         )?;
         Ok(())
@@ -126,22 +123,10 @@ pub fn GalleryApp(
     window: WindowCtx,
     #[optional] options: GalleryLaunchOptions,
 ) -> MountResult<MountPlan> {
-    let icon_catalog = new_icon_catalog_store();
-    view! { <GalleryShell window={window} options={options} icon_catalog={icon_catalog} /> }
-}
-
-#[component]
-fn GalleryShell(
-    window: WindowCtx,
-    options: GalleryLaunchOptions,
-    icon_catalog: IconCatalogStore,
-) -> MountResult<MountPlan> {
     let cx = mount_cx()?;
     let announcer = Announcer::with_delay(cx.clock()?, Duration::from_millis(50));
 
     let page = signal(options.initial_page);
-    let icon_query = signal(String::new());
-    let icon_filter = signal(IconFilter::All);
     let rtl = signal(options.initial_rtl);
     let text_scale = signal(TextScale::Pct100);
     let dark = memo(move || {
@@ -201,21 +186,6 @@ fn GalleryShell(
             Appearance::Light
         });
     };
-
-    let icons_page_slot = zenui::view::ChildrenFactory::from({
-        let icon_catalog = icon_catalog.clone();
-        move || {
-            let store = icon_catalog.clone();
-            Ok(MountPlan::new(vec![zenui::view::show(
-                is_icons,
-                move || {
-                    let store = store.clone();
-                    view! { <IconsPage store={store} query={icon_query} filter={icon_filter} /> }
-                },
-                None,
-            )]))
-        }
-    });
 
     view! {
         <view
@@ -335,7 +305,9 @@ fn GalleryShell(
                 </view>
 
                 <view class="flex-1 min-h-0 p-5 overflow-hidden bg-transparent">
-                    {icons_page_slot}
+                    <Show when={is_icons}>
+                        <IconsPage />
+                    </Show>
                     <Show when={is_alert}>
                         <AlertPage />
                     </Show>
@@ -574,6 +546,55 @@ mod tests {
             Some("rtl"),
             "RTL toggle must publish dir=\"rtl\" on the gallery root element"
         );
+
+        // 搜索归零后关闭并重新打开 gallery 窗口：网格卡片与摘要必须同步重置为 93 个精选图标，绝不残留旧筛选结果。
+        runtime
+            .input("Filter icons", "zzz-no-match")
+            .expect("search empty result");
+        let empty_snap = runtime.presentation_of(window).expect("empty snapshot");
+        assert!(empty_snap.find_label("chevron-right").is_none());
+        runtime.close_window(window).expect("close gallery window");
+        let reopened = runtime.show(GALLERY_WINDOW).expect("reopen gallery window");
+        let reopened_snap = runtime
+            .presentation_of(reopened)
+            .expect("reopened snapshot");
+        assert!(
+            reopened_snap.find_label("chevron-right").is_some(),
+            "reopened gallery window must reset icon grid cards alongside fresh query/filter"
+        );
+        assert!(
+            runtime
+                .texts()
+                .iter()
+                .any(|text| text.starts_with("Showing 93 featured of")),
+            "reopened gallery summary must match freshly mounted featured icon cards"
+        );
+    }
+
+    #[test]
+    fn gallery_app_mounts_cleanly_inside_show_staging_without_structure_write_rejection() {
+        let mut runtime = Runtime::new();
+        runtime
+            .declare_windows(|catalog| {
+                catalog.window(
+                    WindowSpec::new("staged-gallery").primary().sized(1280, 840),
+                    |window| {
+                        view! {
+                            <Show when={once(true)}>
+                                <GalleryApp window={window} options={GalleryLaunchOptions::default()} />
+                            </Show>
+                        }
+                    },
+                )?;
+                Ok(())
+            })
+            .expect("declare staged gallery");
+        let win = runtime
+            .show("staged-gallery")
+            .expect("GalleryApp must mount inside <Show> staging without RowStore write errors");
+        let snap = runtime.presentation_of(win).expect("staged snapshot");
+        assert!(snap.find_label("chevron-right").is_some());
+        assert!(snap.find_label("Icon inspector").is_some());
     }
 
     #[test]
