@@ -57,7 +57,7 @@ pub use host::{
     HostError,
 };
 #[cfg(windows)]
-pub use image::{ImageDecodeError, decode_image, decode_image_file};
+pub use image::{ImageDecodeError, WicImageDecoder, decode_image, decode_image_file};
 #[cfg(windows)]
 pub use startup::show_startup_error;
 #[cfg(windows)]

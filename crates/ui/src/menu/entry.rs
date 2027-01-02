@@ -11,7 +11,7 @@ pub struct MenuItem {
     label: String,
     disabled: bool,
     shortcut: Option<String>,
-    icon: Option<&'static str>,
+    icon: Option<zenui_asset::IconGlyph>,
     access_key: Option<char>,
 }
 
@@ -35,9 +35,9 @@ impl MenuItem {
         self
     }
 
-    /// 在标签前放置一个内建或已注册的装饰图标。
+    /// 在标签前放置一个编译期矢量装饰图标。
     #[must_use]
-    pub fn icon(mut self, icon: &'static str) -> Self {
+    pub fn icon(mut self, icon: zenui_asset::IconGlyph) -> Self {
         self.icon = Some(icon);
         self
     }
@@ -74,7 +74,7 @@ impl MenuItem {
             .filter(|text| !text.trim().is_empty())
     }
 
-    pub(crate) fn icon_name(&self) -> Option<&'static str> {
+    pub(crate) fn icon_glyph(&self) -> Option<zenui_asset::IconGlyph> {
         self.icon
     }
 
@@ -91,7 +91,7 @@ pub struct MenuCheckboxItem {
     checked: bool,
     disabled: bool,
     shortcut: Option<String>,
-    icon: Option<&'static str>,
+    icon: Option<zenui_asset::IconGlyph>,
     access_key: Option<char>,
 }
 
@@ -118,7 +118,7 @@ impl MenuCheckboxItem {
 
     /// 在标签前放置装饰图标。
     #[must_use]
-    pub fn icon(mut self, icon: &'static str) -> Self {
+    pub fn icon(mut self, icon: zenui_asset::IconGlyph) -> Self {
         self.icon = Some(icon);
         self
     }
@@ -159,7 +159,7 @@ impl MenuCheckboxItem {
             .filter(|text| !text.trim().is_empty())
     }
 
-    pub(crate) fn icon_name(&self) -> Option<&'static str> {
+    pub(crate) fn icon_glyph(&self) -> Option<zenui_asset::IconGlyph> {
         self.icon
     }
 
@@ -177,7 +177,7 @@ pub struct MenuRadioItem {
     checked: bool,
     disabled: bool,
     shortcut: Option<String>,
-    icon: Option<&'static str>,
+    icon: Option<zenui_asset::IconGlyph>,
     access_key: Option<char>,
 }
 
@@ -212,7 +212,7 @@ impl MenuRadioItem {
 
     /// 在标签前放置装饰图标。
     #[must_use]
-    pub fn icon(mut self, icon: &'static str) -> Self {
+    pub fn icon(mut self, icon: zenui_asset::IconGlyph) -> Self {
         self.icon = Some(icon);
         self
     }
@@ -257,7 +257,7 @@ impl MenuRadioItem {
             .filter(|text| !text.trim().is_empty())
     }
 
-    pub(crate) fn icon_name(&self) -> Option<&'static str> {
+    pub(crate) fn icon_glyph(&self) -> Option<zenui_asset::IconGlyph> {
         self.icon
     }
 
@@ -273,7 +273,7 @@ pub struct MenuSubmenu {
     label: String,
     entries: Vec<MenuEntry>,
     disabled: bool,
-    icon: Option<&'static str>,
+    icon: Option<zenui_asset::IconGlyph>,
     access_key: Option<char>,
 }
 
@@ -296,7 +296,7 @@ impl MenuSubmenu {
 
     /// 在标签前放置装饰图标。
     #[must_use]
-    pub fn icon(mut self, icon: &'static str) -> Self {
+    pub fn icon(mut self, icon: zenui_asset::IconGlyph) -> Self {
         self.icon = Some(icon);
         self
     }
@@ -331,7 +331,7 @@ impl MenuSubmenu {
         self.disabled
     }
 
-    pub(crate) fn icon_name(&self) -> Option<&'static str> {
+    pub(crate) fn icon_glyph(&self) -> Option<zenui_asset::IconGlyph> {
         self.icon
     }
 

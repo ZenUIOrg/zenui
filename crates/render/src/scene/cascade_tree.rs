@@ -1737,13 +1737,16 @@ fn build_node_facts(
     let mut attrs = BTreeMap::new();
     for attr in element.attrs() {
         match attr.value() {
-            SnapshotValue::Text(s) => {
-                attrs.insert(attr.name().to_ascii_lowercase(), s.to_owned());
+            SnapshotValue::StaticText(s) => {
+                attrs.insert(attr.name().to_ascii_lowercase(), (*s).to_owned());
+            }
+            SnapshotValue::SharedText(s) => {
+                attrs.insert(attr.name().to_ascii_lowercase(), s.to_string());
             }
             SnapshotValue::Bool(true) => {
                 attrs.insert(attr.name().to_ascii_lowercase(), String::new());
             }
-            SnapshotValue::Bool(false) => {}
+            SnapshotValue::Bool(false) | SnapshotValue::Icon(_) | SnapshotValue::Image(_) => {}
         }
     }
     project_semantics_attrs(element, &mut attrs);

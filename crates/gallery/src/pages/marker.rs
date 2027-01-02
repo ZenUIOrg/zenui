@@ -67,7 +67,7 @@ pub fn MarkerPage() -> MountResult<MountPlan> {
                         <Show when={is_default}>
                             <Marker aria:label="Playground marker" variant={MarkerVariant::Default}>
                                 <MarkerIcon>
-                                    <icon name="clock" />
+                                    <icon glyph={zenui::icons::CLOCK} />
                                 </MarkerIcon>
                                 <MarkerContent>"Today · 14:30 UTC"</MarkerContent>
                             </Marker>
@@ -80,7 +80,7 @@ pub fn MarkerPage() -> MountResult<MountPlan> {
                         <Show when={is_border}>
                             <Marker aria:label="Playground marker" variant={MarkerVariant::Border}>
                                 <MarkerIcon>
-                                    <icon name="info" />
+                                    <icon glyph={zenui::icons::INFO} />
                                 </MarkerIcon>
                                 <MarkerContent>"Release Notes & Changelog"</MarkerContent>
                             </Marker>
@@ -95,14 +95,14 @@ pub fn MarkerPage() -> MountResult<MountPlan> {
                 </CardHeader>
                 <CardContent class="flex flex-col gap-5">
                     <Marker variant={MarkerVariant::Default}>
-                        <MarkerIcon><icon name="star" /></MarkerIcon>
+                        <MarkerIcon><icon glyph={zenui::icons::STAR} /></MarkerIcon>
                         <MarkerContent>"Default inline section caption"</MarkerContent>
                     </Marker>
                     <Marker variant={MarkerVariant::Separator}>
                         <MarkerContent>"Separator centered between ::before and ::after rules"</MarkerContent>
                     </Marker>
                     <Marker variant={MarkerVariant::Border}>
-                        <MarkerIcon><icon name="file-text" /></MarkerIcon>
+                        <MarkerIcon><icon glyph={zenui::icons::FILE_TEXT} /></MarkerIcon>
                         <MarkerContent class="flex flex-row flex-wrap items-baseline gap-x-1">
                             <text>"Bordered section heading with"</text>
                             <text role="link" tab-index={0} class="cursor-pointer">"linked reference"</text>

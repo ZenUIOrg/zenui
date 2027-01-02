@@ -7,6 +7,9 @@ var s_brush_nearest: sampler;
 @group(2) @binding(2)
 var s_brush_linear: sampler;
 
+@group(2) @binding(3)
+var s_brush_trilinear: sampler;
+
 @fragment
 fn fs_sparse_strip_image(in: StripVsOut) -> @location(0) vec4<f32> {
     let pidx = in.paint_idx_and_kind & 0x0fffffffu;
@@ -20,11 +23,17 @@ fn fs_sparse_strip_image(in: StripVsOut) -> @location(0) vec4<f32> {
     let clamp_max = vec2<f32>(bitcast<f32>(v2.z), bitcast<f32>(v2.w));
     let uv = clamp(uv_raw, clamp_min, clamp_max);
 
-    // 两条采样均在一致控制流内执行，满足 WGSL 隐式导数一致性要求。
+    // 三条采样均在一致控制流内执行，满足 WGSL 隐式导数一致性要求；带裁剪区画刷固定走 mip 0 杜绝 mip 渗色。
     let s_near = textureSample(t_brush_image, s_brush_nearest, uv);
-    let s_lin = textureSample(t_brush_image, s_brush_linear, uv);
+    let s_lin0 = textureSampleLevel(t_brush_image, s_brush_linear, uv, 0.0);
+    let s_tri = textureSample(t_brush_image, s_brush_trilinear, uv);
     let use_linear = (v1.w & 1u) != 0u;
-    let texel = select(s_near, s_lin, use_linear);
+    let use_trilinear = (v1.w & 16u) != 0u;
+    let texel = select(
+        s_near,
+        select(s_lin0, s_tri, use_trilinear),
+        use_linear,
+    );
 
     let cov = ss_eval_strip_and_clip_cov(in);
     if cov <= 0.0 {

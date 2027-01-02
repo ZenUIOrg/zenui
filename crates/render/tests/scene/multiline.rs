@@ -82,7 +82,7 @@ impl Input {
     fn node(self, slot: u32) -> SnapshotNode {
         let mut attrs = vec![SnapshotAttr::new(
             "value",
-            SnapshotValue::Text(self.value.to_owned()),
+            SnapshotValue::text(self.value.to_owned()),
         )];
         attrs.extend(
             self.attrs
@@ -173,7 +173,7 @@ fn editor(scene: &Scene) -> &zenui_render::SceneElement {
 fn multiline_input_gets_a_rows_height_and_an_internal_scroll_container() {
     let input = Input::new("l1\nl2\nl3\nl4\nl5\nl6")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .caret(17)
         .focused()
         .node(2);
@@ -215,7 +215,7 @@ fn multiline_input_gets_a_rows_height_and_an_internal_scroll_container() {
 fn an_applied_offset_shifts_text_caret_and_selection_inside_the_input() {
     let input = Input::new("l1\nl2\nl3\nl4")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .caret(3)
         .selection(1, 4)
         .focused()
@@ -244,7 +244,7 @@ fn an_applied_offset_shifts_text_caret_and_selection_inside_the_input() {
 fn caret_motion_moves_by_visual_lines_and_keeps_the_visual_x() {
     let input = Input::new("abcdef\nxy\nabcdefgh")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .focused()
         .node(2);
     let snapshot = snapshot(page(input), Some(node(2)));
@@ -308,7 +308,7 @@ fn caret_motion_moves_by_visual_lines_and_keeps_the_visual_x() {
 fn soft_wrapped_lines_participate_in_vertical_navigation() {
     let input = Input::new("aaaa bbbb cccc dddd")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .width(90.0)
         .focused()
         .node(2);
@@ -361,7 +361,7 @@ fn placeholder_is_drawn_but_every_position_maps_to_value_zero() {
     let input = Input::new("")
         .attr(
             "placeholder",
-            SnapshotValue::Text(String::from("type here")),
+            SnapshotValue::text(String::from("type here")),
         )
         .caret(0)
         .focused()
@@ -426,7 +426,7 @@ fn password_masking_keeps_caret_selection_offsets_and_uia_text_hidden() {
 fn password_multiline_keeps_line_breaks_while_masking_characters() {
     let input = Input::new("ab\ncd")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .attr("password", SnapshotValue::Bool(true))
         .caret(5)
         .focused()
@@ -461,7 +461,7 @@ fn composition_across_lines_keeps_the_value_display_mapping() {
     // 组合替换跨换行的值区间 (1, 4)，preedit "XY"：显示 "aXYd"。
     let input = Input::new("ab\ncd")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .caret(3)
         .selection(1, 4)
         .composing("XY", (1, 4))
@@ -488,7 +488,7 @@ fn composition_across_lines_keeps_the_value_display_mapping() {
 fn rtl_line_edges_follow_the_direction() {
     let input = Input::new("\u{5e9}\u{5dc}\u{5d5}\u{5dd}\n\u{5d8}\u{5e7}\u{5e1}\u{5d8}")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .focused()
         .node(2);
     let snapshot = snapshot(page(input), Some(node(2)));
@@ -578,7 +578,7 @@ fn word_boundaries_follow_the_scene_segmentation_for_latin_and_cjk() {
 fn triple_click_line_ranges_follow_visual_lines_and_exclude_the_newline() {
     let input = Input::new("ab\ncd\nef")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("3")))
+        .attr("rows", SnapshotValue::text(String::from("3")))
         .focused()
         .node(2);
     let snapshot = snapshot(page(input), Some(node(2)));
@@ -602,7 +602,7 @@ fn vertical_first_hit_testing_never_jumps_lines_and_resolves_below_last_line_to_
     let len = text.chars().count();
     let mut input = Input::new(text)
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(520.0)
         .focused();
     input.css.push(String::from("height: 120px"));
@@ -640,7 +640,7 @@ fn vertical_first_hit_testing_never_jumps_lines_and_resolves_below_last_line_to_
     let empty_mid_text = "long first line\n\nlong third line";
     let empty_mid = Input::new(empty_mid_text)
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(400.0)
         .focused()
         .node(2);
@@ -680,7 +680,7 @@ fn tight_caret_metrics_and_word_paragraph_at_point_precision() {
     //    同时点击行框顶部/底部行距留白仍准确命中，不出现垂直死区。
     let mut loose = Input::new("Alpha\nBeta")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .width(240.0)
         .caret(0)
         .focused();
@@ -740,7 +740,7 @@ fn tight_caret_metrics_and_word_paragraph_at_point_precision() {
     // 3. `paragraph_range` / `paragraph_range_at_point`：软换行整段选中 + CRLF 排除 `\r`。
     let wrapped = Input::new("aaaa bbbb cccc dddd\nsecond para")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(90.0)
         .focused()
         .node(2);
@@ -784,7 +784,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     for lh in ["0.6", "1.0"] {
         let mut tight = Input::new("Alpha\nBeta\nGamma")
             .attr("multiline", SnapshotValue::Bool(true))
-            .attr("rows", SnapshotValue::Text(String::from("3")))
+            .attr("rows", SnapshotValue::text(String::from("3")))
             .width(240.0)
             .focused();
         tight.css.push(String::from("font-size: 20px"));
@@ -833,7 +833,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     // 紧行高（`20px * 0.6 = 12px` 行步距）下的 `PageDown`：48px 可见高应一次跨 4 行（不是按 21px 内容盒只跨 2 行）。
     let mut page_tight = Input::new("a\nb\nc\nd\ne\nf\ng\nh\ni\nj")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(200.0)
         .focused();
     page_tight.css.push(String::from("font-size: 20px"));
@@ -852,7 +852,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     // 2. 空中间行与空末行：`word_range_at_point` 必须返回 `None`，绝不跨 `\n` 误选邻行单词。
     let empty_mid = Input::new("alpha\n\nbeta")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(240.0)
         .focused()
         .node(2);
@@ -872,7 +872,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
 
     let trailing_nl = Input::new("alpha\n")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(240.0)
         .focused()
         .node(2);
@@ -903,7 +903,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     let rtl_text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}";
     let mut rtl = Input::new(rtl_text)
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(260.0)
         .focused();
     rtl.css.push(String::from("height: 110px"));
@@ -936,7 +936,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     // 5. LTR 末行含尾随空格时，点击末行下方空白双击选中逻辑末词而非空格。
     let mut trail_sp = Input::new("hello ")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(240.0)
         .focused();
     trail_sp.css.push(String::from("height: 110px"));
@@ -955,7 +955,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     // 6. CRLF：第 0 行右侧双击选 `"ab"` 而非 `"cd"`；`\r\n` 缝隙偏移 3 归属首段 `(0, 2)` 而非末段 `(8, 10)`。
     let crlf3 = Input::new("ab\r\ncd\r\nef")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("4")))
+        .attr("rows", SnapshotValue::text(String::from("4")))
         .width(240.0)
         .focused()
         .node(2);
@@ -1042,7 +1042,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     for (raw, empty_idx) in [("ab\r\n", 4usize), ("ab\r\n\r\ncd", 4usize)] {
         let crlf_empty = Input::new(raw)
             .attr("multiline", SnapshotValue::Bool(true))
-            .attr("rows", SnapshotValue::Text(String::from("4")))
+            .attr("rows", SnapshotValue::text(String::from("4")))
             .width(240.0)
             .focused()
             .node(2);
@@ -1071,7 +1071,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     // 9. 独立 `\r` 与 `white-space: normal` 的 `paragraph_ranges` 与整形硬换行单源一致。
     let lone_cr = Input::new("ab\rcd")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("3")))
+        .attr("rows", SnapshotValue::text(String::from("3")))
         .width(240.0)
         .focused()
         .node(2);
@@ -1082,7 +1082,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
 
     let lone_cr_trail = Input::new("ab\r")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("3")))
+        .attr("rows", SnapshotValue::text(String::from("3")))
         .width(240.0)
         .focused()
         .node(2);
@@ -1100,7 +1100,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
 
     let mut collapsed_ws = Input::new("ab\ncd")
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("2")))
+        .attr("rows", SnapshotValue::text(String::from("2")))
         .width(240.0)
         .focused();
     collapsed_ws.css.push(String::from("white-space: normal"));
@@ -1119,7 +1119,7 @@ fn tight_line_height_empty_line_rtl_bidi_crlf_and_single_line_upward_drag() {
     let long_len = long_val.chars().count();
     let mut clamped = Input::new(long_val)
         .attr("multiline", SnapshotValue::Bool(true))
-        .attr("rows", SnapshotValue::Text(String::from("5")))
+        .attr("rows", SnapshotValue::text(String::from("5")))
         .width(120.0)
         .focused();
     clamped.css.push(String::from("height: 140px"));

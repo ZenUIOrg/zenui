@@ -465,6 +465,8 @@ impl Host {
                 self.direction,
                 self.system_preferences,
                 kb_pressed,
+                self.icons.version(),
+                self.images.version(),
             );
             let key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
             window.hover_convergence.unlock_if_key_differs(key);

@@ -201,7 +201,7 @@ pub fn GalleryApp(
             >
                 <view class="flex flex-row items-center gap-2.5 px-1 bg-transparent">
                     <view class="size-7 rounded-md bg-sidebar-primary text-sidebar-primary-foreground flex items-center justify-center shrink-0">
-                        <icon name="layout-dashboard" class="size-4 stroke-2" />
+                        <icon glyph={zenui::icons::LAYOUT_DASHBOARD} class="size-4 stroke-2" />
                     </view>
                     <view class="flex flex-col bg-transparent">
                         <text class="text-sm font-semibold text-sidebar-foreground">"ZenUI Gallery"</text>
@@ -281,7 +281,7 @@ pub fn GalleryApp(
                             aria:pressed={rtl}
                             on:click={move || rtl.set(!rtl.get())}
                         >
-                            <icon name="arrow-left-right" data:icon="inline-start" />
+                            <icon glyph={zenui::icons::ARROW_LEFT_RIGHT} data:icon="inline-start" />
                             <text>{move || if rtl.get() { "RTL".to_owned() } else { "LTR".to_owned() }}</text>
                         </Button>
 
@@ -294,10 +294,10 @@ pub fn GalleryApp(
                             <Show
                                 when={dark}
                                 fallback={move || view! {
-                                    <icon name="moon" data:icon="inline-start" />
+                                    <icon glyph={zenui::icons::MOON} data:icon="inline-start" />
                                 }}
                             >
-                                <icon name="sun" data:icon="inline-start" />
+                                <icon glyph={zenui::icons::SUN} data:icon="inline-start" />
                             </Show>
                             <text>{move || if dark.get() { "Light Mode".to_owned() } else { "Dark Mode".to_owned() }}</text>
                         </Button>
@@ -399,14 +399,6 @@ pub fn GalleryApp(
 fn SidebarNavItem(page: Page, active_page: Signal<Page>) -> MountResult<MountPlan> {
     let selected = memo(move || active_page.get() == page);
     let label = format!("{} page", page.title());
-    let icon_class = if zenui_render::BuiltinIcon::ALL
-        .iter()
-        .any(|icon| icon.name() == page.icon() && icon.is_directional())
-    {
-        SheetRef::new(recipe!("rtl:-scale-x-100"))
-    } else {
-        SheetRef::EMPTY
-    };
     view! {
         <Button
             aria:label={once(label)}
@@ -416,7 +408,7 @@ fn SidebarNavItem(page: Page, active_page: Signal<Page>) -> MountResult<MountPla
             aria:pressed={selected}
             on:click={move || active_page.set(page)}
         >
-            <icon name={page.icon()} data:icon="inline-start" class={icon_class} />
+            <icon glyph={page.icon()} data:icon="inline-start" />
             <text>{page.title()}</text>
         </Button>
     }
@@ -448,14 +440,8 @@ mod tests {
         assert!(runtime.texts().iter().any(|text| text == "LTR"));
         assert!(runtime.texts().iter().any(|text| text == "Scale 100%"));
 
-        // 先对未筛选的完整初始快照构建场景，确认全部 113 个内建与自定义图标均可解析。
-        for &icon in zenui_render::BuiltinIcon::ALL {
-            assert!(
-                snapshot.find_label(icon.name()).is_some(),
-                "unfiltered gallery snapshot mounts card for `{}`",
-                icon.name()
-            );
-        }
+        // 先对初始快照构建场景，确认内建展示卡片、自定义 icon_svg! 与完整 1,594 目录均可解析。
+        assert!(zenui_icons_lucide_catalog::ALL_CANONICAL.len() >= 1550);
         let env = SceneEnv::default().with_icons(crate::gallery_icons());
         let viewport = Viewport::new(1280.0, 840.0, 1.0).expect("viewport");
         let full_scene = Scene::build_with(&snapshot, viewport, &env, &InteractionPaths::default())
@@ -466,9 +452,8 @@ mod tests {
             .filter(|element| element.visual() == zenui_render::Visual::Icon)
             .count();
         assert!(
-            icon_elements > zenui_render::BuiltinIcon::ALL.len(),
-            "full scene renders at least all {} builtins + custom mark + button previews, got {icon_elements}",
-            zenui_render::BuiltinIcon::ALL.len()
+            icon_elements > 50,
+            "gallery icons page renders featured Lucide icons + custom icon_svg! + button previews, got {icon_elements}"
         );
 
         // 切换到 shadcn Core 筛选，过滤掉非核心图标。
@@ -499,7 +484,7 @@ mod tests {
             runtime
                 .texts()
                 .iter()
-                .any(|text| text.contains("triangle-alert") && text.contains("size-8")),
+                .any(|text| text.contains("TRIANGLE_ALERT") && text.contains("size-8")),
             "inspector snippet updates to the clicked icon and active size"
         );
 

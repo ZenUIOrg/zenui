@@ -491,9 +491,12 @@ fn header_node(
     let icon = crate::ui_element(
         "icon",
         vec![keyed_attr(
-            "name",
-            AttrKey::Name,
-            expanded.icon_name("chevron-up", "chevron-down"),
+            "glyph",
+            AttrKey::Glyph,
+            expanded.icon_glyph(
+                zenui_icons_lucide::CHEVRON_UP,
+                zenui_icons_lucide::CHEVRON_DOWN,
+            ),
         )],
         icon_styles(),
         Vec::new(),

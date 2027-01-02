@@ -504,6 +504,8 @@ fn rewrite_internal_paths_to_facade(source: &str, sibling_modules: &[&str]) -> S
     text = text.replace("#[component(root = ::zenui_runtime)]", "#[component]");
     text = text.replace("view! { root = ::zenui_runtime; ", "view! { ");
     text = text.replace("recipe!(root = ::zenui_runtime; ", "recipe!(");
+    text = text.replace("icon_svg!(root = ::zenui_runtime; ", "icon_svg!(");
+    text = text.replace("icon_file!(root = ::zenui_runtime; ", "icon_file!(");
     // 多行宏根行移除（含前导缩进）
     let mut filtered_lines = Vec::new();
     for line in text.lines() {
@@ -519,7 +521,10 @@ fn rewrite_internal_paths_to_facade(source: &str, sibling_modules: &[&str]) -> S
     text = replace_path_prefix(&text, "zenui_runtime::", "zenui::");
     text = replace_path_prefix(&text, "zenui_view::", "zenui::view::");
     text = replace_path_prefix(&text, "zenui_style::", "zenui::style::");
+    text = replace_path_prefix(&text, "zenui_style_ir::", "zenui::style::");
     text = replace_path_prefix(&text, "zenui_ui::", "zenui::ui::");
+    text = replace_path_prefix(&text, "zenui_asset::", "zenui::asset::");
+    text = replace_path_prefix(&text, "zenui_icons_lucide::", "zenui::icons::");
 
     // 3. 兄弟组件 `crate::<module>::` -> `super::<module>::`
     for sib in sibling_modules {

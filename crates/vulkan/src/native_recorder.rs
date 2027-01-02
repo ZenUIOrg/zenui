@@ -16,10 +16,10 @@ use zenui_gpu::{
     ComputePassDescriptor, ComputePipelineId, Extent3d, GpuError, IndexFormat, RectU32,
     RenderPassDescriptor, RenderPipelineId, ResourceBarrier, TargetOpacityClass, TextureCopyOrigin,
     TextureDataLayout, TextureDimension, TextureId, TextureUsages, TextureViewId, ViewportRect,
-    validate_copy_buffer_to_buffer, validate_copy_texture_region, validate_copy_texture_to_buffer,
-    validate_draw_indexed_bounds, validate_draw_ranges, validate_dynamic_offsets,
-    validate_index_buffer_binding, validate_root_constants_write, validate_scissor_rect,
-    validate_vertex_buffer_binding, validate_viewport,
+    mip_extent, validate_copy_buffer_to_buffer, validate_copy_texture_region,
+    validate_copy_texture_to_buffer, validate_draw_indexed_bounds, validate_draw_ranges,
+    validate_dynamic_offsets, validate_index_buffer_binding, validate_root_constants_write,
+    validate_scissor_rect, validate_vertex_buffer_binding, validate_viewport,
 };
 
 use crate::dynamic_rendering::plan_dynamic_attachment;
@@ -332,6 +332,13 @@ impl CommandRecorder for VulkanCommandRecorder {
                 return;
             }
             let meta = view_obj.image.meta;
+            if view_obj.mip_level_count != 1 {
+                self.latch_invalid(format!(
+                    "Vulkan color attachment {} must target exactly 1 mip level",
+                    att.view.raw()
+                ));
+                return;
+            }
             if meta.dimension != TextureDimension::D2
                 || meta.format.is_depth()
                 || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT)
@@ -358,9 +365,10 @@ impl CommandRecorder for VulkanCommandRecorder {
                 self.latch_err(err);
                 return;
             }
+            let mip_size = mip_extent(&meta, view_obj.base_mip_level);
             let att_ext = vk::Extent2D {
-                width: meta.size.width,
-                height: meta.size.height,
+                width: mip_size.width,
+                height: mip_size.height,
             };
             match render_extent {
                 None => render_extent = Some(att_ext),
@@ -396,6 +404,13 @@ impl CommandRecorder for VulkanCommandRecorder {
                 return;
             }
             let meta = view_obj.image.meta;
+            if view_obj.mip_level_count != 1 {
+                self.latch_invalid(format!(
+                    "Vulkan depth attachment {} must target exactly 1 mip level",
+                    ds.view.raw()
+                ));
+                return;
+            }
             if meta.dimension != TextureDimension::D2
                 || !meta.format.is_depth()
                 || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT)
@@ -418,9 +433,10 @@ impl CommandRecorder for VulkanCommandRecorder {
                 self.latch_err(err);
                 return;
             }
+            let mip_size = mip_extent(&meta, view_obj.base_mip_level);
             let att_ext = vk::Extent2D {
-                width: meta.size.width,
-                height: meta.size.height,
+                width: mip_size.width,
+                height: mip_size.height,
             };
             match render_extent {
                 None => render_extent = Some(att_ext),

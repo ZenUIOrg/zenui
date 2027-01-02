@@ -79,8 +79,11 @@ impl Workspace {
 
 /// SDK crate 的稳定集合；验证 crate 与 xtask 不参与生产文件预算。
 /// `zenui-gpu`、`zenui-dx12`、`zenui-metal` 与 `zenui-vulkan` 同构纳入预算与文档检查约束。
-pub const SDK_CRATES: [&str; 22] = [
+pub const SDK_CRATES: [&str; 25] = [
     "zenui",
+    "zenui-asset",
+    "zenui-icons-lucide",
+    "zenui-icons-lucide-catalog",
     "zenui-core",
     "zenui-css-ir",
     "zenui-css-value-parse",

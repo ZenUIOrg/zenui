@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use zenui_gpu::{
     AddressMode, Extent3d, FilterMode, GpuError, NAGA_SAMPLER_HEAP_CAPACITY,
-    SAMPLER_HEAP_SLOT_LINEAR_CLAMP, SAMPLER_HEAP_SLOT_NEAREST_CLAMP, SamplerDescriptor,
-    TextureDimension, TextureFormat, TextureUsages, TransientHeapClass, TransientPoolStats,
-    TransientResourceRole,
+    SAMPLER_HEAP_SLOT_LINEAR_CLAMP, SAMPLER_HEAP_SLOT_NEAREST_CLAMP,
+    SAMPLER_HEAP_SLOT_TRILINEAR_CLAMP, SamplerDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TransientHeapClass, TransientPoolStats, TransientResourceRole,
 };
 
 use crate::conv::{
@@ -198,7 +198,7 @@ impl DescriptorPool {
     }
 }
 
-/// 规范槽 `0..2` 预初始化、动态槽 `2..2048` 按需懒初始化的全局非比较采样器堆（`nagaSamplerHeap[2048]`）与 `space8` 恒等索引结构化缓冲。
+/// 规范槽 `0..3` 预初始化、动态槽 `3..2048` 按需懒初始化的全局非比较采样器堆（`nagaSamplerHeap[2048]`）与 `space8` 恒等索引结构化缓冲。
 pub(crate) struct GlobalSamplerState {
     pub(crate) sampler_pool: DescriptorPool,
     /// 常驻 GPU 的 2048×`u32` 恒等索引表（`[0, 1, ..., 2047]`），供 `nagaGroup{G}SamplerIndexArray` 使用。
@@ -210,14 +210,14 @@ impl GlobalSamplerState {
         device: &ID3D12Device,
         cbv_srv_pool: &DescriptorPool,
     ) -> Result<Self, GpuError> {
-        // 槽 0 = NearestClamp，槽 1 = LinearClamp 预初始化；槽 2..2048 留作 `create_sampler` 按需懒初始化
-        // （根签名 1.0 采样器表默认 `DESCRIPTORS_VOLATILE`，离线 AOT 清单仅静态引用槽 `{0, 1}`）。
+        // 槽 0 = NearestClamp，槽 1 = LinearClamp，槽 2 = TrilinearClamp 预初始化；
+        // 槽 3..2048 留作 `create_sampler` 按需懒初始化（离线 AOT 清单仅静态引用槽 `{0, 1, 2}`）。
         let sampler_pool = DescriptorPool::new(
             device,
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
             NAGA_SAMPLER_HEAP_CAPACITY,
             true,
-            2,
+            3,
         )?;
 
         let nearest_desc = to_d3d12_sampler_desc(&SamplerDescriptor {
@@ -238,8 +238,17 @@ impl GlobalSamplerState {
             min_filter: FilterMode::Linear,
             mipmap_filter: FilterMode::Nearest,
         });
+        let trilinear_desc = to_d3d12_sampler_desc(&SamplerDescriptor {
+            label: None,
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            mipmap_filter: FilterMode::Linear,
+        });
 
-        // SAFETY: 槽 0/1 位于 `sampler_pool` 合法范围内，启动期仅初始化这两个规范静态采样器槽，
+        // SAFETY: 槽 0/1/2 位于 `sampler_pool` 合法范围内，启动期仅初始化这三个规范静态采样器槽，
         // 其余动态槽由 `Dx12Device::create_sampler` 在任何着色器引用之前写入。
         unsafe {
             device.CreateSampler(
@@ -249,6 +258,10 @@ impl GlobalSamplerState {
             device.CreateSampler(
                 &linear_desc,
                 sampler_pool.cpu_handle(SAMPLER_HEAP_SLOT_LINEAR_CLAMP),
+            );
+            device.CreateSampler(
+                &trilinear_desc,
+                sampler_pool.cpu_handle(SAMPLER_HEAP_SLOT_TRILINEAR_CLAMP),
             );
         }
 
@@ -308,7 +321,7 @@ impl GlobalSamplerState {
     }
 }
 
-/// 判定采样器描述是否命中全局采样器堆保留槽（`0 = NearestClamp`、`1 = LinearClamp`）。
+/// 判定采样器描述是否命中全局采样器堆保留槽（`0 = NearestClamp`、`1 = LinearClamp`、`2 = TrilinearClamp`）。
 pub(crate) const fn canonical_sampler_slot(desc: &SamplerDescriptor<'_>) -> Option<u32> {
     if !matches!(
         (
@@ -330,6 +343,9 @@ pub(crate) const fn canonical_sampler_slot(desc: &SamplerDescriptor<'_>) -> Opti
         }
         (FilterMode::Linear, FilterMode::Linear, FilterMode::Nearest) => {
             Some(SAMPLER_HEAP_SLOT_LINEAR_CLAMP)
+        }
+        (FilterMode::Linear, FilterMode::Linear, FilterMode::Linear) => {
+            Some(SAMPLER_HEAP_SLOT_TRILINEAR_CLAMP)
         }
         _ => None,
     }

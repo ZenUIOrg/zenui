@@ -615,7 +615,7 @@ pub(super) fn paint_bounds(
             shadow.spread(),
         );
     }
-    let ink_margin = icon.map_or(0.0, |icon| icon.stroke_width() / 2.0) + outline_extent.max(0.0);
+    let ink_margin = icon.map_or(0.0, IconElement::stroke_pad_logical) + outline_extent.max(0.0);
     let damage_margin = ink_margin + 1.0;
     let ink = Rect::new(
         left - ink_margin,

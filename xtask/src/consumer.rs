@@ -459,6 +459,7 @@ fn check_tree(metadata: &serde_json::Value, mode: ConsumerMode, violations: &mut
             "zenui-dx12",
             "zenui-metal",
             "zenui-vulkan",
+            "zenui-icons-lucide-catalog",
             "wgpu",
             "pollster",
             "zenui-windows",
@@ -472,6 +473,7 @@ fn check_tree(metadata: &serde_json::Value, mode: ConsumerMode, violations: &mut
             "zenui-dx12",
             "zenui-metal",
             "zenui-vulkan",
+            "zenui-icons-lucide-catalog",
             "zenui-render",
             "zenui-host",
             "zenui-windows",
@@ -559,6 +561,9 @@ fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec
                 | "zenui-dx12"
                 | "zenui-metal"
                 | "zenui-vulkan"
+                | "zenui-icons-lucide-catalog"
+                | "roxmltree"
+                | "svgtypes"
                 | "wgpu"
                 | "pollster"
                 | "zenui-windows"
@@ -569,7 +574,7 @@ fn check_target_tree(tree_stdout: &str, mode: ConsumerMode, violations: &mut Vec
         ) && reported.insert(format!("crate:{name}"))
         {
             violations.push(format!(
-                "{} 的目标侧依赖树包含 {name}；该隔离模式不得链接 GPU/平台/示例/旧 PNG 依赖",
+                "{} 的目标侧依赖树包含 {name}；该隔离模式不得链接 GPU/平台/示例/旧 PNG/目录表/XML 解析依赖",
                 mode.label()
             ));
         }

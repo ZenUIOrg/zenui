@@ -19,6 +19,7 @@ use crate::menu::{
 };
 use crate::runtime::{ContextMenuError, EventTarget, TurnReport};
 use crate::task::TaskScope;
+use zenui_asset::WindowIcon;
 use zenui_presentation::{Appearance, NodeId};
 use zenui_view::WindowTarget;
 use zenui_view::{
@@ -557,8 +558,8 @@ pub enum WindowRole {
     },
 }
 
-/// 声明期的窗口描述；登记身份、原生标题/尺寸、primary 标记、关闭策略与角色。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// 声明期的窗口描述；登记身份、原生标题/尺寸/图标、primary 标记、关闭策略与角色。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSpec {
     key: &'static str,
     title: &'static str,
@@ -567,10 +568,11 @@ pub struct WindowSpec {
     primary: bool,
     close_policy: ClosePolicy,
     role: WindowRole,
+    icon: WindowIcon,
 }
 
 impl WindowSpec {
-    /// 以目录键作为标题、900×700 逻辑客户区的普通窗口。
+    /// 以目录键作为标题、900×700 逻辑客户区、平台默认图标的普通窗口。
     pub const fn new(key: &'static str) -> Self {
         Self {
             key,
@@ -580,6 +582,7 @@ impl WindowSpec {
             primary: false,
             close_policy: ClosePolicy::Immediate,
             role: WindowRole::Normal,
+            icon: WindowIcon::Default,
         }
     }
 
@@ -614,42 +617,53 @@ impl WindowSpec {
         self
     }
 
+    /// 声明跨平台原生窗口图标（标题栏、任务栏、Alt-Tab）；缺省为 [`WindowIcon::Default`]。
+    pub fn with_icon(mut self, icon: WindowIcon) -> Self {
+        self.icon = icon;
+        self
+    }
+
     /// 目录中的稳定键。
-    pub const fn key(self) -> &'static str {
+    pub const fn key(&self) -> &'static str {
         self.key
     }
 
     /// 原生窗口标题。
-    pub const fn title(self) -> &'static str {
+    pub const fn title(&self) -> &'static str {
         self.title
     }
 
     /// 初始客户区的逻辑尺寸。
-    pub const fn size(self) -> (u32, u32) {
+    pub const fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
     /// 是否为目录中的 primary 窗口。
-    pub const fn is_primary(self) -> bool {
+    pub const fn is_primary(&self) -> bool {
         self.primary
     }
 
     /// 收到关闭请求时的策略。
-    pub const fn policy(self) -> ClosePolicy {
+    pub const fn policy(&self) -> ClosePolicy {
         self.close_policy
     }
 
     /// 目录角色。
-    pub const fn role(self) -> WindowRole {
+    pub const fn role(&self) -> WindowRole {
         self.role
     }
 
     /// 作为确认窗口时绑定的父窗口键。
-    pub const fn confirmation_parent(self) -> Option<&'static str> {
+    pub const fn confirmation_parent(&self) -> Option<&'static str> {
         match self.role {
             WindowRole::Normal => None,
             WindowRole::CloseConfirmation { parent } => Some(parent),
         }
+    }
+
+    /// 原生窗口图标声明。
+    pub const fn icon(&self) -> &WindowIcon {
+        &self.icon
     }
 }
 
@@ -662,7 +676,7 @@ pub(crate) struct CatalogEntry {
 }
 
 /// 一个仍然存活的窗口及它的目录描述；原生宿主据此同步 HWND。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowInfo {
     /// 本次打开的 identity。
     pub window: WindowCtx,

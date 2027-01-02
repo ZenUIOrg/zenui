@@ -303,7 +303,7 @@ fn compositor_offload_stage_and_clear_lifecycle_preserves_readback() {
             catalog.window(WindowSpec::new(MAIN).primary().sized(200, 140), |_| {
                 view! {
                     <view class="w-full h-full flex items-center justify-center bg-background">
-                        <icon name="loader-2" class="size-6 animate-spin text-foreground" />
+                        <icon glyph={zenui_icons_lucide::LOADER_2} class="size-6 animate-spin text-foreground" />
                     </view>
                 }
             })?;

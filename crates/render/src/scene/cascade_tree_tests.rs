@@ -24,7 +24,7 @@ fn unchanged_container_chain_retained_refresh_never_mutates_element_tree_or_rebu
                 "view",
                 vec![SnapshotAttr::new(
                     "data-leaf",
-                    SnapshotValue::Text(String::new()),
+                    SnapshotValue::text(String::new()),
                 )],
                 None,
                 SnapshotSemantics::default(),

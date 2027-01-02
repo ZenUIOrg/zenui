@@ -1517,8 +1517,15 @@ fn project_node(node: &SnapshotNode, local: bool) -> Projected {
                 .iter()
                 .map(|attr| {
                     let value = match attr.value() {
-                        SnapshotValue::Text(text) => format!("text:{text}"),
+                        SnapshotValue::StaticText(text) => format!("text:{text}"),
+                        SnapshotValue::SharedText(text) => format!("text:{text}"),
                         SnapshotValue::Bool(flag) => format!("bool:{flag}"),
+                        SnapshotValue::Icon(glyph) => {
+                            format!("icon:{:016x}", glyph.content_hash())
+                        }
+                        SnapshotValue::Image(handle) => {
+                            format!("image:{:016x}", handle.id())
+                        }
                     };
                     (attr.name().to_owned(), value)
                 })

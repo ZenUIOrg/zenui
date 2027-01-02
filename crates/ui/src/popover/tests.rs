@@ -106,8 +106,16 @@ fn horizontal_arrows_attach_to_the_physical_anchor_side() {
             })
             .unwrap_or_else(|| panic!("the {side:?} arrow uses the physical anchor edge"));
         assert!(
-            arrow.attr("name").is_some(),
-            "the arrow keeps its icon name"
+            arrow
+                .attr("glyph")
+                .and_then(SnapshotAttr::as_icon)
+                .is_some(),
+            "the arrow keeps its typed icon glyph"
+        );
+        assert_eq!(
+            arrow.attr("mirror").and_then(SnapshotAttr::as_bool),
+            Some(false),
+            "the physical arrow opts out of directional auto-mirroring"
         );
         let panel = presenting
             .elements()
@@ -135,17 +143,25 @@ fn logical_inline_arrows_use_flow_alignment_and_mirror_in_rtl() {
     use zenui_style::vocabulary::PlacementSide;
 
     for (side, expected_align, expected_icon) in [
-        (PlacementSide::End, AlignVal::FlexStart, "chevron-left"),
+        (
+            PlacementSide::End,
+            AlignVal::FlexStart,
+            zenui_icons_lucide::CHEVRON_LEFT,
+        ),
         (
             PlacementSide::InlineEnd,
             AlignVal::FlexStart,
-            "chevron-left",
+            zenui_icons_lucide::CHEVRON_LEFT,
         ),
-        (PlacementSide::Start, AlignVal::FlexEnd, "chevron-right"),
+        (
+            PlacementSide::Start,
+            AlignVal::FlexEnd,
+            zenui_icons_lucide::CHEVRON_RIGHT,
+        ),
         (
             PlacementSide::InlineStart,
             AlignVal::FlexEnd,
-            "chevron-right",
+            zenui_icons_lucide::CHEVRON_RIGHT,
         ),
     ] {
         let (runtime, _) = mount_popover(PopoverOptions::default().side(side).arrow(true));
@@ -154,9 +170,14 @@ fn logical_inline_arrows_use_flow_alignment_and_mirror_in_rtl() {
             .elements()
             .find(|element| {
                 element.tag() == "icon"
-                    && element.attr("name").and_then(|a| a.as_text()) == Some(expected_icon)
+                    && element.attr("glyph").and_then(|a| a.as_icon()) == Some(expected_icon)
             })
-            .unwrap_or_else(|| panic!("the {side:?} arrow should render {expected_icon}"));
+            .unwrap_or_else(|| panic!("the {side:?} arrow should render {expected_icon:?}"));
+        assert_eq!(
+            arrow.attr("mirror").and_then(SnapshotAttr::as_bool),
+            Some(false),
+            "logical inline arrows opt out of auto-mirroring because overlay_arrow owns explicit collision-aware RTL scale"
+        );
         let style = crate::test_seam::resolve_snapshot_element(arrow);
         assert_eq!(
             style.layout.align_self, expected_align,
@@ -297,7 +318,8 @@ fn an_arrow_preserves_flip_collision_and_paints_the_chevron() {
     assert!(
         snapshot.elements().any(|element| {
             element.tag() == "icon"
-                && element.attr("name").and_then(SnapshotAttr::as_text) == Some("chevron-up")
+                && element.attr("glyph").and_then(SnapshotAttr::as_icon)
+                    == Some(zenui_icons_lucide::CHEVRON_UP)
         }),
         "a bottom popover points its arrow up"
     );

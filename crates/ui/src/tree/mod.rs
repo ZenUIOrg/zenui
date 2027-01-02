@@ -28,10 +28,10 @@
 //! view! {
 //!     <Tree
 //!         nodes={vec![
-//!             TreeNode::new("src", "src").icon("folder").child(
-//!                 TreeNode::new("main", "main.rs").icon("file"),
+//!             TreeNode::new("src", "src").icon(zenui::icons::FOLDER).child(
+//!                 TreeNode::new("main", "main.rs").icon(zenui::icons::FILE),
 //!             ),
-//!             TreeNode::new("readme", "README").icon("file"),
+//!             TreeNode::new("readme", "README").icon(zenui::icons::FILE),
 //!         ]}
 //!         expanded={expanded}
 //!         selected={selected}

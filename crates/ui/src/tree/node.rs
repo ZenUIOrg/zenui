@@ -45,8 +45,8 @@ impl From<&[TreeNode]> for TreeChildren {
 ///
 /// ```rust,ignore
 /// let files = TreeNode::new("src", "src")
-///     .icon("folder")
-///     .child(TreeNode::new("main", "main.rs").icon("file"));
+///     .icon(zenui::icons::FOLDER)
+///     .child(TreeNode::new("main", "main.rs").icon(zenui::icons::FILE));
 /// ```
 ///
 /// [`MountError::Setup`]: zenui_runtime::MountError::Setup
@@ -54,7 +54,7 @@ impl From<&[TreeNode]> for TreeChildren {
 pub struct TreeNode {
     pub(crate) key: String,
     pub(crate) label: String,
-    pub(crate) icon: Option<String>,
+    pub(crate) icon: Option<zenui_asset::IconGlyph>,
     pub(crate) disabled: bool,
     pub(crate) checkable: bool,
     pub(crate) children: Vec<TreeNode>,
@@ -89,11 +89,10 @@ impl TreeNode {
         self
     }
 
-    /// 设置内建图标名称；空白名称按没有图标处理。
+    /// 设置编译期矢量图标句柄。
     #[must_use]
-    pub fn icon(mut self, name: impl Into<String>) -> Self {
-        let name = name.into();
-        self.icon = (!name.trim().is_empty()).then_some(name);
+    pub fn icon(mut self, glyph: zenui_asset::IconGlyph) -> Self {
+        self.icon = Some(glyph);
         self
     }
 

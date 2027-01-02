@@ -1639,7 +1639,7 @@ fn spinner_tier1c_60f() -> PerfResult<Measurement> {
                                 store_seed.insert_batch((0..BUTTONS).map(|index| format!("Action {index:02}")));
                             }}
                         >
-                            <icon name="loader-2" class="w-4 h-4 animate-spin" />
+                            <icon glyph={zenui_icons_lucide::LOADER_2} class="w-4 h-4 animate-spin" />
                             <text>"Loading"</text>
                         </button>
                     </view>

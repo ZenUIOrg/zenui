@@ -355,7 +355,13 @@ fn linux_vulkan13_headless_timeline_and_zero_leak_smoke() {
         })
         .expect("multimip tex");
     let mip_view = dev
-        .create_texture_view(mip_tex, &TextureViewDescriptor::default())
+        .create_texture_view(
+            mip_tex,
+            &TextureViewDescriptor {
+                mip_level_count: Some(1),
+                ..Default::default()
+            },
+        )
         .expect("multimip view");
     let mip1_src: [u8; 16] = [
         10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255,

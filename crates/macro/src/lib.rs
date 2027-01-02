@@ -27,12 +27,34 @@ use zenui_style::vocabulary::Intrinsic;
 
 mod attr;
 mod css_block;
+mod icon_svg;
 mod inline_style;
 mod scope;
 mod style;
 
 use attr::lower_attribute;
 use style::{ClassLowering, lower_class};
+
+/// 编译期将内联 `<svg>` 源码编译为零链接开销的 `IconGlyph` 常量表达式。
+///
+/// 支持可选前置项 `root = <path>;`、`name = "...";`、`rtl_mirror = true|false;`。
+#[proc_macro]
+pub fn icon_svg(input: TokenStream1) -> TokenStream1 {
+    icon_svg::expand_icon_svg(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// 编译期将相对 `CARGO_MANIFEST_DIR` 的 `.svg` 文件编译为 `IconGlyph` 常量表达式，
+/// 并通过 `include_bytes!` 自动触发 Cargo 增量重建。
+///
+/// 支持可选前置项 `root = <path>;`、`name = "...";`、`rtl_mirror = true|false;`。
+#[proc_macro]
+pub fn icon_file(input: TokenStream1) -> TokenStream1 {
+    icon_svg::expand_icon_file(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// 把 `view!` 输入展开为挂载计划构造代码。
 #[proc_macro]
@@ -715,6 +737,8 @@ pub(crate) fn literal_kind(expression: &Expr) -> Option<&'static str> {
 /// 避免生成代码触发 `unused_braces`。
 pub(crate) fn unbraced(expression: &Expr) -> &Expr {
     if let Expr::Block(block) = expression
+        && block.attrs.is_empty()
+        && block.label.is_none()
         && let [syn::Stmt::Expr(inner, None)] = block.block.stmts.as_slice()
     {
         inner
@@ -746,7 +770,7 @@ pub(crate) fn data_position(expression: &Expr, root: &syn::Path) -> syn::Result<
 }
 
 /// 严格匹配闭包字面量：只解一层单表达式块，不进入多语句块。
-fn closure_literal(expression: &Expr) -> Option<&syn::ExprClosure> {
+pub(crate) fn closure_literal(expression: &Expr) -> Option<&syn::ExprClosure> {
     match unbraced(expression) {
         Expr::Closure(closure) => Some(closure),
         _ => None,

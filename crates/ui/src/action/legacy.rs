@@ -23,7 +23,7 @@ use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
-    Attr, CssInlineStyle, PlanNode, attr, keyed_attr, on_blur, on_focus, on_keydown, on_keyup,
+    Attr, CssInlineStyle, PlanNode, keyed_attr, on_blur, on_focus, on_keydown, on_keyup,
     on_pointer_cancel, on_pointer_down, on_pointer_up, semantic_label, semantic_role, style_css,
 };
 use zenui_view::{ClickEvent, EventSource, on_click};
@@ -111,7 +111,7 @@ pub struct ActionOptions {
     pub(crate) disabled: BoolProp,
     pub(crate) loading: BoolProp,
     pub(crate) access_key: Option<char>,
-    pub(crate) icon: Option<&'static str>,
+    pub(crate) icon: Option<zenui_asset::IconGlyph>,
     pub(crate) icon_position: ActionIconPosition,
 }
 
@@ -158,10 +158,10 @@ impl ActionOptions {
         self
     }
 
-    /// 在标签前放置一个内建或已注册的图标名称；图标是装饰叶节点。
+    /// 在标签前放置一个编译期矢量图标句柄；图标是装饰叶节点。
     #[must_use]
-    pub fn icon(mut self, name: &'static str) -> Self {
-        self.icon = Some(name);
+    pub fn icon(mut self, glyph: zenui_asset::IconGlyph) -> Self {
+        self.icon = Some(glyph);
         self
     }
 
@@ -288,9 +288,6 @@ pub(crate) fn action_button_node(
     key_hook: Option<ActionKeyHook>,
 ) -> MountResult<PlanNode> {
     require_label(&label, "Toolbar")?;
-    if let Some(icon) = options.icon {
-        require_icon(icon, "Toolbar")?;
-    }
     require_access_key(options.access_key, "Toolbar")?;
     let children = action_children(label.clone(), options.icon, options.icon_position);
     let mut attrs = extra_attrs;
@@ -315,14 +312,13 @@ pub(crate) fn action_button_node(
 pub(crate) fn action_icon_button_node(
     target: ElementRef,
     label: String,
-    icon: &'static str,
+    icon: zenui_asset::IconGlyph,
     on_click: ActivateHandler,
     options: IconActionOptions,
     extra_attrs: Vec<Attr>,
     key_hook: Option<ActionKeyHook>,
 ) -> MountResult<PlanNode> {
     require_label(&label, "Toolbar")?;
-    require_icon(icon, "Toolbar")?;
     require_access_key(options.access_key, "Toolbar")?;
     let mut attrs = extra_attrs;
     attrs.push(named(&label));
@@ -706,17 +702,12 @@ fn label_node(label: String) -> PlanNode {
     PlanNode::Text(Read::Static(label))
 }
 
-/// 构造装饰图标子节点；方向性箭头按 RTL 显式镜像。
-pub(crate) fn icon_node(name: &'static str) -> PlanNode {
-    let recipe = if matches!(name, "chevron-left" | "chevron-right") {
-        crate::ui_recipe!("w-4 h-4 rtl:-scale-x-100")
-    } else {
-        crate::ui_recipe!("w-4 h-4")
-    };
+/// 构造装饰图标子节点；方向性图标按字形自身的 `RTL_MIRROR` 标记在 `:dir(rtl)` 自动镜像。
+pub(crate) fn icon_node(glyph: zenui_asset::IconGlyph) -> PlanNode {
     crate::ui_element(
         "icon",
-        vec![attr("name", name)],
-        recipe,
+        vec![zenui_view::keyed_attr("glyph", AttrKey::Glyph, glyph)],
+        crate::ui_recipe!("w-4 h-4"),
         Vec::new(),
         Vec::new(),
     )
@@ -725,7 +716,7 @@ pub(crate) fn icon_node(name: &'static str) -> PlanNode {
 /// 未迁移动作控件子节点：leading 图标在标签前，trailing 在标签后。
 pub(crate) fn action_children(
     label: String,
-    icon: Option<&'static str>,
+    icon: Option<zenui_asset::IconGlyph>,
     position: ActionIconPosition,
 ) -> Vec<PlanNode> {
     let mut children = Vec::with_capacity(2);

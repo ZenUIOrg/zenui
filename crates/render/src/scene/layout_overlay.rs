@@ -1067,7 +1067,8 @@ pub(super) fn emit_ghost_scene(
             snapshot.revision(),
             env.env_generation(),
             paths.generation(),
-        ),
+        )
+        .with_asset_versions(env.icons().version(), env.images().version()),
         palette,
         viewport,
         direction: env.direction(),

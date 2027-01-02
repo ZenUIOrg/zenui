@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Data-only presentation contract shared by the ZenUI runtime and renderer"
 
 [dependencies]
+zenui-asset.workspace = true
 zenui-style.workspace = true
 
 [lints]

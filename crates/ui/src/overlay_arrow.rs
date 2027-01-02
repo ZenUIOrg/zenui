@@ -5,8 +5,8 @@
 //! 降级为 `clamp`。场景的 `overlay_arrow` 仍独立提供瞄准锚点中心的派生几何，这个
 //! 图标只是面板内的装饰叶，没有标签与角色，因此不进入辅助功能树。
 
-use zenui_style::vocabulary::PlacementSide;
-use zenui_view::{PlanNode, attr};
+use zenui_style::vocabulary::{AttrKey, PlacementSide};
+use zenui_view::{PlanNode, Read, keyed_attr};
 
 #[inline]
 fn arrow_bottom_styles() -> &'static ::zenui_style::cascade::Sheet {
@@ -47,22 +47,27 @@ pub(crate) const fn uses_absolute_placement(side: PlacementSide) -> bool {
 }
 
 /// 面板内的方向指示箭头；放在内容之前，随 `<overlay data-side="...">` 自动翻转。
+/// 箭头由自身显式 CSS 变换响应物理/逻辑方向与碰撞翻转，因此用 `mirror={false}` 关闭方向性字形的自动镜像。
 pub(crate) fn arrow_node(side: PlacementSide) -> PlanNode {
-    let (name, styles) = match side {
-        PlacementSide::Bottom => ("chevron-up", arrow_bottom_styles()),
-        PlacementSide::Top => ("chevron-down", arrow_top_styles()),
-        PlacementSide::Right => ("chevron-left", arrow_left_styles()),
-        PlacementSide::Left => ("chevron-right", arrow_right_styles()),
-        PlacementSide::End | PlacementSide::InlineEnd => {
-            ("chevron-left", arrow_inline_start_styles())
-        }
+    let (glyph, styles) = match side {
+        PlacementSide::Bottom => (zenui_icons_lucide::CHEVRON_UP, arrow_bottom_styles()),
+        PlacementSide::Top => (zenui_icons_lucide::CHEVRON_DOWN, arrow_top_styles()),
+        PlacementSide::Right => (zenui_icons_lucide::CHEVRON_LEFT, arrow_left_styles()),
+        PlacementSide::Left => (zenui_icons_lucide::CHEVRON_RIGHT, arrow_right_styles()),
+        PlacementSide::End | PlacementSide::InlineEnd => (
+            zenui_icons_lucide::CHEVRON_LEFT,
+            arrow_inline_start_styles(),
+        ),
         PlacementSide::Start | PlacementSide::InlineStart => {
-            ("chevron-right", arrow_inline_end_styles())
+            (zenui_icons_lucide::CHEVRON_RIGHT, arrow_inline_end_styles())
         }
     };
     crate::ui_element(
         "icon",
-        vec![attr("name", name)],
+        vec![
+            keyed_attr("glyph", AttrKey::Glyph, glyph),
+            keyed_attr("mirror", AttrKey::Mirror, Read::Static(false)),
+        ],
         styles,
         Vec::new(),
         Vec::new(),

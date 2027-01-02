@@ -341,6 +341,8 @@ pub(super) struct RetainedEmitBaseline {
     pub(super) scroll_offset: i32,
     pub(super) scroll_offsets: HashMap<NodeId, ScrollOffset>,
     pub(super) overlay_roots: Vec<NodeId>,
+    pub(super) icons_version: u64,
+    pub(super) images_version: u64,
     pub(super) hovered: Option<NodeId>,
     pub(super) pressed: Option<NodeId>,
     pub(super) focused: Option<NodeId>,
@@ -407,6 +409,8 @@ impl RetainedEmitBaseline {
             scroll_offset: env.scroll_offset(),
             scroll_offsets: env.scroll_offset_map(),
             overlay_roots: env.overlay_roots().to_vec(),
+            icons_version: env.icons().version(),
+            images_version: env.images().version(),
             hovered: effective_hovered(env, paths),
             pressed: effective_pressed(env, paths),
             focused: snapshot.focus(),
@@ -533,13 +537,16 @@ pub(super) fn try_incremental_emit(
         snapshot.revision(),
         env.env_generation(),
         paths.generation(),
-    );
+    )
+    .with_asset_versions(env.icons().version(), env.images().version());
 
     // 3. 零变化快路径（例如指针在同元素内移动或无视觉变化）：零分配共享整棵场景。
     if dirty_tnodes.is_empty() {
         let base_id = baseline.scene.id;
         baseline.scene.id = next_scene_id();
         baseline.scene.key = next_key;
+        baseline.icons_version = env.icons().version();
+        baseline.images_version = env.images().version();
         baseline.scene.layout_stats = stats.with_nodes_emitted(0);
         baseline.scene.a11y_generation = *a11y_generation;
         baseline.scene.patch_manifest = Some(Arc::new(ScenePatchManifest {
@@ -740,10 +747,36 @@ pub(super) fn try_incremental_emit(
         }
 
         let css_visible = resolved.is_css_visible();
+        let stroke_width_explicit = meta
+            .written_explicit
+            .contains(zenui_style::cascade::StandardProperty::StrokeWidth);
+        let own_transform_identity =
+            resolved.transform().is_identity() && meta.cascade_transform.is_none();
+        let transform_origin_default_center = meta
+            .paint_visuals
+            .as_deref()
+            .is_none_or(|v| v.transform_origin.is_none());
+        let animated_scale = meta.cascade_transform != meta.target_cascade_transform
+            || meta
+                .target_resolved
+                .is_some_and(|t| t.transform() != resolved.transform());
         let new_local_icon = css_visible
             .then_some(meta.icon.as_ref())
             .flatten()
-            .map(|s| IconElement::new(s.clone(), rec.content_box, resolved.icon_stroke()));
+            .map(|entry| {
+                IconElement::new(
+                    entry.glyph.clone(),
+                    rec.content_box,
+                    resolved.icon_stroke(),
+                    stroke_width_explicit,
+                    entry.mirror_opt_out,
+                )
+                .with_transform_context(
+                    own_transform_identity,
+                    transform_origin_default_center,
+                    animated_scale,
+                )
+            });
         let new_scene_icon = new_local_icon
             .as_ref()
             .map(|ic| Arc::new(ic.clone().translated(rec.border_origin)));
@@ -760,9 +793,12 @@ pub(super) fn try_incremental_emit(
                     resolved.direction(),
                 )
             });
-        // 图标或图像从有到无 / 从无到有会影响 `foreground_hit_rects` 或 `image_item_indices`，回退全量发射。
+        // 图标或图像从有到无 / 从无到有，或图像占位态发生翻转会影响 `foreground_hit_rects` /
+        // `image_item_indices`，回退全量发射。
         if new_local_icon.is_some() != prev_el.icon.is_some()
             || new_local_image.is_some() != prev_el.image.is_some()
+            || new_local_image.as_ref().map(ImageElement::is_placeholder)
+                != prev_el.image.as_ref().map(|im| im.is_placeholder())
         {
             return None;
         }
@@ -1149,6 +1185,8 @@ pub(super) fn try_incremental_emit(
     }));
     motion.finish(&mut baseline.scene, pre_summary.clone(), Vec::new(), None);
 
+    baseline.icons_version = env.icons().version();
+    baseline.images_version = env.images().version();
     baseline.hovered = cur_hovered;
     baseline.pressed = cur_pressed;
     baseline.focused = snapshot.focus();

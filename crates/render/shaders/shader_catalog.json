@@ -116,7 +116,19 @@
       ],
       "samplers": [
         { "group": 1, "binding": 1, "heap_slot": 0 },
-        { "group": 1, "binding": 2, "heap_slot": 1 }
+        { "group": 1, "binding": 2, "heap_slot": 1 },
+        { "group": 1, "binding": 3, "heap_slot": 2 }
+      ]
+    },
+    {
+      "name": "mip_downsample",
+      "parts": ["mip_downsample.wgsl"],
+      "entry_points": [
+        { "stage": "vertex", "name": "vs_mip_down" },
+        { "stage": "fragment", "name": "fs_mip_down" }
+      ],
+      "samplers": [
+        { "group": 0, "binding": 1, "heap_slot": 1 }
       ]
     },
     {
@@ -169,7 +181,8 @@
       ],
       "samplers": [
         { "group": 2, "binding": 1, "heap_slot": 0 },
-        { "group": 2, "binding": 2, "heap_slot": 1 }
+        { "group": 2, "binding": 2, "heap_slot": 1 },
+        { "group": 2, "binding": 3, "heap_slot": 2 }
       ]
     },
     {

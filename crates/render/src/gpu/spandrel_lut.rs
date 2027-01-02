@@ -137,6 +137,7 @@ impl SpandrelLutGpu {
                     label: Some("zenui spandrel 3d lut view"),
                     dimension: Some(TextureDimension::D3),
                     format: None,
+                    ..Default::default()
                 },
             )
             .expect("spandrel 3d lut view");

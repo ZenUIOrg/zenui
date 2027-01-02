@@ -290,3 +290,27 @@ impl IntoAttr for usize {
         AttrValue::Text(Read::Static(self.to_string()))
     }
 }
+
+impl IntoAttr for zenui_asset::IconGlyph {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::Icon(Read::Static(self))
+    }
+}
+
+impl IntoAttr for Read<zenui_asset::IconGlyph> {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::Icon(self)
+    }
+}
+
+impl IntoAttr for zenui_asset::ImageHandle {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::Image(Read::Static(self))
+    }
+}
+
+impl IntoAttr for Read<zenui_asset::ImageHandle> {
+    fn into_attr(self) -> AttrValue {
+        AttrValue::Image(self)
+    }
+}

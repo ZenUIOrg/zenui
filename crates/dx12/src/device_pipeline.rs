@@ -101,11 +101,13 @@ impl Dx12Device {
             Tex2dSrv {
                 resource: ID3D12Resource,
                 format: TextureFormat,
+                base_mip: u32,
                 mip_levels: u32,
             },
             Tex3dSrv {
                 resource: ID3D12Resource,
                 format: TextureFormat,
+                base_mip: u32,
                 mip_levels: u32,
             },
         }
@@ -354,6 +356,7 @@ impl Dx12Device {
                     resolved_table.push(ResolvedTableEntry::Tex2dSrv {
                         resource: view.resource.clone(),
                         format: view.format,
+                        base_mip: view.base_mip_level,
                         mip_levels: view.mip_level_count,
                     });
                     sampled_textures.push(view.texture_id);
@@ -394,6 +397,7 @@ impl Dx12Device {
                     resolved_table.push(ResolvedTableEntry::Tex3dSrv {
                         resource: view.resource.clone(),
                         format: view.format,
+                        base_mip: view.base_mip_level,
                         mip_levels: view.mip_level_count,
                     });
                     sampled_textures.push(view.texture_id);
@@ -501,6 +505,7 @@ impl Dx12Device {
                     ResolvedTableEntry::Tex2dSrv {
                         resource,
                         format,
+                        base_mip,
                         mip_levels,
                     } => {
                         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -509,7 +514,7 @@ impl Dx12Device {
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                                 Texture2D: D3D12_TEX2D_SRV {
-                                    MostDetailedMip: 0,
+                                    MostDetailedMip: base_mip,
                                     MipLevels: mip_levels,
                                     PlaneSlice: 0,
                                     ResourceMinLODClamp: 0.0,
@@ -526,6 +531,7 @@ impl Dx12Device {
                     ResolvedTableEntry::Tex3dSrv {
                         resource,
                         format,
+                        base_mip,
                         mip_levels,
                     } => {
                         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -534,7 +540,7 @@ impl Dx12Device {
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                                 Texture3D: D3D12_TEX3D_SRV {
-                                    MostDetailedMip: 0,
+                                    MostDetailedMip: base_mip,
                                     MipLevels: mip_levels,
                                     ResourceMinLODClamp: 0.0,
                                 },

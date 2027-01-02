@@ -76,7 +76,7 @@ pub use caret::CaretMotion;
 pub use compositor::{
     CompositorAnimation, CompositorAnimationId, CompositorClip, CompositorMotionPlan,
     CompositorOffloadLayer, CompositorSpriteSpec, MAX_COMPOSITOR_LAYERS, MAX_COMPOSITOR_SPRITE_DIM,
-    RasterizedCompositorSprite,
+    RasterizedCompositorSprite, TintBackdrop,
 };
 pub use damage::Damage;
 use element::{CaretStop, CharSpan};

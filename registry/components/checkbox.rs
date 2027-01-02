@@ -105,8 +105,8 @@ pub fn Checkbox(
         view! {
             root = ::zenui_runtime;
             <UiCheckboxIndicator context={ctx} render={ind_render}>
-                <icon name="check" data:hidden={hide_check} class="size-3.5 data-hidden:hidden" />
-                <icon name="minus" data:hidden={hide_minus} class="size-3.5 data-hidden:hidden" />
+                <icon glyph={zenui_icons_lucide::CHECK} data:hidden={hide_check} class="size-3.5 data-hidden:hidden" />
+                <icon glyph={zenui_icons_lucide::MINUS} data:hidden={hide_minus} class="size-3.5 data-hidden:hidden" />
             </UiCheckboxIndicator>
         }
     });

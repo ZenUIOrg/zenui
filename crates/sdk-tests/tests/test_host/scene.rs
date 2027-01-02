@@ -10,8 +10,8 @@ use zenui::{Runtime, WindowSpec, view};
 use zenui_demo::open_todo_window;
 use zenui_render::{Cursor, Point};
 use zenui_test::{
-    BuiltinIcon, ControlType, IconCommand, IconPath, IconRegistry, IconShape, ImageAlphaMode,
-    ImageAsset, ImageInfo, ImageRegistry, TestApp,
+    ControlType, IconCommand, IconPath, IconRegistry, IconShape, ImageAlphaMode, ImageAsset,
+    ImageInfo, ImageRegistry, ResolvedIconGlyph, TestApp,
 };
 
 fn counter_window(_: WindowCtx) -> MountResult<MountPlan> {
@@ -162,9 +162,9 @@ fn the_accessibility_tree_uses_names_and_control_types() {
 fn icon_window(_: Option<WindowCtx>) -> MountResult<MountPlan> {
     view! {
         <view class="flex-row gap-2">
-            <icon name="check" />
+            <icon glyph={zenui::icons::CHECK} />
             <icon name="app-mark" class="w-6 h-6" />
-            <icon name="star" aria:label="Favourite" />
+            <icon glyph={zenui::icons::STAR} aria:label="Favourite" />
         </view>
     }
 }
@@ -188,10 +188,15 @@ fn icons_resolve_through_the_macro_and_the_test_host_registry() {
             .elements()
             .find(|element| {
                 element.tag() == "icon"
-                    && element
+                    && (element
                         .attr("name")
                         .and_then(SnapshotAttr::as_text)
                         .is_some_and(|value| value == name)
+                        || element
+                            .attr("glyph")
+                            .and_then(SnapshotAttr::as_icon)
+                            .and_then(|g| g.name())
+                            .is_some_and(|value| value == name))
             })
             .map(SnapshotElement::id)
             .unwrap_or_else(|| panic!("no icon named {name}"))
@@ -204,8 +209,8 @@ fn icons_resolve_through_the_macro_and_the_test_host_registry() {
                 .expect("registered icon")
                 .icon()
                 .expect("placement")
-                .shape(),
-            &mark
+                .glyph(),
+            &ResolvedIconGlyph::from(mark)
         );
         assert_eq!(
             scene
@@ -213,8 +218,8 @@ fn icons_resolve_through_the_macro_and_the_test_host_registry() {
                 .expect("builtin icon")
                 .icon()
                 .expect("placement")
-                .shape(),
-            &BuiltinIcon::Check.shape()
+                .glyph(),
+            &ResolvedIconGlyph::Static(zenui::icons::CHECK)
         );
     }
     let tree = root.a11y().expect("accessibility tree");

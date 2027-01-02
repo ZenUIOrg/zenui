@@ -18,7 +18,7 @@ use zenui_runtime::{
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, em, token::ColorToken};
 use zenui_view::{
-    BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_blur, on_click,
+    BlurEvent, PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_blur, on_click,
     on_click0, on_focus, on_pointer_enter, on_pointer_leave, on_window_closed, on_window_hidden,
     semantic_label, semantic_relation, semantic_role, show,
 };
@@ -374,7 +374,7 @@ fn close_button(queue: ToastQueue, lane: Signal<Option<ToastSlot>>) -> PlanNode 
         Vec::new(),
         vec![crate::ui_element(
             "icon",
-            vec![attr("name", "x")],
+            vec![keyed_attr("glyph", AttrKey::Glyph, zenui_icons_lucide::X)],
             icon_styles(),
             Vec::new(),
             Vec::new(),

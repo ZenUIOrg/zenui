@@ -87,7 +87,7 @@ fn input_element(
             "text-input",
             vec![SnapshotAttr::new(
                 "value",
-                SnapshotValue::Text(value.to_owned()),
+                SnapshotValue::text(value.to_owned()),
             )],
             Some(TextEditState::new(
                 caret,
@@ -500,7 +500,7 @@ fn access_element(slot: u32, text_slot: u32, key: &str, value: &str) -> Snapshot
         "button",
         vec![SnapshotAttr::new(
             "access-key",
-            SnapshotValue::Text(key.to_owned()),
+            SnapshotValue::text(key.to_owned()),
         )],
         None,
         SnapshotSemantics::default().with_label(value),
@@ -602,7 +602,7 @@ fn access_key_underline_requires_a_visible_single_character() {
         "button",
         vec![SnapshotAttr::new(
             "access-key",
-            SnapshotValue::Text(String::from("l")),
+            SnapshotValue::text(String::from("l")),
         )],
         None,
         SnapshotSemantics::default().with_label("label without text"),

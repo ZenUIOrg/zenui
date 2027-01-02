@@ -421,10 +421,10 @@ fn an_intrinsic_overlay_places_its_own_scroll_container_after_measurement() {
     let overlay = node(70);
     let content = node(71);
     let attrs = vec![
-        SnapshotAttr::new("side", SnapshotValue::Text(String::from("bottom"))),
-        SnapshotAttr::new("align", SnapshotValue::Text(String::from("start"))),
-        SnapshotAttr::new("anchor-x", SnapshotValue::Text(String::from("100"))),
-        SnapshotAttr::new("anchor-y", SnapshotValue::Text(String::from("50"))),
+        SnapshotAttr::new("side", SnapshotValue::text(String::from("bottom"))),
+        SnapshotAttr::new("align", SnapshotValue::text(String::from("start"))),
+        SnapshotAttr::new("anchor-x", SnapshotValue::text(String::from("100"))),
+        SnapshotAttr::new("anchor-y", SnapshotValue::text(String::from("50"))),
     ];
     let snapshot = scene_snapshot(
         1,
@@ -519,8 +519,8 @@ fn an_icon_inside_a_container_shares_the_scrolled_scene_geometry() {
                     "absolute",
                     "left: 0px; top: 10px; width: 16px; height: 16px",
                     vec![SnapshotAttr::new(
-                        "name",
-                        SnapshotValue::Text(String::from("check")),
+                        "glyph",
+                        SnapshotValue::Icon(zenui_icons_lucide::CHECK),
                     )],
                     None,
                     semantics("check icon"),
@@ -791,7 +791,7 @@ fn text_input(
             "text-input",
             vec![SnapshotAttr::new(
                 "value",
-                SnapshotValue::Text(value.to_owned()),
+                SnapshotValue::text(value.to_owned()),
             )],
             Some(TextEditState::new(caret, caret, selection, None, None)),
             semantics(label),

@@ -270,9 +270,6 @@ pub(crate) fn mount_segmented(
         if key.is_empty() || segment.label.trim().is_empty() {
             return Err(MountError::Component("SegmentedControl"));
         }
-        if segment.icon.is_some_and(|icon| icon.trim().is_empty()) {
-            return Err(MountError::Component("SegmentedControl"));
-        }
         if segment
             .access_key
             .is_some_and(|character| character.is_whitespace())

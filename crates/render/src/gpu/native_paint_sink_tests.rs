@@ -53,7 +53,7 @@ fn fp16_compose_plus_vs_plus_lighter_enforces_unclamped_rgb_and_clamped_alpha() 
             &device,
             TextureFormat::Rgba16Float,
             sdf.viewport_bg_layout(),
-            sdf.atlas_bgl(),
+            sdf.image_bgl(),
         );
         let mut atlas = SdfMaskAtlas::new();
         let mut images = ImageTextureCache::new(1);
@@ -189,7 +189,7 @@ fn nested_depth_four_isolation_layers_and_clip_mask_preserve_zero_leaks() {
             &device,
             TextureFormat::Rgba8Unorm,
             sdf.viewport_bg_layout(),
-            sdf.atlas_bgl(),
+            sdf.image_bgl(),
         );
         let mut atlas = SdfMaskAtlas::new();
         let mut images = ImageTextureCache::new(1);
@@ -289,7 +289,7 @@ fn even_odd_fill_and_root_mix_blend_mode_execute_natively() {
             &device,
             TextureFormat::Rgba8Unorm,
             sdf.viewport_bg_layout(),
-            sdf.atlas_bgl(),
+            sdf.image_bgl(),
         );
         let mut atlas = SdfMaskAtlas::new();
         let mut images = ImageTextureCache::new(1);
@@ -388,7 +388,7 @@ fn vertical_only_blur_and_rotated_anisotropic_blur_use_row_norms_without_hazard(
             &device,
             TextureFormat::Rgba8Unorm,
             sdf.viewport_bg_layout(),
-            sdf.atlas_bgl(),
+            sdf.image_bgl(),
         );
         let mut atlas = SdfMaskAtlas::new();
         let mut images = ImageTextureCache::new(1);
@@ -496,7 +496,7 @@ fn multipage_clip_atlas_and_axis_aligned_rect_clip_fast_path() {
             &device,
             TextureFormat::Rgba8Unorm,
             sdf.viewport_bg_layout(),
-            sdf.atlas_bgl(),
+            sdf.image_bgl(),
         );
         let mut atlas = SdfMaskAtlas::new();
         let mut images = ImageTextureCache::new(1);

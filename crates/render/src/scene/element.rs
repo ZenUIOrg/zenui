@@ -21,20 +21,21 @@ use super::style::ResolvedStyle;
 #[allow(unused_imports)]
 use super::{Scene, SceneRowBand};
 
-/// 场景缓存键：快照 revision、宿主环境代际与交互路径代际。
+/// 场景缓存键：快照 revision、宿主环境代际、交互路径代际与图标/图像注册表版本。
 ///
-/// 三者独立：外观走快照 revision，系统偏好/DPI/滚动/焦点 modality 走环境
-/// 代际，hover/press/focus 路径走交互代际。快照未变时环境变化仍必须重建
-/// 场景与无障碍几何。
+/// 五者独立：外观走快照 revision，系统偏好/DPI/滚动/焦点 modality 走环境代际，
+/// hover/press/focus 路径走交互代际，自定义图标覆盖与图像登记表走各自单调递增版本号。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SceneKey {
     snapshot_revision: u64,
     env_generation: u64,
     interaction_generation: u64,
+    icons_version: u64,
+    images_version: u64,
 }
 
 impl SceneKey {
-    /// 由构建本次场景的三个代际组成。
+    /// 由构建本次场景的三个基础代际组成（图标/图像注册表版本默认 0，可经 [`Self::with_asset_versions`] 补充）。
     pub const fn new(
         snapshot_revision: u64,
         env_generation: u64,
@@ -44,7 +45,17 @@ impl SceneKey {
             snapshot_revision,
             env_generation,
             interaction_generation,
+            icons_version: 0,
+            images_version: 0,
         }
+    }
+
+    /// 附加图标与图像注册表版本号。
+    #[must_use]
+    pub const fn with_asset_versions(mut self, icons_version: u64, images_version: u64) -> Self {
+        self.icons_version = icons_version;
+        self.images_version = images_version;
+        self
     }
 
     /// 构建本次场景的已发布快照 revision。
@@ -60,6 +71,16 @@ impl SceneKey {
     /// 构建本次场景时的交互路径代际。
     pub const fn interaction_generation(self) -> u64 {
         self.interaction_generation
+    }
+
+    /// 构建本次场景时的 [`crate::IconRegistry`] 版本号。
+    pub const fn icons_version(self) -> u64 {
+        self.icons_version
+    }
+
+    /// 构建本次场景时的 [`crate::ImageRegistry`] 版本号。
+    pub const fn images_version(self) -> u64 {
+        self.images_version
     }
 }
 

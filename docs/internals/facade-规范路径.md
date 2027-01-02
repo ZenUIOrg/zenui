@@ -4,11 +4,13 @@
 
 ## 模块入口
 
-facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类型只属于其中一个入口。
+facade 只有十类入口。除 `prelude` 是便利汇总外，每个公开类型只属于其中一个入口。
 
 | 入口 | 内容 | 定义 crate |
 |---|---|---|
-| `zenui`（根） | runtime 发布的常用类型，以及它与契约共享的词汇 | `zenui-runtime`、`zenui-view`、`zenui-core` |
+| `zenui`（根） | runtime 发布的常用类型、宏函数（`view!`、`component`、`css!`、`recipe!`、`icon_svg!`、`icon_file!`），以及它与契约共享的词汇 | `zenui-runtime`、`zenui-view`、`zenui-core`、`zenui-macro` |
+| `zenui::asset` | 零引擎图标/图像/字体/窗口图标资产词表与版本化注册表 | `zenui-asset` |
+| `zenui::icons` | 官方 Lucide 零未用链接开销 `pub const IconGlyph` 常量集 | `zenui-icons-lucide` |
 | `zenui::model` | 行模型、字段与过滤身份、事务词汇、行集 | `zenui-core` |
 | `zenui::style` | CSS 级联引擎、设计 token、主题、动态样式值与类型化词汇登记 | `zenui-style` |
 | `zenui::view` | 输入契约：挂载计划、事件载荷、`Read`、handler 与挂载错误 | `zenui-view` |
@@ -33,7 +35,9 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 ## 宏契约
 
-`view!`、`component`、`css!` 与 `recipe!` 默认只生成 facade 路径：
+`view!`、`component`、`css!`、`recipe!`、`icon_svg!` 与 `icon_file!` 默认只生成 facade 路径：
+
+- `::zenui::asset::*`：`icon_svg!` 与 `icon_file!` 在编译期解析 SVG 矢量图标为 Q8.8 字节码与右值提升的 `IconGlyph` 常量（支持 `root = <path>,` 覆盖默认根路径），宿主机 XML/SVG 解析依赖绝不进入目标二进制。
 
 - `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassInput`、`IntoClass`、`PartContext`、`PartRenderer`、`MountPlan`、`MountError`、`StyleMountError`；`class` 属性按静态字面量下沉或动态表达式分别经 `PlanNode::with_caller_sheet` / `in_scope` 或 `PlanNode::with_class_input` 挂到节点；原始 `style="..."` 字面量、前置字面量 `style:<prop>="..."`（生成确定性 `StaticInlineDecls` 类型化静态 IR）与类型化/响应式 `style:*` 均进入 `StyleSet` 的 inline 原点；开放 `data:*` 属性降为 `attr("data-<suffix>", ...)`。intrinsic 上的 `ref={handle}` 降为 `intrinsic_element_with_ref`（直接构造用 `element_with_ref`），PascalCase 组件调用点上的 `ref={handle}`、`aria:*`、`data:*`、`on:*`、`style`/`style:*`、`tab-index`、`access-key` 与连字符 ARIA 关系经 `PartContext::apply_overrides_to` 透传到根元素；关系属性降为 `semantic_relation`，均不生成普通数据属性。
 - `::zenui::style::*`：动态样式值（`Color`、`Length`、`Opacity`）、`token`/`theme` 与 `cascade` 下的 `Sheet`（含 `Sheet::interned_static_sheet`、`Sheet::scope_static_sheet` 及 `runtime-css` 下的 `Sheet::interned_compiled_blob`、`Sheet::scope_compiled_blob`、`Sheet::scope_css`、`Sheet::interned_lowered_class`）、`SheetRef`、`InlineDecl::from_static_decls_cached`、`InlineDecl::parse_css_cached`（及 `runtime-css` 下的 `InlineDecl::from_compiled_blob_cached`）与 `StyleSet`。
@@ -48,7 +52,7 @@ facade 只有八类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 ## prelude
 
-`zenui::prelude` 汇总常用类型、`component`/`css`/`recipe`/`view` 宏与 `zenui::view` 模块，供 `use zenui::prelude::*;` 使用。它不承诺完整导出：新类型先进入规范路径，只有在高频且稳定后才加入 prelude。prelude 中的名字不定义规范路径，`RowStore` 是唯一改名导入。
+`zenui::prelude` 汇总常用类型（含 `IconGlyph`、`ImageHandle`、`WindowIcon`）、`component`/`css`/`icon_file`/`icon_svg`/`recipe`/`view` 宏与 `zenui::view` 模块，供 `use zenui::prelude::*;` 使用。它不承诺完整导出：新类型先进入规范路径，只有在高频且稳定后才加入 prelude。prelude 中的名字不定义规范路径，`RowStore` 是唯一改名导入。
 
 ## 已移除的转发
 
@@ -60,8 +64,8 @@ facade 不再转发 `zenui-runtime` 的实现模块：`dispatch`、`file_dialog`
 
 | Tier | crate | 定位 |
 |---|---|---|
-| 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style` | SDK 公共面；提供 semver、文档与 prelude |
-| 2（进阶入口） | `zenui-gpu`、`zenui-dx12`、`zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test` | GPU 后端、自定义渲染器、宿主与公共测试宿主的契约；semver，但演进更快 |
+| 1（稳定） | `zenui`、`zenui-windows`、`zenui-macro`、`zenui-style`、`zenui-asset`、`zenui-icons-lucide` | SDK 公共面；提供 semver、文档与 prelude |
+| 2（进阶入口） | `zenui-gpu`、`zenui-dx12`、`zenui-metal`、`zenui-vulkan`、`zenui-render`、`zenui-host`、`zenui-presentation`、`zenui-test`、`zenui-icons-lucide-catalog` | GPU 后端、自定义渲染器、宿主、公共测试宿主与可枚举图标目录的契约；semver，但演进更快 |
 | 3（实现细节） | `zenui-core`、`zenui-view`、`zenui-runtime`、`zenui-behavior`、`zenui-ui`、`zenui-shadcn`、`zenui-css-ir`、`zenui-css-value-parse`、`zenui-css-parse`、`zenui-css`、`zenui-tailwind` | 通过 facade 使用；直接依赖不承诺路径稳定 |
 
 Tier 2/3 的 crate 是 facade 的实现来源，不是 facade 的文档入口；`zenui-test` 是独立测试宿主，经 `zenui` facade 驱动同一个 `Runtime`，不加入 facade。1.0 之前全部 crate 保持 `publish = false`。

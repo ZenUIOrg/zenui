@@ -370,11 +370,12 @@ pub fn validate_texture_descriptor(
     Ok(())
 }
 
-/// 校验 [`TextureViewDescriptor`] 与底层纹理的格式和维度一致性。
+/// 校验 [`TextureViewDescriptor`] 与底层纹理的格式、维度及 mip 切片边界一致性，
+/// 返回规范化后的 `(format, dimension, base_mip_level, mip_level_count)`。
 pub fn validate_texture_view_descriptor(
     meta: &ValidatedTexMeta,
     desc: &TextureViewDescriptor<'_>,
-) -> Result<(TextureFormat, TextureDimension), GpuError> {
+) -> Result<(TextureFormat, TextureDimension, u32, u32), GpuError> {
     let format = desc.format.unwrap_or(meta.format);
     if format != meta.format {
         return Err(GpuError::InvalidDescriptor {
@@ -393,7 +394,31 @@ pub fn validate_texture_view_descriptor(
             ),
         });
     }
-    Ok((format, dim))
+    if desc.base_mip_level >= meta.mip_levels {
+        return Err(GpuError::InvalidDescriptor {
+            message: format!(
+                "texture view base_mip_level {} out of range for mip_levels {}",
+                desc.base_mip_level, meta.mip_levels
+            ),
+        });
+    }
+    let mip_count = desc
+        .mip_level_count
+        .unwrap_or(meta.mip_levels - desc.base_mip_level);
+    if mip_count == 0
+        || desc
+            .base_mip_level
+            .checked_add(mip_count)
+            .is_none_or(|end| end > meta.mip_levels)
+    {
+        return Err(GpuError::InvalidDescriptor {
+            message: format!(
+                "texture view mip range {}..+{} invalid for mip_levels {}",
+                desc.base_mip_level, mip_count, meta.mip_levels
+            ),
+        });
+    }
+    Ok((format, dim, desc.base_mip_level, mip_count))
 }
 
 /// 校验 `write_texture_region`：在零范围空操作之前完成全部用途、mip、区域、行步幅与源偏移校验。

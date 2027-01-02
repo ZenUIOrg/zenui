@@ -126,6 +126,7 @@ fn driver_version_raw_srv_16b_alignment_heap_guards_and_view_cast_rules() {
                 label: Some("illegal srgb cast"),
                 format: Some(TextureFormat::Bgra8UnormSrgb),
                 dimension: None,
+                ..Default::default()
             },
         ),
         Err(GpuError::InvalidDescriptor { .. })

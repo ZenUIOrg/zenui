@@ -37,12 +37,14 @@ use super::color_glyph::{
     BitmapGlyphOutcome, ColrRasterOutcome, try_decode_bitmap_glyph, try_rasterize_colr_glyph,
 };
 use super::glyph_outline::{rasterize_lcd_spatial_tile, rasterize_tofu_mask_tile};
-use crate::icon::{IconElement, IconShape};
+use crate::icon::{IconElement, ResolvedIconGlyph};
 
 pub use crate::icon::compositor_raster::rasterize_compositor_icon_bgra;
 use crate::icon::compositor_raster::{
-    IconTileMetrics, blit_strips_to_plane, compute_icon_tile_metrics, rasterize_icon_to_plane,
+    IconTileMetrics, ResolvedIconDrawOp, blit_strips_to_plane, compute_icon_tile_metrics,
+    rasterize_icon_ops_to_plane, rasterize_icon_ops_to_premul_rgba,
 };
+use crate::icon::decode::DecodedIconLayer;
 
 const MAX_MASK_PAGES: usize = 4;
 const MAX_LCD_PAGES: usize = 2;
@@ -244,50 +246,90 @@ struct HintCacheKey {
     coords: SmallCoords,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct IconMaskOpSig {
+    layer_idx: usize,
+    is_fill: bool,
+    even_odd: bool,
+    stroke_width_bits: u32,
+    cap: u8,
+    join: u8,
+    miter_limit_bits: u32,
+}
+
+/// Lane 1（`MaskR8`）图标图集缓存键：剥离纯着色 RGBA，同字形不同前景色 100% 共享掩码瓦片。
 #[derive(Clone, Debug)]
-struct IconAtlasKey {
-    shape_hash: u64,
-    shape: IconShape,
+struct IconMaskAtlasKey {
+    glyph_hash: u64,
+    glyph: ResolvedIconGlyph,
     design_to_phys_bits: u32,
-    stroke_bits: u32,
-    fill_explicit: bool,
-    stroke_explicit: bool,
-    has_fill_paint: bool,
-    has_stroke_paint: bool,
+    ops_mask_sig: Box<[IconMaskOpSig]>,
     min_x: i16,
     min_y: i16,
     w: u16,
     h: u16,
 }
 
-impl PartialEq for IconAtlasKey {
+impl PartialEq for IconMaskAtlasKey {
     fn eq(&self, other: &Self) -> bool {
-        self.shape_hash == other.shape_hash
+        self.glyph_hash == other.glyph_hash
             && self.design_to_phys_bits == other.design_to_phys_bits
-            && self.stroke_bits == other.stroke_bits
-            && self.fill_explicit == other.fill_explicit
-            && self.stroke_explicit == other.stroke_explicit
-            && self.has_fill_paint == other.has_fill_paint
-            && self.has_stroke_paint == other.has_stroke_paint
             && self.min_x == other.min_x
             && self.min_y == other.min_y
             && self.w == other.w
             && self.h == other.h
-            && self.shape == other.shape
+            && self.ops_mask_sig == other.ops_mask_sig
+            && self.glyph == other.glyph
     }
 }
 
-impl Eq for IconAtlasKey {}
+impl Eq for IconMaskAtlasKey {}
 
-impl Hash for IconAtlasKey {
+impl Hash for IconMaskAtlasKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.shape_hash.hash(state);
+        self.glyph_hash.hash(state);
         self.design_to_phys_bits.hash(state);
-        self.stroke_bits.hash(state);
-        self.fill_explicit.hash(state);
-        self.stroke_explicit.hash(state);
-        self.has_fill_paint.hash(state);
-        self.has_stroke_paint.hash(state);
+        self.ops_mask_sig.hash(state);
+        self.min_x.hash(state);
+        self.min_y.hash(state);
+        self.w.hash(state);
+        self.h.hash(state);
+    }
+}
+
+/// Lane 2（`ColorRgba8`）多色/双色调/半透明多操作图标图集缓存键（包含逐操作精确 RGBA8 颜色）。
+#[derive(Clone, Debug)]
+struct IconColorAtlasKey {
+    glyph_hash: u64,
+    glyph: ResolvedIconGlyph,
+    design_to_phys_bits: u32,
+    ops: Box<[ResolvedIconDrawOp]>,
+    min_x: i16,
+    min_y: i16,
+    w: u16,
+    h: u16,
+}
+
+impl PartialEq for IconColorAtlasKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.glyph_hash == other.glyph_hash
+            && self.design_to_phys_bits == other.design_to_phys_bits
+            && self.min_x == other.min_x
+            && self.min_y == other.min_y
+            && self.w == other.w
+            && self.h == other.h
+            && self.ops == other.ops
+            && self.glyph == other.glyph
+    }
+}
+
+impl Eq for IconColorAtlasKey {}
+
+impl Hash for IconColorAtlasKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.glyph_hash.hash(state);
+        self.design_to_phys_bits.hash(state);
+        self.ops.hash(state);
         self.min_x.hash(state);
         self.min_y.hash(state);
         self.w.hash(state);
@@ -315,7 +357,8 @@ pub(super) struct SdfMaskAtlas {
     lcd_glyph_cache: HashMap<GlyphAtlasKey, AtlasSlot>,
     color_glyph_cache: HashMap<ColorGlyphAtlasKey, ColorGlyphCacheEntry>,
     tofu_cache: HashMap<TofuAtlasKey, AtlasRect>,
-    icon_cache: HashMap<IconAtlasKey, AtlasSlot>,
+    icon_cache: HashMap<IconMaskAtlasKey, AtlasSlot>,
+    icon_color_cache: HashMap<IconColorAtlasKey, AtlasSlot>,
     hint_cache: Vec<(HintCacheKey, HintingInstance)>,
     outline_scratch: OutlinePath,
     strip_gen: StripGenerator,
@@ -336,6 +379,7 @@ impl SdfMaskAtlas {
             color_glyph_cache: HashMap::new(),
             tofu_cache: HashMap::new(),
             icon_cache: HashMap::new(),
+            icon_color_cache: HashMap::new(),
             hint_cache: Vec::new(),
             outline_scratch: OutlinePath::default(),
             strip_gen: StripGenerator::new(64, 64, Level::new()),
@@ -455,6 +499,7 @@ impl SdfMaskAtlas {
         self.color_glyph_cache.clear();
         self.tofu_cache.clear();
         self.icon_cache.clear();
+        self.icon_color_cache.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -474,6 +519,7 @@ impl SdfMaskAtlas {
             AtlasPageKind::ColorRgba8 => {
                 self.color_glyph_cache
                     .retain(|_, s| s.color_page() != Some(page));
+                self.icon_color_cache.retain(|_, s| s.page() != Some(page));
             }
         }
         self.generation = self.generation.wrapping_add(1);
@@ -1152,26 +1198,17 @@ impl SdfMaskAtlas {
         })
     }
 
-    /// 查找或光栅化单个单色矢量图标（按未旋转物理尺寸缓存一次，旋转动画每帧 100% 命中）。
+    /// Lane 1（`MaskR8`）：查找或光栅化单色矢量图标至 `MaskR8` 多页图集。
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn get_or_rasterize_icon(
+    pub(super) fn get_or_rasterize_icon_mask(
         &mut self,
         icon: &IconElement,
-        phys_scale: f32,
-        fill_explicit: bool,
-        stroke_explicit: bool,
-        has_fill_paint: bool,
-        has_stroke_paint: bool,
+        layers: &[DecodedIconLayer],
+        ops: &[ResolvedIconDrawOp],
+        design_to_phys: f32,
     ) -> Option<AtlasSlot> {
-        let Some(metrics) = compute_icon_tile_metrics(
-            icon,
-            phys_scale,
-            fill_explicit,
-            stroke_explicit,
-            has_fill_paint,
-            has_stroke_paint,
-            MAX_TILE_DIM,
-        )?
+        let Some(metrics) =
+            compute_icon_tile_metrics(icon, layers, ops, design_to_phys, false, MAX_TILE_DIM)?
         else {
             return Some(AtlasSlot::Empty);
         };
@@ -1182,20 +1219,23 @@ impl SdfMaskAtlas {
             w,
             h,
         } = metrics;
-        let design_stroke = if icon.stroke() == 0.0 {
-            0.0
-        } else {
-            icon.stroke()
-        };
-        let key = IconAtlasKey {
-            shape_hash: icon.shape().content_hash(),
-            shape: icon.shape().clone(),
+        let ops_mask_sig: Box<[IconMaskOpSig]> = ops
+            .iter()
+            .map(|op| IconMaskOpSig {
+                layer_idx: op.layer_idx,
+                is_fill: op.is_fill,
+                even_odd: op.even_odd,
+                stroke_width_bits: op.stroke_width_bits,
+                cap: op.cap as u8,
+                join: op.join as u8,
+                miter_limit_bits: op.miter_limit_bits,
+            })
+            .collect();
+        let key = IconMaskAtlasKey {
+            glyph_hash: icon.glyph().content_hash(),
+            glyph: icon.glyph().clone(),
             design_to_phys_bits: design_to_phys.to_bits(),
-            stroke_bits: design_stroke.to_bits(),
-            fill_explicit,
-            stroke_explicit,
-            has_fill_paint,
-            has_stroke_paint,
+            ops_mask_sig,
             min_x: min_x as i16,
             min_y: min_y as i16,
             w,
@@ -1211,17 +1251,16 @@ impl SdfMaskAtlas {
         let alloc = self.mask_pool.alloc_tile_with_guard(w, h, self.frame_seq)?;
         self.handle_eviction(AtlasPageKind::MaskR8, alloc.evicted_page);
 
+        let (vb_w, _) = icon.viewbox_size();
         let pw = usize::from(w) + 2;
         let ph = usize::from(h) + 2;
         let mut padded = vec![0_u8; pw * ph];
-        rasterize_icon_to_plane(
-            icon,
+        rasterize_icon_ops_to_plane(
+            layers,
+            ops,
             design_to_phys,
-            design_stroke,
-            fill_explicit,
-            stroke_explicit,
-            has_fill_paint,
-            has_stroke_paint,
+            vb_w,
+            false,
             min_x,
             min_y,
             w,
@@ -1254,6 +1293,94 @@ impl SdfMaskAtlas {
         };
         let slot = AtlasSlot::Occupied(rect);
         self.icon_cache.insert(key, slot);
+        Some(slot)
+    }
+
+    /// Lane 2（`ColorRgba8`）：查找或光栅化多色/双色调/半透明多操作图标至 `ColorRgba8` 多页图集。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_or_rasterize_icon_color(
+        &mut self,
+        icon: &IconElement,
+        layers: &[DecodedIconLayer],
+        ops: &[ResolvedIconDrawOp],
+        design_to_phys: f32,
+    ) -> Option<AtlasSlot> {
+        let Some(metrics) =
+            compute_icon_tile_metrics(icon, layers, ops, design_to_phys, false, MAX_TILE_DIM)?
+        else {
+            return Some(AtlasSlot::Empty);
+        };
+        let IconTileMetrics {
+            design_to_phys,
+            min_x,
+            min_y,
+            w,
+            h,
+        } = metrics;
+        let key = IconColorAtlasKey {
+            glyph_hash: icon.glyph().content_hash(),
+            glyph: icon.glyph().clone(),
+            design_to_phys_bits: design_to_phys.to_bits(),
+            ops: ops.to_vec().into_boxed_slice(),
+            min_x: min_x as i16,
+            min_y: min_y as i16,
+            w,
+            h,
+        };
+        if let Some(&slot) = self.icon_color_cache.get(&key) {
+            if let Some(p) = slot.page() {
+                self.color_pool.pin_page(p, self.frame_seq);
+            }
+            return Some(slot);
+        }
+
+        let alloc = self
+            .color_pool
+            .alloc_tile_with_guard(w, h, self.frame_seq)?;
+        self.handle_eviction(AtlasPageKind::ColorRgba8, alloc.evicted_page);
+
+        let (vb_w, _) = icon.viewbox_size();
+        let pw = usize::from(w) + 2;
+        let ph = usize::from(h) + 2;
+        let mut padded_rgba = vec![0_u8; pw * ph * 4];
+        rasterize_icon_ops_to_premul_rgba(
+            layers,
+            ops,
+            design_to_phys,
+            vb_w,
+            false,
+            min_x,
+            min_y,
+            w,
+            h,
+            &mut self.strip_gen,
+            &mut self.strip_storage,
+            &mut padded_rgba,
+            pw,
+            1,
+            1,
+        );
+        self.color_pool.enqueue_tile_upload(
+            alloc.page,
+            alloc.outer_x,
+            alloc.outer_y,
+            w + 2,
+            h + 2,
+            padded_rgba,
+        );
+
+        let rect = AtlasRect {
+            kind: AtlasPageKind::ColorRgba8,
+            page: alloc.page,
+            x: alloc.outer_x + 1,
+            y: alloc.outer_y + 1,
+            w,
+            h,
+            bearing_x: min_x as i16,
+            bearing_y: min_y as i16,
+        };
+        let slot = AtlasSlot::Occupied(rect);
+        self.icon_color_cache.insert(key, slot);
         Some(slot)
     }
 }

@@ -114,6 +114,12 @@ pub(crate) mod cascade_probe {
     }
 
     pub(crate) fn mirrors_rtl(element: &SnapshotElement) -> bool {
+        let auto_mirror = element.tag() == "icon"
+            && element
+                .attr("glyph")
+                .and_then(|a| a.as_icon())
+                .is_some_and(|glyph| glyph.is_rtl_mirror())
+            && element.attr("mirror").and_then(|a| a.as_bool()) != Some(false);
         let ltr = resolve_in_dir(element, CascadeDirection::Ltr);
         let rtl = resolve_in_dir(element, CascadeDirection::Rtl);
         let flips = |style: &ComputedStyle| {
@@ -130,7 +136,7 @@ pub(crate) mod cascade_probe {
                     .any(|op| matches!(op, Transform2dOp::Scale(x, _) if x.to_f32() < 0.0))
             })
         };
-        !flips(&ltr) && flips(&rtl)
+        auto_mirror || (!flips(&ltr) && flips(&rtl))
     }
 
     pub(crate) fn size_length(v: SizeValue) -> Option<Length> {

@@ -29,7 +29,6 @@ standard = [
     "css-attr",
     "slug-text",
     "bitmap-glyphs",
-    "builtin-icons",
     "hyphenation-en",
 ]
 # 完整内容预设：标准预设叠加现代光学材质与内置多语种/CJK 复杂脚本词典。
@@ -55,7 +54,6 @@ slug-text = []
 # CBDT/CBLC/sbix 位图字形以 PNG 存储；经 `zune-png` / `zune-inflate` 单一 inflate 栈解码并校验，关闭时完全移除，
 # 位图字形按契约退化为单色轮廓或确定性替换标记。
 bitmap-glyphs = ["dep:zune-png", "dep:zune-inflate"]
-builtin-icons = []
 # 内置英文 Knuth-Liang 自动断词表（`hyphens: auto`）；关闭时仍完整支持手动软连字符与外部 `HyphenationProvider`。
 hyphenation-en = []
 # 启用阿拉伯/印度/东南亚与 CJK 词典分词及 ICU 正规化表（约 3.65 MiB）；默认关闭，
@@ -76,6 +74,7 @@ parley.workspace = true
 skrifa.workspace = true
 taffy.workspace = true
 vello_common.workspace = true
+zenui-asset.workspace = true
 zenui-gpu = { workspace = true, optional = true }
 zenui-presentation.workspace = true
 zenui-style = { workspace = true, features = ["enforce-render-caps"] }
@@ -104,6 +103,7 @@ parley_engine.workspace = true
 vello_cpu.workspace = true
 zenui = { workspace = true, features = ["dynamic-class", "sdk-all"] }
 zenui-demo.workspace = true
+zenui-icons-lucide.workspace = true
 zenui-style = { workspace = true, features = ["runtime-css"] }
 zenui-tailwind.workspace = true
 zenui-test-support.workspace = true

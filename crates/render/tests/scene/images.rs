@@ -48,7 +48,7 @@ fn element(
 }
 
 fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
-    SnapshotAttr::new(name, SnapshotValue::Text(value.to_owned()))
+    SnapshotAttr::new(name, SnapshotValue::text(value.to_owned()))
 }
 
 fn image(

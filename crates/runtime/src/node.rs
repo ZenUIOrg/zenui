@@ -915,6 +915,8 @@ const ROW_SET_TABLE: u8 = 5;
 const ROLE_TABLE: u8 = 6;
 const OPT_TEXT_TABLE: u8 = 7;
 const SHEET_TABLE: u8 = 8;
+const ICON_TABLE: u8 = 9;
+const IMAGE_TABLE: u8 = 10;
 
 enum BindingCell<T> {
     Live(BindingSlot<T>),
@@ -1119,6 +1121,8 @@ binding_value!(Opacity, OPACITY_TABLE, opacities);
 binding_value!(RowSet, ROW_SET_TABLE, row_sets);
 binding_value!(Role, ROLE_TABLE, roles);
 binding_value!(SheetRef, SHEET_TABLE, sheets);
+binding_value!(zenui_asset::IconGlyph, ICON_TABLE, icons);
+binding_value!(zenui_asset::ImageHandle, IMAGE_TABLE, images);
 binding_value!(
     Option<String>,
     OPT_TEXT_TABLE,
@@ -1138,6 +1142,8 @@ pub(crate) enum BindingType {
     RowSet,
     Role,
     Sheet,
+    Icon,
+    Image,
 }
 
 /// 每棵树一份的绑定表；元素只存 `BindingListId`，Show/For 存直接 ref。
@@ -1151,6 +1157,8 @@ pub struct BindingTable {
     row_sets: BindingArena<RowSet>,
     roles: BindingArena<Role>,
     sheets: BindingArena<SheetRef>,
+    icons: BindingArena<zenui_asset::IconGlyph>,
+    images: BindingArena<zenui_asset::ImageHandle>,
     parts: Vec<BindingPart>,
     part_ids: BTreeMap<BindingPart, PartId>,
     next_once: u32,
@@ -1168,6 +1176,8 @@ impl BindingTable {
             row_sets: BindingArena::new(),
             roles: BindingArena::new(),
             sheets: BindingArena::new(),
+            icons: BindingArena::new(),
+            images: BindingArena::new(),
             parts: Vec::new(),
             part_ids: BTreeMap::new(),
             next_once: 0,
@@ -1249,6 +1259,8 @@ impl BindingTable {
                 .get(reference)
                 .and_then(BindingSlot::last_epoch),
             SHEET_TABLE => self.sheets.get(reference).and_then(BindingSlot::last_epoch),
+            ICON_TABLE => self.icons.get(reference).and_then(BindingSlot::last_epoch),
+            IMAGE_TABLE => self.images.get(reference).and_then(BindingSlot::last_epoch),
             _ => None,
         }
     }
@@ -1290,6 +1302,14 @@ impl BindingTable {
                 .is_some_and(|slot| slot.fault.is_some()),
             SHEET_TABLE => self
                 .sheets
+                .get(reference)
+                .is_some_and(|slot| slot.fault.is_some()),
+            ICON_TABLE => self
+                .icons
+                .get(reference)
+                .is_some_and(|slot| slot.fault.is_some()),
+            IMAGE_TABLE => self
+                .images
                 .get(reference)
                 .is_some_and(|slot| slot.fault.is_some()),
             _ => false,
@@ -1344,6 +1364,16 @@ impl BindingTable {
                     slot.record_epoch(epoch);
                 }
             }
+            ICON_TABLE => {
+                if let Some(slot) = self.icons.get_mut(reference) {
+                    slot.record_epoch(epoch);
+                }
+            }
+            IMAGE_TABLE => {
+                if let Some(slot) = self.images.get_mut(reference) {
+                    slot.record_epoch(epoch);
+                }
+            }
             _ => {}
         }
     }
@@ -1360,6 +1390,8 @@ impl BindingTable {
             ROLE_TABLE => self.roles.release(reference).is_some(),
             OPT_TEXT_TABLE => self.opt_text.release(reference).is_some(),
             SHEET_TABLE => self.sheets.release(reference).is_some(),
+            ICON_TABLE => self.icons.release(reference).is_some(),
+            IMAGE_TABLE => self.images.release(reference).is_some(),
             _ => false,
         }
     }
@@ -1384,6 +1416,16 @@ impl BindingTable {
         reference.table() == ROLE_TABLE
     }
 
+    /// 引用是否落在图标句柄表。
+    pub(crate) fn is_icon(&self, reference: BindingRef) -> bool {
+        reference.table() == ICON_TABLE
+    }
+
+    /// 引用是否落在图像句柄表。
+    pub(crate) fn is_image(&self, reference: BindingRef) -> bool {
+        reference.table() == IMAGE_TABLE
+    }
+
     /// 引用的值类型；未知表或过期引用返回 `None`。
     pub(crate) fn kind(&self, reference: BindingRef) -> Option<BindingType> {
         Some(match reference.table() {
@@ -1396,6 +1438,8 @@ impl BindingTable {
             ROW_SET_TABLE => BindingType::RowSet,
             ROLE_TABLE => BindingType::Role,
             SHEET_TABLE => BindingType::Sheet,
+            ICON_TABLE => BindingType::Icon,
+            IMAGE_TABLE => BindingType::Image,
             _ => return None,
         })
     }
@@ -1414,6 +1458,12 @@ impl BindingTable {
             ROW_SET_TABLE => self.slot::<RowSet>(reference).map(|slot| slot.source),
             ROLE_TABLE => self.slot::<Role>(reference).map(|slot| slot.source),
             SHEET_TABLE => self.slot::<SheetRef>(reference).map(|slot| slot.source),
+            ICON_TABLE => self
+                .slot::<zenui_asset::IconGlyph>(reference)
+                .map(|slot| slot.source),
+            IMAGE_TABLE => self
+                .slot::<zenui_asset::ImageHandle>(reference)
+                .map(|slot| slot.source),
             _ => None,
         }
     }
@@ -1446,6 +1496,18 @@ impl BindingTable {
             .and_then(|slot| slot.current)
     }
 
+    /// 已提交矢量图标句柄；`None` 表示首次求值尚未成功。
+    pub(crate) fn icon_current(&self, reference: BindingRef) -> Option<zenui_asset::IconGlyph> {
+        self.slot::<zenui_asset::IconGlyph>(reference)
+            .and_then(|slot| slot.current)
+    }
+
+    /// 已提交图像内容句柄；`None` 表示首次求值尚未成功。
+    pub(crate) fn image_current(&self, reference: BindingRef) -> Option<zenui_asset::ImageHandle> {
+        self.slot::<zenui_asset::ImageHandle>(reference)
+            .and_then(|slot| slot.current)
+    }
+
     pub(crate) fn live(&self) -> usize {
         self.text.live()
             + self.opt_text.live()
@@ -1456,6 +1518,8 @@ impl BindingTable {
             + self.row_sets.live()
             + self.roles.live()
             + self.sheets.live()
+            + self.icons.live()
+            + self.images.live()
     }
 
     /// 已提交绑定值的槽头与字符串堆字节；`RowSet` 数据单独计预算。
@@ -1469,6 +1533,8 @@ impl BindingTable {
             + self.row_sets.memory_bytes()
             + self.roles.memory_bytes()
             + self.sheets.memory_bytes()
+            + self.icons.memory_bytes()
+            + self.images.memory_bytes()
     }
 
     pub(crate) fn storage_len(&self) -> usize {
@@ -1481,6 +1547,8 @@ impl BindingTable {
             + self.row_sets.storage_len()
             + self.roles.storage_len()
             + self.sheets.storage_len()
+            + self.icons.storage_len()
+            + self.images.storage_len()
     }
 
     /// 测试/差分 oracle：枚举一种值类型的全部 live 槽。

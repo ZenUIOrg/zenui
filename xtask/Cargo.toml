@@ -18,9 +18,12 @@ shaders = ["dep:naga"]
 codegen = ["dep:zenui-style"]
 
 [dependencies]
+kurbo.workspace = true
 naga = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+svgtypes.workspace = true
+zenui-asset.workspace = true
 zenui-cli.workspace = true
 zenui-gpu.workspace = true
 zenui-style = { workspace = true, features = ["blob-encode", "runtime-css"], optional = true }

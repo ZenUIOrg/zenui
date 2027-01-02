@@ -48,6 +48,10 @@ pub enum AttrKey {
     /// 只有 `name` 是这个键的规范拼写；它不承担辅助技术名称，后者是
     /// [`AttrKey::Label`] 的 `label`。
     Name,
+    /// 编译期矢量图标句柄；`icon` 元素用它直接绑定零链接开销的 `IconGlyph`。
+    Glyph,
+    /// 方向性图标自动镜像开关；`mirror={false}` 显式关闭 `:dir(rtl)` 自动翻转。
+    Mirror,
     /// 图像的替代文本；辅助技术名称的第二来源（`label` 优先）。
     ///
     /// 空字符串表示装饰性图像；没有名称、动作与显式角色的 `image` 不进入
@@ -215,6 +219,8 @@ pub const ATTR_KEYS: &[VocabularyEntry<AttrKey>] = &[
     VocabularyEntry::new(AttrKey::Dir, "dir"),
     VocabularyEntry::new(AttrKey::Type, "type"),
     VocabularyEntry::new(AttrKey::Name, "name"),
+    VocabularyEntry::new(AttrKey::Glyph, "glyph"),
+    VocabularyEntry::new(AttrKey::Mirror, "mirror"),
     VocabularyEntry::new(AttrKey::Alt, "alt"),
     VocabularyEntry::new(AttrKey::Handle, "handle"),
     VocabularyEntry::new(AttrKey::Multiline, "multiline"),
@@ -342,6 +348,8 @@ impl AttrKey {
                 | Self::Dir
                 | Self::Type
                 | Self::Name
+                | Self::Glyph
+                | Self::Mirror
                 | Self::Alt
                 | Self::Handle
                 | Self::Multiline

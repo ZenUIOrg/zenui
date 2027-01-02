@@ -237,12 +237,22 @@ impl PassBuffer {
         let mut missing_msg: Option<String> = None;
         let depth_stencil = device.with_tables_read(|tables| {
             for att in desc.color_attachments {
-                if let Some(view) = tables.texture_views.get(&att.view.raw()) {
-                    color_attachments.push(Some(RecordedColorAttachment {
-                        view: view.clone(),
-                        load_op: att.load_op,
-                        store_op: att.store_op,
-                    }));
+                if let Some(entry) = tables.texture_views.get(&att.view.raw()) {
+                    if entry.mip_level_count != 1 {
+                        color_attachments.push(None);
+                        if missing_msg.is_none() {
+                            missing_msg = Some(format!(
+                                "render pass color texture view {} must target exactly 1 mip level",
+                                att.view.raw()
+                            ));
+                        }
+                    } else {
+                        color_attachments.push(Some(RecordedColorAttachment {
+                            view: entry.view.clone(),
+                            load_op: att.load_op,
+                            store_op: att.store_op,
+                        }));
+                    }
                 } else {
                     color_attachments.push(None);
                     if missing_msg.is_none() {
@@ -254,12 +264,22 @@ impl PassBuffer {
                 }
             }
             desc.depth_stencil_attachment.and_then(|ds| {
-                if let Some(view) = tables.texture_views.get(&ds.view.raw()) {
-                    Some(RecordedDepthAttachment {
-                        view: view.clone(),
-                        depth_load_op: ds.depth_load_op,
-                        depth_store_op: ds.depth_store_op,
-                    })
+                if let Some(entry) = tables.texture_views.get(&ds.view.raw()) {
+                    if entry.mip_level_count != 1 {
+                        if missing_msg.is_none() {
+                            missing_msg = Some(format!(
+                                "render pass depth texture view {} must target exactly 1 mip level",
+                                ds.view.raw()
+                            ));
+                        }
+                        None
+                    } else {
+                        Some(RecordedDepthAttachment {
+                            view: entry.view.clone(),
+                            depth_load_op: ds.depth_load_op,
+                            depth_store_op: ds.depth_store_op,
+                        })
+                    }
                 } else {
                     if missing_msg.is_none() {
                         missing_msg = Some(format!(

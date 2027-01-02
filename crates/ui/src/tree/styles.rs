@@ -21,9 +21,9 @@ pub(crate) fn icon_styles() -> &'static Sheet {
     crate::ui_recipe!("w-4 h-4 text-muted-foreground")
 }
 
-/// 展开箭头：方向性图标在 RTL 中随行内方向镜像。
+/// 展开箭头：方向性图标按字形自身的 `RTL_MIRROR` 标记在 `:dir(rtl)` 自动镜像。
 pub(crate) fn chevron_styles() -> &'static Sheet {
-    crate::ui_recipe!("w-4 h-4 text-muted-foreground rtl:-scale-x-100")
+    crate::ui_recipe!("w-4 h-4 text-muted-foreground")
 }
 
 /// 可勾选行的复选框：选中与部分选中都从主强调色 token 取色。

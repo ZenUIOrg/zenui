@@ -331,7 +331,7 @@ pub struct DropdownMenuOptions {
     pub(crate) open: MenuOpen,
     pub(crate) on_open_change: Option<MenuOpenChange>,
     pub(crate) close_on_activate: bool,
-    pub(crate) trigger_icon: Option<&'static str>,
+    pub(crate) trigger_icon: Option<zenui_asset::IconGlyph>,
     pub(crate) trigger_access_key: Option<char>,
     pub(crate) trigger_disabled: bool,
 }
@@ -380,7 +380,7 @@ impl DropdownMenuOptions {
 
     /// 在 trigger 标签前放置装饰图标。
     #[must_use]
-    pub fn trigger_icon(mut self, icon: &'static str) -> Self {
+    pub fn trigger_icon(mut self, icon: zenui_asset::IconGlyph) -> Self {
         self.trigger_icon = Some(icon);
         self
     }

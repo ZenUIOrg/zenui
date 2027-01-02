@@ -54,10 +54,11 @@ pub use pipeline::{
     HlslAotBindingMap, HlslBindingTarget, HlslSamplerBindingTarget, MslAotEntryPointMap,
     MslBindingTarget, NAGA_SAMPLER_HEAP_CAPACITY, PrimitiveTopology,
     RESERVED_MSL_SIZES_BUFFER_SLOT, RESERVED_MSL_VERTEX_BUFFER_BASE, RenderPipelineDescriptor,
-    SAMPLER_HEAP_SLOT_LINEAR_CLAMP, SAMPLER_HEAP_SLOT_NEAREST_CLAMP, SamplerHeapSlot,
-    ShaderArtifactKind, ShaderBackendTarget, ShaderModuleDescriptor, ShaderSourcePayload,
-    ShaderStageFlags, SpirvAotBindingMap, SpirvBindingTarget, StaticBindLayoutDescriptor,
-    StaticBindSlotEntry, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    SAMPLER_HEAP_SLOT_LINEAR_CLAMP, SAMPLER_HEAP_SLOT_NEAREST_CLAMP,
+    SAMPLER_HEAP_SLOT_TRILINEAR_CLAMP, SamplerHeapSlot, ShaderArtifactKind, ShaderBackendTarget,
+    ShaderModuleDescriptor, ShaderSourcePayload, ShaderStageFlags, SpirvAotBindingMap,
+    SpirvBindingTarget, StaticBindLayoutDescriptor, StaticBindSlotEntry, VertexAttribute,
+    VertexBufferLayout, VertexFormat, VertexStepMode,
 };
 pub use shader_bundle::{
     DXBC_BYPASS_DIGEST, DXBC_MAGIC, DXBC_PREVIEW_BYPASS_DIGEST, DxbcContainerInfo,

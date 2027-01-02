@@ -305,6 +305,18 @@ impl zenui_view::IntoAttr for Field<bool> {
     }
 }
 
+impl zenui_view::IntoAttr for Field<zenui_asset::IconGlyph> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Icon(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Field<zenui_asset::ImageHandle> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Image(zenui_view::Read::from(self))
+    }
+}
+
 impl zenui_view::IntoStateRead for Field<bool> {
     fn into_state_read(self) -> zenui_view::Read<bool> {
         zenui_view::Read::from(self)

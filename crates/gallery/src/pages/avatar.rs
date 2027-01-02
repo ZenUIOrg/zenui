@@ -151,14 +151,14 @@ pub fn AvatarPage() -> MountResult<MountPlan> {
                             <AvatarImage src="avatar-grace" alt="Grace Hopper" />
                             <AvatarFallback>{once(avatar_initials("Grace Hopper"))}</AvatarFallback>
                             <AvatarBadge>
-                                <icon name="check" />
+                                <icon glyph={zenui::icons::CHECK} />
                             </AvatarBadge>
                         </Avatar>
                         <Avatar size={AvatarSize::Lg}>
                             <AvatarImage src="avatar-linus" alt="Linus Torvalds" />
                             <AvatarFallback>{once(avatar_initials("Linus Torvalds"))}</AvatarFallback>
                             <AvatarBadge>
-                                <icon name="plus" />
+                                <icon glyph={zenui::icons::PLUS} />
                             </AvatarBadge>
                         </Avatar>
                     </CardContent>
@@ -195,7 +195,7 @@ pub fn AvatarPage() -> MountResult<MountPlan> {
                                 <AvatarFallback status={AvatarLoadingStatus::Error}>"ZK"</AvatarFallback>
                             </Avatar>
                             <AvatarGroupCount>
-                                <icon name="plus" />
+                                <icon glyph={zenui::icons::PLUS} />
                             </AvatarGroupCount>
                         </AvatarGroup>
                     </CardContent>
@@ -215,7 +215,7 @@ fn LiveAvatarSample(
             <AvatarImage src="avatar-ada" alt="Ada Lovelace" status={status} />
             <AvatarFallback status={status}>{once(avatar_initials("Ada Lovelace"))}</AvatarFallback>
             <AvatarBadge>
-                <icon name="check" />
+                <icon glyph={zenui::icons::CHECK} />
             </AvatarBadge>
         </Avatar>
     }

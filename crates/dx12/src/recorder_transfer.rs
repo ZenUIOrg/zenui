@@ -512,6 +512,10 @@ impl Dx12CommandRecorder {
                             view.raw(),
                             v.texture_id.raw()
                         ))
+                    } else if v.mip_level_count != 1 {
+                        Err(String::from(
+                            "clear_resource view must target exactly 1 mip level",
+                        ))
                     } else if let Some(rtv) = v.rtv_handle {
                         Ok((v.texture_id, v.resource.clone(), rtv))
                     } else {

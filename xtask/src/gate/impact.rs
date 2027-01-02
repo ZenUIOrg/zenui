@@ -313,7 +313,7 @@ fn is_shader_path(path: &str) -> bool {
         )
 }
 
-/// `zenui-render` 离线代码生成输入（`lucide.tsv`/`builtin_css_sources.rs`）、产物（`*_gen.rs`）、
+/// `zenui-render` 离线代码生成输入（`builtin_css_sources.rs`）、产物（`*_gen.rs`）、
 /// `zenui-style` 静态 IR 发射器或 `xtask` codegen 入口变动时触发 `generate-render --check`。
 fn is_render_codegen_path(path: &str) -> bool {
     path.starts_with("crates/style/")
@@ -322,9 +322,7 @@ fn is_render_codegen_path(path: &str) -> bool {
         || path.starts_with("crates/css-parse/")
         || matches!(
             path,
-            "crates/render/data/lucide.tsv"
-                | "crates/render/src/icon/lucide_builtins_gen.rs"
-                | "crates/render/src/scene/builtin_css_sources.rs"
+            "crates/render/src/scene/builtin_css_sources.rs"
                 | "crates/render/src/scene/preflight_base_gen.rs"
                 | "crates/render/src/scene/intrinsic_components_gen.rs"
                 | "crates/render/src/scene/builtin_fallback_keyframes_gen.rs"
@@ -515,7 +513,6 @@ mod tests {
     fn render_codegen_paths_trigger_codegen_check() {
         let ws = mock_workspace();
         for path in [
-            "crates/render/data/lucide.tsv",
             "crates/render/src/scene/builtin_css_sources.rs",
             "crates/render/src/scene/preflight_base_gen.rs",
             "crates/style/src/cascade/static_ir_emit.rs",

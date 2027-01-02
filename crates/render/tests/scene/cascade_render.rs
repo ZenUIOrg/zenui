@@ -2834,7 +2834,7 @@ fn scene_cache_recovers_cleanly_after_try_apply_fallback_and_size_condition_erro
         "button",
         vec![SnapshotAttr::new(
             "slide-from",
-            SnapshotValue::Text(String::from("bogus")),
+            SnapshotValue::text(String::from("bogus")),
         )],
         None,
         SnapshotSemantics::default(),
@@ -2982,7 +2982,7 @@ fn frame2_container_font_size_change_and_container_removal_never_use_stale_facts
             "view",
             vec![SnapshotAttr::new(
                 "data-cq",
-                SnapshotValue::Text(String::new()),
+                SnapshotValue::text(String::new()),
             )],
             None,
             SnapshotSemantics::default(),
@@ -3106,7 +3106,7 @@ fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() 
             "view",
             vec![SnapshotAttr::new(
                 "data-in",
-                SnapshotValue::Text(String::new()),
+                SnapshotValue::text(String::new()),
             )],
             None,
             SnapshotSemantics::default(),
@@ -3122,7 +3122,7 @@ fn nested_container_font_size_update_in_second_layout_pass_and_cached_refresh() 
             "view",
             vec![SnapshotAttr::new(
                 "data-mid",
-                SnapshotValue::Text(String::new()),
+                SnapshotValue::text(String::new()),
             )],
             None,
             SnapshotSemantics::default(),
@@ -3248,7 +3248,7 @@ fn escaped_container_names_match_and_avoid_false_positives_across_cached_refresh
                 "view",
                 vec![SnapshotAttr::new(
                     "data-cq",
-                    SnapshotValue::Text(String::new()),
+                    SnapshotValue::text(String::new()),
                 )],
                 None,
                 SnapshotSemantics::default(),

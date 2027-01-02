@@ -40,7 +40,7 @@ fn shadcn_batch3a_selection_toggle_slider_gpu_pixels_across_light_dark_and_high_
 
                 <view class="flex flex-row items-center gap-4 bg-transparent">
                     <Toggle aria:label="GpuToggleOn" variant={ToggleVariant::Outline} pressed={true}>
-                        <icon name="bold" />
+                        <icon glyph={zenui_icons_lucide::BOLD} />
                         "Bold"
                     </Toggle>
                     <ToggleGroup aria:label="GpuToggleGroup" context={tg_ctx} style_config={attached}>

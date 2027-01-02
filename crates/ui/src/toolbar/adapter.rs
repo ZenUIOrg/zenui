@@ -31,7 +31,7 @@ use super::{PreparedItem, PreparedKind, ToolbarFocus, ToolbarGroup, ToolbarOptio
 type MountedAdapter = (Rc<RefCell<ToolbarAdapter>>, Vec<Signal<bool>>);
 use crate::action::{
     ActionKeyHook, action_button_node, action_button_styles, action_children,
-    action_icon_button_node, require_access_key, require_icon, require_label,
+    action_icon_button_node, require_access_key, require_label,
 };
 use crate::toggle::toolbar_toggle_element;
 
@@ -206,9 +206,6 @@ pub(crate) fn mount_toolbar(
     }
     for item in &prepared {
         require_label(&item.label, "Toolbar")?;
-        if let PreparedKind::IconButton { icon, .. } = &item.kind {
-            require_icon(icon, "Toolbar")?;
-        }
         require_access_key(item.access_key(), "Toolbar")?;
     }
 
@@ -395,9 +392,6 @@ fn member_node(
             options,
         } => {
             require_label(&item.label, "ToolbarToggleButton")?;
-            if let Some(icon) = options.icon {
-                require_icon(icon, "ToolbarToggleButton")?;
-            }
             require_access_key(options.access_key, "ToolbarToggleButton")?;
             let mut extra = attrs;
             if let Some(ch) = options.access_key_value() {

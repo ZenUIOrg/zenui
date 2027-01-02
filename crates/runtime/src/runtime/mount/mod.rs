@@ -740,6 +740,12 @@ impl Runtime {
                                         AttrValue::Bool(read) => {
                                             crate::node::read_into_binding(read, table)
                                         }
+                                        AttrValue::Icon(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
+                                        AttrValue::Image(read) => {
+                                            crate::node::read_into_binding(read, table)
+                                        }
                                     };
                                     (part, binding)
                                 };

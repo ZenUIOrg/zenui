@@ -84,6 +84,7 @@ pub use window::{
     CloseSource, DropError, DropEvent, WindowCatalog, WindowCtx, WindowError, WindowInfo,
     WindowRole, WindowSpec,
 };
+pub use zenui_asset as asset;
 pub use zenui_core::model;
 pub use zenui_core::model::{
     FieldId, FilterId, Row, RowId, RowKey, RowSet, Store as RowStore, StoreId,
@@ -145,6 +146,7 @@ pub mod prelude {
     };
     #[cfg(test)]
     pub use crate::{component, view};
+    pub use zenui_asset::{IconGlyph, ImageHandle, WindowIcon};
     pub use zenui_core::PanicInfo;
     pub use zenui_core::model::{Row, RowId, RowKey, RowSet, Store as RowStore};
     pub use zenui_presentation::{

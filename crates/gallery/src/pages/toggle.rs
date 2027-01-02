@@ -40,7 +40,7 @@ pub fn TogglePage() -> MountResult<MountPlan> {
                         pressed={bold}
                         on_pressed_change={move |next: bool, _| bold.set(next)}
                     >
-                        <icon name="bold" />
+                        <icon glyph={zenui::icons::BOLD} />
                     </Toggle>
                     <Toggle
                         aria:label="Toggle italic"
@@ -48,7 +48,7 @@ pub fn TogglePage() -> MountResult<MountPlan> {
                         pressed={italic}
                         on_pressed_change={move |next: bool, _| italic.set(next)}
                     >
-                        <icon name="italic" />
+                        <icon glyph={zenui::icons::ITALIC} />
                     </Toggle>
                     <Toggle
                         aria:label="Toggle bookmark"
@@ -56,7 +56,7 @@ pub fn TogglePage() -> MountResult<MountPlan> {
                         pressed={bookmark}
                         on_pressed_change={move |next: bool, _| bookmark.set(next)}
                     >
-                        <icon name="star" data:icon="inline-start" />
+                        <icon glyph={zenui::icons::STAR} data:icon="inline-start" />
                         <text>"Star"</text>
                     </Toggle>
                 </CardContent>

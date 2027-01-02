@@ -142,20 +142,20 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
         };
         let body = if pending.get() {
             if is_icon_only(s) {
-                "<icon name=\"loader-2\" class=\"animate-spin\" />"
+                "<icon glyph={zenui::icons::LOADER_2} class=\"animate-spin\" />"
             } else {
-                "<icon name=\"loader-2\" data:icon=\"inline-start\" class=\"animate-spin\" /> \"Saving...\""
+                "<icon glyph={zenui::icons::LOADER_2} data:icon=\"inline-start\" class=\"animate-spin\" /> \"Saving...\""
             }
         } else if is_icon_only(s) {
-            "<icon name=\"send\" class=\"rtl:-scale-x-100\" />"
+            "<icon glyph={zenui::icons::SEND} />"
         } else {
             match icon_mode.get() {
                 PlaygroundIcon::None => "\"Deploy\"",
                 PlaygroundIcon::InlineStart => {
-                    "<icon name=\"send\" data:icon=\"inline-start\" class=\"rtl:-scale-x-100\" /> \"Deploy\""
+                    "<icon glyph={zenui::icons::SEND} data:icon=\"inline-start\" /> \"Deploy\""
                 }
                 PlaygroundIcon::InlineEnd => {
-                    "\"Deploy\" <icon name=\"arrow-right\" data:icon=\"inline-end\" class=\"rtl:-scale-x-100\" />"
+                    "\"Deploy\" <icon glyph={zenui::icons::ARROW_RIGHT} data:icon=\"inline-end\" />"
                 }
             }
         };
@@ -265,16 +265,16 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
                         <Button size={ButtonSize::Lg}>"Large"</Button>
                         <Separator orientation={zenui::ui::SeparatorOrientation::Vertical} class="h-6" />
                         <Button variant={ButtonVariant::Outline} size={ButtonSize::IconXs} aria:label="Icon XS">
-                            <icon name="plus" />
+                            <icon glyph={zenui::icons::PLUS} />
                         </Button>
                         <Button variant={ButtonVariant::Outline} size={ButtonSize::IconSm} aria:label="Icon SM">
-                            <icon name="plus" />
+                            <icon glyph={zenui::icons::PLUS} />
                         </Button>
                         <Button variant={ButtonVariant::Outline} size={ButtonSize::Icon} aria:label="Icon Default">
-                            <icon name="plus" />
+                            <icon glyph={zenui::icons::PLUS} />
                         </Button>
                         <Button variant={ButtonVariant::Outline} size={ButtonSize::IconLg} aria:label="Icon LG">
-                            <icon name="plus" />
+                            <icon glyph={zenui::icons::PLUS} />
                         </Button>
                     </view>
 
@@ -297,23 +297,23 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
 
                     <view class="flex flex-row flex-wrap items-center gap-3 bg-transparent">
                         <Button variant={ButtonVariant::Default}>
-                            <icon name="send" data:icon="inline-start" class="rtl:-scale-x-100" />
+                            <icon glyph={zenui::icons::SEND} data:icon="inline-start" />
                             "Send Message"
                         </Button>
                         <Button variant={ButtonVariant::Outline}>
                             "Continue"
-                            <icon name="arrow-right" data:icon="inline-end" class="rtl:-scale-x-100" />
+                            <icon glyph={zenui::icons::ARROW_RIGHT} data:icon="inline-end" />
                         </Button>
                         <Button variant={ButtonVariant::Secondary} size={ButtonSize::Sm}>
-                            <icon name="check" data:icon="inline-start" />
+                            <icon glyph={zenui::icons::CHECK} data:icon="inline-start" />
                             "Auto 14px Icon"
                         </Button>
                         <Button variant={ButtonVariant::Outline} size={ButtonSize::Lg}>
-                            <icon name="star" data:icon="inline-start" class="size-6 text-primary" />
+                            <icon glyph={zenui::icons::STAR} data:icon="inline-start" class="size-6 text-primary" />
                             "Explicit size-6"
                         </Button>
                         <Button variant={ButtonVariant::Destructive}>
-                            <icon name="trash-2" data:icon="inline-start" />
+                            <icon glyph={zenui::icons::TRASH_2} data:icon="inline-start" />
                             "Delete Item"
                         </Button>
                     </view>
@@ -343,7 +343,7 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
                             />
                             <view class="flex flex-row flex-wrap items-center gap-2 bg-transparent">
                                 <Button aria:label="Form Submit Button" button_type={ButtonType::Submit}>
-                                    <icon name="check" data:icon="inline-start" />
+                                    <icon glyph={zenui::icons::CHECK} data:icon="inline-start" />
                                     "Submit"
                                 </Button>
                                 <Button
@@ -379,7 +379,7 @@ pub fn ButtonPage() -> MountResult<MountPlan> {
                                 on:click={move |_| poly_clicks.set(poly_clicks.get() + 1)}
                             >
                                 "Render as Link"
-                                <icon name="external-link" data:icon="inline-end" class="rtl:-scale-x-100" />
+                                <icon glyph={zenui::icons::EXTERNAL_LINK} data:icon="inline-end" />
                             </Button>
 
                             <Button
@@ -473,22 +473,22 @@ fn PlaygroundPreview(
                             on:click={move |_| activations.set(activations.get() + 1)}
                         >
                             <Show when={show_pending_icon_only}>
-                                <icon name="loader-2" class="animate-spin" />
+                                <icon glyph={zenui::icons::LOADER_2} class="animate-spin" />
                             </Show>
                             <Show when={show_pending_labeled}>
-                                <icon name="loader-2" data:icon="inline-start" class="animate-spin" />
+                                <icon glyph={zenui::icons::LOADER_2} data:icon="inline-start" class="animate-spin" />
                             </Show>
                             <Show when={show_only_icon}>
-                                <icon name="send" class="rtl:-scale-x-100" />
+                                <icon glyph={zenui::icons::SEND} />
                             </Show>
                             <Show when={show_start}>
-                                <icon name="send" data:icon="inline-start" class="rtl:-scale-x-100" />
+                                <icon glyph={zenui::icons::SEND} data:icon="inline-start" />
                             </Show>
                             <Show when={show_text}>
                                 <text>{label_text}</text>
                             </Show>
                             <Show when={show_end}>
-                                <icon name="arrow-right" data:icon="inline-end" class="rtl:-scale-x-100" />
+                                <icon glyph={zenui::icons::ARROW_RIGHT} data:icon="inline-end" />
                             </Show>
                         </Button>
                     }
@@ -611,7 +611,7 @@ fn VariantMatrixRows() -> MountResult<MountPlan> {
                     <Button variant={v} disabled={true}>"Disabled"</Button>
                     <Button variant={v} disabled={true} focusable_when_disabled={true}>"Focusable Disabled"</Button>
                     <Button variant={v} pending={true}>
-                        <icon name="loader-2" data:icon="inline-start" class="animate-spin" />
+                        <icon glyph={zenui::icons::LOADER_2} data:icon="inline-start" class="animate-spin" />
                         "Pending"
                     </Button>
                 </view>

@@ -56,7 +56,7 @@ pub(crate) struct Slot {
     pub(crate) disabled: bool,
     pub(crate) initial_checked: bool,
     pub(crate) shortcut: Option<String>,
-    pub(crate) icon: Option<&'static str>,
+    pub(crate) icon: Option<zenui_asset::IconGlyph>,
     pub(crate) access_key: Option<char>,
     pub(crate) element: ElementRef,
     pub(crate) children: Vec<RenderEntry>,
@@ -155,13 +155,6 @@ impl Builder {
         }
     }
 
-    fn require_icon(icon: Option<&'static str>) -> Result<(), MountError> {
-        match icon {
-            Some(name) if name.trim().is_empty() => Err(MountError::Component("Menu")),
-            _ => Ok(()),
-        }
-    }
-
     fn require_access_key(key: Option<char>) -> Result<(), MountError> {
         match key {
             Some(key) if key.is_whitespace() => Err(MountError::Component("Menu")),
@@ -202,7 +195,6 @@ impl Builder {
                 }
                 MenuEntry::Action(item) => {
                     Self::require_label(item.label())?;
-                    Self::require_icon(item.icon_name())?;
                     Self::require_access_key(item.access_key_char())?;
                     self.unique_key(item.key())?;
                     let index = nav.len();
@@ -217,7 +209,7 @@ impl Builder {
                         disabled: item.is_disabled(),
                         initial_checked: false,
                         shortcut: item.shortcut_text().map(str::to_owned),
-                        icon: item.icon_name(),
+                        icon: item.icon_glyph(),
                         access_key: item.access_key_char(),
                         element: element_ref(),
                         children: Vec::new(),
@@ -228,7 +220,6 @@ impl Builder {
                 }
                 MenuEntry::Checkbox(item) => {
                     Self::require_label(item.label())?;
-                    Self::require_icon(item.icon_name())?;
                     Self::require_access_key(item.access_key_char())?;
                     self.unique_key(item.key())?;
                     let index = nav.len();
@@ -243,7 +234,7 @@ impl Builder {
                         disabled: item.is_disabled(),
                         initial_checked: item.checked(),
                         shortcut: item.shortcut_text().map(str::to_owned),
-                        icon: item.icon_name(),
+                        icon: item.icon_glyph(),
                         access_key: item.access_key_char(),
                         element: element_ref(),
                         children: Vec::new(),
@@ -254,7 +245,6 @@ impl Builder {
                 }
                 MenuEntry::Radio(item) => {
                     Self::require_label(item.label())?;
-                    Self::require_icon(item.icon_name())?;
                     Self::require_access_key(item.access_key_char())?;
                     self.unique_key(item.key())?;
                     let group = self.group_id(item.group());
@@ -274,7 +264,7 @@ impl Builder {
                         disabled: item.is_disabled(),
                         initial_checked: checked,
                         shortcut: item.shortcut_text().map(str::to_owned),
-                        icon: item.icon_name(),
+                        icon: item.icon_glyph(),
                         access_key: item.access_key_char(),
                         element: element_ref(),
                         children: Vec::new(),
@@ -285,7 +275,6 @@ impl Builder {
                 }
                 MenuEntry::Submenu(item) => {
                     Self::require_label(item.label())?;
-                    Self::require_icon(item.icon_name())?;
                     Self::require_access_key(item.access_key_char())?;
                     self.unique_key(item.key())?;
                     let index = nav.len();
@@ -300,7 +289,7 @@ impl Builder {
                         disabled: item.is_disabled(),
                         initial_checked: false,
                         shortcut: None,
-                        icon: item.icon_name(),
+                        icon: item.icon_glyph(),
                         access_key: item.access_key_char(),
                         element: element_ref(),
                         children: Vec::new(),

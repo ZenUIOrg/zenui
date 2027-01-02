@@ -159,7 +159,7 @@ fn rounded_rect_contains_handles_concentric_contained_and_crossing_cases() {
     ));
 }
 
-#[cfg(all(feature = "motion", feature = "builtin-icons"))]
+#[cfg(feature = "motion")]
 #[test]
 fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
     use super::super::sdf_atlas::SdfMaskAtlas;
@@ -197,7 +197,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
     let styles = Compose::run(compose).expect("compose");
 
     let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
-    let attr = |k: &'static str, v: String| SnapshotAttr::new(k, SnapshotValue::Text(v));
+    let attr = |k: &'static str, v: String| SnapshotAttr::new(k, SnapshotValue::text(v));
 
     let mut children = Vec::with_capacity(41);
     for i in 0..40_u32 {
@@ -221,7 +221,7 @@ fn incremental_partial_planner_matches_cold_full_plan_on_rotating_spinner() {
             nid(100),
             "icon",
             vec![
-                attr("name", "loader-2".to_owned()),
+                SnapshotAttr::new("glyph", SnapshotValue::Icon(zenui_icons_lucide::LOADER_2)),
                 attr("data-k", "spin".to_owned()),
             ],
             None,
@@ -421,7 +421,7 @@ fn incremental_partial_planner_catches_shadowed_sdf_neighbor_across_spatial_grid
     let styles = Compose::run(compose).expect("compose");
 
     let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
-    let attr = |k: &'static str, v: String| SnapshotAttr::new(k, SnapshotValue::Text(v));
+    let attr = |k: &'static str, v: String| SnapshotAttr::new(k, SnapshotValue::text(v));
 
     let mut children = Vec::with_capacity(40);
     children.push(SnapshotNode::Element(

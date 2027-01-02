@@ -671,7 +671,7 @@ fn stage4b2_native_visual_plan_unifies_spin_and_hdr_slices_and_preserves_readbac
         view! {
             <view style="width: 320px; height: 180px; background: #0f172a; padding: 16px; display: flex; gap: 24px; align-items: center">
                 <view label="spin_wrap" style="width: 48px; height: 48px; display: flex; align-items: center; justify-content: center">
-                    <icon name="loader-2" class="size-8 animate-spin" style="color: #38bdf8" />
+                    <icon glyph={zenui_icons_lucide::LOADER_2} class="size-8 animate-spin" style="color: #38bdf8" />
                 </view>
                 <view label="hdr_leaf" style="width: 120px; height: 96px; background: #f43f5e" />
             </view>

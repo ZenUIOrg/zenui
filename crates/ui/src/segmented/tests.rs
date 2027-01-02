@@ -32,12 +32,12 @@ fn selection_sources_normalize_to_stable_keys() {
 #[test]
 fn entries_keep_keys_labels_and_flags() {
     let entry = SegmentEntry::new("day", "Day")
-        .icon("calendar")
+        .icon(zenui_icons_lucide::CALENDAR)
         .disabled(true)
         .access_key('d');
     assert_eq!(entry.key, "day");
     assert_eq!(entry.label, "Day");
-    assert_eq!(entry.icon, Some("calendar"));
+    assert_eq!(entry.icon, Some(zenui_icons_lucide::CALENDAR));
     assert!(entry.disabled);
     assert_eq!(entry.access_key, Some('d'));
 }

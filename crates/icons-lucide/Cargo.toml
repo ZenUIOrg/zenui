@@ -1,0 +1,16 @@
+[package]
+name = "zenui-icons-lucide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Zero-feature tree-shakeable Lucide icon pack for ZenUI"
+
+[dependencies]
+zenui-asset.workspace = true
+
+[lints]
+workspace = true

@@ -144,7 +144,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         let (ext_bg, inst_buf) = encode_external_surface_lease_draw(
             &device,
             pipes.viewport_bg(),
-            pipes.atlas_bgl(),
+            pipes.image_bgl(),
             &samplers,
             img_pipe,
             &lease,
@@ -170,7 +170,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
             encode_external_surface_lease_draw(
                 &device,
                 pipes.viewport_bg(),
-                pipes.atlas_bgl(),
+                pipes.image_bgl(),
                 &samplers,
                 img_pipe,
                 &lease,
@@ -298,7 +298,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
             let (bg, ib) = encode_external_surface_lease_draw(
                 &device,
                 pipes.viewport_bg(),
-                pipes.atlas_bgl(),
+                pipes.image_bgl(),
                 &samplers,
                 img_pipe,
                 &l,
@@ -393,7 +393,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         let (bg, ib) = encode_external_surface_lease_draw(
             &device,
             pipes.viewport_bg(),
-            pipes.atlas_bgl(),
+            pipes.image_bgl(),
             &samplers,
             img_pipe,
             &l,
@@ -844,4 +844,225 @@ fn gpu_external_surface_srgb_target_zero_double_gamma_forged_desc_and_unsignaled
     dev.destroy_texture_view(dst_view);
     dev.destroy_texture(dst_tex);
     assert_eq!(dev.live_resource_counts(), baseline);
+}
+
+#[test]
+fn mip_sliced_views_reject_multi_mip_render_targets_and_cropped_external_leases() {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
+        return;
+    };
+    let baseline = device.live_resource_counts();
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("mip slice contract tex"),
+            size: Extent3d::d2(16, 8),
+            mip_level_count: 5,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::COPY_SRC,
+        })
+        .expect("mip tex");
+    let full_view = device
+        .create_texture_view(tex, &TextureViewDescriptor::default())
+        .expect("full mip chain view");
+    assert_eq!(
+        device.texture_view_info(full_view),
+        Some((TextureFormat::Rgba8Unorm, 16, 8))
+    );
+    assert_eq!(device.texture_view_mip_levels(full_view), Some(5));
+
+    let mip1_view = device
+        .create_texture_view(
+            tex,
+            &TextureViewDescriptor {
+                label: Some("mip1 slice"),
+                base_mip_level: 1,
+                mip_level_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("mip1 slice");
+    assert_eq!(
+        device.texture_view_info(mip1_view),
+        Some((TextureFormat::Rgba8Unorm, 8, 4))
+    );
+    assert_eq!(device.texture_view_mip_levels(mip1_view), Some(1));
+
+    // 多层 mip 视图禁止作为渲染通道附件。
+    let mut rec_bad = device.create_command_recorder(Some("bad multi-mip rp"));
+    rec_bad.begin_render_pass(&RenderPassDescriptor {
+        label: Some("bad multi-mip"),
+        color_attachments: &[ColorAttachment {
+            view: full_view,
+            load_op: LoadOp::Clear(ClearColor::BLACK),
+            store_op: StoreOp::Store,
+        }],
+        depth_stencil_attachment: None,
+        opacity_class: TargetOpacityClass::OpaqueScanout,
+    });
+    rec_bad.end_render_pass();
+    let bad_cmd = device.finish_recorder(rec_bad);
+    assert!(
+        device.submit(bad_cmd).is_err(),
+        "multi-mip view must fail closed as a render pass attachment"
+    );
+
+    // 携带 `source_crop` 的外部表面租约禁止绑定多层 mip 视图（防 mip 邻域渗色）。
+    let mut renderer = super::super::GpuRenderer::from_backend_device(
+        device.clone(),
+        super::super::RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 32, 32).expect("cfg"),
+    );
+    let cropped_desc = ExternalTextureDesc {
+        width: 16,
+        height: 8,
+        format: TextureFormat::Rgba8Unorm,
+        color_space: ColorSpace::LegacySrgb8,
+        alpha_mode: ExternalAlphaMode::Premultiplied,
+        source_crop: Some(zenui_gpu::RectU32::new(2, 2, 8, 4)),
+        orientation: ExternalOrientation::TopLeft,
+        sync: ExternalSyncKind::SameQueue,
+    };
+    assert!(
+        renderer
+            .register_external_surface_lease(full_view, cropped_desc, 1, 1)
+            .is_err(),
+        "cropped external surface lease must reject multi-mip view"
+    );
+
+    // 单层 mip 切片视图（base=0, count=1）允许带 `source_crop` 登记。
+    let mip0_single = device
+        .create_texture_view(
+            tex,
+            &TextureViewDescriptor {
+                label: Some("mip0 single"),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("mip0 single");
+    let ok_lease = renderer
+        .register_external_surface_lease(mip0_single, cropped_desc, 1, 1)
+        .expect("single-mip cropped lease must succeed");
+    renderer.unregister_external_surface_lease(ok_lease.handle());
+
+    drop(renderer);
+    device.destroy_texture_view(mip0_single);
+    device.destroy_texture_view(mip1_view);
+    device.destroy_texture_view(full_view);
+    device.destroy_texture(tex);
+    assert_eq!(device.live_resource_counts(), baseline);
+}
+
+#[test]
+fn mip_downsample_generates_trilinear_chain_and_averages_checkerboard_without_leaks() {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
+        return;
+    };
+    let baseline = device.live_resource_counts();
+
+    // 16×16 1px 交替红/绿棋盘格：mip 0 只有纯红或纯绿像素；经 GPU 2×2 降采样链生成 mip 1..4 后，
+    // 在 mip 2（4×4）采样或三线性缩绘到 4×4 时必然混合为均色 (≈127, ≈127, 0, 255)。
+    let mut pixels = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let off = (y * 16 + x) * 4;
+            if (x + y) % 2 == 0 {
+                pixels[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                pixels[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+    }
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("checker mip tex"),
+            size: Extent3d::d2(16, 16),
+            mip_level_count: 5,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::COPY_SRC,
+        })
+        .expect("checker tex");
+    device
+        .write_texture_region(
+            TextureCopyOrigin {
+                texture: tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+            },
+            &pixels,
+            TextureDataLayout {
+                offset: 0,
+                bytes_per_row: 16 * 4,
+                rows_per_image: Some(16),
+            },
+            Extent3d::d2(16, 16),
+        )
+        .expect("upload mip0");
+
+    let samplers = SharedAtlasSamplers::new(&device);
+    let mut mip_gen = super::super::mip_downsample::MipDownsampleState::new(&device);
+    let mut rec = device.create_command_recorder(Some("checker mip gen"));
+    mip_gen
+        .record_mip_chain(tex, 16, 16, 5, samplers.linear, &mut rec)
+        .expect("record mip chain");
+    // 将 mip 2（4×4）拷出至独立 4×4 纹理用于回读验证降采样结果。
+    let rb_tex = device
+        .create_texture(&TextureDescriptor::d2(
+            Some("mip2 readback"),
+            4,
+            4,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        ))
+        .expect("rb tex");
+    rec.copy_texture_region(
+        TextureCopyOrigin {
+            texture: tex,
+            mip_level: 2,
+            origin: Origin3d::ZERO,
+        },
+        TextureCopyOrigin {
+            texture: rb_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        Extent3d::d2(4, 4),
+    );
+    let cmd = device.finish_recorder(rec);
+    device.submit(cmd).expect("submit mip gen");
+    mip_gen.clear_ephemeral();
+
+    let rb = device
+        .readback_texture(rb_tex, Extent3d::d2(4, 4), TextureFormat::Rgba8Unorm)
+        .expect("readback mip2");
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let px = rb.pixel_4(x, y).expect("pixel");
+            assert!(
+                (i32::from(px[0]) - 128).abs() <= 2
+                    && (i32::from(px[1]) - 128).abs() <= 2
+                    && px[2] == 0
+                    && px[3] == 255,
+                "mip2 ({x},{y}) expected averaged (128,128,0,255), got {px:?}"
+            );
+        }
+    }
+
+    drop(mip_gen);
+    drop(samplers);
+    device.destroy_texture(rb_tex);
+    device.destroy_texture(tex);
+    assert_eq!(device.live_resource_counts(), baseline);
 }

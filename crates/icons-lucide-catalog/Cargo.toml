@@ -1,0 +1,17 @@
+[package]
+name = "zenui-icons-lucide-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Optional enumerable Lucide icon catalog and name lookup table for ZenUI apps and gallery"
+
+[dependencies]
+zenui-asset.workspace = true
+zenui-icons-lucide.workspace = true
+
+[lints]
+workspace = true

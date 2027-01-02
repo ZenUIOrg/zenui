@@ -72,7 +72,11 @@ fn mount(options: ToolbarOptions, log: Log) -> Runtime {
                         ToolbarGroup::labeled(
                             "Align",
                             vec![
-                                ToolbarItem::from(ToolbarIconButton::new("Center", "menu", center)),
+                                ToolbarItem::from(ToolbarIconButton::new(
+                                    "Center",
+                                    zenui::icons::MENU,
+                                    center,
+                                )),
                                 ToolbarItem::from(ToolbarToggleButton::new("Pin", false, pin)),
                             ],
                         ),
@@ -322,15 +326,6 @@ fn invalid_toolbars_are_rejected_at_mount() {
             view! {
                 <Toolbar
                     groups={vec![ToolbarGroup::new(vec![ToolbarButton::new("  ", || {})])]}
-                    label="Editor"
-                    options={ToolbarOptions::default()}
-                />
-            }
-        }),
-        Box::new(|| {
-            view! {
-                <Toolbar
-                    groups={vec![ToolbarGroup::new(vec![ToolbarIconButton::new("Close", " ", || {})])]}
                     label="Editor"
                     options={ToolbarOptions::default()}
                 />

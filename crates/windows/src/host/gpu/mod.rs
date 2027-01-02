@@ -269,6 +269,8 @@ impl Host {
                 scene.scroll_offset() == window.scroll_offset
                     && key.snapshot_revision() == revision
                     && key.env_generation() == window.env_generation
+                    && key.icons_version() == self.icons.version()
+                    && key.images_version() == self.images.version()
                     && !window.reveal_requested
                     && window.reveal_node.is_none()
             });
@@ -1682,6 +1684,8 @@ impl Host {
                 self.direction,
                 self.system_preferences,
                 kb_pressed,
+                self.icons.version(),
+                self.images.version(),
             );
             let conv_key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
             window.hover_convergence.unlock_if_key_differs(conv_key);
@@ -1752,6 +1756,8 @@ impl Host {
                     self.direction,
                     self.system_preferences,
                     kb_pressed,
+                    self.icons.version(),
+                    self.images.version(),
                 );
                 let post_key =
                     HoverConvergenceKey::new(point, snapshot.revision(), viewport, post_sig);
@@ -1827,6 +1833,8 @@ impl Host {
                 self.direction,
                 self.system_preferences,
                 kb_pressed,
+                self.icons.version(),
+                self.images.version(),
             );
             if settled_sig != active_sig {
                 window

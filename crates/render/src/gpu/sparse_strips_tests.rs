@@ -22,7 +22,7 @@ use crate::gpu::clip_mask::{
     ClipMaskPool, ClipMaskShelfPlanner, PendingClipSlotDraw, VIEWPORT_UNIFORM_SIZE,
     create_viewport_bgl, pack_viewport_uniform_full,
 };
-use crate::gpu::sdf_atlas::SdfMaskAtlas;
+use crate::gpu::sdf_image::create_image_bind_group_layout;
 
 #[test]
 fn gpu_strip_packs_exact_24_bytes_and_coalesces_vertical_dense_spans() {
@@ -150,9 +150,9 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
     };
     {
         let vp_bgl = create_viewport_bgl(&device);
-        let atlas_bgl = SdfMaskAtlas::create_bind_group_layout(&device);
+        let image_bgl = create_image_bind_group_layout(&device);
         let mut ss_pipes =
-            SparseStripPipelines::new(&device, TextureFormat::Rgba8Unorm, vp_bgl, atlas_bgl);
+            SparseStripPipelines::new(&device, TextureFormat::Rgba8Unorm, vp_bgl, image_bgl);
         let mut clip_pool = ClipMaskPool::new(&device);
         let mut clip_planner = ClipMaskShelfPlanner::default();
         let mut batch = SparseStripBatch::new();
@@ -297,7 +297,7 @@ fn sparse_strips_and_nested_r8_clip_mask_render_stroked_path_with_zero_leaks() {
         device.destroy_texture(dst_tex);
         drop(clip_pool);
         drop(ss_pipes);
-        device.destroy_bind_slot_layout(atlas_bgl);
+        device.destroy_bind_slot_layout(image_bgl);
         device.destroy_bind_slot_layout(vp_bgl);
     }
     assert_eq!(
@@ -314,9 +314,9 @@ fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
     };
     {
         let vp_bgl = create_viewport_bgl(&device);
-        let atlas_bgl = SdfMaskAtlas::create_bind_group_layout(&device);
+        let image_bgl = create_image_bind_group_layout(&device);
         let mut ss_pipes =
-            SparseStripPipelines::new(&device, TextureFormat::Rgba8Unorm, vp_bgl, atlas_bgl);
+            SparseStripPipelines::new(&device, TextureFormat::Rgba8Unorm, vp_bgl, image_bgl);
         let mut clip_pool = ClipMaskPool::new(&device);
         let mut clip_planner = ClipMaskShelfPlanner::default();
         let mut batch = SparseStripBatch::new();
@@ -482,7 +482,7 @@ fn clip_mask_pool_scissors_non_4px_aligned_slot_without_corrupting_neighbor() {
         device.destroy_texture(dst_tex);
         drop(clip_pool);
         drop(ss_pipes);
-        device.destroy_bind_slot_layout(atlas_bgl);
+        device.destroy_bind_slot_layout(image_bgl);
         device.destroy_bind_slot_layout(vp_bgl);
     }
     assert_eq!(

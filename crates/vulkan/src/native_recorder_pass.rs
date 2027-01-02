@@ -551,6 +551,10 @@ impl VulkanCommandRecorder {
             return;
         }
         let img_obj = view_obj.image.clone();
+        if view_obj.mip_level_count != 1 {
+            self.latch_invalid("clear_resource view must target exactly 1 mip level");
+            return;
+        }
         if img_obj.meta.dimension != TextureDimension::D2
             || !img_obj
                 .meta
@@ -590,7 +594,7 @@ impl VulkanCommandRecorder {
         );
         let range = vk::ImageSubresourceRange {
             aspect_mask: aspect,
-            base_mip_level: 0,
+            base_mip_level: view_obj.base_mip_level,
             level_count: 1,
             base_array_layer: 0,
             layer_count: 1,

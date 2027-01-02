@@ -11,6 +11,9 @@ var s_nearest: sampler;
 @group(1) @binding(2)
 var s_linear: sampler;
 
+@group(1) @binding(3)
+var s_trilinear: sampler;
+
 struct ImageVsIn {
     @builtin(vertex_index) vi: u32,
     // 物理像素绘制几何框 [x0, y0, x1, y1]（`intersect(dest, content)`）
@@ -23,7 +26,7 @@ struct ImageVsIn {
     @location(3) radii: vec4<f32>,
     // 归一化源 UV 区间 [u0, v0, u1, v1]（含 `object-fit` 与 `source_crop`）
     @location(4) uv_rect: vec4<f32>,
-    // [use_linear (>0.5), alpha_mode (0=Premul, 1=Straight, 2=Opaque; +4.0 表示源纹理已是线性 FP16), orientation (0=TL,1=BL,2=R90,3=R180,4=R270), opacity]
+    // [filter_mode (0=Nearest, 1=LinearMip0 [防 source_crop 渗色], 2=Trilinear), alpha_mode (0=Premul, 1=Straight, 2=Opaque; +4.0 表示源纹理已是线性 FP16), orientation (0=TL,1=BL,2=R90,3=R180,4=R270), opacity]
     @location(5) params: vec4<f32>,
     // 半纹素 UV 夹紧边界 [min_u, min_v, max_u, max_v]，防止双线性采样越出 `source_crop`
     @location(6) uv_clamp: vec4<f32>,
@@ -123,10 +126,15 @@ fn fs_image(in: ImageVsOut) -> @location(0) vec4<f32> {
     let raw_uv = mix(in.uv_rect.xy, in.uv_rect.zw, o_uv);
     let clamped_uv = clamp(raw_uv, in.uv_clamp.xy, in.uv_clamp.zw);
 
-    // 两条采样均位于一致控制流内，满足 WGSL 隐式导数一致性校验。
+    // 三条采样均位于一致控制流内，满足 WGSL 隐式导数一致性校验；`source_crop` 模式固定取 mip 0 杜绝邻域渗色。
     let s_near = textureSample(t_image, s_nearest, clamped_uv);
-    let s_lin = textureSample(t_image, s_linear, clamped_uv);
-    let texel = select(s_near, s_lin, in.params.x > 0.5);
+    let s_lin0 = textureSampleLevel(t_image, s_linear, clamped_uv, 0.0);
+    let s_tri = textureSample(t_image, s_trilinear, clamped_uv);
+    let texel = select(
+        s_near,
+        select(s_lin0, s_tri, in.params.x >= 1.5),
+        in.params.x > 0.5,
+    );
 
     if cov <= 0.0 {
         discard;

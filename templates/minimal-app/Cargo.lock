@@ -1051,6 +1051,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "siphasher"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
+
+[[package]]
 name = "skrifa"
 version = "0.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1104,6 +1110,16 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "svgtypes"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e"
+dependencies = [
+ "kurbo",
+ "siphasher",
+]
 
 [[package]]
 name = "syn"
@@ -1612,13 +1628,19 @@ dependencies = [
 name = "zenui"
 version = "0.1.0"
 dependencies = [
+ "zenui-asset",
  "zenui-core",
+ "zenui-icons-lucide",
  "zenui-macro",
  "zenui-presentation",
  "zenui-runtime",
  "zenui-style",
  "zenui-view",
 ]
+
+[[package]]
+name = "zenui-asset"
+version = "0.1.0"
 
 [[package]]
 name = "zenui-core"
@@ -1672,13 +1694,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenui-icons-lucide"
+version = "0.1.0"
+dependencies = [
+ "zenui-asset",
+]
+
+[[package]]
 name = "zenui-macro"
 version = "0.1.0"
 dependencies = [
+ "kurbo",
  "proc-macro2",
  "quote",
+ "roxmltree",
  "rstml",
+ "svgtypes",
  "syn 3.0.10",
+ "zenui-asset",
  "zenui-css",
  "zenui-style",
  "zenui-tailwind",
@@ -1688,6 +1721,7 @@ dependencies = [
 name = "zenui-presentation"
 version = "0.1.0"
 dependencies = [
+ "zenui-asset",
  "zenui-style",
 ]
 
@@ -1702,6 +1736,7 @@ dependencies = [
  "taffy",
  "vello_common",
  "wgpu",
+ "zenui-asset",
  "zenui-dx12",
  "zenui-gpu",
  "zenui-presentation",
@@ -1715,6 +1750,7 @@ name = "zenui-runtime"
 version = "0.1.0"
 dependencies = [
  "unicode-segmentation",
+ "zenui-asset",
  "zenui-core",
  "zenui-presentation",
  "zenui-style",
@@ -1742,6 +1778,7 @@ dependencies = [
 name = "zenui-view"
 version = "0.1.0"
 dependencies = [
+ "zenui-asset",
  "zenui-core",
  "zenui-presentation",
  "zenui-style",

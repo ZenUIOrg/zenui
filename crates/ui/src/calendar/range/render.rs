@@ -12,8 +12,8 @@ use zenui_runtime::{ClickEvent, FocusEvent, KeyEvent, Memo, MountPlan, Read, mem
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, token::ColorToken};
 use zenui_view::{
-    ChangeEvent, ChangeSubject, PlanNode, attr, keyed_attr, on_change, on_click, on_focus,
-    on_keydown, on_pointer_enter, on_pointer_leave, semantic_label, semantic_role, semantic_state,
+    ChangeEvent, ChangeSubject, PlanNode, keyed_attr, on_change, on_click, on_focus, on_keydown,
+    on_pointer_enter, on_pointer_leave, semantic_label, semantic_role, semantic_state,
     semantic_text, show,
 };
 
@@ -71,7 +71,7 @@ fn dot_styles() -> &'static ::zenui_style::cascade::Sheet {
 }
 #[inline]
 fn icon_styles() -> &'static ::zenui_style::cascade::Sheet {
-    crate::ui_recipe!("w-4 h-4 rtl:-scale-x-100")
+    crate::ui_recipe!("w-4 h-4")
 }
 /// 构造范围日历的完整挂载计划。
 pub(crate) fn root(controller: &RangeCalendarController) -> PlanNode {
@@ -144,7 +144,7 @@ pub(crate) fn root(controller: &RangeCalendarController) -> PlanNode {
         vec![
             nav_button(
                 "Previous month",
-                "chevron-left",
+                zenui_icons_lucide::CHEVRON_LEFT,
                 Read::<bool>::from(prev_disabled),
                 {
                     let controller = controller.clone();
@@ -167,7 +167,7 @@ pub(crate) fn root(controller: &RangeCalendarController) -> PlanNode {
             ),
             nav_button(
                 "Next month",
-                "chevron-right",
+                zenui_icons_lucide::CHEVRON_RIGHT,
                 Read::<bool>::from(next_disabled),
                 {
                     let controller = controller.clone();
@@ -416,7 +416,7 @@ fn day_cell(
 
 fn nav_button(
     label: &'static str,
-    icon: &'static str,
+    icon: zenui_asset::IconGlyph,
     disabled: Read<bool>,
     handler: impl FnMut(&mut ClickEvent) + 'static,
 ) -> PlanNode {
@@ -431,7 +431,7 @@ fn nav_button(
         Vec::new(),
         vec![crate::ui_element(
             "icon",
-            vec![attr("name", icon)],
+            vec![keyed_attr("glyph", AttrKey::Glyph, icon)],
             icon_styles(),
             Vec::new(),
             Vec::new(),

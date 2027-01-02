@@ -26,15 +26,16 @@ fn node(slot: u32) -> NodeId {
 }
 
 fn icon_node_with_css(slot: u32, name: &str, classes: &str, css: &str) -> SnapshotNode {
+    let attr = match name {
+        "loader-2" => SnapshotAttr::new("glyph", SnapshotValue::Icon(zenui_icons_lucide::LOADER_2)),
+        _ => SnapshotAttr::new("name", SnapshotValue::text(name.to_owned())),
+    };
     SnapshotNode::Element(tw_fixture::element(
         node(slot),
         "icon",
         classes,
         css,
-        vec![SnapshotAttr::new(
-            "name",
-            SnapshotValue::Text(name.to_owned()),
-        )],
+        vec![attr],
         None,
         SnapshotSemantics::default(),
         Vec::new(),
@@ -378,8 +379,8 @@ fn stepped_and_intermediate_stop_spin_keyframes_are_rejected() {
         }
         view! {
             <view class="flex flex-row gap-6 items-center justify-center bg-background" style="width: 300px; height: 120px">
-                <icon name="loader-2" class="step-icon text-foreground" />
-                <icon name="loader-2" class="kink-icon text-foreground" />
+                <icon glyph={zenui_icons_lucide::LOADER_2} class="step-icon text-foreground" />
+                <icon glyph={zenui_icons_lucide::LOADER_2} class="kink-icon text-foreground" />
             </view>
         }
     }

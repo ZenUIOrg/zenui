@@ -70,21 +70,21 @@ pub fn ButtonGroupPage() -> MountResult<MountPlan> {
                                     variant={ButtonVariant::Outline}
                                     on:click={move || clicks.set(clicks.get() + 1)}
                                 >
-                                    <icon name="bold" data:icon="inline-start" />
+                                    <icon glyph={zenui::icons::BOLD} data:icon="inline-start" />
                                     "Bold"
                                 </Button>
                                 <Button
                                     variant={ButtonVariant::Outline}
                                     on:click={move || clicks.set(clicks.get() + 1)}
                                 >
-                                    <icon name="italic" data:icon="inline-start" />
+                                    <icon glyph={zenui::icons::ITALIC} data:icon="inline-start" />
                                     "Italic"
                                 </Button>
                                 <Button
                                     variant={ButtonVariant::Outline}
                                     on:click={move || clicks.set(clicks.get() + 1)}
                                 >
-                                    <icon name="underline" data:icon="inline-start" />
+                                    <icon glyph={zenui::icons::UNDERLINE} data:icon="inline-start" />
                                     "Underline"
                                 </Button>
                             </ButtonGroup>
@@ -100,7 +100,7 @@ pub fn ButtonGroupPage() -> MountResult<MountPlan> {
                                     aria:label="Zoom in"
                                     on:click={move || clicks.set(clicks.get() + 1)}
                                 >
-                                    <icon name="plus" />
+                                    <icon glyph={zenui::icons::PLUS} />
                                 </Button>
                                 <Button
                                     variant={ButtonVariant::Outline}
@@ -108,7 +108,7 @@ pub fn ButtonGroupPage() -> MountResult<MountPlan> {
                                     aria:label="Zoom out"
                                     on:click={move || clicks.set(clicks.get() + 1)}
                                 >
-                                    <icon name="minus" />
+                                    <icon glyph={zenui::icons::MINUS} />
                                 </Button>
                             </ButtonGroup>
                         </Show>
@@ -138,7 +138,7 @@ pub fn ButtonGroupPage() -> MountResult<MountPlan> {
                             <Button variant={ButtonVariant::Secondary}>"Deploy"</Button>
                             <ButtonGroupSeparator />
                             <Button variant={ButtonVariant::Secondary} size={ButtonSize::Icon} aria:label="More deploy actions">
-                                <icon name="chevron-down" />
+                                <icon glyph={zenui::icons::CHEVRON_DOWN} />
                             </Button>
                         </ButtonGroup>
                     </CardContent>
@@ -152,12 +152,12 @@ pub fn ButtonGroupPage() -> MountResult<MountPlan> {
                     <CardContent class="flex flex-col gap-4">
                         <ButtonGroup>
                             <ButtonGroupText>
-                                <icon name="link" />
+                                <icon glyph={zenui::icons::LINK} />
                                 "https://"
                             </ButtonGroupText>
                             <Button variant={ButtonVariant::Outline}>"zenui.dev"</Button>
                             <Button variant={ButtonVariant::Outline} size={ButtonSize::Icon} aria:label="Copy URL">
-                                <icon name="copy" />
+                                <icon glyph={zenui::icons::COPY} />
                             </Button>
                         </ButtonGroup>
 

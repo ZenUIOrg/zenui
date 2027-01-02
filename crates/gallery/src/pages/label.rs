@@ -53,7 +53,7 @@ pub fn LabelPage() -> MountResult<MountPlan> {
                         data:disabled={group_disabled}
                     >
                         <Label ref={label_ref} aria:label="Group field label">
-                            <icon name="mail" class="size-3.5 text-muted-foreground" />
+                            <icon glyph={zenui::icons::MAIL} class="size-3.5 text-muted-foreground" />
                             "Email address"
                         </Label>
                         <text-input

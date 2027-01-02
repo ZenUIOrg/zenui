@@ -807,7 +807,7 @@ fn s02_intrinsic_defaults_override_revert_layer_and_container_checkbox() {
         view! {
             <view>
                 <checkbox aria:label="CascadeCheckbox" checked={true} class="border border-primary bg-primary text-primary-foreground">
-                    <icon aria:label="CheckIcon" name="check" class="size-3" />
+                    <icon aria:label="CheckIcon" glyph={zenui_icons_lucide::CHECK} class="size-3" />
                 </checkbox>
                 <checkbox aria:label="BareCheckbox" />
                 <button aria:label="OverriddenBtn">"A"</button>
@@ -1334,14 +1334,14 @@ fn PerElementDirProbe() -> MountResult<MountPlan> {
     view! {
         <view>
             <view dir="rtl">
-                <icon aria:label="InheritedRtlIcon" name="chevron-right" class="flip-rtl" />
-                <icon aria:label="TwRtlIcon" name="chevron-right" class="rtl:-scale-x-100" />
+                <icon aria:label="InheritedRtlIcon" glyph={zenui_icons_lucide::CHEVRON_RIGHT} class="flip-rtl" />
+                <icon aria:label="TwRtlIcon" glyph={zenui_icons_lucide::CHEVRON_RIGHT} class="rtl:-scale-x-100" />
                 <view dir="ltr">
-                    <icon aria:label="OverrideLtrIcon" name="chevron-right" class="flip-rtl" />
+                    <icon aria:label="OverrideLtrIcon" glyph={zenui_icons_lucide::CHEVRON_RIGHT} class="flip-rtl" />
                 </view>
             </view>
             <view dir="ltr">
-                <icon aria:label="TwLtrIcon" name="chevron-right" class="rtl:-scale-x-100" />
+                <icon aria:label="TwLtrIcon" glyph={zenui_icons_lucide::CHEVRON_RIGHT} class="rtl:-scale-x-100" />
             </view>
         </view>
     }
@@ -2105,11 +2105,11 @@ fn s02_r3_sibling_of_descendant_and_mixed_ancestor_utility_overlay_isolation() {
                 ),
                 zenui_presentation::SnapshotAttr::new(
                     "anchor-x",
-                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                    zenui_presentation::SnapshotValue::text(String::from("10")),
                 ),
                 zenui_presentation::SnapshotAttr::new(
                     "anchor-y",
-                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                    zenui_presentation::SnapshotValue::text(String::from("10")),
                 ),
             ],
             None,
@@ -2214,11 +2214,11 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
                 ),
                 zenui_presentation::SnapshotAttr::new(
                     "anchor-x",
-                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                    zenui_presentation::SnapshotValue::text(String::from("10")),
                 ),
                 zenui_presentation::SnapshotAttr::new(
                     "anchor-y",
-                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                    zenui_presentation::SnapshotValue::text(String::from("10")),
                 ),
             ],
             None,
@@ -2293,11 +2293,11 @@ fn s02_r4_comma_mixed_branch_isolation_and_text_slot_paint_order() {
                 ),
                 zenui_presentation::SnapshotAttr::new(
                     "anchor-x",
-                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                    zenui_presentation::SnapshotValue::text(String::from("10")),
                 ),
                 zenui_presentation::SnapshotAttr::new(
                     "anchor-y",
-                    zenui_presentation::SnapshotValue::Text(String::from("10")),
+                    zenui_presentation::SnapshotValue::text(String::from("10")),
                 ),
             ],
             None,

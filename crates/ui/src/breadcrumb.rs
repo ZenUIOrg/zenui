@@ -155,7 +155,7 @@ pub fn Breadcrumb(
     let mut first = true;
     for slot in slots {
         if !first {
-            children.push(icon_node("chevron-right"));
+            children.push(icon_node(zenui_icons_lucide::CHEVRON_RIGHT));
         }
         first = false;
         match slot {

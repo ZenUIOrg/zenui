@@ -551,8 +551,8 @@ fn the_default_arrow_paints_the_anchor_facing_chevron_and_keeps_flip_collision()
         .find(|element| element.tag() == "icon")
         .expect("the default tooltip paints an arrow");
     assert_eq!(
-        arrow.attr("name").and_then(SnapshotAttr::as_text),
-        Some("chevron-down"),
+        arrow.attr("glyph").and_then(SnapshotAttr::as_icon),
+        Some(zenui_icons_lucide::CHEVRON_DOWN),
         "the default top placement points down at the trigger"
     );
     assert!(
@@ -583,17 +583,17 @@ fn disabling_the_arrow_restores_flip_and_removes_the_chevron() {
 fn each_side_paints_its_physical_chevron_on_the_panel() {
     use zenui_style::vocabulary::PlacementSide;
 
-    for (side, name, inset) in [
-        (PlacementSide::Top, "chevron-down", None),
-        (PlacementSide::Bottom, "chevron-up", None),
+    for (side, glyph, inset) in [
+        (PlacementSide::Top, zenui_icons_lucide::CHEVRON_DOWN, None),
+        (PlacementSide::Bottom, zenui_icons_lucide::CHEVRON_UP, None),
         (
             PlacementSide::Left,
-            "chevron-right",
+            zenui_icons_lucide::CHEVRON_RIGHT,
             Some(StandardProperty::Right),
         ),
         (
             PlacementSide::Right,
-            "chevron-left",
+            zenui_icons_lucide::CHEVRON_LEFT,
             Some(StandardProperty::Left),
         ),
     ] {
@@ -608,8 +608,8 @@ fn each_side_paints_its_physical_chevron_on_the_panel() {
             .find(|element| element.tag() == "icon")
             .unwrap_or_else(|| panic!("the {side:?} tooltip paints an arrow"));
         assert_eq!(
-            arrow.attr("name").and_then(SnapshotAttr::as_text),
-            Some(name),
+            arrow.attr("glyph").and_then(SnapshotAttr::as_icon),
+            Some(glyph),
             "{side:?} points at the anchor"
         );
         match inset {
@@ -661,7 +661,8 @@ fn the_hover_card_preset_also_paints_an_arrow() {
     let snapshot = fixture.runtime.presentation().expect("snapshot");
     assert!(snapshot.elements().any(|element| {
         element.tag() == "icon"
-            && element.attr("name").and_then(SnapshotAttr::as_text) == Some("chevron-down")
+            && element.attr("glyph").and_then(SnapshotAttr::as_icon)
+                == Some(zenui_icons_lucide::CHEVRON_DOWN)
     }));
 }
 

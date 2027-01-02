@@ -27,11 +27,10 @@ use super::atlas_pool::SharedAtlasSamplers;
 use super::clip_mask::{
     DummyWhiteMask, VIEWPORT_UNIFORM_SIZE, create_viewport_bgl, pack_viewport_uniform_full,
 };
-use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
-    IMAGE_STRIDE, ImageInstance, create_image_pipeline, external_source_is_linear,
-    external_uv_and_clamp, pack_image, validate_external_surface_color_space,
-    validate_external_surface_format,
+    IMAGE_STRIDE, ImageInstance, create_image_bind_group_layout, create_image_pipeline,
+    external_source_is_linear, external_uv_and_clamp, pack_image,
+    validate_external_surface_color_space, validate_external_surface_format,
 };
 
 /// 跨队列共享围栏等待超时上限（毫秒）。
@@ -86,7 +85,7 @@ pub(super) struct ExternalSurfaceRegistry {
 impl ExternalSurfaceRegistry {
     pub(super) fn new(device: &PlatformDevice, format: TextureFormat) -> Self {
         let vp_bgl = create_viewport_bgl(device);
-        let tex_bgl = SdfMaskAtlas::create_bind_group_layout(device);
+        let tex_bgl = create_image_bind_group_layout(device);
         let dummy_mask = DummyWhiteMask::new(device);
         let dummy_clip_chain = device
             .create_buffer(&BufferDescriptor {
@@ -197,6 +196,15 @@ impl ExternalSurfaceRegistry {
     ) -> Result<SurfaceLease, GpuError> {
         validate_external_surface_color_space(desc.color_space)?;
         validate_external_surface_format(desc.format)?;
+        if desc.source_crop.is_some()
+            && self.device.texture_view_mip_levels(view_id).unwrap_or(1) > 1
+        {
+            return Err(GpuError::ExternalSurfaceInvalid {
+                message: String::from(
+                    "cropped external surface view must target a single mip level to prevent mip bleed",
+                ),
+            });
+        }
         let handle = self.device.register_external_texture_view(desc, view_id)?;
         let lease = SurfaceLease::new(
             handle,
@@ -385,6 +393,19 @@ impl ExternalSurfaceRegistry {
                     message: String::from("external surface backing texture view was destroyed"),
                 });
             }
+            if desc.source_crop.is_some()
+                && self
+                    .device
+                    .texture_view_mip_levels(entry.view_id)
+                    .unwrap_or(1)
+                    > 1
+            {
+                return Err(RenderError::Render {
+                    message: String::from(
+                        "cropped external surface view must target a single mip level to prevent mip bleed",
+                    ),
+                });
+            }
         }
         // 2. 跨队列共享围栏同步（仅当生产者指定 `SharedFence { value }` 时等待到达）。
         if let ExternalSyncKind::SharedFence { value } = desc.sync
@@ -411,6 +432,10 @@ impl ExternalSurfaceRegistry {
             .entries
             .get_mut(&handle.id())
             .expect("entry validated above");
+        let view_mips = self
+            .device
+            .texture_view_mip_levels(entry.view_id)
+            .unwrap_or(1);
         let tex_bg = match entry.bind_group {
             Some(bg) => bg,
             None => {
@@ -431,6 +456,10 @@ impl ExternalSurfaceRegistry {
                             BindSlotEntry {
                                 binding: 2,
                                 resource: BindSlotResource::Sampler(samplers.linear),
+                            },
+                            BindSlotEntry {
+                                binding: 3,
+                                resource: BindSlotResource::Sampler(samplers.trilinear),
                             },
                         ],
                     })
@@ -532,6 +561,13 @@ impl ExternalSurfaceRegistry {
         }
         let radii = raw_radii.map(|r| (f64::from(r) * r_scale) as f32);
         let cp = radii.map(|r| if r > 1e-6 { 2.0_f32 } else { 0.0_f32 });
+        let filter_mode = if !draw.linear_filter {
+            0.0_f32
+        } else if desc.source_crop.is_some() || view_mips <= 1 {
+            1.0_f32
+        } else {
+            2.0_f32
+        };
         let inst = ImageInstance {
             texture_id: handle.id(),
             bounds: d_bounds,
@@ -539,12 +575,7 @@ impl ExternalSurfaceRegistry {
             content_bounds: d_bounds,
             radii,
             uv_rect,
-            params: [
-                if draw.linear_filter { 1.0 } else { 0.0 },
-                alpha_encoded,
-                orient_code,
-                opacity,
-            ],
+            params: [filter_mode, alpha_encoded, orient_code, opacity],
             uv_clamp,
             radii_y: radii,
             shape_clip: [

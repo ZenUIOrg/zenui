@@ -8,6 +8,8 @@
 //! - `check-architecture`：校验依赖边、unsafe 边界、文件与分层测试目标预算，并编译只依赖
 //!   公共 facade 的最小 consumer；
 //! - `check-docs`：校验文档链接、索引、ADR/验收元数据、证据引用、架构表与注释引用；
+//! - `gen-lucide [--check]`：从单源 `crates/icons-lucide/data/lucide.tsv` 生成或只读校验
+//!   `crates/icons-lucide/src/icons.rs` 与 `crates/icons-lucide-catalog/src/catalog_gen.rs`；
 //! - `build-shaders` / `check-shaders [--verify-dxc]`（需 `--features shaders`）：离线多后端 AOT
 //!   着色器管线，基于 `naga 30.0.2` 与 `dxc.exe` 生成或只读校验 `.dxil` / `.msl` / `.spv` 制品、
 //!   SHA-256 清单与 `crates/render/src/gpu/aot_shaders.rs`。
@@ -27,6 +29,7 @@ mod docs;
 mod edges;
 mod files;
 mod gate;
+mod lucide_codegen;
 mod metadata;
 mod render_codegen;
 mod shadcn_sync;
@@ -58,6 +61,21 @@ fn run() -> Result<(), String> {
         Some("check-docs") => docs::run(args.next().as_deref() == Some("--warn")),
         Some("generate-shadcn") => shadcn_sync::generate(),
         Some("check-shadcn-sync") => shadcn_sync::check_command(),
+        Some("gen-lucide") => {
+            let rest: Vec<String> = args.collect();
+            let check_only = match rest.as_slice() {
+                [] => false,
+                [flag] if flag == "--check" => true,
+                _ => {
+                    return Err(format!(
+                        "未知的 `gen-lucide` 参数 `{}`；仅支持不带参数或 `--check`",
+                        rest.join(" ")
+                    ));
+                }
+            };
+            let workspace = metadata::load()?;
+            lucide_codegen::generate(&workspace, check_only)
+        }
         Some("generate-render") => {
             let rest: Vec<String> = args.collect();
             let check_only = match rest.as_slice() {
@@ -79,10 +97,10 @@ fn run() -> Result<(), String> {
             run_check_shaders(verify_dxc)
         }
         Some(other) => Err(format!(
-            "未知命令 `{other}`；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、generate-render、build-shaders、check-shaders"
+            "未知命令 `{other}`；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、gen-lucide、generate-render、build-shaders、check-shaders"
         )),
         None => Err(
-            "缺少命令；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、generate-render、build-shaders、check-shaders"
+            "缺少命令；可用命令：gate、binary-size、size-report、check-architecture、check-docs、generate-shadcn、check-shadcn-sync、gen-lucide、generate-render、build-shaders、check-shaders"
                 .to_owned(),
         ),
     }
@@ -162,6 +180,11 @@ pub(crate) fn check_architecture() -> Result<(), String> {
     }
 
     match render_codegen::check_render_generated(&workspace) {
+        Ok(note) => println!("{note}"),
+        Err(violations) => failures.extend(violations),
+    }
+
+    match lucide_codegen::verify_lucide_generated(&workspace) {
         Ok(note) => println!("{note}"),
         Err(violations) => failures.extend(violations),
     }

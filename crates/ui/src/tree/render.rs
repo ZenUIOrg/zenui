@@ -82,14 +82,10 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
     if slot.is_status() {
         // 延迟状态行：禁用的 treeitem，只有装饰图标与文本，不登记元素
         // 引用，也不接受焦点、选择或勾选写入。
-        if let Some(icon) = &slot.icon {
+        if let Some(icon) = slot.icon {
             children.push(crate::ui_element(
                 "icon",
-                vec![keyed_attr(
-                    "name",
-                    AttrKey::Name,
-                    Read::<String>::Static(icon.clone()),
-                )],
+                vec![keyed_attr("glyph", AttrKey::Glyph, icon)],
                 icon_styles(),
                 Vec::new(),
                 Vec::new(),
@@ -170,9 +166,12 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
         children.push(crate::ui_element(
             "icon",
             vec![keyed_attr(
-                "name",
-                AttrKey::Name,
-                BoolSource::signal(expanded).icon_name("chevron-down", "chevron-right"),
+                "glyph",
+                AttrKey::Glyph,
+                BoolSource::signal(expanded).icon_glyph(
+                    zenui_icons_lucide::CHEVRON_DOWN,
+                    zenui_icons_lucide::CHEVRON_RIGHT,
+                ),
             )],
             chevron_styles(),
             Vec::new(),
@@ -182,14 +181,10 @@ fn row(inner: &Rc<TreeInner>, index: usize) -> MountResult<MountPlan> {
     if slot.checkable {
         children.push(checkbox(inner, index));
     }
-    if let Some(icon) = &slot.icon {
+    if let Some(icon) = slot.icon {
         children.push(crate::ui_element(
             "icon",
-            vec![keyed_attr(
-                "name",
-                AttrKey::Name,
-                Read::<String>::Static(icon.clone()),
-            )],
+            vec![keyed_attr("glyph", AttrKey::Glyph, icon)],
             icon_styles(),
             Vec::new(),
             Vec::new(),
@@ -238,7 +233,11 @@ fn checkbox(inner: &Rc<TreeInner>, index: usize) -> PlanNode {
             move || {
                 Ok(MountPlan::new(vec![crate::ui_element(
                     "icon",
-                    vec![zenui_view::attr("name", "check")],
+                    vec![keyed_attr(
+                        "glyph",
+                        AttrKey::Glyph,
+                        zenui_icons_lucide::CHECK,
+                    )],
                     checkbox_mark_styles(),
                     Vec::new(),
                     Vec::new(),
@@ -251,7 +250,11 @@ fn checkbox(inner: &Rc<TreeInner>, index: usize) -> PlanNode {
             move || {
                 Ok(MountPlan::new(vec![crate::ui_element(
                     "icon",
-                    vec![zenui_view::attr("name", "minus")],
+                    vec![keyed_attr(
+                        "glyph",
+                        AttrKey::Glyph,
+                        zenui_icons_lucide::MINUS,
+                    )],
                     checkbox_mark_styles(),
                     Vec::new(),
                     Vec::new(),

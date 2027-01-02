@@ -24,10 +24,10 @@ use zenui_gpu::{
     RESERVED_MSL_SIZES_BUFFER_SLOT, RectU32, RenderPassDescriptor, RenderPipelineId,
     ResourceBarrier, StoreOp, TargetOpacityClass, TextureCopyOrigin, TextureDataLayout,
     TextureDimension, TextureFormat, TextureId, TextureUsages, TextureViewId, ViewportRect,
-    validate_copy_buffer_to_buffer, validate_copy_texture_region, validate_copy_texture_to_buffer,
-    validate_draw_indexed_bounds, validate_draw_ranges, validate_dynamic_offsets,
-    validate_index_buffer_binding, validate_root_constants_write, validate_scissor_rect,
-    validate_vertex_buffer_binding, validate_viewport,
+    mip_extent, validate_copy_buffer_to_buffer, validate_copy_texture_region,
+    validate_copy_texture_to_buffer, validate_draw_indexed_bounds, validate_draw_ranges,
+    validate_dynamic_offsets, validate_index_buffer_binding, validate_root_constants_write,
+    validate_scissor_rect, validate_vertex_buffer_binding, validate_viewport,
 };
 
 use crate::abi::{MAX_MSL_VERTEX_BUFFER_SLOTS, map_vertex_buffer_slot};
@@ -459,10 +459,19 @@ impl CommandRecorder for MetalCommandRecorder {
         let mut pass_dims: Option<(u32, u32)> = None;
 
         for (i, att) in desc.color_attachments.iter().enumerate() {
-            let Some((tex_id, tex, meta)) = self.device.get_texture_view_meta(att.view) else {
+            let Some((tex_id, tex, meta, base_mip, mip_count)) =
+                self.device.get_texture_view_meta(att.view)
+            else {
                 self.latch_invalid(format!("unknown color attachment view {}", att.view.raw()));
                 return;
             };
+            if mip_count != 1 {
+                self.latch_invalid(format!(
+                    "Metal color attachment {} must target exactly 1 mip level",
+                    att.view.raw()
+                ));
+                return;
+            }
             if meta.dimension != TextureDimension::D2
                 || meta.format.is_depth()
                 || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT)
@@ -480,7 +489,8 @@ impl CommandRecorder for MetalCommandRecorder {
                 ));
                 return;
             }
-            let dims = (meta.size.width, meta.size.height);
+            let mip_size = mip_extent(&meta, base_mip);
+            let dims = (mip_size.width, mip_size.height);
             match pass_dims {
                 None => pass_dims = Some(dims),
                 Some(prev) if prev != dims => {
@@ -519,10 +529,19 @@ impl CommandRecorder for MetalCommandRecorder {
 
         let mut depth_format = None;
         if let Some(ds) = desc.depth_stencil_attachment {
-            let Some((tex_id, tex, meta)) = self.device.get_texture_view_meta(ds.view) else {
+            let Some((tex_id, tex, meta, base_mip, mip_count)) =
+                self.device.get_texture_view_meta(ds.view)
+            else {
                 self.latch_invalid(format!("unknown depth attachment view {}", ds.view.raw()));
                 return;
             };
+            if mip_count != 1 {
+                self.latch_invalid(format!(
+                    "Metal depth attachment {} must target exactly 1 mip level",
+                    ds.view.raw()
+                ));
+                return;
+            }
             if meta.dimension != TextureDimension::D2
                 || !meta.format.is_depth()
                 || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT)
@@ -533,7 +552,8 @@ impl CommandRecorder for MetalCommandRecorder {
                 ));
                 return;
             }
-            let dims = (meta.size.width, meta.size.height);
+            let mip_size = mip_extent(&meta, base_mip);
+            let dims = (mip_size.width, mip_size.height);
             match pass_dims {
                 None => pass_dims = Some(dims),
                 Some(prev) if prev != dims => {
@@ -1227,10 +1247,14 @@ impl CommandRecorder for MetalCommandRecorder {
             self.latch_invalid("clear_resource cannot run inside an active pass");
             return;
         }
-        let Some((_, _, meta)) = self.device.get_texture_view_meta(view) else {
+        let Some((_, _, meta, _, mip_count)) = self.device.get_texture_view_meta(view) else {
             self.latch_invalid(format!("clear_resource unknown view {}", view.raw()));
             return;
         };
+        if mip_count != 1 {
+            self.latch_invalid("clear_resource view must target exactly 1 mip level");
+            return;
+        }
         if meta.dimension != TextureDimension::D2
             || !meta.usage.contains(TextureUsages::RENDER_ATTACHMENT)
         {

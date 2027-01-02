@@ -32,8 +32,11 @@ use zenui_style::cascade::{BlendModeVal, FixedPercent, LengthPercentage, Transfo
 #[cfg(feature = "motion")]
 use zenui_style::cascade::{ComputedStyle, StandardProperty, Transform2dOp};
 
-use crate::icon::compositor_raster::{can_rasterize_compositor_icon, resolve_icon_sprite_paint};
-use crate::icon::{ICON_DESIGN_SIZE, IconElement};
+use crate::icon::IconElement;
+use crate::icon::compositor_raster::{
+    IconPaintPlan, ResolvedIconDrawOp, can_rasterize_compositor_icon, resolve_icon_layers_and_ops,
+};
+use crate::icon::decode::should_auto_mirror_icon;
 use crate::layout::geometry::{Point, Rect};
 use crate::paint::{CornerRadii, effective_border_widths};
 use crate::palette::{RenderPalette, resolve_color};
@@ -76,21 +79,32 @@ pub struct CompositorClip {
     pub radii: [f32; 4],
 }
 
-/// 静态 0° 合成器离载精灵描述（与 `SdfMaskAtlas` 共享单源光栅化契约）。
+/// 合成器隔离不透明度组恒等式所使用的底衬来源分类（供透明窗口拒绝依赖根清屏色的离载）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TintBackdrop {
+    /// 无祖先不透明度组（直接以图标自身颜色合成）。
+    None,
+    /// 扫掠区域完全被不透明绘制元素覆盖（安全，即使透明窗口也可精确离载）。
+    OpaqueElement([u8; 4]),
+    /// 扫掠区域穿透至窗口根清屏色（透明/Mica/Acrylic 窗口须拒绝此项离载）。
+    RootPalette([u8; 4]),
+}
+
+/// 静态 0° 合成器离载精灵描述（Lane 1 单色与 Lane 2 多色/双色调/半透明与 `SdfMaskAtlas` 单源共享）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompositorSpriteSpec {
-    /// 图标几何与路径载荷（本地未旋转坐标系）。
+    /// 图标几何与字形载荷（本地未旋转坐标系）。
     pub icon: IconElement,
-    /// 是否显式声明了 `fill`。
-    pub fill_explicit: bool,
-    /// 是否显式声明了 `stroke`。
-    pub stroke_explicit: bool,
-    /// 是否绘制填充子路径。
-    pub has_fill: bool,
-    /// 是否绘制描边子路径。
-    pub has_stroke: bool,
-    /// 合成器有效直通 sRGB 颜色 `[r, g, b, a]`（单一隔离不透明度组已烘焙 `C_eff`，原 alpha 不变）。
-    pub effective_tint_srgb: [u8; 4],
+    /// 经单源 `resolve_icon_layers_and_ops` 解析的有序绘制操作。
+    pub(crate) ops: Arc<[ResolvedIconDrawOp]>,
+    /// Lane 1 单色离载有效直通 sRGB 颜色（含隔离不透明度组恒等式）；Lane 2 多色/双色调/半透明为 `None`。
+    pub mono_effective_tint_srgb: Option<[u8; 4]>,
+    /// 隔离不透明度组底衬来源与不透明色（`TintBackdrop::None` 表示无祖先不透明度组）。
+    pub tint_backdrop: TintBackdrop,
+    /// 隔离不透明度组不透明度（无组时为 `1.0`）。
+    pub group_alpha: f32,
+    /// 是否应用单源 RTL 自动镜像（直接烘焙进 0° 精灵位图）。
+    pub auto_mirror: bool,
     /// 构建本场景时的窗口 DPI 缩放比。
     pub dpi_scale: f32,
 }
@@ -533,7 +547,7 @@ fn evaluate_spin_candidate(
             let ir = icon.rect();
             let local_icon_x = ir.x - el_rect.x;
             let local_icon_y = ir.y - el_rect.y;
-            let hs = icon.stroke_width() * 0.5;
+            let hs = icon.stroke_pad_logical();
             let icon_x0 = unrotated_origin.x + local_icon_x - hs;
             let icon_y0 = unrotated_origin.y + local_icon_y - hs;
             let icon_x1 = unrotated_origin.x + local_icon_x + ir.width + hs;
@@ -585,17 +599,16 @@ fn evaluate_spin_candidate(
         return CandidateResult::OffscreenCovered(id);
     }
 
-    // 4. 校验图标单色着色与光栅化瓦片尺寸预算。
-    let paint = match resolve_icon_sprite_paint(
+    // 4. 经单源三泳道着色分类解析操作（Lane 1 单色与 Lane 2 多色/双色调/半透明均支持离载）。
+    let (layers, plan) = resolve_icon_layers_and_ops(
         icon,
         pe.resolved,
         pe.paint_visuals.as_deref(),
         scene.palette,
-    ) {
-        Ok(Some(p)) => p,
-        Ok(None) => return CandidateResult::OffscreenCovered(id),
-        Err(()) => return CandidateResult::Reject,
-    };
+    );
+    if matches!(plan, IconPaintPlan::Empty) {
+        return CandidateResult::OffscreenCovered(id);
+    }
 
     // 5. 校验变换树：祖先恒为纯平移，自身世界矩阵严格匹配 R(start_deg) 绕固定枢轴旋转。
     let Some((pivot_world, unrotated_origin_world)) =
@@ -604,14 +617,14 @@ fn evaluate_spin_candidate(
         return CandidateResult::Reject;
     };
     let icon_rect = icon.rect();
-    let icon_side = ICON_DESIGN_SIZE * icon.scale();
+    let icon_orig = icon.origin();
     let icon_origin_world = Point::new(
-        unrotated_origin_world.x + icon_rect.x + (icon_rect.width - icon_side) * 0.5,
-        unrotated_origin_world.y + icon_rect.y + (icon_rect.height - icon_side) * 0.5,
+        unrotated_origin_world.x + icon_orig.x,
+        unrotated_origin_world.y + icon_orig.y,
     );
 
     // 6. 计算全角度保守扫掠包围盒并提取祖先裁剪链。
-    let half_stroke = icon.stroke_width() * 0.5;
+    let half_stroke = icon.stroke_pad_logical();
     let icon_world_box = Rect::new(
         unrotated_origin_world.x + icon_rect.x - half_stroke,
         unrotated_origin_world.y + icon_rect.y - half_stroke,
@@ -700,27 +713,51 @@ fn evaluate_spin_candidate(
         }
     }
 
-    // 8. 效果树检查与单一隔离不透明度组精确底衬色推导（8 位量化误差 ≤ 1 LSB）。
-    let Some(effective_tint_srgb) = resolve_effective_tint_for_effects(
-        scene,
-        item.effect_id,
-        sweep_bounds_world,
-        paint.rgba,
-        bg_candidates,
-    ) else {
+    // 8. 效果树检查与单一隔离不透明度组精确底衬色推导（Lane 1 与 Lane 2 均精确对齐 ≤ 1 LSB）。
+    let Some((group_alpha, tint_backdrop)) =
+        resolve_opacity_group_backdrop(scene, item.effect_id, sweep_bounds_world, bg_candidates)
+    else {
         return CandidateResult::Reject;
     };
 
+    let (ops, mono_effective_tint_srgb) = match plan {
+        IconPaintPlan::MaskR8 { rgba, ops } => {
+            let eff = match tint_backdrop {
+                TintBackdrop::None => rgba,
+                TintBackdrop::OpaqueElement(p) | TintBackdrop::RootPalette(p) => {
+                    blend_opacity_group_effective_tint(rgba, group_alpha, p)
+                }
+            };
+            (Arc::from(ops), Some(eff))
+        }
+        IconPaintPlan::ColorRgba8 { ops } => (Arc::from(ops), None),
+        IconPaintPlan::Empty => return CandidateResult::OffscreenCovered(id),
+    };
+
+    let world = pt
+        .transforms
+        .world_with_offset(item.transform_id, item.local_offset);
+    let [wa, wb, wc, wd, _, _] = world.components();
+    let world_det = wa * wd - wb * wc;
+    let auto_mirror = should_auto_mirror_icon(
+        icon.flags(),
+        pe.resolved.direction(),
+        icon.mirror_opt_out(),
+        icon.own_transform_identity(),
+        world_det,
+        icon.transform_origin_default_center(),
+    );
+
     let sprite = CompositorSpriteSpec {
-        icon: icon.clone(),
-        fill_explicit: paint.fill_explicit,
-        stroke_explicit: paint.stroke_explicit,
-        has_fill: paint.has_fill,
-        has_stroke: paint.has_stroke,
-        effective_tint_srgb,
+        icon: icon.for_compositor_sprite(),
+        ops,
+        mono_effective_tint_srgb,
+        tint_backdrop,
+        group_alpha,
+        auto_mirror,
         dpi_scale,
     };
-    match can_rasterize_compositor_icon(&sprite, MAX_COMPOSITOR_SPRITE_DIM) {
+    match can_rasterize_compositor_icon(&sprite, &layers, MAX_COMPOSITOR_SPRITE_DIM) {
         Some(true) => {}
         Some(false) => return CandidateResult::OffscreenCovered(id),
         None => return CandidateResult::Reject,
@@ -991,18 +1028,17 @@ fn item_draws_any_pixels(item: &DisplayItem, pt: &PropertyTrees) -> bool {
     }
 }
 
-/// 解析祖先效果树下的合成器有效直通 sRGB 颜色：
-/// - 无透明祖先：直接返回 `icon_rgba`；
+/// 解析祖先效果树下的单一隔离不透明度组与底衬来源：
+/// - 无透明祖先：返回 `Some((1.0, TintBackdrop::None))`；
 /// - 单一非嵌套 `0 < α < 1` 隔离不透明度组：校验该组下方在 `sweep_bounds` 内为单一均匀不透明纯色 `P`，
-///   返回精确代数等效色 `C_eff = round(α·S_rgb + (1 - α)·P)`、原 alpha `S_a`（8 位量化误差 ≤ 1 LSB）；
+///   并返回底衬是否由不透明绘制元素完全覆盖（[`TintBackdrop::OpaqueElement`] vs [`TintBackdrop::RootPalette`]）；
 /// - 嵌套不透明度组、滤镜、混合模式、蒙版、`clip-path` 或非均匀底衬：返回 `None` 退回主渲染路径。
-fn resolve_effective_tint_for_effects(
+fn resolve_opacity_group_backdrop(
     scene: &Scene,
     start_eid: EffectId,
     sweep_bounds: Rect,
-    icon_rgba: [u8; 4],
     bg_candidates: &mut Vec<u32>,
-) -> Option<[u8; 4]> {
+) -> Option<(f32, TintBackdrop)> {
     let pt = &scene.property_trees;
     let dl = &scene.display_list;
     let mut opacity_group: Option<(EffectId, f32)> = None;
@@ -1029,7 +1065,7 @@ fn resolve_effective_tint_for_effects(
     }
 
     let Some((group_eid, alpha)) = opacity_group else {
-        return Some(icon_rgba);
+        return Some((1.0, TintBackdrop::None));
     };
 
     // 组外底衬起点必须为不透明画布清屏色。
@@ -1040,9 +1076,7 @@ fn resolve_effective_tint_for_effects(
     let group_start = dl.effect_spans[group_span_idx as usize].item_start;
     let backdrop =
         resolve_uniform_opaque_backdrop_before(scene, group_start, sweep_bounds, bg_candidates)?;
-    Some(blend_opacity_group_effective_tint(
-        icon_rgba, alpha, backdrop,
-    ))
+    Some((alpha, backdrop))
 }
 
 /// 隔离不透明度组精确代数等效配色公式：`C_eff = round(α·S_rgb + (1 - α)·P)`，保留原 alpha `S_a`（8 位量化误差 ≤ 1 LSB）。
@@ -1071,13 +1105,14 @@ fn resolve_uniform_opaque_backdrop_before(
     group_item_start: u32,
     sweep_bounds: Rect,
     bg_candidates: &mut Vec<u32>,
-) -> Option<[u8; 4]> {
+) -> Option<TintBackdrop> {
     let pt = &scene.property_trees;
     let dl = &scene.display_list;
     let mut color = scene.palette.background;
     if color[3] != 255 {
         return None;
     }
+    let mut covered_by_opaque_element = false;
 
     bg_candidates.clear();
     dl.spatial_grid
@@ -1103,10 +1138,17 @@ fn resolve_uniform_opaque_backdrop_before(
         }
         let fill = uniform_solid_fill_covering(item, pt, sweep_bounds, scene.palette)?;
         if fill[3] > 0 {
+            if fill[3] == 255 {
+                covered_by_opaque_element = true;
+            }
             color = src_over_opaque(color, fill);
         }
     }
-    Some(color)
+    Some(if covered_by_opaque_element {
+        TintBackdrop::OpaqueElement(color)
+    } else {
+        TintBackdrop::RootPalette(color)
+    })
 }
 
 /// 校验单个展示项在 `target` 区域内是否严格贡献一块单一均匀纯色（无边框、阴影、渐变、圆角边、

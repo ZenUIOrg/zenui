@@ -22,13 +22,14 @@ impl GpuRenderer {
         &mut self,
         gpu_fmt: TextureFormat,
     ) -> (RenderPipelineId, BindSlotLayoutId) {
-        let (vp_bgl, atlas_bgl, sprite_pipe) = {
+        let (vp_bgl, atlas_bgl, image_bgl, sprite_pipe) = {
             let sdf = self
                 .sdf_pipelines
                 .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
             (
                 sdf.viewport_bg_layout(),
                 sdf.atlas_bgl(),
+                sdf.image_bgl(),
                 sdf.ensure_sprite_pipeline(),
             )
         };
@@ -41,7 +42,7 @@ impl GpuRenderer {
                 &self.backend,
                 gpu_fmt,
                 vp_bgl,
-                atlas_bgl,
+                image_bgl,
             ));
         }
         (sprite_pipe, atlas_bgl)

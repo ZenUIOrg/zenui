@@ -13,10 +13,14 @@ description = "Target syntax lowering for the ZenUI minimum SDK"
 proc-macro = true
 
 [dependencies]
+kurbo.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true
+roxmltree.workspace = true
 rstml.workspace = true
+svgtypes.workspace = true
 syn.workspace = true
+zenui-asset.workspace = true
 zenui-css.workspace = true
 zenui-style = { workspace = true, features = ["blob-encode", "runtime-css"] }
 zenui-tailwind.workspace = true

@@ -32,6 +32,7 @@ pub mod infinite_canvas;
 mod isolation_layer;
 #[cfg(feature = "effects")]
 mod mask_pipeline;
+mod mip_downsample;
 mod native_dispatch;
 mod native_paint_sink;
 mod native_vector_engine;
@@ -384,8 +385,9 @@ impl GpuRenderer {
         self.last_clip_mask_slots
     }
 
-    /// 释放输出 Pass、光学材质、外部表面与 Early-Z 管线在上一帧退役的临时绑定组与缓冲（提交完成或帧切换时调用）。
+    /// 释放输出 Pass、光学材质、外部表面、图像 Mipmap 与 Early-Z 管线在上一帧退役的临时绑定组与缓冲（提交完成或帧切换时调用）。
     pub fn clear_post_ephemeral_bgs(&mut self) {
+        self.images.clear_ephemeral_mip_resources();
         if let Some(op) = self.output_pass.as_mut() {
             op.clear_ephemeral_bgs();
         }
@@ -559,14 +561,14 @@ impl GpuRenderer {
         }
         let target_size = (target_w, target_h);
         let gpu_fmt = expected_fmt;
-        let (vp_bg, atlas_bgl, img_pipe) = {
+        let (vp_bg, image_bgl, img_pipe) = {
             let sdf = self
                 .sdf_pipelines
                 .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
             sdf.upload_viewport_for_external_surface(target_size);
             (
                 sdf.viewport_bg(),
-                sdf.atlas_bgl(),
+                sdf.image_bgl(),
                 sdf.ensure_image_pipeline(),
             )
         };
@@ -577,7 +579,7 @@ impl GpuRenderer {
         let (ext_bg, inst_buf) = sdf_image::encode_external_surface_lease_draw(
             &self.backend,
             vp_bg,
-            atlas_bgl,
+            image_bgl,
             samplers,
             img_pipe,
             lease,
@@ -607,11 +609,16 @@ impl GpuRenderer {
         clear_rgba: [u8; 4],
         need_scissor_clear: bool,
     ) -> PreparedSdfGpuResources {
-        let (atlas_bgl, slug_bgl, layer_bgl) = {
+        let (atlas_bgl, image_bgl, slug_bgl, layer_bgl) = {
             let sdf = self
                 .sdf_pipelines
                 .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
-            (sdf.atlas_bgl(), sdf.slug_bgl(), sdf.layer_bgl())
+            (
+                sdf.atlas_bgl(),
+                sdf.image_bgl(),
+                sdf.slug_bgl(),
+                sdf.layer_bgl(),
+            )
         };
         if self.sdf_batches.total_sprites() > 0 {
             self.sdf_atlas.flush_to_gpu(&self.backend, atlas_bgl);
@@ -622,7 +629,7 @@ impl GpuRenderer {
         let image_bgs = if self.sdf_batches.total_images() > 0 {
             let samplers = self.sdf_atlas.ensure_shared_samplers(&self.backend);
             self.images
-                .prepare_bind_groups(&self.backend, atlas_bgl, samplers)
+                .prepare_bind_groups(&self.backend, image_bgl, samplers)
         } else {
             HashMap::new()
         };
@@ -1028,7 +1035,7 @@ impl GpuRenderer {
         let palette = frame.palette;
         #[cfg(feature = "effects")]
         let gpu_fmt = self.config.gpu_format();
-        self.sync_image_textures(frame)?;
+        self.sync_image_textures(frame, recorder)?;
         let device_max = self
             .backend
             .capabilities()
@@ -1257,7 +1264,7 @@ impl GpuRenderer {
             None
         };
 
-        self.sync_image_textures(frame)?;
+        self.sync_image_textures(frame, recorder)?;
         let device_max = self
             .backend
             .capabilities()
@@ -1510,8 +1517,14 @@ impl GpuRenderer {
         self.images.stats()
     }
 
-    /// 为这一帧绘制到的图像准备纹理与外部租约。
-    fn sync_image_textures(&mut self, frame: &PaintFrame) -> Result<(), RenderError> {
-        self.images.sync_frame(&self.backend, frame)
+    /// 为这一帧绘制到的图像准备纹理（含 GPU Mipmap 链生成）与外部租约。
+    fn sync_image_textures<R: CommandRecorder>(
+        &mut self,
+        frame: &PaintFrame,
+        recorder: &mut R,
+    ) -> Result<(), RenderError> {
+        let linear_sampler = self.sdf_atlas.ensure_shared_samplers(&self.backend).linear;
+        self.images
+            .sync_frame(&self.backend, linear_sampler, frame, recorder)
     }
 }

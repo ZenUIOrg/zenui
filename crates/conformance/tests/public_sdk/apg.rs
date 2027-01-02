@@ -575,7 +575,11 @@ fn toolbar() -> MountResult<MountPlan> {
                 ),
                 ToolbarGroup::labeled(
                     "Align",
-                    vec![ToolbarItem::from(ToolbarIconButton::new("Center", "menu", || {}))],
+                    vec![ToolbarItem::from(ToolbarIconButton::new(
+                        "Center",
+                        zenui::icons::MENU,
+                        || {},
+                    ))],
                 ),
             ]}
             label="Editor"

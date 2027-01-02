@@ -1008,7 +1008,7 @@ fn hybrid_sdf_analytical_tiny_circle_huge_radius_and_rotating_spinner_partial_pa
                         style="margin-left: 16px; margin-top: 20px; width: 96px; height: 48px; background-color: #1e293b; border-radius: 10px; border: 1px solid #334155; padding: 16px 12px"
                     >
                         <icon
-                            name="loader-2"
+                            glyph={zenui_icons_lucide::LOADER_2}
                             class="animate-spin"
                             style="width: 16px; height: 16px; color: #f8fafc"
                         />
@@ -1235,7 +1235,7 @@ fn stage2_zero_vello_card_badge_dashed_empty_and_spinning_opacity_button_partial
                             style="margin-left: 24px; margin-top: 24px; width: 136px; height: 36px; border-radius: 8px; background-color: #0f172a; opacity: 0.5; display: flex; flex-direction: row; align-items: center; gap: 8px; padding: 0px 12px"
                         >
                             <icon
-                                name="loader-2"
+                                glyph={zenui_icons_lucide::LOADER_2}
                                 class="animate-spin"
                                 style="width: 16px; height: 16px; color: #ffffff"
                             />
@@ -1388,7 +1388,7 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
                         style="margin-left: 20px; margin-top: 20px; width: 120px; height: 36px; border-radius: 8px; background-color: #0f172a; opacity: 0.5; display: flex; flex-direction: row; align-items: center; padding: 0px 10px"
                     >
                         <icon
-                            name="loader-2"
+                            glyph={zenui_icons_lucide::LOADER_2}
                             class="animate-spin"
                             style="width: 16px; height: 16px; color: #ffffff"
                         />
@@ -1618,13 +1618,13 @@ fn stage2_r1_regressions_idle_opacity_reclaim_tier1b_sharp_dash_narrow_border_an
                     >
                         <icon
                             aria:label="will-op-icon"
-                            name="check"
+                            glyph={zenui_icons_lucide::CHECK}
                             class="opacity-100 hover:opacity-50 transition-opacity duration-200"
                             style="width: 24px; height: 24px; color: #000000; will-change: opacity"
                         />
                         <icon
                             aria:label="grp-op-icon"
-                            name="check"
+                            glyph={zenui_icons_lucide::CHECK}
                             class="opacity-50 hover:opacity-75 transition-opacity duration-200"
                             style="width: 24px; height: 24px; color: #000000"
                         />

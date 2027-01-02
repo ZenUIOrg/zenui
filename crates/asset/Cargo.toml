@@ -1,0 +1,13 @@
+[package]
+name = "zenui-asset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+description = "Pure std-only icon, image, font, and window-icon asset vocabulary for ZenUI"
+
+[lints]
+workspace = true

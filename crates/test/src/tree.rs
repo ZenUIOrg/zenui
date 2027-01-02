@@ -267,7 +267,13 @@ fn project_element(
 
 fn value_text(value: &SnapshotValue) -> String {
     match value {
-        SnapshotValue::Text(text) => text.clone(),
+        SnapshotValue::StaticText(text) => (*text).to_owned(),
+        SnapshotValue::SharedText(text) => text.to_string(),
         SnapshotValue::Bool(value) => value.to_string(),
+        SnapshotValue::Icon(glyph) => glyph
+            .name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("icon:{:016x}", glyph.content_hash())),
+        SnapshotValue::Image(handle) => format!("image:{:016x}", handle.id()),
     }
 }

@@ -837,16 +837,22 @@ fn build_runtime_element_node_facts(
     }
     for attr in attrs {
         match attr.value() {
-            SnapshotValue::Text(text) => {
+            SnapshotValue::StaticText(text) => {
                 if attr.name() == "id" {
-                    node = node.with_id(text.as_str());
+                    node = node.with_id(*text);
                 }
-                node = node.with_attr(attr.name(), text.as_str());
+                node = node.with_attr(attr.name(), *text);
+            }
+            SnapshotValue::SharedText(text) => {
+                if attr.name() == "id" {
+                    node = node.with_id(text.as_ref());
+                }
+                node = node.with_attr(attr.name(), text.as_ref());
             }
             SnapshotValue::Bool(true) => {
                 node = node.with_attr(attr.name(), "");
             }
-            SnapshotValue::Bool(false) => {}
+            SnapshotValue::Bool(false) | SnapshotValue::Icon(_) | SnapshotValue::Image(_) => {}
         }
     }
     let mut saw_open_attr = false;

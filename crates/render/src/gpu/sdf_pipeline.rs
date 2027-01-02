@@ -52,8 +52,8 @@ use super::clip_mask::{
 };
 use super::sdf_atlas::SdfMaskAtlas;
 use super::sdf_image::{
-    IMAGE_STRIDE, ImageInstance, create_image_pipeline, create_lcd_text_pipeline,
-    create_sprite_pipeline, pack_image,
+    IMAGE_STRIDE, ImageInstance, create_image_bind_group_layout, create_image_pipeline,
+    create_lcd_text_pipeline, create_sprite_pipeline, pack_image,
 };
 use super::sdf_quad_affine::{AFFINE_QUAD_STRIDE, AffineQuadInstance, pack_affine_quad};
 use super::slug_text::{
@@ -420,6 +420,7 @@ pub(super) struct SdfPipelines {
     format: TextureFormat,
     vp_bgl: BindSlotLayoutId,
     atlas_bgl: BindSlotLayoutId,
+    image_bgl: BindSlotLayoutId,
     slug_bgl: BindSlotLayoutId,
     layer_bgl: BindSlotLayoutId,
     #[cfg(feature = "shadows")]
@@ -511,6 +512,7 @@ impl Drop for SdfPipelines {
         }
         self.device.destroy_bind_slot_layout(self.vp_bgl);
         self.device.destroy_bind_slot_layout(self.atlas_bgl);
+        self.device.destroy_bind_slot_layout(self.image_bgl);
         self.device.destroy_bind_slot_layout(self.slug_bgl);
         self.device.destroy_bind_slot_layout(self.layer_bgl);
         #[cfg(feature = "shadows")]
@@ -547,6 +549,7 @@ impl SdfPipelines {
         let vp_bgl = create_viewport_bgl(device);
         let dummy_clip_mask = DummyWhiteMask::new(device);
         let atlas_bgl = SdfMaskAtlas::create_bind_group_layout(device);
+        let image_bgl = create_image_bind_group_layout(device);
         let slug_bgl = create_slug_bind_group_layout(device);
         let layer_bgl = device
             .create_bind_slot_layout(&StaticBindLayoutDescriptor {
@@ -608,6 +611,7 @@ impl SdfPipelines {
             format,
             vp_bgl,
             atlas_bgl,
+            image_bgl,
             slug_bgl,
             layer_bgl,
             #[cfg(feature = "shadows")]
@@ -720,6 +724,10 @@ impl SdfPipelines {
         self.atlas_bgl
     }
 
+    pub(super) const fn image_bgl(&self) -> BindSlotLayoutId {
+        self.image_bgl
+    }
+
     pub(super) const fn slug_bgl(&self) -> BindSlotLayoutId {
         self.slug_bgl
     }
@@ -782,7 +790,7 @@ impl SdfPipelines {
 
     pub(super) fn ensure_image_pipeline(&mut self) -> RenderPipelineId {
         *self.image_pipeline.get_or_insert_with(|| {
-            create_image_pipeline(&self.device, self.vp_bgl, self.atlas_bgl, self.format)
+            create_image_pipeline(&self.device, self.vp_bgl, self.image_bgl, self.format)
         })
     }
 
@@ -854,6 +862,7 @@ impl SdfPipelines {
         let ctx = SdfPipelineBuildCtx {
             vp_bgl: self.vp_bgl,
             atlas_bgl: self.atlas_bgl,
+            image_bgl: self.image_bgl,
             slug_bgl: self.slug_bgl,
             layer_bgl: self.layer_bgl,
             spandrel_bgl,

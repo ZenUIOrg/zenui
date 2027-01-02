@@ -66,11 +66,12 @@ impl AtlasPageKind {
     }
 }
 
-/// 跨全部图集页与原生图像共享的一对非比较采样器（`Nearest` + `Linear`，严格子先父后析构）。
+/// 跨全部图集页与原生图像共享的一组非比较采样器（`Nearest` + `Linear` + `Trilinear`，严格子先父后析构）。
 pub(super) struct SharedAtlasSamplers {
     device: PlatformDevice,
     pub(super) nearest: SamplerId,
     pub(super) linear: SamplerId,
+    pub(super) trilinear: SamplerId,
 }
 
 impl SharedAtlasSamplers {
@@ -97,16 +98,29 @@ impl SharedAtlasSamplers {
                 mipmap_filter: FilterMode::Nearest,
             })
             .expect("sdf atlas linear sampler");
+        let trilinear = device
+            .create_sampler(&SamplerDescriptor {
+                label: Some("zenui sdf image trilinear"),
+                address_mode_u: AddressMode::ClampToEdge,
+                address_mode_v: AddressMode::ClampToEdge,
+                address_mode_w: AddressMode::ClampToEdge,
+                mag_filter: FilterMode::Linear,
+                min_filter: FilterMode::Linear,
+                mipmap_filter: FilterMode::Linear,
+            })
+            .expect("sdf image trilinear sampler");
         Self {
             device: device.clone(),
             nearest,
             linear,
+            trilinear,
         }
     }
 }
 
 impl Drop for SharedAtlasSamplers {
     fn drop(&mut self) {
+        self.device.destroy_sampler(self.trilinear);
         self.device.destroy_sampler(self.linear);
         self.device.destroy_sampler(self.nearest);
     }

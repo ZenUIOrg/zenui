@@ -82,7 +82,7 @@ impl fmt::Debug for ToolbarButton {
 /// 一个只含图标的动作成员。
 pub struct ToolbarIconButton {
     label: String,
-    icon: &'static str,
+    icon: zenui_asset::IconGlyph,
     on_click: ActivateHandler,
     options: IconActionOptions,
     disabled: bool,
@@ -92,7 +92,7 @@ impl ToolbarIconButton {
     /// 创建一个启用成员；`label` 是辅助技术名称。
     pub fn new(
         label: impl Into<String>,
-        icon: &'static str,
+        icon: zenui_asset::IconGlyph,
         on_click: impl Into<ActivateHandler>,
     ) -> Self {
         Self {
@@ -345,7 +345,7 @@ enum PreparedKind {
         options: ActionOptions,
     },
     IconButton {
-        icon: &'static str,
+        icon: zenui_asset::IconGlyph,
         on_click: ActivateHandler,
         options: IconActionOptions,
     },

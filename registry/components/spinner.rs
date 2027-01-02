@@ -45,7 +45,7 @@ pub fn Spinner(
     if let Some(render) = render {
         return render.render(part);
     }
-    view! { root = ::zenui_runtime; <icon name="loader-2" part={part} /> }
+    view! { root = ::zenui_runtime; <icon glyph={zenui_icons_lucide::LOADER_2} part={part} /> }
 }
 
 #[cfg(test)]

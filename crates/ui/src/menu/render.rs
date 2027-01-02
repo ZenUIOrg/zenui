@@ -9,8 +9,8 @@ use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
 use zenui_style::{Color, Length, token::ColorToken};
 use zenui_view::{
-    PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_change, on_click,
-    on_focus, on_keydown, on_pointer_enter, on_window_closed, on_window_hidden, semantic_label,
+    PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_change, on_click, on_focus,
+    on_keydown, on_pointer_enter, on_window_closed, on_window_hidden, semantic_label,
     semantic_relation, semantic_role, semantic_state, semantic_text, show,
 };
 
@@ -224,8 +224,12 @@ fn row(inner: &std::rc::Rc<MenuInner>, id: usize) -> PlanNode {
     if slot.is_submenu() {
         children.push(crate::ui_element(
             "icon",
-            vec![attr("name", "chevron-right")],
-            chevron_styles(),
+            vec![keyed_attr(
+                "glyph",
+                AttrKey::Glyph,
+                zenui_icons_lucide::CHEVRON_RIGHT,
+            )],
+            icon_styles(),
             Vec::new(),
             Vec::new(),
         ));
@@ -250,7 +254,7 @@ fn indicator(kind: SlotKind, checked: Read<bool>) -> PlanNode {
                 SlotKind::Radio { .. } => {
                     crate::ui_element("view", Vec::new(), dot_styles(), Vec::new(), Vec::new())
                 }
-                _ => icon_node("check"),
+                _ => icon_node(zenui_icons_lucide::CHECK),
             };
             Ok(MountPlan::new(vec![mark]))
         },
@@ -348,16 +352,11 @@ fn separator() -> PlanNode {
     )
 }
 
-fn icon_node(name: &'static str) -> PlanNode {
-    let styles = if matches!(name, "chevron-left" | "chevron-right") {
-        chevron_styles()
-    } else {
-        icon_styles()
-    };
+fn icon_node(glyph: zenui_asset::IconGlyph) -> PlanNode {
     crate::ui_element(
         "icon",
-        vec![attr("name", name)],
-        styles,
+        vec![keyed_attr("glyph", AttrKey::Glyph, glyph)],
+        icon_styles(),
         Vec::new(),
         Vec::new(),
     )
@@ -418,8 +417,4 @@ fn dot_styles() -> &'static Sheet {
 #[inline]
 fn icon_styles() -> &'static Sheet {
     crate::ui_recipe!("w-4 h-4")
-}
-#[inline]
-fn chevron_styles() -> &'static Sheet {
-    crate::ui_recipe!("w-4 h-4 rtl:-scale-x-100")
 }

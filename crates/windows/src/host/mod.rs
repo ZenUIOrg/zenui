@@ -386,10 +386,10 @@ impl HostConfig {
         self
     }
 
-    /// 提供 `icon` 使用的自定义图标；同名条目替换内建字形。
+    /// 提供 `icon` 使用的自定义覆盖图标；同名/同内容哈希条目替换内建字形。
     ///
-    /// 登记表在宿主打开时复制到共享场景环境，所有窗口看到同一份名称解析；
-    /// 内建 `BuiltinIcon` 不需要登记。
+    /// 登记表在宿主打开时复制到共享场景环境，所有窗口看到同一份解析；
+    /// `zenui::icons::*` 常量字形不需要预先登记。
     #[must_use]
     pub fn with_icons(mut self, icons: IconRegistry) -> Self {
         self.icons = icons;
@@ -1004,6 +1004,8 @@ fn window_non_pointer_env_sig(
     direction: Direction,
     preferences: SystemPreferences,
     kb_pressed: Option<NodeId>,
+    icons_version: u64,
+    images_version: u64,
 ) -> u64 {
     struct Fnv1a(u64);
     impl Hasher for Fnv1a {
@@ -1019,6 +1021,8 @@ fn window_non_pointer_env_sig(
     }
     let mut hasher = Fnv1a(0xcbf2_9ce4_8422_2325);
     window.env_generation.hash(&mut hasher);
+    icons_version.hash(&mut hasher);
+    images_version.hash(&mut hasher);
     window.scroll_offset.hash(&mut hasher);
     for (node, offset) in &window.container_offsets {
         node.hash(&mut hasher);

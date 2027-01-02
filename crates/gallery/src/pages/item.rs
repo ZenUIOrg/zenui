@@ -125,7 +125,7 @@ pub fn ItemPage() -> MountResult<MountPlan> {
                     <ItemGroup aria:label="Showcase item list">
                         <Item variant={ItemVariant::Outline}>
                             <ItemMedia variant={ItemMediaVariant::Icon}>
-                                <icon name="shield" />
+                                <icon glyph={zenui::icons::SHIELD} />
                             </ItemMedia>
                             <ItemContent>
                                 <ItemTitle>"Security Verification"</ItemTitle>
@@ -166,14 +166,14 @@ pub fn ItemPage() -> MountResult<MountPlan> {
                             render={|part| view! { <view role="link" tab-index={0} part={part} /> }}
                         >
                             <ItemMedia variant={ItemMediaVariant::Default}>
-                                <icon name="circle-check" class="size-5 text-primary" />
+                                <icon glyph={zenui::icons::CIRCLE_CHECK} class="size-5 text-primary" />
                             </ItemMedia>
                             <ItemContent>
                                 <ItemTitle>"Your profile has been verified."</ItemTitle>
                                 <ItemDescription>"Click this polymorphic link item to increment the counter."</ItemDescription>
                             </ItemContent>
                             <ItemActions>
-                                <icon name="chevron-right" class="size-4 text-muted-foreground rtl:-scale-x-100" />
+                                <icon glyph={zenui::icons::CHEVRON_RIGHT} class="size-4 text-muted-foreground" />
                             </ItemActions>
                         </Item>
                     </ItemGroup>
@@ -215,7 +215,7 @@ fn PlaygroundItemRow(variant: ItemVariant, size: ItemSize) -> MountResult<MountP
     view! {
         <Item aria:label="Playground item" variant={variant} size={size}>
             <ItemMedia variant={ItemMediaVariant::Icon}>
-                <icon name="bell" />
+                <icon glyph={zenui::icons::BELL} />
             </ItemMedia>
             <ItemContent>
                 <ItemTitle>"Release Pipeline Notifications"</ItemTitle>

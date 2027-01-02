@@ -7,7 +7,8 @@ use syn::{Expr, spanned::Spanned};
 use zenui_style::vocabulary::{AttrKey, EventKey, Role};
 
 use super::{
-    bool_literal, data_position, expression, inline_style, literal_kind, literal_string, unbraced,
+    bool_literal, closure_literal, data_position, expression, inline_style, literal_kind,
+    literal_string, unbraced,
 };
 
 pub(crate) fn lower_attribute(
@@ -223,7 +224,14 @@ pub(crate) fn lower_attribute(
                     #root::view::keyed_attr(#key, #key_tokens, #root::once(#literal))
                 });
             }
-            let value = if closure_sugar_attribute(attr_key) {
+            let value = if matches!(attr_key, AttrKey::Glyph | AttrKey::Mirror) {
+                if closure_literal(expression).is_some() {
+                    data_position(expression, root)?
+                } else {
+                    let inner = unbraced(expression);
+                    quote! { #inner }
+                }
+            } else if closure_sugar_attribute(attr_key) {
                 data_position(expression, root)?
             } else {
                 quote! { #expression }
@@ -248,6 +256,8 @@ fn attr_key_tokens(key: AttrKey, root: &syn::Path) -> TokenStream {
         AttrKey::Dir => quote! { Dir },
         AttrKey::Type => quote! { Type },
         AttrKey::Name => quote! { Name },
+        AttrKey::Glyph => quote! { Glyph },
+        AttrKey::Mirror => quote! { Mirror },
         AttrKey::Alt => quote! { Alt },
         AttrKey::Handle => quote! { Handle },
         AttrKey::Multiline => quote! { Multiline },
@@ -542,6 +552,8 @@ fn lower_semantic(
         | AttrKey::Dir
         | AttrKey::Type
         | AttrKey::Name
+        | AttrKey::Glyph
+        | AttrKey::Mirror
         | AttrKey::Alt
         | AttrKey::Handle
         | AttrKey::Multiline
@@ -606,6 +618,8 @@ fn closure_sugar_attribute(key: AttrKey) -> bool {
             | AttrKey::Disabled
             | AttrKey::Inert
             | AttrKey::Persistent
+            | AttrKey::Glyph
+            | AttrKey::Mirror
     ) || (key.is_semantic()
         && !matches!(
             key,

@@ -165,7 +165,7 @@ pub fn NativeSelect(
     let accessory = Children::from(move || {
         view! {
             root = ::zenui_runtime;
-            <icon name="chevron-down" aria:hidden={true} part={icon_part} />
+            <icon glyph={zenui_icons_lucide::CHEVRON_DOWN} aria:hidden={true} part={icon_part} />
         }
     });
 
@@ -242,7 +242,7 @@ pub fn NativeSelectOption(
                     root = ::zenui_runtime;
                     <text class="truncate">{once(text_label)}</text>
                     <icon
-                        name="check"
+                        glyph={zenui_icons_lucide::CHECK}
                         aria:hidden={true}
                         part={check_part}
                     />

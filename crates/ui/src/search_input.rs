@@ -213,7 +213,7 @@ pub fn SearchInput(
                             ],
                             clear_styles(),
                             Vec::new(),
-                            vec![icon_node("x")],
+                            vec![icon_node(zenui_icons_lucide::X)],
                         );
                         Ok(MountPlan::new(vec![clear_button]))
                     }

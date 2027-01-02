@@ -102,7 +102,7 @@ assert_eq!(
 
 ## 方向性图标
 
-图标镜像始终是显式 opt-in，不按字形名称自动推断：Tailwind 4.3.5 中使用 `rtl:-scale-x-100`（经 `:dir(rtl)` 与 2D `TransformTree` 沿元素水平中心翻转），不改变布局、测量或文本 run。方向性内建字形共 16 个（由 `BuiltinIcon::is_directional()` 标记：`arrow-left`/`arrow-right`/`arrow-up-right`、`chevron-left`/`chevron-right`、`chevrons-left`/`chevrons-right`、`circle-arrow-left`/`circle-arrow-right`、`external-link`、`log-in`/`log-out`、`panel-left`/`panel-right`/`panels-top-left`、`send`）。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
+方向性图标由元数据标记 `IconFlags::RTL_MIRROR`（涵盖 `zenui::icons::*` 中全部方向性箭头、翻页、外链、登录/登出、侧栏等字形，以及 `icon_svg!`/`icon_file!` 显式声明 `rtl_mirror = true` 的自定义图标）。场景与渲染管线共享单源判定 `should_auto_mirror_icon`：在元素有效方向为 `Direction::Rtl`、世界变换行列式 `world_matrix_det > 0.0` 且未设置 `mirror={false}` 时自动沿元素水平中心镜像，不改变布局、测量或文本 run；需要保持物理朝向的图标（如固定物理侧浮层箭头）声明 `mirror={false}` 即可显式关闭。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
 
 ## 验收
 

@@ -1045,10 +1045,19 @@ pub(super) fn hash_committed_element_content(
         };
         let rendered = if table.is_text(binding) {
             table.text_current(binding).map(RenderedValue::Text)
+        } else if table.is_opt_text(binding) {
+            table
+                .opt_text_current(binding)
+                .flatten()
+                .map(RenderedValue::Text)
         } else if table.is_bool(binding) {
             table.bool_current(binding).map(RenderedValue::Bool)
         } else if table.is_role(binding) {
             table.role_current(binding).map(RenderedValue::Role)
+        } else if table.is_icon(binding) {
+            table.icon_current(binding).map(RenderedValue::Icon)
+        } else if table.is_image(binding) {
+            table.image_current(binding).map(RenderedValue::Image)
         } else {
             None
         };
@@ -1115,6 +1124,14 @@ pub(super) fn hash_rendered_attr(
         RenderedValue::Role(role) => {
             2u8.hash(hasher);
             role.hash(hasher);
+        }
+        RenderedValue::Icon(glyph) => {
+            3u8.hash(hasher);
+            glyph.hash(hasher);
+        }
+        RenderedValue::Image(handle) => {
+            4u8.hash(hasher);
+            handle.hash(hasher);
         }
     }
 }
@@ -1291,16 +1308,18 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
             continue;
         }
         let value = if table.is_text(binding) {
-            table
-                .text_current(binding)
-                .map(|text| SnapshotValue::Text(text.to_owned()))
+            table.text_current(binding).map(SnapshotValue::text)
         } else if table.is_opt_text(binding) {
             table
                 .opt_text_current(binding)
                 .flatten()
-                .map(|text| SnapshotValue::Text(text.to_owned()))
+                .map(SnapshotValue::text)
         } else if table.is_bool(binding) {
             table.bool_current(binding).map(SnapshotValue::Bool)
+        } else if table.is_icon(binding) {
+            table.icon_current(binding).map(SnapshotValue::Icon)
+        } else if table.is_image(binding) {
+            table.image_current(binding).map(SnapshotValue::Image)
         } else {
             None
         };
@@ -1338,10 +1357,10 @@ pub(super) fn snapshot_attrs(state: &State, element: usize) -> SnapshotElementAt
     // 已提交的本地编辑，Scene 与 UIA 都读取这个属性。
     if let LocalState::TextInput(editor) = state.element_local(element) {
         match attrs.iter_mut().find(|attr| attr.name() == "value") {
-            Some(attr) => attr.set_value(SnapshotValue::Text(editor.value.clone())),
+            Some(attr) => attr.set_value(SnapshotValue::text(editor.value.as_str())),
             None => attrs.push(SnapshotAttr::new(
                 "value",
-                SnapshotValue::Text(editor.value.clone()),
+                SnapshotValue::text(editor.value.as_str()),
             )),
         }
     }
