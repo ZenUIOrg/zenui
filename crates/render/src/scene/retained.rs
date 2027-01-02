@@ -547,8 +547,8 @@ impl RetainedLayout {
             return Ok(0);
         }
 
-        // Phase 1（纯只读解析与校验）：在全部图标与图像均校验通过前不修改任何保留元数据，
-        // 避免某一节点返回 `UnknownIcon` / `UnknownImage` 后污染保留树并导致回退旧注册表时命中旧版本号而渲染脏数据。
+        // Phase 1（纯只读解析与校验）：在全部图标与图像均校验通过前不修改任何 `RetainedLayout` 节点元数据，
+        // 保持内部保留树强异常安全（无部分写入），防止后续节点返回 `UnknownIcon` / `UnknownImage` 时留下半提交脏状态。
         let mut pending_icon_updates: Vec<(TaffyNodeId, ResolvedIconEntry)> = Vec::new();
         if icons_changed && !self.icon_nodes.is_empty() {
             let mut icon_list: Vec<TaffyNodeId> = self.icon_nodes.iter().copied().collect();
@@ -1567,3 +1567,7 @@ pub(super) fn invalidate(
         current = tree.parent(node);
     }
 }
+
+#[cfg(test)]
+#[path = "retained_registry_tests.rs"]
+mod registry_tests;

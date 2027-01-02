@@ -1217,3 +1217,182 @@ fn minified_pixelated_image_reads_crisp_mip0_while_trilinear_averages_checkerboa
     device.destroy_texture(target_tex);
     assert_eq!(device.live_resource_counts(), baseline);
 }
+
+#[test]
+fn select_icon_raster_side_absorbs_rotation_ulp_without_bucket_jump() {
+    assert_eq!(super::select_icon_raster_side(16.0, true), Some(16.0));
+    assert_eq!(super::select_icon_raster_side(16.000_002, true), Some(16.0));
+    assert_eq!(super::select_icon_raster_side(16.05, true), Some(23.0));
+    assert_eq!(
+        super::select_icon_raster_side(256.000_004, true),
+        Some(256.0)
+    );
+    assert_eq!(super::select_icon_raster_side(256.5, true), None);
+}
+
+#[test]
+fn failed_frame_image_upload_rolls_back_cache_so_next_frame_generates_intact_mips() {
+    use zenui_asset::{ImageAsset, ImageInfo, ImageRegistry};
+    use zenui_presentation::{
+        Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement,
+        SnapshotNode, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
+    };
+
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
+        return;
+    };
+    let baseline = device.live_resource_counts();
+    let max_dim = device.capabilities().max_texture_dimension_2d;
+    let Some(oversized_w) = max_dim.checked_add(1).filter(|&w| w <= u32::from(u16::MAX)) else {
+        // 适配器 2D 纹理上限达到 u16::MAX 时无法经 ImageInfo 构造超限图像。
+        return;
+    };
+
+    let mut checker_px = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let off = (y * 16 + x) * 4;
+            if (x + y) % 2 == 0 {
+                checker_px[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                checker_px[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+    }
+    let checker = ImageAsset::from_pixels(ImageInfo::new(16, 16).expect("info"), checker_px)
+        .expect("checker asset");
+    let oversized = ImageAsset::from_pixels(
+        ImageInfo::new(oversized_w, 1).expect("oversized info"),
+        vec![255u8; (oversized_w as usize) * 4],
+    )
+    .expect("oversized asset");
+    let env = crate::scene::SceneEnv::default().with_images(
+        ImageRegistry::new()
+            .with("checker", checker)
+            .with("too-wide", oversized),
+    );
+
+    let css = r#"
+        [data-k="root"] { position: relative; width: 32px; height: 16px; background-color: #000000; }
+        [data-k="tri"] { position: absolute; left: 4px; top: 4px; width: 4px; height: 4px; object-fit: fill; image-rendering: auto; }
+        [data-k="bad"] { position: absolute; left: 12px; top: 4px; width: 4px; height: 4px; object-fit: fill; }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("parse css");
+    let sref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern css"));
+    let mut compose = ComposeInput::new();
+    compose.push_scope(sref);
+    let styles = Compose::run(compose).expect("compose");
+    let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
+    let attr =
+        |k: &'static str, v: &'static str| SnapshotAttr::new(k, SnapshotValue::static_text(v));
+    let make_scene = |include_bad: bool, rev: u64| {
+        let mut children = vec![SnapshotNode::Element(
+            SnapshotElement::new(
+                nid(2),
+                "image",
+                vec![attr("name", "checker"), attr("data-k", "tri")],
+                None,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            )
+            .with_style_set(styles),
+        )];
+        if include_bad {
+            children.push(SnapshotNode::Element(
+                SnapshotElement::new(
+                    nid(3),
+                    "image",
+                    vec![attr("name", "too-wide"), attr("data-k", "bad")],
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(styles),
+            ));
+        }
+        let root = SnapshotElement::new(
+            nid(1),
+            "view",
+            vec![attr("data-k", "root")],
+            None,
+            SnapshotSemantics::default(),
+            children,
+        )
+        .with_style_set(styles);
+        let snap = PresentationSnapshot::new(
+            vec![SnapshotNode::Element(root)],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            rev,
+        );
+        let vp = crate::layout::geometry::Viewport::new(32.0, 16.0, 1.0).expect("vp");
+        crate::scene::Scene::build_with(&snap, vp, &env, &crate::scene::InteractionPaths::default())
+            .expect("scene")
+    };
+
+    let scene_fail = make_scene(true, 1);
+    let scene_ok = make_scene(false, 2);
+
+    let target_tex = device
+        .create_texture(&TextureDescriptor::d2(
+            Some("failed frame mip rollback target"),
+            32,
+            16,
+            TextureFormat::Bgra8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("target tex");
+    let target_view = device
+        .create_texture_view(target_tex, &TextureViewDescriptor::default())
+        .expect("target view");
+    let mut renderer = super::super::GpuRenderer::from_backend_device(
+        device.clone(),
+        super::super::RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 32, 16).expect("cfg"),
+    );
+
+    // Frame 1：先上传 checker（含未提交 mip_downsample 命令）再命中 too-wide 的 ImageTooLarge 错误，
+    // 必须原子回滚 checker 缓存项而非滞留未生成 mip 的纹理。
+    let err = renderer
+        .render_to_view(&scene_fail, target_view)
+        .expect_err("oversized second image must fail frame 1");
+    assert!(
+        matches!(err, crate::gpu::RenderError::ImageTooLarge { .. }),
+        "expected ImageTooLarge, got {err:?}"
+    );
+    assert_eq!(
+        renderer.image_texture_stats().resident(),
+        0,
+        "failed frame must roll back unsubmitted image uploads from cache"
+    );
+
+    // Frame 2：仅渲染 checker（4×4 缩小盒），必须重新上传并完整执行 mip_downsample 产出均色黄 BGRA (0, ≈128, ≈128, 255)。
+    renderer
+        .render_to_view(&scene_ok, target_view)
+        .expect("frame 2 without oversized image must succeed");
+    assert_eq!(renderer.image_texture_stats().resident(), 1);
+    let rb = device
+        .readback_texture(target_tex, Extent3d::d2(32, 16), TextureFormat::Bgra8Unorm)
+        .expect("readback");
+    for y in 5..7u32 {
+        for x in 5..7u32 {
+            let p = rb.pixel_4(x, y).expect("px");
+            assert!(
+                p[0] < 10
+                    && (i32::from(p[1]) - 128).abs() <= 8
+                    && (i32::from(p[2]) - 128).abs() <= 8
+                    && p[3] == 255,
+                "frame 2 after failed frame must sample intact mip chain at ({x},{y}), got BGRA {p:?}"
+            );
+        }
+    }
+
+    drop(renderer);
+    device.destroy_texture_view(target_view);
+    device.destroy_texture(target_tex);
+    assert_eq!(device.live_resource_counts(), baseline);
+}

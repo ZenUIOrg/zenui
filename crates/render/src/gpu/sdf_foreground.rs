@@ -2,7 +2,7 @@
 //!
 //! 严格按 `paint::paint_item`（CSS 2.2 Appendix E）的精确绘制顺序发射 `QuadInstance`、`ImageInstance` 与 `SpriteInstance`：
 //! 1. 原生 `<checkbox checked />` 指示块；
-//! 2. 单色矢量图标（支持 `animate-spin` 任意角度旋转与 `rtl:-scale-x-100` 水平镜像，图集按未旋转物理尺寸缓存一次）；
+//! 2. 矢量图标（Lane 1 `MaskR8` 单色与 Lane 2 `ColorRgba8` 多色/双色调/半透明，支持 `animate-spin` 任意角度旋转与 `rtl:-scale-x-100` 水平镜像，图集按未旋转物理尺寸分桶缓存）；
 //! 3. 2D 图像叶节点（支持 `object-fit`、圆形四角精确解析圆角裁剪、`image-rendering` 与占位框）；
 //! 4. 元素自身 `overflow` 内边距盒裁剪（纯矩形直接收窄 `text_clip_phys`；圆形圆角当全部前景严格包含于圆角内时零裁剪降级）；
 //! 5. 选区高亮（经 `paint::disjoint_rect_union` 不相交分解）与 IME `PreeditUnderline`；
@@ -156,7 +156,7 @@ fn try_build_element_sdf_foreground_inner(
     ];
 
     // 旋转/斜切/镜像变换支持两类纯前景内联降级：
-    // 1. 纯单色矢量图标叶节点（覆盖 `animate-spin` 与 `rtl:-scale-x-100`）；
+    // 1. 矢量图标叶节点（Lane 1 `MaskR8` 单色与 Lane 2 `ColorRgba8` 多色，覆盖 `animate-spin` 与 `rtl:-scale-x-100`）；
     // 2. 纯单色矢量文本叶节点（经公有领域 `Slug` GPU 二次贝塞尔曲线管线内联绘制）。
     if !is_axis_aligned_positive {
         if element.checkbox_native_indicator

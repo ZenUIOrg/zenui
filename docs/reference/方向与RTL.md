@@ -102,7 +102,7 @@ assert_eq!(
 
 ## 方向性图标
 
-方向性图标由元数据标记 `IconFlags::RTL_MIRROR`（涵盖 `zenui::icons::*` 中全部方向性箭头、翻页、外链、登录/登出、侧栏等字形，以及 `icon_svg!`/`icon_file!` 显式声明 `rtl_mirror = true` 的自定义图标）。场景与渲染管线共享单源判定 `should_auto_mirror_icon`：在元素有效方向为 `Direction::Rtl`、世界变换行列式 `world_matrix_det > 0.0` 且未设置 `mirror={false}` 时自动沿元素水平中心镜像，不改变布局、测量或文本 run；需要保持物理朝向的图标（如固定物理侧浮层箭头）声明 `mirror={false}` 即可显式关闭。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
+方向性图标由元数据标记 `IconFlags::RTL_MIRROR`（涵盖 `zenui::icons::*` 中全部方向性箭头、翻页、外链、登录/登出、侧栏等字形，以及 `icon_svg!`/`icon_file!` 显式声明 `rtl_mirror = true` 的自定义图标）。场景与渲染管线共享单源判定 `should_auto_mirror_icon`：在元素有效方向为 `Direction::Rtl`、世界变换行列式 `world_matrix_det > 0.0`、自身局部变换为单位阵或 `transform-origin` 为默认中心且未设置 `mirror={false}` 时自动沿元素水平中心镜像，不改变布局、测量或文本 run；需要保持物理朝向的图标（如固定物理侧浮层箭头）声明 `mirror={false}` 即可显式关闭。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
 
 ## 验收
 
@@ -116,7 +116,7 @@ assert_eq!(
 - `crates/zenui/tests/ui/tree.rs`：`TreeOptions::direction(Rtl)` 交换左右键的展开/收起语义。
 - `crates/zenui/tests/ui/navigation/`、`selection_controls.rs` 与 `slider.rs`：tabs/segmented/toolbar/menu/radio/slider 的方向键矩阵与管理顺序。
 - `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。
-- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印全部图标在两种方向下的放置与 `rtl_flipped` 翻转状态；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
+- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印代表性 Lucide 图标与自定义 `app-mark` 在两种方向下的放置与 `rtl_mirror` 镜像状态；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
 
 ```sh,run
 cargo test -p zenui-render --test scene --locked

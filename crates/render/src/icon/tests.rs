@@ -48,6 +48,7 @@ fn compiled_lucide_glyphs_have_valid_q88_bytecode_and_rtl_flags() {
     assert!(zenui_icons_lucide::CHEVRON_RIGHT.is_rtl_mirror());
     assert!(zenui_icons_lucide::PANEL_LEFT.is_rtl_mirror());
     assert!(!zenui_icons_lucide::CHECK.is_rtl_mirror());
+    assert!(!zenui_icons_lucide::SEARCH.is_rtl_mirror());
     assert_eq!(
         zenui_icons_lucide::LOADER_2.bytecode(),
         zenui_icons_lucide::LOADER_CIRCLE.bytecode(),
@@ -61,6 +62,32 @@ fn compiled_lucide_glyphs_have_valid_q88_bytecode_and_rtl_flags() {
         1.0,
         true
     ));
+    assert!(
+        !should_auto_mirror_icon(IconFlags::NONE, Direction::Rtl, false, true, 1.0, true),
+        "non-directional icon must never auto-mirror in RTL"
+    );
+    assert!(
+        !should_auto_mirror_icon(
+            zenui_icons_lucide::CHECK.flags(),
+            Direction::Rtl,
+            false,
+            true,
+            1.0,
+            true
+        ),
+        "CHECK must not auto-mirror in RTL"
+    );
+    assert!(
+        !should_auto_mirror_icon(
+            zenui_icons_lucide::SEARCH.flags(),
+            Direction::Rtl,
+            false,
+            true,
+            1.0,
+            true
+        ),
+        "SEARCH must not auto-mirror in RTL"
+    );
     assert!(!should_auto_mirror_icon(
         IconFlags::RTL_MIRROR,
         Direction::Rtl,

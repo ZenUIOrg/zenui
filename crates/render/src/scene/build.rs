@@ -427,8 +427,9 @@ const fn cursor_intrinsic(intrinsic: Intrinsic) -> zenui_style::vocabulary::Intr
 /// 把拼写错误留到构建期；`invalid` 时仍尽量解析资产以便用固有尺寸占位，
 /// 但未知选择器不会反过来让整棵场景构建失败。
 ///
-/// `name` 与 `handle` 互斥：前者按注册表名称选择，后者按 Copy 内容身份选择。
-/// `handle` 只能是十进制 `u64`；两种选择器同时出现或数值无法解析是输入错误，
+/// `name` 与 `handle` 互斥：前者按注册表名称选择，后者优先读取类型化
+/// `SnapshotValue::Image(ImageHandle)`（同时兼容旧版十进制 `u64` 文本内容身份）；
+/// 两种选择器同时出现、值类型不合法或十进制数值无法解析均为输入错误，
 /// 即使处在 `invalid` 状态也显式报告。
 pub(super) fn resolve_image(
     element: &SnapshotElement,

@@ -388,7 +388,25 @@ impl GpuRenderer {
 
     /// 释放输出 Pass、光学材质、外部表面、图像 Mipmap 与 Early-Z 管线在上一帧退役的临时绑定组与缓冲（提交完成或帧切换时调用）。
     pub fn clear_post_ephemeral_bgs(&mut self) {
-        self.images.clear_ephemeral_mip_resources();
+        self.images.commit_submitted_uploads();
+        if let Some(op) = self.output_pass.as_mut() {
+            op.clear_ephemeral_bgs();
+        }
+        #[cfg(feature = "optical-material")]
+        if let Some(om) = self.optical_material.as_mut() {
+            om.clear_ephemeral_bgs();
+        }
+        if let Some(ext) = self.external_surfaces.as_mut() {
+            ext.clear_ephemeral_bgs();
+        }
+        if let Some(ez) = self.early_z.as_mut() {
+            ez.clear_ephemeral_bgs();
+        }
+    }
+
+    /// 录制或提交失败时撤销本帧未提交的新上传图像纹理并清理所有瞬态绑定组，避免未执行 Mipmap 的纹理滞留缓存。
+    pub fn rollback_unsubmitted_frame(&mut self) {
+        self.images.rollback_unsubmitted_uploads();
         if let Some(op) = self.output_pass.as_mut() {
             op.clear_ephemeral_bgs();
         }
@@ -974,17 +992,23 @@ impl GpuRenderer {
         let stats = match self.render_prepared_with_recorder(scene, paint, target, &mut rec) {
             Ok(stats) => stats,
             Err(err) => {
-                self.clear_post_ephemeral_bgs();
+                self.rollback_unsubmitted_frame();
                 return Err(err);
             }
         };
         let cmd = self.backend.finish_recorder(rec);
-        let submit = self.backend.submit(cmd);
-        self.clear_post_ephemeral_bgs();
-        submit.map_err(|error| RenderError::Render {
-            message: error.to_string(),
-        })?;
-        Ok(stats)
+        match self.backend.submit(cmd) {
+            Ok(()) => {
+                self.clear_post_ephemeral_bgs();
+                Ok(stats)
+            }
+            Err(error) => {
+                self.rollback_unsubmitted_frame();
+                Err(RenderError::Render {
+                    message: error.to_string(),
+                })
+            }
+        }
     }
 
     /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 用保留绘制记录编码完整帧。

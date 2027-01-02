@@ -698,6 +698,7 @@ impl Host {
                     ) {
                     Ok(s) => s,
                     Err(error) => {
+                        self.renderer.rollback_unsubmitted_frame();
                         window.persistent_target.invalidate();
                         if reconfigured {
                             return Err(HostError::Render(error));
@@ -770,6 +771,7 @@ impl Host {
                     frame_view,
                     &mut rec,
                 ) {
+                    self.renderer.rollback_unsubmitted_frame();
                     if reconfigured {
                         return Err(HostError::Render(error));
                     }
@@ -779,7 +781,11 @@ impl Host {
                 (None, PresentAction::DirectFull)
             };
             let submit_result = self.device.submit(self.device.finish_recorder(rec));
-            self.renderer.clear_post_ephemeral_bgs();
+            if submit_result.is_ok() {
+                self.renderer.clear_post_ephemeral_bgs();
+            } else {
+                self.renderer.rollback_unsubmitted_frame();
+            }
             if let Err(error) = submit_result {
                 if matches!(error, GpuError::DeviceLost { .. }) {
                     window.persistent_target.invalidate();

@@ -24,7 +24,7 @@ cargo run -p zenui-gallery --locked --bin zenui-gallery -- --high-contrast
 
 | 分组 | 页面 | 覆盖 |
 | --- | --- | --- |
-| Foundations | `icons` | 全部 1,594 个规范 + 209 个别名钉住官方 `lucide-react@0.511.0` 矢量图标（经可选 `zenui-icons-lucide-catalog` 枚举）与编译期 `icon_svg!` 自定义字形（`app-mark`）；提供实时搜索、分类筛选、16/20/24/32px 尺寸与 1.5/2.0/2.5 描边切换、全局 `:dir(rtl)` 联动自动镜像，以及右侧检查器内的实时 **"In shadcn::Button"** 联动预览 |
+| Foundations | `icons` | 默认展示 93 个精选高频图标，并经可选 `zenui-icons-lucide-catalog` 对全部 1,594 个规范 + 209 个官方别名 `lucide-react@0.511.0` 矢量图标实时搜索/筛选动态挂载（单次网格上限 120 项并在摘要精确报告已显示/总匹配数），附带编译期 `icon_svg!` 自定义字形（`app-mark`）；提供分类筛选、16/20/24/32px 尺寸与 1.5/2.0/2.5 描边切换、全局 `:dir(rtl)` 联动自动镜像，以及右侧检查器内的实时 **"In shadcn::Button"** 联动预览 |
 | Components | `alert` | `zenui::shadcn::Alert`（Default / Destructive 切换、前导图标双列自动网格、`AlertAction` 尾侧留白与 `role="alert"` 实时区域） |
 | Components | `aspect-ratio` | `zenui::shadcn::AspectRatio`（`16/9`、`4/3`、`1/1`、`21/9` 实时切换、`--ratio` 驱动 `aspect-(--ratio)` 几何与静态网格对比） |
 | Components | `avatar` | `zenui::shadcn::Avatar` 6 部件家族（`Sm`/`Default`/`Lg` 切换、`Idle`/`Loading`/`Loaded`/`Error` 响应式四态、`AvatarBadge` 与 `AvatarGroup`/`AvatarGroupCount`） |

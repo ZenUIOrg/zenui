@@ -896,7 +896,8 @@ fn versioned_icon_and_image_registries_patch_across_refresh_and_delta_paths() {
         "topology fast-diff must refresh icons_version"
     );
 
-    // 5. Entrypoint 4 (`try_apply_with_index`): 全局 `reduced_motion` 变化 + 非拓扑 delta 触发索引兜底路径，同时替换图标与图像注册表！
+    // 5. 全局 `reduced_motion` 变化 + 非拓扑 delta 触发索引回退路径，同时替换图标与图像注册表！
+    // （`!global_changed` 的纯非拓扑 `try_apply_with_index` 分支另在 `retained_registry_tests.rs` 直接单元测试覆盖。）
     let snap4 = snapshot(
         4,
         vec![view(vec![
@@ -1048,7 +1049,8 @@ fn refresh_registry_nodes_is_atomic_when_a_later_node_fails_resolution() {
         Some(img_a.handle())
     );
 
-    // 图标注册表半失败：first 替换为 mark_b，但 second 缺失 -> 必须返回 Err 且不得污染 first！
+    // 公开 `SceneCache` 在半失败注册表刷新返回 `Err` 后可干净恢复到原 `env_ok`
+    // （同一活体 `RetainedLayout` 零部分写入不变量另在 `retained_registry_tests.rs` 直接断言）。
     let env_bad_icon = env_ok
         .clone()
         .with_icons(IconRegistry::new().with("first", mark_b));
@@ -1138,4 +1140,43 @@ fn incremental_emit_matches_full_emit_own_transform_identity_for_rtl_rotate_zero
         inc_icon, full_icon,
         "incremental emit IconElement (including own_transform_identity) must match full emit bit-for-bit"
     );
+}
+
+#[test]
+fn non_directional_icons_stay_unmirrored_in_rtl_scene_even_with_mirror_true() {
+    use zenui::prelude::*;
+    use zenui_asset::IconFlags;
+    use zenui_style::Direction;
+
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view class="flex flex-row gap-2">
+                <icon glyph={zenui_icons_lucide::CHECK} label="check-auto" class="size-6" />
+                <icon glyph={zenui_icons_lucide::SEARCH} mirror={true} label="search-true" class="size-6" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let check_id = snap.find_label("check-auto").expect("check").id();
+    let search_id = snap.find_label("search-true").expect("search").id();
+    let vp = Viewport::new(200.0, 120.0, 1.0).expect("vp");
+    let rtl_env = SceneEnv::default().with_direction(Direction::Rtl);
+    let sc = Scene::build_with(&snap, vp, &rtl_env, &InteractionPaths::default()).expect("scene");
+    let check_icon = sc.node(check_id).expect("check node").icon().expect("icon");
+    let search_icon = sc
+        .node(search_id)
+        .expect("search node")
+        .icon()
+        .expect("icon");
+    assert!(
+        !check_icon.flags().contains(IconFlags::RTL_MIRROR),
+        "CHECK must not carry RTL_MIRROR flag"
+    );
+    assert!(
+        !search_icon.flags().contains(IconFlags::RTL_MIRROR),
+        "SEARCH must not carry RTL_MIRROR flag even when mirror={{true}} is passed"
+    );
+    assert!(!search_icon.mirror_opt_out());
 }

@@ -830,6 +830,9 @@ const ICON_HALF_OCTAVE_BUCKETS: [f32; 9] =
     [16.0, 23.0, 32.0, 45.0, 64.0, 91.0, 128.0, 181.0, 256.0];
 
 /// 按静态（1/4 px 量化）或动效（半倍频程分桶）策略计算图标光栅化物理边长 `B`；超过 256 px 回退 Lane 3。
+///
+/// 动效分桶允许 `1e-3 px` 容差，消除纯旋转 `cos²θ + sin²θ` 的 1-ULP 舍入将精确桶边长（如 `16.000002`）
+/// 误抬至下一半倍频程档位（如 `23.0`）导致的无谓图集抖动。
 #[inline]
 fn select_icon_raster_side(exact_phys_side: f32, animated_scale: bool) -> Option<f32> {
     if !(exact_phys_side.is_finite() && exact_phys_side > 0.0) {
@@ -838,7 +841,7 @@ fn select_icon_raster_side(exact_phys_side: f32, animated_scale: bool) -> Option
     if animated_scale {
         ICON_HALF_OCTAVE_BUCKETS
             .into_iter()
-            .find(|&bucket| bucket >= exact_phys_side)
+            .find(|&bucket| bucket + 1e-3 >= exact_phys_side)
     } else {
         let quantized = (exact_phys_side * 4.0).round().max(1.0) / 4.0;
         (quantized <= 256.0).then_some(quantized)
@@ -965,17 +968,17 @@ pub(super) fn emit_icon_sprite(
             [a / phys_s, b / phys_s]
         };
         let uy = [c / phys_s, d / phys_s];
-        let lx0 = (f32::from(ar.bearing_x) - 1.0) * scale_ratio;
-        let ly0 = (f32::from(ar.bearing_y) - 1.0) * scale_ratio;
-        let ew = (f32::from(ar.w) + 2.0) * scale_ratio;
-        let eh = (f32::from(ar.h) + 2.0) * scale_ratio;
+        let lx0 = (f32::from(ar.bearing_x) - 0.5) * scale_ratio;
+        let ly0 = (f32::from(ar.bearing_y) - 0.5) * scale_ratio;
+        let ew = (f32::from(ar.w) + 1.0) * scale_ratio;
+        let eh = (f32::from(ar.h) + 1.0) * scale_ratio;
         let ox = p_orig_x + lx0 * ux[0] + ly0 * uy[0];
         let oy = p_orig_y + lx0 * ux[1] + ly0 * uy[1];
         (
             [ox, oy],
             [ew * ux[0], ew * ux[1]],
             [eh * uy[0], eh * uy[1]],
-            ar.uv_padded(),
+            ar.uv_padded_center(),
             1.0_f32,
         )
     };
@@ -1069,6 +1072,8 @@ pub(super) struct ImageTextureCache {
     mip_gen: Option<MipDownsampleState>,
     images: HashMap<u64, CachedImageTexture>,
     seen_images: HashSet<u64>,
+    /// 本帧已插入缓存但对应命令录制器尚未提交至 GPU 队列的新上传图像 ID（供失败路径原子回滚）。
+    frame_uploaded_ids: Vec<u64>,
     frame_seq: u64,
     uploads: u64,
 }
@@ -1080,12 +1085,28 @@ impl ImageTextureCache {
             mip_gen: None,
             images: HashMap::new(),
             seen_images: HashSet::new(),
+            frame_uploaded_ids: Vec::new(),
             frame_seq: 0,
             uploads: 0,
         }
     }
 
-    /// 帧提交完成后释放本帧 GPU Mipmap 生成过程中暂挂的临时绑定组、单层视图与旧暂存目标。
+    /// 帧提交完成后确认本帧新上传图像已落地 GPU，并释放 Mipmap 生成过程中暂挂的瞬态视图与绑定组。
+    pub(super) fn commit_submitted_uploads(&mut self) {
+        self.frame_uploaded_ids.clear();
+        self.clear_ephemeral_mip_resources();
+    }
+
+    /// 帧编码或提交失败时原子回滚尚未提交的新上传图像，避免未执行 `mip_downsample` 的纹理滞留缓存污染后续帧。
+    pub(super) fn rollback_unsubmitted_uploads(&mut self) {
+        // 先释放可能引用待删除纹理子层视图的瞬态绑定组与单层视图，再销毁父纹理。
+        self.clear_ephemeral_mip_resources();
+        for id in self.frame_uploaded_ids.drain(..) {
+            self.images.remove(&id);
+        }
+    }
+
+    /// 释放本帧 GPU Mipmap 生成过程中暂挂的临时绑定组、单层视图与旧暂存目标。
     pub(super) fn clear_ephemeral_mip_resources(&mut self) {
         if let Some(mip) = self.mip_gen.as_mut() {
             mip.clear_ephemeral();
@@ -1233,6 +1254,7 @@ impl ImageTextureCache {
         }
         self.frame_seq = self.frame_seq.saturating_add(1);
         let cur_seq = self.frame_seq;
+        let rollback_floor = self.frame_uploaded_ids.len();
         for &item_idx in frame.display_list.image_item_indices.iter() {
             let item = &frame.display_list.items[item_idx as usize];
             let crate::scene::DisplayPayload::Element { element, .. } = &item.payload else {
@@ -1251,7 +1273,21 @@ impl ImageTextureCache {
             if !self.seen_images.insert(handle.id()) {
                 continue;
             }
-            self.ensure_image_uploaded(backend, linear_sampler, handle, asset, cur_seq, recorder)?;
+            if let Err(err) = self.ensure_image_uploaded(
+                backend,
+                linear_sampler,
+                handle,
+                asset,
+                cur_seq,
+                recorder,
+            ) {
+                // 同帧后续图像失败时立即撤销本帧已写入缓存但未提交 GPU 的新上传纹理，防止未生成 mip 的纹理污染后续帧。
+                self.clear_ephemeral_mip_resources();
+                for id in self.frame_uploaded_ids.drain(rollback_floor..) {
+                    self.images.remove(&id);
+                }
+                return Err(err);
+            }
         }
         self.evict_stale(cur_seq);
         Ok(())
@@ -1363,6 +1399,7 @@ impl ImageTextureCache {
                 linear_sampler,
                 recorder,
             ) {
+                mip_gen.clear_ephemeral();
                 backend.destroy_texture(texture);
                 return Err(error);
             }
@@ -1371,6 +1408,7 @@ impl ImageTextureCache {
         {
             Ok(v) => v,
             Err(error) => {
+                self.clear_ephemeral_mip_resources();
                 backend.destroy_texture(texture);
                 return Err(RenderError::Render {
                     message: error.to_string(),
@@ -1390,6 +1428,7 @@ impl ImageTextureCache {
         let ext_handle = match backend.register_external_texture_view(ext_desc, view_id) {
             Ok(h) => h,
             Err(error) => {
+                self.clear_ephemeral_mip_resources();
                 backend.destroy_texture_view(view_id);
                 backend.destroy_texture(texture);
                 return Err(RenderError::Render {
@@ -1417,6 +1456,7 @@ impl ImageTextureCache {
                 bind_group: None,
             },
         );
+        self.frame_uploaded_ids.push(handle.id());
         self.uploads += 1;
         Ok(())
     }

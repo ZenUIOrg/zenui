@@ -10,10 +10,10 @@ use zenui::ui::behavior::announce::Announcer;
 
 use crate::pages::{
     AlertPage, AspectRatioPage, AvatarPage, BadgePage, ButtonGroupPage, ButtonPage, CardPage,
-    CheckboxPage, EmptyPage, FieldPage, IconsPage, InputGroupPage, InputPage, ItemPage, KbdPage,
-    LabelPage, MarkerPage, NativeSelectPage, Page, PageSection, ProgressPage, RadioGroupPage,
-    SeparatorPage, SkeletonPage, SliderPage, SpinnerPage, SwitchPage, TextareaPage,
-    ToggleGroupPage, TogglePage,
+    CheckboxPage, EmptyPage, FieldPage, IconCatalogStore, IconFilter, IconsPage, InputGroupPage,
+    InputPage, ItemPage, KbdPage, LabelPage, MarkerPage, NativeSelectPage, Page, PageSection,
+    ProgressPage, RadioGroupPage, SeparatorPage, SkeletonPage, SliderPage, SpinnerPage, SwitchPage,
+    TextareaPage, ToggleGroupPage, TogglePage, new_icon_catalog_store,
 };
 
 /// 可见 gallery 的窗口目录键。
@@ -102,14 +102,17 @@ pub fn open_gallery_window_with(
     runtime: &mut Runtime,
     options: GalleryLaunchOptions,
 ) -> Result<WindowCtx, WindowError> {
+    let icon_catalog = new_icon_catalog_store();
     runtime.declare_windows(move |catalog| {
+        let icon_catalog = icon_catalog.clone();
         catalog.window(
             WindowSpec::new(GALLERY_WINDOW)
                 .primary()
                 .titled("ZenUI Gallery")
                 .sized(1280, 840),
             move |window| {
-                view! { <GalleryApp window={window} options={options} /> }
+                let icon_catalog = icon_catalog.clone();
+                view! { <GalleryShell window={window} options={options} icon_catalog={icon_catalog} /> }
             },
         )?;
         Ok(())
@@ -123,10 +126,22 @@ pub fn GalleryApp(
     window: WindowCtx,
     #[optional] options: GalleryLaunchOptions,
 ) -> MountResult<MountPlan> {
+    let icon_catalog = new_icon_catalog_store();
+    view! { <GalleryShell window={window} options={options} icon_catalog={icon_catalog} /> }
+}
+
+#[component]
+fn GalleryShell(
+    window: WindowCtx,
+    options: GalleryLaunchOptions,
+    icon_catalog: IconCatalogStore,
+) -> MountResult<MountPlan> {
     let cx = mount_cx()?;
     let announcer = Announcer::with_delay(cx.clock()?, Duration::from_millis(50));
 
     let page = signal(options.initial_page);
+    let icon_query = signal(String::new());
+    let icon_filter = signal(IconFilter::All);
     let rtl = signal(options.initial_rtl);
     let text_scale = signal(TextScale::Pct100);
     let dark = memo(move || {
@@ -186,6 +201,21 @@ pub fn GalleryApp(
             Appearance::Light
         });
     };
+
+    let icons_page_slot = zenui::view::ChildrenFactory::from({
+        let icon_catalog = icon_catalog.clone();
+        move || {
+            let store = icon_catalog.clone();
+            Ok(MountPlan::new(vec![zenui::view::show(
+                is_icons,
+                move || {
+                    let store = store.clone();
+                    view! { <IconsPage store={store} query={icon_query} filter={icon_filter} /> }
+                },
+                None,
+            )]))
+        }
+    });
 
     view! {
         <view
@@ -305,9 +335,7 @@ pub fn GalleryApp(
                 </view>
 
                 <view class="flex-1 min-h-0 p-5 overflow-hidden bg-transparent">
-                    <Show when={is_icons}>
-                        <IconsPage />
-                    </Show>
+                    {icons_page_slot}
                     <Show when={is_alert}>
                         <AlertPage />
                     </Show>
@@ -455,6 +483,34 @@ mod tests {
             icon_elements > 50,
             "gallery icons page renders featured Lucide icons + custom icon_svg! + button previews, got {icon_elements}"
         );
+
+        // 搜索不在初始精选表中的规范图标（`a-arrow-down`）与官方别名（`loader-2`），确认卡片真实挂载且摘要计数严格一致。
+        runtime
+            .input("Filter icons", "a-arrow-down")
+            .expect("search non-featured canonical icon");
+        let searched = runtime.presentation_of(window).expect("searched snapshot");
+        assert!(
+            searched.find_label("a-arrow-down").is_some(),
+            "searching a non-featured canonical icon must mount its card in the grid"
+        );
+        assert!(
+            runtime
+                .texts()
+                .iter()
+                .any(|text| text.starts_with("Showing 1 of 1 matching Lucide icons")),
+            "summary counter must match mounted card count"
+        );
+        runtime
+            .input("Filter icons", "loader-2")
+            .expect("search alias icon");
+        let alias_searched = runtime.presentation_of(window).expect("alias snapshot");
+        assert!(
+            alias_searched.find_label("loader-2").is_some(),
+            "searching an official alias must mount its card in the grid"
+        );
+        runtime
+            .click_label("Clear search")
+            .expect("clear icon search");
 
         // 切换到 shadcn Core 筛选，过滤掉非核心图标。
         runtime

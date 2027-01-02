@@ -124,10 +124,22 @@ pub(crate) fn expand_icon_file(input: TokenStream) -> syn::Result<TokenStream> {
             "`icon_file!` expects a non-empty relative SVG file path",
         ));
     }
-    if std::path::Path::new(&rel_path).is_absolute() {
+    let path = std::path::Path::new(&rel_path);
+    let is_rooted_or_prefixed = rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || rel_path.as_bytes().get(1) == Some(&b':')
+        || path.is_absolute()
+        || path.has_root()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::Prefix(_) | std::path::Component::RootDir
+            )
+        });
+    if is_rooted_or_prefixed {
         return Err(syn::Error::new(
             parsed.literal.span(),
-            "`icon_file!` expects a relative SVG file path, not an absolute path",
+            "`icon_file!` expects a relative SVG file path, not an absolute or rooted path",
         ));
     }
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| {
@@ -158,6 +170,7 @@ pub(crate) fn expand_icon_file(input: TokenStream) -> syn::Result<TokenStream> {
     Ok(emit_icon_glyph(&parsed.root, &compiled, Some(abs_str)))
 }
 
+#[derive(Debug)]
 struct CompiledSvgIcon {
     content_hash: u64,
     bytecode: Vec<u8>,
@@ -462,6 +475,8 @@ fn apply_node_style(
         "filter",
         "display",
         "visibility",
+        "vector-effect",
+        "paint-order",
     ] {
         if node.attribute(unsupported).is_some() {
             return Err(syn::Error::new(
@@ -839,9 +854,21 @@ fn element_to_path_elements(
                 } else {
                     out.push(PathEl::LineTo(Point::new(px, py)));
                 }
+                if out.len() > max_ops {
+                    return Err(syn::Error::new(
+                        span,
+                        format!("SVG icon exceeds maximum path op budget ({MAX_ICON_PATH_OPS})"),
+                    ));
+                }
             }
             if tag == "polygon" && !out.is_empty() {
                 out.push(PathEl::ClosePath);
+                if out.len() > max_ops {
+                    return Err(syn::Error::new(
+                        span,
+                        format!("SVG icon exceeds maximum path op budget ({MAX_ICON_PATH_OPS})"),
+                    ));
+                }
             }
             Ok(out)
         }
@@ -1076,6 +1103,12 @@ fn parse_d_to_path_els(
                 ));
             }
         }
+        if out.len() > max_ops {
+            return Err(syn::Error::new(
+                span,
+                format!("SVG icon exceeds maximum path op budget ({MAX_ICON_PATH_OPS})"),
+            ));
+        }
     }
     Ok(out)
 }
@@ -1204,203 +1237,5 @@ fn encode_ops(enc: &mut IconBytecodeEncoder, ops: &[PathOp]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compiles_inline_svg_with_viewbox_normalization_duotone_and_miter() {
-        let svg = r##"<svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="square" stroke-linejoin="miter" stroke-miterlimit="10">
-            <rect x="4" y="4" width="40" height="40" fill="#ff0000" fill-opacity="0.5" />
-            <path d="M12 24 L24 36 L36 12" />
-        </svg>"##;
-        let compiled = compile_svg_document(svg, Some("brand-mark"), true, Span::call_site())
-            .expect("valid svg");
-        assert_eq!(compiled.viewbox_w_q256, 6144);
-        assert_eq!(compiled.viewbox_h_q256, 6144);
-        assert_eq!(compiled.default_stroke_q256, 512);
-        assert!(compiled.flags.contains(IconFlags::RTL_MIRROR));
-        assert!(compiled.flags.contains(IconFlags::HAS_FILL));
-        assert!(compiled.flags.contains(IconFlags::HAS_STROKE));
-        assert!(compiled.flags.contains(IconFlags::DUOTONE));
-        assert!(compiled.flags.contains(IconFlags::MULTICOLOR));
-        assert!(compiled.flags.contains(IconFlags::HAS_MITER));
-        assert!(compiled.flags.contains(IconFlags::HAS_SQUARE_CAP));
-        assert_eq!(compiled.bounds_q256, [512, 512, 5632, 5632]);
-    }
-
-    #[test]
-    fn rejects_unsupported_svg_elements_and_missing_viewbox() {
-        let err = compile_svg_document(
-            r#"<svg viewBox="0 0 24 24"><script>alert(1)</script></svg>"#,
-            None,
-            false,
-            Span::call_site(),
-        );
-        assert!(err.is_err());
-
-        let err2 = compile_svg_document(
-            r#"<svg><path d="M0 0L10 10" /></svg>"#,
-            None,
-            false,
-            Span::call_site(),
-        );
-        assert!(err2.is_err());
-
-        for bad in [
-            r#"<svg viewBox="0 0 24 24"><path style="fill:red" d="M0 0h10" /></svg>"#,
-            r#"<svg viewBox="0 0 24 24"><path stroke-dasharray="2 2" d="M0 0h10" /></svg>"#,
-            r#"<svg viewBox="0 0 20000 1"><rect width="20000" height="1" /></svg>"#,
-        ] {
-            assert!(
-                compile_svg_document(bad, None, false, Span::call_site()).is_err(),
-                "must fail closed for `{bad}`"
-            );
-        }
-    }
-
-    #[test]
-    fn preserves_separate_layers_for_filled_translucent_and_fill_stroke_elements() {
-        use zenui_asset::{ByteCursor, DecodedIconOp};
-
-        let count_layers = |bytecode: &[u8]| -> usize {
-            let mut cur = ByteCursor::new(bytecode);
-            let mut n = 0;
-            while let Ok(Some(op)) = cur.next_op() {
-                if matches!(op, DecodedIconOp::BeginLayer(_)) {
-                    n += 1;
-                }
-            }
-            n
-        };
-
-        // 1. 两个重叠 evenodd 矩形不得合并为单一图层（否则会挖空中间区域）
-        let evenodd_svg = r#"<svg viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd">
-            <rect x="2" y="2" width="20" height="20" />
-            <rect x="6" y="6" width="12" height="12" />
-        </svg>"#;
-        let eo = compile_svg_document(evenodd_svg, None, false, Span::call_site()).expect("eo");
-        assert_eq!(count_layers(&eo.bytecode), 2);
-        assert!(eo.flags.contains(IconFlags::MULTI_OP));
-
-        // 2. 两个重叠半透明填充元素不得合并（0.5 叠 0.5 应保持独立图层并标记 MULTI_OP）
-        let translucent_svg = r#"<svg viewBox="0 0 24 24">
-            <circle cx="9" cy="12" r="6" fill="currentColor" fill-opacity="0.5" />
-            <circle cx="15" cy="12" r="6" fill="currentColor" fill-opacity="0.5" />
-        </svg>"#;
-        let tr = compile_svg_document(translucent_svg, None, false, Span::call_site()).expect("tr");
-        assert_eq!(count_layers(&tr.bytecode), 2);
-        assert!(tr.flags.contains(IconFlags::MULTI_OP));
-        assert!(tr.flags.contains(IconFlags::DUOTONE));
-
-        // 3. 两个重叠 fill+stroke 元素必须保持独立图层维持画家序
-        let fill_stroke_svg = r##"<svg viewBox="0 0 24 24">
-            <rect x="2" y="2" width="14" height="14" fill="#ff0000" stroke="#0000ff" stroke-width="2" />
-            <rect x="8" y="8" width="14" height="14" fill="#ff0000" stroke="#0000ff" stroke-width="2" />
-        </svg>"##;
-        let fs = compile_svg_document(fill_stroke_svg, None, false, Span::call_site()).expect("fs");
-        assert_eq!(count_layers(&fs.bytecode), 2);
-
-        // 4. 连续不透明纯描边元素仍可安全合并为单层默认无包络字节码
-        let stroke_svg = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M4 12h16" />
-            <path d="M12 4v16" />
-        </svg>"#;
-        let st = compile_svg_document(stroke_svg, None, false, Span::call_site()).expect("st");
-        assert_eq!(
-            count_layers(&st.bytecode),
-            0,
-            "default single stroke omits BeginLayer"
-        );
-    }
-
-    #[test]
-    fn fill_and_stroke_opacity_override_inherited_values_while_group_opacity_multiplies() {
-        use zenui_asset::{ByteCursor, DecodedIconOp};
-
-        let svg = r#"<svg viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.4" opacity="0.5">
-            <g fill-opacity="0.5" stroke="currentColor" stroke-width="2" stroke-opacity="0.5">
-                <path d="M2 2h20v20H2z" fill-opacity="1" stroke-opacity="0.8" />
-            </g>
-        </svg>"#;
-        let compiled = compile_svg_document(svg, None, false, Span::call_site()).expect("opacity");
-        let mut cur = ByteCursor::new(&compiled.bytecode);
-        let mut opacities = None;
-        while let Ok(Some(op)) = cur.next_op() {
-            if let DecodedIconOp::SetOpacity(f, s) = op {
-                opacities = Some((f, s));
-            }
-        }
-        // effective fill = 0.5 * 1.0 = 0.5 -> 128; effective stroke = 0.5 * 0.8 = 0.4 -> 102
-        assert_eq!(opacities, Some((128, 102)));
-    }
-
-    #[test]
-    fn arc_tessellation_normalizes_tolerance_across_viewbox_scales_and_clamps_hairline_stroke() {
-        use zenui_asset::{ByteCursor, DecodedIconOp};
-
-        // 极小与极大 viewBox 的同一圆弧必须产出一致的归一化三次贝塞尔细分段数
-        let small_vb = r#"<svg viewBox="0 0 1 1" fill="none" stroke="currentColor" stroke-width="0.08">
-            <path d="M0.1 0.5 A0.4 0.4 0 1 0 0.9 0.5 A0.4 0.4 0 1 0 0.1 0.5" />
-        </svg>"#;
-        let large_vb = r#"<svg viewBox="0 0 100000 100000" fill="none" stroke="currentColor" stroke-width="8000">
-            <path d="M10000 50000 A40000 40000 0 1 0 90000 50000 A40000 40000 0 1 0 10000 50000" />
-        </svg>"#;
-        let count_cubics = |bytecode: &[u8]| -> usize {
-            let mut cur = ByteCursor::new(bytecode);
-            let mut n = 0;
-            while let Ok(Some(op)) = cur.next_op() {
-                if matches!(op, DecodedIconOp::CubicTo(..)) {
-                    n += 1;
-                }
-            }
-            n
-        };
-        let sm = compile_svg_document(small_vb, None, false, Span::call_site()).expect("small");
-        let lg = compile_svg_document(large_vb, None, false, Span::call_site()).expect("large");
-        let sm_c = count_cubics(&sm.bytecode);
-        let lg_c = count_cubics(&lg.bytecode);
-        assert!(
-            sm_c >= 4,
-            "small viewBox circle arc must subdivide smoothly, got {sm_c}"
-        );
-        assert!(
-            lg_c <= 32,
-            "large viewBox circle arc must not explode ops, got {lg_c}"
-        );
-        assert_eq!(
-            sm_c, lg_c,
-            "normalized arc subdivision must be scale-invariant"
-        );
-
-        // 极细正描边 0.001 不得量化为 0 而回退继承父级 stroke-width="2"
-        let hairline = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path stroke-width="0.001" d="M2 12h20" />
-        </svg>"#;
-        let hl = compile_svg_document(hairline, None, false, Span::call_site()).expect("hairline");
-        let mut cur = ByteCursor::new(&hl.bytecode);
-        let mut width_override = None;
-        while let Ok(Some(op)) = cur.next_op() {
-            if let DecodedIconOp::SetStrokeWidth(w) = op {
-                width_override = Some(w);
-            }
-        }
-        assert_eq!(
-            width_override,
-            Some(1),
-            "hairline stroke must clamp to 1/256, not 0 sentinel"
-        );
-    }
-
-    #[test]
-    fn icon_file_rejects_empty_and_absolute_paths() {
-        let empty = expand_icon_file(quote! { "" });
-        assert!(empty.is_err());
-        let abs_path = if cfg!(windows) {
-            r"C:\definitely\not\relative.svg"
-        } else {
-            "/definitely/not/relative.svg"
-        };
-        let abs = expand_icon_file(quote! { #abs_path });
-        assert!(abs.is_err());
-    }
-}
+#[path = "icon_svg_tests.rs"]
+mod tests;

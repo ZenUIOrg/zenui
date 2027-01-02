@@ -19,10 +19,10 @@ use zenui_gpu::{
     LiveResourceCounts, PsoCachePolicy, ReadbackPixels, RenderBackend, RenderDevice,
     RenderPipelineDescriptor, RenderPipelineId, RenderPipelineLimits, SamplerDescriptor, SamplerId,
     StaticBindLayoutDescriptor, TextureCopyOrigin, TextureDataLayout, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureId, TextureUsages, TextureViewDescriptor,
-    TextureViewId, TransientPoolStats, TransientResourceRole, UploadRingSlice,
-    canonicalize_bind_slot_layout, mip_extent, validate_readback_buffer,
-    validate_stage_upload_slice, validate_texture_view_descriptor, validate_write_buffer,
+    TextureDimension, TextureFormat, TextureId, TextureViewDescriptor, TextureViewId,
+    TransientPoolStats, TransientResourceRole, UploadRingSlice, canonicalize_bind_slot_layout,
+    mip_extent, validate_readback_buffer, validate_stage_upload_slice,
+    validate_texture_view_descriptor, validate_write_buffer,
 };
 
 use crate::native_conv::{

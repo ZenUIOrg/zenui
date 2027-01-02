@@ -205,6 +205,18 @@ impl AtlasRect {
             f32::from(self.y + self.h + 1) / ATLAS_DIM_F32,
         ]
     }
+
+    /// 双线性半纹素保护环中心 UV：边界顶点精确落于四周 1px 零值保护纹素中心
+    /// `[x-0.5, y-0.5, x+w+0.5, y+h+0.5] / 1024`，保持内部 UV 映射严格不变且绝不采到邻接瓦片纹素。
+    #[inline]
+    pub(super) fn uv_padded_center(self) -> [f32; 4] {
+        [
+            (f32::from(self.x) - 0.5) / ATLAS_DIM_F32,
+            (f32::from(self.y) - 0.5) / ATLAS_DIM_F32,
+            (f32::from(self.x + self.w) + 0.5) / ATLAS_DIM_F32,
+            (f32::from(self.y + self.h) + 0.5) / ATLAS_DIM_F32,
+        ]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
