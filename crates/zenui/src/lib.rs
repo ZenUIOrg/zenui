@@ -1,14 +1,17 @@
 //! ZenUI 的公共入口（Tier 1）：只包含 re-export、prelude 与规范路径模块。
 //!
-//! normal dependencies 只有 `zenui-core`、`zenui-style`、`zenui-presentation`、
-//! `zenui-view`、`zenui-runtime`、`zenui-macro`、`zenui-ui` 与 `zenui-shadcn`；
-//! 本 crate 不链接 `zenui-render`、`zenui-host` 或 `zenui-windows`，也不包含
-//! 实现逻辑。
+//! normal dependencies 只有 `zenui-asset`、`zenui-core`、`zenui-icons-lucide`、
+//! `zenui-style`、`zenui-presentation`、`zenui-view`、`zenui-runtime`、`zenui-macro`、
+//! `zenui-ui` 与 `zenui-shadcn`；本 crate 不链接 `zenui-render`、`zenui-host` 或
+//! `zenui-windows`，也不包含实现逻辑。
 //!
-//! 规范路径只有八类入口：
+//! 规范路径只有十类入口：
 //!
 //! - 根：runtime 发布的常用类型（[`Runtime`]、[`Signal`]、[`WindowSpec`] 等），
+//!   宏（`view!`、`component`、`css!`、`recipe!`、`icon_svg!`、`icon_file!`），
 //!   以及它与契约共享的词汇（[`MountCx`]、[`CreationError`]、[`EventTarget`]）。
+//! - [`asset`]：零引擎图标/图像/字体/窗口图标资产词表，定义于 `zenui-asset`。
+//! - [`icons`]：官方 Lucide 零未用链接开销常量图标集，定义于 `zenui-icons-lucide`。
 //! - [`model`]：行模型、行身份与事务词汇，定义于 `zenui-core`。
 //! - [`style`]：编译期样式词表，定义于 `zenui-style`。
 //! - [`mod@view`]：输入契约（挂载计划、事件、`Read` 与挂载错误），定义于
@@ -29,7 +32,13 @@
 pub mod presentation;
 pub mod view;
 
-// 行模型与样式词表以模块入口转发；`#[doc(inline)]` 只影响文档显示。
+// 零引擎资产与 Lucide 图标集、行模型与样式词表以模块入口转发；`#[doc(inline)]` 只影响文档显示。
+#[doc(inline)]
+pub use zenui_asset as asset;
+/// 官方 Lucide 零未用链接开销图标常量集（`zenui-icons-lucide`）。
+pub mod icons {
+    pub use zenui_icons_lucide::*;
+}
 #[doc(inline)]
 pub use zenui_core::model;
 #[doc(inline)]
@@ -46,7 +55,7 @@ pub use zenui_ui as ui;
 pub use zenui_shadcn as shadcn;
 
 pub use zenui_core::PanicInfo;
-pub use zenui_macro::{component, css, recipe, view};
+pub use zenui_macro::{component, css, icon_file, icon_svg, recipe, view};
 
 // 根路径只承载 runtime 发布的类型和它与输入/呈现契约共享的词汇。契约模块
 // 自身的类型（挂载计划、事件、快照、样式、行模型）只经规范路径模块导出。
@@ -86,6 +95,7 @@ pub mod prelude {
     //! 每个类型的规范路径见 crate 根文档；这里的 `RowStore` 是
     //! [`crate::model::Store`] 的 prelude 别名。
 
+    pub use crate::asset::{IconGlyph, ImageHandle, WindowIcon};
     pub use crate::model::{Row, RowId, RowKey, RowSet, Store as RowStore};
     pub use crate::presentation::{
         Appearance, NodeId, NodeStatus, PresentationDelta, PresentationKey, PresentationSnapshot,
@@ -128,7 +138,8 @@ pub mod prelude {
         TaskScope, TaskStatus, TaskToken, TextKeyHint, TextMenuCommand, TextPressHint, TrayError,
         TraySpec, TurnBudget, TurnError, TurnOutcome, TurnReport, WindowCatalog, WindowCtx,
         WindowError, WindowInfo, WindowRole, WindowSpec, WindowTarget, WriteError, bitset_selector,
-        component, css, element_ref, element_ref_in, hash_set_selector, key_selector, memo,
-        memo_in, mount_cx, on_cleanup, once, recipe, set_selector, signal, signal_in, view,
+        component, css, element_ref, element_ref_in, hash_set_selector, icon_file, icon_svg,
+        key_selector, memo, memo_in, mount_cx, on_cleanup, once, recipe, set_selector, signal,
+        signal_in, view,
     };
 }

@@ -7,7 +7,7 @@
 //! 2. 全部 7 项可选 CSS 能力（直接声明、`var(--*)` 主题变量间接求值与 `::before` 伪元素）在对应 feature
 //!    关闭时于 `Scene::build_with` 返回显式 `Err(SceneError::UnsupportedCapability { feature, .. })`，
 //!    开启时正常通过；
-//! 3. `builtin-icons` 关闭时内建名称按契约返回 `UnknownIcon`，而自定义 `IconRegistry` 保持可用；
+//! 3. 编译期 `IconGlyph` 与自定义 `IconRegistry` 在全预设（含 `minimal`）下零 `UnknownIcon` 均可用，未注册名称显式返回 `UnknownIcon`；
 //! 4. `assert_target_caps`（Layer-1 共享 `const fn`）对每个缺失能力位均触发携带准确 feature 名的 panic。
 
 use std::convert::Infallible;
@@ -26,7 +26,7 @@ use zenui_render::{
 };
 
 fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
-    SnapshotAttr::new(name, SnapshotValue::Text(value.to_owned()))
+    SnapshotAttr::new(name, SnapshotValue::text(value.to_owned()))
 }
 
 fn node_id(slot: u32) -> NodeId {
@@ -511,21 +511,47 @@ fn builtin_icons_feature_controls_lucide_lookup_while_custom_registry_stays_acti
         PresentationSnapshot::new(vec![root], None, Appearance::Light, Vec::new(), 1)
     };
 
-    // 内建 Lucide 图标 "check" 受 `builtin-icons` 门控。
-    let check_res = Scene::build_with(
+    // 未在 `IconRegistry` 注册的裸名称返回 `UnknownIcon`。
+    let unknown_res = Scene::build_with(
         &icon_snap("check"),
         viewport(),
         &SceneEnv::default(),
         &InteractionPaths::default(),
     );
-    if cfg!(feature = "builtin-icons") {
-        check_res.expect("builtin icon `check` must resolve when `builtin-icons` is enabled");
-    } else {
-        assert!(
-            matches!(check_res, Err(SceneError::UnknownIcon { ref name, .. }) if name == "check"),
-            "builtin icon `check` must return UnknownIcon when `builtin-icons` is disabled, got {check_res:?}"
-        );
-    }
+    assert!(
+        matches!(unknown_res, Err(SceneError::UnknownIcon { ref name, .. }) if name == "check"),
+        "unregistered bare icon name must return UnknownIcon, got {unknown_res:?}"
+    );
+
+    // 编译期 `IconGlyph` 在所有预设（含 minimal）下零未用链接开销且 100% 可解析。
+    let glyph_icon = SnapshotNode::Element(SnapshotElement::new(
+        node_id(4),
+        "icon",
+        vec![SnapshotAttr::new(
+            "glyph",
+            SnapshotValue::Icon(zenui_icons_lucide::CHECK),
+        )],
+        None,
+        SnapshotSemantics::default(),
+        Vec::new(),
+    ));
+    let glyph_root = SnapshotNode::Element(SnapshotElement::new(
+        node_id(3),
+        "view",
+        Vec::new(),
+        None,
+        SnapshotSemantics::default(),
+        vec![glyph_icon],
+    ));
+    let glyph_snap =
+        PresentationSnapshot::new(vec![glyph_root], None, Appearance::Light, Vec::new(), 1);
+    Scene::build_with(
+        &glyph_snap,
+        viewport(),
+        &SceneEnv::default(),
+        &InteractionPaths::default(),
+    )
+    .expect("compile-time IconGlyph must work in all presets including minimal");
 
     // 自定义 IconRegistry 图标在所有预设（含 minimal）下始终可用。
     let custom_registry = IconRegistry::new().with(
@@ -539,7 +565,7 @@ fn builtin_icons_feature_controls_lucide_lookup_while_custom_registry_stays_acti
         &custom_env,
         &InteractionPaths::default(),
     )
-    .expect("custom IconRegistry must work even when `builtin-icons` is disabled");
+    .expect("custom IconRegistry must work in all presets");
 }
 
 #[test]

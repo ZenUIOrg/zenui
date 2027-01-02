@@ -81,6 +81,10 @@ pub struct TextureViewDescriptor<'a> {
     pub dimension: Option<TextureDimension>,
     /// 视图格式覆盖（`None` 继承纹理格式）。
     pub format: Option<TextureFormat>,
+    /// 视图起始 mip 层级（默认为 `0`）。
+    pub base_mip_level: u32,
+    /// 视图覆盖的 mip 层级数（`None` 表示从 `base_mip_level` 到纹理末级）。
+    pub mip_level_count: Option<u32>,
 }
 
 /// 静态槽位绑定组创建描述。
@@ -213,8 +217,11 @@ pub trait RenderDevice {
     /// 销毁纹理视图对象。
     fn destroy_texture_view(&self, id: TextureViewId);
 
-    /// 查询指定纹理视图底层纹理的 `(format, width, height)`；句柄无效或已销毁时返回 `None`。
+    /// 查询指定纹理视图起始 mip 层级的 `(format, width, height)`；句柄无效或已销毁时返回 `None`。
     fn texture_view_info(&self, view: TextureViewId) -> Option<(TextureFormat, u32, u32)>;
+
+    /// 查询指定纹理视图覆盖的 mip 层级数；句柄无效或已销毁时返回 `None`。
+    fn texture_view_mip_levels(&self, view: TextureViewId) -> Option<u32>;
 
     /// 将 CPU 纹理像素写入目标纹理子区域。
     fn write_texture_region(

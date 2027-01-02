@@ -11,6 +11,7 @@ description = "Interactive visible ZenUI component gallery"
 
 [dependencies]
 zenui = { workspace = true, features = ["sdk-all"] }
+zenui-icons-lucide-catalog.workspace = true
 zenui-render = { workspace = true, features = ["full", "gpu"] }
 
 [target.'cfg(windows)'.dependencies]

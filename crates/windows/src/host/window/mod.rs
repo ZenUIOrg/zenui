@@ -120,13 +120,13 @@ impl Host {
         let primary_info = infos
             .iter()
             .find(|info| info.spec.key() == primary)
-            .copied()
+            .cloned()
             .ok_or_else(|| {
                 HostError::Window(String::from("the primary window is not live after show"))
             })?;
 
         let menu = build_window_menu(&runtime, primary_info.window)?;
-        let (window, menu) = NativeWindow::new(primary_info.spec, hinstance, menu)?;
+        let (window, menu) = NativeWindow::new(&primary_info.spec, hinstance, menu)?;
         let menu = complete_window_menu(menu)?;
         let hwnd = window.hwnd;
         // 闪烁定时器按需在聚焦可编辑输入时启动，无聚焦输入时零定时唤醒。
@@ -857,8 +857,11 @@ impl Host {
                         .presentation_revision_of(window.ctx)
                         .unwrap_or(window.snapshot_revision);
                     window.scene.as_ref().is_some_and(|scene| {
-                        scene.cache_key().snapshot_revision() == rev
+                        let key = scene.cache_key();
+                        key.snapshot_revision() == rev
                             && window.env_generation == drag.drag_env_generation
+                            && key.icons_version() == self.icons.version()
+                            && key.images_version() == self.images.version()
                             && !window.reveal_requested
                             && window.reveal_node.is_none()
                     })
@@ -1381,7 +1384,7 @@ impl Host {
         }
         let (window, menu, hwnd, dcomp, (backdrop_surface, backdrop_config, surface, config)) = loop {
             let menu = build_window_menu(&self.runtime, info.window)?;
-            let (window, menu) = NativeWindow::new(info.spec, self.hinstance, menu)?;
+            let (window, menu) = NativeWindow::new(&info.spec, self.hinstance, menu)?;
             let menu = complete_window_menu(menu)?;
             let hwnd = window.hwnd;
             let (init_w, init_h) = client_size(hwnd)?;
@@ -1507,8 +1510,10 @@ impl Host {
         let revision = self.runtime.window_revision();
         if revision != self.revision {
             let infos = self.runtime.windows();
-            let live: BTreeMap<&'static str, WindowInfo> =
-                infos.iter().map(|info| (info.spec.key(), *info)).collect();
+            let live: BTreeMap<&'static str, WindowInfo> = infos
+                .iter()
+                .map(|info| (info.spec.key(), info.clone()))
+                .collect();
             for key in self.windows.keys().copied().collect::<Vec<_>>() {
                 let current = live
                     .get(key)

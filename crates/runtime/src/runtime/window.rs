@@ -544,7 +544,7 @@ impl Runtime {
             .keys()
             .filter_map(|key| {
                 let window = state.window_ctx(key)?;
-                let spec = state.catalog.get(key)?.spec;
+                let spec = state.catalog.get(key)?.spec.clone();
                 Some(WindowInfo {
                     window,
                     spec,

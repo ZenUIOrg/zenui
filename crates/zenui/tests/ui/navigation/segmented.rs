@@ -523,7 +523,6 @@ fn invalid_entries_are_rejected_at_mount() {
         vec![SegmentEntry::new(" ", "Blank key")],
         vec![SegmentEntry::new("key", "   ")],
         vec![SegmentEntry::new("key", "Label").access_key(' ')],
-        vec![SegmentEntry::new("key", "Label").icon(" ")],
     ];
     for segments in invalid {
         let mut runtime = Runtime::with_clock(FakeClock::new());

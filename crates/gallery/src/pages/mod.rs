@@ -328,44 +328,46 @@ impl Page {
         }
     }
 
-    /// 侧栏图标名称（内建 Lucide）。
-    pub const fn icon(self) -> &'static str {
+    /// 侧栏编译期矢量图标句柄（官方 Lucide）。
+    pub const fn icon(self) -> zenui::asset::IconGlyph {
         match self {
-            Self::Icons => "star",
-            Self::Alert => "triangle-alert",
-            Self::AspectRatio => "image",
-            Self::Avatar => "user",
-            Self::Badge => "shield",
-            Self::Button => "zap",
-            Self::ButtonGroup => "container",
-            Self::Card => "credit-card",
-            Self::Checkbox => "check",
-            Self::Empty => "folder",
-            Self::Field => "clipboard-paste",
-            Self::Input => "pencil",
-            Self::InputGroup => "search",
-            Self::Item => "menu",
-            Self::Kbd => "terminal",
-            Self::Label => "file-text",
-            Self::Marker => "target",
-            Self::NativeSelect => "chevrons-up-down",
-            Self::Progress => "gauge",
-            Self::RadioGroup => "circle-check",
-            Self::Separator => "minus",
-            Self::Skeleton => "panels-top-left",
-            Self::Slider => "sliders-horizontal",
-            Self::Spinner => "loader-2",
-            Self::Switch => "settings",
-            Self::Textarea => "message-square",
-            Self::Toggle => "bold",
-            Self::ToggleGroup => "layout-dashboard",
+            Self::Icons => zenui::icons::STAR,
+            Self::Alert => zenui::icons::TRIANGLE_ALERT,
+            Self::AspectRatio => zenui::icons::IMAGE,
+            Self::Avatar => zenui::icons::USER,
+            Self::Badge => zenui::icons::SHIELD,
+            Self::Button => zenui::icons::ZAP,
+            Self::ButtonGroup => zenui::icons::CONTAINER,
+            Self::Card => zenui::icons::CREDIT_CARD,
+            Self::Checkbox => zenui::icons::CHECK,
+            Self::Empty => zenui::icons::FOLDER,
+            Self::Field => zenui::icons::CLIPBOARD_PASTE,
+            Self::Input => zenui::icons::PENCIL,
+            Self::InputGroup => zenui::icons::SEARCH,
+            Self::Item => zenui::icons::MENU,
+            Self::Kbd => zenui::icons::TERMINAL,
+            Self::Label => zenui::icons::FILE_TEXT,
+            Self::Marker => zenui::icons::TARGET,
+            Self::NativeSelect => zenui::icons::CHEVRONS_UP_DOWN,
+            Self::Progress => zenui::icons::GAUGE,
+            Self::RadioGroup => zenui::icons::CIRCLE_CHECK,
+            Self::Separator => zenui::icons::MINUS,
+            Self::Skeleton => zenui::icons::PANELS_TOP_LEFT,
+            Self::Slider => zenui::icons::SLIDERS_HORIZONTAL,
+            Self::Spinner => zenui::icons::LOADER_2,
+            Self::Switch => zenui::icons::SETTINGS,
+            Self::Textarea => zenui::icons::MESSAGE_SQUARE,
+            Self::Toggle => zenui::icons::BOLD,
+            Self::ToggleGroup => zenui::icons::LAYOUT_DASHBOARD,
         }
     }
 
     /// 顶栏简要说明。
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Icons => "113 pinned Lucide 0.474.0 vector icons + custom SVG paths",
+            Self::Icons => {
+                "1,594 Lucide 0.511.0 tree-shakeable vector icons + compile-time icon_svg!"
+            }
             Self::Alert => {
                 "Default & destructive alerts with icon auto-grid, AlertAction & role=\"alert\""
             }

@@ -21,7 +21,7 @@ pub(in crate::host) const fn host_window_ex_style(has_menu: bool) -> WINDOW_EX_S
 
 impl NativeWindow {
     pub(super) fn new(
-        spec: WindowSpec,
+        spec: &WindowSpec,
         hinstance: HINSTANCE,
         mut menu: Option<NativeMenu>,
     ) -> Result<(Self, Option<NativeMenu>), HostError> {

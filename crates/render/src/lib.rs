@@ -70,15 +70,14 @@ pub use gpu::{
     KawaseLevelPlan, MAX_KAWASE_LEVELS, OpticalMaterialSpec, PhaseLockedLevel,
     build_phase_locked_pyramid, kawase_level_plan, optical_safe_gutter_px,
 };
-#[cfg(feature = "builtin-icons")]
-pub use icon::BuiltinIcon;
 pub use icon::{
-    ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry, IconShape,
-    SvgPathError, rasterize_compositor_icon_bgra,
+    ICON_DESIGN_SIZE, IconBytecodeError, IconCap, IconCommand, IconElement, IconFlags, IconGlyph,
+    IconGlyphData, IconJoin, IconLayerPaint, IconPath, IconPoint, IconRegistry, IconShape,
+    OwnedIconGlyph, ResolvedIconGlyph, SvgPathError, rasterize_compositor_icon_bgra,
 };
 pub use image::{
     ImageAlphaMode, ImageAsset, ImageColorSpace, ImageElement, ImageError, ImageFormat,
-    ImageHandle, ImageInfo, ImageRegistry, MAX_IMAGE_DIMENSION,
+    ImageHandle, ImageHandleFlags, ImageInfo, ImageRegistry, MAX_IMAGE_DIMENSION,
 };
 pub use layout::geometry::{Point, Rect, Viewport};
 #[cfg(feature = "gpu")]
@@ -100,8 +99,8 @@ pub use scene::{
     ResolvedStyle, Scene, SceneCache, SceneElement, SceneEnv, SceneError, SceneKey, SceneLayer,
     SceneRowBand, ScrollAxis, ScrollBlitOp, ScrollContainer, ScrollDecoupleRejection, ScrollOffset,
     ScrollSnapTarget, ScrollTileCoord, ScrollTileRing, ScrollTileRingStats, Shadow,
-    SmoothScrollTracker, SnapScrollKind, TextRun, Ticker, Visual, VisualSlice, VisualSlicePlan,
-    VisualTransform2d, evaluate_spin_angle_at_clock,
+    SmoothScrollTracker, SnapScrollKind, TextRun, Ticker, TintBackdrop, Visual, VisualSlice,
+    VisualSlicePlan, VisualTransform2d, evaluate_spin_angle_at_clock,
 };
 pub use text::{
     ColorGlyphFormat, HyphenationProvider, SystemFontFamilyFiles, SystemFontFileRef,
@@ -112,6 +111,7 @@ pub use text::{
     note = "use `zenui_gpu` instead; `wgpu` has been removed on Windows and will be removed on all platforms in Stage 5"
 )]
 pub use wgpu;
+pub use zenui_asset::{IconBitmap, TrayIconAsset, WindowIcon};
 #[cfg(feature = "gpu")]
 pub use zenui_gpu;
 pub use zenui_style::cascade::{

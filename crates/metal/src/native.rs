@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{NSArray, NSRange, NSString};
 use objc2_metal::{
     MTLBinaryArchive, MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineDescriptor,
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor,
@@ -36,10 +36,10 @@ use zenui_gpu::{
     StaticBindLayoutDescriptor, StaticBindSlotEntry, TextureCopyOrigin, TextureDataLayout,
     TextureDescriptor, TextureDimension, TextureFormat, TextureId, TextureUsages,
     TextureViewDescriptor, TextureViewId, TransientPoolStats, TransientResourceRole,
-    UploadRingSlice, ValidatedTexMeta, canonicalize_bind_slot_layout, validate_buffer_binding,
-    validate_buffer_descriptor, validate_compute_pipeline_common, validate_render_pipeline_common,
-    validate_stage_upload_slice, validate_texture_descriptor, validate_texture_view_descriptor,
-    validate_write_buffer,
+    UploadRingSlice, ValidatedTexMeta, canonicalize_bind_slot_layout, mip_extent,
+    validate_buffer_binding, validate_buffer_descriptor, validate_compute_pipeline_common,
+    validate_render_pipeline_common, validate_stage_upload_slice, validate_texture_descriptor,
+    validate_texture_view_descriptor, validate_write_buffer,
 };
 
 use crate::abi::{
@@ -120,6 +120,8 @@ struct MetalTextureViewEntry {
     texture_id: TextureId,
     raw: Retained<ProtocolObject<dyn MTLTexture>>,
     meta: ValidatedTexMeta,
+    base_mip_level: u32,
+    mip_level_count: u32,
     is_surface_frame: bool,
 }
 
@@ -462,6 +464,8 @@ impl MetalDevice {
                 texture_id,
                 raw,
                 meta,
+                base_mip_level: 0,
+                mip_level_count: 1,
                 is_surface_frame: true,
             },
         );
@@ -510,6 +514,8 @@ impl MetalDevice {
         TextureId,
         Retained<ProtocolObject<dyn MTLTexture>>,
         ValidatedTexMeta,
+        u32,
+        u32,
     )> {
         let st = self.inner.state.lock().expect("metal state lock");
         let v = st.texture_views.get(&id.raw())?;
@@ -517,7 +523,13 @@ impl MetalDevice {
         if !st.textures.contains_key(&v.texture_id.raw()) {
             return None;
         }
-        Some((v.texture_id, v.raw.clone(), v.meta))
+        Some((
+            v.texture_id,
+            v.raw.clone(),
+            v.meta,
+            v.base_mip_level,
+            v.mip_level_count,
+        ))
     }
 
     pub(crate) fn get_bind_group(&self, id: BindGroupId) -> Option<MetalBindGroup> {
@@ -759,8 +771,31 @@ impl RenderDevice for MetalDevice {
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown Metal texture {}", texture.raw()),
             })?;
-        let _ = validate_texture_view_descriptor(&tex.meta, desc)?;
-        let raw = tex.raw.clone();
+        let (format, view_dim, base_mip_level, mip_level_count) =
+            validate_texture_view_descriptor(&tex.meta, desc)?;
+        let raw = if base_mip_level > 0 || mip_level_count < tex.meta.mip_levels {
+            let mtl_type = match view_dim {
+                TextureDimension::D2 => MTLTextureType::Type2D,
+                TextureDimension::D3 => MTLTextureType::Type3D,
+            };
+            let level_range = NSRange::new(base_mip_level as usize, mip_level_count as usize);
+            let slice_range = NSRange::new(0, 1);
+            // SAFETY: `validate_texture_view_descriptor` 已验证同格式/同维度且 `base_mip_level + mip_level_count <= mip_levels`。
+            unsafe {
+                tex.raw
+                    .newTextureViewWithPixelFormat_textureType_levels_slices(
+                        to_mtl_pixel_format(format),
+                        mtl_type,
+                        level_range,
+                        slice_range,
+                    )
+            }
+            .ok_or_else(|| GpuError::OutOfMemory {
+                message: String::from("Metal newTextureViewWithPixelFormat returned nil"),
+            })?
+        } else {
+            tex.raw.clone()
+        };
         let meta = tex.meta;
         let is_surface_frame = tex.is_surface_frame;
         let id = self.alloc_raw_id();
@@ -770,6 +805,8 @@ impl RenderDevice for MetalDevice {
                 texture_id: texture,
                 raw,
                 meta,
+                base_mip_level,
+                mip_level_count,
                 is_surface_frame,
             },
         );
@@ -785,7 +822,17 @@ impl RenderDevice for MetalDevice {
         let st = self.inner.state.lock().expect("metal state lock");
         let view = st.texture_views.get(&id.raw())?;
         let tex = st.textures.get(&view.texture_id.raw())?;
-        Some((tex.meta.format, tex.meta.size.width, tex.meta.size.height))
+        let ext = mip_extent(&tex.meta, view.base_mip_level);
+        Some((tex.meta.format, ext.width, ext.height))
+    }
+
+    fn texture_view_mip_levels(&self, id: TextureViewId) -> Option<u32> {
+        let st = self.inner.state.lock().expect("metal state lock");
+        let view = st.texture_views.get(&id.raw())?;
+        if !st.textures.contains_key(&view.texture_id.raw()) {
+            return None;
+        }
+        Some(view.mip_level_count)
     }
 
     fn create_sampler(&self, desc: &SamplerDescriptor<'_>) -> Result<SamplerId, GpuError> {

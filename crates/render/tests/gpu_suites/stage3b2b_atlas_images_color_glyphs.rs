@@ -1235,7 +1235,7 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
         let styles = Compose::run(compose).expect("compose");
         let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
         let attr =
-            |k: &'static str, v: &str| SnapshotAttr::new(k, SnapshotValue::Text(v.to_owned()));
+            |k: &'static str, v: &str| SnapshotAttr::new(k, SnapshotValue::text(v.to_owned()));
         let text_el = SnapshotElement::new(
             nid(2),
             "view",
@@ -1251,7 +1251,10 @@ fn stage3b2b_multipage_shelf_lru_eviction_external_lease_and_lcd_end_to_end() {
         let icon_el = SnapshotElement::new(
             nid(4),
             "icon",
-            vec![attr("name", "check"), attr("data-k", "ico")],
+            vec![
+                SnapshotAttr::new("glyph", SnapshotValue::Icon(zenui_icons_lucide::CHECK)),
+                attr("data-k", "ico"),
+            ],
             None,
             SnapshotSemantics::default(),
             Vec::new(),

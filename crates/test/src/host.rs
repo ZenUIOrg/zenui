@@ -134,7 +134,7 @@ impl TestHost {
 
     /// 当前测试宿主登记的自定义图标；默认没有。
     ///
-    /// 场景用它解析 `icon` 元素的 `name`；内建字形集合仍可解析。
+    /// 场景用它解析 `icon` 元素的 `name` 与同名 `glyph` 覆盖；未覆盖的 `zenui::icons::*` 常量字形直接解析。
     pub const fn icons(&self) -> &IconRegistry {
         &self.icons
     }

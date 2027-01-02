@@ -152,7 +152,8 @@ pub(super) fn emit(
             snapshot.revision(),
             env.env_generation(),
             paths.generation(),
-        ),
+        )
+        .with_asset_versions(env.icons().version(), env.images().version()),
         palette,
         viewport,
         direction: env.direction(),
@@ -1023,11 +1024,26 @@ impl Emitter<'_> {
         }
 
         let visual = visual(intrinsic, element);
-        let local_icon = css_visible.then_some(icon_shape).flatten().map(|shape| {
+        let stroke_width_explicit = meta
+            .written_explicit
+            .contains(zenui_style::cascade::StandardProperty::StrokeWidth);
+        let own_transform_identity = own_local.is_identity();
+        let transform_origin_default_center = paint_visuals
+            .as_deref()
+            .is_none_or(|v| v.transform_origin.is_none());
+        let animated_scale = own_local != target_own_local || target_parent.tid != parent_tid;
+        let local_icon = css_visible.then_some(icon_shape).flatten().map(|entry| {
             IconElement::new(
-                shape,
+                entry.glyph,
                 content_box_rect(local_rect, layout),
                 resolved.icon_stroke(),
+                stroke_width_explicit,
+                entry.mirror_opt_out,
+            )
+            .with_transform_context(
+                own_transform_identity,
+                transform_origin_default_center,
+                animated_scale,
             )
         });
         let scene_icon = local_icon
@@ -1290,6 +1306,8 @@ impl Emitter<'_> {
                 meta.cascade_transform.clone(),
                 target_style.transform(),
                 meta.target_cascade_transform.clone(),
+                target_own_local,
+                target_parent.tid != parent_tid,
                 target_paint_visuals,
                 paint_visuals,
             ),

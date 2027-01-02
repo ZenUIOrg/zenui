@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Application/macro input contract: mount plans, events and read sources for ZenUI"
 
 [dependencies]
+zenui-asset.workspace = true
 zenui-core.workspace = true
 zenui-presentation.workspace = true
 zenui-style.workspace = true

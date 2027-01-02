@@ -19,9 +19,9 @@ use zenui_gpu::{
     LiveResourceCounts, PsoCachePolicy, ReadbackPixels, RenderBackend, RenderDevice,
     RenderPipelineDescriptor, RenderPipelineId, RenderPipelineLimits, SamplerDescriptor, SamplerId,
     StaticBindLayoutDescriptor, TextureCopyOrigin, TextureDataLayout, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureId, TextureUsages, TextureViewDescriptor,
-    TextureViewId, TransientPoolStats, TransientResourceRole, UploadRingSlice,
-    canonicalize_bind_slot_layout, validate_readback_buffer, validate_stage_upload_slice,
+    TextureDimension, TextureFormat, TextureId, TextureViewDescriptor, TextureViewId,
+    TransientPoolStats, TransientResourceRole, UploadRingSlice, canonicalize_bind_slot_layout,
+    mip_extent, validate_readback_buffer, validate_stage_upload_slice,
     validate_texture_view_descriptor, validate_write_buffer,
 };
 
@@ -954,15 +954,11 @@ impl RenderDevice for VulkanDevice {
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown Vulkan texture {}", texture.raw()),
             })?;
-        let (format, view_dim) = validate_texture_view_descriptor(&img.meta, desc)?;
+        let (format, view_dim, base_mip_level, mip_level_count) =
+            validate_texture_view_descriptor(&img.meta, desc)?;
         let view_type = match view_dim {
             TextureDimension::D2 => vk::ImageViewType::TYPE_2D,
             TextureDimension::D3 => vk::ImageViewType::TYPE_3D,
-        };
-        let level_count = if img.meta.usage.contains(TextureUsages::RENDER_ATTACHMENT) {
-            1
-        } else {
-            img.meta.mip_levels
         };
         let info = vk::ImageViewCreateInfo::default()
             .image(img.image)
@@ -970,12 +966,12 @@ impl RenderDevice for VulkanDevice {
             .format(to_vk_format(format))
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: to_vk_image_aspect(format),
-                base_mip_level: 0,
-                level_count,
+                base_mip_level,
+                level_count: mip_level_count,
                 base_array_layer: 0,
                 layer_count: 1,
             });
-        // SAFETY: 底层图像经 `Arc` 钉扎存活且格式/维度已通过统一校验。
+        // SAFETY: 底层图像经 `Arc` 钉扎存活且格式/维度/mip 范围已通过统一校验。
         let view =
             unsafe { self.inner.core.device.create_image_view(&info, None) }.map_err(|e| {
                 GpuError::Validation {
@@ -987,6 +983,8 @@ impl RenderDevice for VulkanDevice {
             texture_id: texture,
             image: img,
             view,
+            base_mip_level,
+            mip_level_count,
         });
         let id = self.alloc_raw_id();
         let mut st = self.inner.state.lock().expect("vulkan state lock");
@@ -1019,11 +1017,17 @@ impl RenderDevice for VulkanDevice {
         if !st.images.contains_key(&v.texture_id.raw()) {
             return None;
         }
-        Some((
-            v.image.meta.format,
-            v.image.meta.size.width,
-            v.image.meta.size.height,
-        ))
+        let ext = mip_extent(&v.image.meta, v.base_mip_level);
+        Some((v.image.meta.format, ext.width, ext.height))
+    }
+
+    fn texture_view_mip_levels(&self, view: TextureViewId) -> Option<u32> {
+        let st = self.inner.state.lock().expect("vulkan state lock");
+        let v = st.image_views.get(&view.raw())?;
+        if !st.images.contains_key(&v.texture_id.raw()) {
+            return None;
+        }
+        Some(v.mip_level_count)
     }
 
     fn write_texture_region(

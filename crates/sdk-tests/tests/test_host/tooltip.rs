@@ -609,7 +609,10 @@ fn arrowed_tooltips_flip_at_viewport_edges_and_follow_resolved_data_side() {
             .find(|element| element.id() == icon_id)
             .expect("the painted chevron");
         assert_eq!(
-            painted.attr("name").and_then(SnapshotAttr::as_text),
+            painted
+                .attr("glyph")
+                .and_then(SnapshotAttr::as_icon)
+                .and_then(|g| g.name()),
             Some(chevron),
             "{requested:?} keeps its base chevron glyph"
         );

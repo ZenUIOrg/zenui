@@ -852,6 +852,8 @@ impl TestApp {
             None => self.runtime.focus_visible(),
         };
         let keyboard_pressed = self.runtime.keyboard_pressed_node(target);
+        let icons_version = self.host.icons().version();
+        let images_version = self.host.images().version();
         let (
             viewport,
             scroll,
@@ -875,6 +877,8 @@ impl TestApp {
                     direction,
                     preferences,
                     keyboard_pressed,
+                    icons_version,
+                    images_version,
                 );
                 HoverConvergenceKey::new(point, snapshot.revision(), state.viewport, sig)
             });
@@ -906,7 +910,8 @@ impl TestApp {
                 conv_key,
             )
         };
-        let key = SceneKey::new(snapshot.revision(), env_generation, paths.generation());
+        let key = SceneKey::new(snapshot.revision(), env_generation, paths.generation())
+            .with_asset_versions(icons_version, images_version);
         if self.host.tree(id).and_then(|state| state.scene_key) == Some(key) {
             return Ok(self
                 .host
@@ -1015,7 +1020,8 @@ impl TestApp {
             snapshot.revision(),
             env_generation,
             state.interaction.generation(),
-        );
+        )
+        .with_asset_versions(icons_version, images_version);
         // 与真实宿主一致：采用场景夹取后的每容器偏移，并丢弃已不在场景中
         // 的条目。值变化推进环境代际，让下一次缓存键跟随实际偏移。
         let live: Vec<(NodeId, ScrollOffset)> = scene
@@ -1053,6 +1059,8 @@ impl TestApp {
                     direction,
                     preferences,
                     keyboard_pressed,
+                    base_env.icons().version(),
+                    base_env.images().version(),
                 );
                 state.hover_convergence.rekey_lock(HoverConvergenceKey::new(
                     point,
@@ -1328,6 +1336,8 @@ fn test_non_pointer_env_sig(
     direction: zenui_render::Direction,
     preferences: zenui_host::SystemPreferences,
     keyboard_pressed: Option<NodeId>,
+    icons_version: u64,
+    images_version: u64,
 ) -> u64 {
     struct Fnv1a(u64);
     impl Hasher for Fnv1a {
@@ -1343,6 +1353,8 @@ fn test_non_pointer_env_sig(
     }
     let mut hasher = Fnv1a(0xcbf2_9ce4_8422_2325);
     state.env_generation.hash(&mut hasher);
+    icons_version.hash(&mut hasher);
+    images_version.hash(&mut hasher);
     state.scroll.hash(&mut hasher);
     for (node, offset) in &state.container_offsets {
         node.hash(&mut hasher);

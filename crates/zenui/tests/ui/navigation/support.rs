@@ -184,8 +184,10 @@ pub(super) fn child_icon_name(element: &SnapshotElement) -> Option<String> {
         let icon = child
             .as_element()
             .filter(|element| element.tag() == "icon")?;
-        icon.attr("name")
-            .and_then(SnapshotAttr::as_text)
+        icon.attr("glyph")
+            .and_then(SnapshotAttr::as_icon)
+            .and_then(|glyph| glyph.name())
+            .or_else(|| icon.attr("name").and_then(SnapshotAttr::as_text))
             .map(str::to_owned)
     })
 }

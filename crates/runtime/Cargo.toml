@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Headless ZenUI runtime: reactive handles, mounting, turns, windows, menus and tasks"
 
 [dependencies]
+zenui-asset.workspace = true
 zenui-core.workspace = true
 zenui-presentation.workspace = true
 zenui-style.workspace = true

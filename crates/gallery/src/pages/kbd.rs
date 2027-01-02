@@ -37,16 +37,16 @@ pub fn KbdPage() -> MountResult<MountPlan> {
 
                         <KbdGroup>
                             <Kbd aria:label="Arrow Up">
-                                <icon name="arrow-up" />
+                                <icon glyph={zenui::icons::ARROW_UP} />
                             </Kbd>
                             <Kbd aria:label="Arrow Down">
-                                <icon name="arrow-down" />
+                                <icon glyph={zenui::icons::ARROW_DOWN} />
                             </Kbd>
                             <Kbd aria:label="Arrow Left">
-                                <icon name="arrow-left" />
+                                <icon glyph={zenui::icons::ARROW_LEFT} mirror={false} />
                             </Kbd>
                             <Kbd aria:label="Arrow Right">
-                                <icon name="arrow-right" />
+                                <icon glyph={zenui::icons::ARROW_RIGHT} mirror={false} />
                             </Kbd>
                         </KbdGroup>
                     </view>

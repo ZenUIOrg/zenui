@@ -114,7 +114,10 @@ pub(crate) fn mount_pagination(
 
     let first = control_button(
         "First page",
-        vec![icon_node("chevron-left"), icon_node("chevron-left")],
+        vec![
+            icon_node(zenui_icons_lucide::CHEVRON_LEFT),
+            icon_node(zenui_icons_lucide::CHEVRON_LEFT),
+        ],
         first_disabled.clone(),
         ChangeReason::FirstPress,
         {
@@ -129,7 +132,7 @@ pub(crate) fn mount_pagination(
     )?;
     let previous = control_button(
         "Previous page",
-        vec![icon_node("chevron-left")],
+        vec![icon_node(zenui_icons_lucide::CHEVRON_LEFT)],
         first_disabled,
         ChangeReason::PreviousPress,
         {
@@ -145,7 +148,7 @@ pub(crate) fn mount_pagination(
     )?;
     let next = control_button(
         "Next page",
-        vec![icon_node("chevron-right")],
+        vec![icon_node(zenui_icons_lucide::CHEVRON_RIGHT)],
         last_disabled.clone(),
         ChangeReason::NextPress,
         {
@@ -161,7 +164,10 @@ pub(crate) fn mount_pagination(
     )?;
     let last = control_button(
         "Last page",
-        vec![icon_node("chevron-right"), icon_node("chevron-right")],
+        vec![
+            icon_node(zenui_icons_lucide::CHEVRON_RIGHT),
+            icon_node(zenui_icons_lucide::CHEVRON_RIGHT),
+        ],
         last_disabled,
         ChangeReason::LastPress,
         {

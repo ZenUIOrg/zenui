@@ -1192,8 +1192,15 @@ fn write_node(f: &mut fmt::Formatter<'_>, node: &SnapshotNode, depth: usize) -> 
             write!(f, "{}#{}", element.tag, element.id().slot())?;
             for attr in &element.attrs {
                 match &attr.value {
-                    SnapshotValue::Text(text) => write!(f, " {}={text:?}", attr.name)?,
+                    SnapshotValue::StaticText(text) => write!(f, " {}={text:?}", attr.name)?,
+                    SnapshotValue::SharedText(text) => {
+                        write!(f, " {}={:?}", attr.name, text.as_ref())?
+                    }
                     SnapshotValue::Bool(value) => write!(f, " {}={value}", attr.name)?,
+                    SnapshotValue::Icon(glyph) => write!(f, " {}={glyph:?}", attr.name)?,
+                    SnapshotValue::Image(handle) => {
+                        write!(f, " {}=ImageHandle({})", attr.name, handle.id())?
+                    }
                 }
             }
             if let Some(edit) = element.edit() {

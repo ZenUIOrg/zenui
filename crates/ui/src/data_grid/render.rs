@@ -18,7 +18,7 @@ use zenui_style::token::ColorToken;
 use zenui_style::vocabulary::{AttrKey, Role};
 use zenui_style::{Color, Length, Opacity, TextAlign};
 use zenui_view::{
-    BlurEvent, ClickEvent, FocusEvent, InputEvent, KeyEvent, PlanNode, PointerEvent, attr,
+    BlurEvent, ClickEvent, FocusEvent, InputEvent, KeyEvent, PlanNode, PointerEvent,
     for_each_windowed, keyed_attr, on_blur, on_change, on_click, on_focus, on_input, on_keydown,
     on_pointer_cancel, on_pointer_down, on_pointer_move, on_pointer_up, on_wheel, semantic_label,
     semantic_role, semantic_state, semantic_text, show,
@@ -419,12 +419,20 @@ fn header_cell(inner: &Rc<GridInner>, slot: usize, slot_memos: &SlotMemos) -> Pl
     };
     let icon_up = show(
         Read::from(ascending),
-        || Ok(MountPlan::new(vec![sort_icon("chevron-up")])),
+        || {
+            Ok(MountPlan::new(vec![sort_icon(
+                zenui_icons_lucide::CHEVRON_UP,
+            )]))
+        },
         None,
     );
     let icon_down = show(
         Read::from(descending),
-        || Ok(MountPlan::new(vec![sort_icon("chevron-down")])),
+        || {
+            Ok(MountPlan::new(vec![sort_icon(
+                zenui_icons_lucide::CHEVRON_DOWN,
+            )]))
+        },
         None,
     );
     let separator = show(
@@ -513,10 +521,10 @@ fn separator_plan(
     )
 }
 
-fn sort_icon(name: &'static str) -> PlanNode {
+fn sort_icon(glyph: zenui_asset::IconGlyph) -> PlanNode {
     crate::ui_element(
         "icon",
-        vec![attr("name", name)],
+        vec![keyed_attr("glyph", AttrKey::Glyph, glyph)],
         sort_icon_styles(),
         Vec::new(),
         Vec::new(),

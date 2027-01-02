@@ -139,6 +139,7 @@ pub(crate) struct Dx12TextureView {
     pub(crate) resource: ID3D12Resource,
     pub(crate) dimension: TextureDimension,
     pub(crate) size: Extent3d,
+    pub(crate) base_mip_level: u32,
     pub(crate) mip_level_count: u32,
     pub(crate) format: TextureFormat,
     pub(crate) usage: TextureUsages,
@@ -756,35 +757,37 @@ impl Dx12Device {
             )
         };
 
-        let view_dim = desc.dimension.unwrap_or(tex_dim);
-        if view_dim != tex_dim {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!(
-                    "texture view dimension {view_dim:?} does not match texture dimension {tex_dim:?}"
-                ),
-            });
-        }
-        let view_fmt = desc.format.unwrap_or(tex_fmt);
+        let view_fmt_req = desc.format.unwrap_or(tex_fmt);
         let allowed_swapchain_srgb_cast = tex_is_surface
             && matches!(
-                (tex_fmt, view_fmt),
+                (tex_fmt, view_fmt_req),
                 (TextureFormat::Bgra8Unorm, TextureFormat::Bgra8UnormSrgb)
                     | (TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm)
             );
-        if view_fmt != tex_fmt && !allowed_swapchain_srgb_cast {
-            return Err(GpuError::InvalidDescriptor {
-                message: format!(
-                    "texture view format {view_fmt:?} incompatible with texture format {tex_fmt:?}"
-                ),
-            });
-        }
+        let tex_meta = zenui_gpu::ValidatedTexMeta {
+            size: tex_size,
+            format: if allowed_swapchain_srgb_cast {
+                view_fmt_req
+            } else {
+                tex_fmt
+            },
+            dimension: tex_dim,
+            usage: tex_usage,
+            mip_levels: mip_count,
+        };
+        let (view_fmt, view_dim, base_mip_level, view_mip_count) =
+            zenui_gpu::validate_texture_view_descriptor(&tex_meta, desc)?;
+        let view_size = zenui_gpu::mip_extent(&tex_meta, base_mip_level);
 
         let mut rtv_slot = None;
         let mut rtv_handle = None;
         let mut dsv_slot = None;
         let mut dsv_handle = None;
 
-        if tex_usage.contains(TextureUsages::RENDER_ATTACHMENT) && view_dim == TextureDimension::D2
+        // 仅单 mip 视图具备可渲染附件描述符（RTV/DSV 只能绑定单个 MipSlice）。
+        if tex_usage.contains(TextureUsages::RENDER_ATTACHMENT)
+            && view_dim == TextureDimension::D2
+            && view_mip_count == 1
         {
             if view_fmt.is_depth() {
                 let slot = st.dsv_pool.alloc(1).ok_or_else(|| GpuError::OutOfMemory {
@@ -797,7 +800,9 @@ impl Dx12Device {
                     Flags: D3D12_DSV_FLAG_NONE,
                     Anonymous:
                         windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
-                            Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+                            Texture2D: D3D12_TEX2D_DSV {
+                                MipSlice: base_mip_level,
+                            },
                         },
                 };
                 // SAFETY: `res` 具有 `ALLOW_DEPTH_STENCIL` 标志且 `cpu` 指向新分配的独占 DSV 槽。
@@ -819,7 +824,7 @@ impl Dx12Device {
                     Anonymous:
                         windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC_0 {
                             Texture2D: D3D12_TEX2D_RTV {
-                                MipSlice: 0,
+                                MipSlice: base_mip_level,
                                 PlaneSlice: 0,
                             },
                         },
@@ -842,8 +847,9 @@ impl Dx12Device {
                 texture_id: texture,
                 resource: res,
                 dimension: view_dim,
-                size: tex_size,
-                mip_level_count: mip_count,
+                size: view_size,
+                base_mip_level,
+                mip_level_count: view_mip_count,
                 format: view_fmt,
                 usage: tex_usage,
                 rtv_slot,
@@ -1146,6 +1152,12 @@ impl RenderDevice for Dx12Device {
         let st = self.inner.state.lock().expect("dx12 state lock");
         let v = st.texture_views.get(&view.raw())?;
         Some((v.format, v.size.width, v.size.height))
+    }
+
+    fn texture_view_mip_levels(&self, view: TextureViewId) -> Option<u32> {
+        let st = self.inner.state.lock().expect("dx12 state lock");
+        let v = st.texture_views.get(&view.raw())?;
+        Some(v.mip_level_count)
     }
 
     fn write_texture_region(

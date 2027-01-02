@@ -1216,7 +1216,7 @@ fn decorative_spinning_icon_skips_relayout_and_keeps_a11y_generation_stable() {
             view! {
                 <view class="flex flex-row gap-[8px] p-[16px] bg-[#ffffff]">
                     <button aria:label="Save" class="flex w-fit items-center gap-[8px] px-[12px] h-[36px]">
-                        <icon name="loader-2" class="w-[16px] h-[16px] animate-spin" />
+                        <icon glyph={zenui_icons_lucide::LOADER_2} class="w-[16px] h-[16px] animate-spin" />
                         <text>"Saving"</text>
                     </button>
                     <view class="w-[80px] h-[36px] bg-[#eeeeee]" />
@@ -1265,7 +1265,7 @@ fn decorative_spinning_icon_skips_relayout_and_keeps_a11y_generation_stable() {
         .open_window("main", |_| {
             view! {
                 <view class="flex flex-row p-[16px] bg-[#ffffff]">
-                    <icon name="loader-2" aria:label="Loading" class="w-[16px] h-[16px] animate-spin" />
+                    <icon glyph={zenui_icons_lucide::LOADER_2} aria:label="Loading" class="w-[16px] h-[16px] animate-spin" />
                 </view>
             }
         })
@@ -1291,7 +1291,7 @@ fn s07_tier1c_spinning_leaf_incremental_emit_shrink_damage_and_oracle_parity() {
             view! {
                 <view class="flex flex-col gap-[8px] p-[16px] bg-[#ffffff]">
                     <view class="flex flex-row items-center gap-[8px]">
-                        <icon name="loader-2" class="w-[16px] h-[16px] animate-spin" />
+                        <icon glyph={zenui_icons_lucide::LOADER_2} class="w-[16px] h-[16px] animate-spin" />
                         <text>"Loading..."</text>
                     </view>
                     <view class="flex flex-row flex-wrap gap-[4px]">

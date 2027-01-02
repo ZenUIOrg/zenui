@@ -4926,7 +4926,7 @@ fn shadcn_display_primitives_publish_windows_uia_and_live_regions() {
                                 </CardContent>
                             </Card>
                             <Alert variant={AlertVariant::Destructive}>
-                                <icon name="circle-alert" />
+                                <icon glyph={zenui_icons_lucide::CIRCLE_ALERT} />
                                 <AlertTitle>"Connection lost"</AlertTitle>
                                 <AlertDescription>"Retrying shortly."</AlertDescription>
                                 <AlertAction>
@@ -5059,7 +5059,7 @@ fn shadcn_batch2_primitives_publish_windows_uia_contracts() {
                                 </Item>
                             </ItemGroup>
                             <Marker variant={MarkerVariant::Separator}>
-                                <MarkerIcon aria:label="DecorMarkerIcon"><icon name="star" /></MarkerIcon>
+                                <MarkerIcon aria:label="DecorMarkerIcon"><icon glyph={zenui_icons_lucide::STAR} /></MarkerIcon>
                                 <MarkerContent>"Changelog"</MarkerContent>
                             </Marker>
                             <Empty>

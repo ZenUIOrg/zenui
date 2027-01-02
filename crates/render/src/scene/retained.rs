@@ -23,8 +23,8 @@ use zenui_style::cascade::{ComputedStyle, Environment, ThemeVars, WrittenPropert
 use zenui_style::theme::Theme;
 
 use crate::SceneError;
-use crate::icon::{IconRegistry, IconShape};
-use crate::image::{ImageRegistry, ResolvedImage};
+use crate::icon::ResolvedIconEntry;
+use crate::image::ResolvedImage;
 use crate::layout::calc_tree::CalcTaffyTree;
 use crate::layout::geometry::{Rect, Viewport};
 use crate::layout::{layout_error, text_leaf_style};
@@ -71,7 +71,7 @@ pub(super) struct NodeMeta {
     pub(super) owner_logical_align: zenui_style::cascade::TextAlignVal,
     pub(super) logical_parent: Option<PresentationKey>,
     pub(super) child_index: usize,
-    pub(super) icon: Option<IconShape>,
+    pub(super) icon: Option<ResolvedIconEntry>,
     pub(super) image: Option<ResolvedImage>,
     pub(super) cursor: Option<Cursor>,
     pub(super) cursor_control: bool,
@@ -189,10 +189,14 @@ pub(super) struct RetainedLayout {
     theme_vars: Arc<ThemeVars>,
     /// 随 `SceneCache` 固定的 `TextAssets` 字体族白名单（未配置资产时为 `None`）。
     registered_fonts: Option<Arc<[String]>>,
-    /// 自定义图标登记表；变化时重解析全部元素（形状是绘制输入）。
-    icons: IconRegistry,
-    /// 图像登记表；变化时重解析全部元素（内容身份是绘制输入）。
-    images: ImageRegistry,
+    /// 上次同步的 `IconRegistry::version()`，用于 O(1) 判定是否仅需刷新 `icon_nodes`。
+    icons_version: u64,
+    /// 上次同步的 `ImageRegistry::version()`，用于 O(1) 判定是否仅需刷新 `image_nodes`。
+    images_version: u64,
+    /// 当前保留树中所有 `<icon>` 对应的 Taffy 节点集合（增删节点同步维护）。
+    pub(super) icon_nodes: HashSet<TaffyNodeId>,
+    /// 当前保留树中所有 `<image>` 对应的 Taffy 节点集合（增删节点同步维护）。
+    pub(super) image_nodes: HashSet<TaffyNodeId>,
     /// 保留式级联元素树；快照不含任何新级联元素时保持空树零开销。
     pub(super) cascade: RetainedCascadeTree,
     /// 上次尺寸条件解析使用的声明容器内容盒；视口尺寸条件不读取它。
@@ -338,6 +342,19 @@ impl RetainedLayout {
         let overlays = std::mem::take(&mut builder.overlays);
         let any_presence_nodes = builder.cascade.has_any_presence();
         let size_conditions = builder.cascade.has_any_container_queries();
+        let mut icon_nodes = HashSet::new();
+        let mut image_nodes = HashSet::new();
+        for (&tnode, meta) in &builder.meta {
+            match meta.intrinsic {
+                Some(Intrinsic::Icon) => {
+                    icon_nodes.insert(tnode);
+                }
+                Some(Intrinsic::Image) => {
+                    image_nodes.insert(tnode);
+                }
+                _ => {}
+            }
+        }
         let state = Self {
             snapshot: snapshot.clone(),
             viewport,
@@ -354,8 +371,10 @@ impl RetainedLayout {
             theme: env.theme().clone(),
             theme_vars: builder.theme_vars,
             registered_fonts,
-            icons: env.icons().clone(),
-            images: env.images().clone(),
+            icons_version: env.icons().version(),
+            images_version: env.images().version(),
+            icon_nodes,
+            image_nodes,
             cascade: builder.cascade,
             hover_path: paths.hover_path().to_vec(),
             press_path: paths.press_path().to_vec(),
@@ -502,12 +521,130 @@ impl RetainedLayout {
         if self.theme != *env.theme() {
             self.theme = env.theme().clone();
         }
-        if self.icons != *env.icons() {
-            self.icons = env.icons().clone();
+        self.icons_version = env.icons().version();
+        self.images_version = env.images().version();
+    }
+
+    /// 共享增量注册表刷新入口（由全部 4 条保留入口共同调用，防止任何增量路径静默丢弃版本变更）：
+    /// - 仅 `icons_version` 变化：只重解析 `icon_nodes` 并推入 `last_style_dirty_nodes`（0 布局、0 级联）；
+    /// - `images_version` 变化：重解析 `image_nodes`；尺寸与占位态均未变时就地更新并推入 `last_style_dirty_nodes`
+    ///   （0 布局、0 级联）；若固有 `(width, height)` 或占位态变化，统一路由到单源
+    ///   `run_cascade_dirty_worklist` -> `element_layout` 管线（零影子重排逻辑）。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refresh_registry_nodes(
+        &mut self,
+        snapshot: &PresentationSnapshot,
+        viewport: Viewport,
+        env: &SceneEnv,
+        paths: &InteractionPaths,
+        motion: &Motion,
+        cascade_env: &Environment,
+        invalidated: &mut HashSet<TaffyNodeId>,
+    ) -> Result<u64, SceneError> {
+        let icons_changed = self.icons_version != env.icons().version();
+        let images_changed = self.images_version != env.images().version();
+        if !icons_changed && !images_changed {
+            return Ok(0);
         }
-        if self.images != *env.images() {
-            self.images = env.images().clone();
+
+        // Phase 1（纯只读解析与校验）：在全部图标与图像均校验通过前不修改任何 `RetainedLayout` 节点元数据，
+        // 保持内部保留树强异常安全（无部分写入），防止后续节点返回 `UnknownIcon` / `UnknownImage` 时留下半提交脏状态。
+        let mut pending_icon_updates: Vec<(TaffyNodeId, ResolvedIconEntry)> = Vec::new();
+        if icons_changed && !self.icon_nodes.is_empty() {
+            let mut icon_list: Vec<TaffyNodeId> = self.icon_nodes.iter().copied().collect();
+            crate::sort_util::sort_taffy_nodes(&mut icon_list);
+            for tnode in icon_list {
+                let Some(key) = self.meta.get(&tnode).and_then(|m| m.snapshot_key) else {
+                    continue;
+                };
+                let Some(element) = self.lookup_snapshot_element(snapshot, key) else {
+                    continue;
+                };
+                let fresh_icon = super::build::resolve_icon(element, env)?;
+                if self
+                    .meta
+                    .get(&tnode)
+                    .is_some_and(|meta| meta.icon.as_ref() != Some(&fresh_icon))
+                {
+                    pending_icon_updates.push((tnode, fresh_icon));
+                }
+            }
         }
+
+        let mut in_place_image_updates: Vec<(TaffyNodeId, ResolvedImage)> = Vec::new();
+        let mut fallback_layout_image_updates: Vec<(TaffyNodeId, ResolvedImage)> = Vec::new();
+        let mut layout_dirty_cascade: BTreeSet<zenui_style::cascade::NodeId> = BTreeSet::new();
+        if images_changed && !self.image_nodes.is_empty() {
+            let mut image_list: Vec<TaffyNodeId> = self.image_nodes.iter().copied().collect();
+            crate::sort_util::sort_taffy_nodes(&mut image_list);
+            for tnode in image_list {
+                let Some(key) = self.meta.get(&tnode).and_then(|m| m.snapshot_key) else {
+                    continue;
+                };
+                let Some(element) = self.lookup_snapshot_element(snapshot, key) else {
+                    continue;
+                };
+                let fresh_image = super::build::resolve_image(element, env)?;
+                let (unchanged, layout_or_placeholder_changed) =
+                    match self.meta.get(&tnode).and_then(|m| m.image.as_ref()) {
+                        Some(old) if old == &fresh_image => (true, false),
+                        Some(old) => (
+                            false,
+                            old.size() != fresh_image.size()
+                                || old.is_placeholder() != fresh_image.is_placeholder(),
+                        ),
+                        None => (false, true),
+                    };
+                if unchanged {
+                    continue;
+                }
+                if layout_or_placeholder_changed {
+                    if let Some(cid) = self.cascade.node_of_key(key) {
+                        layout_dirty_cascade.insert(cid);
+                    } else {
+                        fallback_layout_image_updates.push((tnode, fresh_image));
+                    }
+                } else {
+                    in_place_image_updates.push((tnode, fresh_image));
+                }
+            }
+        }
+
+        // Phase 2（原子提交）：先执行可能返回错误的单源级联布局重算，全部成功后再落地纯绘制就地更新。
+        let mut styles_resolved = 0u64;
+        if !layout_dirty_cascade.is_empty() {
+            styles_resolved += self.run_cascade_dirty_worklist(
+                snapshot,
+                viewport,
+                env,
+                paths,
+                motion,
+                cascade_env,
+                layout_dirty_cascade,
+                invalidated,
+            )?;
+        }
+        for (tnode, fresh_icon) in pending_icon_updates {
+            if let Some(meta) = self.meta.get_mut(&tnode) {
+                meta.icon = Some(fresh_icon);
+                self.last_style_dirty_nodes.push(tnode);
+            }
+        }
+        for (tnode, fresh_image) in in_place_image_updates {
+            if let Some(meta) = self.meta.get_mut(&tnode) {
+                meta.image = Some(fresh_image);
+                self.last_style_dirty_nodes.push(tnode);
+            }
+        }
+        for (tnode, fresh_image) in fallback_layout_image_updates {
+            if let Some(meta) = self.meta.get_mut(&tnode) {
+                meta.image = Some(fresh_image);
+                self.last_layout_was_full = true;
+                invalidate(&self.tree, self.root, tnode, invalidated);
+            }
+        }
+
+        Ok(styles_resolved)
     }
 
     /// 重解析由视口、外观、焦点与交互路径驱动的样式。
@@ -526,12 +663,12 @@ impl RetainedLayout {
         let viewport_changed = self.viewport != viewport;
         let global_changed = self.snapshot.appearance() != snapshot.appearance()
             || self.theme != *env.theme()
-            || self.icons != *env.icons()
-            || self.images != *env.images()
             || self.high_contrast != env.high_contrast()
             || self.forced_colors != env.forced_colors()
             || self.system_colors != env.system_colors()
             || self.reduced_motion != env.reduced_motion();
+        let registries_changed = self.icons_version != env.icons().version()
+            || self.images_version != env.images().version();
         let old_focus = self.snapshot.focus();
         let new_focus = snapshot.focus();
         let focus_changed = old_focus != new_focus || self.focus_visible != env.focus_visible();
@@ -551,6 +688,7 @@ impl RetainedLayout {
         if self.cascade.is_active() {
             if !viewport_changed
                 && !global_changed
+                && !registries_changed
                 && !focus_changed
                 && !paths_changed
                 && !pointer_changed
@@ -559,16 +697,32 @@ impl RetainedLayout {
             }
             let cascade_env = self.cascade_env_for(snapshot, viewport, env);
             if !global_changed {
-                let resolved = self.refresh_cascade_incremental(
-                    snapshot,
-                    viewport,
-                    env,
-                    paths,
-                    motion,
-                    &cascade_env,
-                    vp_dirty,
-                    invalidated,
-                )?;
+                let mut resolved =
+                    if viewport_changed || focus_changed || paths_changed || pointer_changed {
+                        self.refresh_cascade_incremental(
+                            snapshot,
+                            viewport,
+                            env,
+                            paths,
+                            motion,
+                            &cascade_env,
+                            vp_dirty,
+                            invalidated,
+                        )?
+                    } else {
+                        0
+                    };
+                if registries_changed {
+                    resolved += self.refresh_registry_nodes(
+                        snapshot,
+                        viewport,
+                        env,
+                        paths,
+                        motion,
+                        &cascade_env,
+                        invalidated,
+                    )?;
+                }
                 return Ok((resolved, viewport_size_changed));
             }
             let mut ignored_dirty = BTreeSet::new();
@@ -634,8 +788,6 @@ impl RetainedLayout {
         let snapshot_has_cascade = !snapshot.roots().is_empty();
         let global_changed = self.snapshot.appearance() != snapshot.appearance()
             || self.theme != *env.theme()
-            || self.icons != *env.icons()
-            || self.images != *env.images()
             || self.high_contrast != env.high_contrast()
             || self.forced_colors != env.forced_colors()
             || self.system_colors != env.system_colors()
@@ -725,6 +877,8 @@ impl RetainedLayout {
                 }
                 self.remove_pseudo_nodes_for(node, &mut removed_nodes)?;
                 removed_nodes.insert(node);
+                self.icon_nodes.remove(&node);
+                self.image_nodes.remove(&node);
                 self.meta.remove(&node);
                 self.tree.remove(node).map_err(layout_error)?;
                 self.target_layout_dirty = true;
@@ -739,8 +893,6 @@ impl RetainedLayout {
         let snapshot_has_cascade = !snapshot.roots().is_empty();
         let global_changed = self.snapshot.appearance() != snapshot.appearance()
             || self.theme != *env.theme()
-            || self.icons != *env.icons()
-            || self.images != *env.images()
             || self.high_contrast != env.high_contrast()
             || self.forced_colors != env.forced_colors()
             || self.system_colors != env.system_colors()
@@ -785,7 +937,7 @@ impl RetainedLayout {
             self.size_conditions =
                 self.cascade.has_any_container_queries() || !self.measures.is_empty();
             self.any_presence_nodes = self.cascade.has_any_presence();
-            let Some(styles_resolved) = self.try_apply_cascade_non_topology(
+            let Some(mut styles_resolved) = self.try_apply_cascade_non_topology(
                 snapshot,
                 delta,
                 viewport,
@@ -799,6 +951,15 @@ impl RetainedLayout {
             else {
                 return Ok(None);
             };
+            styles_resolved += self.refresh_registry_nodes(
+                snapshot,
+                viewport,
+                env,
+                paths,
+                motion,
+                &cascade_env,
+                &mut invalidated,
+            )?;
             if !invalidated.is_empty() || viewport_size_changed {
                 compute_layout(&mut self.tree, self.root, viewport, shaper)?;
             }
@@ -1273,6 +1434,15 @@ impl RetainedLayout {
                     ),
                 };
                 self.nodes.insert(key, made);
+                match intrinsic {
+                    Intrinsic::Icon => {
+                        self.icon_nodes.insert(made);
+                    }
+                    Intrinsic::Image => {
+                        self.image_nodes.insert(made);
+                    }
+                    _ => {}
+                }
                 self.meta.insert(made, meta);
                 Ok(made)
             }
@@ -1397,3 +1567,7 @@ pub(super) fn invalidate(
         current = tree.parent(node);
     }
 }
+
+#[cfg(test)]
+#[path = "retained_registry_tests.rs"]
+mod registry_tests;

@@ -39,7 +39,7 @@ use zenui_runtime::{MountPlan, MountResult, Read, Signal, Typeahead};
 pub struct SegmentEntry {
     key: String,
     label: String,
-    icon: Option<&'static str>,
+    icon: Option<zenui_asset::IconGlyph>,
     disabled: bool,
     access_key: Option<char>,
 }
@@ -56,10 +56,10 @@ impl SegmentEntry {
         }
     }
 
-    /// 在标签前放置一个内建或已注册图标；图标是装饰叶节点，方向性箭头
-    /// 自动镜像。
+    /// 在标签前放置一个编译期矢量图标；图标是装饰叶节点，方向性图标按
+    /// `RTL_MIRROR` 标记自动镜像。
     #[must_use]
-    pub fn icon(mut self, icon: &'static str) -> Self {
+    pub fn icon(mut self, icon: zenui_asset::IconGlyph) -> Self {
         self.icon = Some(icon);
         self
     }

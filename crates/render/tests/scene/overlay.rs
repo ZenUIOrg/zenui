@@ -49,7 +49,7 @@ fn padding_right(value: f32) -> String {
 }
 
 fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
-    SnapshotAttr::new(name, SnapshotValue::Text(value.to_owned()))
+    SnapshotAttr::new(name, SnapshotValue::text(value.to_owned()))
 }
 
 fn bool_attr(name: &'static str, value: bool) -> SnapshotAttr {
@@ -1886,7 +1886,7 @@ fn overlay_pass2_feedback_relayouts_arrow_child_and_incremental_refresh_preserve
     let mut snap2_attrs = placement_attrs("bottom", "start", 4.0);
     snap2_attrs.push(SnapshotAttr::new(
         "data-ping",
-        SnapshotValue::Text(String::from("1")),
+        SnapshotValue::text(String::from("1")),
     ));
     let snap2 = snapshot(vec![element(
         1,

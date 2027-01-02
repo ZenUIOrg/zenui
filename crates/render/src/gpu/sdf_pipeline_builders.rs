@@ -439,6 +439,7 @@ pub(in crate::gpu) enum SdfPipelineKind {
 pub(in crate::gpu) struct SdfPipelineBuildCtx {
     pub(in crate::gpu) vp_bgl: BindSlotLayoutId,
     pub(in crate::gpu) atlas_bgl: BindSlotLayoutId,
+    pub(in crate::gpu) image_bgl: BindSlotLayoutId,
     #[cfg_attr(not(feature = "slug-text"), allow(dead_code))]
     pub(in crate::gpu) slug_bgl: BindSlotLayoutId,
     pub(in crate::gpu) layer_bgl: BindSlotLayoutId,
@@ -529,7 +530,7 @@ fn build_one_sdf_pipeline(
         SdfPipelineKind::Image => Some(create_image_pipeline_with_depth(
             device,
             ctx.vp_bgl,
-            ctx.atlas_bgl,
+            ctx.image_bgl,
             ctx.format,
             ctx.depth_stencil,
         )),

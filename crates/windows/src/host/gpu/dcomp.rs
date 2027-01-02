@@ -699,6 +699,7 @@ impl Host {
             self.renderer
                 .render_prepared_with_recorder(&scene, &mut window.paint, view, &mut rec)
         {
+            self.renderer.rollback_unsubmitted_frame();
             if reconfigured {
                 return Err(HostError::Render(error));
             }
@@ -707,6 +708,7 @@ impl Host {
         }
 
         if let Err(error) = self.device.submit(self.device.finish_recorder(rec)) {
+            self.renderer.rollback_unsubmitted_frame();
             if matches!(error, GpuError::DeviceLost { .. }) {
                 window.persistent_target.invalidate();
                 window.paint_requested = true;
@@ -721,6 +723,7 @@ impl Host {
             self.surface_lost()?;
             return Ok(());
         }
+        self.renderer.clear_post_ephemeral_bgs();
         let _ = self.device.signal_and_wait_fence(RESIZE_FENCE_TIMEOUT_MS);
         window.staged_resize_frame = Some(StagedResizeFrame {
             frame,

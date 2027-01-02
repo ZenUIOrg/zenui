@@ -1265,6 +1265,8 @@ enum AttrCurrent {
     OptText(Option<String>),
     Bool(bool),
     Role(Role),
+    Icon(zenui_asset::IconGlyph),
+    Image(zenui_asset::ImageHandle),
 }
 
 /// 一个属性绑定的求值计划；已提交值只用于比较，写回仍以槽位为唯一权威。
@@ -1938,6 +1940,8 @@ enum RenderedValue<'a> {
     Text(&'a str),
     Bool(bool),
     Role(Role),
+    Icon(zenui_asset::IconGlyph),
+    Image(zenui_asset::ImageHandle),
 }
 
 #[cfg(test)]

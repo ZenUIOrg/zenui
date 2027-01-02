@@ -17,8 +17,10 @@ use zenui_gpu::{
     PowerPreference, PresentParams, ReadbackPixels, RenderBackend, RenderDevice,
     RenderPipelineDescriptor, RenderPipelineId, RenderSurface, SamplerDescriptor, SamplerId,
     StaticBindLayoutDescriptor, SurfaceAlphaMode, SurfaceConfig, TextureCopyOrigin,
-    TextureDataLayout, TextureDescriptor, TextureFormat, TextureId, TextureViewDescriptor,
-    TextureViewId, TransientPoolStats, TransientResourceRole, UploadRingSlice, VertexStepMode,
+    TextureDataLayout, TextureDescriptor, TextureDimension, TextureFormat, TextureId,
+    TextureUsages, TextureViewDescriptor, TextureViewId, TransientPoolStats, TransientResourceRole,
+    UploadRingSlice, ValidatedTexMeta, VertexStepMode, mip_extent,
+    validate_texture_view_descriptor,
 };
 
 pub use super::wgpu_conv::adapter_info_from_wgpu;
@@ -111,11 +113,19 @@ impl RenderBackend for WgpuBackend {
     }
 }
 
+pub(super) struct WgpuTextureViewEntry {
+    pub(super) view: wgpu::TextureView,
+    pub(super) mip_level_count: u32,
+    pub(super) format: TextureFormat,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
 #[derive(Default)]
 pub(super) struct ResourceTables {
     pub(super) buffers: HashMap<u64, wgpu::Buffer>,
     pub(super) textures: HashMap<u64, wgpu::Texture>,
-    pub(super) texture_views: HashMap<u64, wgpu::TextureView>,
+    pub(super) texture_views: HashMap<u64, WgpuTextureViewEntry>,
     pub(super) samplers: HashMap<u64, wgpu::Sampler>,
     pub(super) bind_slot_layouts: HashMap<u64, wgpu::BindGroupLayout>,
     pub(super) bind_groups: HashMap<u64, wgpu::BindGroup>,
@@ -255,12 +265,12 @@ impl WgpuDevice {
         let handle =
             ExternalTextureHandle::new(raw, 1, self.inner.epoch).expect("non-zero external id");
         self.with_tables_write(|t| {
-            let Some(raw_view) = t.texture_views.get(&view.raw()) else {
+            let Some(view_entry) = t.texture_views.get(&view.raw()) else {
                 return Err(GpuError::InvalidDescriptor {
                     message: format!("unknown texture view id {}", view.raw()),
                 });
             };
-            let tex = raw_view.texture();
+            let tex = view_entry.view.texture();
             if tex.dimension() != wgpu::TextureDimension::D2 {
                 return Err(GpuError::ExternalSurfaceInvalid {
                     message: String::from("external texture must be 2D"),
@@ -271,9 +281,9 @@ impl WgpuDevice {
                     message: String::from("external texture missing TEXTURE_BINDING usage"),
                 });
             }
-            if tex.width() != desc.width
-                || tex.height() != desc.height
-                || tex.format() != to_wgpu_format(desc.format)
+            if view_entry.width != desc.width
+                || view_entry.height != desc.height
+                || view_entry.format != desc.format
             {
                 return Err(GpuError::ExternalSurfaceInvalid {
                     message: String::from(
@@ -337,9 +347,21 @@ impl WgpuDevice {
     ) -> (TextureId, TextureViewId) {
         let tex_raw = self.alloc_raw_id();
         let view_raw = self.alloc_raw_id();
+        let format = from_wgpu_format(texture.format()).unwrap_or(TextureFormat::Bgra8Unorm);
+        let width = texture.width();
+        let height = texture.height();
         let mut tables = self.inner.tables.write().expect("wgpu tables lock");
         tables.textures.insert(tex_raw, texture);
-        tables.texture_views.insert(view_raw, view);
+        tables.texture_views.insert(
+            view_raw,
+            WgpuTextureViewEntry {
+                view,
+                mip_level_count: 1,
+                format,
+                width,
+                height,
+            },
+        );
         (
             TextureId::from_raw(tex_raw).expect("non-zero id"),
             TextureViewId::from_raw(view_raw).expect("non-zero id"),
@@ -618,16 +640,50 @@ impl RenderDevice for WgpuDevice {
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown texture id {}", texture.raw()),
             })?;
+        let tex_fmt = from_wgpu_format(tex.format()).ok_or(GpuError::UnsupportedFormat {
+            format: TextureFormat::Rgba8Unorm,
+        })?;
+        let tex_dim = match tex.dimension() {
+            wgpu::TextureDimension::D3 => TextureDimension::D3,
+            _ => TextureDimension::D2,
+        };
+        let tex_meta = ValidatedTexMeta {
+            size: Extent3d {
+                width: tex.width(),
+                height: tex.height(),
+                depth_or_array_layers: tex.depth_or_array_layers(),
+            },
+            format: tex_fmt,
+            dimension: tex_dim,
+            usage: TextureUsages::TEXTURE_BINDING,
+            mip_levels: tex.mip_level_count(),
+        };
+        let (view_fmt, _view_dim, base_mip_level, mip_level_count) =
+            validate_texture_view_descriptor(&tex_meta, desc)?;
+        let ext = mip_extent(&tex_meta, base_mip_level);
         let view = self.with_error_scope(|| {
             tex.create_view(&wgpu::TextureViewDescriptor {
                 label: desc.label,
                 format: desc.format.map(to_wgpu_format),
                 dimension: desc.dimension.map(to_wgpu_view_dimension),
+                base_mip_level,
+                mip_level_count: Some(mip_level_count),
                 ..Default::default()
             })
         })?;
         let raw = self.alloc_raw_id();
-        self.with_tables_write(|t| t.texture_views.insert(raw, view));
+        self.with_tables_write(|t| {
+            t.texture_views.insert(
+                raw,
+                WgpuTextureViewEntry {
+                    view,
+                    mip_level_count,
+                    format: view_fmt,
+                    width: ext.width,
+                    height: ext.height,
+                },
+            )
+        });
         Ok(TextureViewId::from_raw(raw).expect("non-zero id"))
     }
 
@@ -644,11 +700,13 @@ impl RenderDevice for WgpuDevice {
 
     fn texture_view_info(&self, view: TextureViewId) -> Option<(TextureFormat, u32, u32)> {
         self.with_tables_read(|t| {
-            let raw = t.texture_views.get(&view.raw())?;
-            let tex = raw.texture();
-            let fmt = from_wgpu_format(tex.format())?;
-            Some((fmt, tex.width(), tex.height()))
+            let entry = t.texture_views.get(&view.raw())?;
+            Some((entry.format, entry.width, entry.height))
         })
+    }
+
+    fn texture_view_mip_levels(&self, view: TextureViewId) -> Option<u32> {
+        self.with_tables_read(|t| Some(t.texture_views.get(&view.raw())?.mip_level_count))
     }
 
     fn write_texture_region(
@@ -797,7 +855,7 @@ impl RenderDevice for WgpuDevice {
                         let view = tables
                             .texture_views
                             .get(&view_id.raw())
-                            .cloned()
+                            .map(|entry| entry.view.clone())
                             .ok_or_else(|| GpuError::InvalidDescriptor {
                                 message: format!("unknown texture view id {}", view_id.raw()),
                             })?;

@@ -18,6 +18,10 @@ fn attr_text<'a>(el: &'a SnapshotElement, name: &str) -> Option<&'a str> {
     el.attr(name).and_then(SnapshotAttr::as_text)
 }
 
+fn attr_icon(el: &SnapshotElement, name: &str) -> Option<IconGlyph> {
+    el.attr(name).and_then(SnapshotAttr::as_icon)
+}
+
 #[test]
 fn card_publishes_all_seven_slots_sizes_and_polymorphic_render() {
     let mut runtime = Runtime::with_clock(FakeClock::new());
@@ -168,12 +172,12 @@ fn alert_publishes_assertive_role_variants_slots_and_action() {
             view! {
                 <view class="flex flex-col gap-3">
                     <Alert aria:label="DefaultAlert">
-                        <icon name="info" />
+                        <icon glyph={zenui::icons::INFO} />
                         <AlertTitle aria:label="ATitle">"Heads up"</AlertTitle>
                         <AlertDescription aria:label="ADesc">"System updated."</AlertDescription>
                     </Alert>
                     <Alert aria:label="DestructiveAlert" variant={AlertVariant::Destructive}>
-                        <icon name="circle-alert" />
+                        <icon glyph={zenui::icons::CIRCLE_ALERT} />
                         <AlertTitle>"Sync failed"</AlertTitle>
                         <AlertDescription>"Retry when online."</AlertDescription>
                         <AlertAction aria:label="AAction">
@@ -237,7 +241,7 @@ fn kbd_label_skeleton_and_spinner_publish_roles_animations_and_overrides() {
                     <Spinner aria:label="HiddenSpinner" aria:hidden={true} />
                     <Spinner
                         aria:label="CustomSpinner"
-                        render={|part| view! { <icon name="loader" part={part} /> }}
+                        render={|part| view! { <icon glyph={zenui::icons::LOADER} part={part} /> }}
                     />
                 </view>
             }
@@ -270,7 +274,10 @@ fn kbd_label_skeleton_and_spinner_publish_roles_animations_and_overrides() {
 
     let default_spinner = element(&snap, "Loading");
     assert_eq!(default_spinner.tag(), "icon");
-    assert_eq!(attr_text(default_spinner, "name"), Some("loader-2"));
+    assert_eq!(
+        attr_icon(default_spinner, "glyph"),
+        Some(zenui::icons::LOADER_2)
+    );
     assert_eq!(attr_text(default_spinner, "data-slot"), Some("spinner"));
     assert_eq!(default_spinner.semantics().role(), Some(Role::Status));
     assert_eq!(animation(default_spinner), BuiltinAnimationVal::Spin);
@@ -287,7 +294,10 @@ fn kbd_label_skeleton_and_spinner_publish_roles_animations_and_overrides() {
     );
 
     let custom_spinner = element(&snap, "CustomSpinner");
-    assert_eq!(attr_text(custom_spinner, "name"), Some("loader"));
+    assert_eq!(
+        attr_icon(custom_spinner, "glyph"),
+        Some(zenui::icons::LOADER)
+    );
     assert_eq!(attr_text(custom_spinner, "data-slot"), Some("spinner"));
     assert_eq!(custom_spinner.semantics().role(), Some(Role::Status));
 }

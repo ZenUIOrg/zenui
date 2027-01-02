@@ -50,6 +50,7 @@ pub(super) struct NativeVectorEngine {
     device: PlatformDevice,
     format: TextureFormat,
     vp_bgl: BindSlotLayoutId,
+    image_bgl: BindSlotLayoutId,
     // 字段顺序严格子先父后：`iso`（其临时绑定组可引用 `clips.pages`）先于 `clips`
     // （其临时绑定组引用 `strips.alphas_sb`），`clips` 先于 `strips`。
     iso: IsolationLayerEngine,
@@ -90,7 +91,7 @@ impl NativeVectorEngine {
         device: &PlatformDevice,
         format: TextureFormat,
         vp_bgl: BindSlotLayoutId,
-        atlas_bgl: BindSlotLayoutId,
+        image_bgl: BindSlotLayoutId,
     ) -> Self {
         let ubo_align = u64::from(
             device
@@ -102,9 +103,10 @@ impl NativeVectorEngine {
             device: device.clone(),
             format,
             vp_bgl,
+            image_bgl,
             iso: IsolationLayerEngine::new(device, format),
             clips: ClipMaskPool::new(device),
-            strips: SparseStripPipelines::new(device, format, vp_bgl, atlas_bgl),
+            strips: SparseStripPipelines::new(device, format, vp_bgl, image_bgl),
             dummy_clip_chain: DummyClipChainBuffer::new(device),
             ubo_align,
             vp_ubo_buffer: None,
@@ -342,7 +344,7 @@ impl NativeVectorEngine {
             let samplers = atlas.ensure_shared_samplers(&self.device);
             for &tex_id in &self.plan.referenced_images {
                 if let Some(bg) =
-                    images.prepare_single_bind_group(&self.device, atlas_bgl, samplers, tex_id)
+                    images.prepare_single_bind_group(&self.device, self.image_bgl, samplers, tex_id)
                 {
                     image_bgs.insert(tex_id, bg);
                 } else if let Some(&(view_id, _)) = external_textures.get(&tex_id) {
@@ -350,7 +352,7 @@ impl NativeVectorEngine {
                         .device
                         .create_bind_group(&BindGroupDescriptor {
                             label: Some("zenui native external filter image bg"),
-                            layout: atlas_bgl,
+                            layout: self.image_bgl,
                             entries: &[
                                 BindSlotEntry {
                                     binding: 0,
@@ -363,6 +365,10 @@ impl NativeVectorEngine {
                                 BindSlotEntry {
                                     binding: 2,
                                     resource: BindSlotResource::Sampler(samplers.linear),
+                                },
+                                BindSlotEntry {
+                                    binding: 3,
+                                    resource: BindSlotResource::Sampler(samplers.trilinear),
                                 },
                             ],
                         })
@@ -623,7 +629,7 @@ impl NativeVectorEngine {
             let samplers = atlas.ensure_shared_samplers(&self.device);
             for &tex_id in &self.plan.referenced_images {
                 if let Some(bg) =
-                    images.prepare_single_bind_group(&self.device, atlas_bgl, samplers, tex_id)
+                    images.prepare_single_bind_group(&self.device, self.image_bgl, samplers, tex_id)
                 {
                     image_bgs.insert(tex_id, bg);
                 } else if let Some(&(view_id, _)) = external_textures.get(&tex_id) {
@@ -631,7 +637,7 @@ impl NativeVectorEngine {
                         .device
                         .create_bind_group(&BindGroupDescriptor {
                             label: Some("zenui native external filter image bg"),
-                            layout: atlas_bgl,
+                            layout: self.image_bgl,
                             entries: &[
                                 BindSlotEntry {
                                     binding: 0,
@@ -644,6 +650,10 @@ impl NativeVectorEngine {
                                 BindSlotEntry {
                                     binding: 2,
                                     resource: BindSlotResource::Sampler(samplers.linear),
+                                },
+                                BindSlotEntry {
+                                    binding: 3,
+                                    resource: BindSlotResource::Sampler(samplers.trilinear),
                                 },
                             ],
                         })

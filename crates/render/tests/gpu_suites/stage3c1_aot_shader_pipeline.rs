@@ -17,10 +17,11 @@ use zenui_gpu::{
     BindingSlotKind, BlendMode, BufferDescriptor, BufferUsages, ClearColor, ColorAttachment,
     ColorTargetState, ColorWrites, CommandRecorder, Extent3d, GpuError, LiveResourceCounts, LoadOp,
     PrimitiveTopology, RenderDevice, RenderPassDescriptor, RenderPipelineDescriptor,
-    SAMPLER_HEAP_SLOT_LINEAR_CLAMP, SAMPLER_HEAP_SLOT_NEAREST_CLAMP, ShaderModuleDescriptor,
-    ShaderSourcePayload, ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry,
-    StoreOp, TargetOpacityClass, TextureDescriptor, TextureFormat, TextureUsages,
-    TextureViewDescriptor, compute_sha256, format_sha256_hex, validate_dxbc_container,
+    SAMPLER_HEAP_SLOT_LINEAR_CLAMP, SAMPLER_HEAP_SLOT_NEAREST_CLAMP,
+    SAMPLER_HEAP_SLOT_TRILINEAR_CLAMP, ShaderModuleDescriptor, ShaderSourcePayload,
+    ShaderStageFlags, StaticBindLayoutDescriptor, StaticBindSlotEntry, StoreOp, TargetOpacityClass,
+    TextureDescriptor, TextureFormat, TextureUsages, TextureViewDescriptor, compute_sha256,
+    format_sha256_hex, validate_dxbc_container,
 };
 use zenui_render::gpu::aot_shaders;
 
@@ -89,8 +90,8 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 }
 
 #[test]
-fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
-    let expected_shaders = 13
+fn stage3c1_all_29_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
+    let expected_shaders = 14
         + usize::from(cfg!(feature = "dashed-borders"))
         + usize::from(cfg!(feature = "shadows")) * 3
         + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)
@@ -259,7 +260,7 @@ fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         );
     }
 
-    let expected_dxil = 26
+    let expected_dxil = 28
         + usize::from(cfg!(feature = "dashed-borders")) * 2
         + usize::from(cfg!(feature = "shadows")) * 6
         + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10) * 2
@@ -279,9 +280,9 @@ fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
         feature = "shadows",
         feature = "optical-material"
     )) {
-        10
+        11
     } else {
-        5
+        6
     };
     assert!(
         total_sampler_heaps >= min_sampler_heaps,
@@ -322,6 +323,7 @@ fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
             "mask_affine_sample",
             &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
         ),
+        ("mip_downsample", &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)]),
         (
             "optical_material",
             &[(0, 1, SAMPLER_HEAP_SLOT_LINEAR_CLAMP)],
@@ -331,6 +333,7 @@ fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
             &[
                 (1, 1, SAMPLER_HEAP_SLOT_NEAREST_CLAMP),
                 (1, 2, SAMPLER_HEAP_SLOT_LINEAR_CLAMP),
+                (1, 3, SAMPLER_HEAP_SLOT_TRILINEAR_CLAMP),
             ],
         ),
         ("sdf_layer", &[(1, 1, SAMPLER_HEAP_SLOT_NEAREST_CLAMP)]),
@@ -357,6 +360,7 @@ fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
             &[
                 (2, 1, SAMPLER_HEAP_SLOT_NEAREST_CLAMP),
                 (2, 2, SAMPLER_HEAP_SLOT_LINEAR_CLAMP),
+                (2, 3, SAMPLER_HEAP_SLOT_TRILINEAR_CLAMP),
             ],
         ),
     ];

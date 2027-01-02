@@ -16,7 +16,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     (
         "zenui",
         &[
+            "zenui-asset",
             "zenui-core",
+            "zenui-icons-lucide",
             "zenui-style",
             "zenui-presentation",
             "zenui-view",
@@ -26,9 +28,17 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "zenui-shadcn",
         ],
     ),
+    ("zenui-asset", &[]),
+    ("zenui-icons-lucide", &["zenui-asset"]),
+    (
+        "zenui-icons-lucide-catalog",
+        &["zenui-asset", "zenui-icons-lucide"],
+    ),
     (
         "zenui-shadcn",
         &[
+            "zenui-asset",
+            "zenui-icons-lucide",
             "zenui-macro",
             "zenui-runtime",
             "zenui-style",
@@ -39,8 +49,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
     (
         "zenui-ui",
         &[
+            "zenui-asset",
             "zenui-behavior",
             "zenui-core",
+            "zenui-icons-lucide",
             "zenui-style",
             "zenui-presentation",
             "zenui-view",
@@ -75,16 +87,22 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("zenui-tailwind", &["zenui-css", "zenui-style"]),
     (
         "zenui-macro",
-        &["zenui-style", "zenui-css", "zenui-tailwind"],
+        &["zenui-asset", "zenui-style", "zenui-css", "zenui-tailwind"],
     ),
-    ("zenui-presentation", &["zenui-style"]),
+    ("zenui-presentation", &["zenui-asset", "zenui-style"]),
     (
         "zenui-view",
-        &["zenui-core", "zenui-style", "zenui-presentation"],
+        &[
+            "zenui-asset",
+            "zenui-core",
+            "zenui-style",
+            "zenui-presentation",
+        ],
     ),
     (
         "zenui-runtime",
         &[
+            "zenui-asset",
             "zenui-core",
             "zenui-style",
             "zenui-tailwind",
@@ -99,6 +117,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     (
         "zenui-render",
         &[
+            "zenui-asset",
             "zenui-gpu",
             "zenui-dx12",
             "zenui-presentation",
@@ -120,10 +139,24 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ),
     ("zenui-conformance", &["zenui", "zenui-windows"]),
     ("zenui-demo", &["zenui-macro", "zenui-runtime"]),
-    ("zenui-gallery", &["zenui", "zenui-render", "zenui-windows"]),
+    (
+        "zenui-gallery",
+        &[
+            "zenui",
+            "zenui-icons-lucide-catalog",
+            "zenui-render",
+            "zenui-windows",
+        ],
+    ),
     (
         "zenui-perf",
-        &["zenui-macro", "zenui-render", "zenui-runtime", "zenui-ui"],
+        &[
+            "zenui-icons-lucide",
+            "zenui-macro",
+            "zenui-render",
+            "zenui-runtime",
+            "zenui-ui",
+        ],
     ),
     ("zenui-test", &["zenui", "zenui-render", "zenui-host"]),
     (
@@ -150,7 +183,10 @@ const ALLOWED: &[(&str, &[&str])] = &[
         ],
     ),
     ("zenui-cli", &["zenui-css", "zenui-style", "zenui-tailwind"]),
-    ("xtask", &["zenui-cli", "zenui-gpu", "zenui-style"]),
+    (
+        "xtask",
+        &["zenui-asset", "zenui-cli", "zenui-gpu", "zenui-style"],
+    ),
 ];
 
 /// 独立 DX12 后端 `zenui-dx12` 允许启用的最小 `windows` crate 特性白名单（ADR-0095）。
@@ -181,9 +217,12 @@ const DX12_ALLOWED_WINDOWS_FEATURES: &[&str] = &[
 /// 实时 DFS 无环校验。
 const RANKS: &[(&str, u8)] = &[
     // R0：零引擎词汇与被动 IR
+    ("zenui-asset", 0),
     ("zenui-core", 0),
     ("zenui-css-ir", 0),
-    // R1：解析/编译前端、契约层与预拆分的 style/css（Wave 3 将 style 升至 R2 并删除 css）
+    // R1：解析/编译前端、契约层、零链接图标包与预拆分的 style/css（Wave 3 将 style 升至 R2 并删除 css）
+    ("zenui-icons-lucide", 1),
+    ("zenui-icons-lucide-catalog", 1),
     ("zenui-css-value-parse", 1),
     ("zenui-css-parse", 1),
     ("zenui-css", 1),
@@ -226,6 +265,7 @@ const RANKS: &[(&str, u8)] = &[
 /// 同层（`rank(A) == rank(B)`）允许的正常/build 依赖白名单（须严格无环）。
 const SAME_RANK_EDGES: &[(&str, &str)] = &[
     // R1 过渡同层边
+    ("zenui-icons-lucide-catalog", "zenui-icons-lucide"),
     ("zenui-css-parse", "zenui-css-value-parse"),
     ("zenui-css", "zenui-css-parse"),
     ("zenui-css", "zenui-css-value-parse"),
@@ -1018,12 +1058,27 @@ fn check_special_rules(
             }
         }
     }
+    if package.name == "zenui-asset" {
+        if dependency.workspace {
+            violations.push(format!(
+                "零引擎资产契约：zenui-asset 必须保持零 workspace 依赖，发现 {}（{}）",
+                dependency.name,
+                dependency.kind.label()
+            ));
+        } else {
+            violations.push(format!(
+                "零引擎资产契约：zenui-asset 必须保持纯 std 零外部依赖，发现 `{}`（{}）",
+                dependency.name,
+                dependency.kind.label()
+            ));
+        }
+    }
     if package.name == "zenui-presentation"
         && dependency.workspace
-        && dependency.name != "zenui-style"
+        && !matches!(dependency.name.as_str(), "zenui-style" | "zenui-asset")
     {
         violations.push(format!(
-            "数据契约：zenui-presentation 只允许 zenui-style，发现 {}（{}）",
+            "数据契约：zenui-presentation 只允许 zenui-style 与 zenui-asset，发现 {}（{}）",
             dependency.name,
             dependency.kind.label()
         ));
@@ -1713,5 +1768,45 @@ mod tests {
                 "missing `{needle}` in {violations:?}"
             );
         }
+    }
+
+    #[test]
+    fn zenui_asset_must_stay_std_only_and_icons_catalog_same_rank_passes() {
+        let valid_ws = workspace_with(vec![
+            pkg("zenui-asset", vec![]),
+            pkg(
+                "zenui-icons-lucide",
+                vec![ws_dep("zenui-asset", DepKind::Normal, None)],
+            ),
+            pkg(
+                "zenui-icons-lucide-catalog",
+                vec![
+                    ws_dep("zenui-asset", DepKind::Normal, None),
+                    ws_dep("zenui-icons-lucide", DepKind::Normal, None),
+                ],
+            ),
+        ]);
+        check(&valid_ws).expect("std-only asset + same-rank icons catalog should pass");
+
+        let invalid_ws = workspace_with(vec![pkg(
+            "zenui-asset",
+            vec![
+                ws_dep("zenui-core", DepKind::Normal, None),
+                ext_dep("serde", DepKind::Normal, None, &[]),
+            ],
+        )]);
+        let violations = check(&invalid_ws).err().expect("must reject asset deps");
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("zenui-asset 必须保持零 workspace 依赖")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|m| m.contains("zenui-asset 必须保持纯 std 零外部依赖")),
+            "{violations:?}"
+        );
     }
 }

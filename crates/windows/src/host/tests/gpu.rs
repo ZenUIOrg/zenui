@@ -2039,7 +2039,7 @@ fn in_size_move_suppresses_hover_pass2_and_motion_timers_then_resumes_on_cancel_
                     // 拖拽模式下被抑制为单遍构建。
                     view! {
                         <view class="flex flex-col p-[12px] bg-[#ffffff]">
-                            <icon name="loader-2" class="w-[16px] h-[16px] animate-spin" />
+                            <icon glyph={zenui_icons_lucide::LOADER_2} class="w-[16px] h-[16px] animate-spin" />
                             <view class="flex justify-end w-full">
                                 <button aria:label="hover-box" class="w-[80px] h-[32px] hover:bg-[#cccccc] bg-[#dddddd]">"Hit"</button>
                             </view>

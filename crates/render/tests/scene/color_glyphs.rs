@@ -60,7 +60,7 @@ fn input_element(
         "text-input",
         vec![SnapshotAttr::new(
             "value",
-            SnapshotValue::Text(value.to_owned()),
+            SnapshotValue::text(value.to_owned()),
         )],
         Some(TextEditState::new(
             caret,

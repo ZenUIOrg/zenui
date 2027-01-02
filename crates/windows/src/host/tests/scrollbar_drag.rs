@@ -17,7 +17,7 @@ fn icons_like_card(index: usize) -> MountResult<MountPlan> {
             style:width={once(px(140.0))}
             style:height={once(px(88.0))}
         >
-            <icon name="check" class="size-6" />
+            <icon glyph={zenui_icons_lucide::CHECK} class="size-6" />
             <text class="text-xs">{once(title)}</text>
         </button>
     }

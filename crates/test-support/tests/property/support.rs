@@ -289,7 +289,7 @@ pub fn boxed(
 
 /// 一条文本数据属性。
 pub fn text_attr(name: &'static str, value: &str) -> SnapshotAttr {
-    SnapshotAttr::new(name, SnapshotValue::Text(value.to_owned()))
+    SnapshotAttr::new(name, SnapshotValue::text(value.to_owned()))
 }
 
 /// 一条宽度声明。

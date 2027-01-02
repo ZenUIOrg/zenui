@@ -851,7 +851,7 @@ fn an_absolute_text_input_keeps_text_and_caret_inside_its_rect() {
         "",
         vec![SnapshotAttr::new(
             "value",
-            SnapshotValue::Text(String::from("hello")),
+            SnapshotValue::text(String::from("hello")),
         )],
         Some(TextEditState::new(2, 2, None, None, None)),
         semantics("draft"),

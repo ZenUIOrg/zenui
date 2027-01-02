@@ -1,25 +1,37 @@
-//! 确定性图标 gallery 探针：全部内建 Lucide 字形与自定义 SVG 字形按 LTR/RTL 布局并打印放置。
+//! 确定性图标 gallery 探针：常用 Lucide 编译期字形与自定义 SVG 字形按 LTR/RTL 布局并打印放置。
 //!
 //! Run with `cargo run -p zenui-render --example icon_gallery --locked`.
-//! 使用 Tailwind 4.3.5 工具类（`size-6`、`stroke-2`、`rtl:-scale-x-100`）验证图标名称解析、
-//! 内容盒、描边与 RTL 水平翻转；它不打开窗口，也不做像素断言。
+//! 使用编译期 `<icon glyph={...} />` 与 `IconFlags::RTL_MIRROR` 自动镜像验证内容盒、描边与 RTL 语义；
+//! 它不打开窗口，也不做像素断言。
 
 use zenui::prelude::*;
 use zenui::view::{attr, element, semantic_label};
 use zenui_render::{
-    BuiltinIcon, IconRegistry, IconShape, InteractionPaths, Scene, SceneEnv, Viewport,
+    IconGlyph, IconRegistry, IconShape, InteractionPaths, Scene, SceneEnv, Viewport,
 };
 
+const SAMPLE_ICONS: &[(&str, IconGlyph)] = &[
+    ("arrow-down", zenui::icons::ARROW_DOWN),
+    ("arrow-right", zenui::icons::ARROW_RIGHT),
+    ("check", zenui::icons::CHECK),
+    ("chevron-left", zenui::icons::CHEVRON_LEFT),
+    ("chevron-right", zenui::icons::CHEVRON_RIGHT),
+    ("circle-check", zenui::icons::CIRCLE_CHECK),
+    ("info", zenui::icons::INFO),
+    ("loader-2", zenui::icons::LOADER_2),
+    ("panel-left", zenui::icons::PANEL_LEFT),
+    ("search", zenui::icons::SEARCH),
+    ("send", zenui::icons::SEND),
+    ("star", zenui::icons::STAR),
+    ("triangle-alert", zenui::icons::TRIANGLE_ALERT),
+    ("x", zenui::icons::X),
+];
+
 fn gallery(_: Option<WindowCtx>) -> MountResult<MountPlan> {
-    let mut children = Vec::with_capacity(BuiltinIcon::ALL.len() + 1);
-    for &builtin in BuiltinIcon::ALL {
-        let classes = if builtin.is_directional() {
-            "size-6 rtl:-scale-x-100"
-        } else {
-            "size-6"
-        };
-        let node = element("icon", vec![attr("name", builtin.name())], Vec::new())
-            .with_class_input(once(classes.to_owned()));
+    let mut children = Vec::with_capacity(SAMPLE_ICONS.len() + 1);
+    for &(_name, glyph) in SAMPLE_ICONS {
+        let node = element("icon", vec![attr("glyph", glyph)], Vec::new())
+            .with_class_input(once("size-6".to_owned()));
         children.push(node);
     }
     let custom = element(
@@ -39,15 +51,22 @@ fn custom_mark() -> IconShape {
     IconShape::from_svg_paths(["M4 4L20 4L12 20Z"]).expect("valid SVG triangle")
 }
 
-fn icon_id(snapshot: &PresentationSnapshot, name: &str) -> NodeId {
+fn icon_id(snapshot: &PresentationSnapshot, name: &str, glyph: Option<IconGlyph>) -> NodeId {
     snapshot
         .elements()
         .find(|element| {
             element.tag() == "icon"
-                && element
-                    .attr("name")
-                    .and_then(SnapshotAttr::as_text)
-                    .is_some_and(|value| value == name)
+                && if let Some(target) = glyph {
+                    element
+                        .attr("glyph")
+                        .and_then(SnapshotAttr::as_icon)
+                        .is_some_and(|value| value == target)
+                } else {
+                    element
+                        .attr("name")
+                        .and_then(SnapshotAttr::as_text)
+                        .is_some_and(|value| value == name)
+                }
         })
         .map(SnapshotElement::id)
         .unwrap_or_else(|| panic!("no icon named {name}"))
@@ -70,25 +89,35 @@ fn main() {
         )
         .expect("icon scene");
         println!("direction={direction:?}");
-        for builtin in BuiltinIcon::ALL {
-            report(&snapshot, &scene, builtin.name());
+        for &(name, glyph) in SAMPLE_ICONS {
+            report(&snapshot, &scene, name, Some(glyph), direction);
         }
-        report(&snapshot, &scene, "app-mark");
+        report(&snapshot, &scene, "app-mark", None, direction);
     }
 }
 
-fn report(snapshot: &PresentationSnapshot, scene: &Scene, name: &str) {
-    let element = scene.node(icon_id(snapshot, name)).expect("icon element");
+fn report(
+    snapshot: &PresentationSnapshot,
+    scene: &Scene,
+    name: &str,
+    glyph: Option<IconGlyph>,
+    direction: Direction,
+) {
+    let element = scene
+        .node(icon_id(snapshot, name, glyph))
+        .expect("icon element");
     let icon = element.icon().expect("icon placement");
-    let flipped = element.world_transform_components()[0] < 0.0;
+    let rtl_mirror = direction == Direction::Rtl
+        && icon.flags().contains(zenui_render::IconFlags::RTL_MIRROR)
+        && !icon.mirror_opt_out();
     println!(
-        "  {name}: x={} y={} size={}x{} stroke={} rtl_flipped={} paths={}",
+        "  {name}: x={} y={} size={}x{} stroke={} rtl_mirror={} bytecode_len={}",
         icon.rect().x,
         icon.rect().y,
         icon.rect().width,
         icon.rect().height,
         icon.stroke_width(),
-        flipped,
-        icon.shape().paths().len(),
+        rtl_mirror,
+        icon.glyph().bytecode().len(),
     );
 }

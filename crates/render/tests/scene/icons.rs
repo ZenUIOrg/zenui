@@ -1,6 +1,6 @@
 #![allow(unused_braces)]
 
-//! 验收：`icon` 叶节点的词汇、布局、绘制输入、方向、注册表与辅助功能语义。
+//! 验收：`icon` 叶节点的编译期字形、布局、绘制输入、RTL 自动镜像与 `mirror={false}`、注册表覆盖与辅助功能语义。
 
 use zenui::prelude::*;
 use zenui::style::theme::Theme;
@@ -11,9 +11,9 @@ use zenui_presentation::{
     SnapshotAttr, SnapshotSemantics, SnapshotValue,
 };
 use zenui_render::{
-    BuiltinIcon, IconCommand, IconElement, IconPath, IconRegistry, IconShape, InteractionPaths,
-    PaintCache, Point as ScenePoint, Scene, SceneCache, SceneEnv, SceneError, Viewport, Visual,
-    accessibility,
+    IconCommand, IconElement, IconFlags, IconGlyph, IconPath, IconRegistry, IconShape,
+    InteractionPaths, PaintCache, Point as ScenePoint, ResolvedIconGlyph, Scene, SceneCache,
+    SceneEnv, SceneError, Viewport, Visual, accessibility,
 };
 
 fn viewport() -> Viewport {
@@ -43,7 +43,11 @@ fn element(
 }
 
 fn name_attr(name: &str) -> SnapshotAttr {
-    SnapshotAttr::new("name", SnapshotValue::Text(name.to_owned()))
+    SnapshotAttr::new("name", SnapshotValue::text(name.to_owned()))
+}
+
+fn glyph_attr(glyph: IconGlyph) -> SnapshotAttr {
+    SnapshotAttr::new("glyph", SnapshotValue::Icon(glyph))
 }
 
 fn icon(
@@ -54,6 +58,22 @@ fn icon(
 ) -> SnapshotNode {
     let attrs = name.map(name_attr).into_iter().collect();
     element(slot, "icon", attrs, styles, semantics, Vec::new())
+}
+
+fn glyph_icon(
+    slot: u32,
+    glyph: IconGlyph,
+    styles: StyleSet,
+    semantics: SnapshotSemantics,
+) -> SnapshotNode {
+    element(
+        slot,
+        "icon",
+        vec![glyph_attr(glyph)],
+        styles,
+        semantics,
+        Vec::new(),
+    )
 }
 
 fn view(children: Vec<SnapshotNode>) -> SnapshotNode {
@@ -84,28 +104,41 @@ fn scene_icon(scene: &Scene, slot: u32) -> &IconElement {
 }
 
 #[test]
-fn every_builtin_icon_emits_a_visible_glyph() {
-    for builtin in BuiltinIcon::ALL {
+fn compiled_lucide_icons_emit_visible_glyphs() {
+    let samples = [
+        zenui::icons::ARROW_DOWN,
+        zenui::icons::CHECK,
+        zenui::icons::CHEVRON_LEFT,
+        zenui::icons::CHEVRON_RIGHT,
+        zenui::icons::CIRCLE_CHECK,
+        zenui::icons::INFO,
+        zenui::icons::LOADER_2,
+        zenui::icons::PANEL_LEFT,
+        zenui::icons::SEARCH,
+        zenui::icons::STAR,
+        zenui::icons::TRIANGLE_ALERT,
+        zenui::icons::X,
+    ];
+    for glyph in samples {
         let snapshot = snapshot(
             1,
-            vec![view(vec![icon(
+            vec![view(vec![glyph_icon(
                 2,
-                Some(builtin.name()),
+                glyph,
                 StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             )])],
         );
         let scene = build(&snapshot, &SceneEnv::default()).expect("icon scene");
         let element = scene.node(node(2)).expect("icon element");
-        assert_eq!(element.visual(), Visual::Icon, "{}", builtin.name());
+        assert_eq!(element.visual(), Visual::Icon, "{glyph:?}");
         let placement = element.icon().expect("icon placement");
-        assert_eq!(placement.rect().width, 16.0, "{}", builtin.name());
-        assert_eq!(placement.rect().height, 16.0, "{}", builtin.name());
-        assert!(!placement.shape().is_empty(), "{}", builtin.name());
+        assert_eq!(placement.rect().width, 16.0, "{glyph:?}");
+        assert_eq!(placement.rect().height, 16.0, "{glyph:?}");
+        assert!(!placement.glyph().is_empty(), "{glyph:?}");
         assert!(
             scene.hit_test(ScenePoint::new(8.0, 8.0)) == Some(node(2)),
-            "{} participates in hit testing",
-            builtin.name()
+            "{glyph:?} participates in hit testing"
         );
     }
 }
@@ -115,13 +148,18 @@ fn icons_take_tokenized_size_and_text_color() {
     let snapshot = snapshot(
         1,
         vec![view(vec![
-            icon(
+            glyph_icon(
                 2,
-                Some("check"),
+                zenui::icons::CHECK,
                 classes("w-6 h-6 text-muted-foreground"),
                 SnapshotSemantics::default(),
             ),
-            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
+            glyph_icon(
+                3,
+                zenui::icons::X,
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
         ])],
     );
     let scene = build(&snapshot, &SceneEnv::default()).expect("icon scene");
@@ -147,16 +185,21 @@ fn icon_stroke_uses_border_width_tokens_and_defaults_to_two_design_units() {
     let snapshot = snapshot(
         1,
         vec![view(vec![
-            icon(
+            glyph_icon(
                 2,
-                Some("check"),
+                zenui::icons::CHECK,
                 classes("stroke-2 w-4 h-4"),
                 SnapshotSemantics::default(),
             ),
-            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
-            icon(
+            glyph_icon(
+                3,
+                zenui::icons::X,
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            glyph_icon(
                 4,
-                Some("minus"),
+                zenui::icons::MINUS,
                 classes("stroke-0"),
                 SnapshotSemantics::default(),
             ),
@@ -170,7 +213,7 @@ fn icon_stroke_uses_border_width_tokens_and_defaults_to_two_design_units() {
 }
 
 #[test]
-fn custom_registry_entries_resolve_by_stable_name_and_shadow_builtins() {
+fn custom_registry_entries_resolve_by_stable_name_and_shadow_named_glyphs() {
     let custom = IconShape::new([IconPath::filled([
         IconCommand::move_to(3.0, 3.0),
         IconCommand::line_to(21.0, 3.0),
@@ -191,27 +234,33 @@ fn custom_registry_entries_resolve_by_stable_name_and_shadow_builtins() {
                 StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
-            icon(
+            glyph_icon(
                 3,
-                Some("check"),
+                zenui::icons::CHECK,
                 StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
-            icon(
+            glyph_icon(
                 4,
-                Some("star"),
+                zenui::icons::STAR,
                 StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
         ])],
     );
     let scene = build(&snapshot, &env).expect("registered icons resolve");
-    assert_eq!(scene_icon(&scene, 2).shape(), &custom);
-    assert_eq!(scene_icon(&scene, 3).shape(), &shadow);
     assert_eq!(
-        scene_icon(&scene, 4).shape(),
-        &BuiltinIcon::Star.shape(),
-        "unshadowed builtins remain resolvable"
+        scene_icon(&scene, 2).glyph(),
+        &ResolvedIconGlyph::from(custom)
+    );
+    assert_eq!(
+        scene_icon(&scene, 3).glyph(),
+        &ResolvedIconGlyph::from(shadow)
+    );
+    assert_eq!(
+        scene_icon(&scene, 4).glyph(),
+        &ResolvedIconGlyph::Static(zenui::icons::STAR),
+        "unshadowed compiled glyphs remain resolvable"
     );
 
     let mut cache = SceneCache::new();
@@ -237,8 +286,8 @@ fn custom_registry_entries_resolve_by_stable_name_and_shadow_builtins() {
         "the registry is stable across builds"
     );
     assert_eq!(
-        scene_icon(&first, 2).shape(),
-        scene_icon(&second, 2).shape()
+        scene_icon(&first, 2).glyph(),
+        scene_icon(&second, 2).glyph()
     );
 }
 
@@ -294,7 +343,7 @@ fn missing_and_unknown_icon_names_are_explicit_errors() {
         vec![view(vec![element(
             2,
             "icon",
-            vec![name_attr("check")],
+            vec![glyph_attr(zenui::icons::CHECK)],
             StyleSet::EMPTY,
             SnapshotSemantics::default(),
             vec![element(
@@ -323,22 +372,27 @@ fn decorative_icons_stay_out_of_the_accessibility_tree() {
     let snapshot = snapshot(
         1,
         vec![view(vec![
-            icon(2, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
-            icon(
+            glyph_icon(
+                2,
+                zenui::icons::X,
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            glyph_icon(
                 3,
-                Some("search"),
+                zenui::icons::SEARCH,
                 StyleSet::EMPTY,
                 SnapshotSemantics::default().with_label("Search"),
             ),
-            icon(
+            glyph_icon(
                 4,
-                Some("plus"),
+                zenui::icons::PLUS,
                 StyleSet::EMPTY,
                 SnapshotSemantics::default().with_role(Role::Button),
             ),
-            icon(
+            glyph_icon(
                 5,
-                Some("menu"),
+                zenui::icons::MENU,
                 StyleSet::EMPTY,
                 SnapshotSemantics::new(false, actions),
             ),
@@ -372,25 +426,35 @@ fn changing_an_icon_rebuilds_only_its_paint_record() {
     let first = snapshot(
         1,
         vec![view(vec![
-            icon(
+            glyph_icon(
                 2,
-                Some("check"),
+                zenui::icons::CHECK,
                 StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
-            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
+            glyph_icon(
+                3,
+                zenui::icons::X,
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
         ])],
     );
     let second = snapshot(
         2,
         vec![view(vec![
-            icon(
+            glyph_icon(
                 2,
-                Some("menu"),
+                zenui::icons::MENU,
                 StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
-            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
+            glyph_icon(
+                3,
+                zenui::icons::X,
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
         ])],
     );
     let delta = PresentationDelta::from_build(
@@ -432,13 +496,18 @@ fn changing_an_icon_rebuilds_only_its_paint_record() {
     let third = snapshot(
         3,
         vec![view(vec![
-            icon(
+            glyph_icon(
                 2,
-                Some("menu"),
+                zenui::icons::MENU,
                 StyleSet::EMPTY,
                 SnapshotSemantics::default(),
             ),
-            icon(3, Some("x"), StyleSet::EMPTY, SnapshotSemantics::default()),
+            glyph_icon(
+                3,
+                zenui::icons::X,
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
         ])],
     );
     let unchanged = Scene::build_cached_with_delta(
@@ -467,30 +536,31 @@ fn changing_an_icon_rebuilds_only_its_paint_record() {
 }
 
 #[test]
-fn tailwind_lucide_required_icons_size_stroke_and_rtl_scale_x_work_end_to_end() {
+fn tailwind_lucide_required_icons_size_stroke_and_rtl_auto_mirror_work_end_to_end() {
     let custom_svg = IconShape::from_svg_paths(["M4 12h16", "M12 4v16"]).expect("custom svg");
     let mut rt = Runtime::new();
     rt.mount(|| {
         view! {
             <view class="flex flex-row flex-wrap gap-2">
-                <icon aria:label="arrow-down" name="arrow-down" class="size-6 stroke-2 text-primary" />
-                <icon aria:label="check" name="check" class="size-6 stroke-2" />
-                <icon aria:label="chevron-down" name="chevron-down" class="size-6" />
-                <icon aria:label="chevron-left" name="chevron-left" class="size-6 rtl:-scale-x-100" />
-                <icon aria:label="chevron-right" name="chevron-right" class="size-6 rtl:-scale-x-100" />
-                <icon aria:label="chevron-up" name="chevron-up" class="size-6" />
-                <icon aria:label="circle-check" name="circle-check" class="size-6" />
-                <icon aria:label="copy" name="copy" class="size-6" />
-                <icon aria:label="info" name="info" class="size-6 stroke-[1.5]" />
-                <icon aria:label="loader-2" name="loader-2" class="size-6" />
-                <icon aria:label="minus" name="minus" class="size-6 stroke-0" />
-                <icon aria:label="more-horizontal" name="more-horizontal" class="size-6" />
-                <icon aria:label="octagon-x" name="octagon-x" class="size-6" />
-                <icon aria:label="panel-left" name="panel-left" class="size-6 rtl:-scale-x-100" />
-                <icon aria:label="panel-left-plain" name="panel-left" class="size-6" />
-                <icon aria:label="search" name="search" class="size-6" />
-                <icon aria:label="triangle-alert" name="triangle-alert" class="size-6" />
-                <icon aria:label="x" name="x" class="size-6" />
+                <icon aria:label="arrow-down" glyph={zenui::icons::ARROW_DOWN} class="size-6 stroke-2 text-primary" />
+                <icon aria:label="check" glyph={zenui::icons::CHECK} class="size-6 stroke-2" />
+                <icon aria:label="chevron-down" glyph={zenui::icons::CHEVRON_DOWN} class="size-6" />
+                <icon aria:label="chevron-left" glyph={zenui::icons::CHEVRON_LEFT} class="size-6" />
+                <icon aria:label="chevron-right" glyph={zenui::icons::CHEVRON_RIGHT} class="size-6" />
+                <icon aria:label="chevron-up" glyph={zenui::icons::CHEVRON_UP} class="size-6" />
+                <icon aria:label="circle-check" glyph={zenui::icons::CIRCLE_CHECK} class="size-6" />
+                <icon aria:label="copy" glyph={zenui::icons::COPY} class="size-6" />
+                <icon aria:label="info" glyph={zenui::icons::INFO} class="size-6 stroke-[1.5]" />
+                <icon aria:label="loader-2" glyph={zenui::icons::LOADER_2} class="size-6" />
+                <icon aria:label="minus" glyph={zenui::icons::MINUS} class="size-6 stroke-0" />
+                <icon aria:label="more-horizontal" glyph={zenui::icons::MORE_HORIZONTAL} class="size-6" />
+                <icon aria:label="octagon-x" glyph={zenui::icons::OCTAGON_X} class="size-6" />
+                <icon aria:label="panel-left" glyph={zenui::icons::PANEL_LEFT} class="size-6" />
+                <icon aria:label="panel-left-no-mirror" glyph={zenui::icons::PANEL_LEFT} mirror={false} class="size-6" />
+                <icon aria:label="panel-left-css-flip" glyph={zenui::icons::PANEL_LEFT} class="size-6 rtl:-scale-x-100" />
+                <icon aria:label="search" glyph={zenui::icons::SEARCH} class="size-6" />
+                <icon aria:label="triangle-alert" glyph={zenui::icons::TRIANGLE_ALERT} class="size-6" />
+                <icon aria:label="x" glyph={zenui::icons::X} class="size-6" />
                 <icon aria:label="custom-svg" name="custom-svg-cross" class="size-5" />
             </view>
         }
@@ -528,7 +598,7 @@ fn tailwind_lucide_required_icons_size_stroke_and_rtl_scale_x_work_end_to_end() 
         let placed = el.icon().expect("icon placement");
         assert_eq!(placed.rect().width, 24.0, "{lbl}");
         assert_eq!(placed.rect().height, 24.0, "{lbl}");
-        assert!(!placed.shape().is_empty(), "{lbl}");
+        assert!(!placed.glyph().is_empty(), "{lbl}");
     }
     assert_eq!(
         ltr.node(by_label("info"))
@@ -553,8 +623,8 @@ fn tailwind_lucide_required_icons_size_stroke_and_rtl_scale_x_work_end_to_end() 
             .expect("custom")
             .icon()
             .expect("custom")
-            .shape(),
-        &custom_svg
+            .glyph(),
+        &ResolvedIconGlyph::from(custom_svg)
     );
     assert_eq!(
         ltr.node(by_label("custom-svg"))
@@ -565,34 +635,548 @@ fn tailwind_lucide_required_icons_size_stroke_and_rtl_scale_x_work_end_to_end() 
         "size-5 resolves to 20px"
     );
 
-    // Tailwind 4.3.5 `rtl:-scale-x-100` 经 2D 变换树在 RTL 下水平翻转，LTR 下保持正向；
-    // 未声明翻转类的方向性图标在 RTL 下仍保持正向（显式 opt-in）。
+    // 方向性图标自带 `IconFlags::RTL_MIRROR` 自动镜像语义（不污染节点世界变换矩阵）；
+    // `<icon mirror={false} />` 显式关闭自动镜像；叠加 `rtl:-scale-x-100` 时世界矩阵行列式 < 0 避免二次翻转。
     for lbl in ["chevron-left", "chevron-right", "panel-left"] {
-        let ltr_m = ltr
-            .node(by_label(lbl))
-            .expect(lbl)
-            .world_transform_components();
-        let rtl_m = rtl
-            .node(by_label(lbl))
-            .expect(lbl)
-            .world_transform_components();
+        let rtl_el = rtl.node(by_label(lbl)).expect(lbl);
+        let placed = rtl_el.icon().expect("icon");
+        assert!(placed.flags().contains(IconFlags::RTL_MIRROR), "{lbl}");
+        assert!(!placed.mirror_opt_out(), "{lbl}");
         assert!(
-            (ltr_m[0] - 1.0).abs() < 1e-4,
-            "{lbl} must stay unflipped in LTR, got {:?}",
-            ltr_m
-        );
-        assert!(
-            (rtl_m[0] + 1.0).abs() < 1e-4,
-            "{lbl} with rtl:-scale-x-100 must flip horizontally in RTL, got {:?}",
-            rtl_m
+            (rtl_el.world_transform_components()[0] - 1.0).abs() < 1e-4,
+            "{lbl} auto-mirror runs at icon paint time without negating layout transform"
         );
     }
-    let plain_rtl_m = rtl
-        .node(by_label("panel-left-plain"))
-        .expect("panel-left-plain")
+    assert!(
+        rtl.node(by_label("panel-left-no-mirror"))
+            .expect("no-mirror")
+            .icon()
+            .expect("icon")
+            .mirror_opt_out(),
+        "mirror={{false}} opts out of RTL auto-mirror"
+    );
+    let css_flip_rtl = rtl
+        .node(by_label("panel-left-css-flip"))
+        .expect("panel-left-css-flip")
         .world_transform_components();
     assert!(
-        (plain_rtl_m[0] - 1.0).abs() < 1e-4,
-        "panel-left without rtl:-scale-x-100 must not auto-mirror in RTL"
+        (css_flip_rtl[0] + 1.0).abs() < 1e-4,
+        "explicit rtl:-scale-x-100 flips world transform (det < 0 suppresses double-flip)"
     );
+}
+
+#[test]
+fn versioned_icon_and_image_registries_patch_across_refresh_and_delta_paths() {
+    use zenui_render::{ImageAsset, ImageInfo, ImageRegistry};
+
+    let mark_a = IconShape::from_svg_path("M4 12h16").expect("mark a");
+    let mark_b = IconShape::from_svg_path("M12 4v16").expect("mark b");
+    let img_16_a = ImageAsset::from_pixels(
+        ImageInfo::new(16, 16).expect("info"),
+        [255, 0, 0, 255].repeat(16 * 16),
+    )
+    .expect("img 16 a");
+    let img_16_b = ImageAsset::from_pixels(
+        ImageInfo::new(16, 16).expect("info"),
+        [0, 255, 0, 255].repeat(16 * 16),
+    )
+    .expect("img 16 b");
+    let img_32 = ImageAsset::from_pixels(
+        ImageInfo::new(32, 24).expect("info"),
+        [0, 0, 255, 255].repeat(32 * 24),
+    )
+    .expect("img 32");
+
+    let snap1 = snapshot(
+        1,
+        vec![view(vec![
+            icon(
+                2,
+                Some("brand"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            element(
+                3,
+                "image",
+                vec![name_attr("hero")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                4,
+                "view",
+                Vec::new(),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+        ])],
+    );
+
+    let env1 = SceneEnv::default()
+        .with_icons(IconRegistry::new().with("brand", mark_a.clone()))
+        .with_images(ImageRegistry::new().with("hero", img_16_a.clone()));
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let s1 = Scene::build_cached(&snap1, viewport(), &env1, &paths, &mut cache).expect("s1");
+    assert_eq!(scene_icon(&s1, 2).glyph(), &ResolvedIconGlyph::from(mark_a));
+    assert_eq!(s1.node(node(3)).expect("img").rect().width, 16.0);
+    assert_eq!(s1.cache_key().icons_version(), env1.icons().version());
+    assert_eq!(s1.cache_key().images_version(), env1.images().version());
+
+    // 1. Entrypoint 1 (`refresh_styles`): icon-only override does 0 layout & 0 cascade!
+    let env2 = env1
+        .clone()
+        .with_icons(IconRegistry::new().with("brand", mark_b.clone()));
+    let s2 = Scene::build_cached(&snap1, viewport(), &env2, &paths, &mut cache).expect("s2");
+    assert_eq!(s2.layout_stats().full_rebuilds(), 0);
+    assert_eq!(s2.layout_stats().nodes_recomputed(), 0);
+    assert_eq!(s2.layout_stats().styles_resolved(), 0);
+    assert_eq!(
+        scene_icon(&s2, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_b.clone())
+    );
+    assert_eq!(s2.cache_key().icons_version(), env2.icons().version());
+
+    // 2. Entrypoint 1 (`refresh_styles`): same-size image swap does 0 layout & 0 cascade!
+    let env3 = env2
+        .clone()
+        .with_images(ImageRegistry::new().with("hero", img_16_b.clone()));
+    let s3 = Scene::build_cached(&snap1, viewport(), &env3, &paths, &mut cache).expect("s3");
+    assert_eq!(s3.layout_stats().full_rebuilds(), 0);
+    assert_eq!(s3.layout_stats().nodes_recomputed(), 0);
+    assert_eq!(s3.layout_stats().styles_resolved(), 0);
+    assert_eq!(
+        s3.node(node(3))
+            .expect("img")
+            .image()
+            .expect("placed")
+            .handle(),
+        Some(img_16_b.handle())
+    );
+
+    // 3. Entrypoint 2 (`try_apply_fast_diff` non-topology): unrelated delta + simultaneous registry update must NOT drop!
+    let snap2 = snapshot(
+        2,
+        vec![view(vec![
+            icon(
+                2,
+                Some("brand"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            element(
+                3,
+                "image",
+                vec![name_attr("hero")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                4,
+                "view",
+                vec![SnapshotAttr::new(
+                    "data-probe",
+                    SnapshotValue::static_text("touched"),
+                )],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+        ])],
+    );
+    let delta12 = PresentationDelta::from_build(
+        1,
+        2,
+        vec![node(4).presentation_key()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        false,
+        false,
+    );
+    let env4 = env3
+        .clone()
+        .with_images(ImageRegistry::new().with("hero", img_32.clone()));
+    let s4 = Scene::build_cached_with_delta(
+        &snap2,
+        Some(&delta12),
+        viewport(),
+        &env4,
+        &paths,
+        &mut cache,
+    )
+    .expect("s4");
+    assert_eq!(s4.layout_stats().full_rebuilds(), 0);
+    let img4 = s4.node(node(3)).expect("img4");
+    assert_eq!(
+        img4.rect().width,
+        32.0,
+        "resized image routed through element_layout updates intrinsic width on delta frame"
+    );
+    assert_eq!(img4.rect().height, 24.0);
+    assert_eq!(
+        img4.image().expect("placed4").handle(),
+        Some(img_32.handle())
+    );
+
+    // 4. Entrypoint 3 (`try_apply_fast_diff` topology change): 插入新兄弟节点 + 同时替换图标注册表不得丢弃！
+    let snap3 = snapshot(
+        3,
+        vec![view(vec![
+            icon(
+                2,
+                Some("brand"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            element(
+                3,
+                "image",
+                vec![name_attr("hero")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                4,
+                "view",
+                vec![SnapshotAttr::new(
+                    "data-probe",
+                    SnapshotValue::static_text("touched"),
+                )],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                5,
+                "view",
+                Vec::new(),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+        ])],
+    );
+    let delta23 = PresentationDelta::from_build(
+        2,
+        3,
+        vec![node(1).presentation_key()],
+        vec![node(5).presentation_key()],
+        Vec::new(),
+        Vec::new(),
+        vec![node(1).presentation_key()],
+        false,
+        false,
+        false,
+    );
+    let mark_c = IconShape::from_svg_path("M4 4L20 20").expect("mark c");
+    let env5 = env4
+        .clone()
+        .with_icons(IconRegistry::new().with("brand", mark_c.clone()));
+    let s5 = Scene::build_cached_with_delta(
+        &snap3,
+        Some(&delta23),
+        viewport(),
+        &env5,
+        &paths,
+        &mut cache,
+    )
+    .expect("s5");
+    assert_eq!(s5.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        scene_icon(&s5, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_c.clone()),
+        "topology fast-diff must refresh icons_version"
+    );
+
+    // 5. 全局 `reduced_motion` 变化 + 非拓扑 delta 触发索引回退路径，同时替换图标与图像注册表！
+    // （`!global_changed` 的纯非拓扑 `try_apply_with_index` 分支另在 `retained_registry_tests.rs` 直接单元测试覆盖。）
+    let snap4 = snapshot(
+        4,
+        vec![view(vec![
+            icon(
+                2,
+                Some("brand"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            element(
+                3,
+                "image",
+                vec![name_attr("hero")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                4,
+                "view",
+                vec![SnapshotAttr::new(
+                    "data-probe",
+                    SnapshotValue::static_text("touched-2"),
+                )],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                5,
+                "view",
+                Vec::new(),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+        ])],
+    );
+    let delta34 = PresentationDelta::from_build(
+        3,
+        4,
+        vec![node(4).presentation_key()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        false,
+        false,
+    );
+    let env6 = env5
+        .clone()
+        .with_reduced_motion(true)
+        .with_icons(IconRegistry::new().with("brand", mark_b.clone()))
+        .with_images(ImageRegistry::new().with("hero", img_16_a.clone()));
+    let s6 = Scene::build_cached_with_delta(
+        &snap4,
+        Some(&delta34),
+        viewport(),
+        &env6,
+        &paths,
+        &mut cache,
+    )
+    .expect("s6");
+    assert_eq!(s6.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        scene_icon(&s6, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_b),
+        "index fallback path must refresh icons_version"
+    );
+    assert_eq!(
+        s6.node(node(3)).expect("img6").rect().width,
+        16.0,
+        "index fallback path must refresh resized images_version"
+    );
+}
+
+#[test]
+fn refresh_registry_nodes_is_atomic_when_a_later_node_fails_resolution() {
+    use zenui_render::{ImageAsset, ImageInfo, ImageRegistry};
+
+    let mark_a = IconShape::from_svg_path("M4 12h16").expect("mark a");
+    let mark_b = IconShape::from_svg_path("M12 4v16").expect("mark b");
+    let img_a = ImageAsset::from_pixels(
+        ImageInfo::new(16, 16).expect("info"),
+        [255, 0, 0, 255].repeat(16 * 16),
+    )
+    .expect("img a");
+    let img_b = ImageAsset::from_pixels(
+        ImageInfo::new(16, 16).expect("info"),
+        [0, 255, 0, 255].repeat(16 * 16),
+    )
+    .expect("img b");
+
+    let snap = snapshot(
+        1,
+        vec![view(vec![
+            icon(
+                2,
+                Some("first"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            icon(
+                3,
+                Some("second"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            element(
+                4,
+                "image",
+                vec![name_attr("img-first")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                5,
+                "image",
+                vec![name_attr("img-second")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+        ])],
+    );
+
+    let env_ok = SceneEnv::default()
+        .with_icons(
+            IconRegistry::new()
+                .with("first", mark_a.clone())
+                .with("second", mark_a.clone()),
+        )
+        .with_images(
+            ImageRegistry::new()
+                .with("img-first", img_a.clone())
+                .with("img-second", img_a.clone()),
+        );
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let s0 = Scene::build_cached(&snap, viewport(), &env_ok, &paths, &mut cache).expect("s0");
+    assert_eq!(
+        scene_icon(&s0, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_a.clone())
+    );
+    assert_eq!(
+        s0.node(node(4)).unwrap().image().unwrap().handle(),
+        Some(img_a.handle())
+    );
+
+    // 公开 `SceneCache` 在半失败注册表刷新返回 `Err` 后可干净恢复到原 `env_ok`
+    // （同一活体 `RetainedLayout` 零部分写入不变量另在 `retained_registry_tests.rs` 直接断言）。
+    let env_bad_icon = env_ok
+        .clone()
+        .with_icons(IconRegistry::new().with("first", mark_b));
+    assert!(matches!(
+        Scene::build_cached(&snap, viewport(), &env_bad_icon, &paths, &mut cache),
+        Err(SceneError::UnknownIcon { .. })
+    ));
+    // 回退到原 env_ok（版本号与缓存中记录的一致）：first 必须仍为 mark_a，绝不残留脏 mark_b！
+    let s_rec_icon =
+        Scene::build_cached(&snap, viewport(), &env_ok, &paths, &mut cache).expect("recover icon");
+    assert_eq!(
+        scene_icon(&s_rec_icon, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_a),
+        "failed icon registry refresh must not poison retained meta for earlier nodes"
+    );
+
+    // 图像注册表半失败：img-first 替换为 img_b，但 img-second 缺失 -> 必须返回 Err 且不得污染 img-first！
+    let env_bad_img = env_ok
+        .clone()
+        .with_images(ImageRegistry::new().with("img-first", img_b));
+    assert!(matches!(
+        Scene::build_cached(&snap, viewport(), &env_bad_img, &paths, &mut cache),
+        Err(SceneError::UnknownImage { .. })
+    ));
+    let s_rec_img =
+        Scene::build_cached(&snap, viewport(), &env_ok, &paths, &mut cache).expect("recover image");
+    assert_eq!(
+        s_rec_img.node(node(4)).unwrap().image().unwrap().handle(),
+        Some(img_a.handle()),
+        "failed image registry refresh must not poison retained meta for earlier nodes"
+    );
+}
+
+#[test]
+fn incremental_emit_matches_full_emit_own_transform_identity_for_rtl_rotate_zero_icon() {
+    use zenui::prelude::*;
+    use zenui_style::Direction;
+
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view class="p-4">
+                <icon
+                    glyph={zenui_icons_lucide::ARROW_RIGHT}
+                    label="rtl-rot0"
+                    class="size-6 origin-top-left rotate-0 text-black hover:text-red-500"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snapshot");
+    let icon_id = snap.find_label("rtl-rot0").expect("rtl-rot0").id();
+    let vp = Viewport::new(200.0, 120.0, 1.0).expect("vp");
+    let rtl_env = SceneEnv::default().with_direction(Direction::Rtl);
+
+    // Frame 0（全量发射）
+    let mut cache = SceneCache::new();
+    let s0 = Scene::build_cached(
+        &snap,
+        vp,
+        &rtl_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s0");
+    assert!(!s0.is_incremental_patch());
+
+    // Frame 1（hover 颜色变化，命中 Tier-1A 增量发射）
+    let hover_env = rtl_env.clone().with_hovered(Some(icon_id));
+    let hover_paths = InteractionPaths::new(vec![icon_id], Vec::new(), Vec::new(), 1);
+    let s1 = Scene::build_cached(&snap, vp, &hover_env, &hover_paths, &mut cache).expect("s1");
+    assert!(
+        s1.is_incremental_patch(),
+        "hover color change on rotate-0 icon must take incremental emit fast path"
+    );
+
+    // Frame 1 的全量发射参考对照：两条路径产出的 IconElement（含 own_transform_identity）必须 100% 一致！
+    let s1_full = Scene::build_with(&snap, vp, &hover_env, &hover_paths).expect("s1_full");
+    let inc_icon = s1.node(icon_id).expect("inc").icon().expect("inc icon");
+    let full_icon = s1_full
+        .node(icon_id)
+        .expect("full")
+        .icon()
+        .expect("full icon");
+    assert_eq!(
+        inc_icon, full_icon,
+        "incremental emit IconElement (including own_transform_identity) must match full emit bit-for-bit"
+    );
+}
+
+#[test]
+fn non_directional_icons_stay_unmirrored_in_rtl_scene_even_with_mirror_true() {
+    use zenui::prelude::*;
+    use zenui_asset::IconFlags;
+    use zenui_style::Direction;
+
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view class="flex flex-row gap-2">
+                <icon glyph={zenui_icons_lucide::CHECK} label="check-auto" class="size-6" />
+                <icon glyph={zenui_icons_lucide::SEARCH} mirror={true} label="search-true" class="size-6" />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snap");
+    let check_id = snap.find_label("check-auto").expect("check").id();
+    let search_id = snap.find_label("search-true").expect("search").id();
+    let vp = Viewport::new(200.0, 120.0, 1.0).expect("vp");
+    let rtl_env = SceneEnv::default().with_direction(Direction::Rtl);
+    let sc = Scene::build_with(&snap, vp, &rtl_env, &InteractionPaths::default()).expect("scene");
+    let check_icon = sc.node(check_id).expect("check node").icon().expect("icon");
+    let search_icon = sc
+        .node(search_id)
+        .expect("search node")
+        .icon()
+        .expect("icon");
+    assert!(
+        !check_icon.flags().contains(IconFlags::RTL_MIRROR),
+        "CHECK must not carry RTL_MIRROR flag"
+    );
+    assert!(
+        !search_icon.flags().contains(IconFlags::RTL_MIRROR),
+        "SEARCH must not carry RTL_MIRROR flag even when mirror={{true}} is passed"
+    );
+    assert!(!search_icon.mirror_opt_out());
 }

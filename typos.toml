@@ -3,11 +3,15 @@
 # 只登记 Win32 常量与宿主代码里的既有标识符；它们不是英文单词，也不是拼写
 # 错误。新增拼写错误应在源码或文档处修正，而不是扩大这里的列表。
 
-# `en_us_patterns.txt` 是带数字优先级的 Knuth-Liang 断词模式表（非自然语言拼写）。
-# 源码与文档仍全部参与拼写检查。
+# `en_us_patterns.txt` 是带数字优先级的 Knuth-Liang 断词模式表（非自然语言拼写）；
+# `lucide.tsv` 及由其离线生成的两份 Lucide 图标表保留上游 `lucide-react@0.511.0` 的官方历史兼容别名（如 `send-horizonal`）。
+# 其余手写源码与文档仍全部参与拼写检查。
 [files]
 extend-exclude = [
   "crates/render/src/text/en_us_patterns.txt",
+  "crates/icons-lucide/data/lucide.tsv",
+  "crates/icons-lucide/src/icons.rs",
+  "crates/icons-lucide-catalog/src/catalog_gen.rs",
 ]
 
 [default.extend-identifiers]

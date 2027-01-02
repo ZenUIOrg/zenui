@@ -27,7 +27,7 @@ fn text_input(value: &str, selection: Option<(usize, usize)>) -> SnapshotElement
         "view",
         vec![SnapshotAttr {
             name: "value",
-            value: SnapshotValue::Text(value.to_owned()),
+            value: SnapshotValue::text(value.to_owned()),
         }],
         Some(super::TextEditState::new(0, 0, selection, None, None)),
         SnapshotSemantics::default(),
@@ -51,7 +51,7 @@ fn access_key_reads_only_a_single_character_data_attribute() {
             SnapshotSemantics::default(),
             vec![SnapshotAttr::new(
                 "access-key",
-                SnapshotValue::Text(value.to_owned()),
+                SnapshotValue::text(value.to_owned()),
             )],
         )
         .access_key()
@@ -266,7 +266,7 @@ fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
         "view",
         vec![SnapshotAttr {
             name: "role",
-            value: SnapshotValue::Text(String::from("main")),
+            value: SnapshotValue::text(String::from("main")),
         }],
         None,
         SnapshotSemantics::default(),
@@ -277,7 +277,7 @@ fn an_element_reuses_its_previous_node_when_payload_and_children_match() {
         "view",
         vec![SnapshotAttr {
             name: "role",
-            value: SnapshotValue::Text(String::from("main")),
+            value: SnapshotValue::text(String::from("main")),
         }],
         None,
         SnapshotSemantics::default(),
@@ -329,17 +329,17 @@ fn typed_semantics_project_registered_attributes() {
     semantics.apply_attr(AttrKey::Required, &SnapshotValue::Bool(true));
     semantics.apply_attr(
         AttrKey::Orientation,
-        &SnapshotValue::Text(String::from("vertical")),
+        &SnapshotValue::text(String::from("vertical")),
     );
-    semantics.apply_attr(AttrKey::Level, &SnapshotValue::Text(String::from("3")));
+    semantics.apply_attr(AttrKey::Level, &SnapshotValue::text(String::from("3")));
     semantics.apply_attr(
         AttrKey::ValueMin,
-        &SnapshotValue::Text(String::from("-5.5")),
+        &SnapshotValue::text(String::from("-5.5")),
     );
-    semantics.apply_attr(AttrKey::ValueMax, &SnapshotValue::Text(String::from("10")));
+    semantics.apply_attr(AttrKey::ValueMax, &SnapshotValue::text(String::from("10")));
     semantics.apply_attr(
         AttrKey::ValueStep,
-        &SnapshotValue::Text(String::from("0.5")),
+        &SnapshotValue::text(String::from("0.5")),
     );
     let title = super::NodeId::mint(1, super::NodeRef::new(4, 1).expect("title node"));
     let body = super::NodeId::mint(1, super::NodeRef::new(5, 1).expect("body node"));
@@ -367,7 +367,7 @@ fn typed_semantics_project_registered_attributes() {
     // 文本关系没有身份含义：即使直接调用投影也不会产生关系目标。
     semantics.apply_attr(
         AttrKey::DescribedBy,
-        &SnapshotValue::Text(String::from("legacy")),
+        &SnapshotValue::text(String::from("legacy")),
     );
     let relations = semantics.relations().expect("typed relations");
     assert_eq!(relations.labelled_by(), Some(title));
@@ -384,16 +384,16 @@ fn typed_semantics_project_registered_attributes() {
     semantics.apply_attr(AttrKey::Atomic, &SnapshotValue::Bool(true));
     semantics.apply_attr(
         AttrKey::HasPopup,
-        &SnapshotValue::Text(String::from("menu")),
+        &SnapshotValue::text(String::from("menu")),
     );
-    semantics.apply_attr(AttrKey::Current, &SnapshotValue::Text(String::from("page")));
-    semantics.apply_attr(AttrKey::Live, &SnapshotValue::Text(String::from("polite")));
+    semantics.apply_attr(AttrKey::Current, &SnapshotValue::text(String::from("page")));
+    semantics.apply_attr(AttrKey::Live, &SnapshotValue::text(String::from("polite")));
     semantics.apply_attr(
         AttrKey::Modal,
-        &SnapshotValue::Text(String::from("trap-focus")),
+        &SnapshotValue::text(String::from("trap-focus")),
     );
-    semantics.apply_attr(AttrKey::PosInSet, &SnapshotValue::Text(String::from("2")));
-    semantics.apply_attr(AttrKey::SetSize, &SnapshotValue::Text(String::from("-1")));
+    semantics.apply_attr(AttrKey::PosInSet, &SnapshotValue::text(String::from("2")));
+    semantics.apply_attr(AttrKey::SetSize, &SnapshotValue::text(String::from("-1")));
     semantics.apply_relation_nodes(AttrKey::LabelledBy, &[title, body]);
     semantics.apply_relation_node(AttrKey::ErrorMessage, body);
     assert_eq!(semantics.has_popup(), Some("menu"));
@@ -433,15 +433,15 @@ fn malformed_semantic_text_produces_no_typed_value_and_no_role_path() {
 
     let mut semantics = SnapshotSemantics::default();
     // 角色只来自类型化 `Role` 绑定；文本属性不是角色来源。
-    semantics.apply_attr(AttrKey::Role, &SnapshotValue::Text(String::from("marquee")));
+    semantics.apply_attr(AttrKey::Role, &SnapshotValue::text(String::from("marquee")));
     semantics.apply_attr(
         AttrKey::Orientation,
-        &SnapshotValue::Text(String::from("diagonal")),
+        &SnapshotValue::text(String::from("diagonal")),
     );
-    semantics.apply_attr(AttrKey::Level, &SnapshotValue::Text(String::from("0")));
-    semantics.apply_attr(AttrKey::ValueMin, &SnapshotValue::Text(String::from("NaN")));
-    semantics.apply_attr(AttrKey::ValueStep, &SnapshotValue::Text(String::from("0")));
-    semantics.apply_attr(AttrKey::Pressed, &SnapshotValue::Text(String::from("true")));
+    semantics.apply_attr(AttrKey::Level, &SnapshotValue::text(String::from("0")));
+    semantics.apply_attr(AttrKey::ValueMin, &SnapshotValue::text(String::from("NaN")));
+    semantics.apply_attr(AttrKey::ValueStep, &SnapshotValue::text(String::from("0")));
+    semantics.apply_attr(AttrKey::Pressed, &SnapshotValue::text(String::from("true")));
 
     assert_eq!(semantics.role(), None);
     assert_eq!(semantics.orientation(), None);

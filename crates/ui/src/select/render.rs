@@ -11,8 +11,8 @@ use zenui_runtime::{MountPlan, Read, memo};
 use zenui_style::cascade::Sheet;
 use zenui_style::vocabulary::{AttrKey, PlacementAlign, PlacementSide, Role};
 use zenui_view::{
-    PlanNode, WindowClosedEvent, WindowHiddenEvent, attr, keyed_attr, on_change, on_click,
-    on_focus, on_keydown, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
+    PlanNode, WindowClosedEvent, WindowHiddenEvent, keyed_attr, on_change, on_click, on_focus,
+    on_keydown, on_window_closed, on_window_hidden, semantic_label, semantic_relation,
     semantic_role, semantic_state, show,
 };
 
@@ -132,7 +132,11 @@ fn trigger(inner: &Rc<SelectInner>, label: Read<String>, placeholder: Read<Strin
     children.push(clear);
     children.push(crate::ui_element(
         "icon",
-        vec![attr("name", "chevron-down")],
+        vec![keyed_attr(
+            "glyph",
+            AttrKey::Glyph,
+            zenui_icons_lucide::CHEVRON_DOWN,
+        )],
         icon_styles(),
         Vec::new(),
         Vec::new(),
@@ -164,7 +168,7 @@ fn clear_button(inner: &Rc<SelectInner>) -> PlanNode {
         Vec::new(),
         vec![crate::ui_element(
             "icon",
-            vec![attr("name", "x")],
+            vec![keyed_attr("glyph", AttrKey::Glyph, zenui_icons_lucide::X)],
             icon_styles(),
             Vec::new(),
             Vec::new(),

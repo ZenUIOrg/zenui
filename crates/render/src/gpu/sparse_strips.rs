@@ -608,7 +608,11 @@ impl SparseStripBatch {
             ExternalAlphaMode::Straight => 1_u32,
             ExternalAlphaMode::Opaque => 2_u32,
         };
-        let flags = u32::from(use_linear) | (alpha_bits << 1) | (u32::from(source_is_srgb) << 3);
+        let use_trilinear = use_linear && crop.is_none();
+        let flags = u32::from(use_linear)
+            | (alpha_bits << 1)
+            | (u32::from(source_is_srgb) << 3)
+            | (u32::from(use_trilinear) << 4);
         let pidx = self.paint_words.len() as u32;
         self.paint_words.push([
             (a as f32).to_bits(),
@@ -888,7 +892,7 @@ pub(super) struct SparseStripPipelines {
     device: PlatformDevice,
     format: TextureFormat,
     vp_bgl: BindSlotLayoutId,
-    atlas_bgl: BindSlotLayoutId,
+    image_bgl: BindSlotLayoutId,
     res_bgl: BindSlotLayoutId,
     main_pipeline: Option<RenderPipelineId>,
     image_pipeline: Option<RenderPipelineId>,
@@ -931,7 +935,7 @@ impl SparseStripPipelines {
         device: &PlatformDevice,
         format: TextureFormat,
         vp_bgl: BindSlotLayoutId,
-        atlas_bgl: BindSlotLayoutId,
+        image_bgl: BindSlotLayoutId,
     ) -> Self {
         let res_bgl = device
             .create_bind_slot_layout(&StaticBindLayoutDescriptor {
@@ -976,7 +980,7 @@ impl SparseStripPipelines {
             device: device.clone(),
             format,
             vp_bgl,
-            atlas_bgl,
+            image_bgl,
             res_bgl,
             main_pipeline: None,
             image_pipeline: None,
@@ -1052,7 +1056,7 @@ impl SparseStripPipelines {
             self.device
                 .create_render_pipeline(&RenderPipelineDescriptor {
                     label: Some("zenui sparse strips image pipeline"),
-                    bind_slot_layouts: &[self.vp_bgl, self.res_bgl, self.atlas_bgl],
+                    bind_slot_layouts: &[self.vp_bgl, self.res_bgl, self.image_bgl],
                     root_constants_bytes: 0,
                     shader: ShaderModuleDescriptor {
                         label: Some("zenui sparse strips image shader"),

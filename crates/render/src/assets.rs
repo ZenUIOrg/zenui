@@ -11,33 +11,9 @@ use std::sync::Arc;
 use parley::fontique::{Blob, Collection, CollectionOptions};
 use parley::{DictionaryProvider, FontContext, FontFamilyName};
 
+pub use zenui_asset::FontAsset;
+
 use crate::text::HyphenationProvider;
-
-/// 随应用分发的一份字体字节。
-///
-/// 字节原样保存在内存中；同一份 [`FontAsset`] 克隆后共享同一份数据。
-#[derive(Clone, Debug)]
-pub struct FontAsset {
-    data: Blob<u8>,
-}
-
-impl FontAsset {
-    /// 从字体文件字节构造资产；解析与注册推迟到缓存构造。
-    #[must_use]
-    pub fn new(data: impl AsRef<[u8]>) -> Self {
-        Self {
-            data: Blob::new(Arc::new(data.as_ref().to_vec())),
-        }
-    }
-
-    /// 零拷贝接管已分配的字体字节缓冲，避免大字体文件（如 CJK）启动时二次复制。
-    #[must_use]
-    pub fn from_vec(data: Vec<u8>) -> Self {
-        Self {
-            data: Blob::new(Arc::new(data)),
-        }
-    }
-}
 
 /// 一次缓存构造使用的字体与分词语料。
 ///
@@ -49,7 +25,7 @@ impl FontAsset {
 /// [ADR-0020]: https://github.com/ZenUIOrg/zenui/blob/main/docs/adr/0020-application-segmentation-data.md
 #[derive(Clone)]
 pub struct TextAssets {
-    fonts: Vec<FontAsset>,
+    fonts: Vec<(FontAsset, Blob<u8>)>,
     primary: String,
     fallbacks: Vec<String>,
     system_fallback: bool,
@@ -59,8 +35,9 @@ pub struct TextAssets {
 
 impl fmt::Debug for TextAssets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let font_assets: Vec<&FontAsset> = self.fonts.iter().map(|(asset, _)| asset).collect();
         f.debug_struct("TextAssets")
-            .field("fonts", &self.fonts)
+            .field("fonts", &font_assets)
             .field("primary", &self.primary)
             .field("fallbacks", &self.fallbacks)
             .field("system_fallback", &self.system_fallback)
@@ -87,7 +64,8 @@ impl TextAssets {
     /// 追加一份字体资产；注册顺序不影响家族选择。
     #[must_use]
     pub fn with_font(mut self, font: FontAsset) -> Self {
-        self.fonts.push(font);
+        let blob = Blob::new(Arc::new(font.clone()));
+        self.fonts.push((font, blob));
         self
     }
 
@@ -218,18 +196,15 @@ impl TextAssets {
             shared: false,
             system_fonts: self.system_fallback && dynamic_fonts.is_none(),
         });
-        for (index, font) in self.fonts.iter().enumerate() {
-            let bytes = font.data.as_ref();
+        for (index, (font, blob)) in self.fonts.iter().enumerate() {
+            let bytes = font.as_bytes();
             if bytes.is_empty() {
                 return Err(TextAssetError::MissingFont { index });
             }
             if !has_supported_signature(bytes) {
                 return Err(TextAssetError::UnsupportedFont { index });
             }
-            if collection
-                .register_fonts(font.data.clone(), None)
-                .is_empty()
-            {
+            if collection.register_fonts(blob.clone(), None).is_empty() {
                 return Err(TextAssetError::NoUsableFamily { index });
             }
         }

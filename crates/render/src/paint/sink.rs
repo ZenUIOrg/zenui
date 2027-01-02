@@ -428,7 +428,7 @@ mod tests {
 
         let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
         let attr =
-            |k: &'static str, v: &str| SnapshotAttr::new(k, SnapshotValue::Text(v.to_owned()));
+            |k: &'static str, v: &str| SnapshotAttr::new(k, SnapshotValue::text(v.to_owned()));
 
         let text_el = SnapshotNode::Element(
             SnapshotElement::new(

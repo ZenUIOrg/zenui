@@ -209,6 +209,7 @@ fn texture_and_transfer_validators_match_cross_backend_contract() {
                 label: None,
                 format: Some(TextureFormat::Bgra8Unorm),
                 dimension: None,
+                ..Default::default()
             }
         )
         .is_err()
@@ -220,10 +221,83 @@ fn texture_and_transfer_validators_match_cross_backend_contract() {
                 label: None,
                 format: None,
                 dimension: Some(TextureDimension::D3),
+                ..Default::default()
             }
         )
         .is_err()
     );
+
+    // Mip 切片视图校验：覆盖默认全链、单层切片、越界与零级数拒绝
+    let m2d_mips = ValidatedTexMeta {
+        size: Extent3d::d2(8, 4),
+        format: TextureFormat::Rgba8Unorm,
+        dimension: TextureDimension::D2,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+        mip_levels: 4,
+    };
+    assert_eq!(
+        validate_texture_view_descriptor(&m2d_mips, &TextureViewDescriptor::default()).unwrap(),
+        (TextureFormat::Rgba8Unorm, TextureDimension::D2, 0, 4)
+    );
+    assert_eq!(
+        validate_texture_view_descriptor(
+            &m2d_mips,
+            &TextureViewDescriptor {
+                base_mip_level: 1,
+                mip_level_count: Some(1),
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        (TextureFormat::Rgba8Unorm, TextureDimension::D2, 1, 1)
+    );
+    assert_eq!(
+        validate_texture_view_descriptor(
+            &m2d_mips,
+            &TextureViewDescriptor {
+                base_mip_level: 2,
+                mip_level_count: None,
+                ..Default::default()
+            }
+        )
+        .unwrap(),
+        (TextureFormat::Rgba8Unorm, TextureDimension::D2, 2, 2)
+    );
+    assert!(
+        validate_texture_view_descriptor(
+            &m2d_mips,
+            &TextureViewDescriptor {
+                base_mip_level: 4,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        validate_texture_view_descriptor(
+            &m2d_mips,
+            &TextureViewDescriptor {
+                base_mip_level: 0,
+                mip_level_count: Some(0),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        validate_texture_view_descriptor(
+            &m2d_mips,
+            &TextureViewDescriptor {
+                base_mip_level: 2,
+                mip_level_count: Some(3),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(mip_extent(&m2d_mips, 1), Extent3d::d2(4, 2));
+    assert_eq!(mip_extent(&m2d_mips, 2), Extent3d::d2(2, 1));
+    assert_eq!(mip_extent(&m2d_mips, 3), Extent3d::d2(1, 1));
 
     // 同纹理 2D 自拷贝与 D2<->D3 跨维必须拒收；3D 仅拒收重叠 Z、允许不相交 Z
     assert!(

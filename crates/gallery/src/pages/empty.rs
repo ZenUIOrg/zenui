@@ -82,12 +82,12 @@ pub fn EmptyPage() -> MountResult<MountPlan> {
                         <EmptyHeader>
                             <Show when={is_icon}>
                                 <EmptyMedia aria:label="Playground empty media" variant={EmptyMediaVariant::Icon}>
-                                    <icon name="folder" />
+                                    <icon glyph={zenui::icons::FOLDER} />
                                 </EmptyMedia>
                             </Show>
                             <Show when={is_default}>
                                 <EmptyMedia aria:label="Playground empty media" variant={EmptyMediaVariant::Default}>
-                                    <icon name="cloud-upload" class="size-10 text-muted-foreground" />
+                                    <icon glyph={zenui::icons::CLOUD_UPLOAD} class="size-10 text-muted-foreground" />
                                 </EmptyMedia>
                             </Show>
                             <EmptyTitle>"No Projects Yet"</EmptyTitle>
@@ -101,7 +101,7 @@ pub fn EmptyPage() -> MountResult<MountPlan> {
                                     aria:label="Create project action"
                                     on:click={move || created.set(created.get() + 1)}
                                 >
-                                    <icon name="plus" data:icon="inline-start" />
+                                    <icon glyph={zenui::icons::PLUS} data:icon="inline-start" />
                                     "Create Project"
                                 </Button>
                                 <Button variant={ButtonVariant::Outline}>"Import Project"</Button>

@@ -31,10 +31,10 @@ fn empty_publishes_all_six_slots_and_media_variants() {
                 <Empty aria:label="EmptyRoot" class="border">
                     <EmptyHeader aria:label="EmptyHdr">
                         <EmptyMedia aria:label="EmptyIconMedia" variant={EmptyMediaVariant::Icon}>
-                            <icon name="folder" />
+                            <icon glyph={zenui::icons::FOLDER} />
                         </EmptyMedia>
                         <EmptyMedia aria:label="EmptyDefMedia" variant={EmptyMediaVariant::Default}>
-                            <icon name="cloud" />
+                            <icon glyph={zenui::icons::CLOUD} />
                         </EmptyMedia>
                         <EmptyTitle aria:label="EmptyT">"No Items"</EmptyTitle>
                         <EmptyDescription aria:label="EmptyD">"Create one to begin."</EmptyDescription>
@@ -84,7 +84,7 @@ fn item_publishes_all_ten_slots_variants_sizes_list_role_and_polymorphic_link() 
                     <Item aria:label="IRow1" variant={ItemVariant::Outline} size={ItemSize::Default}>
                         <ItemHeader aria:label="IHdr">"Header"</ItemHeader>
                         <ItemMedia aria:label="IMediaIcon" variant={ItemMediaVariant::Icon}>
-                            <icon name="shield" />
+                            <icon glyph={zenui::icons::SHIELD} />
                         </ItemMedia>
                         <ItemContent aria:label="IContent">
                             <ItemTitle aria:label="ITitle">"Security"</ItemTitle>
@@ -196,7 +196,7 @@ fn marker_aspect_ratio_and_button_group_publish_contracts_and_reject_invalid_rat
             view! {
                 <view class="flex flex-col gap-3">
                     <Marker aria:label="MDef" variant={MarkerVariant::Default}>
-                        <MarkerIcon aria:label="MIcon"><icon name="star" /></MarkerIcon>
+                        <MarkerIcon aria:label="MIcon"><icon glyph={zenui::icons::STAR} /></MarkerIcon>
                         <MarkerContent aria:label="MContent">"Default marker"</MarkerContent>
                     </Marker>
                     <Marker aria:label="MSep" variant={MarkerVariant::Separator}>

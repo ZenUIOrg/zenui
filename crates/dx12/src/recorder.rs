@@ -651,6 +651,11 @@ impl CommandRecorder for Dx12CommandRecorder {
                     .texture_views
                     .get(&att.view.raw())
                     .ok_or_else(|| format!("unknown color attachment view {}", att.view.raw()))?;
+                if view.mip_level_count != 1 {
+                    return Err(String::from(
+                        "color attachment view must target exactly 1 mip level",
+                    ));
+                }
                 let rtv = view.rtv_handle.ok_or_else(|| {
                     String::from(
                         "color attachment view lacks RTV (missing RENDER_ATTACHMENT or depth format)",
@@ -683,6 +688,11 @@ impl CommandRecorder for Dx12CommandRecorder {
                     .texture_views
                     .get(&ds.view.raw())
                     .ok_or_else(|| format!("unknown depth attachment view {}", ds.view.raw()))?;
+                if view.mip_level_count != 1 {
+                    return Err(String::from(
+                        "depth attachment view must target exactly 1 mip level",
+                    ));
+                }
                 let dsv = view
                     .dsv_handle
                     .ok_or_else(|| String::from("depth attachment view lacks DSV"))?;

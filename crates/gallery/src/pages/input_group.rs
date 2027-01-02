@@ -48,7 +48,7 @@ pub fn InputGroupPage() -> MountResult<MountPlan> {
                 <CardContent class="flex flex-col gap-4 max-w-lg">
                     <InputGroup>
                         <InputGroupAddon align={InputGroupAddonAlign::InlineStart} target={search_ref}>
-                            <icon name="search" aria:hidden={true} />
+                            <icon glyph={zenui::icons::SEARCH} aria:hidden={true} />
                         </InputGroupAddon>
                         <InputGroupInput
                             ref={search_ref}
@@ -79,7 +79,7 @@ pub fn InputGroupPage() -> MountResult<MountPlan> {
 
                     <InputGroup>
                         <InputGroupAddon align={InputGroupAddonAlign::InlineStart}>
-                            <icon name="lock" aria:hidden={true} />
+                            <icon glyph={zenui::icons::LOCK} aria:hidden={true} />
                         </InputGroupAddon>
                         <InputGroupInput
                             aria:label="Grouped password"
@@ -95,9 +95,9 @@ pub fn InputGroupPage() -> MountResult<MountPlan> {
                             >
                                 <Show
                                     when={masked}
-                                    fallback={move || view! { <icon name="eye-off" /> }}
+                                    fallback={move || view! { <icon glyph={zenui::icons::EYE_OFF} /> }}
                                 >
-                                    <icon name="eye" />
+                                    <icon glyph={zenui::icons::EYE} />
                                 </Show>
                             </InputGroupButton>
                         </InputGroupAddon>
@@ -107,7 +107,7 @@ pub fn InputGroupPage() -> MountResult<MountPlan> {
                         <view class="flex-1 min-w-44 bg-transparent">
                             <InputGroup>
                                 <InputGroupAddon align={InputGroupAddonAlign::InlineStart}>
-                                    <icon name="circle-alert" aria:hidden={true} />
+                                    <icon glyph={zenui::icons::CIRCLE_ALERT} aria:hidden={true} />
                                 </InputGroupAddon>
                                 <InputGroupInput
                                     aria:label="Invalid grouped input"
@@ -142,7 +142,7 @@ pub fn InputGroupPage() -> MountResult<MountPlan> {
                 <CardContent class="max-w-lg">
                     <InputGroup>
                         <InputGroupAddon align={InputGroupAddonAlign::BlockStart} class="border-b">
-                            <icon name="file-text" aria:hidden={true} />
+                            <icon glyph={zenui::icons::FILE_TEXT} aria:hidden={true} />
                             <InputGroupText>"audit-prompt.md"</InputGroupText>
                         </InputGroupAddon>
                         <InputGroupTextarea
@@ -159,7 +159,7 @@ pub fn InputGroupPage() -> MountResult<MountPlan> {
                                 size={InputGroupButtonSize::Xs}
                                 on:click={move || sent_count.set(sent_count.get() + 1)}
                             >
-                                <icon name="arrow-up" data:icon="inline-start" />
+                                <icon glyph={zenui::icons::ARROW_UP} data:icon="inline-start" />
                                 <text>"Send"</text>
                             </InputGroupButton>
                         </InputGroupAddon>

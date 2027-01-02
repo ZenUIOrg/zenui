@@ -978,7 +978,7 @@ fn sheet_frame(open: bool, slide: &str) -> SnapshotNode {
         "relative transition duration-100",
         "",
         vec![
-            SnapshotAttr::new("frame", SnapshotValue::Text(String::from("window"))),
+            SnapshotAttr::new("frame", SnapshotValue::text(String::from("window"))),
             SnapshotAttr::new("open", SnapshotValue::Bool(open)),
         ],
         vec![
@@ -999,7 +999,7 @@ fn sheet_frame(open: bool, slide: &str) -> SnapshotNode {
                 &size(100.0, 300.0),
                 vec![SnapshotAttr::new(
                     "slide-from",
-                    SnapshotValue::Text(String::from(slide)),
+                    SnapshotValue::text(String::from(slide)),
                 )],
                 Vec::new(),
             ),
@@ -1132,7 +1132,7 @@ fn slide_from_rejects_unknown_edges() {
             &size(10.0, 10.0),
             vec![SnapshotAttr::new(
                 "slide-from",
-                SnapshotValue::Text(String::from("diagonal")),
+                SnapshotValue::text(String::from("diagonal")),
             )],
             Vec::new(),
         )])],

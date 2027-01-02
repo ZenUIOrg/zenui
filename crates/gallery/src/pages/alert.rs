@@ -87,7 +87,7 @@ pub fn AlertPage() -> MountResult<MountPlan> {
 
             <view class="flex flex-col gap-4 bg-transparent">
                 <Alert variant={AlertVariant::Default}>
-                    <icon name="circle-check" />
+                    <icon glyph={zenui::icons::CIRCLE_CHECK} />
                     <AlertTitle>"Deployment complete"</AlertTitle>
                     <AlertDescription>
                         "Your DX12 DComp pipeline passed all verification gates."
@@ -95,7 +95,7 @@ pub fn AlertPage() -> MountResult<MountPlan> {
                 </Alert>
 
                 <Alert variant={AlertVariant::Destructive}>
-                    <icon name="circle-alert" />
+                    <icon glyph={zenui::icons::CIRCLE_ALERT} />
                     <AlertTitle>"Payment failed"</AlertTitle>
                     <AlertDescription>
                         <text>"Your card was declined by the issuing bank."</text>
@@ -131,9 +131,9 @@ fn LiveAlertSample(
     with_action: Signal<bool>,
     retries: Signal<u32>,
 ) -> MountResult<MountPlan> {
-    let icon_name = match variant {
-        AlertVariant::Default => "info",
-        AlertVariant::Destructive => "triangle-alert",
+    let icon_glyph = match variant {
+        AlertVariant::Default => zenui::icons::INFO,
+        AlertVariant::Destructive => zenui::icons::TRIANGLE_ALERT,
     };
     let title = match variant {
         AlertVariant::Default => "Heads up!",
@@ -150,7 +150,7 @@ fn LiveAlertSample(
     view! {
         <Alert aria:label="Playground alert" variant={variant}>
             <Show when={with_icon}>
-                <icon name={icon_name} />
+                <icon glyph={icon_glyph} />
             </Show>
             <AlertTitle>{title}</AlertTitle>
             <AlertDescription>{body}</AlertDescription>

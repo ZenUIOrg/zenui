@@ -154,7 +154,7 @@ fn LiveBadgeSample(
                         aria:invalid={invalid}
                     >
                         <Show when={with_icon}>
-                            <icon name="check" data:icon="inline-start" />
+                            <icon glyph={zenui::icons::CHECK} data:icon="inline-start" />
                         </Show>
                         {text}
                     </Badge>
@@ -177,12 +177,12 @@ fn BadgeMatrixRows(link_clicks: Signal<u32>) -> MountResult<MountPlan> {
                     <text class="w-24 text-xs font-medium text-muted-foreground">{name}</text>
                     <Badge variant={candidate}>{name}</Badge>
                     <Badge variant={candidate}>
-                        <icon name="check" data:icon="inline-start" />
+                        <icon glyph={zenui::icons::CHECK} data:icon="inline-start" />
                         "Verified"
                     </Badge>
                     <Badge variant={candidate}>
                         "Docs"
-                        <icon name="arrow-up-right" data:icon="inline-end" class="rtl:-scale-x-100" />
+                        <icon glyph={zenui::icons::ARROW_UP_RIGHT} data:icon="inline-end" />
                     </Badge>
                     <Badge
                         aria:label={once(link_aria.clone())}

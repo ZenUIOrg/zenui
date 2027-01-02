@@ -269,6 +269,8 @@ impl Host {
                 scene.scroll_offset() == window.scroll_offset
                     && key.snapshot_revision() == revision
                     && key.env_generation() == window.env_generation
+                    && key.icons_version() == self.icons.version()
+                    && key.images_version() == self.images.version()
                     && !window.reveal_requested
                     && window.reveal_node.is_none()
             });
@@ -696,6 +698,7 @@ impl Host {
                     ) {
                     Ok(s) => s,
                     Err(error) => {
+                        self.renderer.rollback_unsubmitted_frame();
                         window.persistent_target.invalidate();
                         if reconfigured {
                             return Err(HostError::Render(error));
@@ -768,6 +771,7 @@ impl Host {
                     frame_view,
                     &mut rec,
                 ) {
+                    self.renderer.rollback_unsubmitted_frame();
                     if reconfigured {
                         return Err(HostError::Render(error));
                     }
@@ -777,7 +781,11 @@ impl Host {
                 (None, PresentAction::DirectFull)
             };
             let submit_result = self.device.submit(self.device.finish_recorder(rec));
-            self.renderer.clear_post_ephemeral_bgs();
+            if submit_result.is_ok() {
+                self.renderer.clear_post_ephemeral_bgs();
+            } else {
+                self.renderer.rollback_unsubmitted_frame();
+            }
             if let Err(error) = submit_result {
                 if matches!(error, GpuError::DeviceLost { .. }) {
                     window.persistent_target.invalidate();
@@ -1682,6 +1690,8 @@ impl Host {
                 self.direction,
                 self.system_preferences,
                 kb_pressed,
+                self.icons.version(),
+                self.images.version(),
             );
             let conv_key = HoverConvergenceKey::new(point, snapshot.revision(), viewport, sig);
             window.hover_convergence.unlock_if_key_differs(conv_key);
@@ -1752,6 +1762,8 @@ impl Host {
                     self.direction,
                     self.system_preferences,
                     kb_pressed,
+                    self.icons.version(),
+                    self.images.version(),
                 );
                 let post_key =
                     HoverConvergenceKey::new(point, snapshot.revision(), viewport, post_sig);
@@ -1827,6 +1839,8 @@ impl Host {
                 self.direction,
                 self.system_preferences,
                 kb_pressed,
+                self.icons.version(),
+                self.images.version(),
             );
             if settled_sig != active_sig {
                 window

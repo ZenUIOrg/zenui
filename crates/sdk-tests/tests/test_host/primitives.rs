@@ -52,13 +52,13 @@ fn PrimitivesProbe() -> MountResult<MountPlan> {
             </ItemGroup>
             <Empty>
                 <EmptyHeader>
-                    <EmptyMedia variant={EmptyMediaVariant::Icon}><icon name="folder" /></EmptyMedia>
+                    <EmptyMedia variant={EmptyMediaVariant::Icon}><icon glyph={zenui::icons::FOLDER} /></EmptyMedia>
                     <EmptyTitle>"Empty State"</EmptyTitle>
                     <EmptyDescription>"Nothing here yet."</EmptyDescription>
                 </EmptyHeader>
             </Empty>
             <Marker variant={MarkerVariant::Border}>
-                <MarkerIcon aria:label="HiddenMarker"><icon name="star" /></MarkerIcon>
+                <MarkerIcon aria:label="HiddenMarker"><icon glyph={zenui::icons::STAR} /></MarkerIcon>
                 <MarkerContent>"Section Marker"</MarkerContent>
             </Marker>
             <AspectRatio ratio={16.0 / 9.0} class="w-40" />

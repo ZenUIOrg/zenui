@@ -32,6 +32,7 @@ pub mod infinite_canvas;
 mod isolation_layer;
 #[cfg(feature = "effects")]
 mod mask_pipeline;
+mod mip_downsample;
 mod native_dispatch;
 mod native_paint_sink;
 mod native_vector_engine;
@@ -245,6 +246,7 @@ impl GpuRenderer {
     /// 调整目标尺寸或格式；格式不变时复用已有的渲染管线与离屏纹理池，
     /// 仅在格式变更时释放受格式影响的管线对象（惰性等待下次实际需要再重建）。
     pub fn resize(&mut self, config: RenderTargetConfig) {
+        self.images.clear_ephemeral_mip_resources();
         if let Some(nv) = self.native_vector.as_mut() {
             // 任何格式或尺寸变更前先释放引用外部滤镜视图的临时绑定组。
             nv.clear_frame_ephemeral_bgs();
@@ -384,8 +386,27 @@ impl GpuRenderer {
         self.last_clip_mask_slots
     }
 
-    /// 释放输出 Pass、光学材质、外部表面与 Early-Z 管线在上一帧退役的临时绑定组与缓冲（提交完成或帧切换时调用）。
+    /// 释放输出 Pass、光学材质、外部表面、图像 Mipmap 与 Early-Z 管线在上一帧退役的临时绑定组与缓冲（提交完成或帧切换时调用）。
     pub fn clear_post_ephemeral_bgs(&mut self) {
+        self.images.commit_submitted_uploads();
+        if let Some(op) = self.output_pass.as_mut() {
+            op.clear_ephemeral_bgs();
+        }
+        #[cfg(feature = "optical-material")]
+        if let Some(om) = self.optical_material.as_mut() {
+            om.clear_ephemeral_bgs();
+        }
+        if let Some(ext) = self.external_surfaces.as_mut() {
+            ext.clear_ephemeral_bgs();
+        }
+        if let Some(ez) = self.early_z.as_mut() {
+            ez.clear_ephemeral_bgs();
+        }
+    }
+
+    /// 录制或提交失败时撤销本帧未提交的新上传图像纹理并清理所有瞬态绑定组，避免未执行 Mipmap 的纹理滞留缓存。
+    pub fn rollback_unsubmitted_frame(&mut self) {
+        self.images.rollback_unsubmitted_uploads();
         if let Some(op) = self.output_pass.as_mut() {
             op.clear_ephemeral_bgs();
         }
@@ -559,14 +580,14 @@ impl GpuRenderer {
         }
         let target_size = (target_w, target_h);
         let gpu_fmt = expected_fmt;
-        let (vp_bg, atlas_bgl, img_pipe) = {
+        let (vp_bg, image_bgl, img_pipe) = {
             let sdf = self
                 .sdf_pipelines
                 .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
             sdf.upload_viewport_for_external_surface(target_size);
             (
                 sdf.viewport_bg(),
-                sdf.atlas_bgl(),
+                sdf.image_bgl(),
                 sdf.ensure_image_pipeline(),
             )
         };
@@ -577,7 +598,7 @@ impl GpuRenderer {
         let (ext_bg, inst_buf) = sdf_image::encode_external_surface_lease_draw(
             &self.backend,
             vp_bg,
-            atlas_bgl,
+            image_bgl,
             samplers,
             img_pipe,
             lease,
@@ -607,11 +628,16 @@ impl GpuRenderer {
         clear_rgba: [u8; 4],
         need_scissor_clear: bool,
     ) -> PreparedSdfGpuResources {
-        let (atlas_bgl, slug_bgl, layer_bgl) = {
+        let (atlas_bgl, image_bgl, slug_bgl, layer_bgl) = {
             let sdf = self
                 .sdf_pipelines
                 .get_or_insert_with(|| sdf_pipeline::SdfPipelines::new(&self.backend, gpu_fmt));
-            (sdf.atlas_bgl(), sdf.slug_bgl(), sdf.layer_bgl())
+            (
+                sdf.atlas_bgl(),
+                sdf.image_bgl(),
+                sdf.slug_bgl(),
+                sdf.layer_bgl(),
+            )
         };
         if self.sdf_batches.total_sprites() > 0 {
             self.sdf_atlas.flush_to_gpu(&self.backend, atlas_bgl);
@@ -622,7 +648,7 @@ impl GpuRenderer {
         let image_bgs = if self.sdf_batches.total_images() > 0 {
             let samplers = self.sdf_atlas.ensure_shared_samplers(&self.backend);
             self.images
-                .prepare_bind_groups(&self.backend, atlas_bgl, samplers)
+                .prepare_bind_groups(&self.backend, image_bgl, samplers)
         } else {
             HashMap::new()
         };
@@ -932,7 +958,8 @@ impl GpuRenderer {
         ))
     }
 
-    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`。
+    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 编码完整帧；调用方负责 `finish_recorder` 与 `submit`，
+    /// 并在提交成功后调用 [`Self::clear_post_ephemeral_bgs`]、录制或提交失败时调用 [`Self::rollback_unsubmitted_frame`]。
     pub fn render_with_recorder(
         &mut self,
         scene: &Scene,
@@ -963,18 +990,30 @@ impl GpuRenderer {
         target: TextureViewId,
     ) -> Result<PaintStats, RenderError> {
         let mut rec = self.backend.create_command_recorder(Some("zenui render"));
-        let stats = self.render_prepared_with_recorder(scene, paint, target, &mut rec)?;
+        let stats = match self.render_prepared_with_recorder(scene, paint, target, &mut rec) {
+            Ok(stats) => stats,
+            Err(err) => {
+                self.rollback_unsubmitted_frame();
+                return Err(err);
+            }
+        };
         let cmd = self.backend.finish_recorder(rec);
-        self.backend
-            .submit(cmd)
-            .map_err(|error| RenderError::Render {
-                message: error.to_string(),
-            })?;
-        self.clear_post_ephemeral_bgs();
-        Ok(stats)
+        match self.backend.submit(cmd) {
+            Ok(()) => {
+                self.clear_post_ephemeral_bgs();
+                Ok(stats)
+            }
+            Err(error) => {
+                self.rollback_unsubmitted_frame();
+                Err(RenderError::Render {
+                    message: error.to_string(),
+                })
+            }
+        }
     }
 
-    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 用保留绘制记录编码完整帧。
+    /// 经后端无关 [`TextureViewId`] 与 [`PlatformCommandRecorder`] 用保留绘制记录编码完整帧；
+    /// 提交成功后调用 [`Self::clear_post_ephemeral_bgs`]，录制或提交失败时调用 [`Self::rollback_unsubmitted_frame`]。
     pub fn render_prepared_with_recorder(
         &mut self,
         scene: &Scene,
@@ -1028,7 +1067,7 @@ impl GpuRenderer {
         let palette = frame.palette;
         #[cfg(feature = "effects")]
         let gpu_fmt = self.config.gpu_format();
-        self.sync_image_textures(frame)?;
+        self.sync_image_textures(frame, recorder)?;
         let device_max = self
             .backend
             .capabilities()
@@ -1257,7 +1296,7 @@ impl GpuRenderer {
             None
         };
 
-        self.sync_image_textures(frame)?;
+        self.sync_image_textures(frame, recorder)?;
         let device_max = self
             .backend
             .capabilities()
@@ -1510,8 +1549,14 @@ impl GpuRenderer {
         self.images.stats()
     }
 
-    /// 为这一帧绘制到的图像准备纹理与外部租约。
-    fn sync_image_textures(&mut self, frame: &PaintFrame) -> Result<(), RenderError> {
-        self.images.sync_frame(&self.backend, frame)
+    /// 为这一帧绘制到的图像准备纹理（含 GPU Mipmap 链生成）与外部租约。
+    fn sync_image_textures<R: CommandRecorder>(
+        &mut self,
+        frame: &PaintFrame,
+        recorder: &mut R,
+    ) -> Result<(), RenderError> {
+        let linear_sampler = self.sdf_atlas.ensure_shared_samplers(&self.backend).linear;
+        self.images
+            .sync_frame(&self.backend, linear_sampler, frame, recorder)
     }
 }

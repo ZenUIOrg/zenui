@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use vello_common::color::{AlphaColor, Srgb};
 use vello_common::kurbo::{
-    Affine, BezPath, Cap, Join, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
+    Affine, BezPath, Point as KurboPoint, Rect as KurboRect, RoundedRect, Shape, Stroke,
 };
 use vello_common::peniko::{Fill, ImageQuality};
 use zenui_style::cascade::{FontSmoothingVal, ImageRenderingVal, TextDecorationStyleVal};
@@ -1227,7 +1227,9 @@ fn resolve_background_color(
     style.background().map(resolve_color)
 }
 
-/// 绘制一个图标叶节点：路径按内容盒等比放置，支持显式 `fill`/`stroke` 覆盖，默认继承文本色。
+/// 绘制一个图标叶节点（Lane 3 `SparseStrips` 矢量路径）：
+/// 经单源 `resolve_icon_layers_and_ops` 解码 Q8.8 字节码、按 `should_auto_mirror_icon` 统一处理 RTL 自动镜像，
+/// 并支持多图层固定色/透明度、`even-odd` 填充与尖角/方帽外扩裁剪。
 fn paint_icon(
     target: &mut impl PaintSink,
     item_transform: Affine,
@@ -1241,52 +1243,65 @@ fn paint_icon(
     if !(scale.is_finite() && scale > 0.0) {
         return;
     }
-    let base_color = style.text_color().map_or(palette.text, resolve_color);
-    let fill_override = visuals.map_or(&crate::scene::IconPaint::Unset, |v| &v.fill);
-    let stroke_override = visuals.map_or(&crate::scene::IconPaint::Unset, |v| &v.stroke);
-    let fill_paint = fill_override.resolve_with_current(base_color, resolve_color);
-    let stroke_paint = stroke_override.resolve_with_current(base_color, resolve_color);
-    let fill_explicit = !matches!(fill_override, crate::scene::IconPaint::Unset);
-    let stroke_explicit = !matches!(stroke_override, crate::scene::IconPaint::Unset);
-    let stroke_width = icon.stroke_width();
-    let design_stroke = f64::from(icon.stroke());
-    let stroke_style = Stroke::new(design_stroke)
-        .with_caps(Cap::Round)
-        .with_join(Join::Round);
+    let (layers, plan) =
+        crate::icon::compositor_raster::resolve_icon_layers_and_ops(icon, style, visuals, palette);
+    let ops = plan.ops();
+    if ops.is_empty() {
+        return;
+    }
+    let [c0, c1, c2, c3, _, _] = item_transform.as_coeffs();
+    let world_det = (c0 * c3 - c1 * c2) as f32;
+    let auto_mirror = crate::icon::decode::should_auto_mirror_icon(
+        icon.flags(),
+        style.direction(),
+        icon.mirror_opt_out(),
+        icon.own_transform_identity(),
+        world_det,
+        icon.transform_origin_default_center(),
+    );
     let rect = icon.rect();
-    let side = crate::icon::ICON_DESIGN_SIZE * scale;
-    let origin_x = rect.x + (rect.width - side) / 2.0;
-    let origin_y = rect.y + (rect.height - side) / 2.0;
-    let icon_transform = item_transform
-        * Affine::translate((f64::from(origin_x), f64::from(origin_y)))
-        * Affine::scale(f64::from(scale));
-    let half = stroke_width / 2.0;
+    let origin = icon.origin();
+    let (vb_w, _) = icon.viewbox_size();
+    let icon_transform = if auto_mirror {
+        item_transform
+            * Affine::translate((f64::from(origin.x + vb_w * scale), f64::from(origin.y)))
+            * Affine::scale_non_uniform(-f64::from(scale), f64::from(scale))
+    } else {
+        item_transform
+            * Affine::translate((f64::from(origin.x), f64::from(origin.y)))
+            * Affine::scale(f64::from(scale))
+    };
+    let pad = icon.stroke_pad_logical();
     target.push_clip_rect(&logical_rect(Rect::new(
-        rect.x - half,
-        rect.y - half,
-        rect.width + half * 2.0,
-        rect.height + half * 2.0,
+        rect.x - pad,
+        rect.y - pad,
+        rect.width + pad * 2.0,
+        rect.height + pad * 2.0,
     )));
     target.set_transform(icon_transform);
-    for path in icon.shape().paths() {
-        let bezier = path.design_bez_path();
-        let should_fill = path.is_filled() || fill_explicit;
-        let should_stroke = !path.is_filled() || stroke_explicit;
-        if should_fill
-            && let Some(fp) = fill_paint
-            && fp[3] > 0
-        {
-            target.set_paint(color(fp));
-            target.fill_path(bezier);
+    for op in ops {
+        let Some(layer) = layers.get(op.layer_idx) else {
+            continue;
+        };
+        if layer.path.elements().is_empty() {
+            continue;
         }
-        if should_stroke
-            && design_stroke > 0.0
-            && let Some(sp) = stroke_paint
-            && sp[3] > 0
-        {
-            target.set_paint(color(sp));
-            target.set_stroke(stroke_style.clone());
-            target.stroke_path(bezier);
+        target.set_paint(color(op.rgba));
+        if op.is_fill {
+            if op.even_odd {
+                target.set_fill_rule(Fill::EvenOdd);
+            }
+            target.fill_path(&layer.path);
+            if op.even_odd {
+                target.set_fill_rule(Fill::NonZero);
+            }
+        } else {
+            let stroke_style = Stroke::new(f64::from(op.stroke_width()))
+                .with_caps(crate::icon::decode::to_kurbo_cap(op.cap))
+                .with_join(crate::icon::decode::to_kurbo_join(op.join))
+                .with_miter_limit(f64::from(op.miter_limit()));
+            target.set_stroke(stroke_style);
+            target.stroke_path(&layer.path);
         }
     }
     target.set_transform(item_transform);

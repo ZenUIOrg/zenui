@@ -18,6 +18,9 @@ pub const SAMPLER_HEAP_SLOT_NEAREST_CLAMP: u32 = 0;
 /// HLSL 全局非比较采样器堆保留槽位：`ClampToEdge` + `Linear`。
 pub const SAMPLER_HEAP_SLOT_LINEAR_CLAMP: u32 = 1;
 
+/// HLSL 全局非比较采样器堆保留槽位：`ClampToEdge` + `Linear`/`Linear`/`Linear` 三线性过滤。
+pub const SAMPLER_HEAP_SLOT_TRILINEAR_CLAMP: u32 = 2;
+
 /// MSL 顶点/实例缓冲槽位起始编号（`0..20` 专供 Uniform/Storage 缓冲，`20..30` 专供顶点缓冲）。
 pub const RESERVED_MSL_VERTEX_BUFFER_BASE: u32 = 20;
 

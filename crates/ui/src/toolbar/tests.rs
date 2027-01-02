@@ -23,7 +23,7 @@ fn options_default_to_roving_with_behavior_timeout() {
 #[test]
 fn item_builders_keep_their_labels_and_disabled_flags() {
     let button: ToolbarItem = ToolbarButton::new("Bold", || {}).disabled(true).into();
-    let icon: ToolbarItem = ToolbarIconButton::new("Close", "x", || {}).into();
+    let icon: ToolbarItem = ToolbarIconButton::new("Close", zenui_icons_lucide::X, || {}).into();
     let toggle: ToolbarItem =
         ToolbarToggleButton::new("Pin", false, |_: bool, _: ChangeDetails| {}).into();
     match button {
@@ -36,7 +36,7 @@ fn item_builders_keep_their_labels_and_disabled_flags() {
     match icon {
         ToolbarItem::IconButton(item) => {
             assert_eq!(item.label, "Close");
-            assert_eq!(item.icon, "x");
+            assert_eq!(item.icon, zenui_icons_lucide::X);
             assert!(!item.disabled);
         }
         _ => panic!("expected an icon item"),

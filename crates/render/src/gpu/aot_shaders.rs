@@ -78,10 +78,10 @@ const fn sha(hex: &[u8; 64]) -> [u8; 32] {
 
 /// 离线 AOT 着色器包整包 SHA-256 摘要（用于磁盘 PSO 缓存联合键）。
 pub const BUNDLE_SHA256: [u8; 32] =
-    sha(b"fff140821740d6f0966f6a1a93863a2004624ec009da2cd763abae95216960a9");
+    sha(b"7a8b8403153126e1b37852ac188f148d7008c1e9db881863f673908c4b375bb2");
 
 /// 离线 AOT 目录登记的生产着色器总数（不受 feature 裁剪影响）。
-pub const TOTAL_CATALOG_SHADERS: usize = 28;
+pub const TOTAL_CATALOG_SHADERS: usize = 29;
 
 /// 当前构建是否嵌入纯 GL10 高斯阴影回退着色器（需启用 `shadows`，非 Windows 始终启用，Windows 另需 `shadow-blur-gl10`）。
 pub const HAS_SHADOW_BLUR_GL10: bool = cfg!(all(
@@ -509,6 +509,34 @@ pub const MASK_COMPOSITE: AotShaderEntry = AotShaderEntry {
     )),
 };
 
+/// 离线 AOT 着色器 `mip_downsample`。
+pub const MIP_DOWNSAMPLE: AotShaderEntry = AotShaderEntry {
+    name: "mip_downsample",
+    wgsl_sha256: sha(b"828180b59e657f3f38a59f58f02460cfd60a85b97b662e9222f05de45d96a3a2"),
+    artifact_sha256: sha(b"e8f165f40606840bd106556989c025e77d1bab53a60ab720a9887a1604f391ba"),
+    dxil_entries: &[
+        AotDxilEntry {
+            stage: "vertex",
+            wgsl_entry: "vs_mip_down",
+            hlsl_entry: "vs_mip_down",
+            msl_entry: "vs_mip_down",
+            dxil: platform_dxil!("../../shaders/aot/dxil/mip_downsample.vs_mip_down.dxil"),
+            dxil_sha256: sha(b"d285fc32a80aad3af15b5a13cee95c7b340635cbcfe0ec058ec688655cb60db7"),
+        },
+        AotDxilEntry {
+            stage: "fragment",
+            wgsl_entry: "fs_mip_down",
+            hlsl_entry: "fs_mip_down",
+            msl_entry: "fs_mip_down",
+            dxil: platform_dxil!("../../shaders/aot/dxil/mip_downsample.fs_mip_down.dxil"),
+            dxil_sha256: sha(b"a7e0781a429e39d540661f44f8cea7569144b3220708ec97325317c5022363ec"),
+        },
+    ],
+    msl: platform_msl!("../../shaders/aot/msl/mip_downsample.msl"),
+    spirv: platform_spirv!("../../shaders/aot/spv/mip_downsample.spv"),
+    wgsl: platform_wgsl!(include_str!("mip_downsample.wgsl")),
+};
+
 /// 离线 AOT 着色器 `optical_material`。
 #[cfg(feature = "optical-material")]
 pub const OPTICAL_MATERIAL: AotShaderEntry = AotShaderEntry {
@@ -631,8 +659,8 @@ pub const SDF_CLEAR: AotShaderEntry = AotShaderEntry {
 /// 离线 AOT 着色器 `sdf_image`。
 pub const SDF_IMAGE: AotShaderEntry = AotShaderEntry {
     name: "sdf_image",
-    wgsl_sha256: sha(b"58671715a7528b5a499168a2216cbf4f93ea1cdb6624c6226d03b9dbe525fda6"),
-    artifact_sha256: sha(b"e32351344101155b24a7d67decb6d846dd278fb0e4701645e57326ab289da1e6"),
+    wgsl_sha256: sha(b"5fe60c6bb771246f3ccbfbb99b9af194470dda74eeabec0a373df42d12268fd7"),
+    artifact_sha256: sha(b"369ea709b51190def2d1c5ca2e20d7dad9ab2c4662c14141b7f93bfefa586dd2"),
     dxil_entries: &[
         AotDxilEntry {
             stage: "vertex",
@@ -648,7 +676,7 @@ pub const SDF_IMAGE: AotShaderEntry = AotShaderEntry {
             hlsl_entry: "fs_image",
             msl_entry: "fs_image",
             dxil: platform_dxil!("../../shaders/aot/dxil/sdf_image.fs_image.dxil"),
-            dxil_sha256: sha(b"628d9013c471c7cbf5497930bdfcd459385563592ca085e5b1adac6bac1e7561"),
+            dxil_sha256: sha(b"fe2226d4f3ecde6362f52ca9c198f271af06a75f000e84482f32b32529413bcb"),
         },
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_image.msl"),
@@ -1017,8 +1045,8 @@ pub const SLUG_TEXT: AotShaderEntry = AotShaderEntry {
 /// 离线 AOT 着色器 `sparse_strips_image`。
 pub const SPARSE_STRIPS_IMAGE: AotShaderEntry = AotShaderEntry {
     name: "sparse_strips_image",
-    wgsl_sha256: sha(b"a90cb71fa0c1e32edcdecb48004bfb655f79630154c5e9c033d2e3ac929ed7cf"),
-    artifact_sha256: sha(b"901d0794ec2d8cbdc1af8198a469a92ac2665044a035a2f36fc51f8711304f9a"),
+    wgsl_sha256: sha(b"401783fd5ed1655b180e45ac70954a24138c43d6ca4b3641731d52ed8b2c891f"),
+    artifact_sha256: sha(b"92e5dc36e741ebd490ced37735a38a41b39cd8165b4d83f9334a6ff0c764db52"),
     dxil_entries: &[
         AotDxilEntry {
             stage: "vertex",
@@ -1036,7 +1064,7 @@ pub const SPARSE_STRIPS_IMAGE: AotShaderEntry = AotShaderEntry {
             dxil: platform_dxil!(
                 "../../shaders/aot/dxil/sparse_strips_image.fs_sparse_strip_image.dxil"
             ),
-            dxil_sha256: sha(b"0f6fdcbe2401698e125d3f7882aaa783c36b094ecafe9fccd25ebed9642ad8b7"),
+            dxil_sha256: sha(b"eb4cc8d7190ae12b24ba4f357c8a896844a33f81fd5f8bfb128da9da95b704fa"),
         },
     ],
     msl: platform_msl!("../../shaders/aot/msl/sparse_strips_image.msl"),
@@ -1101,6 +1129,7 @@ pub const ALL_SHADERS: &[&AotShaderEntry] = &[
     &MASK_APPLY,
     #[cfg(feature = "effects")]
     &MASK_COMPOSITE,
+    &MIP_DOWNSAMPLE,
     #[cfg(feature = "optical-material")]
     &OPTICAL_MATERIAL,
     &OUTPUT_PASS,

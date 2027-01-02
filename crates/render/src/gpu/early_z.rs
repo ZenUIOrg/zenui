@@ -603,6 +603,7 @@ impl EarlyZPipeline {
             let ctx = SdfPipelineBuildCtx {
                 vp_bgl: sdf.viewport_bg_layout(),
                 atlas_bgl: sdf.atlas_bgl(),
+                image_bgl: sdf.image_bgl(),
                 slug_bgl: sdf.slug_bgl(),
                 layer_bgl: sdf.layer_bgl(),
                 spandrel_bgl,

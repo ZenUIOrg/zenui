@@ -182,6 +182,46 @@ impl zenui_view::IntoAttr for Memo<Option<String>> {
     }
 }
 
+impl zenui_view::IntoAttr for Once<zenui_asset::IconGlyph> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Icon(zenui_view::Read::Once(zenui_view::OnceRead::new(
+            self.into_inner(),
+        )))
+    }
+}
+
+impl zenui_view::IntoAttr for Signal<zenui_asset::IconGlyph> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Icon(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Memo<zenui_asset::IconGlyph> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Icon(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Once<zenui_asset::ImageHandle> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Image(zenui_view::Read::Once(zenui_view::OnceRead::new(
+            self.into_inner(),
+        )))
+    }
+}
+
+impl zenui_view::IntoAttr for Signal<zenui_asset::ImageHandle> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Image(zenui_view::Read::from(self))
+    }
+}
+
+impl zenui_view::IntoAttr for Memo<zenui_asset::ImageHandle> {
+    fn into_attr(self) -> zenui_view::AttrValue {
+        zenui_view::AttrValue::Image(zenui_view::Read::from(self))
+    }
+}
+
 impl zenui_view::IntoCssValue for Once<String> {
     fn into_css_value(self) -> zenui_view::CssStyleValue {
         zenui_view::CssStyleValue::Text(zenui_view::IntoText::into_text(self))

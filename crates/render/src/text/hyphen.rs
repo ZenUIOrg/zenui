@@ -16,14 +16,7 @@ use parley::{Alignment, AlignmentOptions, Layout};
 use super::WIDTH_EPSILON;
 use super::line_break::{IndentSpec, extract_opportunity_units};
 
-/// 应用可插拔的自动断词连字符（`hyphens: auto`）断点提供器。
-///
-/// 给定单个不含空白的词切片，返回允许插入连字符的合法 UTF-8 字节偏移（严格位于 `0..word.len()`
-/// 且落在字符边界上）。返回空列表表示该词不自动断词，按 CSS Text 3 规则退化为仅响应手动软连字符。
-pub trait HyphenationProvider: Send + Sync {
-    /// 返回 `word` 内所有合法的自动断词 UTF-8 字节偏移（升序、去重）。
-    fn hyphen_points(&self, word: &str) -> Vec<usize>;
-}
+pub use zenui_asset::HyphenationProvider;
 
 /// 在整段显示文本中收集全部自动断词 UTF-8 字节偏移（逐词调用自定义或内置 Liang 引擎）。
 pub(crate) fn collect_auto_hyphen_points(

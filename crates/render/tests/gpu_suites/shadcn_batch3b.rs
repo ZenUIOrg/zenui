@@ -32,7 +32,7 @@ fn shadcn_batch3b_form_inputs_field_and_native_select_gpu_pixels_light_dark_and_
                     <Field invalid={true}>
                         <InputGroup aria:label="GpuInputGroup">
                             <InputGroupAddon align={InputGroupAddonAlign::InlineStart}>
-                                <icon name="search" aria:hidden={true} />
+                                <icon glyph={zenui_icons_lucide::SEARCH} aria:hidden={true} />
                             </InputGroupAddon>
                             <InputGroupInput aria:label="GpuGroupInput" value="zenui" invalid={true} />
                             <InputGroupAddon align={InputGroupAddonAlign::InlineEnd}>

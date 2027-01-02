@@ -16,15 +16,17 @@ use zenui_test::{
 
 fn files() -> Vec<TreeNode> {
     vec![
-        TreeNode::new("src", "src").icon("search").children([
-            TreeNode::new("lib", "lib")
-                .icon("search")
-                .child(TreeNode::new("main", "main.rs").icon("check")),
-            TreeNode::new("assets", "assets")
-                .icon("search")
-                .disabled(true),
-        ]),
-        TreeNode::new("readme", "README").icon("check"),
+        TreeNode::new("src", "src")
+            .icon(zenui::icons::SEARCH)
+            .children([
+                TreeNode::new("lib", "lib")
+                    .icon(zenui::icons::SEARCH)
+                    .child(TreeNode::new("main", "main.rs").icon(zenui::icons::CHECK)),
+                TreeNode::new("assets", "assets")
+                    .icon(zenui::icons::SEARCH)
+                    .disabled(true),
+            ]),
+        TreeNode::new("readme", "README").icon(zenui::icons::CHECK),
     ]
 }
 

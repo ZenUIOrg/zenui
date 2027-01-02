@@ -24,7 +24,7 @@ use zenui_style::cascade::{
 use zenui_style::vocabulary::Role;
 
 use crate::SceneError;
-use crate::icon::IconShape;
+use crate::icon::ResolvedIconEntry;
 use crate::image::ResolvedImage;
 use crate::layout::calc_tree::{CalcArena, CalcTaffyTree};
 use crate::layout::geometry::{Point, Viewport};
@@ -61,6 +61,8 @@ const SUPPORTED_ATTRS: &[&str] = &[
     "dir",
     "type",
     "name",
+    "glyph",
+    "mirror",
     "alt",
     "handle",
     "multiline",
@@ -105,8 +107,8 @@ pub(super) struct ElementLayout {
     pub(super) resolved: ResolvedStyle,
     /// `text-input` 的显示文本与最终整形样式（含 `::placeholder` 覆写）；其他 intrinsic 为 `None`。
     pub(super) display_text: Option<TextContext>,
-    /// `icon` 已解析的字形；其他 intrinsic 或解析失败前为 `None`。
-    pub(super) icon: Option<IconShape>,
+    /// `icon` 已解析的字形与镜像关闭位；其他 intrinsic 或解析失败前为 `None`。
+    pub(super) icon: Option<ResolvedIconEntry>,
     /// `image` 已解析的内容；其他 intrinsic 或解析失败前为 `None`。
     pub(super) image: Option<ResolvedImage>,
     /// 元素自身声明的光标或角色/固有默认；`None` 表示沿用祖先解析值。
@@ -425,28 +427,47 @@ const fn cursor_intrinsic(intrinsic: Intrinsic) -> zenui_style::vocabulary::Intr
 /// 把拼写错误留到构建期；`invalid` 时仍尽量解析资产以便用固有尺寸占位，
 /// 但未知选择器不会反过来让整棵场景构建失败。
 ///
-/// `name` 与 `handle` 互斥：前者按注册表名称选择，后者按 Copy 内容身份选择。
-/// `handle` 只能是十进制 `u64`；两种选择器同时出现或数值无法解析是输入错误，
+/// `name` 与 `handle` 互斥：前者按注册表名称选择，后者优先读取类型化
+/// `SnapshotValue::Image(ImageHandle)`（同时兼容旧版十进制 `u64` 文本内容身份）；
+/// 两种选择器同时出现、值类型不合法或十进制数值无法解析均为输入错误，
 /// 即使处在 `invalid` 状态也显式报告。
-fn resolve_image(element: &SnapshotElement, env: &SceneEnv) -> Result<ResolvedImage, SceneError> {
+pub(super) fn resolve_image(
+    element: &SnapshotElement,
+    env: &SceneEnv,
+) -> Result<ResolvedImage, SceneError> {
     let name = element
         .attr("name")
         .and_then(SnapshotAttr::as_text)
         .filter(|name| !name.is_empty());
-    let handle_id = element
-        .attr("handle")
-        .and_then(SnapshotAttr::as_text)
-        .filter(|handle| !handle.is_empty())
-        .map(|handle| {
-            handle
-                .parse::<u64>()
-                .map_err(|_| SceneError::InvalidAttributeValue {
+    let handle_id = match element.attr("handle") {
+        Some(attr) => {
+            if let Some(handle) = attr.as_image() {
+                Some(handle.id())
+            } else if let Some(text) = attr.as_text() {
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(
+                        text.parse::<u64>()
+                            .map_err(|_| SceneError::InvalidAttributeValue {
+                                node: element.id(),
+                                name: "handle",
+                                reason: String::from(
+                                    "the image handle must be a decimal content id",
+                                ),
+                            })?,
+                    )
+                }
+            } else {
+                return Err(SceneError::InvalidAttributeValue {
                     node: element.id(),
                     name: "handle",
-                    reason: String::from("the image handle must be a decimal content id"),
-                })
-        })
-        .transpose()?;
+                    reason: String::from("expected an ImageHandle or decimal content id"),
+                });
+            }
+        }
+        None => None,
+    };
     if name.is_some() && handle_id.is_some() {
         return Err(SceneError::InvalidAttributeValue {
             node: element.id(),
@@ -482,21 +503,67 @@ fn resolve_image(element: &SnapshotElement, env: &SceneEnv) -> Result<ResolvedIm
     Ok(ResolvedImage::ready(asset))
 }
 
-/// 解析 `icon` 的 `name`：自定义登记项优先，其次内建集合；缺失与未知都显式报错。
-fn resolve_icon(element: &SnapshotElement, env: &SceneEnv) -> Result<IconShape, SceneError> {
-    let name = element
+/// 解析 `icon` 的 `glyph`（编译期 [`IconGlyph`]，支持 `IconRegistry` 同名主题覆盖）或自定义 `name`，
+/// 并读取可选 `<icon mirror={false} />` 镜像关闭位；缺失、冲突或未知均显式报错。
+pub(super) fn resolve_icon(
+    element: &SnapshotElement,
+    env: &SceneEnv,
+) -> Result<ResolvedIconEntry, SceneError> {
+    let mirror_opt_out = match element.attr("mirror") {
+        Some(attr) => {
+            let flag = attr
+                .as_bool()
+                .ok_or_else(|| SceneError::InvalidAttributeValue {
+                    node: element.id(),
+                    name: "mirror",
+                    reason: String::from("expected a bool"),
+                })?;
+            !flag
+        }
+        None => false,
+    };
+    let glyph_attr = match element.attr("glyph") {
+        Some(attr) => Some(
+            attr.as_icon()
+                .ok_or_else(|| SceneError::InvalidAttributeValue {
+                    node: element.id(),
+                    name: "glyph",
+                    reason: String::from("expected an IconGlyph"),
+                })?,
+        ),
+        None => None,
+    };
+    let name_attr = element
         .attr("name")
         .and_then(SnapshotAttr::as_text)
         .filter(|name| !name.is_empty());
-    let Some(name) = name else {
+    if glyph_attr.is_some() && name_attr.is_some() {
+        return Err(SceneError::InvalidAttributeValue {
+            node: element.id(),
+            name: "glyph",
+            reason: String::from("an icon selects a glyph by `glyph` or by `name`, not both"),
+        });
+    }
+    if let Some(glyph) = glyph_attr {
+        return Ok(ResolvedIconEntry {
+            glyph: env.icons().resolve_glyph(glyph),
+            mirror_opt_out,
+        });
+    }
+    let Some(name) = name_attr else {
         return Err(SceneError::MissingIconName { node: element.id() });
     };
-    env.icons()
+    let glyph = env
+        .icons()
         .resolve(name)
         .ok_or_else(|| SceneError::UnknownIcon {
             node: element.id(),
             name: name.to_owned(),
-        })
+        })?;
+    Ok(ResolvedIconEntry {
+        glyph,
+        mirror_opt_out,
+    })
 }
 
 /// 非 overlay 退出幽灵卸载前最近固定定位包含块祖先（`establishes_fixed_cb`）的 padding-box 几何快照。

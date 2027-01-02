@@ -144,7 +144,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         let (ext_bg, inst_buf) = encode_external_surface_lease_draw(
             &device,
             pipes.viewport_bg(),
-            pipes.atlas_bgl(),
+            pipes.image_bgl(),
             &samplers,
             img_pipe,
             &lease,
@@ -170,7 +170,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
             encode_external_surface_lease_draw(
                 &device,
                 pipes.viewport_bg(),
-                pipes.atlas_bgl(),
+                pipes.image_bgl(),
                 &samplers,
                 img_pipe,
                 &lease,
@@ -298,7 +298,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
             let (bg, ib) = encode_external_surface_lease_draw(
                 &device,
                 pipes.viewport_bg(),
-                pipes.atlas_bgl(),
+                pipes.image_bgl(),
                 &samplers,
                 img_pipe,
                 &l,
@@ -393,7 +393,7 @@ fn gpu_external_surface_lease_crop_orientation_alpha_and_rounded_clip_zero_leaks
         let (bg, ib) = encode_external_surface_lease_draw(
             &device,
             pipes.viewport_bg(),
-            pipes.atlas_bgl(),
+            pipes.image_bgl(),
             &samplers,
             img_pipe,
             &l,
@@ -844,4 +844,555 @@ fn gpu_external_surface_srgb_target_zero_double_gamma_forged_desc_and_unsignaled
     dev.destroy_texture_view(dst_view);
     dev.destroy_texture(dst_tex);
     assert_eq!(dev.live_resource_counts(), baseline);
+}
+
+#[test]
+fn mip_sliced_views_reject_multi_mip_render_targets_and_cropped_external_leases() {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
+        return;
+    };
+    let baseline = device.live_resource_counts();
+
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("mip slice contract tex"),
+            size: Extent3d::d2(16, 8),
+            mip_level_count: 5,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::COPY_SRC,
+        })
+        .expect("mip tex");
+    let full_view = device
+        .create_texture_view(tex, &TextureViewDescriptor::default())
+        .expect("full mip chain view");
+    assert_eq!(
+        device.texture_view_info(full_view),
+        Some((TextureFormat::Rgba8Unorm, 16, 8))
+    );
+    assert_eq!(device.texture_view_mip_levels(full_view), Some(5));
+
+    let mip1_view = device
+        .create_texture_view(
+            tex,
+            &TextureViewDescriptor {
+                label: Some("mip1 slice"),
+                base_mip_level: 1,
+                mip_level_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("mip1 slice");
+    assert_eq!(
+        device.texture_view_info(mip1_view),
+        Some((TextureFormat::Rgba8Unorm, 8, 4))
+    );
+    assert_eq!(device.texture_view_mip_levels(mip1_view), Some(1));
+
+    // 多层 mip 视图禁止作为渲染通道附件。
+    let mut rec_bad = device.create_command_recorder(Some("bad multi-mip rp"));
+    rec_bad.begin_render_pass(&RenderPassDescriptor {
+        label: Some("bad multi-mip"),
+        color_attachments: &[ColorAttachment {
+            view: full_view,
+            load_op: LoadOp::Clear(ClearColor::BLACK),
+            store_op: StoreOp::Store,
+        }],
+        depth_stencil_attachment: None,
+        opacity_class: TargetOpacityClass::OpaqueScanout,
+    });
+    rec_bad.end_render_pass();
+    let bad_cmd = device.finish_recorder(rec_bad);
+    assert!(
+        device.submit(bad_cmd).is_err(),
+        "multi-mip view must fail closed as a render pass attachment"
+    );
+
+    // 携带 `source_crop` 的外部表面租约禁止绑定多层 mip 视图（防 mip 邻域渗色）。
+    let mut renderer = super::super::GpuRenderer::from_backend_device(
+        device.clone(),
+        super::super::RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 32, 32).expect("cfg"),
+    );
+    let cropped_desc = ExternalTextureDesc {
+        width: 16,
+        height: 8,
+        format: TextureFormat::Rgba8Unorm,
+        color_space: ColorSpace::LegacySrgb8,
+        alpha_mode: ExternalAlphaMode::Premultiplied,
+        source_crop: Some(zenui_gpu::RectU32::new(2, 2, 8, 4)),
+        orientation: ExternalOrientation::TopLeft,
+        sync: ExternalSyncKind::SameQueue,
+    };
+    assert!(
+        renderer
+            .register_external_surface_lease(full_view, cropped_desc, 1, 1)
+            .is_err(),
+        "cropped external surface lease must reject multi-mip view"
+    );
+
+    // 单层 mip 切片视图（base=0, count=1）允许带 `source_crop` 登记。
+    let mip0_single = device
+        .create_texture_view(
+            tex,
+            &TextureViewDescriptor {
+                label: Some("mip0 single"),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("mip0 single");
+    let ok_lease = renderer
+        .register_external_surface_lease(mip0_single, cropped_desc, 1, 1)
+        .expect("single-mip cropped lease must succeed");
+    renderer.unregister_external_surface_lease(ok_lease.handle());
+
+    drop(renderer);
+    device.destroy_texture_view(mip0_single);
+    device.destroy_texture_view(mip1_view);
+    device.destroy_texture_view(full_view);
+    device.destroy_texture(tex);
+    assert_eq!(device.live_resource_counts(), baseline);
+}
+
+#[test]
+fn mip_downsample_generates_trilinear_chain_and_averages_checkerboard_without_leaks() {
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
+        return;
+    };
+    let baseline = device.live_resource_counts();
+
+    // 16×16 1px 交替红/绿棋盘格：mip 0 只有纯红或纯绿像素；经 GPU 2×2 降采样链生成 mip 1..4 后，
+    // 在 mip 2（4×4）采样或三线性缩绘到 4×4 时必然混合为均色 (≈127, ≈127, 0, 255)。
+    let mut pixels = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let off = (y * 16 + x) * 4;
+            if (x + y) % 2 == 0 {
+                pixels[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                pixels[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+    }
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("checker mip tex"),
+            size: Extent3d::d2(16, 16),
+            mip_level_count: 5,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::COPY_SRC,
+        })
+        .expect("checker tex");
+    device
+        .write_texture_region(
+            TextureCopyOrigin {
+                texture: tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+            },
+            &pixels,
+            TextureDataLayout {
+                offset: 0,
+                bytes_per_row: 16 * 4,
+                rows_per_image: Some(16),
+            },
+            Extent3d::d2(16, 16),
+        )
+        .expect("upload mip0");
+
+    let samplers = SharedAtlasSamplers::new(&device);
+    let mut mip_gen = super::super::mip_downsample::MipDownsampleState::new(&device);
+    let mut rec = device.create_command_recorder(Some("checker mip gen"));
+    mip_gen
+        .record_mip_chain(tex, 16, 16, 5, samplers.linear, &mut rec)
+        .expect("record mip chain");
+    // 将 mip 2（4×4）拷出至独立 4×4 纹理用于回读验证降采样结果。
+    let rb_tex = device
+        .create_texture(&TextureDescriptor::d2(
+            Some("mip2 readback"),
+            4,
+            4,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        ))
+        .expect("rb tex");
+    rec.copy_texture_region(
+        TextureCopyOrigin {
+            texture: tex,
+            mip_level: 2,
+            origin: Origin3d::ZERO,
+        },
+        TextureCopyOrigin {
+            texture: rb_tex,
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+        },
+        Extent3d::d2(4, 4),
+    );
+    let cmd = device.finish_recorder(rec);
+    device.submit(cmd).expect("submit mip gen");
+    mip_gen.clear_ephemeral();
+
+    let rb = device
+        .readback_texture(rb_tex, Extent3d::d2(4, 4), TextureFormat::Rgba8Unorm)
+        .expect("readback mip2");
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let px = rb.pixel_4(x, y).expect("pixel");
+            assert!(
+                (i32::from(px[0]) - 128).abs() <= 2
+                    && (i32::from(px[1]) - 128).abs() <= 2
+                    && px[2] == 0
+                    && px[3] == 255,
+                "mip2 ({x},{y}) expected averaged (128,128,0,255), got {px:?}"
+            );
+        }
+    }
+
+    drop(mip_gen);
+    drop(samplers);
+    device.destroy_texture(rb_tex);
+    device.destroy_texture(tex);
+    assert_eq!(device.live_resource_counts(), baseline);
+}
+
+#[test]
+fn minified_pixelated_image_reads_crisp_mip0_while_trilinear_averages_checkerboard() {
+    use zenui_asset::{ImageAsset, ImageInfo, ImageRegistry};
+    use zenui_presentation::{
+        Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement,
+        SnapshotNode, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
+    };
+
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
+        return;
+    };
+    let baseline = device.live_resource_counts();
+
+    let mut pixels = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let off = (y * 16 + x) * 4;
+            if (x + y) % 2 == 0 {
+                pixels[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                pixels[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+    }
+    let checker = ImageAsset::from_pixels(ImageInfo::new(16, 16).expect("info"), pixels)
+        .expect("checker asset");
+    let env = crate::scene::SceneEnv::default()
+        .with_images(ImageRegistry::new().with("checker", checker));
+
+    let css = r#"
+        [data-k="root"] { position: relative; width: 32px; height: 16px; background-color: #000000; }
+        [data-k="pix"] { position: absolute; left: 2px; top: 2px; width: 4px; height: 4px; object-fit: fill; image-rendering: pixelated; }
+        [data-k="tri"] { position: absolute; left: 16px; top: 2px; width: 4px; height: 4px; object-fit: fill; image-rendering: auto; }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("parse css");
+    let sref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern css"));
+    let mut compose = ComposeInput::new();
+    compose.push_scope(sref);
+    let styles = Compose::run(compose).expect("compose");
+    let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
+    let attr =
+        |k: &'static str, v: &'static str| SnapshotAttr::new(k, SnapshotValue::static_text(v));
+    let root = SnapshotElement::new(
+        nid(1),
+        "view",
+        vec![attr("data-k", "root")],
+        None,
+        SnapshotSemantics::default(),
+        vec![
+            SnapshotNode::Element(
+                SnapshotElement::new(
+                    nid(2),
+                    "image",
+                    vec![attr("name", "checker"), attr("data-k", "pix")],
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(styles),
+            ),
+            SnapshotNode::Element(
+                SnapshotElement::new(
+                    nid(3),
+                    "image",
+                    vec![attr("name", "checker"), attr("data-k", "tri")],
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(styles),
+            ),
+        ],
+    )
+    .with_style_set(styles);
+    let snap = PresentationSnapshot::new(
+        vec![SnapshotNode::Element(root)],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let vp = crate::layout::geometry::Viewport::new(32.0, 16.0, 1.0).expect("vp");
+    let scene = crate::scene::Scene::build_with(
+        &snap,
+        vp,
+        &env,
+        &crate::scene::InteractionPaths::default(),
+    )
+    .expect("scene");
+
+    let target_tex = device
+        .create_texture(&TextureDescriptor::d2(
+            Some("pixelated vs trilinear target"),
+            32,
+            16,
+            TextureFormat::Bgra8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("target tex");
+    let target_view = device
+        .create_texture_view(target_tex, &TextureViewDescriptor::default())
+        .expect("target view");
+    let mut renderer = super::super::GpuRenderer::from_backend_device(
+        device.clone(),
+        super::super::RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 32, 16).expect("cfg"),
+    );
+    renderer
+        .render_to_view(&scene, target_view)
+        .expect("render pixelated vs trilinear");
+
+    let rb = device
+        .readback_texture(target_tex, Extent3d::d2(32, 16), TextureFormat::Bgra8Unorm)
+        .expect("readback");
+
+    // 1. 左侧 `image-rendering: pixelated` 4×4 缩小盒必须直采 mip 0（BGRA 纯红 [0,0,255,255] 或纯绿 [0,255,0,255]，绝不落入均色黄）
+    for y in 2..6u32 {
+        for x in 2..6u32 {
+            let p = rb.pixel_4(x, y).expect("pix");
+            let is_pure_red = p[2] > 240 && p[1] < 15 && p[0] < 15 && p[3] == 255;
+            let is_pure_green = p[1] > 240 && p[2] < 15 && p[0] < 15 && p[3] == 255;
+            assert!(
+                is_pure_red || is_pure_green,
+                "minified pixelated image at ({x},{y}) must sample crisp mip 0, got BGRA {p:?}"
+            );
+        }
+    }
+
+    // 2. 右侧 `image-rendering: auto`（三线性）4×4 缩小盒必须采样降采样 mip 链产出 BGRA 均色黄 (0, ≈128, ≈128, 255)
+    for y in 3..5u32 {
+        for x in 17..19u32 {
+            let p = rb.pixel_4(x, y).expect("tri");
+            assert!(
+                p[0] < 10
+                    && (i32::from(p[1]) - 128).abs() <= 8
+                    && (i32::from(p[2]) - 128).abs() <= 8
+                    && p[3] == 255,
+                "minified auto/trilinear image at ({x},{y}) must sample averaged mip chain, got BGRA {p:?}"
+            );
+        }
+    }
+
+    drop(renderer);
+    device.destroy_texture_view(target_view);
+    device.destroy_texture(target_tex);
+    assert_eq!(device.live_resource_counts(), baseline);
+}
+
+#[test]
+fn select_icon_raster_side_absorbs_rotation_ulp_without_bucket_jump() {
+    assert_eq!(super::select_icon_raster_side(16.0, true), Some(16.0));
+    assert_eq!(super::select_icon_raster_side(16.000_002, true), Some(16.0));
+    assert_eq!(super::select_icon_raster_side(16.05, true), Some(23.0));
+    assert_eq!(
+        super::select_icon_raster_side(256.000_004, true),
+        Some(256.0)
+    );
+    assert_eq!(super::select_icon_raster_side(256.5, true), None);
+}
+
+#[test]
+fn failed_frame_image_upload_rolls_back_cache_so_next_frame_generates_intact_mips() {
+    use zenui_asset::{ImageAsset, ImageInfo, ImageRegistry};
+    use zenui_presentation::{
+        Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement,
+        SnapshotNode, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
+    };
+
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
+        return;
+    };
+    let baseline = device.live_resource_counts();
+    let max_dim = device.capabilities().max_texture_dimension_2d;
+    let Some(oversized_w) = max_dim.checked_add(1).filter(|&w| w <= u32::from(u16::MAX)) else {
+        // 适配器 2D 纹理上限达到 u16::MAX 时无法经 ImageInfo 构造超限图像。
+        return;
+    };
+
+    let mut checker_px = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let off = (y * 16 + x) * 4;
+            if (x + y) % 2 == 0 {
+                checker_px[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                checker_px[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+    }
+    let checker = ImageAsset::from_pixels(ImageInfo::new(16, 16).expect("info"), checker_px)
+        .expect("checker asset");
+    let oversized = ImageAsset::from_pixels(
+        ImageInfo::new(oversized_w, 1).expect("oversized info"),
+        vec![255u8; (oversized_w as usize) * 4],
+    )
+    .expect("oversized asset");
+    let env = crate::scene::SceneEnv::default().with_images(
+        ImageRegistry::new()
+            .with("checker", checker)
+            .with("too-wide", oversized),
+    );
+
+    let css = r#"
+        [data-k="root"] { position: relative; width: 32px; height: 16px; background-color: #000000; }
+        [data-k="tri"] { position: absolute; left: 4px; top: 4px; width: 4px; height: 4px; object-fit: fill; image-rendering: auto; }
+        [data-k="bad"] { position: absolute; left: 12px; top: 4px; width: 4px; height: 4px; object-fit: fill; }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("parse css");
+    let sref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern css"));
+    let mut compose = ComposeInput::new();
+    compose.push_scope(sref);
+    let styles = Compose::run(compose).expect("compose");
+    let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
+    let attr =
+        |k: &'static str, v: &'static str| SnapshotAttr::new(k, SnapshotValue::static_text(v));
+    let make_scene = |include_bad: bool, rev: u64| {
+        let mut children = vec![SnapshotNode::Element(
+            SnapshotElement::new(
+                nid(2),
+                "image",
+                vec![attr("name", "checker"), attr("data-k", "tri")],
+                None,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            )
+            .with_style_set(styles),
+        )];
+        if include_bad {
+            children.push(SnapshotNode::Element(
+                SnapshotElement::new(
+                    nid(3),
+                    "image",
+                    vec![attr("name", "too-wide"), attr("data-k", "bad")],
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(styles),
+            ));
+        }
+        let root = SnapshotElement::new(
+            nid(1),
+            "view",
+            vec![attr("data-k", "root")],
+            None,
+            SnapshotSemantics::default(),
+            children,
+        )
+        .with_style_set(styles);
+        let snap = PresentationSnapshot::new(
+            vec![SnapshotNode::Element(root)],
+            None,
+            Appearance::Light,
+            Vec::new(),
+            rev,
+        );
+        let vp = crate::layout::geometry::Viewport::new(32.0, 16.0, 1.0).expect("vp");
+        crate::scene::Scene::build_with(&snap, vp, &env, &crate::scene::InteractionPaths::default())
+            .expect("scene")
+    };
+
+    let scene_fail = make_scene(true, 1);
+    let scene_ok = make_scene(false, 2);
+
+    let target_tex = device
+        .create_texture(&TextureDescriptor::d2(
+            Some("failed frame mip rollback target"),
+            32,
+            16,
+            TextureFormat::Bgra8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("target tex");
+    let target_view = device
+        .create_texture_view(target_tex, &TextureViewDescriptor::default())
+        .expect("target view");
+    let mut renderer = super::super::GpuRenderer::from_backend_device(
+        device.clone(),
+        super::super::RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 32, 16).expect("cfg"),
+    );
+
+    // Frame 1：先上传 checker（含未提交 mip_downsample 命令）再命中 too-wide 的 ImageTooLarge 错误，
+    // 必须原子回滚 checker 缓存项而非滞留未生成 mip 的纹理。
+    let err = renderer
+        .render_to_view(&scene_fail, target_view)
+        .expect_err("oversized second image must fail frame 1");
+    assert!(
+        matches!(err, crate::gpu::RenderError::ImageTooLarge { .. }),
+        "expected ImageTooLarge, got {err:?}"
+    );
+    assert_eq!(
+        renderer.image_texture_stats().resident(),
+        0,
+        "failed frame must roll back unsubmitted image uploads from cache"
+    );
+
+    // Frame 2：仅渲染 checker（4×4 缩小盒），必须重新上传并完整执行 mip_downsample 产出均色黄 BGRA (0, ≈128, ≈128, 255)。
+    renderer
+        .render_to_view(&scene_ok, target_view)
+        .expect("frame 2 without oversized image must succeed");
+    assert_eq!(renderer.image_texture_stats().resident(), 1);
+    let rb = device
+        .readback_texture(target_tex, Extent3d::d2(32, 16), TextureFormat::Bgra8Unorm)
+        .expect("readback");
+    for y in 5..7u32 {
+        for x in 5..7u32 {
+            let p = rb.pixel_4(x, y).expect("px");
+            assert!(
+                p[0] < 10
+                    && (i32::from(p[1]) - 128).abs() <= 8
+                    && (i32::from(p[2]) - 128).abs() <= 8
+                    && p[3] == 255,
+                "frame 2 after failed frame must sample intact mip chain at ({x},{y}), got BGRA {p:?}"
+            );
+        }
+    }
+
+    drop(renderer);
+    device.destroy_texture_view(target_view);
+    device.destroy_texture(target_tex);
+    assert_eq!(device.live_resource_counts(), baseline);
 }

@@ -302,7 +302,7 @@ impl RetainedLayout {
             self.last_layout_was_full = false;
             let mut vp_dirty = BTreeSet::new();
             let viewport_size_changed = self.apply_viewport_change(viewport, env, &mut vp_dirty)?;
-            let Some(styles_resolved) = self.try_apply_cascade_non_topology(
+            let Some(mut styles_resolved) = self.try_apply_cascade_non_topology(
                 snapshot,
                 delta,
                 viewport,
@@ -316,6 +316,15 @@ impl RetainedLayout {
             else {
                 return Ok(None);
             };
+            styles_resolved += self.refresh_registry_nodes(
+                snapshot,
+                viewport,
+                env,
+                paths,
+                motion,
+                &cascade_env,
+                &mut invalidated,
+            )?;
             self.size_conditions =
                 self.cascade.has_any_container_queries() || !self.measures.is_empty();
             self.any_presence_nodes = self.cascade.has_any_presence();
@@ -394,6 +403,8 @@ impl RetainedLayout {
                 }
                 self.remove_pseudo_nodes_for(node, &mut removed_nodes)?;
                 removed_nodes.insert(node);
+                self.icon_nodes.remove(&node);
+                self.image_nodes.remove(&node);
                 self.meta.remove(&node);
                 self.tree.remove(node).map_err(layout_error)?;
                 self.target_layout_dirty = true;
@@ -523,7 +534,7 @@ impl RetainedLayout {
                 &mut dirty,
             );
         let styles_resolved = if incremental_ok {
-            self.run_cascade_dirty_worklist(
+            let mut resolved = self.run_cascade_dirty_worklist(
                 snapshot,
                 viewport,
                 env,
@@ -532,7 +543,17 @@ impl RetainedLayout {
                 &cascade_env,
                 dirty,
                 &mut invalidated,
-            )?
+            )?;
+            resolved += self.refresh_registry_nodes(
+                snapshot,
+                viewport,
+                env,
+                paths,
+                motion,
+                &cascade_env,
+                &mut invalidated,
+            )?;
+            resolved
         } else {
             self.cascade = RetainedCascadeTree::build(snapshot, env, paths, &cascade_env);
             self.refresh_all_top_down(
@@ -699,6 +720,15 @@ impl RetainedLayout {
                 let child_keys: Vec<PresentationKey> =
                     element.children().map(SnapshotNode::key).collect();
                 self.nodes.insert(key, made);
+                match intrinsic {
+                    Intrinsic::Icon => {
+                        self.icon_nodes.insert(made);
+                    }
+                    Intrinsic::Image => {
+                        self.image_nodes.insert(made);
+                    }
+                    _ => {}
+                }
                 self.meta.insert(
                     made,
                     NodeMeta::element_skeleton(

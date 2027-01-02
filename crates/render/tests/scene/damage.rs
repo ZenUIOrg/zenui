@@ -263,7 +263,7 @@ fn a_text_edit_damages_the_old_and_new_editor_box() {
             "width: 200px",
             vec![SnapshotAttr::new(
                 "value",
-                SnapshotValue::Text(value.to_owned()),
+                SnapshotValue::text(value.to_owned()),
             )],
             Some(TextEditState::new(chars, chars, None, None, None)),
             SnapshotSemantics::default().with_label("draft"),
@@ -390,7 +390,7 @@ fn a_caret_blink_damages_only_the_caret() {
         "width: 200px",
         vec![SnapshotAttr::new(
             "value",
-            SnapshotValue::Text(String::from("hello")),
+            SnapshotValue::text(String::from("hello")),
         )],
         Some(TextEditState::new(5, 5, None, None, None)),
         SnapshotSemantics::default(),
@@ -681,7 +681,7 @@ fn selection_and_preedit_changes_damage_the_editor() {
             "width: 200px",
             vec![SnapshotAttr::new(
                 "value",
-                SnapshotValue::Text(String::from("hello")),
+                SnapshotValue::text(String::from("hello")),
             )],
             Some(edit),
             SnapshotSemantics::default(),

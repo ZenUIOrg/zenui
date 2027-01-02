@@ -411,7 +411,7 @@ fn element_style_set_overflow_matches_id_selector_and_enforces_dynamic_class_cap
     let style_set = Compose::run(compose).expect("compose");
     let attrs = vec![SnapshotAttr::new(
         "id",
-        SnapshotValue::Text(String::from("scroll-box")),
+        SnapshotValue::text(String::from("scroll-box")),
     )];
     let (ox, oy) = element_style_set_overflow(
         "view",

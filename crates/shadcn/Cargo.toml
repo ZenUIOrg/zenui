@@ -77,6 +77,8 @@ all = [
 ]
 
 [dependencies]
+zenui-asset.workspace = true
+zenui-icons-lucide.workspace = true
 zenui-macro.workspace = true
 zenui-runtime.workspace = true
 zenui-style.workspace = true

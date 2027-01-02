@@ -41,7 +41,7 @@ fn role_semantics(role: Role) -> SnapshotSemantics {
 
 /// 手工构造的快照里残留的原始 `role` 属性；它不是语义来源。
 fn stale_role_attr(name: &str) -> SnapshotAttr {
-    SnapshotAttr::new("role", SnapshotValue::Text(name.to_owned()))
+    SnapshotAttr::new("role", SnapshotValue::text(name.to_owned()))
 }
 
 /// 每个已登记角色恰好对应一个 ControlType；新增角色必须同时更新这张表。
@@ -200,13 +200,13 @@ fn ranged_semantics(actions: SnapshotActions) -> SnapshotSemantics {
         (AttrKey::ValueMax, "10"),
         (AttrKey::ValueStep, "1"),
     ] {
-        semantics.apply_attr(key, &SnapshotValue::Text(String::from(text)));
+        semantics.apply_attr(key, &SnapshotValue::text(String::from(text)));
     }
     semantics
 }
 
 fn value_attr(text: &str) -> SnapshotAttr {
-    SnapshotAttr::new("value", SnapshotValue::Text(String::from(text)))
+    SnapshotAttr::new("value", SnapshotValue::text(String::from(text)))
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn range_value_requires_bounds_and_a_numeric_committed_value() {
 
     let missing_max = {
         let mut semantics = SnapshotSemantics::new(false, SnapshotActions::default());
-        semantics.apply_attr(AttrKey::ValueMin, &SnapshotValue::Text(String::from("0")));
+        semantics.apply_attr(AttrKey::ValueMin, &SnapshotValue::text(String::from("0")));
         element("view", vec![value_attr("5")], semantics)
     };
     assert!(range_value_of(&missing_max).is_none());

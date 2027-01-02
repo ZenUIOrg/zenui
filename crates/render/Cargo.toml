@@ -16,7 +16,7 @@ default = ["standard", "gpu", "system-fonts"]
 gpu = ["dep:zenui-gpu", "dep:zenui-dx12", "dep:pollster", "dep:wgpu"]
 # 最小内容预设：保留核心 SDF/Flex/Block 布局、纯色背景与实线边框、单色/LCD/COLR 文本、
 # 自定义 `IconRegistry`、Tier-1 矢量回退与普通不透明度隔离层；裁掉可选着色器族、Grid、渐变、
-# 阴影、滤镜/蒙版、动效、Slug 矢量文本、PNG 位图字形与内建 Lucide 图标表。
+# 阴影、滤镜/蒙版、动效、Slug 矢量文本与 PNG 位图字形。
 minimal = []
 # 标准桌面应用预设：开启日常 UI 所需的全部 CSS/图形能力（不含光学材质与 ~3.65 MiB 复杂脚本词典）。
 standard = [
@@ -29,7 +29,6 @@ standard = [
     "css-attr",
     "slug-text",
     "bitmap-glyphs",
-    "builtin-icons",
     "hyphenation-en",
 ]
 # 完整内容预设：标准预设叠加现代光学材质与内置多语种/CJK 复杂脚本词典。
@@ -55,7 +54,6 @@ slug-text = []
 # CBDT/CBLC/sbix 位图字形以 PNG 存储；经 `zune-png` / `zune-inflate` 单一 inflate 栈解码并校验，关闭时完全移除，
 # 位图字形按契约退化为单色轮廓或确定性替换标记。
 bitmap-glyphs = ["dep:zune-png", "dep:zune-inflate"]
-builtin-icons = []
 # 内置英文 Knuth-Liang 自动断词表（`hyphens: auto`）；关闭时仍完整支持手动软连字符与外部 `HyphenationProvider`。
 hyphenation-en = []
 # 启用阿拉伯/印度/东南亚与 CJK 词典分词及 ICU 正规化表（约 3.65 MiB）；默认关闭，
@@ -76,6 +74,7 @@ parley.workspace = true
 skrifa.workspace = true
 taffy.workspace = true
 vello_common.workspace = true
+zenui-asset.workspace = true
 zenui-gpu = { workspace = true, optional = true }
 zenui-presentation.workspace = true
 zenui-style = { workspace = true, features = ["enforce-render-caps"] }
@@ -104,6 +103,7 @@ parley_engine.workspace = true
 vello_cpu.workspace = true
 zenui = { workspace = true, features = ["dynamic-class", "sdk-all"] }
 zenui-demo.workspace = true
+zenui-icons-lucide.workspace = true
 zenui-style = { workspace = true, features = ["runtime-css"] }
 zenui-tailwind.workspace = true
 zenui-test-support.workspace = true

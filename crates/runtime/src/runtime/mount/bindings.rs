@@ -19,7 +19,9 @@ impl AttrPlan {
                 .map(|value| AttrCurrent::OptText(value.map(str::to_owned))),
             BindingType::Bool => table.bool_current(binding).map(AttrCurrent::Bool),
             BindingType::Role => table.role_current(binding).map(AttrCurrent::Role),
-            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
+            BindingType::Icon => table.icon_current(binding).map(AttrCurrent::Icon),
+            BindingType::Image => table.image_current(binding).map(AttrCurrent::Image),
+            _ => unreachable!("an attribute binding is text, opt-text, bool, role, icon or image"),
         };
         Self {
             name,
@@ -52,7 +54,15 @@ impl AttrPlan {
                 ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Role(value)),
                 ReadValue::Fault(fault) => ReadValue::Fault(fault),
             },
-            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
+            BindingType::Icon => match self.source.evaluate::<zenui_asset::IconGlyph>() {
+                ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Icon(value)),
+                ReadValue::Fault(fault) => ReadValue::Fault(fault),
+            },
+            BindingType::Image => match self.source.evaluate::<zenui_asset::ImageHandle>() {
+                ReadValue::Value(value) => ReadValue::Value(AttrCurrent::Image(value)),
+                ReadValue::Fault(fault) => ReadValue::Fault(fault),
+            },
+            _ => unreachable!("an attribute binding is text, opt-text, bool, role, icon or image"),
         })
     }
 
@@ -94,7 +104,25 @@ impl AttrPlan {
                     slot.fault = Some(fault);
                 }
             }
-            _ => unreachable!("an attribute binding is text, opt-text, bool or role"),
+            BindingType::Icon => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<zenui_asset::IconGlyph>(self.binding)
+                {
+                    slot.fault = Some(fault);
+                }
+            }
+            BindingType::Image => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<zenui_asset::ImageHandle>(self.binding)
+                {
+                    slot.fault = Some(fault);
+                }
+            }
+            _ => unreachable!("an attribute binding is text, opt-text, bool, role, icon or image"),
         }
     }
 
@@ -263,6 +291,78 @@ impl AttrPlan {
                     slot.current = Some(value);
                 }
                 state.record_binding_patch::<Role>(tree, node, part, None, Some(value), None);
+                true
+            }
+            (Some(AttrCurrent::Icon(old)), AttrCurrent::Icon(value)) => {
+                let changed = *old != value;
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<zenui_asset::IconGlyph>(self.binding)
+                {
+                    slot.fault = None;
+                    if changed {
+                        slot.current = Some(value);
+                    }
+                }
+                if changed {
+                    state.record_binding_patch(tree, node, part, Some(*old), Some(value), None);
+                }
+                changed
+            }
+            (None, AttrCurrent::Icon(value)) => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<zenui_asset::IconGlyph>(self.binding)
+                {
+                    slot.fault = None;
+                    slot.current = Some(value);
+                }
+                state.record_binding_patch::<zenui_asset::IconGlyph>(
+                    tree,
+                    node,
+                    part,
+                    None,
+                    Some(value),
+                    None,
+                );
+                true
+            }
+            (Some(AttrCurrent::Image(old)), AttrCurrent::Image(value)) => {
+                let changed = *old != value;
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<zenui_asset::ImageHandle>(self.binding)
+                {
+                    slot.fault = None;
+                    if changed {
+                        slot.current = Some(value);
+                    }
+                }
+                if changed {
+                    state.record_binding_patch(tree, node, part, Some(*old), Some(value), None);
+                }
+                changed
+            }
+            (None, AttrCurrent::Image(value)) => {
+                if let Some(slot) = state
+                    .nodes
+                    .binding_table_mut(tree)
+                    .slot_mut::<zenui_asset::ImageHandle>(self.binding)
+                {
+                    slot.fault = None;
+                    slot.current = Some(value);
+                }
+                state.record_binding_patch::<zenui_asset::ImageHandle>(
+                    tree,
+                    node,
+                    part,
+                    None,
+                    Some(value),
+                    None,
+                );
                 true
             }
             _ => unreachable!("an attribute binding keeps one value type"),

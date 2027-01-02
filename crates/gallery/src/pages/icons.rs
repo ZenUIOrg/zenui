@@ -1,12 +1,45 @@
-//! Lucide 图标可见交互页：搜索、分类筛选、尺寸/描边/RTL 实时切换、右侧检查器与
-//! 与 `zenui::shadcn::Button` 联动的 "In Button" 实时预览。
+//! Lucide 图标可见交互页：基于 `zenui-icons-lucide-catalog`（1,594 规范图标）与编译期
+//! `icon_svg!` 自定义图标，支持实时搜索、分类筛选、尺寸/描边/RTL 实时切换与右侧检查器。
 
 use zenui::prelude::*;
 use zenui::shadcn::{Button, ButtonSize, ButtonVariant};
 use zenui::view::component;
-use zenui_render::BuiltinIcon;
+use zenui_icons_lucide_catalog::{ALL, ALL_CANONICAL, LucideCatalogEntry, entry_by_name};
 
-use crate::{CUSTOM_MARK_ICON, CUSTOM_MARK_PATHS};
+use crate::{CUSTOM_MARK_GLYPH, CUSTOM_MARK_ICON, CUSTOM_MARK_PATHS};
+
+/// 网格单次挂载卡片上限：搜索或筛选命中超限时保持轻快布局，并在摘要中精确展示“已显示 / 总匹配”。
+const MAX_VISIBLE_CARDS: usize = 120;
+
+fn select_visible_entries(
+    needle_lower: &str,
+    filter: IconFilter,
+) -> (Vec<&'static LucideCatalogEntry>, usize, bool) {
+    if needle_lower.is_empty() && filter == IconFilter::All {
+        let featured: Vec<&'static LucideCatalogEntry> = FEATURED_ICON_NAMES
+            .iter()
+            .filter_map(|&name| entry_by_name(name))
+            .collect();
+        return (featured, ALL_CANONICAL.len(), true);
+    }
+    let source = if needle_lower.is_empty() {
+        ALL_CANONICAL
+    } else {
+        // 非空搜索覆盖全部 1,594 规范名 + 209 官方别名（如 `loader-2`、`home`）。
+        ALL
+    };
+    let mut visible = Vec::with_capacity(MAX_VISIBLE_CARDS);
+    let mut total_matched = 0usize;
+    for entry in source {
+        if matches_normalized_query(entry, needle_lower, filter) {
+            total_matched += 1;
+            if visible.len() < MAX_VISIBLE_CARDS {
+                visible.push(entry);
+            }
+        }
+    }
+    (visible, total_matched, false)
+}
 
 /// shadcn 核心 UI 组件直接引用的 17 个基础图标。
 const SHADCN_CORE_ICONS: &[&str] = &[
@@ -19,9 +52,9 @@ const SHADCN_CORE_ICONS: &[&str] = &[
     "circle-check",
     "copy",
     "info",
-    "loader-2",
+    "loader-circle",
     "minus",
-    "more-horizontal",
+    "ellipsis",
     "octagon-x",
     "panel-left",
     "search",
@@ -29,23 +62,121 @@ const SHADCN_CORE_ICONS: &[&str] = &[
     "x",
 ];
 
-fn is_shadcn_core(icon: BuiltinIcon) -> bool {
-    SHADCN_CORE_ICONS.contains(&icon.name())
+/// 初始网格默认展示的精选 Lucide 图标子集（覆盖全部 17 个 shadcn 核心图标、常用方向性图标与高频 UI 图标）。
+const FEATURED_ICON_NAMES: &[&str] = &[
+    "activity",
+    "app-window",
+    "archive",
+    "arrow-down",
+    "arrow-left",
+    "arrow-left-right",
+    "arrow-right",
+    "arrow-up",
+    "arrow-up-right",
+    "bell",
+    "bold",
+    "book-open",
+    "calendar",
+    "camera",
+    "car",
+    "chart-bar",
+    "chart-line",
+    "chart-pie",
+    "check",
+    "chevron-down",
+    "chevron-left",
+    "chevron-right",
+    "chevron-up",
+    "chevrons-left",
+    "chevrons-right",
+    "chevrons-up-down",
+    "circle-alert",
+    "circle-arrow-left",
+    "circle-arrow-right",
+    "circle-check",
+    "clipboard-paste",
+    "clock",
+    "cloud",
+    "cloud-upload",
+    "code",
+    "container",
+    "copy",
+    "credit-card",
+    "download",
+    "ellipsis",
+    "external-link",
+    "eye",
+    "eye-off",
+    "file",
+    "file-text",
+    "folder",
+    "gauge",
+    "globe",
+    "grip-vertical",
+    "heart",
+    "house",
+    "image",
+    "info",
+    "italic",
+    "key-round",
+    "layout-dashboard",
+    "link",
+    "loader",
+    "loader-circle",
+    "lock",
+    "log-in",
+    "log-out",
+    "mail",
+    "menu",
+    "message-square",
+    "minus",
+    "moon",
+    "octagon-x",
+    "palette",
+    "panel-left",
+    "panel-right",
+    "panels-top-left",
+    "pencil",
+    "plus",
+    "refresh-cw",
+    "repeat",
+    "search",
+    "send",
+    "settings",
+    "share",
+    "shield",
+    "sliders-horizontal",
+    "star",
+    "sun",
+    "target",
+    "terminal",
+    "trash",
+    "triangle-alert",
+    "underline",
+    "upload",
+    "user",
+    "x",
+    "zap",
+];
+
+fn is_shadcn_core(entry: &LucideCatalogEntry) -> bool {
+    SHADCN_CORE_ICONS.contains(&entry.canonical_name)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum IconFilter {
+    #[default]
     All,
     ShadcnCore,
     Directional,
 }
 
 impl IconFilter {
-    fn matches(self, icon: BuiltinIcon) -> bool {
+    fn matches(self, entry: &LucideCatalogEntry) -> bool {
         match self {
             Self::All => true,
-            Self::ShadcnCore => is_shadcn_core(icon),
-            Self::Directional => icon.is_directional(),
+            Self::ShadcnCore => is_shadcn_core(entry),
+            Self::Directional => entry.directional,
         }
     }
 }
@@ -94,50 +225,77 @@ impl StrokePreset {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectedIcon {
-    Builtin(BuiltinIcon),
+    Catalog(&'static LucideCatalogEntry),
     CustomMark,
+}
+
+impl std::hash::Hash for SelectedIcon {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Catalog(entry) => {
+                0u8.hash(state);
+                entry.name.hash(state);
+            }
+            Self::CustomMark => 1u8.hash(state),
+        }
+    }
 }
 
 impl SelectedIcon {
     const fn name(self) -> &'static str {
         match self {
-            Self::Builtin(icon) => icon.name(),
+            Self::Catalog(entry) => entry.name,
             Self::CustomMark => CUSTOM_MARK_ICON,
+        }
+    }
+
+    const fn const_ident(self) -> Option<&'static str> {
+        match self {
+            Self::Catalog(entry) => Some(entry.const_ident),
+            Self::CustomMark => None,
+        }
+    }
+
+    const fn glyph(self) -> IconGlyph {
+        match self {
+            Self::Catalog(entry) => entry.glyph,
+            Self::CustomMark => CUSTOM_MARK_GLYPH,
         }
     }
 
     const fn is_directional(self) -> bool {
         match self {
-            Self::Builtin(icon) => icon.is_directional(),
+            Self::Catalog(entry) => entry.directional,
             Self::CustomMark => false,
         }
     }
 
     fn is_core(self) -> bool {
         match self {
-            Self::Builtin(icon) => is_shadcn_core(icon),
+            Self::Catalog(entry) => is_shadcn_core(entry),
             Self::CustomMark => false,
         }
     }
 
-    fn path_count(self) -> usize {
-        match self {
-            Self::Builtin(icon) => icon.shape().paths().len(),
-            Self::CustomMark => CUSTOM_MARK_PATHS.len(),
-        }
+    fn bytecode_len(self) -> usize {
+        self.glyph().bytecode().len()
     }
 }
 
-fn matches_normalized_query(icon: BuiltinIcon, needle_lower: &str, filter: IconFilter) -> bool {
-    if !filter.matches(icon) {
+fn matches_normalized_query(
+    entry: &LucideCatalogEntry,
+    needle_lower: &str,
+    filter: IconFilter,
+) -> bool {
+    if !filter.matches(entry) {
         return false;
     }
     if needle_lower.is_empty() {
         return true;
     }
-    icon.name().contains(needle_lower)
+    entry.name.contains(needle_lower)
 }
 
 fn pressed_pill_sheet() -> &'static Sheet {
@@ -163,70 +321,40 @@ fn symmetric_icon_sheet(size: IconSize, stroke: StrokePreset) -> SheetRef {
     })
 }
 
-fn directional_icon_sheet(size: IconSize, stroke: StrokePreset, rtl_preview: bool) -> SheetRef {
-    SheetRef::new(match (size, stroke, rtl_preview) {
-        (IconSize::Px16, StrokePreset::Thin, true) => recipe!("size-4 stroke-[1.5] -scale-x-100"),
-        (IconSize::Px16, StrokePreset::Regular, true) => recipe!("size-4 stroke-2 -scale-x-100"),
-        (IconSize::Px16, StrokePreset::Bold, true) => recipe!("size-4 stroke-[2.5] -scale-x-100"),
-        (IconSize::Px20, StrokePreset::Thin, true) => recipe!("size-5 stroke-[1.5] -scale-x-100"),
-        (IconSize::Px20, StrokePreset::Regular, true) => recipe!("size-5 stroke-2 -scale-x-100"),
-        (IconSize::Px20, StrokePreset::Bold, true) => recipe!("size-5 stroke-[2.5] -scale-x-100"),
-        (IconSize::Px24, StrokePreset::Thin, true) => recipe!("size-6 stroke-[1.5] -scale-x-100"),
-        (IconSize::Px24, StrokePreset::Regular, true) => recipe!("size-6 stroke-2 -scale-x-100"),
-        (IconSize::Px24, StrokePreset::Bold, true) => recipe!("size-6 stroke-[2.5] -scale-x-100"),
-        (IconSize::Px32, StrokePreset::Thin, true) => recipe!("size-8 stroke-[1.5] -scale-x-100"),
-        (IconSize::Px32, StrokePreset::Regular, true) => recipe!("size-8 stroke-2 -scale-x-100"),
-        (IconSize::Px32, StrokePreset::Bold, true) => recipe!("size-8 stroke-[2.5] -scale-x-100"),
-        (IconSize::Px16, StrokePreset::Thin, false) => {
-            recipe!("size-4 stroke-[1.5] rtl:-scale-x-100")
-        }
-        (IconSize::Px16, StrokePreset::Regular, false) => {
-            recipe!("size-4 stroke-2 rtl:-scale-x-100")
-        }
-        (IconSize::Px16, StrokePreset::Bold, false) => {
-            recipe!("size-4 stroke-[2.5] rtl:-scale-x-100")
-        }
-        (IconSize::Px20, StrokePreset::Thin, false) => {
-            recipe!("size-5 stroke-[1.5] rtl:-scale-x-100")
-        }
-        (IconSize::Px20, StrokePreset::Regular, false) => {
-            recipe!("size-5 stroke-2 rtl:-scale-x-100")
-        }
-        (IconSize::Px20, StrokePreset::Bold, false) => {
-            recipe!("size-5 stroke-[2.5] rtl:-scale-x-100")
-        }
-        (IconSize::Px24, StrokePreset::Thin, false) => {
-            recipe!("size-6 stroke-[1.5] rtl:-scale-x-100")
-        }
-        (IconSize::Px24, StrokePreset::Regular, false) => {
-            recipe!("size-6 stroke-2 rtl:-scale-x-100")
-        }
-        (IconSize::Px24, StrokePreset::Bold, false) => {
-            recipe!("size-6 stroke-[2.5] rtl:-scale-x-100")
-        }
-        (IconSize::Px32, StrokePreset::Thin, false) => {
-            recipe!("size-8 stroke-[1.5] rtl:-scale-x-100")
-        }
-        (IconSize::Px32, StrokePreset::Regular, false) => {
-            recipe!("size-8 stroke-2 rtl:-scale-x-100")
-        }
-        (IconSize::Px32, StrokePreset::Bold, false) => {
-            recipe!("size-8 stroke-[2.5] rtl:-scale-x-100")
-        }
+fn forced_mirror_icon_sheet(size: IconSize, stroke: StrokePreset) -> SheetRef {
+    SheetRef::new(match (size, stroke) {
+        (IconSize::Px16, StrokePreset::Thin) => recipe!("size-4 stroke-[1.5] -scale-x-100"),
+        (IconSize::Px16, StrokePreset::Regular) => recipe!("size-4 stroke-2 -scale-x-100"),
+        (IconSize::Px16, StrokePreset::Bold) => recipe!("size-4 stroke-[2.5] -scale-x-100"),
+        (IconSize::Px20, StrokePreset::Thin) => recipe!("size-5 stroke-[1.5] -scale-x-100"),
+        (IconSize::Px20, StrokePreset::Regular) => recipe!("size-5 stroke-2 -scale-x-100"),
+        (IconSize::Px20, StrokePreset::Bold) => recipe!("size-5 stroke-[2.5] -scale-x-100"),
+        (IconSize::Px24, StrokePreset::Thin) => recipe!("size-6 stroke-[1.5] -scale-x-100"),
+        (IconSize::Px24, StrokePreset::Regular) => recipe!("size-6 stroke-2 -scale-x-100"),
+        (IconSize::Px24, StrokePreset::Bold) => recipe!("size-6 stroke-[2.5] -scale-x-100"),
+        (IconSize::Px32, StrokePreset::Thin) => recipe!("size-8 stroke-[1.5] -scale-x-100"),
+        (IconSize::Px32, StrokePreset::Regular) => recipe!("size-8 stroke-2 -scale-x-100"),
+        (IconSize::Px32, StrokePreset::Bold) => recipe!("size-8 stroke-[2.5] -scale-x-100"),
     })
 }
 
+fn directional_icon_sheet(size: IconSize, stroke: StrokePreset, rtl_preview: bool) -> SheetRef {
+    if rtl_preview {
+        forced_mirror_icon_sheet(size, stroke)
+    } else {
+        // 方向性图标由 IconFlags::RTL_MIRROR 在 `:dir(rtl)` 自动镜像，无需附加 CSS 变换。
+        symmetric_icon_sheet(size, stroke)
+    }
+}
+
 fn hero_icon_sheet(stroke: StrokePreset, directional: bool, rtl_preview: bool) -> SheetRef {
-    SheetRef::new(match (stroke, directional, rtl_preview) {
-        (StrokePreset::Thin, false, _) => recipe!("size-12 stroke-[1.5]"),
-        (StrokePreset::Regular, false, _) => recipe!("size-12 stroke-2"),
-        (StrokePreset::Bold, false, _) => recipe!("size-12 stroke-[2.5]"),
-        (StrokePreset::Thin, true, true) => recipe!("size-12 stroke-[1.5] -scale-x-100"),
-        (StrokePreset::Regular, true, true) => recipe!("size-12 stroke-2 -scale-x-100"),
-        (StrokePreset::Bold, true, true) => recipe!("size-12 stroke-[2.5] -scale-x-100"),
-        (StrokePreset::Thin, true, false) => recipe!("size-12 stroke-[1.5] rtl:-scale-x-100"),
-        (StrokePreset::Regular, true, false) => recipe!("size-12 stroke-2 rtl:-scale-x-100"),
-        (StrokePreset::Bold, true, false) => recipe!("size-12 stroke-[2.5] rtl:-scale-x-100"),
+    SheetRef::new(match (stroke, directional && rtl_preview) {
+        (StrokePreset::Thin, false) => recipe!("size-12 stroke-[1.5]"),
+        (StrokePreset::Regular, false) => recipe!("size-12 stroke-2"),
+        (StrokePreset::Bold, false) => recipe!("size-12 stroke-[2.5]"),
+        (StrokePreset::Thin, true) => recipe!("size-12 stroke-[1.5] -scale-x-100"),
+        (StrokePreset::Regular, true) => recipe!("size-12 stroke-2 -scale-x-100"),
+        (StrokePreset::Bold, true) => recipe!("size-12 stroke-[2.5] -scale-x-100"),
     })
 }
 
@@ -251,28 +379,48 @@ pub fn IconsPage() -> MountResult<MountPlan> {
     let size = signal(IconSize::Px24);
     let stroke = signal(StrokePreset::Regular);
     let rtl_preview = signal(false);
-    let selected = signal(SelectedIcon::Builtin(BuiltinIcon::ChevronRight));
+    let initial_selected = entry_by_name("chevron-right")
+        .map(SelectedIcon::Catalog)
+        .unwrap_or(SelectedIcon::CustomMark);
+    let selected = signal(initial_selected);
 
-    let all_label = format!("All ({})", BuiltinIcon::ALL.len());
+    let alias_count = ALL.len().saturating_sub(ALL_CANONICAL.len());
+    let all_label = format!("All ({})", ALL_CANONICAL.len());
     let core_label = format!("shadcn Core ({})", SHADCN_CORE_ICONS.len());
-    let directional_count = BuiltinIcon::ALL
+    let directional_count = ALL_CANONICAL
         .iter()
-        .filter(|icon| icon.is_directional())
+        .filter(|entry| entry.directional)
         .count();
     let directional_label = format!("Directional ({directional_count})");
 
+    // 单一派生源驱动网格槽位与摘要计数：无 `RowStore` 写入，支持任意 `<Show>`/`<For>` 嵌套与窗口关闭重开。
+    let visible_state = memo(move || {
+        let needle = query.get().trim().to_ascii_lowercase();
+        select_visible_entries(&needle, filter.get())
+    });
+
     let has_query = memo(move || !query.get().is_empty());
     let summary = memo(move || {
-        let needle = query.get().trim().to_ascii_lowercase();
-        let f = filter.get();
-        let count = BuiltinIcon::ALL
-            .iter()
-            .filter(|&&icon| matches_normalized_query(icon, &needle, f))
-            .count();
-        format!(
-            "Showing {count} of {} Lucide icons + 1 custom SVG icon",
-            BuiltinIcon::ALL.len()
-        )
+        let (visible, total_matched, is_featured_default) = visible_state.get();
+        if is_featured_default {
+            format!(
+                "Showing {} featured of {} Lucide icons (+ {alias_count} aliases searchable) + 1 icon_svg! custom mark",
+                visible.len(),
+                total_matched
+            )
+        } else if visible.len() == total_matched {
+            format!(
+                "Showing {} of {} matching Lucide icons + 1 icon_svg! custom mark",
+                visible.len(),
+                total_matched
+            )
+        } else {
+            format!(
+                "Showing first {} of {} matching Lucide icons + 1 icon_svg! custom mark",
+                visible.len(),
+                total_matched
+            )
+        }
     });
 
     view! {
@@ -280,10 +428,10 @@ pub fn IconsPage() -> MountResult<MountPlan> {
             <view class="flex flex-col gap-3 shrink-0 p-4 rounded-xl border border-border bg-card text-card-foreground">
                 <view class="flex flex-row flex-wrap items-center gap-3 bg-transparent">
                     <view class="flex flex-row items-center gap-2 flex-1 min-w-[240px] px-3 h-9 rounded-lg border border-input bg-background focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50">
-                        <icon name="search" class="size-4 stroke-2 text-muted-foreground" />
+                        <icon glyph={zenui::icons::SEARCH} class="size-4 stroke-2 text-muted-foreground" />
                         <text-input
                             aria:label="Filter icons"
-                            placeholder="Filter icons by kebab-case name (e.g. chevron, loader, alert)..."
+                            placeholder="Filter icons by kebab-case name (e.g. chevron, loader-2, a-arrow-down)..."
                             class="border-0 p-0 bg-transparent outline-none text-sm text-foreground placeholder:text-muted-foreground"
                             value={query}
                             on:input={move |event: &mut InputEvent| query.set(event.value().to_owned())}
@@ -295,7 +443,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                                 size={ButtonSize::IconXs}
                                 on:click={move || query.set(String::new())}
                             >
-                                <icon name="x" />
+                                <icon glyph={zenui::icons::X} />
                             </Button>
                         </Show>
                     </view>
@@ -408,7 +556,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                             aria:pressed={rtl_preview}
                             on:click={move || rtl_preview.set(!rtl_preview.get())}
                         >
-                            <icon name="arrow-left-right" data:icon="inline-start" />
+                            <icon glyph={zenui::icons::ARROW_LEFT_RIGHT} data:icon="inline-start" />
                             <text>{move || if rtl_preview.get() { "Mirror: Forced".to_owned() } else { "Mirror: Auto (:dir(rtl))".to_owned() }}</text>
                         </Button>
                     </view>
@@ -422,8 +570,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                     <view class="flex flex-col gap-5 p-1 pe-4 pb-4 bg-transparent">
                         <view class="flex flex-row flex-wrap gap-2.5 bg-transparent">
                             <BuiltinIconGrid
-                                query={query}
-                                filter={filter}
+                                visible_state={visible_state}
                                 size={size}
                                 stroke={stroke}
                                 rtl_preview={rtl_preview}
@@ -432,7 +579,7 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                         </view>
 
                         <view class="flex flex-col gap-2.5 pt-3 border-t border-border bg-transparent">
-                            <text class="text-xs font-semibold text-muted-foreground">"Custom SVG Registry + Stroked Dot / Stroke-0 Check"</text>
+                            <text class="text-xs font-semibold text-muted-foreground">"Compile-Time icon_svg! + Stroked Dot / Stroke-0 Check"</text>
                             <view class="flex flex-row flex-wrap items-center gap-3 bg-transparent">
                                 <button
                                     aria:label="Select custom app-mark icon"
@@ -441,27 +588,27 @@ pub fn IconsPage() -> MountResult<MountPlan> {
                                     on:click={move || selected.set(SelectedIcon::CustomMark)}
                                 >
                                     <icon
-                                        name={CUSTOM_MARK_ICON}
+                                        glyph={CUSTOM_MARK_GLYPH}
                                         class={memo(move || symmetric_icon_sheet(size.get(), stroke.get()))}
                                     />
-                                    <text class="text-xs font-mono text-muted-foreground">"app-mark (SVG)"</text>
+                                    <text class="text-xs font-mono text-muted-foreground">"app-mark (icon_svg!)"</text>
                                 </button>
 
                                 <view class="flex flex-row items-center gap-4 px-4 py-2 min-h-[88px] rounded-lg border border-border bg-card">
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
-                                        <icon name="info" class="size-6 stroke-2 text-info" />
+                                        <icon glyph={zenui::icons::INFO} class="size-6 stroke-2 text-info" />
                                         <text class="text-xs text-muted-foreground">"info dot"</text>
                                     </view>
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
-                                        <icon name="triangle-alert" class="size-6 stroke-2 text-warning" />
+                                        <icon glyph={zenui::icons::TRIANGLE_ALERT} class="size-6 stroke-2 text-warning" />
                                         <text class="text-xs text-muted-foreground">"alert dot"</text>
                                     </view>
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
-                                        <icon name="circle-check" class="size-6 stroke-2 text-success" />
+                                        <icon glyph={zenui::icons::CIRCLE_CHECK} class="size-6 stroke-2 text-success" />
                                         <text class="text-xs text-muted-foreground">"success"</text>
                                     </view>
                                     <view class="flex flex-col items-center gap-1.5 bg-transparent">
-                                        <icon name="check" class="size-6 stroke-0 text-foreground" />
+                                        <icon glyph={zenui::icons::CHECK} class="size-6 stroke-0 text-foreground" />
                                         <text class="text-xs text-muted-foreground">"stroke-0"</text>
                                     </view>
                                 </view>
@@ -483,34 +630,24 @@ pub fn IconsPage() -> MountResult<MountPlan> {
 
 #[component]
 fn BuiltinIconGrid(
-    query: Signal<String>,
-    filter: Signal<IconFilter>,
+    visible_state: Memo<(Vec<&'static LucideCatalogEntry>, usize, bool)>,
     size: Signal<IconSize>,
     stroke: Signal<StrokePreset>,
     rtl_preview: Signal<bool>,
     selected: Signal<SelectedIcon>,
 ) -> MountResult<MountPlan> {
-    let normalized_query = memo(move || query.get().trim().to_ascii_lowercase());
     let symmetric_icon_class = memo(move || symmetric_icon_sheet(size.get(), stroke.get()));
     let directional_icon_class =
         memo(move || directional_icon_sheet(size.get(), stroke.get(), rtl_preview.get()));
-    let selected_memo = memo(move || Some(selected.get()));
-    let selected_selector = zenui::key_selector(selected_memo);
-    let mut nodes = Vec::with_capacity(BuiltinIcon::ALL.len());
-    for &icon in BuiltinIcon::ALL {
-        let icon_class = if icon.is_directional() {
-            directional_icon_class
-        } else {
-            symmetric_icon_class
-        };
-        let is_selected = selected_selector.watch(SelectedIcon::Builtin(icon));
-        nodes.push(component("IconCard", move || {
-            icon_card(
-                icon,
-                normalized_query,
-                filter,
-                icon_class,
-                is_selected,
+
+    let mut nodes = Vec::with_capacity(MAX_VISIBLE_CARDS);
+    for slot_idx in 0..MAX_VISIBLE_CARDS {
+        nodes.push(component("IconCardSlot", move || {
+            icon_card_slot(
+                slot_idx,
+                visible_state,
+                symmetric_icon_class,
+                directional_icon_class,
                 selected,
             )
         }));
@@ -518,32 +655,48 @@ fn BuiltinIconGrid(
     Ok(MountPlan::new(nodes))
 }
 
-fn icon_card(
-    icon: BuiltinIcon,
-    normalized_query: Memo<String>,
-    filter: Signal<IconFilter>,
-    icon_class: Memo<SheetRef>,
-    is_selected: Signal<bool>,
+fn icon_card_slot(
+    slot_idx: usize,
+    visible_state: Memo<(Vec<&'static LucideCatalogEntry>, usize, bool)>,
+    symmetric_icon_class: Memo<SheetRef>,
+    directional_icon_class: Memo<SheetRef>,
     selected: Signal<SelectedIcon>,
 ) -> MountResult<MountPlan> {
-    let visible =
-        memo(move || matches_normalized_query(icon, &normalized_query.get(), filter.get()));
-    let name = icon.name();
-    let directional = icon.is_directional();
+    let slot_entry = memo(move || visible_state.get().0.get(slot_idx).copied());
+    let slot_visible = memo(move || slot_entry.get().is_some());
+    let slot_name = memo(move || slot_entry.get().map_or("", |e| e.name).to_owned());
+    let slot_glyph = memo(move || slot_entry.get().map_or(zenui::icons::CHECK, |e| e.glyph));
+    let slot_dir = memo(move || slot_entry.get().is_some_and(|e| e.directional));
+    let slot_icon_class = memo(move || {
+        if slot_dir.get() {
+            directional_icon_class.get()
+        } else {
+            symmetric_icon_class.get()
+        }
+    });
+    let slot_pressed = memo(move || {
+        slot_entry
+            .get()
+            .is_some_and(|entry| selected.get() == SelectedIcon::Catalog(entry))
+    });
 
     view! {
-        <Show when={visible}>
+        <Show when={slot_visible}>
             <button
-                aria:label={name}
+                aria:label={slot_name}
                 class="w-[120px] min-h-[96px] flex flex-col items-center justify-center gap-1.5 p-2 rounded-lg border border-border bg-card text-card-foreground hover:bg-muted aria-pressed:border-primary aria-pressed:bg-accent cursor-pointer"
-                aria:pressed={is_selected}
-                on:click={move || selected.set(SelectedIcon::Builtin(icon))}
+                aria:pressed={slot_pressed}
+                on:click={move || {
+                    if let Some(entry) = slot_entry.get() {
+                        selected.set(SelectedIcon::Catalog(entry));
+                    }
+                }}
             >
                 <view class="h-8 flex items-center justify-center bg-transparent">
-                    <icon name={name} class={icon_class} />
+                    <icon glyph={slot_glyph} class={slot_icon_class} />
                 </view>
-                <text class="w-full text-center text-xs truncate text-muted-foreground">{name}</text>
-                <Show when={once(directional)}>
+                <text class="w-full text-center text-xs truncate text-muted-foreground">{slot_name}</text>
+                <Show when={slot_dir}>
                     <text class="text-[10px] font-medium text-primary">"RTL"</text>
                 </Show>
             </button>
@@ -559,33 +712,33 @@ fn IconInspector(
     rtl_preview: Signal<bool>,
 ) -> MountResult<MountPlan> {
     let icon_name = memo(move || selected.get().name().to_owned());
+    let icon_glyph = memo(move || selected.get().glyph());
     let meta = memo(move || {
         let item = selected.get();
         let kind = match item {
-            SelectedIcon::Builtin(_) if item.is_core() => "Lucide 0.474.0 · shadcn Core",
-            SelectedIcon::Builtin(_) => "Lucide 0.474.0",
-            SelectedIcon::CustomMark => "Custom IconRegistry SVG",
+            SelectedIcon::Catalog(_) if item.is_core() => "Lucide 0.511.0 · shadcn Core",
+            SelectedIcon::Catalog(_) => "Lucide 0.511.0",
+            SelectedIcon::CustomMark => "Compile-time icon_svg!",
         };
         let dir = if item.is_directional() {
-            "Directional"
+            "Directional (auto-RTL)"
         } else {
             "Symmetric"
         };
-        let paths = item.path_count();
-        let unit = if paths == 1 { "path" } else { "paths" };
-        format!("{kind} · {dir} · {paths} {unit}")
+        let bytes = item.bytecode_len();
+        let extra = match item {
+            SelectedIcon::CustomMark => format!("{} paths · {bytes} B", CUSTOM_MARK_PATHS.len()),
+            SelectedIcon::Catalog(_) => format!("{bytes} B Q8.8"),
+        };
+        format!("{kind} · {dir} · {extra}")
     });
     let snippet = memo(move || {
         let item = selected.get();
         let sz = size.get().class();
         let sw = stroke.get().class();
-        if item.is_directional() {
-            format!(
-                "<icon name=\"{}\" class=\"{sz} {sw} rtl:-scale-x-100\" />",
-                item.name()
-            )
-        } else {
-            format!("<icon name=\"{}\" class=\"{sz} {sw}\" />", item.name())
+        match item.const_ident() {
+            Some(ident) => format!("<icon glyph={{zenui::icons::{ident}}} class=\"{sz} {sw}\" />"),
+            None => format!("<icon glyph={{CUSTOM_MARK_GLYPH}} class=\"{sz} {sw}\" />"),
         }
     });
     let hero_class = memo(move || {
@@ -596,12 +749,10 @@ fn IconInspector(
         )
     });
     let button_icon_class = memo(move || {
-        if !selected.get().is_directional() {
-            SheetRef::EMPTY
-        } else if rtl_preview.get() {
+        if selected.get().is_directional() && rtl_preview.get() {
             SheetRef::new(recipe!("-scale-x-100"))
         } else {
-            SheetRef::new(recipe!("rtl:-scale-x-100"))
+            SheetRef::EMPTY
         }
     });
     let scale_16_class = memo(move || {
@@ -674,26 +825,26 @@ fn IconInspector(
                 </view>
 
                 <view class="min-h-14 shrink-0 flex items-center justify-center rounded-lg border border-border bg-background text-foreground">
-                    <icon name={icon_name} class={hero_class} />
+                    <icon glyph={icon_glyph} class={hero_class} />
                 </view>
 
                 <view class="flex flex-col gap-1 bg-transparent">
                     <text class="text-xs font-medium text-muted-foreground">"In shadcn::Button"</text>
                     <view class="flex flex-row flex-wrap items-center gap-2 p-2 rounded-lg border border-border bg-background">
                         <Button size={ButtonSize::Sm}>
-                            <icon name={icon_name} data:icon="inline-start" class={button_icon_class} />
+                            <icon glyph={icon_glyph} data:icon="inline-start" class={button_icon_class} />
                             "Action"
                         </Button>
                         <Button variant={ButtonVariant::Outline} size={ButtonSize::Sm}>
                             "Next"
-                            <icon name={icon_name} data:icon="inline-end" class={button_icon_class} />
+                            <icon glyph={icon_glyph} data:icon="inline-end" class={button_icon_class} />
                         </Button>
                         <Button
                             variant={ButtonVariant::Secondary}
                             size={ButtonSize::IconSm}
                             aria:label="Selected icon button preview"
                         >
-                            <icon name={icon_name} class={button_icon_class} />
+                            <icon glyph={icon_glyph} class={button_icon_class} />
                         </Button>
                     </view>
                 </view>
@@ -702,19 +853,19 @@ fn IconInspector(
                     <text class="text-xs font-medium text-muted-foreground">"Scale ladder"</text>
                     <view class="flex flex-row items-end justify-between px-3 py-1.5 rounded-lg border border-border bg-background text-foreground">
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class={scale_16_class} />
+                            <icon glyph={icon_glyph} class={scale_16_class} />
                             <text class="text-[10px] text-muted-foreground">"16"</text>
                         </view>
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class={scale_20_class} />
+                            <icon glyph={icon_glyph} class={scale_20_class} />
                             <text class="text-[10px] text-muted-foreground">"20"</text>
                         </view>
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class={scale_24_class} />
+                            <icon glyph={icon_glyph} class={scale_24_class} />
                             <text class="text-[10px] text-muted-foreground">"24"</text>
                         </view>
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class={scale_32_class} />
+                            <icon glyph={icon_glyph} class={scale_32_class} />
                             <text class="text-[10px] text-muted-foreground">"32"</text>
                         </view>
                     </view>
@@ -724,15 +875,15 @@ fn IconInspector(
                     <text class="text-xs font-medium text-muted-foreground">"Stroke weight"</text>
                     <view class="flex flex-row items-center justify-around px-3 py-1.5 rounded-lg border border-border bg-background text-foreground">
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class={stroke_thin_class} />
+                            <icon glyph={icon_glyph} class={stroke_thin_class} />
                             <text class="text-[10px] text-muted-foreground">{StrokePreset::Thin.label()}</text>
                         </view>
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class={stroke_reg_class} />
+                            <icon glyph={icon_glyph} class={stroke_reg_class} />
                             <text class="text-[10px] text-muted-foreground">{StrokePreset::Regular.label()}</text>
                         </view>
                         <view class="flex flex-col items-center gap-1 bg-transparent">
-                            <icon name={icon_name} class={stroke_bold_class} />
+                            <icon glyph={icon_glyph} class={stroke_bold_class} />
                             <text class="text-[10px] text-muted-foreground">{StrokePreset::Bold.label()}</text>
                         </view>
                     </view>
@@ -740,14 +891,14 @@ fn IconInspector(
 
                 <Show when={is_directional}>
                     <view class="flex flex-col gap-1 bg-transparent">
-                        <text class="text-xs font-medium text-muted-foreground">"Directional RTL (rtl:-scale-x-100)"</text>
+                        <text class="text-xs font-medium text-muted-foreground">"Directional RTL (auto-mirror)"</text>
                         <view class="flex flex-row items-center justify-around px-3 py-1.5 rounded-lg border border-border bg-background text-foreground">
                             <view class="flex flex-col items-center gap-1 bg-transparent">
-                                <icon name={icon_name} class="size-6 stroke-2" />
+                                <icon glyph={icon_glyph} mirror={false} class="size-6 stroke-2" />
                                 <text class="text-[10px] text-muted-foreground">"LTR"</text>
                             </view>
                             <view class="flex flex-col items-center gap-1 bg-transparent">
-                                <icon name={icon_name} class="size-6 stroke-2 -scale-x-100" />
+                                <icon glyph={icon_glyph} mirror={false} class="size-6 stroke-2 -scale-x-100" />
                                 <text class="text-[10px] text-primary">"RTL"</text>
                             </view>
                         </view>

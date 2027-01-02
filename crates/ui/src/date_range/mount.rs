@@ -603,7 +603,11 @@ pub(crate) fn mount_date_range_picker(
         Vec::new(),
         vec![crate::ui_element(
             "icon",
-            vec![zenui_view::attr("name", "calendar")],
+            vec![zenui_view::keyed_attr(
+                "glyph",
+                AttrKey::Glyph,
+                zenui_icons_lucide::CALENDAR,
+            )],
             icon_styles(),
             Vec::new(),
             Vec::new(),

@@ -23,7 +23,6 @@ standard = [
     "css-attr",
     "slug-text",
     "bitmap-glyphs",
-    "builtin-icons",
     "hyphenation-en",
 ]
 full = ["standard", "optical-material", "complex-scripts"]
@@ -39,7 +38,6 @@ optical-material = ["zenui-render/optical-material"]
 infinite-canvas = ["zenui-render/infinite-canvas"]
 slug-text = ["zenui-render/slug-text"]
 bitmap-glyphs = ["zenui-render/bitmap-glyphs"]
-builtin-icons = ["zenui-render/builtin-icons"]
 hyphenation-en = ["zenui-render/hyphenation-en"]
 # 转发 `zenui-render/complex-scripts` 复杂文字整形与内置词典分词能力（默认关闭）。
 complex-scripts = ["zenui-render/complex-scripts"]
@@ -68,6 +66,7 @@ zenui-style.workspace = true
 [dev-dependencies]
 zenui-behavior = { workspace = true, features = ["all"] }
 zenui-demo.workspace = true
+zenui-icons-lucide.workspace = true
 zenui-macro.workspace = true
 zenui-test-support.workspace = true
 # UIA 客户端与 shadcn 按钮验收通过真实宿主挂载组件，断言键盘按压态与无障碍语义。

@@ -1,7 +1,7 @@
 //! 真实 D3D12 运行期 PSO 加载验证（Stage 3C-1 硬退出门禁）。
 //!
-//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 28 份离线 AOT 生产着色器的
-//! 32 组管线（31 组图形管线 + 1 组 `canvas_cull` 计算管线，含 `early_z_prepass` 纯顶点深度预通、`sdf_quad_affine` 仿射圆角/超椭圆、
+//! 直接通过 Win32 D3D12（WARP / 硬件 `ID3D12Device`）为全部 29 份离线 AOT 生产着色器的
+//! 33 组管线（32 组图形管线 + 1 组 `canvas_cull` 计算管线，含 `mip_downsample` 图像 2×2 Mip 降采样、`early_z_prepass` 纯顶点深度预通、`sdf_quad_affine` 仿射圆角/超椭圆、
 //! `isolation_blend` 双片元入口、`output_pass` 双轨 HDR/PQ 输出、`optical_material` 四片元入口、
 //! `sdf_lcd_text` 双源混合、`slug_text` 二次贝塞尔、`sparse_strips_*` `ByteAddressBuffer` RAW SRV
 //! 与 `nagaSamplerHeap[2048]` + `space8` 采样器索引缓冲）构造真实根签名与 `ID3D12PipelineState`，
@@ -84,7 +84,7 @@ fn create_d3d12_warp_device() -> ID3D12Device {
     }
 }
 
-/// 构造覆盖 ZenUI 全部 26 份离线 AOT 着色器寄存器空间（`space0..2` CBV/SRV、`space8` 采样器索引缓冲 SRV、
+/// 构造覆盖 ZenUI 全部 29 份离线 AOT 着色器寄存器空间（`space0..2` CBV/SRV、`space8` 采样器索引缓冲 SRV、
 /// 与 `s0..=s2047, space0` `nagaSamplerHeap[2048]`）的通用测试根签名（故意不含 `space1` 比较采样器堆，
 /// 若任何 DXIL 泄漏 `nagaComparisonSamplerHeap` 将被 D3D12 直接拒收）。
 fn create_zenui_abi_root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
@@ -361,8 +361,8 @@ fn shader_pipeline_spec(
         ),
         "mask_composite" => (InputLayoutKind::None, DXGI_FORMAT_R8_UNORM, replace_red),
         "sdf_clear" | "isolation_blend" | "filter_color" | "filter_blur" | "filter_scale"
-        | "filter_drop_shadow" | "mask_apply" | "mask_affine_sample" | "output_pass"
-        | "optical_material" => (
+        | "filter_drop_shadow" | "mask_apply" | "mask_affine_sample" | "mip_downsample"
+        | "output_pass" | "optical_material" => (
             InputLayoutKind::None,
             DXGI_FORMAT_B8G8R8A8_UNORM,
             replace_all,
@@ -607,7 +607,7 @@ fn verify_shader_psos(
 }
 
 #[test]
-fn d3d12_loads_all_28_aot_shaders_32_psos_and_rejects_bypass_signature() {
+fn d3d12_loads_all_aot_shaders_and_rejects_bypass_signature() {
     let device = create_d3d12_warp_device();
     let root_sig = create_zenui_abi_root_signature(&device);
     let compute_root_sig = create_zenui_compute_root_signature(&device);
@@ -628,7 +628,7 @@ fn d3d12_loads_all_28_aot_shaders_32_psos_and_rejects_bypass_signature() {
     assert!(!cfg!(feature = "slug-text") || has_slug);
     assert!(!cfg!(feature = "infinite-canvas") || has_canvas);
 
-    let expected_shaders = 13
+    let expected_shaders = 14
         + usize::from(has_dashed)
         + usize::from(has_shadows) * 3
         + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)
@@ -648,7 +648,7 @@ fn d3d12_loads_all_28_aot_shaders_32_psos_and_rejects_bypass_signature() {
     for shader in aot_shaders::ALL_SHADERS {
         total_psos += verify_shader_psos(&device, &root_sig, &compute_root_sig, shader);
     }
-    let expected_psos = 14
+    let expected_psos = 15
         + usize::from(has_dashed)
         + usize::from(has_shadows) * 3
         + usize::from(aot_shaders::HAS_SHADOW_BLUR_GL10)

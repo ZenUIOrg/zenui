@@ -1,35 +1,10 @@
-#[cfg(feature = "builtin-icons")]
-use std::collections::HashSet;
-
-#[cfg(feature = "builtin-icons")]
-use super::BuiltinIcon;
 use super::{
-    ICON_DESIGN_SIZE, IconCommand, IconElement, IconPath, IconPoint, IconRegistry, IconShape,
-    SvgPathError,
+    ICON_DESIGN_SIZE, IconCommand, IconElement, IconFlags, IconPath, IconPoint, IconRegistry,
+    IconShape, ResolvedIconGlyph, SvgPathError,
 };
+use crate::icon::decode::should_auto_mirror_icon;
 use crate::layout::geometry::{Point, Rect};
-
-/// shadcn `bases/ui-sdk/ui` 组件直接引用的全部 17 个必需 Lucide 图标名称。
-#[cfg(feature = "builtin-icons")]
-const REQUIRED_SHADCN_ICONS: &[&str] = &[
-    "arrow-down",
-    "check",
-    "chevron-down",
-    "chevron-left",
-    "chevron-right",
-    "chevron-up",
-    "circle-check",
-    "copy",
-    "info",
-    "loader-2",
-    "minus",
-    "more-horizontal",
-    "octagon-x",
-    "panel-left",
-    "search",
-    "triangle-alert",
-    "x",
-];
+use zenui_style::Direction;
 
 #[test]
 fn design_points_round_trip_through_fixed_units() {
@@ -44,170 +19,99 @@ fn design_points_round_trip_through_fixed_units() {
     );
 }
 
-#[cfg(feature = "builtin-icons")]
 #[test]
-fn builtin_names_are_unique_sorted_and_produce_valid_lucide_geometry() {
-    let mut names = HashSet::new();
-    let mut prev_name: Option<&str> = None;
-    for (index, &icon) in BuiltinIcon::ALL.iter().enumerate() {
-        assert_eq!(
-            icon as usize, index,
-            "BuiltinIcon::ALL order must match enum discriminants"
-        );
-        let name = icon.name();
-        if let Some(prev) = prev_name {
-            assert!(
-                prev < name,
-                "BuiltinIcon::ALL must stay strictly sorted: `{prev}` >= `{name}`"
-            );
-        }
-        prev_name = Some(name);
-        assert!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-            "builtin icon name `{name}` must be ASCII kebab-case"
-        );
-        assert!(names.insert(name), "duplicate builtin icon name `{name}`");
-        assert_eq!(BuiltinIcon::from_name(name), Some(icon));
-
-        let shape = icon.shape();
-        assert!(!shape.is_empty(), "`{name}` has no paths");
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for path in shape.paths() {
-            assert!(
-                !path.is_filled(),
-                "builtin Lucide icon `{name}` must use uniform stroked paths"
-            );
-            assert!(!path.commands().is_empty(), "`{name}` has an empty subpath");
-            assert!(
-                matches!(path.commands()[0], IconCommand::MoveTo(_)),
-                "`{name}` subpath must begin with MoveTo"
-            );
-            for cmd in path.commands() {
-                let mut visit = |pt: IconPoint| {
-                    let (x, y) = (pt.x(), pt.y());
-                    assert!(
-                        x.is_finite() && y.is_finite(),
-                        "`{name}` produced non-finite coordinate"
-                    );
-                    assert!(
-                        (-0.5..=24.5).contains(&x) && (-0.5..=24.5).contains(&y),
-                        "`{name}` coordinate ({x}, {y}) exceeds 24x24 design bounds"
-                    );
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                };
-                match *cmd {
-                    IconCommand::MoveTo(p) | IconCommand::LineTo(p) => visit(p),
-                    IconCommand::QuadTo { control, to } => {
-                        visit(control);
-                        visit(to);
-                    }
-                    IconCommand::CubicTo {
-                        control1,
-                        control2,
-                        to,
-                    } => {
-                        visit(control1);
-                        visit(control2);
-                        visit(to);
-                    }
-                    IconCommand::Close => {}
-                }
-            }
-        }
-        assert!(
-            (max_x - min_x) > 1.0 || (max_y - min_y) > 1.0,
-            "`{name}` bounding box is degenerate: ({min_x}, {min_y})..({max_x}, {max_y})"
-        );
+fn compiled_lucide_glyphs_have_valid_q88_bytecode_and_rtl_flags() {
+    let required = [
+        zenui_icons_lucide::ARROW_DOWN,
+        zenui_icons_lucide::CHECK,
+        zenui_icons_lucide::CHEVRON_DOWN,
+        zenui_icons_lucide::CHEVRON_LEFT,
+        zenui_icons_lucide::CHEVRON_RIGHT,
+        zenui_icons_lucide::CHEVRON_UP,
+        zenui_icons_lucide::CIRCLE_CHECK,
+        zenui_icons_lucide::COPY,
+        zenui_icons_lucide::INFO,
+        zenui_icons_lucide::LOADER_2,
+        zenui_icons_lucide::MINUS,
+        zenui_icons_lucide::MORE_HORIZONTAL,
+        zenui_icons_lucide::OCTAGON_X,
+        zenui_icons_lucide::PANEL_LEFT,
+        zenui_icons_lucide::SEARCH,
+        zenui_icons_lucide::TRIANGLE_ALERT,
+        zenui_icons_lucide::X,
+    ];
+    for glyph in required {
+        assert!(!glyph.bytecode().is_empty(), "{glyph:?} bytecode empty");
+        let layers = crate::icon::decode::decode_icon_layers(glyph.bytecode());
+        assert!(!layers.is_empty(), "{glyph:?} decoded zero layers");
     }
-    assert_eq!(names.len(), BuiltinIcon::ALL.len());
-    assert_eq!(BuiltinIcon::from_name("Check"), None);
-    assert_eq!(BuiltinIcon::from_name("ArrowDown"), None);
-    assert_eq!(BuiltinIcon::from_name("missing"), None);
-}
-
-#[cfg(feature = "builtin-icons")]
-#[test]
-fn all_required_shadcn_lucide_icons_and_unified_semantics_resolve() {
-    let registry = IconRegistry::new();
-    for &name in REQUIRED_SHADCN_ICONS {
-        let icon = BuiltinIcon::from_name(name)
-            .unwrap_or_else(|| panic!("required lucide icon `{name}` missing from BuiltinIcon"));
-        let shape = registry
-            .resolve(name)
-            .unwrap_or_else(|| panic!("required lucide icon `{name}` failed to resolve"));
-        assert_eq!(shape, icon.shape());
-        assert!(!shape.is_empty(), "`{name}` must not be empty");
-    }
+    assert!(zenui_icons_lucide::CHEVRON_RIGHT.is_rtl_mirror());
+    assert!(zenui_icons_lucide::PANEL_LEFT.is_rtl_mirror());
+    assert!(!zenui_icons_lucide::CHECK.is_rtl_mirror());
+    assert!(!zenui_icons_lucide::SEARCH.is_rtl_mirror());
     assert_eq!(
-        BuiltinIcon::Loader.shape().paths().len(),
-        8,
-        "`loader` uses Lucide's 8-spoke spinner"
+        zenui_icons_lucide::LOADER_2.bytecode(),
+        zenui_icons_lucide::LOADER_CIRCLE.bytecode(),
+        "loader-2 alias matches loader-circle geometry"
     );
-    assert_eq!(
-        BuiltinIcon::Loader2.shape().paths().len(),
-        1,
-        "`loader-2` uses Lucide's single-arc loader-circle"
+    assert!(should_auto_mirror_icon(
+        IconFlags::RTL_MIRROR,
+        Direction::Rtl,
+        false,
+        true,
+        1.0,
+        true
+    ));
+    assert!(
+        !should_auto_mirror_icon(IconFlags::NONE, Direction::Rtl, false, true, 1.0, true),
+        "non-directional icon must never auto-mirror in RTL"
     );
-    assert_eq!(
-        BuiltinIcon::DragHandle.shape(),
-        BuiltinIcon::GripVertical.shape(),
-        "`drag-handle` and `grip-vertical` share the exact Lucide grip-vertical geometry"
+    assert!(
+        !should_auto_mirror_icon(
+            zenui_icons_lucide::CHECK.flags(),
+            Direction::Rtl,
+            false,
+            true,
+            1.0,
+            true
+        ),
+        "CHECK must not auto-mirror in RTL"
     );
-    assert_eq!(
-        BuiltinIcon::MoreHorizontal.shape().paths().len(),
-        3,
-        "`more-horizontal` uses 3 Lucide circle paths"
+    assert!(
+        !should_auto_mirror_icon(
+            zenui_icons_lucide::SEARCH.flags(),
+            Direction::Rtl,
+            false,
+            true,
+            1.0,
+            true
+        ),
+        "SEARCH must not auto-mirror in RTL"
     );
-    assert_eq!(
-        BuiltinIcon::MoreVertical.shape().paths().len(),
-        3,
-        "`more-vertical` uses 3 Lucide circle paths"
-    );
-    assert_ne!(
-        BuiltinIcon::MoreHorizontal.shape(),
-        BuiltinIcon::MoreVertical.shape(),
-        "`more-horizontal` and `more-vertical` arrange their 3 dots along different axes"
-    );
-}
-
-#[cfg(feature = "builtin-icons")]
-#[test]
-fn directional_builtin_icons_match_expected_horizontal_set() {
-    let directional = BuiltinIcon::ALL
-        .iter()
-        .filter(|icon| icon.is_directional())
-        .map(|icon| icon.name())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        directional,
-        [
-            "arrow-left",
-            "arrow-right",
-            "arrow-up-right",
-            "chevron-left",
-            "chevron-right",
-            "chevrons-left",
-            "chevrons-right",
-            "circle-arrow-left",
-            "circle-arrow-right",
-            "external-link",
-            "log-in",
-            "log-out",
-            "panel-left",
-            "panel-right",
-            "panels-top-left",
-            "send",
-        ]
-    );
+    assert!(!should_auto_mirror_icon(
+        IconFlags::RTL_MIRROR,
+        Direction::Rtl,
+        true,
+        true,
+        1.0,
+        true
+    ));
+    assert!(!should_auto_mirror_icon(
+        IconFlags::RTL_MIRROR,
+        Direction::Rtl,
+        false,
+        true,
+        -1.0,
+        true
+    ));
+    assert!(!should_auto_mirror_icon(
+        IconFlags::RTL_MIRROR,
+        Direction::Rtl,
+        false,
+        false,
+        1.0,
+        false
+    ));
 }
 
 #[test]
@@ -447,37 +351,36 @@ fn registries_prefer_custom_entries_and_replace_duplicates() {
         IconCommand::line_to(24.0, 24.0),
     ])]);
     let second = IconShape::new([super::IconPath::filled([IconCommand::move_to(12.0, 12.0)])]);
+    let first_resolved = ResolvedIconGlyph::from(first.clone());
+    let second_resolved = ResolvedIconGlyph::from(second.clone());
     let mut registry = IconRegistry::new();
     assert!(registry.is_empty());
-    #[cfg(feature = "builtin-icons")]
-    {
-        assert_eq!(registry.resolve("check"), Some(BuiltinIcon::Check.shape()));
-        assert_eq!(
-            registry.resolve("triangle-alert"),
-            Some(BuiltinIcon::TriangleAlert.shape())
-        );
-    }
-    #[cfg(not(feature = "builtin-icons"))]
-    {
-        assert_eq!(registry.resolve("check"), None);
-        assert_eq!(registry.resolve("triangle-alert"), None);
-    }
+    assert_eq!(registry.version(), 0);
+    assert_eq!(registry.resolve("check"), None);
     assert_eq!(registry.resolve("app-mark"), None);
-
-    registry.register("app-mark", first.clone());
-    registry.register("check", second.clone());
-    assert_eq!(registry.len(), 2);
-    assert_eq!(registry.get("app-mark"), Some(&first));
-    assert_eq!(registry.resolve("app-mark"), Some(first.clone()));
     assert_eq!(
-        registry.resolve("check"),
-        Some(second.clone()),
-        "a custom entry shadows the builtin name"
+        registry.resolve_glyph(zenui_icons_lucide::CHECK),
+        ResolvedIconGlyph::Static(zenui_icons_lucide::CHECK)
     );
 
-    registry.register("app-mark", second.clone());
+    registry.register("app-mark", first);
+    let v1 = registry.version();
+    assert!(v1 > 0);
+    registry.register("check", second.clone());
+    let v2 = registry.version();
+    assert!(v2 > v1);
+    assert_eq!(registry.len(), 2);
+    assert_eq!(registry.get("app-mark"), Some(&first_resolved));
+    assert_eq!(registry.resolve("app-mark"), Some(first_resolved));
+    assert_eq!(
+        registry.resolve_glyph(zenui_icons_lucide::CHECK),
+        second_resolved,
+        "a custom entry shadows the named static glyph"
+    );
+
+    registry.register("app-mark", second);
     assert_eq!(registry.len(), 2, "same name keeps one entry");
-    assert_eq!(registry.get("app-mark"), Some(&second));
+    assert_eq!(registry.get("app-mark"), Some(&second_resolved));
     assert_eq!(
         registry.names().collect::<Vec<_>>(),
         ["app-mark", "check"],
@@ -488,7 +391,13 @@ fn registries_prefer_custom_entries_and_replace_duplicates() {
 #[test]
 fn placement_fits_and_centers_the_design_box() {
     let shape = IconShape::new([super::IconPath::stroked([IconCommand::move_to(0.0, 0.0)])]);
-    let icon = IconElement::new(shape.clone(), Rect::new(10.0, 20.0, 48.0, 48.0), 2.0);
+    let icon = IconElement::new(
+        shape.clone(),
+        Rect::new(10.0, 20.0, 48.0, 48.0),
+        2.0,
+        true,
+        false,
+    );
     assert_eq!(icon.scale(), 2.0);
     assert_eq!(icon.point(IconPoint::new(0.0, 0.0)), Point::new(10.0, 20.0));
     assert_eq!(
@@ -501,7 +410,7 @@ fn placement_fits_and_centers_the_design_box() {
     );
     assert_eq!(icon.stroke_width(), 4.0);
 
-    let wide = IconElement::new(shape, Rect::new(0.0, 0.0, 48.0, 24.0), 1.0);
+    let wide = IconElement::new(shape, Rect::new(0.0, 0.0, 48.0, 24.0), 1.0, true, false);
     assert_eq!(wide.scale(), 1.0);
     assert_eq!(
         wide.point(IconPoint::new(0.0, 0.0)),
@@ -515,7 +424,7 @@ fn placement_fits_and_centers_the_design_box() {
 #[test]
 fn scroll_offsets_translate_the_content_box() {
     let shape = IconShape::new([super::IconPath::stroked([IconCommand::move_to(0.0, 0.0)])]);
-    let icon = IconElement::new(shape, Rect::new(4.0, 30.0, 24.0, 24.0), 2.0);
+    let icon = IconElement::new(shape, Rect::new(4.0, 30.0, 24.0, 24.0), 2.0, true, false);
     let shifted = icon.clone().translated(Point::new(-3.0, -10.0));
     assert_eq!(shifted.rect(), Rect::new(1.0, 20.0, 24.0, 24.0));
     assert_eq!(
@@ -523,4 +432,135 @@ fn scroll_offsets_translate_the_content_box() {
         Point::new(1.0, 20.0)
     );
     assert_ne!(shifted, icon);
+}
+
+#[test]
+fn compositor_raster_lane2_color_rgba8_and_group_opacity_algebra() {
+    use crate::icon::compositor_raster::{
+        IconPaintPlan, rasterize_compositor_icon_bgra, resolve_icon_layers_and_ops,
+    };
+    use crate::palette::RenderPalette;
+    use crate::scene::{CompositorSpriteSpec, ResolvedStyle, TintBackdrop};
+    use std::sync::Arc;
+    use zenui_asset::{
+        IconBytecodeEncoder, IconCap, IconGlyph, IconGlyphData, IconJoin, IconLayerPaint,
+        compute_bounds_q256, compute_icon_content_hash,
+    };
+
+    // 构造双层彩色图标：完整实心红底 [255,0,0,255] + 中心半透明蓝块 [0,0,255,128]。
+    let mut enc = IconBytecodeEncoder::new();
+    enc.begin_layer(IconLayerPaint {
+        fill: true,
+        stroke: false,
+        even_odd: false,
+        fill_rgba: Some([255, 0, 0, 255]),
+        stroke_rgba: None,
+        fill_opacity: 255,
+        stroke_opacity: 255,
+        stroke_width_q256: None,
+        cap: IconCap::Round,
+        join: IconJoin::Round,
+        miter_limit_q256: zenui_asset::MAX_MITER_LIMIT_Q256,
+    });
+    enc.move_to(0, 0);
+    enc.line_to(0, 0, 24 * 256, 0);
+    enc.line_to(24 * 256, 0, 24 * 256, 24 * 256);
+    enc.line_to(24 * 256, 24 * 256, 0, 24 * 256);
+    enc.close();
+    enc.end_layer();
+    enc.begin_layer(IconLayerPaint {
+        fill: true,
+        stroke: false,
+        even_odd: false,
+        fill_rgba: Some([0, 0, 255, 128]),
+        stroke_rgba: None,
+        fill_opacity: 255,
+        stroke_opacity: 255,
+        stroke_width_q256: None,
+        cap: IconCap::Round,
+        join: IconJoin::Round,
+        miter_limit_q256: zenui_asset::MAX_MITER_LIMIT_Q256,
+    });
+    enc.move_to(6 * 256, 6 * 256);
+    enc.line_to(6 * 256, 6 * 256, 18 * 256, 6 * 256);
+    enc.line_to(18 * 256, 6 * 256, 18 * 256, 18 * 256);
+    enc.line_to(18 * 256, 18 * 256, 6 * 256, 18 * 256);
+    enc.close();
+    enc.end_layer();
+    let bc = enc.finish();
+    let bounds = compute_bounds_q256(&bc).expect("bounds");
+    let flags = IconFlags::HAS_FILL
+        .union(IconFlags::MULTICOLOR)
+        .union(IconFlags::DUOTONE)
+        .union(IconFlags::MULTI_OP);
+    let data = Box::leak(Box::new(IconGlyphData {
+        content_hash: compute_icon_content_hash(&bc, None, 6144, 6144, 0, flags, bounds),
+        bytecode: Box::leak(bc.into_boxed_slice()),
+        name: None,
+        viewbox_w_q256: 6144,
+        viewbox_h_q256: 6144,
+        default_stroke_q256: 0,
+        flags,
+        bounds_q256: bounds,
+    }));
+    let glyph = IconGlyph::new(data);
+    let icon = IconElement::new(
+        ResolvedIconGlyph::Static(glyph),
+        Rect::new(0.0, 0.0, 24.0, 24.0),
+        0.0,
+        false,
+        false,
+    );
+    let palette =
+        RenderPalette::from_theme(&zenui_style::theme::Theme::light()).expect("light palette");
+    let (_, plan) = resolve_icon_layers_and_ops(&icon, ResolvedStyle::initial(), None, palette);
+    let IconPaintPlan::ColorRgba8 { ops } = plan else {
+        panic!("multicolor duotone icon must select Lane 2 ColorRgba8, got {plan:?}");
+    };
+    let ops: Arc<[_]> = ops.into();
+
+    // 1. 无隔离不透明度组：中心像素应为 SrcOver([0,0,255,128], [255,0,0,255]) -> RGBA ≈ (127, 0, 128, 255) -> BGRA ≈ (128, 0, 127, 255)。
+    let plain = rasterize_compositor_icon_bgra(&CompositorSpriteSpec {
+        icon: icon.clone(),
+        ops: Arc::clone(&ops),
+        mono_effective_tint_srgb: None,
+        tint_backdrop: TintBackdrop::None,
+        group_alpha: 1.0,
+        auto_mirror: false,
+        dpi_scale: 1.0,
+    })
+    .expect("plain lane2 sprite");
+    let pw = usize::from(plain.width) + 2;
+    let cx = pw / 2;
+    let cy = (usize::from(plain.height) + 2) / 2;
+    let off = (cy * pw + cx) * 4;
+    let p_bgra = &plain.premul_bgra[off..off + 4];
+    assert!(
+        p_bgra[0].abs_diff(128) <= 2
+            && p_bgra[1] == 0
+            && p_bgra[2].abs_diff(127) <= 2
+            && p_bgra[3] == 255,
+        "lane2 plain center BGRA mismatch: {p_bgra:?}"
+    );
+
+    // 2. 隔离不透明度组 `group_alpha = 0.5` + 纯绿底衬 `P = [0, 200, 0, 255]`：
+    //    `C_eff = 0.5 * (127, 0, 128) + 0.5 * (0, 200, 0) = (64, 100, 64)` -> BGRA ≈ (64, 100, 64, 255)。
+    let grouped = rasterize_compositor_icon_bgra(&CompositorSpriteSpec {
+        icon,
+        ops,
+        mono_effective_tint_srgb: None,
+        tint_backdrop: TintBackdrop::OpaqueElement([0, 200, 0, 255]),
+        group_alpha: 0.5,
+        auto_mirror: false,
+        dpi_scale: 1.0,
+    })
+    .expect("grouped lane2 sprite");
+    let g_bgra = &grouped.premul_bgra[off..off + 4];
+    assert!(
+        g_bgra[0].abs_diff(64) <= 2
+            && g_bgra[1].abs_diff(100) <= 2
+            && g_bgra[2].abs_diff(64) <= 2
+            && g_bgra[3] == 255,
+        "lane2 group-opacity center BGRA mismatch: {g_bgra:?}"
+    );
 }

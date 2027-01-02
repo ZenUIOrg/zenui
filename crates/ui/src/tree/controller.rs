@@ -60,7 +60,7 @@ use super::options::{
 pub(crate) struct NodeSlot {
     pub(crate) key: String,
     pub(crate) label: String,
-    pub(crate) icon: Option<String>,
+    pub(crate) icon: Option<zenui_asset::IconGlyph>,
     pub(crate) level: u16,
     pub(crate) parent: Option<usize>,
     pub(crate) children: Vec<usize>,
@@ -234,7 +234,7 @@ pub(crate) fn build(
                 slots.push(NodeSlot {
                     key: String::new(),
                     label: loading_label.to_owned(),
-                    icon: Some(String::from("loader")),
+                    icon: Some(zenui_icons_lucide::LOADER),
                     level: level.saturating_add(1),
                     parent: Some(slot_index),
                     children: Vec::new(),
@@ -250,7 +250,7 @@ pub(crate) fn build(
                 slots.push(NodeSlot {
                     key: String::new(),
                     label,
-                    icon: Some(String::from("x")),
+                    icon: Some(zenui_icons_lucide::X),
                     level: level.saturating_add(1),
                     parent: Some(slot_index),
                     children: Vec::new(),

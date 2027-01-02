@@ -43,7 +43,7 @@ pub fn SpinnerPage() -> MountResult<MountPlan> {
                             <Spinner
                                 aria:label="Custom loader icon"
                                 class="size-6 text-muted-foreground"
-                                render={|part| view! { <icon name="loader" part={part} /> }}
+                                render={|part| view! { <icon glyph={zenui::icons::LOADER} part={part} /> }}
                             />
                             <text class="text-xs text-muted-foreground">"custom render"</text>
                         </view>

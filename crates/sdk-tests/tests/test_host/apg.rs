@@ -1010,7 +1010,7 @@ fn shadcn_button_satisfies_apg_button_link_space_keyup_icon_sizing_and_focusable
                         aria:label="Primary"
                         on:click={move |_| p_clicks.set(p_clicks.get() + 1)}
                     >
-                        <icon aria:label="DefaultIcon" name="check" data:icon="inline-start" />
+                        <icon aria:label="DefaultIcon" glyph={zenui::icons::CHECK} data:icon="inline-start" />
                         "Primary"
                     </Button>
                     <Button
@@ -1019,8 +1019,8 @@ fn shadcn_button_satisfies_apg_button_link_space_keyup_icon_sizing_and_focusable
                         size={ButtonSize::Xs}
                         on:click={|| {}}
                     >
-                        <icon aria:label="SmallAutoIcon" name="plus" data:icon="inline-start" />
-                        <icon aria:label="OverrideIcon" name="star" class="size-6" />
+                        <icon aria:label="SmallAutoIcon" glyph={zenui::icons::PLUS} data:icon="inline-start" />
+                        <icon aria:label="OverrideIcon" glyph={zenui::icons::STAR} class="size-6" />
                         "Tiny"
                     </Button>
                     <Button
@@ -1029,7 +1029,7 @@ fn shadcn_button_satisfies_apg_button_link_space_keyup_icon_sizing_and_focusable
                         size={ButtonSize::Icon}
                         on:click={|| {}}
                     >
-                        <icon name="search" />
+                        <icon glyph={zenui::icons::SEARCH} />
                     </Button>
                     <Button
                         aria:label="SoftLocked"

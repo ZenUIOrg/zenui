@@ -94,7 +94,7 @@ assert_eq!(
 | `Calendar`/`DatePicker` | `CalendarOptions`/`DatePickerOptions::direction` | 左右键按天移动的方向交换；周/月布局由 locale 与布局方向决定 |
 | `Popover`/`Popconfirm` | 无方向选项；`side` 支持物理边与逻辑边（`start`/`end`/`inline-start`/`inline-end`），`align` 是逻辑对齐 | 物理 side 固定在声明物理侧，物理左右箭头用物理 inset 且不镜像；逻辑 side 与竖直边的 `align`（`start`/`end`）随环境方向翻转，逻辑行内边箭头用 `self-start`/`self-end` 与 `rtl:-scale-x-100` 自动翻转靠边侧与箭头朝向 |
 | `ToastHost` | `ToastOptions::direction` | 角位名是物理方向；选项把左/右角映射到逻辑 `start`/`end`，RTL 下物理角不变 |
-| `Pagination` | 无方向选项 | 首/上一页/下一页/末页的方向性图标声明 `rtl:-scale-x-100`，RTL 下指向阅读方向 |
+| `Pagination` | 无方向选项 | 首/上一页/下一页/末页的方向性图标带 `IconFlags::RTL_MIRROR`，RTL 下经 `should_auto_mirror_icon` 自动指向阅读方向 |
 | `Table` | 无方向选项 | 列的 `Start`/`End` 对齐随环境翻转；显式 `Left`/`Right` 保持物理边 |
 | `DataGrid` | `DataGridOptions::direction` | `Start`/`End` 对齐随环境翻转；方向键、列宽调整、固定列重排与水平列窗口推进在 RTL 下镜像 |
 
@@ -102,12 +102,12 @@ assert_eq!(
 
 ## 方向性图标
 
-图标镜像始终是显式 opt-in，不按字形名称自动推断：Tailwind 4.3.5 中使用 `rtl:-scale-x-100`（经 `:dir(rtl)` 与 2D `TransformTree` 沿元素水平中心翻转），不改变布局、测量或文本 run。方向性内建字形共 16 个（由 `BuiltinIcon::is_directional()` 标记：`arrow-left`/`arrow-right`/`arrow-up-right`、`chevron-left`/`chevron-right`、`chevrons-left`/`chevrons-right`、`circle-arrow-left`/`circle-arrow-right`、`external-link`、`log-in`/`log-out`、`panel-left`/`panel-right`/`panels-top-left`、`send`）。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
+方向性图标由元数据标记 `IconFlags::RTL_MIRROR`（涵盖 `zenui::icons::*` 中全部方向性箭头、翻页、外链、登录/登出、侧栏等字形，以及 `icon_svg!`/`icon_file!` 显式声明 `rtl_mirror = true` 的自定义图标）。场景与渲染管线共享单源判定 `should_auto_mirror_icon`：在元素有效方向为 `Direction::Rtl`、世界变换行列式 `world_matrix_det > 0.0`、自身局部变换为单位阵或 `transform-origin` 为默认中心且未设置 `mirror={false}` 时自动沿元素水平中心镜像，不改变布局、测量或文本 run；需要保持物理朝向的图标（如固定物理侧浮层箭头）声明 `mirror={false}` 即可显式关闭。图标集、自定义注册与辅助功能语义见[图标](图标.md)。
 
 ## 验收
 
 - `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、方向切换的全量重排、锚点六种 side 与对齐。
-- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 Tailwind `rtl:-scale-x-100` 的代表性方向性图标（`chevron-left`、`chevron-right`、`arrow-right`、`panel-left`）翻转放置/变换与像素，未标记图标不镜像。
+- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：方向性图标（`chevron-left`、`chevron-right`、`arrow-right`、`panel-left`）的 `IconFlags::RTL_MIRROR` 自动镜像、`mirror={false}` 显式关闭、叠加 `rtl:-scale-x-100` 单次翻转（不双重抵消）及未标记图标不镜像的几何与像素回归。
 - `crates/render/tests/scene/images.rs`：`object-start`/`object-end` 在 LTR/RTL 中落到相反物理边，`object-left`/`object-right` 不翻转。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/sdk-tests/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。
@@ -116,7 +116,7 @@ assert_eq!(
 - `crates/zenui/tests/ui/tree.rs`：`TreeOptions::direction(Rtl)` 交换左右键的展开/收起语义。
 - `crates/zenui/tests/ui/navigation/`、`selection_controls.rs` 与 `slider.rs`：tabs/segmented/toolbar/menu/radio/slider 的方向键矩阵与管理顺序。
 - `crates/windows/src/host/tests/preferences.rs`：语言 ID 到方向的映射，注入方向的隐藏宿主场景与运行时切换。
-- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印全部图标在两种方向下的放置与 `rtl_flipped` 翻转状态；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
+- `crates/render/examples/rtl_gallery.rs` 打印同一 gallery 的 LTR/RTL 几何；`crates/render/examples/icon_gallery.rs` 打印代表性 Lucide 图标与自定义 `app-mark` 在两种方向下的放置与 `rtl_mirror` 镜像状态；`crates/windows/examples/rtl_todo.rs` 在真实宿主以 RTL 运行共享 Todo 组件树。
 
 ```sh,run
 cargo test -p zenui-render --test scene --locked

@@ -12,10 +12,11 @@ use zenui_render::zenui_gpu::{
     TextureViewDescriptor,
 };
 use zenui_render::{
-    BuiltinIcon, ColorGlyphFormat, Damage, DecorationKind, FontAsset, GpuContext, GpuRenderer,
-    HighContrastColors, IconCommand, IconPath, IconRegistry, IconShape, InteractionPaths,
-    PaintCache, PaintStats, PersistentTarget, PseudoSlot, RenderError, RenderPalette,
-    RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, TextAssets, Viewport, Visual,
+    ColorGlyphFormat, Damage, DecorationKind, FontAsset, GpuContext, GpuRenderer,
+    HighContrastColors, IconCommand, IconGlyph, IconPath, IconRegistry, IconShape,
+    InteractionPaths, PaintCache, PaintStats, PersistentTarget, PseudoSlot, RenderError,
+    RenderPalette, RenderTargetConfig, Scene, SceneCache, SceneElement, SceneEnv, TextAssets,
+    Viewport, Visual,
 };
 use zenui_test_support::{COLOR_EMOJI_CBDT, COLOR_EMOJI_COLR, COLOR_EMOJI_UNSUPPORTED, TUFFY};
 
@@ -1398,6 +1399,20 @@ fn partial_record_repaints_match_full_repaints_for_scroll_and_caret() {
     }
 }
 
+fn icon_glyph_node(slot: u32, glyph: IconGlyph, classes: &'static str) -> SnapshotNode {
+    SnapshotNode::Element(
+        SnapshotElement::new(
+            NodeId::mint(1, NodeRef::new(slot, 1).expect("a nonzero generation")),
+            "icon",
+            vec![SnapshotAttr::new("glyph", SnapshotValue::Icon(glyph))],
+            None,
+            SnapshotSemantics::default(),
+            Vec::new(),
+        )
+        .with_style_set(gpu_tw_style_set(classes)),
+    )
+}
+
 fn icon_node(slot: u32, name: &str, classes: &'static str) -> SnapshotNode {
     SnapshotNode::Element(
         SnapshotElement::new(
@@ -1405,7 +1420,7 @@ fn icon_node(slot: u32, name: &str, classes: &'static str) -> SnapshotNode {
             "icon",
             vec![SnapshotAttr::new(
                 "name",
-                SnapshotValue::Text(name.to_owned()),
+                SnapshotValue::text(name.to_owned()),
             )],
             None,
             SnapshotSemantics::default(),
@@ -1473,10 +1488,44 @@ fn icon_leaves_render_builtin_and_registered_glyphs() {
     let Some(context) = context() else {
         return;
     };
-    let mut children: Vec<SnapshotNode> = BuiltinIcon::ALL
+    const GLYPHS: &[IconGlyph] = &[
+        zenui_icons_lucide::ARROW_DOWN,
+        zenui_icons_lucide::ARROW_LEFT,
+        zenui_icons_lucide::ARROW_RIGHT,
+        zenui_icons_lucide::ARROW_UP_RIGHT,
+        zenui_icons_lucide::BOLD,
+        zenui_icons_lucide::CHECK,
+        zenui_icons_lucide::CHEVRON_DOWN,
+        zenui_icons_lucide::CHEVRON_LEFT,
+        zenui_icons_lucide::CHEVRON_RIGHT,
+        zenui_icons_lucide::CHEVRON_UP,
+        zenui_icons_lucide::CIRCLE_ALERT,
+        zenui_icons_lucide::CIRCLE_CHECK,
+        zenui_icons_lucide::COPY,
+        zenui_icons_lucide::EXTERNAL_LINK,
+        zenui_icons_lucide::FOLDER,
+        zenui_icons_lucide::GRIP_VERTICAL,
+        zenui_icons_lucide::INFO,
+        zenui_icons_lucide::LOADER,
+        zenui_icons_lucide::LOADER_2,
+        zenui_icons_lucide::MENU,
+        zenui_icons_lucide::MINUS,
+        zenui_icons_lucide::MORE_HORIZONTAL,
+        zenui_icons_lucide::MORE_VERTICAL,
+        zenui_icons_lucide::OCTAGON_X,
+        zenui_icons_lucide::PANEL_LEFT,
+        zenui_icons_lucide::PLUS,
+        zenui_icons_lucide::SEARCH,
+        zenui_icons_lucide::SEND,
+        zenui_icons_lucide::SHIELD,
+        zenui_icons_lucide::STAR,
+        zenui_icons_lucide::TRIANGLE_ALERT,
+        zenui_icons_lucide::X,
+    ];
+    let mut children: Vec<SnapshotNode> = GLYPHS
         .iter()
         .enumerate()
-        .map(|(index, icon)| icon_node(10 + index as u32, icon.name(), "w-6 h-6"))
+        .map(|(index, &glyph)| icon_glyph_node(10 + index as u32, glyph, "w-6 h-6"))
         .collect();
     let custom_slot = 10 + children.len() as u32;
     children.push(icon_node(custom_slot, "app-mark", "w-6 h-6"));
@@ -1507,95 +1556,162 @@ fn tailwind_rtl_scale_x_mirrors_directional_lucide_icons_on_gpu() {
         return;
     };
     let viewport = Viewport::new(64.0, 64.0, 1.0).expect("viewport");
-    for icon_name in ["chevron-left", "arrow-right", "panel-left"] {
-        let mut rt_flipped = zenui::Runtime::new();
-        rt_flipped
+    for (icon_name, glyph) in [
+        ("chevron-left", zenui_icons_lucide::CHEVRON_LEFT),
+        ("arrow-right", zenui_icons_lucide::ARROW_RIGHT),
+        ("panel-left", zenui_icons_lucide::PANEL_LEFT),
+    ] {
+        let mut rt_css_flipped = zenui::Runtime::new();
+        rt_css_flipped
             .mount(move || {
                 zenui::view! {
                     <view class="relative size-full bg-white text-black">
-                        <icon name={icon_name} class="absolute top-2 left-2 size-6 rtl:-scale-x-100" />
+                        <icon glyph={glyph} class="absolute top-2 left-2 size-6 rtl:-scale-x-100" />
                     </view>
                 }
             })
             .expect("mount Tailwind RTL icon");
-        let mut rt_plain = zenui::Runtime::new();
-        rt_plain
+        let mut rt_auto = zenui::Runtime::new();
+        rt_auto
             .mount(move || {
                 zenui::view! {
                     <view class="relative size-full bg-white text-black">
-                        <icon name={icon_name} class="absolute top-2 left-2 size-6" />
+                        <icon glyph={glyph} class="absolute top-2 left-2 size-6" />
                     </view>
                 }
             })
-            .expect("mount plain RTL icon");
+            .expect("mount auto-mirror RTL icon");
+        let mut rt_no_mirror = zenui::Runtime::new();
+        rt_no_mirror
+            .mount(move || {
+                zenui::view! {
+                    <view class="relative size-full bg-white text-black">
+                        <icon glyph={glyph} mirror={false} class="absolute top-2 left-2 size-6" />
+                    </view>
+                }
+            })
+            .expect("mount mirror=false icon");
 
-        let snap_flipped = rt_flipped.presentation().expect("flipped snapshot");
-        let snap_plain = rt_plain.presentation().expect("plain snapshot");
+        let snap_css = rt_css_flipped.presentation().expect("css flipped snapshot");
+        let snap_auto = rt_auto.presentation().expect("auto snapshot");
+        let snap_no_mirror = rt_no_mirror.presentation().expect("no-mirror snapshot");
         let rtl_env = test_env().with_direction(Direction::Rtl);
 
-        // 同为 RTL 环境下对比带 `rtl:-scale-x-100` 与不带翻转类的同位图标，排除任何布局偏移导致的重言断言。
         let scene_ltr = Scene::build_with(
-            &snap_flipped,
+            &snap_auto,
             viewport,
             &test_env(),
             &InteractionPaths::default(),
         )
         .expect("LTR scene");
-        let scene_rtl_flipped = Scene::build_with(
-            &snap_flipped,
+        let scene_rtl_auto =
+            Scene::build_with(&snap_auto, viewport, &rtl_env, &InteractionPaths::default())
+                .expect("RTL auto-mirror scene");
+        let scene_rtl_no_mirror = Scene::build_with(
+            &snap_no_mirror,
             viewport,
             &rtl_env,
             &InteractionPaths::default(),
         )
-        .expect("RTL flipped scene");
-        let scene_rtl_plain = Scene::build_with(
-            &snap_plain,
-            viewport,
-            &rtl_env,
-            &InteractionPaths::default(),
-        )
-        .expect("RTL plain scene");
+        .expect("RTL mirror=false scene");
+        let scene_rtl_css =
+            Scene::build_with(&snap_css, viewport, &rtl_env, &InteractionPaths::default())
+                .expect("RTL css-flip scene");
 
-        let rect_flipped = scene_rtl_flipped
+        let rect_auto = scene_rtl_auto
             .elements()
             .iter()
             .find(|el| el.visual() == Visual::Icon)
             .expect("icon")
             .rect();
-        let rect_plain = scene_rtl_plain
+        let rect_no_mirror = scene_rtl_no_mirror
             .elements()
             .iter()
             .find(|el| el.visual() == Visual::Icon)
             .expect("icon")
             .rect();
         assert_eq!(
-            rect_flipped, rect_plain,
+            rect_auto, rect_no_mirror,
             "{icon_name} must occupy the exact same layout rect in both scenes"
         );
 
         let px_ltr = render(&context, &scene_ltr, TextureFormat::Bgra8Unorm, 64, 64);
-        let px_rtl_flipped = render(
+        let px_rtl_auto = render(&context, &scene_rtl_auto, TextureFormat::Bgra8Unorm, 64, 64);
+        let px_rtl_no_mirror = render(
             &context,
-            &scene_rtl_flipped,
+            &scene_rtl_no_mirror,
             TextureFormat::Bgra8Unorm,
             64,
             64,
         );
-        let px_rtl_plain = render(
-            &context,
-            &scene_rtl_plain,
-            TextureFormat::Bgra8Unorm,
-            64,
-            64,
+        let px_rtl_css = render(&context, &scene_rtl_css, TextureFormat::Bgra8Unorm, 64, 64);
+        assert!(
+            px_ltr.differing(&px_rtl_no_mirror).is_empty(),
+            "with `mirror={{false}}`, `{icon_name}` must render identical pixels in LTR and RTL"
         );
         assert!(
-            px_ltr.differing(&px_rtl_plain).is_empty(),
-            "without `rtl:-scale-x-100`, `{icon_name}` must render identical pixels in LTR and RTL"
+            !px_rtl_auto.differing(&px_rtl_no_mirror).is_empty(),
+            "directional `{icon_name}` must auto-mirror in RTL relative to `mirror={{false}}`"
         );
         assert!(
-            !px_rtl_flipped.differing(&px_rtl_plain).is_empty(),
-            "Tailwind `rtl:-scale-x-100` on `{icon_name}` must mirror pixels relative to the unflipped RTL baseline"
+            !px_rtl_css.differing(&px_rtl_no_mirror).is_empty(),
+            "explicit `rtl:-scale-x-100` on directional `{icon_name}` must mirror once (no double-flip)"
         );
+        // 自动镜像与显式 `rtl:-scale-x-100` 对同一轴对齐图标须产出近似重合的镜像墨迹（绝非偏移/裁切假阳性）。
+        let mut max_mirror_diff = 0u8;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let a = px_rtl_auto.at(x, y);
+                let b = px_rtl_css.at(x, y);
+                for c in 0..4 {
+                    max_mirror_diff = max_mirror_diff.max(a[c].abs_diff(b[c]));
+                }
+            }
+        }
+        assert!(
+            max_mirror_diff <= 16,
+            "auto-mirrored `{icon_name}` pixels must align with explicit `rtl:-scale-x-100` mirror (max channel diff={max_mirror_diff})"
+        );
+    }
+
+    // 非方向性图标（`CHECK`、`SEARCH`）在 RTL 下（含省略 `mirror` 与显式 `mirror={true}`）必须与 LTR 零像素差异。
+    for (icon_name, glyph) in [
+        ("check", zenui_icons_lucide::CHECK),
+        ("search", zenui_icons_lucide::SEARCH),
+    ] {
+        for explicit_true in [false, true] {
+            let mut rt = zenui::Runtime::new();
+            rt.mount(move || {
+                if explicit_true {
+                    zenui::view! {
+                        <view class="relative size-full bg-white text-black">
+                            <icon glyph={glyph} mirror={true} class="absolute top-2 left-2 size-6" />
+                        </view>
+                    }
+                } else {
+                    zenui::view! {
+                        <view class="relative size-full bg-white text-black">
+                            <icon glyph={glyph} class="absolute top-2 left-2 size-6" />
+                        </view>
+                    }
+                }
+            })
+            .expect("mount non-directional icon");
+            let snap = rt.presentation().expect("snapshot");
+            let rtl_env = test_env().with_direction(Direction::Rtl);
+            let scene_ltr =
+                Scene::build_with(&snap, viewport, &test_env(), &InteractionPaths::default())
+                    .expect("LTR scene");
+            let scene_rtl =
+                Scene::build_with(&snap, viewport, &rtl_env, &InteractionPaths::default())
+                    .expect("RTL scene");
+            let px_ltr = render(&context, &scene_ltr, TextureFormat::Bgra8Unorm, 64, 64);
+            let px_rtl = render(&context, &scene_rtl, TextureFormat::Bgra8Unorm, 64, 64);
+            assert!(
+                px_ltr.differing(&px_rtl).is_empty(),
+                "non-directional `{icon_name}` (explicit_true={explicit_true}) must render identical pixels in LTR and RTL"
+            );
+        }
     }
 }
 
@@ -1606,13 +1722,20 @@ fn lucide_stroked_dot_icons_render_dots_and_respect_fill_none_and_stroke_zero() 
     };
     let viewport = Viewport::new(64.0, 64.0, 1.0).expect("viewport");
     let white_bgra = [255, 255, 255, 255];
-    for (icon_name, dot_y_design) in [("info", 8.0_f32), ("triangle-alert", 17.0_f32)] {
+    for (icon_name, glyph, dot_y_design) in [
+        ("info", zenui_icons_lucide::INFO, 8.0_f32),
+        (
+            "triangle-alert",
+            zenui_icons_lucide::TRIANGLE_ALERT,
+            17.0_f32,
+        ),
+    ] {
         let mut rt_fill_none = zenui::Runtime::new();
         rt_fill_none
             .mount(move || {
                 zenui::view! {
                     <view class="size-full bg-white p-2 text-black">
-                        <icon name={icon_name} class="size-12 fill-none stroke-current" />
+                        <icon glyph={glyph} class="size-12 fill-none stroke-current" />
                     </view>
                 }
             })
@@ -1650,7 +1773,7 @@ fn lucide_stroked_dot_icons_render_dots_and_respect_fill_none_and_stroke_zero() 
             .mount(move || {
                 zenui::view! {
                     <view class="size-full bg-white p-2 text-black">
-                        <icon name={icon_name} class="size-12 stroke-0" />
+                        <icon glyph={glyph} class="size-12 stroke-0" />
                     </view>
                 }
             })
@@ -3431,7 +3554,7 @@ fn s03_text_shadow_overline_caret_accent_and_icon_fill_stroke_pixels() {
                         value=""
                         style="width: 80px; height: 28px; background-color: #ffffff; caret-color: #ff0000"
                     />
-                    <icon aria:label="ColoredIcon" name="check" style="width: 24px; height: 24px; stroke: #0000ff" />
+                    <icon aria:label="ColoredIcon" glyph={zenui_icons_lucide::CHECK} style="width: 24px; height: 24px; stroke: #0000ff" />
                 </view>
             </view>
         }
@@ -3735,11 +3858,11 @@ fn s03_bg_clip_text_compositing_radial_neg_stops_tiles_icons_borders_and_pseudo_
                         style="width: 60px; height: 40px; background-image: radial-gradient(circle, #ff0000 -50%, #0000ff 150%)"
                     />
                     <view style="stroke: #0000ff; background-color: #ffffff; padding: 2px">
-                        <icon aria:label="InheritedIcon" name="check" style="width: 24px; height: 24px" />
+                        <icon aria:label="InheritedIcon" glyph={zenui_icons_lucide::CHECK} style="width: 24px; height: 24px" />
                     </view>
                     <icon
                         aria:label="NoStrokeIcon"
-                        name="check"
+                        glyph={zenui_icons_lucide::CHECK}
                         style="width: 24px; height: 24px; color: #ff0000; stroke: none; background-color: #ffffff"
                     />
                 </view>
@@ -9506,7 +9629,7 @@ fn container_checkbox_renders_child_icon_without_native_fallback_square() {
                     checked={true}
                     style="width: 24px; height: 24px; background-color: #ffffff; accent-color: #00ff00; color: #ff0000"
                 >
-                    <icon aria:label="CheckGlyph" name="check" class="size-4" />
+                    <icon aria:label="CheckGlyph" glyph={zenui_icons_lucide::CHECK} class="size-4" />
                 </checkbox>
             </view>
         }
@@ -9579,7 +9702,7 @@ fn shadcn_button_renders_all_six_variants_across_light_dark_high_contrast_and_ri
                 <view class="flex flex-row gap-3 items-center">
                     <Button aria:label="InvalidBtn" variant={ButtonVariant::Outline} aria:invalid={true}>"Invalid"</Button>
                     <Button aria:label="IconBtn" variant={ButtonVariant::Default} size={ButtonSize::Icon}>
-                        <icon name="check" />
+                        <icon glyph={zenui_icons_lucide::CHECK} />
                     </Button>
                 </view>
             </view>
@@ -9709,7 +9832,7 @@ fn shadcn_display_primitives_render_visible_pixels_across_light_dark_and_high_co
                 </Card>
 
                 <Alert aria:label="GpuAlert" variant={AlertVariant::Destructive} class="w-[520px]">
-                    <icon name="circle-alert" />
+                    <icon glyph={zenui_icons_lucide::CIRCLE_ALERT} />
                     <AlertTitle>"Alert Heading"</AlertTitle>
                     <AlertDescription>"Alert body copy"</AlertDescription>
                     <AlertAction>
@@ -9878,14 +10001,14 @@ fn shadcn_batch2_structure_and_feedback_render_across_light_dark_and_high_contra
                 </Progress>
 
                 <Marker aria:label="GpuMarker" variant={MarkerVariant::Separator} class="w-[520px]">
-                    <MarkerIcon><icon name="star" /></MarkerIcon>
+                    <MarkerIcon><icon glyph={zenui_icons_lucide::STAR} /></MarkerIcon>
                     <MarkerContent>"Section Divider"</MarkerContent>
                 </Marker>
 
                 <view class="grid grid-cols-2 gap-3 w-[520px] bg-transparent">
                     <ItemGroup>
                         <Item aria:label="GpuItem" variant={ItemVariant::Outline}>
-                            <ItemMedia variant={ItemMediaVariant::Icon}><icon name="shield" /></ItemMedia>
+                            <ItemMedia variant={ItemMediaVariant::Icon}><icon glyph={zenui_icons_lucide::SHIELD} /></ItemMedia>
                             <ItemContent>
                                 <ItemTitle>"Security"</ItemTitle>
                                 <ItemDescription>"Protected"</ItemDescription>
@@ -9899,7 +10022,7 @@ fn shadcn_batch2_structure_and_feedback_render_across_light_dark_and_high_contra
                     <Empty aria:label="GpuEmpty" class="border p-3 gap-2">
                         <EmptyHeader>
                             <EmptyMedia aria:label="GpuEmptyMedia" variant={EmptyMediaVariant::Icon}>
-                                <icon name="folder" />
+                                <icon glyph={zenui_icons_lucide::FOLDER} />
                             </EmptyMedia>
                             <EmptyTitle>"Empty"</EmptyTitle>
                             <EmptyDescription>"No files"</EmptyDescription>

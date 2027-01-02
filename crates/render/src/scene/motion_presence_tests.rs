@@ -867,7 +867,7 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
             "view",
             vec![SnapshotAttr::new(
                 "data-kind",
-                SnapshotValue::Text("root-ghost".into()),
+                SnapshotValue::text("root-ghost"),
             )],
             None,
             SnapshotSemantics::default(),
@@ -977,15 +977,12 @@ fn nested_overlay_ghost_emission_true_root_and_live_inline_pseudos() {
     let make_em_snap = |on_flag: bool, rev: u64| {
         let mk_in = |id: NodeId, kind: &str| {
             let mut attrs = vec![
-                SnapshotAttr::new("data-kind", SnapshotValue::Text(kind.into())),
-                SnapshotAttr::new("placeholder", SnapshotValue::Text("ph".into())),
-                SnapshotAttr::new("value", SnapshotValue::Text(String::new())),
+                SnapshotAttr::new("data-kind", SnapshotValue::text(kind)),
+                SnapshotAttr::new("placeholder", SnapshotValue::text("ph")),
+                SnapshotAttr::new("value", SnapshotValue::text(String::new())),
             ];
             if on_flag {
-                attrs.push(SnapshotAttr::new(
-                    "data-on",
-                    SnapshotValue::Text("true".into()),
-                ));
+                attrs.push(SnapshotAttr::new("data-on", SnapshotValue::text("true")));
             }
             SnapshotElement::new(
                 id,

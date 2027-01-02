@@ -778,11 +778,11 @@ fn inject_exit_attrs_recursive(
             .collect();
         filtered.push(SnapshotAttr::new(
             "data-exiting",
-            SnapshotValue::Text(String::new()),
+            SnapshotValue::text(String::new()),
         ));
         filtered.push(SnapshotAttr::new(
             "data-ending-style",
-            SnapshotValue::Text(String::new()),
+            SnapshotValue::text(String::new()),
         ));
         if is_overlay {
             filtered.push(SnapshotAttr::new("open", SnapshotValue::Bool(true)));

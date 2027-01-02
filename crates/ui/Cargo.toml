@@ -181,8 +181,10 @@ all = [
 ]
 
 [dependencies]
+zenui-asset.workspace = true
 zenui-behavior = { workspace = true, optional = true }
 zenui-core.workspace = true
+zenui-icons-lucide.workspace = true
 zenui-macro.workspace = true
 zenui-presentation.workspace = true
 zenui-runtime.workspace = true

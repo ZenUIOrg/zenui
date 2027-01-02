@@ -71,13 +71,13 @@ pub fn ToggleGroupPage(#[optional] direction: DirectionProp) -> MountResult<Moun
                         <text class="text-xs font-medium text-muted-foreground">"Multiple (spacing = 2)"</text>
                         <ToggleGroup aria:label="Text formatting" context={multi_ctx} style_config={multi_style}>
                             <ToggleGroupItem aria:label="Bold" context={multi_ctx} value="bold" style_config={multi_style}>
-                                <icon name="bold" />
+                                <icon glyph={zenui::icons::BOLD} />
                             </ToggleGroupItem>
                             <ToggleGroupItem aria:label="Italic" context={multi_ctx} value="italic" style_config={multi_style}>
-                                <icon name="italic" />
+                                <icon glyph={zenui::icons::ITALIC} />
                             </ToggleGroupItem>
                             <ToggleGroupItem aria:label="Underline" context={multi_ctx} value="underline" style_config={multi_style}>
-                                <icon name="underline" />
+                                <icon glyph={zenui::icons::UNDERLINE} />
                             </ToggleGroupItem>
                         </ToggleGroup>
                     </view>

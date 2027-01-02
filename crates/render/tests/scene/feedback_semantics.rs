@@ -58,7 +58,7 @@ fn feedback_components_publish_named_controls_and_skip_decoration() {
                     <Skeleton class="h-4 w-32" />
                     <Badge aria:label="3 unread" variant={BadgeVariant::Default}>"3"</Badge>
                     <Alert>
-                        <icon name="circle-alert" />
+                        <icon glyph={zenui_icons_lucide::CIRCLE_ALERT} />
                         <AlertTitle>"Sync failed"</AlertTitle>
                         <AlertDescription>"Retry soon."</AlertDescription>
                     </Alert>
@@ -185,7 +185,7 @@ fn card_and_alert_auto_grid_geometry_and_destructive_descendant_tint_resolve_cle
                         <CardFooter>"Footer"</CardFooter>
                     </Card>
                     <Alert aria:label="GeoAlert" variant={AlertVariant::Destructive} class="w-[360px]">
-                        <icon aria:label="GeoAlertIcon" name="circle-alert" />
+                        <icon aria:label="GeoAlertIcon" glyph={zenui_icons_lucide::CIRCLE_ALERT} />
                         <AlertTitle aria:label="GeoAlertTitle">"Error title"</AlertTitle>
                         <AlertDescription aria:label="GeoAlertDesc">"Error details"</AlertDescription>
                         <AlertAction aria:label="GeoAlertAction">
@@ -475,7 +475,7 @@ fn batch2_aspect_ratio_button_group_item_marker_and_reactive_progress_geometry_a
                 </ItemGroup>
 
                 <Marker variant={MarkerVariant::Separator}>
-                    <MarkerIcon aria:label="HiddenMarkerIcon"><icon name="star" /></MarkerIcon>
+                    <MarkerIcon aria:label="HiddenMarkerIcon"><icon glyph={zenui_icons_lucide::STAR} /></MarkerIcon>
                     <MarkerContent>"Divider Title"</MarkerContent>
                 </Marker>
 

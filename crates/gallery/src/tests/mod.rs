@@ -590,7 +590,7 @@ fn targeted_ui_regressions_card_toggle_group_slider_marker_icons_badge_progress_
         let rtl_parents = build_parent_map(&rtl_snap);
         let usage_text = rtl_snap
             .elements()
-            .find(|el| el.text().starts_with("<icon name=\""))
+            .find(|el| el.text().starts_with("<icon glyph="))
             .expect("Icons Usage snippet text");
         let usage_wrapper_id = *rtl_parents.get(&usage_text.id()).expect("Usage wrapper");
         let usage_wrapper = rtl_snap

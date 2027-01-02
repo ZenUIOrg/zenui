@@ -573,6 +573,8 @@ impl SnapshotSemantics {
             | AttrKey::Dir
             | AttrKey::Type
             | AttrKey::Name
+            | AttrKey::Glyph
+            | AttrKey::Mirror
             | AttrKey::Alt
             | AttrKey::Handle
             | AttrKey::Multiline
@@ -1179,31 +1181,98 @@ impl SnapshotAttr {
     pub fn as_bool(&self) -> Option<bool> {
         self.value.as_bool()
     }
+
+    /// 若属性值是矢量图标句柄，返回其内容。
+    pub const fn as_icon(&self) -> Option<zenui_asset::IconGlyph> {
+        self.value.as_icon()
+    }
+
+    /// 若属性值是图像句柄，返回其内容。
+    pub const fn as_image(&self) -> Option<zenui_asset::ImageHandle> {
+        self.value.as_image()
+    }
 }
 
-/// 已解析属性的类型化值。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 已解析属性的类型化值（编译期锁死 24 B / 8 B 对齐，覆盖静态/共享文本、布尔、图标与图像句柄）。
+#[derive(Clone, Debug)]
 pub enum SnapshotValue {
-    /// 文本值。
-    Text(String),
+    /// 静态文本值（零堆分配）。
+    StaticText(&'static str),
+    /// 共享堆文本值（`Arc<str>`）。
+    SharedText(std::sync::Arc<str>),
     /// 布尔值。
     Bool(bool),
+    /// 编译期矢量图标句柄（8 B Copy）。
+    Icon(zenui_asset::IconGlyph),
+    /// 2D 图像内容句柄（16 B Copy）。
+    Image(zenui_asset::ImageHandle),
 }
 
+const _: () = assert!(std::mem::size_of::<SnapshotValue>() == 24);
+const _: () = assert!(std::mem::align_of::<SnapshotValue>() == 8);
+
+impl PartialEq for SnapshotValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::StaticText(a), Self::StaticText(b)) => a == b,
+            (Self::SharedText(a), Self::SharedText(b)) => {
+                std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
+            }
+            (Self::StaticText(a), Self::SharedText(b))
+            | (Self::SharedText(b), Self::StaticText(a)) => *a == b.as_ref(),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Icon(a), Self::Icon(b)) => a == b,
+            (Self::Image(a), Self::Image(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SnapshotValue {}
+
 impl SnapshotValue {
+    /// 由任意字符串构造共享文本值。
+    #[must_use]
+    pub fn text(value: impl Into<std::sync::Arc<str>>) -> Self {
+        Self::SharedText(value.into())
+    }
+
+    /// 由编译期静态字符串构造零堆分配文本值。
+    #[must_use]
+    pub const fn static_text(value: &'static str) -> Self {
+        Self::StaticText(value)
+    }
+
     /// 若值是文本，返回其内容。
     pub fn as_text(&self) -> Option<&str> {
         match self {
-            Self::Text(text) => Some(text),
-            Self::Bool(_) => None,
+            Self::StaticText(text) => Some(text),
+            Self::SharedText(text) => Some(text.as_ref()),
+            Self::Bool(_) | Self::Icon(_) | Self::Image(_) => None,
         }
     }
 
     /// 若值是布尔，返回其内容。
-    pub fn as_bool(&self) -> Option<bool> {
+    pub const fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(value) => Some(*value),
-            Self::Text(_) => None,
+            Self::StaticText(_) | Self::SharedText(_) | Self::Icon(_) | Self::Image(_) => None,
+        }
+    }
+
+    /// 若值是矢量图标句柄，返回其内容。
+    pub const fn as_icon(&self) -> Option<zenui_asset::IconGlyph> {
+        match self {
+            Self::Icon(glyph) => Some(*glyph),
+            Self::StaticText(_) | Self::SharedText(_) | Self::Bool(_) | Self::Image(_) => None,
+        }
+    }
+
+    /// 若值是图像句柄，返回其内容。
+    pub const fn as_image(&self) -> Option<zenui_asset::ImageHandle> {
+        match self {
+            Self::Image(handle) => Some(*handle),
+            Self::StaticText(_) | Self::SharedText(_) | Self::Bool(_) | Self::Icon(_) => None,
         }
     }
 }

@@ -117,3 +117,49 @@ fn a_rows_memo_sees_a_committed_insert() {
     println!("after insert: {:?}", app.texts());
     assert_eq!(app.texts(), vec!["n=1", "Insert"]);
 }
+
+#[test]
+fn icon_file_macro_compiles_svg_fixture_through_facade() {
+    const FIXTURE_ICON: IconGlyph = icon_file!(
+        name = "sample-fixture";
+        rtl_mirror = true;
+        "tests/fixtures/sample_icon.svg"
+    );
+    assert_eq!(FIXTURE_ICON.name(), Some("sample-fixture"));
+    assert!(FIXTURE_ICON.is_rtl_mirror());
+    assert!(
+        FIXTURE_ICON
+            .flags()
+            .contains(zenui::asset::IconFlags::HAS_FILL)
+    );
+    assert!(
+        FIXTURE_ICON
+            .flags()
+            .contains(zenui::asset::IconFlags::HAS_STROKE)
+    );
+    assert!(
+        FIXTURE_ICON
+            .flags()
+            .contains(zenui::asset::IconFlags::DUOTONE)
+    );
+    assert!(
+        FIXTURE_ICON
+            .flags()
+            .contains(zenui::asset::IconFlags::MULTI_OP)
+    );
+    assert!(!FIXTURE_ICON.bytecode().is_empty());
+
+    let mut app = Runtime::with_clock(FakeClock::new());
+    app.mount(|| {
+        view! {
+            <icon glyph={FIXTURE_ICON} label="Sample fixture" />
+        }
+    })
+    .expect("mount icon_file! glyph");
+    let snap = app.presentation().expect("snapshot");
+    let el = snap.find_label("Sample fixture").expect("icon node");
+    assert_eq!(
+        el.attr("glyph").and_then(|v| v.as_icon()),
+        Some(FIXTURE_ICON)
+    );
+}

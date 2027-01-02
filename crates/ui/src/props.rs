@@ -54,17 +54,15 @@ impl BoolSource {
         }
     }
 
-    /// 按状态选择图标名称的读源。
+    /// 按状态选择矢量图标句柄的读源。
     ///
-    /// 名称变化走数据属性绑定，不需要重新挂载图标叶；方向性图标由图标
-    /// 词表自己的 RTL 规则处理，这里只表达展开方向。
-    pub(crate) fn icon_name(self, open: &'static str, closed: &'static str) -> Read<String> {
-        Read::from(memo(move || {
-            if self.get() {
-                open.to_owned()
-            } else {
-                closed.to_owned()
-            }
-        }))
+    /// 图标句柄变化走类型化数据属性绑定，不需要重新挂载图标叶；方向性图标由字形
+    /// 自身的 `RTL_MIRROR` 标记自动处理，这里只表达展开方向。
+    pub(crate) fn icon_glyph(
+        self,
+        open: zenui_asset::IconGlyph,
+        closed: zenui_asset::IconGlyph,
+    ) -> Read<zenui_asset::IconGlyph> {
+        Read::from(memo(move || if self.get() { open } else { closed }))
     }
 }

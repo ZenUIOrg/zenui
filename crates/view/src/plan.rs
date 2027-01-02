@@ -1358,14 +1358,18 @@ where
     }
 }
 
-/// 一条数据属性值：文本、可选文本或布尔，共用 [`Read`] 的读取与失败契约。
+/// 一条数据属性值：文本、可选文本、布尔、矢量图标句柄或图像句柄，共用 [`Read`] 的读取与失败契约。
 pub enum AttrValue {
     /// 文本属性值；读取失败时保留最后已提交值。
     Text(Read<String>),
     /// 可选文本属性值；`None` 时从快照属性列表省略该键。
     OptionalText(Read<Option<String>>),
-    /// 布尔属性值；对应 `disabled` 与 `checked` 等数据键。
+    /// 布尔属性值；对应 `disabled`、`checked` 与 `mirror` 等数据键。
     Bool(Read<bool>),
+    /// 矢量图标句柄属性值；对应 `<icon glyph={...} />`。
+    Icon(Read<zenui_asset::IconGlyph>),
+    /// 图像内容句柄属性值；对应 `<image handle={...} />`。
+    Image(Read<zenui_asset::ImageHandle>),
 }
 
 /// 语义属性的类型化值。

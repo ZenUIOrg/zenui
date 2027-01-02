@@ -115,6 +115,8 @@ pub(crate) struct VkImageViewObj {
     pub(crate) texture_id: TextureId,
     pub(crate) image: Arc<VkImageObj>,
     pub(crate) view: vk::ImageView,
+    pub(crate) base_mip_level: u32,
+    pub(crate) mip_level_count: u32,
 }
 
 impl Drop for VkImageViewObj {

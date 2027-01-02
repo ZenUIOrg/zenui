@@ -16,24 +16,29 @@ mod pages;
 #[cfg(test)]
 mod tests;
 
-use zenui_render::{IconRegistry, IconShape, ImageAlphaMode, ImageAsset, ImageInfo, ImageRegistry};
+use zenui::asset::IconGlyph;
+use zenui_render::{IconRegistry, ImageAlphaMode, ImageAsset, ImageInfo, ImageRegistry};
 
 pub use app::{
     GALLERY_WINDOW, GalleryApp, GalleryLaunchOptions, open_gallery_window, open_gallery_window_with,
 };
 pub use pages::{Page, PageSection};
 
-/// Gallery 自定义图标注册名；在图标页展示应用侧 `IconShape::from_svg_paths` 注册路径。
+/// Gallery 自定义图标注册名。
 pub const CUSTOM_MARK_ICON: &str = "app-mark";
 
-/// Gallery 自定义图标（`app-mark`）的 SVG 2 路径定义，作为注册表与检查器的单一事实源。
+/// Gallery 自定义图标（`app-mark`）的 SVG 2 路径定义（供检查器显示路径计数）。
 pub const CUSTOM_MARK_PATHS: [&str; 3] = ["M12 2L22 20H2Z", "M12 9v5", "M12 17h.01"];
 
-/// 构造 gallery 使用的自定义 [`IconRegistry`]（所有内建 Lucide 字形同时保持可解析）。
+/// 编译期 `icon_svg!` 生成的自定义矢量图标常量（零运行期 XML 解析开销）。
+pub const CUSTOM_MARK_GLYPH: IconGlyph = zenui::icon_svg!(
+    name = "app-mark";
+    r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L22 20H2Z"/><path d="M12 9v5"/><path d="M12 17h.01"/></svg>"#
+);
+
+/// 构造 gallery 使用的自定义 [`IconRegistry`]（登记 `app-mark` 主题覆盖条目）。
 pub fn gallery_icons() -> IconRegistry {
-    let mark = IconShape::from_svg_paths(CUSTOM_MARK_PATHS)
-        .expect("gallery custom SVG mark must be valid");
-    IconRegistry::new().with(CUSTOM_MARK_ICON, mark)
+    IconRegistry::new().with(CUSTOM_MARK_ICON, CUSTOM_MARK_GLYPH)
 }
 
 /// 生成一张无外部文件依赖的程序化线性渐变图像资产，供 `AvatarImage` / `AspectRatio` / `ItemMedia` 演示。
