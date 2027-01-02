@@ -16,7 +16,7 @@ default = ["standard", "gpu", "system-fonts"]
 gpu = ["dep:zenui-gpu", "dep:zenui-dx12", "dep:pollster", "dep:wgpu"]
 # 最小内容预设：保留核心 SDF/Flex/Block 布局、纯色背景与实线边框、单色/LCD/COLR 文本、
 # 自定义 `IconRegistry`、Tier-1 矢量回退与普通不透明度隔离层；裁掉可选着色器族、Grid、渐变、
-# 阴影、滤镜/蒙版、动效、Slug 矢量文本、PNG 位图字形与内建 Lucide 图标表。
+# 阴影、滤镜/蒙版、动效、Slug 矢量文本与 PNG 位图字形。
 minimal = []
 # 标准桌面应用预设：开启日常 UI 所需的全部 CSS/图形能力（不含光学材质与 ~3.65 MiB 复杂脚本词典）。
 standard = [

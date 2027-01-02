@@ -94,7 +94,7 @@ assert_eq!(
 | `Calendar`/`DatePicker` | `CalendarOptions`/`DatePickerOptions::direction` | 左右键按天移动的方向交换；周/月布局由 locale 与布局方向决定 |
 | `Popover`/`Popconfirm` | 无方向选项；`side` 支持物理边与逻辑边（`start`/`end`/`inline-start`/`inline-end`），`align` 是逻辑对齐 | 物理 side 固定在声明物理侧，物理左右箭头用物理 inset 且不镜像；逻辑 side 与竖直边的 `align`（`start`/`end`）随环境方向翻转，逻辑行内边箭头用 `self-start`/`self-end` 与 `rtl:-scale-x-100` 自动翻转靠边侧与箭头朝向 |
 | `ToastHost` | `ToastOptions::direction` | 角位名是物理方向；选项把左/右角映射到逻辑 `start`/`end`，RTL 下物理角不变 |
-| `Pagination` | 无方向选项 | 首/上一页/下一页/末页的方向性图标声明 `rtl:-scale-x-100`，RTL 下指向阅读方向 |
+| `Pagination` | 无方向选项 | 首/上一页/下一页/末页的方向性图标带 `IconFlags::RTL_MIRROR`，RTL 下经 `should_auto_mirror_icon` 自动指向阅读方向 |
 | `Table` | 无方向选项 | 列的 `Start`/`End` 对齐随环境翻转；显式 `Left`/`Right` 保持物理边 |
 | `DataGrid` | `DataGridOptions::direction` | `Start`/`End` 对齐随环境翻转；方向键、列宽调整、固定列重排与水平列窗口推进在 RTL 下镜像 |
 
@@ -107,7 +107,7 @@ assert_eq!(
 ## 验收
 
 - `crates/render/tests/scene/layout.rs`：LTR/RTL 行顺序、`self-start`/`self-end`、文本 start/end 与物理 left/right、滚动条侧、方向切换的全量重排、锚点六种 side 与对齐。
-- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：带 Tailwind `rtl:-scale-x-100` 的代表性方向性图标（`chevron-left`、`chevron-right`、`arrow-right`、`panel-left`）翻转放置/变换与像素，未标记图标不镜像。
+- `crates/render/tests/scene/icons.rs` 与 `crates/render/tests/gpu.rs`：方向性图标（`chevron-left`、`chevron-right`、`arrow-right`、`panel-left`）的 `IconFlags::RTL_MIRROR` 自动镜像、`mirror={false}` 显式关闭、叠加 `rtl:-scale-x-100` 单次翻转（不双重抵消）及未标记图标不镜像的几何与像素回归。
 - `crates/render/tests/scene/images.rs`：`object-start`/`object-end` 在 LTR/RTL 中落到相反物理边，`object-left`/`object-right` 不翻转。
 - `crates/render/src/scene/placement.rs`：逻辑 side/align 的单元测试。
 - `crates/sdk-tests/tests/test_host/scene.rs`：测试宿主切换方向后场景与滚动条镜像。

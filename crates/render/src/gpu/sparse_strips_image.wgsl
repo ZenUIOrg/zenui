@@ -23,8 +23,9 @@ fn fs_sparse_strip_image(in: StripVsOut) -> @location(0) vec4<f32> {
     let clamp_max = vec2<f32>(bitcast<f32>(v2.z), bitcast<f32>(v2.w));
     let uv = clamp(uv_raw, clamp_min, clamp_max);
 
-    // 三条采样均在一致控制流内执行，满足 WGSL 隐式导数一致性要求；带裁剪区画刷固定走 mip 0 杜绝 mip 渗色。
-    let s_near = textureSample(t_brush_image, s_brush_nearest, uv);
+    // 三条采样均在一致控制流内执行，满足 WGSL 隐式导数一致性要求；
+    // `Nearest`（低质量画刷）与带裁剪区画刷均固定走 mip 0，杜绝降采样均色与跨裁剪区 mip 渗色。
+    let s_near = textureSampleLevel(t_brush_image, s_brush_nearest, uv, 0.0);
     let s_lin0 = textureSampleLevel(t_brush_image, s_brush_linear, uv, 0.0);
     let s_tri = textureSample(t_brush_image, s_brush_trilinear, uv);
     let use_linear = (v1.w & 1u) != 0u;

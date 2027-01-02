@@ -1657,6 +1657,21 @@ fn tailwind_rtl_scale_x_mirrors_directional_lucide_icons_on_gpu() {
             !px_rtl_css.differing(&px_rtl_no_mirror).is_empty(),
             "explicit `rtl:-scale-x-100` on directional `{icon_name}` must mirror once (no double-flip)"
         );
+        // 自动镜像与显式 `rtl:-scale-x-100` 对同一轴对齐图标须产出近似重合的镜像墨迹（绝非偏移/裁切假阳性）。
+        let mut max_mirror_diff = 0u8;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let a = px_rtl_auto.at(x, y);
+                let b = px_rtl_css.at(x, y);
+                for c in 0..4 {
+                    max_mirror_diff = max_mirror_diff.max(a[c].abs_diff(b[c]));
+                }
+            }
+        }
+        assert!(
+            max_mirror_diff <= 16,
+            "auto-mirrored `{icon_name}` pixels must align with explicit `rtl:-scale-x-100` mirror (max channel diff={max_mirror_diff})"
+        );
     }
 }
 

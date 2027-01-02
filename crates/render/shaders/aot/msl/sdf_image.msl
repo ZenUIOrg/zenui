@@ -1916,7 +1916,7 @@ fragment fs_imageOutput fs_image(
     metal::float2 _e53 = orient_uv(metal::clamp(in_1.local_uv, metal::float2(0.0), metal::float2(1.0)), in_1.params.z);
     metal::float2 raw_uv = metal::mix(in_1.uv_rect.xy, in_1.uv_rect.zw, _e53);
     metal::float2 clamped_uv = metal::clamp(raw_uv, in_1.uv_clamp.xy, in_1.uv_clamp.zw);
-    metal::float4 s_near = t_image.sample(s_nearest, clamped_uv);
+    metal::float4 s_near = t_image.sample(s_nearest, clamped_uv, metal::level(0.0));
     metal::float4 s_lin0_ = t_image.sample(s_linear, clamped_uv, metal::level(0.0));
     metal::float4 s_tri = t_image.sample(s_trilinear, clamped_uv);
     metal::float4 texel = (in_1.params.x > 0.5) ? ((in_1.params.x >= 1.5) ? s_tri : s_lin0_) : s_near;
@@ -1925,14 +1925,14 @@ fragment fs_imageOutput fs_image(
     }
     bool source_is_linear = in_1.params.y >= 3.5;
     float alpha_mode = source_is_linear ? (in_1.params.y - 4.0) : in_1.params.y;
-    bool _e97 = target_is_linear_fp16_(u_vp);
-    if (_e97) {
+    bool _e98 = target_is_linear_fp16_(u_vp);
+    if (_e98) {
         local = !(source_is_linear);
     } else {
         local = false;
     }
     bool decode_srgb = local;
-    if (!(_e97)) {
+    if (!(_e98)) {
         local_1 = source_is_linear;
     } else {
         local_1 = false;
@@ -1940,16 +1940,16 @@ fragment fs_imageOutput fs_image(
     bool encode_srgb = local_1;
     if (alpha_mode < 0.5) {
         if (decode_srgb) {
-            metal::float4 _e111 = premul_srgb_to_linear(texel);
-            pm = _e111;
+            metal::float4 _e112 = premul_srgb_to_linear(texel);
+            pm = _e112;
         } else {
             if (encode_srgb) {
                 if (texel.w <= 0.000001) {
                     pm = metal::float4(0.0, 0.0, 0.0, 0.0);
                 } else {
                     metal::float3 straight_1 = texel.xyz / metal::float3(texel.w);
-                    metal::float3 _e124 = linear_to_srgb_vec3_(straight_1);
-                    pm = metal::float4(_e124 * texel.w, texel.w);
+                    metal::float3 _e125 = linear_to_srgb_vec3_(straight_1);
+                    pm = metal::float4(_e125 * texel.w, texel.w);
                 }
             } else {
                 pm = texel;
@@ -1957,26 +1957,26 @@ fragment fs_imageOutput fs_image(
         }
     } else {
         if (alpha_mode < 1.5) {
-            metal::float3 _e133 = srgb_to_linear_vec3_(texel.xyz);
-            metal::float3 _e136 = linear_to_srgb_vec3_(texel.xyz);
-            metal::float3 rgb = encode_srgb ? _e136 : (decode_srgb ? _e133 : texel.xyz);
+            metal::float3 _e134 = srgb_to_linear_vec3_(texel.xyz);
+            metal::float3 _e137 = linear_to_srgb_vec3_(texel.xyz);
+            metal::float3 rgb = encode_srgb ? _e137 : (decode_srgb ? _e134 : texel.xyz);
             pm = metal::float4(rgb * texel.w, texel.w);
         } else {
-            metal::float3 _e144 = srgb_to_linear_vec3_(texel.xyz);
-            metal::float3 _e147 = linear_to_srgb_vec3_(texel.xyz);
-            metal::float3 rgb_1 = encode_srgb ? _e147 : (decode_srgb ? _e144 : texel.xyz);
+            metal::float3 _e145 = srgb_to_linear_vec3_(texel.xyz);
+            metal::float3 _e148 = linear_to_srgb_vec3_(texel.xyz);
+            metal::float3 rgb_1 = encode_srgb ? _e148 : (decode_srgb ? _e145 : texel.xyz);
             pm = metal::float4(rgb_1, 1.0);
         }
     }
-    metal::float4 _e151 = pm;
-    metal::float4 out_rgba = _e151 * cov_1;
+    metal::float4 _e152 = pm;
+    metal::float4 out_rgba = _e152 * cov_1;
     if (out_rgba.w <= 0.0) {
         local_2 = metal::max(out_rgba.x, metal::max(out_rgba.y, out_rgba.z)) <= 0.0;
     } else {
         local_2 = false;
     }
-    bool _e166 = local_2;
-    if (_e166) {
+    bool _e167 = local_2;
+    if (_e167) {
         metal::discard_fragment();
     }
     return fs_imageOutput { out_rgba };

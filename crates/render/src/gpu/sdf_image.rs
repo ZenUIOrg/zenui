@@ -1065,9 +1065,10 @@ impl Drop for CachedImageTexture {
 /// 挂在 [`super::GpuRenderer`] 内的 2D 图像常驻纹理、GPU Mipmap 降采样器与 [`SurfaceLease`] 绑定缓存。
 pub(super) struct ImageTextureCache {
     epoch: u64,
+    // 字段顺序有意安排：析构时先释放可能持有瞬态单层视图与绑定组的 `mip_gen`，再释放底层 `images` 纹理。
+    mip_gen: Option<MipDownsampleState>,
     images: HashMap<u64, CachedImageTexture>,
     seen_images: HashSet<u64>,
-    mip_gen: Option<MipDownsampleState>,
     frame_seq: u64,
     uploads: u64,
 }
@@ -1076,9 +1077,9 @@ impl ImageTextureCache {
     pub(super) fn new(epoch: u64) -> Self {
         Self {
             epoch,
+            mip_gen: None,
             images: HashMap::new(),
             seen_images: HashSet::new(),
-            mip_gen: None,
             frame_seq: 0,
             uploads: 0,
         }

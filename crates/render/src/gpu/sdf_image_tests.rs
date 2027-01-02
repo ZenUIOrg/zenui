@@ -1066,3 +1066,154 @@ fn mip_downsample_generates_trilinear_chain_and_averages_checkerboard_without_le
     device.destroy_texture(tex);
     assert_eq!(device.live_resource_counts(), baseline);
 }
+
+#[test]
+fn minified_pixelated_image_reads_crisp_mip0_while_trilinear_averages_checkerboard() {
+    use zenui_asset::{ImageAsset, ImageInfo, ImageRegistry};
+    use zenui_presentation::{
+        Appearance, NodeId, NodeRef, PresentationSnapshot, SnapshotAttr, SnapshotElement,
+        SnapshotNode, SnapshotSemantics, SnapshotValue,
+    };
+    use zenui_style::cascade::{
+        CapabilityMatrix, CompiledSheet, Compose, ComposeInput, Sheet, SheetRef,
+    };
+
+    let Ok(device) = PlatformBackend::default().create_headless_device(&DeviceRequest::default())
+    else {
+        return;
+    };
+    let baseline = device.live_resource_counts();
+
+    let mut pixels = vec![0u8; 16 * 16 * 4];
+    for y in 0..16usize {
+        for x in 0..16usize {
+            let off = (y * 16 + x) * 4;
+            if (x + y) % 2 == 0 {
+                pixels[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+            } else {
+                pixels[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+    }
+    let checker = ImageAsset::from_pixels(ImageInfo::new(16, 16).expect("info"), pixels)
+        .expect("checker asset");
+    let env = crate::scene::SceneEnv::default()
+        .with_images(ImageRegistry::new().with("checker", checker));
+
+    let css = r#"
+        [data-k="root"] { position: relative; width: 32px; height: 16px; background-color: #000000; }
+        [data-k="pix"] { position: absolute; left: 2px; top: 2px; width: 4px; height: 4px; object-fit: fill; image-rendering: pixelated; }
+        [data-k="tri"] { position: absolute; left: 16px; top: 2px; width: 4px; height: 4px; object-fit: fill; image-rendering: auto; }
+    "#;
+    let sheet = CompiledSheet::parse_css(css, CapabilityMatrix::CURRENT).expect("parse css");
+    let sref = SheetRef::new(Sheet::try_intern_compiled(sheet).expect("intern css"));
+    let mut compose = ComposeInput::new();
+    compose.push_scope(sref);
+    let styles = Compose::run(compose).expect("compose");
+    let nid = |raw: u32| NodeId::mint(1, NodeRef::new(raw, 1).expect("node ref"));
+    let attr =
+        |k: &'static str, v: &'static str| SnapshotAttr::new(k, SnapshotValue::static_text(v));
+    let root = SnapshotElement::new(
+        nid(1),
+        "view",
+        vec![attr("data-k", "root")],
+        None,
+        SnapshotSemantics::default(),
+        vec![
+            SnapshotNode::Element(
+                SnapshotElement::new(
+                    nid(2),
+                    "image",
+                    vec![attr("name", "checker"), attr("data-k", "pix")],
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(styles),
+            ),
+            SnapshotNode::Element(
+                SnapshotElement::new(
+                    nid(3),
+                    "image",
+                    vec![attr("name", "checker"), attr("data-k", "tri")],
+                    None,
+                    SnapshotSemantics::default(),
+                    Vec::new(),
+                )
+                .with_style_set(styles),
+            ),
+        ],
+    )
+    .with_style_set(styles);
+    let snap = PresentationSnapshot::new(
+        vec![SnapshotNode::Element(root)],
+        None,
+        Appearance::Light,
+        Vec::new(),
+        1,
+    );
+    let vp = crate::layout::geometry::Viewport::new(32.0, 16.0, 1.0).expect("vp");
+    let scene = crate::scene::Scene::build_with(
+        &snap,
+        vp,
+        &env,
+        &crate::scene::InteractionPaths::default(),
+    )
+    .expect("scene");
+
+    let target_tex = device
+        .create_texture(&TextureDescriptor::d2(
+            Some("pixelated vs trilinear target"),
+            32,
+            16,
+            TextureFormat::Bgra8Unorm,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        ))
+        .expect("target tex");
+    let target_view = device
+        .create_texture_view(target_tex, &TextureViewDescriptor::default())
+        .expect("target view");
+    let mut renderer = super::super::GpuRenderer::from_backend_device(
+        device.clone(),
+        super::super::RenderTargetConfig::new(TextureFormat::Bgra8Unorm, 32, 16).expect("cfg"),
+    );
+    renderer
+        .render_to_view(&scene, target_view)
+        .expect("render pixelated vs trilinear");
+
+    let rb = device
+        .readback_texture(target_tex, Extent3d::d2(32, 16), TextureFormat::Bgra8Unorm)
+        .expect("readback");
+
+    // 1. 左侧 `image-rendering: pixelated` 4×4 缩小盒必须直采 mip 0（BGRA 纯红 [0,0,255,255] 或纯绿 [0,255,0,255]，绝不落入均色黄）
+    for y in 2..6u32 {
+        for x in 2..6u32 {
+            let p = rb.pixel_4(x, y).expect("pix");
+            let is_pure_red = p[2] > 240 && p[1] < 15 && p[0] < 15 && p[3] == 255;
+            let is_pure_green = p[1] > 240 && p[2] < 15 && p[0] < 15 && p[3] == 255;
+            assert!(
+                is_pure_red || is_pure_green,
+                "minified pixelated image at ({x},{y}) must sample crisp mip 0, got BGRA {p:?}"
+            );
+        }
+    }
+
+    // 2. 右侧 `image-rendering: auto`（三线性）4×4 缩小盒必须采样降采样 mip 链产出 BGRA 均色黄 (0, ≈128, ≈128, 255)
+    for y in 3..5u32 {
+        for x in 17..19u32 {
+            let p = rb.pixel_4(x, y).expect("tri");
+            assert!(
+                p[0] < 10
+                    && (i32::from(p[1]) - 128).abs() <= 8
+                    && (i32::from(p[2]) - 128).abs() <= 8
+                    && p[3] == 255,
+                "minified auto/trilinear image at ({x},{y}) must sample averaged mip chain, got BGRA {p:?}"
+            );
+        }
+    }
+
+    drop(renderer);
+    device.destroy_texture_view(target_view);
+    device.destroy_texture(target_tex);
+    assert_eq!(device.live_resource_counts(), baseline);
+}

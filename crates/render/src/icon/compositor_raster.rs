@@ -12,7 +12,7 @@ use vello_common::kurbo::{Affine, Shape, Stroke};
 use vello_common::peniko::Fill;
 use vello_common::strip::{StripAlphaFillSegment, StripFillSegment, visit_strip_fill_segments};
 use vello_common::strip_generator::{StripGenerator, StripStorage};
-use zenui_asset::{IconCap, IconFlags, IconJoin, decode_q256_u16, icon_bytecode::MAX_MITER_LIMIT};
+use zenui_asset::{IconCap, IconJoin, decode_q256_u16, icon_bytecode::MAX_MITER_LIMIT};
 
 use crate::icon::IconElement;
 use crate::icon::decode::{DecodedIconLayer, decode_icon_layers, to_kurbo_cap, to_kurbo_join};
@@ -827,8 +827,3 @@ pub fn rasterize_compositor_icon_bgra(
         premul_bgra,
     })
 }
-
-#[allow(dead_code)]
-const _: () = {
-    let _ = IconFlags::HAS_MITER;
-};

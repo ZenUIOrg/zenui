@@ -547,6 +547,9 @@ impl RetainedLayout {
             return Ok(0);
         }
 
+        // Phase 1（纯只读解析与校验）：在全部图标与图像均校验通过前不修改任何保留元数据，
+        // 避免某一节点返回 `UnknownIcon` / `UnknownImage` 后污染保留树并导致回退旧注册表时命中旧版本号而渲染脏数据。
+        let mut pending_icon_updates: Vec<(TaffyNodeId, ResolvedIconEntry)> = Vec::new();
         if icons_changed && !self.icon_nodes.is_empty() {
             let mut icon_list: Vec<TaffyNodeId> = self.icon_nodes.iter().copied().collect();
             crate::sort_util::sort_taffy_nodes(&mut icon_list);
@@ -558,20 +561,22 @@ impl RetainedLayout {
                     continue;
                 };
                 let fresh_icon = super::build::resolve_icon(element, env)?;
-                if let Some(meta) = self.meta.get_mut(&tnode)
-                    && meta.icon.as_ref() != Some(&fresh_icon)
+                if self
+                    .meta
+                    .get(&tnode)
+                    .is_some_and(|meta| meta.icon.as_ref() != Some(&fresh_icon))
                 {
-                    meta.icon = Some(fresh_icon);
-                    self.last_style_dirty_nodes.push(tnode);
+                    pending_icon_updates.push((tnode, fresh_icon));
                 }
             }
         }
 
-        let mut styles_resolved = 0u64;
+        let mut in_place_image_updates: Vec<(TaffyNodeId, ResolvedImage)> = Vec::new();
+        let mut fallback_layout_image_updates: Vec<(TaffyNodeId, ResolvedImage)> = Vec::new();
+        let mut layout_dirty_cascade: BTreeSet<zenui_style::cascade::NodeId> = BTreeSet::new();
         if images_changed && !self.image_nodes.is_empty() {
             let mut image_list: Vec<TaffyNodeId> = self.image_nodes.iter().copied().collect();
             crate::sort_util::sort_taffy_nodes(&mut image_list);
-            let mut layout_dirty_cascade: BTreeSet<zenui_style::cascade::NodeId> = BTreeSet::new();
             for tnode in image_list {
                 let Some(key) = self.meta.get(&tnode).and_then(|m| m.snapshot_key) else {
                     continue;
@@ -596,27 +601,46 @@ impl RetainedLayout {
                 if layout_or_placeholder_changed {
                     if let Some(cid) = self.cascade.node_of_key(key) {
                         layout_dirty_cascade.insert(cid);
-                    } else if let Some(meta) = self.meta.get_mut(&tnode) {
-                        meta.image = Some(fresh_image);
-                        self.last_layout_was_full = true;
-                        invalidate(&self.tree, self.root, tnode, invalidated);
+                    } else {
+                        fallback_layout_image_updates.push((tnode, fresh_image));
                     }
-                } else if let Some(meta) = self.meta.get_mut(&tnode) {
-                    meta.image = Some(fresh_image);
-                    self.last_style_dirty_nodes.push(tnode);
+                } else {
+                    in_place_image_updates.push((tnode, fresh_image));
                 }
             }
-            if !layout_dirty_cascade.is_empty() {
-                styles_resolved += self.run_cascade_dirty_worklist(
-                    snapshot,
-                    viewport,
-                    env,
-                    paths,
-                    motion,
-                    cascade_env,
-                    layout_dirty_cascade,
-                    invalidated,
-                )?;
+        }
+
+        // Phase 2（原子提交）：先执行可能返回错误的单源级联布局重算，全部成功后再落地纯绘制就地更新。
+        let mut styles_resolved = 0u64;
+        if !layout_dirty_cascade.is_empty() {
+            styles_resolved += self.run_cascade_dirty_worklist(
+                snapshot,
+                viewport,
+                env,
+                paths,
+                motion,
+                cascade_env,
+                layout_dirty_cascade,
+                invalidated,
+            )?;
+        }
+        for (tnode, fresh_icon) in pending_icon_updates {
+            if let Some(meta) = self.meta.get_mut(&tnode) {
+                meta.icon = Some(fresh_icon);
+                self.last_style_dirty_nodes.push(tnode);
+            }
+        }
+        for (tnode, fresh_image) in in_place_image_updates {
+            if let Some(meta) = self.meta.get_mut(&tnode) {
+                meta.image = Some(fresh_image);
+                self.last_style_dirty_nodes.push(tnode);
+            }
+        }
+        for (tnode, fresh_image) in fallback_layout_image_updates {
+            if let Some(meta) = self.meta.get_mut(&tnode) {
+                meta.image = Some(fresh_image);
+                self.last_layout_was_full = true;
+                invalidate(&self.tree, self.root, tnode, invalidated);
             }
         }
 

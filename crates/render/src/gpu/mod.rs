@@ -246,6 +246,7 @@ impl GpuRenderer {
     /// 调整目标尺寸或格式；格式不变时复用已有的渲染管线与离屏纹理池，
     /// 仅在格式变更时释放受格式影响的管线对象（惰性等待下次实际需要再重建）。
     pub fn resize(&mut self, config: RenderTargetConfig) {
+        self.images.clear_ephemeral_mip_resources();
         if let Some(nv) = self.native_vector.as_mut() {
             // 任何格式或尺寸变更前先释放引用外部滤镜视图的临时绑定组。
             nv.clear_frame_ephemeral_bgs();
@@ -970,14 +971,19 @@ impl GpuRenderer {
         target: TextureViewId,
     ) -> Result<PaintStats, RenderError> {
         let mut rec = self.backend.create_command_recorder(Some("zenui render"));
-        let stats = self.render_prepared_with_recorder(scene, paint, target, &mut rec)?;
+        let stats = match self.render_prepared_with_recorder(scene, paint, target, &mut rec) {
+            Ok(stats) => stats,
+            Err(err) => {
+                self.clear_post_ephemeral_bgs();
+                return Err(err);
+            }
+        };
         let cmd = self.backend.finish_recorder(rec);
-        self.backend
-            .submit(cmd)
-            .map_err(|error| RenderError::Render {
-                message: error.to_string(),
-            })?;
+        let submit = self.backend.submit(cmd);
         self.clear_post_ephemeral_bgs();
+        submit.map_err(|error| RenderError::Render {
+            message: error.to_string(),
+        })?;
         Ok(stats)
     }
 

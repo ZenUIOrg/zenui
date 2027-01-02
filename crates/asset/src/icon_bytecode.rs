@@ -738,17 +738,21 @@ mod tests {
         enc.end_layer();
         let bytes = enc.finish();
 
-        // 完整字节码必须成功解码
+        // 完整字节码必须成功解码并收集全部精确操作码边界
         assert!(compute_bounds_q256(&bytes).is_some());
+        let mut op_boundaries = std::collections::BTreeSet::new();
+        let mut full_cur = ByteCursor::new(&bytes);
+        while full_cur.next_op().expect("valid full bytecode").is_some() {
+            op_boundaries.insert(bytes.len() - full_cur.remaining());
+        }
+        assert!(op_boundaries.contains(&bytes.len()));
 
-        // 每一个严格前缀截断都必须在对应操作码上 fail-closed，绝不 panic
+        // 每一个严格前缀截断：落在操作码边界应干净停止，落在半截载荷则必须 fail-closed 返回 Err(())，绝不 panic
         for prefix_len in 1..bytes.len() {
             let mut cur = ByteCursor::new(&bytes[..prefix_len]);
             let mut errored = false;
-            while let Ok(Some(_)) = cur.next_op() {}
-            let mut cur2 = ByteCursor::new(&bytes[..prefix_len]);
             loop {
-                match cur2.next_op() {
+                match cur.next_op() {
                     Ok(Some(_)) => {}
                     Ok(None) => break,
                     Err(_) => {
@@ -757,8 +761,11 @@ mod tests {
                     }
                 }
             }
-            // 要么恰好落在操作码边界，要么必定返回 Err(())
-            let _ = errored;
+            assert_eq!(
+                errored,
+                !op_boundaries.contains(&prefix_len),
+                "prefix len {prefix_len} fail-closed mismatch (boundaries={op_boundaries:?})"
+            );
         }
 
         // 显式验证未知操作码、非法枚举与半截载荷必定返回 Err(())

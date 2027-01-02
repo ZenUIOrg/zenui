@@ -126,8 +126,9 @@ fn fs_image(in: ImageVsOut) -> @location(0) vec4<f32> {
     let raw_uv = mix(in.uv_rect.xy, in.uv_rect.zw, o_uv);
     let clamped_uv = clamp(raw_uv, in.uv_clamp.xy, in.uv_clamp.zw);
 
-    // 三条采样均位于一致控制流内，满足 WGSL 隐式导数一致性校验；`source_crop` 模式固定取 mip 0 杜绝邻域渗色。
-    let s_near = textureSample(t_image, s_nearest, clamped_uv);
+    // 三条采样均位于一致控制流内，满足 WGSL 隐式导数一致性校验；
+    // `Nearest`（`pixelated`/`crisp-edges`）与 `source_crop`（`LinearMip0`）固定取 mip 0，避免采样降采样均色 mip 或邻域渗色。
+    let s_near = textureSampleLevel(t_image, s_nearest, clamped_uv, 0.0);
     let s_lin0 = textureSampleLevel(t_image, s_linear, clamped_uv, 0.0);
     let s_tri = textureSample(t_image, s_trilinear, clamped_uv);
     let texel = select(

@@ -824,4 +824,318 @@ fn versioned_icon_and_image_registries_patch_across_refresh_and_delta_paths() {
         img4.image().expect("placed4").handle(),
         Some(img_32.handle())
     );
+
+    // 4. Entrypoint 3 (`try_apply_fast_diff` topology change): 插入新兄弟节点 + 同时替换图标注册表不得丢弃！
+    let snap3 = snapshot(
+        3,
+        vec![view(vec![
+            icon(
+                2,
+                Some("brand"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            element(
+                3,
+                "image",
+                vec![name_attr("hero")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                4,
+                "view",
+                vec![SnapshotAttr::new(
+                    "data-probe",
+                    SnapshotValue::static_text("touched"),
+                )],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                5,
+                "view",
+                Vec::new(),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+        ])],
+    );
+    let delta23 = PresentationDelta::from_build(
+        2,
+        3,
+        vec![node(1).presentation_key()],
+        vec![node(5).presentation_key()],
+        Vec::new(),
+        Vec::new(),
+        vec![node(1).presentation_key()],
+        false,
+        false,
+        false,
+    );
+    let mark_c = IconShape::from_svg_path("M4 4L20 20").expect("mark c");
+    let env5 = env4
+        .clone()
+        .with_icons(IconRegistry::new().with("brand", mark_c.clone()));
+    let s5 = Scene::build_cached_with_delta(
+        &snap3,
+        Some(&delta23),
+        viewport(),
+        &env5,
+        &paths,
+        &mut cache,
+    )
+    .expect("s5");
+    assert_eq!(s5.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        scene_icon(&s5, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_c.clone()),
+        "topology fast-diff must refresh icons_version"
+    );
+
+    // 5. Entrypoint 4 (`try_apply_with_index`): 全局 `reduced_motion` 变化 + 非拓扑 delta 触发索引兜底路径，同时替换图标与图像注册表！
+    let snap4 = snapshot(
+        4,
+        vec![view(vec![
+            icon(
+                2,
+                Some("brand"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            element(
+                3,
+                "image",
+                vec![name_attr("hero")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                4,
+                "view",
+                vec![SnapshotAttr::new(
+                    "data-probe",
+                    SnapshotValue::static_text("touched-2"),
+                )],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                5,
+                "view",
+                Vec::new(),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+        ])],
+    );
+    let delta34 = PresentationDelta::from_build(
+        3,
+        4,
+        vec![node(4).presentation_key()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        false,
+        false,
+        false,
+    );
+    let env6 = env5
+        .clone()
+        .with_reduced_motion(true)
+        .with_icons(IconRegistry::new().with("brand", mark_b.clone()))
+        .with_images(ImageRegistry::new().with("hero", img_16_a.clone()));
+    let s6 = Scene::build_cached_with_delta(
+        &snap4,
+        Some(&delta34),
+        viewport(),
+        &env6,
+        &paths,
+        &mut cache,
+    )
+    .expect("s6");
+    assert_eq!(s6.layout_stats().full_rebuilds(), 0);
+    assert_eq!(
+        scene_icon(&s6, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_b),
+        "index fallback path must refresh icons_version"
+    );
+    assert_eq!(
+        s6.node(node(3)).expect("img6").rect().width,
+        16.0,
+        "index fallback path must refresh resized images_version"
+    );
+}
+
+#[test]
+fn refresh_registry_nodes_is_atomic_when_a_later_node_fails_resolution() {
+    use zenui_render::{ImageAsset, ImageInfo, ImageRegistry};
+
+    let mark_a = IconShape::from_svg_path("M4 12h16").expect("mark a");
+    let mark_b = IconShape::from_svg_path("M12 4v16").expect("mark b");
+    let img_a = ImageAsset::from_pixels(
+        ImageInfo::new(16, 16).expect("info"),
+        [255, 0, 0, 255].repeat(16 * 16),
+    )
+    .expect("img a");
+    let img_b = ImageAsset::from_pixels(
+        ImageInfo::new(16, 16).expect("info"),
+        [0, 255, 0, 255].repeat(16 * 16),
+    )
+    .expect("img b");
+
+    let snap = snapshot(
+        1,
+        vec![view(vec![
+            icon(
+                2,
+                Some("first"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            icon(
+                3,
+                Some("second"),
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+            ),
+            element(
+                4,
+                "image",
+                vec![name_attr("img-first")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+            element(
+                5,
+                "image",
+                vec![name_attr("img-second")],
+                StyleSet::EMPTY,
+                SnapshotSemantics::default(),
+                Vec::new(),
+            ),
+        ])],
+    );
+
+    let env_ok = SceneEnv::default()
+        .with_icons(
+            IconRegistry::new()
+                .with("first", mark_a.clone())
+                .with("second", mark_a.clone()),
+        )
+        .with_images(
+            ImageRegistry::new()
+                .with("img-first", img_a.clone())
+                .with("img-second", img_a.clone()),
+        );
+    let paths = InteractionPaths::default();
+    let mut cache = SceneCache::new();
+    let s0 = Scene::build_cached(&snap, viewport(), &env_ok, &paths, &mut cache).expect("s0");
+    assert_eq!(
+        scene_icon(&s0, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_a.clone())
+    );
+    assert_eq!(
+        s0.node(node(4)).unwrap().image().unwrap().handle(),
+        Some(img_a.handle())
+    );
+
+    // 图标注册表半失败：first 替换为 mark_b，但 second 缺失 -> 必须返回 Err 且不得污染 first！
+    let env_bad_icon = env_ok
+        .clone()
+        .with_icons(IconRegistry::new().with("first", mark_b));
+    assert!(matches!(
+        Scene::build_cached(&snap, viewport(), &env_bad_icon, &paths, &mut cache),
+        Err(SceneError::UnknownIcon { .. })
+    ));
+    // 回退到原 env_ok（版本号与缓存中记录的一致）：first 必须仍为 mark_a，绝不残留脏 mark_b！
+    let s_rec_icon =
+        Scene::build_cached(&snap, viewport(), &env_ok, &paths, &mut cache).expect("recover icon");
+    assert_eq!(
+        scene_icon(&s_rec_icon, 2).glyph(),
+        &ResolvedIconGlyph::from(mark_a),
+        "failed icon registry refresh must not poison retained meta for earlier nodes"
+    );
+
+    // 图像注册表半失败：img-first 替换为 img_b，但 img-second 缺失 -> 必须返回 Err 且不得污染 img-first！
+    let env_bad_img = env_ok
+        .clone()
+        .with_images(ImageRegistry::new().with("img-first", img_b));
+    assert!(matches!(
+        Scene::build_cached(&snap, viewport(), &env_bad_img, &paths, &mut cache),
+        Err(SceneError::UnknownImage { .. })
+    ));
+    let s_rec_img =
+        Scene::build_cached(&snap, viewport(), &env_ok, &paths, &mut cache).expect("recover image");
+    assert_eq!(
+        s_rec_img.node(node(4)).unwrap().image().unwrap().handle(),
+        Some(img_a.handle()),
+        "failed image registry refresh must not poison retained meta for earlier nodes"
+    );
+}
+
+#[test]
+fn incremental_emit_matches_full_emit_own_transform_identity_for_rtl_rotate_zero_icon() {
+    use zenui::prelude::*;
+    use zenui_style::Direction;
+
+    let mut rt = Runtime::new();
+    rt.mount(|| {
+        view! {
+            <view class="p-4">
+                <icon
+                    glyph={zenui_icons_lucide::ARROW_RIGHT}
+                    label="rtl-rot0"
+                    class="size-6 origin-top-left rotate-0 text-black hover:text-red-500"
+                />
+            </view>
+        }
+    })
+    .expect("mount");
+    let snap = rt.presentation().expect("snapshot");
+    let icon_id = snap.find_label("rtl-rot0").expect("rtl-rot0").id();
+    let vp = Viewport::new(200.0, 120.0, 1.0).expect("vp");
+    let rtl_env = SceneEnv::default().with_direction(Direction::Rtl);
+
+    // Frame 0（全量发射）
+    let mut cache = SceneCache::new();
+    let s0 = Scene::build_cached(
+        &snap,
+        vp,
+        &rtl_env,
+        &InteractionPaths::default(),
+        &mut cache,
+    )
+    .expect("s0");
+    assert!(!s0.is_incremental_patch());
+
+    // Frame 1（hover 颜色变化，命中 Tier-1A 增量发射）
+    let hover_env = rtl_env.clone().with_hovered(Some(icon_id));
+    let hover_paths = InteractionPaths::new(vec![icon_id], Vec::new(), Vec::new(), 1);
+    let s1 = Scene::build_cached(&snap, vp, &hover_env, &hover_paths, &mut cache).expect("s1");
+    assert!(
+        s1.is_incremental_patch(),
+        "hover color change on rotate-0 icon must take incremental emit fast path"
+    );
+
+    // Frame 1 的全量发射参考对照：两条路径产出的 IconElement（含 own_transform_identity）必须 100% 一致！
+    let s1_full = Scene::build_with(&snap, vp, &hover_env, &hover_paths).expect("s1_full");
+    let inc_icon = s1.node(icon_id).expect("inc").icon().expect("inc icon");
+    let full_icon = s1_full
+        .node(icon_id)
+        .expect("full")
+        .icon()
+        .expect("full icon");
+    assert_eq!(
+        inc_icon, full_icon,
+        "incremental emit IconElement (including own_transform_identity) must match full emit bit-for-bit"
+    );
 }

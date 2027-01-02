@@ -406,3 +406,134 @@ fn scroll_offsets_translate_the_content_box() {
     );
     assert_ne!(shifted, icon);
 }
+
+#[test]
+fn compositor_raster_lane2_color_rgba8_and_group_opacity_algebra() {
+    use crate::icon::compositor_raster::{
+        IconPaintPlan, rasterize_compositor_icon_bgra, resolve_icon_layers_and_ops,
+    };
+    use crate::palette::RenderPalette;
+    use crate::scene::{CompositorSpriteSpec, ResolvedStyle, TintBackdrop};
+    use std::sync::Arc;
+    use zenui_asset::{
+        IconBytecodeEncoder, IconCap, IconGlyph, IconGlyphData, IconJoin, IconLayerPaint,
+        compute_bounds_q256, compute_icon_content_hash,
+    };
+
+    // 构造双层彩色图标：完整实心红底 [255,0,0,255] + 中心半透明蓝块 [0,0,255,128]。
+    let mut enc = IconBytecodeEncoder::new();
+    enc.begin_layer(IconLayerPaint {
+        fill: true,
+        stroke: false,
+        even_odd: false,
+        fill_rgba: Some([255, 0, 0, 255]),
+        stroke_rgba: None,
+        fill_opacity: 255,
+        stroke_opacity: 255,
+        stroke_width_q256: None,
+        cap: IconCap::Round,
+        join: IconJoin::Round,
+        miter_limit_q256: zenui_asset::MAX_MITER_LIMIT_Q256,
+    });
+    enc.move_to(0, 0);
+    enc.line_to(0, 0, 24 * 256, 0);
+    enc.line_to(24 * 256, 0, 24 * 256, 24 * 256);
+    enc.line_to(24 * 256, 24 * 256, 0, 24 * 256);
+    enc.close();
+    enc.end_layer();
+    enc.begin_layer(IconLayerPaint {
+        fill: true,
+        stroke: false,
+        even_odd: false,
+        fill_rgba: Some([0, 0, 255, 128]),
+        stroke_rgba: None,
+        fill_opacity: 255,
+        stroke_opacity: 255,
+        stroke_width_q256: None,
+        cap: IconCap::Round,
+        join: IconJoin::Round,
+        miter_limit_q256: zenui_asset::MAX_MITER_LIMIT_Q256,
+    });
+    enc.move_to(6 * 256, 6 * 256);
+    enc.line_to(6 * 256, 6 * 256, 18 * 256, 6 * 256);
+    enc.line_to(18 * 256, 6 * 256, 18 * 256, 18 * 256);
+    enc.line_to(18 * 256, 18 * 256, 6 * 256, 18 * 256);
+    enc.close();
+    enc.end_layer();
+    let bc = enc.finish();
+    let bounds = compute_bounds_q256(&bc).expect("bounds");
+    let flags = IconFlags::HAS_FILL
+        .union(IconFlags::MULTICOLOR)
+        .union(IconFlags::DUOTONE)
+        .union(IconFlags::MULTI_OP);
+    let data = Box::leak(Box::new(IconGlyphData {
+        content_hash: compute_icon_content_hash(&bc, None, 6144, 6144, 0, flags, bounds),
+        bytecode: Box::leak(bc.into_boxed_slice()),
+        name: None,
+        viewbox_w_q256: 6144,
+        viewbox_h_q256: 6144,
+        default_stroke_q256: 0,
+        flags,
+        bounds_q256: bounds,
+    }));
+    let glyph = IconGlyph::new(data);
+    let icon = IconElement::new(
+        ResolvedIconGlyph::Static(glyph),
+        Rect::new(0.0, 0.0, 24.0, 24.0),
+        0.0,
+        false,
+        false,
+    );
+    let palette =
+        RenderPalette::from_theme(&zenui_style::theme::Theme::light()).expect("light palette");
+    let (_, plan) = resolve_icon_layers_and_ops(&icon, ResolvedStyle::initial(), None, palette);
+    let IconPaintPlan::ColorRgba8 { ops } = plan else {
+        panic!("multicolor duotone icon must select Lane 2 ColorRgba8, got {plan:?}");
+    };
+    let ops: Arc<[_]> = ops.into();
+
+    // 1. 无隔离不透明度组：中心像素应为 SrcOver([0,0,255,128], [255,0,0,255]) -> RGBA ≈ (127, 0, 128, 255) -> BGRA ≈ (128, 0, 127, 255)。
+    let plain = rasterize_compositor_icon_bgra(&CompositorSpriteSpec {
+        icon: icon.clone(),
+        ops: Arc::clone(&ops),
+        mono_effective_tint_srgb: None,
+        tint_backdrop: TintBackdrop::None,
+        group_alpha: 1.0,
+        auto_mirror: false,
+        dpi_scale: 1.0,
+    })
+    .expect("plain lane2 sprite");
+    let pw = usize::from(plain.width) + 2;
+    let cx = pw / 2;
+    let cy = (usize::from(plain.height) + 2) / 2;
+    let off = (cy * pw + cx) * 4;
+    let p_bgra = &plain.premul_bgra[off..off + 4];
+    assert!(
+        p_bgra[0].abs_diff(128) <= 2
+            && p_bgra[1] == 0
+            && p_bgra[2].abs_diff(127) <= 2
+            && p_bgra[3] == 255,
+        "lane2 plain center BGRA mismatch: {p_bgra:?}"
+    );
+
+    // 2. 隔离不透明度组 `group_alpha = 0.5` + 纯绿底衬 `P = [0, 200, 0, 255]`：
+    //    `C_eff = 0.5 * (127, 0, 128) + 0.5 * (0, 200, 0) = (64, 100, 64)` -> BGRA ≈ (64, 100, 64, 255)。
+    let grouped = rasterize_compositor_icon_bgra(&CompositorSpriteSpec {
+        icon,
+        ops,
+        mono_effective_tint_srgb: None,
+        tint_backdrop: TintBackdrop::OpaqueElement([0, 200, 0, 255]),
+        group_alpha: 0.5,
+        auto_mirror: false,
+        dpi_scale: 1.0,
+    })
+    .expect("grouped lane2 sprite");
+    let g_bgra = &grouped.premul_bgra[off..off + 4];
+    assert!(
+        g_bgra[0].abs_diff(64) <= 2
+            && g_bgra[1].abs_diff(100) <= 2
+            && g_bgra[2].abs_diff(64) <= 2
+            && g_bgra[3] == 255,
+        "lane2 group-opacity center BGRA mismatch: {g_bgra:?}"
+    );
+}

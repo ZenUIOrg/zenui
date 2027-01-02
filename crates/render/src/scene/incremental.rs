@@ -240,6 +240,8 @@ pub(super) struct NodeEmitRecord {
     pub(super) cascade_transform: Option<CascadeTransform>,
     pub(super) target_transform: zenui_style::PaintTransform,
     pub(super) target_cascade_transform: Option<CascadeTransform>,
+    pub(super) target_own_local: PaintMatrix,
+    pub(super) parent_transform_animating: bool,
     pub(super) target_paint_visuals: Option<Arc<PaintVisuals>>,
     pub(super) paint_visuals: Option<Arc<PaintVisuals>>,
 }
@@ -278,6 +280,8 @@ impl NodeEmitRecord {
         cascade_transform: Option<CascadeTransform>,
         target_transform: zenui_style::PaintTransform,
         target_cascade_transform: Option<CascadeTransform>,
+        target_own_local: PaintMatrix,
+        parent_transform_animating: bool,
         target_paint_visuals: Option<Arc<PaintVisuals>>,
         paint_visuals: Option<Arc<PaintVisuals>>,
     ) -> Self {
@@ -317,6 +321,8 @@ impl NodeEmitRecord {
             cascade_transform,
             target_transform,
             target_cascade_transform,
+            target_own_local,
+            parent_transform_animating,
             target_paint_visuals,
             paint_visuals,
         }
@@ -677,14 +683,18 @@ pub(super) fn try_incremental_emit(
             return None;
         };
 
+        // 仅在变换更新或含图标元素时求值与全量发射同源的自身局部 2D 矩阵，确保 `own_transform_identity` 与 `animated_scale` 零分叉。
+        let computed_own_local = (transform_changed || meta.icon.is_some()).then(|| {
+            let local_origin =
+                compute_transform_origin(rec.transform_ref_box, meta.paint_visuals.as_deref());
+            SampledTransform::from_pair(resolved.transform(), meta.cascade_transform.clone())
+                .to_matrix(rec.transform_ref_box, local_origin)
+        });
+
         // Tier 1C：严格叶节点纯 2D 变换（例如 `animate-spin` 旋转图标）就地重算世界矩阵与包围盒。
         let transform_update = if transform_changed {
             let own_tid = rec.own_transform_node?;
-            let local_origin =
-                compute_transform_origin(rec.transform_ref_box, meta.paint_visuals.as_deref());
-            let own_local =
-                SampledTransform::from_pair(resolved.transform(), meta.cascade_transform.clone())
-                    .to_matrix(rec.transform_ref_box, local_origin);
+            let own_local = computed_own_local.expect("computed when transform_changed");
             let new_local_mat =
                 PaintMatrix::translate(rec.pos_in_parent.x, rec.pos_in_parent.y).then(own_local);
             let parent_world = base_pt
@@ -750,16 +760,13 @@ pub(super) fn try_incremental_emit(
         let stroke_width_explicit = meta
             .written_explicit
             .contains(zenui_style::cascade::StandardProperty::StrokeWidth);
-        let own_transform_identity =
-            resolved.transform().is_identity() && meta.cascade_transform.is_none();
+        let own_local = computed_own_local.unwrap_or(PaintMatrix::IDENTITY);
+        let own_transform_identity = own_local.is_identity();
         let transform_origin_default_center = meta
             .paint_visuals
             .as_deref()
             .is_none_or(|v| v.transform_origin.is_none());
-        let animated_scale = meta.cascade_transform != meta.target_cascade_transform
-            || meta
-                .target_resolved
-                .is_some_and(|t| t.transform() != resolved.transform());
+        let animated_scale = own_local != rec.target_own_local || rec.parent_transform_animating;
         let new_local_icon = css_visible
             .then_some(meta.icon.as_ref())
             .flatten()

@@ -2187,48 +2187,48 @@ fragment fs_sparse_strip_imageOutput fs_sparse_strip_image(
     metal::float2 clamp_min = metal::float2(as_type<float>(v2_4.x), as_type<float>(v2_4.y));
     metal::float2 clamp_max = metal::float2(as_type<float>(v2_4.z), as_type<float>(v2_4.w));
     metal::float2 uv = metal::clamp(_e24, clamp_min, clamp_max);
-    metal::float4 s_near = t_brush_image.sample(s_brush_nearest, uv);
+    metal::float4 s_near = t_brush_image.sample(s_brush_nearest, uv, metal::level(0.0));
     metal::float4 s_lin0_ = t_brush_image.sample(s_brush_linear, uv, metal::level(0.0));
     metal::float4 s_tri = t_brush_image.sample(s_brush_trilinear, uv);
     bool use_linear = (v1_7.w & 1u) != 0u;
     bool use_trilinear = (v1_7.w & 16u) != 0u;
     metal::float4 texel = use_linear ? (use_trilinear ? s_tri : s_lin0_) : s_near;
-    float _e58 = ss_eval_strip_and_clip_cov(in_1, u_vp, t_clip_mask, ss_alphas, ss_clip_slots, _buffer_sizes);
-    if (_e58 <= 0.0) {
+    float _e59 = ss_eval_strip_and_clip_cov(in_1, u_vp, t_clip_mask, ss_alphas, ss_clip_slots, _buffer_sizes);
+    if (_e59 <= 0.0) {
         metal::discard_fragment();
     }
     uint alpha_mode = (v1_7.w >> 1u) & 3u;
-    bool _e66 = target_is_linear_fp16_(u_vp);
-    if (_e66) {
+    bool _e67 = target_is_linear_fp16_(u_vp);
+    if (_e67) {
         local = ((v1_7.w >> 3u) & 1u) != 0u;
     } else {
         local = false;
     }
     bool decode_srgb = local;
     if (alpha_mode == 0u) {
-        metal::float4 _e81 = premul_srgb_to_linear(texel);
-        pm = decode_srgb ? _e81 : texel;
+        metal::float4 _e82 = premul_srgb_to_linear(texel);
+        pm = decode_srgb ? _e82 : texel;
     } else {
         if (alpha_mode == 1u) {
-            metal::float3 _e87 = srgb_to_linear_vec3_(texel.xyz);
-            metal::float3 rgb_1 = decode_srgb ? _e87 : texel.xyz;
+            metal::float3 _e88 = srgb_to_linear_vec3_(texel.xyz);
+            metal::float3 rgb_1 = decode_srgb ? _e88 : texel.xyz;
             pm = metal::float4(rgb_1 * texel.w, texel.w);
         } else {
-            metal::float3 _e95 = srgb_to_linear_vec3_(texel.xyz);
-            metal::float3 rgb_2 = decode_srgb ? _e95 : texel.xyz;
+            metal::float3 _e96 = srgb_to_linear_vec3_(texel.xyz);
+            metal::float3 rgb_2 = decode_srgb ? _e96 : texel.xyz;
             pm = metal::float4(rgb_2, 1.0);
         }
     }
     float opacity = as_type<float>(v1_7.z);
-    metal::float4 _e101 = pm;
-    metal::float4 out_pm = _e101 * (opacity * _e58);
+    metal::float4 _e102 = pm;
+    metal::float4 out_pm = _e102 * (opacity * _e59);
     if (out_pm.w <= 0.0) {
         local_1 = metal::max(out_pm.x, metal::max(out_pm.y, out_pm.z)) <= 0.0;
     } else {
         local_1 = false;
     }
-    bool _e117 = local_1;
-    if (_e117) {
+    bool _e118 = local_1;
+    if (_e118) {
         metal::discard_fragment();
     }
     return fs_sparse_strip_imageOutput { out_pm };

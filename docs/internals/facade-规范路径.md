@@ -37,7 +37,7 @@ facade 只有十类入口。除 `prelude` 是便利汇总外，每个公开类�
 
 `view!`、`component`、`css!`、`recipe!`、`icon_svg!` 与 `icon_file!` 默认只生成 facade 路径：
 
-- `::zenui::asset::*`：`icon_svg!` 与 `icon_file!` 在编译期解析 SVG 矢量图标为 Q8.8 字节码与右值提升的 `IconGlyph` 常量（支持 `root = <path>,` 覆盖默认根路径），宿主机 XML/SVG 解析依赖绝不进入目标二进制。
+- `::zenui::asset::*`：`icon_svg!` 与 `icon_file!` 在编译期解析 SVG 矢量图标为 Q8.8 字节码与右值提升的 `IconGlyph` 常量（支持以分号分隔的 `root = <path>;`、`name = "...";`、`rtl_mirror = true;` 选项前缀），宿主机 XML/SVG 解析依赖绝不进入目标二进制。
 
 - `::zenui::view::*`：元素与属性构造函数、事件载荷、`ClassInput`、`IntoClass`、`PartContext`、`PartRenderer`、`MountPlan`、`MountError`、`StyleMountError`；`class` 属性按静态字面量下沉或动态表达式分别经 `PlanNode::with_caller_sheet` / `in_scope` 或 `PlanNode::with_class_input` 挂到节点；原始 `style="..."` 字面量、前置字面量 `style:<prop>="..."`（生成确定性 `StaticInlineDecls` 类型化静态 IR）与类型化/响应式 `style:*` 均进入 `StyleSet` 的 inline 原点；开放 `data:*` 属性降为 `attr("data-<suffix>", ...)`。intrinsic 上的 `ref={handle}` 降为 `intrinsic_element_with_ref`（直接构造用 `element_with_ref`），PascalCase 组件调用点上的 `ref={handle}`、`aria:*`、`data:*`、`on:*`、`style`/`style:*`、`tab-index`、`access-key` 与连字符 ARIA 关系经 `PartContext::apply_overrides_to` 透传到根元素；关系属性降为 `semantic_relation`，均不生成普通数据属性。
 - `::zenui::style::*`：动态样式值（`Color`、`Length`、`Opacity`）、`token`/`theme` 与 `cascade` 下的 `Sheet`（含 `Sheet::interned_static_sheet`、`Sheet::scope_static_sheet` 及 `runtime-css` 下的 `Sheet::interned_compiled_blob`、`Sheet::scope_compiled_blob`、`Sheet::scope_css`、`Sheet::interned_lowered_class`）、`SheetRef`、`InlineDecl::from_static_decls_cached`、`InlineDecl::parse_css_cached`（及 `runtime-css` 下的 `InlineDecl::from_compiled_blob_cached`）与 `StyleSet`。

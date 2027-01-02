@@ -78,7 +78,7 @@ const fn sha(hex: &[u8; 64]) -> [u8; 32] {
 
 /// 离线 AOT 着色器包整包 SHA-256 摘要（用于磁盘 PSO 缓存联合键）。
 pub const BUNDLE_SHA256: [u8; 32] =
-    sha(b"5df4d5515e92775e3f9f2ac2162ab42dd11328acbb4476c62308d175bb8eab54");
+    sha(b"7a8b8403153126e1b37852ac188f148d7008c1e9db881863f673908c4b375bb2");
 
 /// 离线 AOT 目录登记的生产着色器总数（不受 feature 裁剪影响）。
 pub const TOTAL_CATALOG_SHADERS: usize = 29;
@@ -659,8 +659,8 @@ pub const SDF_CLEAR: AotShaderEntry = AotShaderEntry {
 /// 离线 AOT 着色器 `sdf_image`。
 pub const SDF_IMAGE: AotShaderEntry = AotShaderEntry {
     name: "sdf_image",
-    wgsl_sha256: sha(b"73cb3dca3f1dc2d3b442237e905ea3abdcbf747156fe030a87acc7fdc620e883"),
-    artifact_sha256: sha(b"fa12254bea26c7eda3adbe56b8bec83add0cf129b92a080b542aaac28c3133da"),
+    wgsl_sha256: sha(b"5fe60c6bb771246f3ccbfbb99b9af194470dda74eeabec0a373df42d12268fd7"),
+    artifact_sha256: sha(b"369ea709b51190def2d1c5ca2e20d7dad9ab2c4662c14141b7f93bfefa586dd2"),
     dxil_entries: &[
         AotDxilEntry {
             stage: "vertex",
@@ -676,7 +676,7 @@ pub const SDF_IMAGE: AotShaderEntry = AotShaderEntry {
             hlsl_entry: "fs_image",
             msl_entry: "fs_image",
             dxil: platform_dxil!("../../shaders/aot/dxil/sdf_image.fs_image.dxil"),
-            dxil_sha256: sha(b"1f56933d560d024dc53dd3f60819f5a536da03d49c27b5022a7c6be69e9e5dbd"),
+            dxil_sha256: sha(b"fe2226d4f3ecde6362f52ca9c198f271af06a75f000e84482f32b32529413bcb"),
         },
     ],
     msl: platform_msl!("../../shaders/aot/msl/sdf_image.msl"),
@@ -1045,8 +1045,8 @@ pub const SLUG_TEXT: AotShaderEntry = AotShaderEntry {
 /// 离线 AOT 着色器 `sparse_strips_image`。
 pub const SPARSE_STRIPS_IMAGE: AotShaderEntry = AotShaderEntry {
     name: "sparse_strips_image",
-    wgsl_sha256: sha(b"28046486c078e8802edab83df443451f05ba887e842d1e1f53b7cfb509520ef9"),
-    artifact_sha256: sha(b"86bed7a073096394b81135172b03616b55a1eb0436971c5b1fc30510dac2a2df"),
+    wgsl_sha256: sha(b"401783fd5ed1655b180e45ac70954a24138c43d6ca4b3641731d52ed8b2c891f"),
+    artifact_sha256: sha(b"92e5dc36e741ebd490ced37735a38a41b39cd8165b4d83f9334a6ff0c764db52"),
     dxil_entries: &[
         AotDxilEntry {
             stage: "vertex",
@@ -1064,7 +1064,7 @@ pub const SPARSE_STRIPS_IMAGE: AotShaderEntry = AotShaderEntry {
             dxil: platform_dxil!(
                 "../../shaders/aot/dxil/sparse_strips_image.fs_sparse_strip_image.dxil"
             ),
-            dxil_sha256: sha(b"bf0b4d4db7ec5acfc68ba250eee706b6a54c12b77f451caea35ffce8d1204232"),
+            dxil_sha256: sha(b"eb4cc8d7190ae12b24ba4f357c8a896844a33f81fd5f8bfb128da9da95b704fa"),
         },
     ],
     msl: platform_msl!("../../shaders/aot/msl/sparse_strips_image.msl"),

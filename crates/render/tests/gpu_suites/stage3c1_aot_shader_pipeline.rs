@@ -90,7 +90,7 @@ fn audit_psv0(bytes: &[u8], label: &str) -> (u32, u32) {
 }
 
 #[test]
-fn stage3c1_all_28_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
+fn stage3c1_all_29_aot_shaders_pass_manifest_dxbc_msl_and_spirv_integrity() {
     let expected_shaders = 14
         + usize::from(cfg!(feature = "dashed-borders"))
         + usize::from(cfg!(feature = "shadows")) * 3

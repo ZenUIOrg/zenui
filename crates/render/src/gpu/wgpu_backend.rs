@@ -640,10 +640,9 @@ impl RenderDevice for WgpuDevice {
             .ok_or_else(|| GpuError::InvalidDescriptor {
                 message: format!("unknown texture id {}", texture.raw()),
             })?;
-        let tex_fmt =
-            from_wgpu_format(tex.format()).ok_or_else(|| GpuError::UnsupportedFormat {
-                format: TextureFormat::Rgba8Unorm,
-            })?;
+        let tex_fmt = from_wgpu_format(tex.format()).ok_or(GpuError::UnsupportedFormat {
+            format: TextureFormat::Rgba8Unorm,
+        })?;
         let tex_dim = match tex.dimension() {
             wgpu::TextureDimension::D3 => TextureDimension::D3,
             _ => TextureDimension::D2,

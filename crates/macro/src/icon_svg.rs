@@ -24,6 +24,7 @@ use zenui_asset::{
 use crate::{default_root, scope};
 
 const ARC_TOLERANCE: f64 = 0.05;
+const MAX_ICON_PATH_OPS: usize = 8192;
 
 struct IconMacroInput {
     root: syn::Path,
@@ -121,6 +122,12 @@ pub(crate) fn expand_icon_file(input: TokenStream) -> syn::Result<TokenStream> {
         return Err(syn::Error::new(
             parsed.literal.span(),
             "`icon_file!` expects a non-empty relative SVG file path",
+        ));
+    }
+    if std::path::Path::new(&rel_path).is_absolute() {
+        return Err(syn::Error::new(
+            parsed.literal.span(),
+            "`icon_file!` expects a relative SVG file path, not an absolute path",
         ));
     }
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").map_err(|_| {
@@ -293,6 +300,12 @@ fn compile_svg_document(
         .ok_or_else(|| syn::Error::new(span, "normalized SVG viewBox width out of Q8.8 range"))?;
     let viewbox_h_q256 = encode_q256_u16(norm_h)
         .ok_or_else(|| syn::Error::new(span, "normalized SVG viewBox height out of Q8.8 range"))?;
+    if viewbox_w_q256 == 0 || viewbox_h_q256 == 0 {
+        return Err(syn::Error::new(
+            span,
+            "SVG viewBox aspect ratio is too extreme for Q8.8 representation",
+        ));
+    }
     let root_transform = Affine::scale(norm_scale) * Affine::translate((-vb.x, -vb.y));
 
     let root_style = apply_node_style(InheritedStyle::default(), &root, span)?;
@@ -300,16 +313,23 @@ fn compile_svg_document(
         PaintSpec::None => 0.0,
         _ => (root_style.stroke_width * norm_scale).max(0.0),
     };
-    let default_stroke_q256 = encode_q256_u16(default_stroke)
-        .ok_or_else(|| syn::Error::new(span, "SVG default stroke-width out of Q8.8 range"))?;
+    let default_stroke_q256 = if default_stroke > 0.0 {
+        encode_q256_u16(default_stroke)
+            .ok_or_else(|| syn::Error::new(span, "SVG default stroke-width out of Q8.8 range"))?
+            .max(1)
+    } else {
+        0
+    };
 
     let mut layers: Vec<CompiledLayer> = Vec::new();
+    let mut total_ops = 0_usize;
     collect_svg_children(
         &root,
         root_style,
         root_transform,
-        default_stroke,
+        default_stroke_q256,
         &mut layers,
+        &mut total_ops,
         span,
     )?;
 
@@ -432,6 +452,24 @@ fn apply_node_style(
     node: &roxmltree::Node<'_, '_>,
     span: Span,
 ) -> syn::Result<InheritedStyle> {
+    for unsupported in [
+        "style",
+        "class",
+        "stroke-dasharray",
+        "stroke-dashoffset",
+        "clip-path",
+        "mask",
+        "filter",
+        "display",
+        "visibility",
+    ] {
+        if node.attribute(unsupported).is_some() {
+            return Err(syn::Error::new(
+                span,
+                format!("unsupported SVG attribute `{unsupported}` inside icon"),
+            ));
+        }
+    }
     if let Some(fill) = node.attribute("fill") {
         style.fill = parse_paint_str(fill, span)?;
     }
@@ -486,11 +524,13 @@ fn apply_node_style(
     if let Some(op) = node.attribute("opacity") {
         style.opacity *= parse_svg_number(op, span)?.clamp(0.0, 1.0);
     }
+    // SVG 规范：`fill-opacity` 与 `stroke-opacity` 为继承覆写属性，子节点显式声明直接替换而非相乘；
+    // 只有组级 `opacity` 沿树累积相乘。
     if let Some(op) = node.attribute("fill-opacity") {
-        style.fill_opacity *= parse_svg_number(op, span)?.clamp(0.0, 1.0);
+        style.fill_opacity = parse_svg_number(op, span)?.clamp(0.0, 1.0);
     }
     if let Some(op) = node.attribute("stroke-opacity") {
-        style.stroke_opacity *= parse_svg_number(op, span)?.clamp(0.0, 1.0);
+        style.stroke_opacity = parse_svg_number(op, span)?.clamp(0.0, 1.0);
     }
     Ok(style)
 }
@@ -544,8 +584,9 @@ fn collect_svg_children(
     parent: &roxmltree::Node<'_, '_>,
     inherited: InheritedStyle,
     parent_tf: Affine,
-    default_stroke: f64,
+    default_stroke_q256: u16,
     layers: &mut Vec<CompiledLayer>,
+    total_ops: &mut usize,
     span: Span,
 ) -> syn::Result<()> {
     for child in parent.children().filter(|n| n.is_element()) {
@@ -555,7 +596,15 @@ fn collect_svg_children(
             "g" => {
                 let style = apply_node_style(inherited, &child, span)?;
                 let tf = parent_tf * parse_node_transform(&child, span)?;
-                collect_svg_children(&child, style, tf, default_stroke, layers, span)?;
+                collect_svg_children(
+                    &child,
+                    style,
+                    tf,
+                    default_stroke_q256,
+                    layers,
+                    total_ops,
+                    span,
+                )?;
             }
             "path" | "circle" | "ellipse" | "rect" | "line" | "polyline" | "polygon" => {
                 let style = apply_node_style(inherited, &child, span)?;
@@ -569,25 +618,40 @@ fn collect_svg_children(
                 if !has_fill && !has_stroke {
                     continue;
                 }
-                let raw_els = element_to_path_elements(&child, tag, span)?;
+                let coeff = tf.as_coeffs();
+                let sx = coeff[0].hypot(coeff[1]);
+                let sy = coeff[2].hypot(coeff[3]);
+                let max_linear_scale = sx.max(sy).max(1e-6);
+                let arc_tol = (ARC_TOLERANCE / max_linear_scale).clamp(1e-6, 1e6);
+                let chord_eps = (1e-6 / max_linear_scale).clamp(1e-12, 1e-4);
+                let remaining_ops = MAX_ICON_PATH_OPS.saturating_sub(*total_ops);
+                let raw_els =
+                    element_to_path_elements(&child, tag, arc_tol, chord_eps, remaining_ops, span)?;
                 let ops = transform_and_quantize_path(&raw_els, tf, has_stroke, span)?;
                 if ops.is_empty() {
                     continue;
                 }
+                *total_ops = total_ops.saturating_add(ops.len());
+                if *total_ops > MAX_ICON_PATH_OPS {
+                    return Err(syn::Error::new(
+                        span,
+                        format!("SVG icon exceeds maximum path op budget ({MAX_ICON_PATH_OPS})"),
+                    ));
+                }
 
-                let coeff = tf.as_coeffs();
-                let sx = coeff[0].hypot(coeff[1]);
-                let sy = coeff[2].hypot(coeff[3]);
                 let stroke_scale = (sx * sy).sqrt();
                 let scaled_stroke = (style.stroke_width * stroke_scale).max(0.0);
-                let stroke_width_q256 =
-                    if has_stroke && (scaled_stroke - default_stroke).abs() > 1e-3 {
-                        Some(encode_q256_u16(scaled_stroke).ok_or_else(|| {
+                // 避免极细正描边量化为 `0` 后与 `SetStrokeWidth(0)`（继承默认描边）哨兵碰撞。
+                let stroke_width_q256 = if has_stroke {
+                    let q = encode_q256_u16(scaled_stroke)
+                        .ok_or_else(|| {
                             syn::Error::new(span, "transformed SVG stroke-width out of Q8.8 range")
-                        })?)
-                    } else {
-                        None
-                    };
+                        })?
+                        .max(1);
+                    (q != default_stroke_q256).then_some(q)
+                } else {
+                    None
+                };
 
                 let fill_rgba = match style.fill {
                     PaintSpec::Fixed(c) if has_fill => Some(c),
@@ -624,8 +688,15 @@ fn collect_svg_children(
                     miter_limit_q256: miter_q256,
                 };
 
-                // 连续图层若绘制状态完全一致，合并进同一图层减少字节码体积。
-                if let Some(last) = layers.last_mut()
+                // 仅当连续图层均为不透明纯描边且绘制状态完全一致时合并以压缩字节码；
+                // 含填充、半透明或描边+填充的元素必须保留独立图层，防止破坏 evenodd 奇偶规则、
+                // 反向绕数抵消、半透明叠色（如 0.5 叠 0.5 = 0.75）及画家序。
+                let can_coalesce_opaque_stroke = !paint.fill
+                    && paint.stroke
+                    && paint.stroke_opacity == 255
+                    && paint.stroke_rgba.is_none_or(|c| c[3] == 255);
+                if can_coalesce_opaque_stroke
+                    && let Some(last) = layers.last_mut()
                     && last.paint == paint
                 {
                     last.ops.extend(ops);
@@ -655,6 +726,9 @@ fn collect_svg_children(
 fn element_to_path_elements(
     node: &roxmltree::Node<'_, '_>,
     tag: &str,
+    arc_tol: f64,
+    chord_eps: f64,
+    max_ops: usize,
     span: Span,
 ) -> syn::Result<Vec<PathEl>> {
     match tag {
@@ -662,7 +736,7 @@ fn element_to_path_elements(
             let d = node
                 .attribute("d")
                 .ok_or_else(|| syn::Error::new(span, "`<path>` missing `d` attribute"))?;
-            parse_d_to_path_els(d, span)
+            parse_d_to_path_els(d, arc_tol, chord_eps, max_ops, span)
         }
         "line" => {
             let x1 = parse_opt_num(node, "x1", 0.0, span)?;
@@ -751,7 +825,7 @@ fn element_to_path_elements(
                     rx,
                     -ry
                 );
-                parse_d_to_path_els(&d, span)
+                parse_d_to_path_els(&d, arc_tol, chord_eps, max_ops, span)
             }
         }
         "polyline" | "polygon" => {
@@ -818,7 +892,13 @@ fn ellipse_to_path_els(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<PathEl> {
     ]
 }
 
-fn parse_d_to_path_els(d: &str, span: Span) -> syn::Result<Vec<PathEl>> {
+fn parse_d_to_path_els(
+    d: &str,
+    arc_tol: f64,
+    chord_eps: f64,
+    max_ops: usize,
+    span: Span,
+) -> syn::Result<Vec<PathEl>> {
     let mut out = Vec::new();
     let mut cur = Point::ZERO;
     let mut subpath_start = Point::ZERO;
@@ -954,7 +1034,7 @@ fn parse_d_to_path_els(d: &str, span: Span) -> syn::Result<Vec<PathEl>> {
                 } else {
                     Point::new(cur.x + x, cur.y + y)
                 };
-                if (to - cur).hypot() > 1e-9 {
+                if (to - cur).hypot() > chord_eps {
                     let svg_arc = SvgArc {
                         from: cur,
                         to,
@@ -964,8 +1044,16 @@ fn parse_d_to_path_els(d: &str, span: Span) -> syn::Result<Vec<PathEl>> {
                         sweep,
                     };
                     if let Some(kurbo_arc) = KurboArc::from_svg_arc(&svg_arc) {
-                        for el in kurbo_arc.append_iter(ARC_TOLERANCE) {
+                        for el in kurbo_arc.append_iter(arc_tol) {
                             out.push(el);
+                            if out.len() > max_ops {
+                                return Err(syn::Error::new(
+                                    span,
+                                    format!(
+                                        "SVG icon exceeds maximum path op budget ({MAX_ICON_PATH_OPS})"
+                                    ),
+                                ));
+                            }
                         }
                     } else {
                         out.push(PathEl::LineTo(to));
@@ -1010,6 +1098,8 @@ fn transform_and_quantize_path(
     let mut ops = Vec::with_capacity(els.len());
     let mut cur_pt = Point::ZERO;
     let mut cur_q = (0_i16, 0_i16);
+    let mut sub_pt = Point::ZERO;
+    let mut sub_q = (0_i16, 0_i16);
     for &el in els {
         match el {
             PathEl::MoveTo(p) => {
@@ -1018,6 +1108,8 @@ fn transform_and_quantize_path(
                 ops.push(PathOp::MoveTo(qp.0, qp.1));
                 cur_pt = tp;
                 cur_q = qp;
+                sub_pt = tp;
+                sub_q = qp;
             }
             PathEl::LineTo(p) => {
                 let tp = tf * p;
@@ -1065,6 +1157,8 @@ fn transform_and_quantize_path(
             }
             PathEl::ClosePath => {
                 ops.push(PathOp::Close);
+                cur_pt = sub_pt;
+                cur_q = sub_q;
             }
         }
     }
@@ -1151,5 +1245,162 @@ mod tests {
             Span::call_site(),
         );
         assert!(err2.is_err());
+
+        for bad in [
+            r#"<svg viewBox="0 0 24 24"><path style="fill:red" d="M0 0h10" /></svg>"#,
+            r#"<svg viewBox="0 0 24 24"><path stroke-dasharray="2 2" d="M0 0h10" /></svg>"#,
+            r#"<svg viewBox="0 0 20000 1"><rect width="20000" height="1" /></svg>"#,
+        ] {
+            assert!(
+                compile_svg_document(bad, None, false, Span::call_site()).is_err(),
+                "must fail closed for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_separate_layers_for_filled_translucent_and_fill_stroke_elements() {
+        use zenui_asset::{ByteCursor, DecodedIconOp};
+
+        let count_layers = |bytecode: &[u8]| -> usize {
+            let mut cur = ByteCursor::new(bytecode);
+            let mut n = 0;
+            while let Ok(Some(op)) = cur.next_op() {
+                if matches!(op, DecodedIconOp::BeginLayer(_)) {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        // 1. 两个重叠 evenodd 矩形不得合并为单一图层（否则会挖空中间区域）
+        let evenodd_svg = r#"<svg viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd">
+            <rect x="2" y="2" width="20" height="20" />
+            <rect x="6" y="6" width="12" height="12" />
+        </svg>"#;
+        let eo = compile_svg_document(evenodd_svg, None, false, Span::call_site()).expect("eo");
+        assert_eq!(count_layers(&eo.bytecode), 2);
+        assert!(eo.flags.contains(IconFlags::MULTI_OP));
+
+        // 2. 两个重叠半透明填充元素不得合并（0.5 叠 0.5 应保持独立图层并标记 MULTI_OP）
+        let translucent_svg = r#"<svg viewBox="0 0 24 24">
+            <circle cx="9" cy="12" r="6" fill="currentColor" fill-opacity="0.5" />
+            <circle cx="15" cy="12" r="6" fill="currentColor" fill-opacity="0.5" />
+        </svg>"#;
+        let tr = compile_svg_document(translucent_svg, None, false, Span::call_site()).expect("tr");
+        assert_eq!(count_layers(&tr.bytecode), 2);
+        assert!(tr.flags.contains(IconFlags::MULTI_OP));
+        assert!(tr.flags.contains(IconFlags::DUOTONE));
+
+        // 3. 两个重叠 fill+stroke 元素必须保持独立图层维持画家序
+        let fill_stroke_svg = r##"<svg viewBox="0 0 24 24">
+            <rect x="2" y="2" width="14" height="14" fill="#ff0000" stroke="#0000ff" stroke-width="2" />
+            <rect x="8" y="8" width="14" height="14" fill="#ff0000" stroke="#0000ff" stroke-width="2" />
+        </svg>"##;
+        let fs = compile_svg_document(fill_stroke_svg, None, false, Span::call_site()).expect("fs");
+        assert_eq!(count_layers(&fs.bytecode), 2);
+
+        // 4. 连续不透明纯描边元素仍可安全合并为单层默认无包络字节码
+        let stroke_svg = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 12h16" />
+            <path d="M12 4v16" />
+        </svg>"#;
+        let st = compile_svg_document(stroke_svg, None, false, Span::call_site()).expect("st");
+        assert_eq!(
+            count_layers(&st.bytecode),
+            0,
+            "default single stroke omits BeginLayer"
+        );
+    }
+
+    #[test]
+    fn fill_and_stroke_opacity_override_inherited_values_while_group_opacity_multiplies() {
+        use zenui_asset::{ByteCursor, DecodedIconOp};
+
+        let svg = r#"<svg viewBox="0 0 24 24" fill="currentColor" fill-opacity="0.4" opacity="0.5">
+            <g fill-opacity="0.5" stroke="currentColor" stroke-width="2" stroke-opacity="0.5">
+                <path d="M2 2h20v20H2z" fill-opacity="1" stroke-opacity="0.8" />
+            </g>
+        </svg>"#;
+        let compiled = compile_svg_document(svg, None, false, Span::call_site()).expect("opacity");
+        let mut cur = ByteCursor::new(&compiled.bytecode);
+        let mut opacities = None;
+        while let Ok(Some(op)) = cur.next_op() {
+            if let DecodedIconOp::SetOpacity(f, s) = op {
+                opacities = Some((f, s));
+            }
+        }
+        // effective fill = 0.5 * 1.0 = 0.5 -> 128; effective stroke = 0.5 * 0.8 = 0.4 -> 102
+        assert_eq!(opacities, Some((128, 102)));
+    }
+
+    #[test]
+    fn arc_tessellation_normalizes_tolerance_across_viewbox_scales_and_clamps_hairline_stroke() {
+        use zenui_asset::{ByteCursor, DecodedIconOp};
+
+        // 极小与极大 viewBox 的同一圆弧必须产出一致的归一化三次贝塞尔细分段数
+        let small_vb = r#"<svg viewBox="0 0 1 1" fill="none" stroke="currentColor" stroke-width="0.08">
+            <path d="M0.1 0.5 A0.4 0.4 0 1 0 0.9 0.5 A0.4 0.4 0 1 0 0.1 0.5" />
+        </svg>"#;
+        let large_vb = r#"<svg viewBox="0 0 100000 100000" fill="none" stroke="currentColor" stroke-width="8000">
+            <path d="M10000 50000 A40000 40000 0 1 0 90000 50000 A40000 40000 0 1 0 10000 50000" />
+        </svg>"#;
+        let count_cubics = |bytecode: &[u8]| -> usize {
+            let mut cur = ByteCursor::new(bytecode);
+            let mut n = 0;
+            while let Ok(Some(op)) = cur.next_op() {
+                if matches!(op, DecodedIconOp::CubicTo(..)) {
+                    n += 1;
+                }
+            }
+            n
+        };
+        let sm = compile_svg_document(small_vb, None, false, Span::call_site()).expect("small");
+        let lg = compile_svg_document(large_vb, None, false, Span::call_site()).expect("large");
+        let sm_c = count_cubics(&sm.bytecode);
+        let lg_c = count_cubics(&lg.bytecode);
+        assert!(
+            sm_c >= 4,
+            "small viewBox circle arc must subdivide smoothly, got {sm_c}"
+        );
+        assert!(
+            lg_c <= 32,
+            "large viewBox circle arc must not explode ops, got {lg_c}"
+        );
+        assert_eq!(
+            sm_c, lg_c,
+            "normalized arc subdivision must be scale-invariant"
+        );
+
+        // 极细正描边 0.001 不得量化为 0 而回退继承父级 stroke-width="2"
+        let hairline = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path stroke-width="0.001" d="M2 12h20" />
+        </svg>"#;
+        let hl = compile_svg_document(hairline, None, false, Span::call_site()).expect("hairline");
+        let mut cur = ByteCursor::new(&hl.bytecode);
+        let mut width_override = None;
+        while let Ok(Some(op)) = cur.next_op() {
+            if let DecodedIconOp::SetStrokeWidth(w) = op {
+                width_override = Some(w);
+            }
+        }
+        assert_eq!(
+            width_override,
+            Some(1),
+            "hairline stroke must clamp to 1/256, not 0 sentinel"
+        );
+    }
+
+    #[test]
+    fn icon_file_rejects_empty_and_absolute_paths() {
+        let empty = expand_icon_file(quote! { "" });
+        assert!(empty.is_err());
+        let abs_path = if cfg!(windows) {
+            r"C:\definitely\not\relative.svg"
+        } else {
+            "/definitely/not/relative.svg"
+        };
+        let abs = expand_icon_file(quote! { #abs_path });
+        assert!(abs.is_err());
     }
 }
